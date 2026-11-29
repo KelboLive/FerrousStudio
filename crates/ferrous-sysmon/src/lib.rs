@@ -53,8 +53,21 @@ pub struct SystemMonitor {
     thread: Option<JoinHandle<()>>,
 }
 
+/// `canonicalize` may return a verbatim path (`\\?\C:\...`), which no mount point (`C:\`) prefixes;
+/// drop the prefix so the path can be matched (and turn `\\?\UNC\server\share` back into `\\server\share`).
+fn plain_path(path: std::path::PathBuf) -> std::path::PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        std::path::PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        std::path::PathBuf::from(rest)
+    } else {
+        path
+    }
+}
+
 fn disk_free(disks: &Disks, path: &Path) -> Option<u64> {
-    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let path = plain_path(path.canonicalize().unwrap_or_else(|_| path.to_path_buf()));
     disks
         .list()
         .iter()
@@ -234,6 +247,14 @@ mod tests {
         assert_eq!(per_pid[&10], 40.0, "busiest engine for pid 10 (encoder)");
         assert_eq!(per_pid[&22], 30.0);
         assert_eq!(total, 50.0, "3D engine 0 carries 20+30 from two processes; engine 1's 5 is a different queue");
+    }
+
+    #[test]
+    fn verbatim_paths_match_the_plain_form() {
+        let plain = |s: &str| super::plain_path(std::path::PathBuf::from(s));
+        assert_eq!(plain(r"\\?\C:\Users\x"), std::path::PathBuf::from(r"C:\Users\x"));
+        assert_eq!(plain(r"\\?\UNC\server\share"), std::path::PathBuf::from(r"\\server\share"));
+        assert_eq!(plain(r"C:\Users\x"), std::path::PathBuf::from(r"C:\Users\x"));
     }
 
     #[test]
