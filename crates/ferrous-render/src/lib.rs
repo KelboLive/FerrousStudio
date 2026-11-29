@@ -774,6 +774,10 @@ mod tests {
     #[test]
     fn pipelined_renderer_settles_on_the_current_scene_and_memoises_it() {
         std::env::set_var("FERROUS_FORCE_GPU", "1");
+        if gpu::software_test_environment() {
+            eprintln!("software adapter; skipping GPU test");
+            return;
+        }
         let (mut r, err) = Renderer::new(32, 32, true);
         if err.is_some() || !matches!(r.backend, Backend::Gpu(_)) {
             eprintln!("no GPU; skipping");
@@ -803,6 +807,10 @@ mod tests {
     #[test]
     fn gpu_skips_the_bgra_readback_when_asked() {
         std::env::set_var("FERROUS_FORCE_GPU", "1");
+        if gpu::software_test_environment() {
+            eprintln!("software adapter; skipping GPU test");
+            return;
+        }
         let (mut r, err) = Renderer::new(32, 32, true);
         if err.is_some() || !matches!(r.backend, Backend::Gpu(_)) {
             eprintln!("no GPU; skipping");
@@ -880,7 +888,7 @@ mod tests {
         let mean = c.iter().sum::<f32>() / c.len() as f32;
         assert!((mean - 64.0).abs() < 8.0, "cpu mean {mean}");
         assert!(c.iter().all(|v| (v - 64.0).abs() < 24.0), "cpu skipped lines");
-        if let Ok(mut g) = gpu::GpuCompositor::new(64, 64) {
+        if let Some(mut g) = gpu::test_compositor(64, 64) {
             let gp = inner(&g.compose_into(&layers, Vec::new(), false));
             let worst = c.iter().zip(&gp).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
             assert!(worst < 24.0, "cpu and gpu differ by {worst}");
@@ -950,8 +958,7 @@ mod tests {
     /// The GPU path must match the CPU reference within rounding.
     #[test]
     fn gpu_matches_cpu() {
-        let Ok(mut gpu) = GpuCompositor::new(320, 180) else {
-            eprintln!("no GPU adapter; skipping");
+        let Some(mut gpu) = gpu::test_compositor(320, 180) else {
             return;
         };
         let mut data = vec![0u8; 64 * 48 * 4];
@@ -1004,8 +1011,7 @@ mod tests {
 
     #[test]
     fn rotated_gpu_matches_cpu_inside_edges() {
-        let Ok(mut gpu) = GpuCompositor::new(160, 120) else {
-            eprintln!("no GPU adapter; skipping");
+        let Some(mut gpu) = gpu::test_compositor(160, 120) else {
             return;
         };
         let mut data = vec![0u8; 32 * 24 * 4];

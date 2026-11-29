@@ -13,6 +13,10 @@ fn preview_is_drawn_on_the_lent_device() {
         eprintln!("no GPU; skipping");
         return;
     };
+    if adapter.get_info().device_type == wgpu::DeviceType::Cpu {
+        eprintln!("software adapter; skipping");
+        return;
+    }
     let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).expect("device");
     ferrous_render::share_window_device(Some((adapter.clone(), device.clone(), queue.clone())));
     let (mut r, err) = Renderer::new(32, 32, true);

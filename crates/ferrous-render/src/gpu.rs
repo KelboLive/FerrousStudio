@@ -1605,19 +1605,41 @@ impl Nv12Pass {
     }
 }
 
+/// Tests only compare the compositor with the CPU on real hardware. A software rasteriser (WARP on
+/// Windows, llvmpipe elsewhere) is not what they check, and building many compositors in parallel on
+/// WARP has crashed the hosted Windows runner's D3D12 driver with an access violation.
+#[cfg(test)]
+pub(crate) fn software_test_environment() -> bool {
+    static SOFTWARE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SOFTWARE.get_or_init(|| match GpuCompositor::new(16, 16) {
+        Ok(g) => g.is_software(),
+        Err(_) => true,
+    })
+}
+
+/// A compositor for a test, or `None` when there is no hardware GPU to test against.
+#[cfg(test)]
+pub(crate) fn test_compositor(w: u32, h: u32) -> Option<GpuCompositor> {
+    if software_test_environment() {
+        eprintln!("software adapter; skipping GPU test");
+        return None;
+    }
+    match GpuCompositor::new(w, h) {
+        Ok(g) => Some(g),
+        Err(e) => {
+            eprintln!("no GPU adapter ({e}); skipping");
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use ferrous_core::Transform;
 
     fn gpu(w: u32, h: u32) -> Option<GpuCompositor> {
-        match GpuCompositor::new(w, h) {
-            Ok(g) => Some(g),
-            Err(e) => {
-                eprintln!("no GPU adapter ({e}); skipping");
-                None
-            }
-        }
+        test_compositor(w, h)
     }
 
     fn scene() -> Vec<VideoFrame> {
