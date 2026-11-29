@@ -30,7 +30,6 @@ members = [
 version = "1.0.0"
 edition = "2021"
 license = "GPL-2.0-or-later"
-rust-version = "1.85"
 
 [workspace.dependencies]
 ferrous-core = { path = "crates/ferrous-core" }
@@ -52,7 +51,6 @@ ferrous-vcam = { path = "crates/ferrous-vcam" }
 ferrous-obs = { path = "crates/ferrous-obs" }
 
 anyhow = "1"
-thiserror = "2"
 log = "0.4"
 env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
 serde = { version = "1", features = ["derive"] }

@@ -13,6 +13,11 @@
 //! Windows-only and untested on real hardware in this build environment;
 //! type-checked against the Windows target.
 
+// The four COM entry points (`DllGetClassObject`, `DllCanUnloadNow`, `DllRegisterServer`,
+// `DllUnregisterServer`) are exported on purpose: COM and `regsvr32` need them. MSVC reports
+// LNK4104 for Rust cdylib exports, which this lint would otherwise print on every build.
+#![allow(linker_messages)]
+
 #[cfg(windows)]
 mod source;
 
