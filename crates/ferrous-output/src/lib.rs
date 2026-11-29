@@ -179,11 +179,15 @@ fn probe_input_queue_option(ffmpeg: &std::path::Path) {
     }
 }
 
-fn tqs() -> &'static [&'static str] {
-    if INPUT_QUEUE_OPT.load(Ordering::Relaxed) == 2 {
-        &[]
-    } else {
+fn input_queue_supported() -> bool {
+    INPUT_QUEUE_OPT.load(Ordering::Relaxed) != 2
+}
+
+fn tqs(supported: bool) -> &'static [&'static str] {
+    if supported {
         &["-thread_queue_size", "1024"]
+    } else {
+        &[]
     }
 }
 
@@ -196,6 +200,12 @@ pub fn build_args(cfg: &OutputConfig, audio_ports: &[u16]) -> Vec<String> {
 /// video arrives already compressed by Ferrous's own GPU encoder and FFmpeg only muxes it
 /// (`-c:v copy`), the way OBS hands its encoder output to the muxer.
 pub fn build_args_for(cfg: &OutputConfig, audio_ports: &[u16], encoded: Option<&str>) -> Vec<String> {
+    build_args_with(cfg, audio_ports, encoded, input_queue_supported())
+}
+
+/// [`build_args_for`] with the `-thread_queue_size` decision passed in, so tests can cover both
+/// answers without depending on whether the FFmpeg on this machine accepts the option.
+fn build_args_with(cfg: &OutputConfig, audio_ports: &[u16], encoded: Option<&str>, input_queue: bool) -> Vec<String> {
     let v = &cfg.video;
     let mut a: Vec<String> = Vec::new();
     let mut push = |items: &[&str]| a.extend(items.iter().map(|s| s.to_string()));
@@ -214,22 +224,22 @@ pub fn build_args_for(cfg: &OutputConfig, audio_ports: &[u16], encoded: Option<&
         // The frames arrive wrapped in a small container that carries their exact timestamps
         // (see `es_mux`); a bare stream has none, and newer FFmpeg then starves the audio input.
         let container = es_mux::EsKind::from_format(fmt).map_or("mpegts", es_mux::EsKind::ffmpeg_format);
-        push(&[tqs(), &["-f", container, "-i", "pipe:0"]].concat());
+        push(&[tqs(input_queue), &["-f", container, "-i", "pipe:0"]].concat());
     } else if converted {
         let (w, h) = encoder_input_size(v);
         let size = format!("{w}x{h}");
-        push(&[tqs(), &["-f", "rawvideo", "-pix_fmt", encoder_layout(&cfg.encoder).ffmpeg_pix_fmt()]].concat());
+        push(&[tqs(input_queue), &["-f", "rawvideo", "-pix_fmt", encoder_layout(&cfg.encoder).ffmpeg_pix_fmt()]].concat());
         push(&["-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]);
         push(&["-video_size", &size, "-framerate", &fps, "-i", "pipe:0"]);
     } else {
         let size = format!("{}x{}", v.base_width, v.base_height);
-        push(&[tqs(), &["-f", "rawvideo", "-pix_fmt", "bgra"]].concat());
+        push(&[tqs(input_queue), &["-f", "rawvideo", "-pix_fmt", "bgra"]].concat());
         push(&["-video_size", &size, "-framerate", &fps, "-i", "pipe:0"]);
     }
     // Inputs 1..: one mixed audio track each.
     for port in audio_ports {
         let audio_url = format!("tcp://127.0.0.1:{port}?listen=1");
-        push(&[tqs(), &["-f", "f32le", "-ar", "48000", "-ac", "2", "-i", &audio_url]].concat());
+        push(&[tqs(input_queue), &["-f", "f32le", "-ar", "48000", "-ac", "2", "-i", &audio_url]].concat());
     }
     push(&["-map", "0:v"]);
     for i in 0..audio_ports.len() {
@@ -882,12 +892,24 @@ mod tests {
     #[test]
     fn vendor_neutral_gpu_encoders_upload_to_the_device() {
         let j = build_args(&cfg("hevc_d3d12va", ConversionMode::Ferrous), &[5000]).join(" ");
-        assert!(j.contains("-y -init_hw_device d3d12va=ember -filter_hw_device ember -thread_queue_size"), "{j}");
+        assert!(j.contains("-y -init_hw_device d3d12va=ember -filter_hw_device ember"), "{j}");
         assert!(j.contains("-vf hwupload"), "{j}");
         assert!(j.contains("-rc_mode") && j.contains("-c:v hevc_d3d12va"), "{j}");
         let j = build_args(&cfg("av1_vulkan", ConversionMode::Ffmpeg), &[5000]).join(" ");
         assert!(j.contains("-init_hw_device vulkan=ember"), "{j}");
         assert!(j.contains("format=nv12,hwupload"), "{j}");
+    }
+
+    /// Newer FFmpeg builds reject `-thread_queue_size` in front of an input; the probe drops it
+    /// from every input, and an FFmpeg that accepts it keeps it. Nothing else may change.
+    #[test]
+    fn input_queue_option_follows_what_ffmpeg_accepts() {
+        let c = cfg("hevc_d3d12va", ConversionMode::Ferrous);
+        let with = build_args_with(&c, &[5000], None, true).join(" ");
+        let without = build_args_with(&c, &[5000], None, false).join(" ");
+        assert_eq!(with.matches("-thread_queue_size 1024").count(), 2, "{with}"); // video and audio
+        assert!(!without.contains("-thread_queue_size"), "{without}");
+        assert_eq!(with.replace("-thread_queue_size 1024 ", ""), without);
     }
 
     /// An FFmpeg that stops reading its input (a stalled stream) must not make Stop hang.
