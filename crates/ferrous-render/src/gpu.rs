@@ -1617,9 +1617,36 @@ impl Nv12Pass {
 pub(crate) fn software_test_environment() -> bool {
     static SOFTWARE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *SOFTWARE.get_or_init(|| match GpuCompositor::new(16, 16) {
-        Ok(g) => g.is_software(),
-        Err(_) => true,
+        Ok(g) => {
+            let software = g.is_software();
+            if software {
+                eprintln!("software adapter ({}); GPU tests will skip", g.adapter_name());
+            }
+            software
+        }
+        Err(e) => {
+            eprintln!("no GPU adapter ({e}); GPU tests will skip");
+            true
+        }
     })
+}
+
+/// Writes both frames to `target/test-artifacts` when a GPU-vs-CPU comparison fails, so an
+/// adapter-specific difference can be looked at instead of guessed at.
+#[cfg(test)]
+pub(crate) fn dump_mismatch(name: &str, gpu: &ferrous_core::VideoFrame, cpu: &ferrous_core::VideoFrame) {
+    if gpu.data.is_empty() || cpu.data.is_empty() {
+        return;
+    }
+    let dir = std::path::Path::new("target/test-artifacts");
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let save = |suffix: &str, f: &ferrous_core::VideoFrame| {
+        let _ = image::save_buffer(dir.join(format!("{name}-{suffix}.png")), &f.data, f.width, f.height, image::ColorType::Rgba8);
+    };
+    save("gpu", gpu);
+    save("cpu", cpu);
 }
 
 /// A compositor for a test, or `None` when there is no hardware GPU to test against.
@@ -1779,12 +1806,16 @@ mod tests {
     /// GPU-filtered composite vs the CPU filters composited on the CPU. Differences should be rounding only.
     fn check_filters(plan: Vec<crate::filters::GpuFilter>, tolerance: i32) {
         let Some(mut g) = gpu(96, 64) else { return };
+        let adapter = g.adapter_name().to_string();
         let f = varied(96, 64);
         let on_gpu = g.compose_into(&[Layer { frame: &f, transform: Transform::default(), filters: &plan }], Vec::new(), false);
         let baked = crate::filters::apply_plan_cpu(&f, &plan);
         let on_cpu = crate::Compositor::new(96, 64).compose(&[Layer { frame: &baked, transform: Transform::default(), filters: &[] }]);
         let worst = on_gpu.data.iter().zip(on_cpu.data.iter()).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap();
-        assert!(worst <= tolerance, "GPU and CPU filters differ by {worst} (allowed {tolerance})");
+        if worst > tolerance {
+            dump_mismatch("filters", &on_gpu, &on_cpu);
+        }
+        assert!(worst <= tolerance, "GPU ({adapter}) and CPU filters differ by {worst} (allowed {tolerance})");
         assert_ne!(on_gpu.data, g.compose_into(&[layer(&f)], Vec::new(), false).data, "the filter changed nothing");
     }
 

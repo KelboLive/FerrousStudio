@@ -978,11 +978,15 @@ mod tests {
         ];
         let a = Compositor::new(320, 180).compose(&layers);
         let b = gpu.compose(&layers);
+        let adapter = gpu.adapter_name().to_string();
         let diffs: Vec<i32> = a.data.iter().zip(b.data.iter()).map(|(x, y)| (*x as i32 - *y as i32).abs()).collect();
         let mean = diffs.iter().sum::<i32>() as f32 / diffs.len() as f32;
         let max = *diffs.iter().max().unwrap();
-        assert!(mean < 0.5, "mean diff {mean}");
-        assert!(max <= 8, "max diff {max}");
+        if mean >= 0.5 || max > 8 {
+            crate::gpu::dump_mismatch("gpu_matches_cpu", &b, &a);
+        }
+        assert!(mean < 0.5, "mean diff {mean} on {adapter}");
+        assert!(max <= 8, "max diff {max} on {adapter}");
         // Static frames are uploaded once and reused.
         let _ = gpu.compose(&layers);
         assert_eq!(gpu.cached_textures(), 3);

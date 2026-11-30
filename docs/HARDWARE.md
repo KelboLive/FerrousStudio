@@ -41,7 +41,9 @@ kind:      hardware pass, capability skip (no adapter/feature), or failure
 ```
 
 A skip is not a pass. The GPU tests in CI run on WARP (software) and are skipped there by design;
-they only run on a machine with a hardware adapter.
+they only run on a machine with a hardware adapter. When a GPU-vs-CPU comparison fails on hardware,
+the test names the adapter in the assertion and writes both frames to `target/test-artifacts/`
+(`<test>-gpu.png` and `<test>-cpu.png`) so the difference can be inspected.
 
 ## Software adapters
 
