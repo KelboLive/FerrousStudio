@@ -370,6 +370,30 @@ pub fn fader(ui: &mut egui::Ui, rect: Rect, id: egui::Id, s: &mut Strip, gain: f
             new_gain = Some(g);
         }
     }
+    if resp.has_focus() {
+        // Keyboard: the arrows move 0.5 dB, Home returns to 0 dB. Without this a focused fader
+        // could only be changed with the mouse.
+        let (up, down, home) = ui.input_mut(|i| {
+            (
+                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) || i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) || i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Home),
+            )
+        });
+        if up || down {
+            let db = lin_to_db(gain).max(-96.0) + if up { 0.5 } else { -0.5 };
+            new_gain = Some(if db <= -95.0 { 0.0 } else { db_to_lin(db).min(MAX_GAIN) });
+        }
+        if home {
+            new_gain = Some(1.0);
+        }
+    }
+    resp.widget_info(|| {
+        let mut info = egui::WidgetInfo::new(egui::Role::Slider);
+        info.label = Some("Volume".into());
+        info.value = Some(f64::from(lin_to_db(gain)));
+        info
+    });
 
     // Draw.
     let p = ui.painter_at(rect.expand(3.0));
@@ -408,6 +432,9 @@ pub fn fader(ui: &mut egui::Ui, rect: Rect, id: egui::Id, s: &mut Strip, gain: f
     p.rect_stroke(h, CornerRadius::same(3), Stroke::new(1.0 + hover_t, lerp_color(theme::border(), accent, hover_t)), StrokeKind::Inside);
     let grip = if vertical { Vec2::new(4.0, 0.0) } else { Vec2::new(0.0, 4.0) };
     p.line_segment([hc - grip, hc + grip], Stroke::new(1.0, theme::bg()));
+    if resp.has_focus() {
+        p.rect_stroke(rect, CornerRadius::same(4), crate::widgets::focus_stroke(), StrokeKind::Inside);
+    }
 
     let resp = resp.on_hover_text_at_pointer(format!("{}  ·  drag, Ctrl-drag for fine, scroll ±0.5 dB, double-click for 0 dB", fmt_db(gain)));
     FaderResponse { new_gain, response: resp }

@@ -276,7 +276,8 @@ pub fn show(ctx: &egui::Context, st: &mut State, cat: &Catalog) -> Outcome {
                                         for key in cat.recent {
                                             if let Some(k) = all.iter().find(|k| k.key() == *key) {
                                                 any = true;
-                                                if tile(ui, k.icon(), &k.title(), "New", false, !disabled(k, cat)).clicked() {
+                                                let r = tile(ui, k.icon(), &k.title(), "New", false, !disabled(k, cat));
+                                                if r.clicked() {
                                                     out = Outcome::New((*k).clone(), None);
                                                 }
                                             }
@@ -354,11 +355,15 @@ fn disabled(k: &Kind, cat: &Catalog) -> bool {
 fn row(ui: &mut egui::Ui, st: &mut State, page: Page, icon: &str, title: &str) {
     let selected = st.page == page;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, title));
     let p = ui.painter();
     if selected {
         p.rect_filled(rect, 6.0, theme::accent().gamma_multiply(0.85));
     } else if resp.hovered() {
         p.rect_filled(rect, 6.0, theme::surface());
+    }
+    if resp.has_focus() {
+        p.rect_stroke(rect, 6.0, crate::widgets::focus_stroke(), egui::StrokeKind::Inside);
     }
     let col = if selected { theme::on(theme::accent()) } else { theme::text() };
     p.text(rect.left_center() + Vec2::new(10.0, 0.0), Align2::LEFT_CENTER, icon, FontId::proportional(14.0), col);
@@ -372,11 +377,15 @@ fn row(ui: &mut egui::Ui, st: &mut State, page: Page, icon: &str, title: &str) {
 /// A card: a big icon on a darker panel, with a title and a small line under it.
 fn tile(ui: &mut egui::Ui, icon: &str, title: &str, sub: &str, selected: bool, enabled: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(TILE, if enabled { Sense::click() } else { Sense::hover() });
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, title));
     let p = ui.painter();
     let fill = if resp.hovered() && enabled { theme::surface().lerp_to_gamma(Color32::WHITE, 0.08) } else { theme::surface() };
     p.rect_filled(rect, 8.0, fill);
     let stroke = if selected { egui::Stroke::new(2.0, theme::accent()) } else { egui::Stroke::new(1.0, theme::border()) };
     p.rect_stroke(rect, 8.0, stroke, egui::StrokeKind::Inside);
+    if resp.has_focus() {
+        p.rect_stroke(rect, 8.0, crate::widgets::focus_stroke(), egui::StrokeKind::Inside);
+    }
     let dim = |c: Color32| if enabled { c } else { c.gamma_multiply(0.4) };
     let art = egui::Rect::from_min_size(rect.min + Vec2::splat(6.0), Vec2::new(rect.width() - 12.0, 58.0));
     p.rect_filled(art, 6.0, theme::bg().lerp_to_gamma(Color32::BLACK, 0.25));

@@ -30,6 +30,12 @@ pub fn section_title(ui: &mut egui::Ui, text: &str) {
     ui.label(egui::RichText::new(text.to_uppercase()).small().strong().color(theme::muted()));
 }
 
+/// The outline for a keyboard-focused widget. egui paints built-in widgets with the "active"
+/// visuals when they have focus; hand-painted ones draw this stroke themselves.
+pub fn focus_stroke() -> egui::Stroke {
+    egui::Stroke::new(if theme::high_contrast() { 3.0 } else { 2.0 }, theme::accent())
+}
+
 /// Big primary action button (Start Streaming / Start Recording).
 /// (At a given height: shorter when its dock is short.)
 pub fn action_button_h(ui: &mut egui::Ui, text: &str, active: bool, height: f32) -> egui::Response {
@@ -81,6 +87,10 @@ pub fn action_button_h(ui: &mut egui::Ui, text: &str, active: bool, height: f32)
         galley = p.layout_no_wrap(text.to_string(), egui::FontId::proportional(font), colour);
     }
     p.galley(rect.center() - galley.size() / 2.0, galley, colour);
+    if resp.has_focus() {
+        p.rect_stroke(rect, 8.0, focus_stroke(), egui::StrokeKind::Inside);
+    }
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, text));
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }

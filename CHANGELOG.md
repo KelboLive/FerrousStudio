@@ -43,6 +43,15 @@ Newest first. Each entry lists what changed for users; the detail and test evide
   or hovered row (or when they are switched off), so a long source list is easier to scan. All three
   remain in the right-click menu.
 
+### Accessibility
+- **Keyboard focus is visible**: every focused control, including the hand-painted Record/Stream
+  buttons, source rows, Add Source tiles, theme cards and mixer faders, draws the accent focus ring
+  (thicker in high-contrast mode). Tab and Shift+Tab move through them.
+- **Source rows** open Properties with Enter, toggle visibility with Space, and move with the arrow
+  keys; a focused mixer fader changes by 0.5 dB per arrow press (Home returns to 0 dB).
+- Screen readers get a name, role and selected state for source rows, Add Source tiles, theme
+  cards and faders through AccessKit.
+
 ### Build and release
 - The Link end-to-end tests run one at a time in CI; the suite went from about 11 minutes (one test
   took 8) to under a minute.

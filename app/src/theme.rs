@@ -404,6 +404,10 @@ pub fn apply(ctx: &egui::Context) {
     v.widgets.hovered.weak_bg_fill = surface().lerp_to_gamma(Color32::WHITE, 0.08);
     v.widgets.hovered.bg_stroke = Stroke::new(1.0, accent().linear_multiply(0.6));
     v.widgets.active.weak_bg_fill = surface().lerp_to_gamma(Color32::WHITE, 0.14);
+    // egui paints a focused widget with the "active" visuals, so this stroke is the keyboard focus
+    // ring (and a slightly stronger outline while the mouse is held down). Without it, Tab moves
+    // between controls with almost nothing to see.
+    v.widgets.active.bg_stroke = Stroke::new(if high_contrast() { 3.0 } else { 2.0 }, accent());
     ctx.set_visuals_of(egui::Theme::Dark, v);
 
     ctx.all_styles_mut(|s| {

@@ -850,6 +850,7 @@ impl SettingsWindow {
                 for t in row {
                     let (rect, resp) = ui.allocate_exact_size(cell, egui::Sense::click());
                     let chosen = self.draft.ui.theme == t.id;
+                    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, chosen, t.name));
                     let p = ui.painter();
                     p.rect_filled(rect, 10.0, t.bg);
                     let strip =
@@ -862,6 +863,9 @@ impl SettingsWindow {
                         egui::Stroke::new(if chosen { 2.0 } else { 1.0 }, if chosen { t.accent } else { t.border }),
                         egui::StrokeKind::Inside,
                     );
+                    if resp.has_focus() {
+                        p.rect_stroke(rect, 10.0, crate::widgets::focus_stroke(), egui::StrokeKind::Inside);
+                    }
                     if resp.clicked() {
                         self.draft.ui.theme = t.id.to_string();
                     }

@@ -1412,9 +1412,23 @@ collapsed the same way.
 selected or hovered row, or when they are switched off. Show/Hide, Lock and the vertical-canvas
 toggle remain in the right-click menu.
 
-**Accessibility.** The app already builds eframe with AccessKit; labels and tooltips carry the
-meaning of icon-only actions, and every new control keeps a keyboard-reachable button. The top-bar
-Simple/Advanced switch and the Focus mode entry are plain buttons.
+**Accessibility.** eframe is built with AccessKit, and the hand-painted controls now carry the same
+information as native ones:
+
+- Focus is visible: `widgets.active.bg_stroke` is the accent ring (3 px in high-contrast mode)
+  because egui paints a focused widget with the active visuals. Hand-painted widgets draw
+  `widgets::focus_stroke()` themselves: Record/Stream, source rows, Add Source rows and tiles, the
+  empty-scene tiles, theme cards and mixer faders.
+- egui already turns Space/Enter on a focused click-sensitive widget into a click, so the
+  hand-painted buttons were reachable; what they lacked was a visible focus and an accessible name.
+  Source rows add Enter = Properties, Space = visibility and arrow-key movement; faders use the
+  arrows (0.5 dB) and Home (0 dB).
+- Source rows, Add Source tiles, theme cards and faders register a WidgetInfo role, label, selected
+  state and fader value, so a screen reader names them.
+- The mixer's mute, monitor and settings buttons were already real `Button`s.
+
+The top-bar Simple/Advanced switch, the five settings tabs and the Focus mode entry are plain
+buttons, and every icon-only action has a tooltip and a menu entry.
 
 **Verified.** `cargo check -p ferrous`, `cargo clippy -p ferrous --all-targets`, `cargo test -p
 ferrous --bins` (49 tests), `cargo fmt --check`. Screenshots at desktop and phone width are still

@@ -36,6 +36,7 @@ impl FerrousApp {
                     // Painted by hand so the icon and the label are each centred.
                     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 56.0), Sense::click());
                     let resp = resp.on_hover_text(*tip);
+                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, *label));
                     let fill = if resp.is_pointer_button_down_on() {
                         theme::surface().gamma_multiply(0.8)
                     } else if resp.hovered() {
@@ -47,6 +48,10 @@ impl FerrousApp {
                     p.rect_filled(rect, 8.0, fill);
                     if resp.hovered() {
                         p.rect_stroke(rect, 8.0, Stroke::new(1.0, theme::accent()), StrokeKind::Inside);
+                    }
+                    if resp.has_focus() {
+                        // The hand-painted tiles need their own keyboard focus ring.
+                        p.rect_stroke(rect, 8.0, widgets::focus_stroke(), StrokeKind::Inside);
                     }
                     p.text(rect.center() - Vec2::new(0.0, 10.0), Align2::CENTER_CENTER, icon, egui::FontId::proportional(20.0), theme::text());
                     p.text(rect.center() + Vec2::new(0.0, 16.0), Align2::CENTER_CENTER, label, egui::FontId::proportional(13.0), theme::text());

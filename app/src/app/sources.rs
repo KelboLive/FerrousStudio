@@ -157,7 +157,7 @@ impl FerrousApp {
             if ids.is_empty() {
                 self.empty_sources(ui);
             }
-            for id in ids {
+            for (row_idx, id) in ids.iter().copied().enumerate() {
                 let errored = self.engine.source_info(id).and_then(|(_, e)| e).is_some();
                 let selected = self.selected == Some(id);
                 let mut rename_done = None;
@@ -175,6 +175,14 @@ impl FerrousApp {
                 // their state), right-click for the source menu.
                 let row = ui.allocate_space(Vec2::new(ui.available_width(), 26.0)).1;
                 let resp = ui.interact(row, egui::Id::new(("source_row", id)), Sense::click());
+                let (row_name, row_visible) = (item.name.clone(), item.visible);
+                resp.widget_info(|| {
+                    let mut info = egui::WidgetInfo::selected(egui::Role::Button, true, selected, &row_name);
+                    if !row_visible {
+                        info.label = Some(format!("{row_name} (hidden)"));
+                    }
+                    info
+                });
                 let fill = if selected {
                     Some(theme::accent().linear_multiply(0.35))
                 } else if resp.hovered() {
@@ -185,11 +193,38 @@ impl FerrousApp {
                 if let Some(f) = fill {
                     ui.painter().rect_filled(row, 4.0, f);
                 }
+                if resp.has_focus() {
+                    ui.painter().rect_stroke(row, 4.0, widgets::focus_stroke(), StrokeKind::Inside);
+                }
                 if resp.clicked() || resp.secondary_clicked() {
                     *selected_slot = Some(id);
                 }
                 if resp.double_clicked() {
                     open_props = true;
+                }
+                // The rows are painted by hand, so keyboard activation is handled here: Enter
+                // selects and opens Properties, Space toggles visibility, and the arrows move
+                // between sources.
+                if resp.has_focus() {
+                    if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        *selected_slot = Some(id);
+                        open_props = true;
+                    }
+                    if ui.input(|i| i.key_pressed(egui::Key::Space)) {
+                        *selected_slot = Some(id);
+                        item.visible = !item.visible;
+                    }
+                    let target = if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) {
+                        row_idx.checked_sub(1)
+                    } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)) {
+                        (row_idx + 1 < ids.len()).then_some(row_idx + 1)
+                    } else {
+                        None
+                    };
+                    if let Some(t) = target {
+                        *selected_slot = Some(ids[t]);
+                        ui.memory_mut(|m| m.request_focus(egui::Id::new(("source_row", ids[t]))));
+                    }
                 }
                 ui.scope_builder(egui::UiBuilder::new().max_rect(row.shrink2(Vec2::new(6.0, 0.0))).layout(Layout::right_to_left(Align::Center)), |ui| {
                     let icon = |ui: &mut egui::Ui, glyph: &str, on: bool, tip: &str| -> bool {
