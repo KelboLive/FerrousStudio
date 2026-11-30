@@ -186,6 +186,11 @@ impl FerrousApp {
             ui.label(RichText::new("Ferrous Studio").strong().color(theme::accent()));
             ui.add_space(12.0);
             ui.menu_button("File", |ui| {
+                if ui.button("Settings…   Ctrl+,").clicked() {
+                    self.settings_win.open_with(&self.settings, &self.scenes);
+                    ui.close();
+                }
+                ui.separator();
                 if ui.button("Open recordings folder").clicked() {
                     open_folder(&self.engine.settings().record.folder);
                     ui.close();
@@ -201,14 +206,31 @@ impl FerrousApp {
             });
             let simple = self.settings.ui.simple_mode;
             if !simple {
-                ui.menu_button("Profile", |ui| self.library_menu(ui, ferrous_core::library::Kind::Profile));
-                ui.menu_button("Scene Collection", |ui| self.library_menu(ui, ferrous_core::library::Kind::Collection));
+                ui.menu_button("Project", |ui| {
+                    ui.menu_button("Profile", |ui| self.library_menu(ui, ferrous_core::library::Kind::Profile));
+                    ui.menu_button("Scene collection", |ui| self.library_menu(ui, ferrous_core::library::Kind::Collection));
+                });
             }
             if !simple {
                 ui.menu_button("View", |ui| {
                     ui.label(RichText::new("Docks").strong());
                     if crate::docks::view_menu(ui, &mut self.layout, &mut self.settings.ui, &mut self.layout_name) {
                         self.dock_editor = Some(self.settings.ui.custom_docks.clone());
+                    }
+                    ui.separator();
+                    if ui
+                        .button("Focus mode: preview + controls")
+                        .on_hover_text("Closes every other dock so the picture and the record/stream buttons have the window. Reopen panels from this menu when you need them.")
+                        .clicked()
+                    {
+                        for d in crate::layout::ALL {
+                            if d != crate::layout::Dock::Preview && d != crate::layout::Dock::Controls {
+                                self.layout.close(d);
+                            }
+                        }
+                        self.layout.open(crate::layout::Dock::Preview);
+                        self.layout.open(crate::layout::Dock::Controls);
+                        ui.close();
                     }
                     ui.separator();
                     ui.label(RichText::new("Monitoring windows").strong());
@@ -264,56 +286,6 @@ impl FerrousApp {
                 }
                 if ui.button("Auto-Configuration Wizard (quick, no benchmark)…").clicked() {
                     self.wizard = Some(crate::wizard::Wizard::new(&self.settings));
-                    ui.close();
-                }
-            });
-            ui.menu_button("Edit", |ui| {
-                ui.add_enabled_ui(self.selected.is_some(), |ui| {
-                    ui.menu_button("Transform", |ui| {
-                        let mut act: Option<fn(&mut Transform)> = None;
-                        if ui.button("Rotate 90° clockwise").clicked() {
-                            act = Some(|t| t.rotation = (t.rotation + 90.0).rem_euclid(360.0));
-                        }
-                        if ui.button("Rotate 90° counter-clockwise").clicked() {
-                            act = Some(|t| t.rotation = (t.rotation - 90.0).rem_euclid(360.0));
-                        }
-                        if ui.button("Rotate 180°").clicked() {
-                            act = Some(|t| t.rotation = (t.rotation + 180.0).rem_euclid(360.0));
-                        }
-                        if widgets::tip(ui.button("Reset rotation"), "Reset rotation").clicked() {
-                            act = Some(|t| t.rotation = 0.0);
-                        }
-                        ui.separator();
-                        let fit = widgets::tip(ui.button("Fit to screen"), "Fit to screen").clicked();
-                        let center = widgets::tip(ui.button("Center on screen"), "Center on screen").clicked();
-                        if let Some(id) = self.selected {
-                            let size = self.engine.source_info(id).map(|i| i.0).filter(|s| s.0 > 0);
-                            let (cw, ch) = self.canvas_size();
-                            if let Some(it) = self.item_mut(id).filter(|it| !it.locked) {
-                                let t = &mut it.transform;
-                                if let Some(f) = act {
-                                    f(t);
-                                }
-                                if let Some((w, h)) = size {
-                                    if fit {
-                                        *t = fit_rotated(t, w, h, cw, ch);
-                                    }
-                                    if center {
-                                        let (ow, oh) = t.output_size(w, h);
-                                        t.x = ((cw - ow) / 2.0).round();
-                                        t.y = ((ch - oh) / 2.0).round();
-                                    }
-                                }
-                            }
-                        }
-                        if act.is_some() || fit || center {
-                            ui.close();
-                        }
-                    });
-                });
-                ui.separator();
-                if ui.button("Settings…").clicked() {
-                    self.settings_win.open_with(&self.settings, &self.scenes);
                     ui.close();
                 }
             });

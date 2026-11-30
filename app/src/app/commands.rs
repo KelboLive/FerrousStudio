@@ -133,6 +133,9 @@ impl FerrousApp {
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {
             self.palette.toggle();
         }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma)) {
+            self.settings_win.open_with(&self.settings, &self.scenes);
+        }
         if self.palette.open {
             let items = self.palette_items();
             if let Some(cmd) = self.palette.show(ctx, &items) {
