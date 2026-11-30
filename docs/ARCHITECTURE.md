@@ -54,6 +54,25 @@ Rules that keep this simple: frames cross threads as immutable `Arc`s or shared 
 fence; the render thread owns the compositor; a source or output failing turns into a status/error
 on the engine, not a panic on the render thread.
 
+## Where code lives
+
+Some crates are split by responsibility; these are the files to look in first:
+
+| Path | Holds |
+|---|---|
+| `crates/ferrous-output/src/command.rs` | FFmpeg argument construction, stream URLs, log redaction |
+| `crates/ferrous-output/src/lib.rs` | the output process, conversion helpers, replay saving, packet sink |
+| `crates/ferrous-render/src/gpu.rs` | compositor, device setup, frame readback |
+| `crates/ferrous-render/src/gpu/preview.rs` | the preview pass (texture, shader, draw/copy) |
+| `crates/ferrous-render/src/gpu/nv12.rs` | the RGB→NV12 conversion pass |
+| `crates/ferrous-render/src/gpu/tests.rs` | the GPU-vs-CPU tests |
+| `app/src/app.rs` | `FerrousApp`: state, the update loop and the main panels |
+| `app/src/app/dock_viewer.rs` | the dock tab view (titles, close buttons, canvas docks) |
+| `app/src/app/source_actions.rs` | the source right-click menu and its actions |
+| `app/src/app/window_gpu.rs` | lending the window's device to the compositor, preview texture registration |
+| `app/src/transitions_ui.rs` | the transition editor and luma-wipe thumbnails |
+| `app/src/widgets.rs` | shared small widgets (mixer buttons, pills, fit-to-screen) |
+
 ## Adding things
 
 - **A capture source**: implement it in `ferrous-capture`, add its `SourceConfig` in
