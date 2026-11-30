@@ -223,13 +223,14 @@ impl FerrousApp {
                         .on_hover_text("Closes every other dock so the picture and the record/stream buttons have the window. Reopen panels from this menu when you need them.")
                         .clicked()
                     {
+                        self.layout.open(crate::layout::Dock::Preview);
+                        self.layout.open(crate::layout::Dock::Controls);
                         for d in crate::layout::ALL {
                             if d != crate::layout::Dock::Preview && d != crate::layout::Dock::Controls {
                                 self.layout.close(d);
                             }
                         }
-                        self.layout.open(crate::layout::Dock::Preview);
-                        self.layout.open(crate::layout::Dock::Controls);
+                        self.toast("Focus mode: reopen panels from View → Docks.", false);
                         ui.close();
                     }
                     ui.separator();
