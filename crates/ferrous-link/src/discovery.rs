@@ -145,6 +145,21 @@ pub fn announce(a: &Announcement) {
 
 type Seen = HashMap<String, (Announcement, Instant)>;
 
+/// Beacons are unauthenticated, so cap what a stranger can make us remember.
+const MAX_SENDERS: usize = 64;
+const MAX_KNOWN_NAMES: usize = 128;
+
+/// Remembers a sender name, but never lets a beacon flood grow the map without bound.
+fn remember(known: &mut HashMap<String, String>, name: &str, addr: &str) {
+    let key = name.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return;
+    }
+    if known.len() < MAX_KNOWN_NAMES || known.contains_key(&key) {
+        known.insert(key, addr.to_string());
+    }
+}
+
 /// The last address each sender name was heard from, kept after the sender
 /// goes quiet, so a saved link still reconnects by name if beacons stop
 /// arriving (e.g. a firewall change) while the sender itself is reachable.
@@ -207,15 +222,18 @@ fn seen() -> &'static Mutex<Seen> {
                         };
                         // Prefer a real LAN address over loopback for the same sender.
                         let mut s = seen().lock();
+                        if s.len() >= MAX_SENDERS && !s.contains_key(&a.id) {
+                            continue;
+                        }
                         let keep_existing =
                             s.get(&a.id).is_some_and(|(old, t)| a.host == "127.0.0.1" && old.host != "127.0.0.1" && t.elapsed() < Duration::from_secs(3));
                         if !keep_existing {
                             {
                                 // Remembered under both names, matched without regard to case or spaces.
                                 let mut known = last_known().lock();
-                                known.insert(a.name.trim().to_ascii_lowercase(), a.address());
+                                remember(&mut known, &a.name, &a.address());
                                 if !a.computer.is_empty() {
-                                    known.insert(a.computer.to_ascii_lowercase(), a.address());
+                                    remember(&mut known, &a.computer, &a.address());
                                 }
                             }
                             s.insert(a.id.clone(), (a, Instant::now()));
@@ -240,4 +258,23 @@ pub fn discovered() -> Vec<Announcement> {
 /// Starts the listener early so the list is warm when the UI asks.
 pub fn start_listening() {
     let _ = seen();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remembered_names_are_capped_but_existing_ones_still_update() {
+        let mut known = HashMap::new();
+        for i in 0..MAX_KNOWN_NAMES + 20 {
+            remember(&mut known, &format!("pc{i}"), "192.168.0.1:47778");
+        }
+        assert_eq!(known.len(), MAX_KNOWN_NAMES, "a beacon flood must not grow the map");
+        remember(&mut known, "PC0", "192.168.0.9:47778");
+        assert_eq!(known.get("pc0").map(String::as_str), Some("192.168.0.9:47778"));
+        assert_eq!(known.len(), MAX_KNOWN_NAMES);
+        remember(&mut known, "  ", "192.168.0.9:47778");
+        assert_eq!(known.len(), MAX_KNOWN_NAMES, "empty names are ignored");
+    }
 }

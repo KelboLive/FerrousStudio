@@ -195,7 +195,11 @@ impl LinkReceiver {
                 }
             })
             .expect("spawn link receiver");
-        registry().lock().push((target.to_string(), Arc::downgrade(&stats)));
+        {
+            let mut r = registry().lock();
+            r.retain(|(_, w)| w.strong_count() > 0);
+            r.push((target.to_string(), Arc::downgrade(&stats)));
+        }
         Self { stats, timeline, stop, stream, thread: Some(thread) }
     }
 
@@ -472,7 +476,8 @@ fn session(
                 let mut jpeg = codec::JpegDecoder::new().ok();
                 let mut lossless = LosslessDecoder::default();
                 for (seq, arrived, body) in job_rx {
-                    let parsed = codec::parse_header(&body);
+                    // The first byte is the message type (VIDEO), stripped below.
+                    let parsed = codec::parse_header(&body[1..]);
                     let frame = parsed.and_then(|(_, w, h, data)| match codec_kind {
                         CodecKind::Jpeg => jpeg.as_mut()?.decode(data, w, h),
                         CodecKind::Lossless => lossless.decode(data, w, h),
@@ -545,10 +550,12 @@ fn session(
             stats.connected.store(true, Ordering::Relaxed);
         }
         // A zero-length message is legal framing: it must not index past the end.
-        let Some((&k, p)) = body.split_first() else { continue };
+        let Some(&k) = body.first() else { continue };
         match k {
             kind::VIDEO => {
-                let job = (seq, arrived, p.to_vec());
+                // Hand the owned body to the decoder instead of copying its payload again: a 4K
+                // lossless frame is tens of megabytes.
+                let job = (seq, arrived, body);
                 if hello.codec == CodecKind::Lossless {
                     // Deltas can't be skipped.
                     if job_tx.send(job).is_err() {
@@ -567,23 +574,23 @@ fn session(
                     }
                 }
             }
-            kind::REPEAT if p.len() >= 8 => {
+            kind::REPEAT if body.len() >= 9 => {
                 // Same picture as before, at this frame's time.
-                let ts = u64::from_be_bytes(p[0..8].try_into().unwrap());
+                let ts = u64::from_be_bytes(body[1..9].try_into().unwrap());
                 if done_tx.send(Decoded { seq, ts, arrived, frame: None, repeat: true }).is_err() {
                     break Err(anyhow::anyhow!("presenter stopped"));
                 }
                 seq += 1;
             }
             kind::STREAM => {
-                if p.len() <= 8 {
+                if body.len() <= 9 {
                     continue;
                 }
                 if stream_dec.is_none() {
                     stream_dec = Some(StreamDecoder::start(ffmpeg, hello.width, hello.height, hello.fps, timeline.clone(), stats.clone())?);
                 }
                 if let Some(d) = &mut stream_dec {
-                    if d.stdin.write_all(&p[8..]).is_err() {
+                    if d.stdin.write_all(&body[9..]).is_err() {
                         break Err(anyhow::anyhow!("decoder stopped"));
                     }
                 }
@@ -596,13 +603,13 @@ fn session(
             }
             kind::AUDIO => {
                 if let Some(sink) = &audio {
-                    let samples: Vec<f32> = audio_pcm(p).chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).collect();
+                    let samples: Vec<f32> = audio_pcm(&body[1..]).chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).collect();
                     sink(&samples);
                 }
             }
-            kind::PONG if p.len() >= 16 => {
-                let sent = u64::from_be_bytes(p[0..8].try_into().unwrap());
-                let remote = u64::from_be_bytes(p[8..16].try_into().unwrap());
+            kind::PONG if body.len() >= 17 => {
+                let sent = u64::from_be_bytes(body[1..9].try_into().unwrap());
+                let remote = u64::from_be_bytes(body[9..17].try_into().unwrap());
                 let now = protocol::now_us();
                 let rtt = now.saturating_sub(sent);
                 stats.rtt_ms.store((rtt / 1000) as u32, Ordering::Relaxed);

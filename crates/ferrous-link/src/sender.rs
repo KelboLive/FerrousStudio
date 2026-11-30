@@ -689,7 +689,13 @@ impl LinkSender {
         if self.stats.clients.load(Ordering::Relaxed) == 0 {
             return;
         }
-        if let Err(TrySendError::Full(_)) = self.frames.try_send(frame.clone()) {
+        if self.frames.is_full() {
+            // Do not clone a 4K frame just to discover the one-slot queue is full: that copy was
+            // paid on every skipped frame while the encoder was busy.
+            self.stats.frames_skipped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if self.frames.try_send(frame.clone()).is_err() {
             self.stats.frames_skipped.fetch_add(1, Ordering::Relaxed);
         }
     }
