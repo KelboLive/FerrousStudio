@@ -79,7 +79,7 @@ jobs:
 
       - name: Release
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           name: Ferrous Studio ${{ env.APP_VERSION }}
           body_path: docs/RELEASE_NOTES.md
