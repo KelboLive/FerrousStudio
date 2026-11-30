@@ -23,6 +23,15 @@ Newest first. Each entry lists what changed for users; the detail and test evide
 - The Link end-to-end tests run one at a time in CI; the suite went from about 11 minutes (one test
   took 8) to under a minute.
 
+### Performance
+- **Ferrous Link** no longer clones a full frame when its one-slot encoder queue is full (about
+  33 MB per skipped 4K frame), and the receiver hands the decrypted frame to the decoder without
+  copying it again. Discovery and receiver bookkeeping are capped or pruned.
+- The **Performance Monitor** forgets sources that have been removed instead of keeping their
+  histories and smoothing values for the rest of the session.
+- Added [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) with the measured costs, the remaining
+  candidates and the profiling procedure.
+
 ## v1.0.2
 
 ### Added
