@@ -24,6 +24,18 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
+      - name: Lint workflows
+        shell: pwsh
+        run: |
+          $zip = "actionlint.zip"
+          Invoke-WebRequest "https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_windows_amd64.zip" -OutFile $zip
+          $actual = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          if ($actual -ne "6e7241b51e6817ea6a047693d8e6fed13b31819c9a0dd6c5a726e1592d22f6e9") {
+            throw "actionlint checksum mismatch: got $actual"
+          }
+          Expand-Archive $zip -DestinationPath actionlint-bin -Force
+          & .\actionlint-bin\actionlint.exe
+
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: ${{ env.RUST_VERSION }}
