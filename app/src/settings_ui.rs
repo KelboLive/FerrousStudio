@@ -588,13 +588,27 @@ impl SettingsWindow {
                         crate::widgets::row_label(ui, "Codec");
                         ui.horizontal(|ui| {
                             let is = |c: &LinkCodec, k: u8| matches!((c, k), (LinkCodec::Jpeg { .. }, 0) | (LinkCodec::Lossless, 1) | (LinkCodec::Hardware { .. }, 2));
-                            if ui.selectable_label(is(&l.codec, 0), "JPEG (lowest latency)").clicked() && !is(&l.codec, 0) {
+                            if ui
+                                .selectable_label(is(&l.codec, 0), "JPEG (lowest latency)")
+                                .on_hover_text("Encodes JPEG on the CPU (all cores but one): lowest latency, but it competes with a game. Hardware moves this work to the GPU.")
+                                .clicked()
+                                && !is(&l.codec, 0)
+                            {
                                 l.codec = LinkCodec::Jpeg { quality: 92, full_chroma: false };
                             }
-                            if ui.selectable_label(is(&l.codec, 1), "Lossless + alpha").clicked() {
+                            if ui
+                                .selectable_label(is(&l.codec, 1), "Lossless + alpha")
+                                .on_hover_text("Encodes losslessly on the CPU: exact pixels and alpha, at a higher bandwidth.")
+                                .clicked()
+                            {
                                 l.codec = LinkCodec::Lossless;
                             }
-                            if ui.selectable_label(is(&l.codec, 2), "Hardware (lowest bandwidth)").clicked() && !is(&l.codec, 2) {
+                            if ui
+                                .selectable_label(is(&l.codec, 2), "Hardware (lowest bandwidth)")
+                                .on_hover_text("Encodes on the GPU with NVENC/AMF/QSV: lowest CPU use and bandwidth. The picture is H.264/HEVC, not JPEG, with slightly different latency.")
+                                .clicked()
+                                && !is(&l.codec, 2)
+                            {
                                 l.codec = LinkCodec::Hardware { encoder: hw.first().cloned().unwrap_or("libx264".into()), bitrate_kbps: 20_000, preset: 6 };
                             }
                         });
