@@ -1,8 +1,8 @@
 ; Ferrous Studio installer (Inno Setup 6). Built by .github/workflows/windows.yml from the files it
-; gathers in dist\: run  ISCC /DAppVersion=1.0.0 installer\FerrousStudio.iss  from the repo root.
+; gathers in dist\: run  ISCC /DAppVersion=1.0.1 installer\FerrousStudio.iss  from the repo root.
 
 #ifndef AppVersion
-  #define AppVersion "1.0.0"
+  #define AppVersion "1.0.1"
 #endif
 #define AppName "Ferrous Studio"
 #define AppExe "Ferrous Studio.exe"
@@ -52,7 +52,8 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopico
 [Run]
 ; WebView2 (browser sources and docks): Windows 11 has it; install it where it's missing.
 Filename: "{tmp}\MicrosoftEdgeWebview2Setup.exe"; Parameters: "/silent /install"; StatusMsg: "Installing Microsoft Edge WebView2…"; Check: NeedsWebView2; Flags: waituntilterminated
-Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""{#AppName}"" dir=in action=allow program=""{app}\{#AppExe}"" enable=yes"; Flags: runhidden; Tasks: firewall
+; Remove the old rule first: an upgrade would otherwise add a second, third, … rule each time.
+Filename: "{cmd}"; Parameters: "/c netsh advfirewall firewall delete rule name=""{#AppName}"" >nul 2>&1 & netsh advfirewall firewall add rule name=""{#AppName}"" dir=in action=allow program=""{app}\{#AppExe}"" enable=yes"; Flags: runhidden; Tasks: firewall
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
