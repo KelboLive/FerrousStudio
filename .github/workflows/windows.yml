@@ -85,6 +85,9 @@ jobs:
           # The ci-test profile writes target/ci-test; without a distinct key the old dev target
           # would occupy the key and the profile's artifacts could never be saved.
           key: ci-test
+          # Workspace crates change often, but unchanged ones should not recompile; Cargo's
+          # fingerprints still reject stale artifacts.
+          cache-workspace-crates: true
 
       - uses: ./.github/actions/ffmpeg
         with:
@@ -141,6 +144,8 @@ jobs:
           # Only main writes caches. Pull requests and tags restore them; this repo is close to
           # GitHub's 10 GB cache limit, and one-off keys would evict the set the next build needs.
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          # Reuse unchanged workspace crates; the release build was recompiling all of them.
+          cache-workspace-crates: true
 
       - uses: ./.github/actions/ffmpeg
         with:
