@@ -42,6 +42,20 @@ checksum on every run and fails the build on a mismatch.
 `RUST_VERSION` pins the Rust toolchain used by CI. Bump it together with a clippy/fmt pass so new
 lints do not turn the `checks` job red unexpectedly.
 
+## Known unpinned inputs
+
+Two things are fetched at build time without a pinned hash, because Microsoft and Inno Setup only
+publish moving artifacts:
+
+- **WebView2 bootstrapper** (`dist-redist/MicrosoftEdgeWebview2Setup.exe`) from
+  `go.microsoft.com/fwlink/p/?LinkId=2124703`. It is only run by the installer where WebView2 is
+  missing. If a fixed version is ever needed, host the bootstrapper ourselves and pin its hash.
+- **Inno Setup** from Chocolatey when the runner image lacks it. The produced installer is covered
+  by the release `SHA256SUMS` and the provenance attestation, so a compromised build host is still
+  detectable after the fact.
+
+Everything else in the build — Rust, FFmpeg, every GitHub Action — is pinned.
+
 ## What each job does
 
 | Job | Purpose |
