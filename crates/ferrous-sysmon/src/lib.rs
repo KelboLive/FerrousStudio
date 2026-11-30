@@ -68,7 +68,7 @@ fn plain_path(path: std::path::PathBuf) -> std::path::PathBuf {
 
 fn disk_free(disks: &Disks, path: &Path) -> Option<u64> {
     let path = plain_path(path.canonicalize().unwrap_or_else(|_| path.to_path_buf()));
-    disks.list().iter().filter(|d| path.starts_with(d.mount_point())).max_by_key(|d| d.mount_point().as_os_str().len()).map(|d| d.available_space())
+    disks.iter().filter(|d| path.starts_with(d.mount_point())).max_by_key(|d| d.mount_point().as_os_str().len()).map(|d| d.available_space())
 }
 
 impl SystemMonitor {
@@ -81,8 +81,13 @@ impl SystemMonitor {
         let thread = std::thread::Builder::new()
             .name("sysmon".into())
             .spawn(move || {
-                let mut sys = System::new();
-                let mut disks = Disks::new_with_refreshed_list();
+                // sysinfo 0.40 made the constructors fallible; without a system sampler there is
+                // nothing to report, and without disks the free-space figure stays unknown.
+                let Ok(mut sys) = System::new() else {
+                    log::warn!("sysmon: could not create the system sampler");
+                    return;
+                };
+                let mut disks = Disks::new_with_refreshed_list().ok();
                 let own_pid = sysinfo::get_current_pid().ok();
                 // Opening NVIDIA's and Windows' GPU counters while the renderer is creating its own GPU
                 // device has crashed the driver on some machines, so wait until start-up is over.
@@ -130,10 +135,12 @@ impl SystemMonitor {
                         snap.vram_used = Some(g.vram_total);
                     }
                     if tick.is_multiple_of(5) {
-                        disks.refresh(true);
+                        if let Some(d) = disks.as_mut() {
+                            d.refresh(true);
+                        }
                     }
                     if let Some(p) = d2.lock().as_ref() {
-                        snap.disk_free = disk_free(&disks, p);
+                        snap.disk_free = disks.as_ref().and_then(|d| disk_free(d, p));
                     }
                     *s2.lock() = snap;
                     tick += 1;

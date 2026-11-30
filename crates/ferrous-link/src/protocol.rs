@@ -62,7 +62,7 @@ pub struct Cipher {
 
 impl Cipher {
     pub fn new(key: Option<[u8; 32]>, direction: u8) -> Self {
-        Self { aead: key.map(|k| ChaCha20Poly1305::new(Key::from_slice(&k))), direction, counter: 0 }
+        Self { aead: key.map(|k| ChaCha20Poly1305::new(&Key::from(k))), direction, counter: 0 }
     }
 
     fn nonce(&mut self) -> [u8; 12] {
@@ -76,7 +76,7 @@ impl Cipher {
     pub fn seal(&mut self, body: Vec<u8>) -> anyhow::Result<Vec<u8>> {
         let n = self.nonce();
         match &self.aead {
-            Some(a) => a.encrypt(Nonce::from_slice(&n), body.as_slice()).map_err(|_| anyhow::anyhow!("encrypt failed")),
+            Some(a) => a.encrypt(&Nonce::from(n), body.as_slice()).map_err(|_| anyhow::anyhow!("encrypt failed")),
             None => Ok(body),
         }
     }
@@ -84,7 +84,7 @@ impl Cipher {
     pub fn open(&mut self, body: Vec<u8>) -> anyhow::Result<Vec<u8>> {
         let n = self.nonce();
         match &self.aead {
-            Some(a) => a.decrypt(Nonce::from_slice(&n), body.as_slice()).map_err(|_| anyhow::anyhow!("wrong PIN or corrupted data")),
+            Some(a) => a.decrypt(&Nonce::from(n), body.as_slice()).map_err(|_| anyhow::anyhow!("wrong PIN or corrupted data")),
             None => Ok(body),
         }
     }
