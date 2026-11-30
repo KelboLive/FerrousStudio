@@ -1,7 +1,7 @@
 //! The View → Docks menu, the Stats dock and the Performance Monitor dock.
 //! The layout itself (drag, snap, float, persist) lives in `layout.rs`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 
@@ -192,6 +192,16 @@ impl Smooth {
         }
         *v += (target - *v) * 0.15;
         *v
+    }
+
+    /// Forgets the smoothing values of source ids that no longer exist (`s12`, `c12`, `g12`).
+    pub fn prune_sources(&mut self, ids: &HashSet<u64>) {
+        self.0.retain(|key, _| {
+            let Some(rest) = key.strip_prefix('s').or_else(|| key.strip_prefix('c')).or_else(|| key.strip_prefix('g')) else {
+                return true;
+            };
+            rest.parse::<u64>().map_or(true, |id| ids.contains(&id))
+        });
     }
 }
 
@@ -564,7 +574,24 @@ pub struct PerfState {
     total_cpu: History,
     total_gpu: History,
     last_sample: Option<Instant>,
+    /// When the per-source histories were last pruned of removed sources.
+    last_prune: Option<Instant>,
     sort_by_cost: bool,
+}
+
+impl PerfState {
+    /// Forgets the histories of sources that no longer exist, so a long session that adds and
+    /// removes sources does not keep every old one forever. Checked a few times a minute.
+    pub fn prune(&mut self, scenes: &[ferrous_core::Scene]) -> Option<HashSet<u64>> {
+        if self.last_prune.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) {
+            return None;
+        }
+        self.last_prune = Some(Instant::now());
+        let ids: HashSet<u64> = scenes.iter().flat_map(|s| &s.items).map(|i| i.id).collect();
+        self.cpu.retain(|id, _| ids.contains(id));
+        self.gpu.retain(|id, _| ids.contains(id));
+        Some(ids)
+    }
 }
 
 pub struct PerfRow {
@@ -806,4 +833,24 @@ fn perf_cards(ui: &mut egui::Ui, st: &PerfState, order: &[&PerfRow], outputs: &[
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smooth_forgets_removed_sources_but_keeps_other_keys() {
+        let mut smooth = Smooth::default();
+        smooth.get("s1", 1.0);
+        smooth.get("c2", 2.0);
+        smooth.get("g3", 3.0);
+        smooth.get("perf_own", 4.0);
+        smooth.get("desktop", 5.0);
+        let live = [1u64, 2].into_iter().collect();
+        smooth.prune_sources(&live);
+        assert!(smooth.0.contains_key("s1") && smooth.0.contains_key("c2"));
+        assert!(!smooth.0.contains_key("g3"));
+        assert!(smooth.0.contains_key("perf_own") && smooth.0.contains_key("desktop"));
+    }
 }

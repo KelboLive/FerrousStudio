@@ -43,6 +43,9 @@ impl FerrousApp {
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
             }
             Dock::Performance => {
+                if let Some(ids) = self.perf_state.prune(&self.scenes.scenes) {
+                    self.smooth.prune_sources(&ids);
+                }
                 let perf = self.engine.perf();
                 let only_current = self.settings.ui.perf_current_scene_only;
                 let program = self.scenes.current;
