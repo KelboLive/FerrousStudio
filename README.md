@@ -4,6 +4,11 @@
 
 # Ferrous Studio
 
+[![CI](https://github.com/KelboLive/FerrousStudio/actions/workflows/windows.yml/badge.svg?branch=main)](https://github.com/KelboLive/FerrousStudio/actions/workflows/windows.yml)
+[![Latest release](https://img.shields.io/github/v/release/KelboLive/FerrousStudio?label=release)](https://github.com/KelboLive/FerrousStudio/releases/latest)
+[![License: GPL-2.0-or-later](https://img.shields.io/badge/license-GPL--2.0--or--later-blue)](LICENSE)
+![Windows 10 and 11](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D4)
+
 ![Ferrous Studio](docs/screenshot.png)
 
 **[Download Ferrous Studio 1.0.1 for Windows](https://github.com/KelboLive/FerrousStudio/releases/latest)**: one installer with everything included (FFmpeg, virtual camera, OBS plugin host).
