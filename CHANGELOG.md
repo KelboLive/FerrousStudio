@@ -3,7 +3,19 @@
 Newest first. Each entry lists what changed for users; the detail and test evidence live in
 [`docs/PROGRESS.md`](docs/PROGRESS.md).
 
-## v1.0.0 — Ferrous Studio
+## Unreleased
+
+### Fixed
+- **Free disk space in the Performance Monitor**: on Windows the watched path resolved to a
+  `\\?\C:\...` verbatim form that never matched a drive, so the figure was always missing.
+
+### Build and release
+- CI pins Rust, FFmpeg and every GitHub Action; FFmpeg is cached and checksum-verified, and each
+  release publishes `SHA256SUMS` and build provenance.
+- The pipeline runs `cargo fmt --check`, `clippy -D warnings`, `cargo deny` and nextest (one
+  process per test); the workspace is formatted with rustfmt.
+
+## v1.0.0 - Ferrous Studio
 
 The first release under the new name, with an installer. Highlights since v0.4:
 
