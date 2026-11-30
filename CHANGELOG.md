@@ -12,9 +12,8 @@ Newest first. Each entry lists what changed for users; the detail and test evide
   handshake, frame and discovery bytes are covered by non-panicking tests. The receiver also stops cleanly when the Link is removed or the app closes (a
   blocked read could previously keep it alive).
 - **Ferrous Link protocol v4**: the PIN handshake is now **SPAKE2** (the ristretto255 suite of
-  `pakery-spake2`). It removes the
-  offline PIN-guessing weakness and gives forward secrecy. Both PCs must run the same build; a 1.0.2
-  peer gets the existing "different version" message.
+  `pakery-spake2`). It removes the offline PIN-guessing weakness and gives forward secrecy. Both PCs
+  must run the same build; a 1.0.2 peer gets the existing "different version" message.
 - The Pairing PIN field warns about short PINs and can generate a random 12-character one.
 - New [`docs/LINK_THREAT_MODEL.md`](docs/LINK_THREAT_MODEL.md) and
   [`docs/LINK_PROTOCOL_V4.md`](docs/LINK_PROTOCOL_V4.md).
