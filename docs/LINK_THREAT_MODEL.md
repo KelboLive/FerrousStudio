@@ -134,8 +134,9 @@ itself, but the PIN still does the authentication.
 
 ## Recommended next steps
 
-1. Replace the PIN/SHA-256 handshake with a PAKE (SPAKE2 or OPAQUE) and bump the protocol version;
-   keep ChaCha20-Poly1305 for the record layer.
+1. Replace the PIN/SHA-256 handshake with a PAKE (SPAKE2 or CPace) and bump the protocol version;
+   keep ChaCha20-Poly1305 for the record layer. The design is in
+   [`LINK_PROTOCOL_V4.md`](LINK_PROTOCOL_V4.md).
 2. If a PAKE is too large a change, switch to Argon2id with a memory cost that makes 10,000 guesses
    expensive, and require a minimum of 8 characters (ideally a generated code).
 3. Bind the whole `Hello` transcript (names, size, codec, version) into the key derivation or the
