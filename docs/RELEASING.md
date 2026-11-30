@@ -5,13 +5,13 @@ A tag publishes the result as a GitHub release.
 
 ## Cutting a release
 
-1. Bump `version` in the root `Cargo.toml` (it is inherited by every crate) and add the matching
-   section to `CHANGELOG.md`.
-2. Update `docs/RELEASE_NOTES.md`: it becomes the text of the GitHub release.
-3. Commit (`git commit -am "release: vX.Y.Z"`), then tag the commit and push both:
+1. `python tools/release.py prepare X.Y.Z` — bumps the workspace version, turns `## Unreleased`
+   into `## vX.Y.Z`, and updates the notes header and installer names.
+2. Review and finish the wording of `docs/RELEASE_NOTES.md`: it becomes the GitHub release body.
+3. Commit the release, then tag and push:
    ```
-   git tag -a vX.Y.Z -m "Ferrous Studio X.Y.Z"
-   git push origin main vX.Y.Z
+   git commit -am "release: vX.Y.Z"
+   python tools/release.py tag X.Y.Z --push
    ```
 4. The tag run executes `checks`, `test` and `build`; the `release` job then downloads the packaged
    artifact and publishes `FerrousStudio-X.Y.Z-Setup.exe`, `FerrousStudio-X.Y.Z-portable-win64.zip`
@@ -19,9 +19,9 @@ A tag publishes the result as a GitHub release.
 5. Verify the release: download the assets, run `sha256sum -c SHA256SUMS`, and
    `gh attestation verify FerrousStudio-X.Y.Z-Setup.exe --repo KelboLive/FerrousStudio`.
 6. Publish the winget version: copy `winget/manifests/k/KelboLive/FerrousStudio/<previous>` to
-   `<version>`, set the version, installer URL, release-notes URL and the Setup.exe SHA-256 from
-   `SHA256SUMS`, run `winget validate --manifest <dir>`, then submit one PR to
-   `microsoft/winget-pkgs` (see `winget/README.md`).
+   `<version>`, run `python tools/release.py winget X.Y.Z` (it fills the installer URL and the
+   Setup.exe SHA-256 from the published `SHA256SUMS`), then `winget validate --manifest <dir>` and
+   submit one PR to `microsoft/winget-pkgs` (see `winget/README.md`).
 
 The Release step is deliberately tag-only (`startsWith(github.ref, 'refs/tags/v')`), so a branch
 push never publishes.
@@ -68,3 +68,7 @@ Everything else in the build — Rust, FFmpeg, every GitHub Action — is pinned
 | `test` | `cargo nextest run --workspace --no-fail-fast` (debug, one process per test) and doctests |
 | `build` | release binaries, portable zip, Inno Setup installer, `SHA256SUMS`, provenance attestation |
 | `release` | tag only: downloads the artifact and publishes the GitHub release |
+## Advisories
+
+`.github/workflows/advisories.yml` runs `cargo deny check advisories` every Monday (and on demand),
+so new RustSec advisories are noticed between pushes.
