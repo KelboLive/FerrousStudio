@@ -1,14 +1,16 @@
 # Contributing
 
 Ferrous Studio is a Windows recording and streaming studio written in Rust. The crate layout and
-the data path are described in the [README](README.md#architecture); what has and hasn't run on
-real hardware is in [`docs/HARDWARE.md`](docs/HARDWARE.md).
+the data path are described in the [README](README.md#architecture); the runtime view (ownership,
+threads, where to add a source/filter/encoder) is in
+[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), and what has and hasn't run on real hardware is in
+[`docs/HARDWARE.md`](docs/HARDWARE.md).
 
 ## Setup
 
 - Windows 10 1809+ (64-bit), the Visual Studio "Desktop development with C++" workload, and the
   Windows SDK.
-- Rust **1.100.0** (the version CI pins). `rustup toolchain install 1.100.0`.
+- Rust **1.100.0**, pinned by `rust-toolchain.toml`; rustup installs it on the first cargo command.
 - FFmpeg on `PATH` or set in Settings → Advanced. The BtbN GPL build the releases use is pinned in
   `.github/workflows/windows.yml`.
 - `cargo install cargo-nextest --locked` and `cargo install cargo-deny --locked` for the same
