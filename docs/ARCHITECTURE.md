@@ -67,7 +67,8 @@ Some crates are split by responsibility; these are the files to look in first:
 | `crates/ferrous-render/src/gpu/nv12.rs` | the RGB→NV12 conversion pass |
 | `crates/ferrous-render/src/gpu/tests.rs` | the GPU-vs-CPU tests |
 | `app/src/app.rs` | `FerrousApp`: state, `new()`, the `eframe::App` impl and `Drop` |
-| `app/src/app/*.rs` | the panel and behaviour modules: properties, controls, sources, mixer, preview, chrome, dock viewer/dispatch, actions, start, history, overlays, preflight, editing, commands, source actions, window GPU |
+| `app/src/app/*.rs` | the panel and behaviour modules: properties, controls, sources, mixer, preview, chrome, dock viewer/dispatch, actions, start, history, overlays, preflight, editing, commands, source actions, window GPU, diagnostics |
+| `app/src/update.rs` | the once-a-launch GitHub release check and its toast |
 | `app/src/transitions_ui.rs` | the transition editor and luma-wipe thumbnails |
 | `app/src/widgets.rs` | shared small widgets (mixer buttons, pills, fit-to-screen) |
 

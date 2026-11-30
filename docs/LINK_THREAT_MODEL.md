@@ -62,12 +62,12 @@ network (some VPNs) extends the same risks.
 | L-3 | **High** | If the OS random generator failed, the salt became all zeroes and every connection reused a key and nonce sequence. | **Fixed**: salt generation fails closed. |
 | L-4 | **Medium** | A stranger could make a handshake allocate up to 64 MB before authenticating. | **Fixed**: handshake messages are capped at 64 KB. No per-IP rate limit yet. |
 | L-5 | **Medium** | Discovery is unauthenticated: a beacon can claim any name, port and size, and reveal metadata. | Open; documented; the PIN still protects content once connected. |
-| L-6 | **Medium** | No rate limiting on handshakes: an attacker can repeatedly connect and disconnect. | Open; at most 8 handshakes run at once, but new ones are accepted immediately. |
+| L-6 | **Medium** | No rate limiting on handshakes: an attacker can repeatedly connect and disconnect. | **Fixed**: a source IP gets 12 attempts per 10 s, on top of the 8 concurrent handshake cap. |
 | L-7 | **Medium** | The PIN field accepted one character; a weak PIN is easy to guess. | Mitigated: shorter than 8 characters is flagged, and **Generate** creates a 12-character code. |
 | L-8 | Low | A captured session can be decrypted later if the PIN is learned: no forward secrecy beyond the per-connection salt. | Accepted; document it. |
 | L-9 | Low | Anyone who knows the PIN can impersonate the sender; there is no identity beyond the shared PIN. | Accepted for a two-PC LAN tool. |
 | L-10 | Low | Discovery and the `Hello` metadata are not authenticated; an attacker can change the announced name or size before the handshake. | Accepted; size and frame rate are validated, and the picture is authenticated once connected. |
-| L-11 | Low | The discovery `last_known` map grows with every new name and is never pruned. | Open; cap it. |
+| L-11 | Low | The discovery `last_known` map grows with every new name and is never pruned. | **Fixed**: capped at 128 names; the live-sender map at 64. |
 
 ### L-1: offline PIN guessing
 
@@ -101,11 +101,11 @@ not started.
 
 ### L-4 and L-6: denial of service
 
-The TCP listener accepts at most 8 concurrent handshakes, but a stranger can still make the sender
-allocate a handshake buffer, parse JSON and spawn a thread, then disconnect. The handshake read is
-now limited to 64 KB and each handshake has a 5-second read/write timeout. A per-IP failure delay and
-a token bucket are still recommended. The discovery map should also be capped so a beacon flood
-cannot grow memory without bound.
+The TCP listener accepts at most 8 concurrent handshakes, and one source IP may start 12
+handshakes in a 10-second window. The handshake read is limited to 64 KB and each handshake has a
+5-second read/write timeout. A progressive delay for repeated failures and a token bucket are still
+reasonable hardening. The discovery maps are capped so a beacon flood cannot grow memory without
+bound.
 
 ### L-5: discovery spoofing
 
@@ -140,17 +140,21 @@ itself, but the PIN still does the authentication.
    expensive, and require a minimum of 8 characters (ideally a generated code).
 3. Bind the whole `Hello` transcript (names, size, codec, version) into the key derivation or the
    AEAD associated data, so the plaintext metadata cannot be changed without detection.
-4. Add a per-IP failure delay and a token bucket to the handshake accept loop, and cap the discovery
-   maps.
-5. Cap the `last_known` and `seen` maps, and ignore beacons with implausible names, sizes or ports.
-6. Fuzz the `Hello` JSON parser, the length-prefixed reader and the codec header parser. The codec
-   already has hostile-input tests; extend them to the handshake.
+4. Add a progressive delay or token bucket for repeated failed handshakes (a per-IP attempt cap is
+   already in place).
+5. Keep the discovery maps capped when adding fields; ignore beacons with implausible names, sizes or
+   ports.
+6. The `Hello`/length/codec/discovery parsers now have bounded random-input tests; run a real fuzzer
+   (cargo-fuzz) periodically for deeper coverage.
 
 ## Verification
 
 - Unit tests in `crates/ferrous-link/src/protocol.rs` cover the bounded handshake read and the
   non-zero random salt.
+- Bounded random-input tests feed malformed bytes to the length reader, the `Hello` JSON parser, the
+  AEAD open path, the codec header parser and the discovery beacon parser; none may panic.
 - Unit tests in `crates/ferrous-link/src/receiver.rs` cover the PIN/encryption matrix.
+- `crates/ferrous-link/src/sender.rs` tests the per-IP handshake limiter and its window reset.
 - `crates/ferrous-link/tests/link_e2e.rs` covers a wrong PIN, a missing PIN, and (new) a
   PIN-protected receiver refusing an unencrypted sender.
 - Manual checks: wrong PIN on both ends, one end without a PIN, discovery on a busy LAN, and a
