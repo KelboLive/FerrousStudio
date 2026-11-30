@@ -220,9 +220,19 @@ impl SettingsWindow {
             }
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
-                for tab in [Tab::General, Tab::Stream, Tab::Recording, Tab::Video, Tab::Audio, Tab::Hotkeys, Tab::Link, Tab::Advanced] {
+                for tab in [Tab::General, Tab::Stream, Tab::Recording, Tab::Video, Tab::Audio] {
                     ui.selectable_value(&mut self.tab, tab, tab_name(tab));
                 }
+                let more_active = matches!(self.tab, Tab::Hotkeys | Tab::Link | Tab::Advanced);
+                let more_label = if more_active { format!("{}  ▾", tab_name(self.tab)) } else { "More  ▾".to_string() };
+                ui.menu_button(more_label, |ui| {
+                    for tab in [Tab::Hotkeys, Tab::Link, Tab::Advanced] {
+                        if ui.selectable_label(self.tab == tab, tab_name(tab)).clicked() {
+                            self.tab = tab;
+                            ui.close();
+                        }
+                    }
+                });
             });
             ui.separator();
             egui::ScrollArea::vertical().max_height(440.0).show(ui, |ui| match self.tab {

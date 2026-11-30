@@ -7,28 +7,34 @@ impl FerrousApp {
         }
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            // Fit the dock instead of scrolling: what everything needs at full size, against the room
-            // there is. Short on room, buttons get shorter and Settings/Recordings move up beside the
-            // title (where they can't be pushed out of view).
+            // Two primary buttons, Settings/Recordings, then one collapsed "More" row for replay,
+            // the virtual camera and studio mode. The dock no longer has to fit seven rows, so the
+            // buttons keep their size on small windows.
             let gap = ui.spacing().item_spacing.y;
-            let replay_rows = if ui.available_width() >= 300.0 { 1.0 } else { 2.0 };
-            let full = 2.0 * 38.0 + (replay_rows + 3.0) * 28.0 + (replay_rows + 6.0) * gap + 12.0;
+            let full = 2.0 * 40.0 + 28.0 + 20.0 + 22.0 + 5.0 * gap + 12.0;
             self.controls_compact = ui.available_height() < full;
-            let (action_h, row_h) = if self.controls_compact { (30.0, 24.0) } else { (38.0, 28.0) };
-            if self.controls_compact {
-                ui.horizontal(|ui| {
-                    widgets::dock_title(ui, "Controls");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("📁").on_hover_text("Recordings: open the folder").clicked() {
-                            open_folder(&self.settings.record.folder);
-                        }
-                        if ui.small_button("⚙").on_hover_text("Settings").clicked() {
-                            self.settings_win.open_with(&self.settings, &self.scenes);
-                        }
-                    });
-                });
-            } else {
+            let action_h = if self.controls_compact { 32.0 } else { 40.0 };
+            ui.horizontal(|ui| {
                 widgets::dock_title(ui, "Controls");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("📁").on_hover_text("Recordings: open the folder").clicked() {
+                        open_folder(&self.settings.record.folder);
+                    }
+                    if ui.small_button("⚙").on_hover_text("Settings").clicked() {
+                        self.settings_win.open_with(&self.settings, &self.scenes);
+                    }
+                });
+            });
+            let recording = self.engine.is_recording();
+            let label = if self.is_starting(StartKind::Record) {
+                "Starting…"
+            } else if recording {
+                "Stop Recording"
+            } else {
+                "Start Recording"
+            };
+            if widgets::action_button_h(ui, label, recording, action_h).clicked() {
+                self.request_start(crate::preflight::Kind::Record);
             }
             let streaming = self.engine.is_streaming();
             let label = if self.is_starting(StartKind::Stream) {
@@ -41,31 +47,28 @@ impl FerrousApp {
             if widgets::action_button_h(ui, label, streaming, action_h).clicked() {
                 self.request_start(crate::preflight::Kind::Stream);
             }
-            let recording = self.engine.is_recording();
-            let label = if self.is_starting(StartKind::Record) {
-                "Starting…"
-            } else if recording {
-                "Stop Recording"
-            } else {
-                "Start Recording"
-            };
-            if widgets::action_button_h(ui, label, recording, action_h).clicked() {
-                self.request_start(crate::preflight::Kind::Record);
+            self.settings_and_recordings(ui);
+            // Keep the secondary controls visible whenever one of them is running, so Stop is never
+            // hidden behind a collapsed row.
+            let secondary_active = self.engine.is_replay_active() || self.engine.virtual_camera_status().is_some() || self.studio_mode;
+            let mut more = egui::CollapsingHeader::new(RichText::new("More").small().color(theme::muted())).id_salt("controls_more");
+            if secondary_active {
+                more = more.open(Some(true));
             }
-            self.replay_and_vcam(ui);
-            let label = if self.studio_mode { "Exit Studio Mode" } else { "Studio Mode" };
-            if ui
-                .add_sized([ui.available_width(), row_h], egui::Button::selectable(self.studio_mode, label))
-                .on_hover_text("Edit the next scene privately in a second preview, then push it live with Transition.")
-                .clicked()
-            {
-                self.studio_mode = !self.studio_mode;
-                self.studio_scene = self.scenes.current;
-                self.selected = None;
-            }
-            if !self.controls_compact {
-                self.settings_and_recordings(ui);
-            }
+            more.show(ui, |ui| {
+                self.replay_and_vcam(ui);
+                let label = if self.studio_mode { "Exit Studio Mode" } else { "Studio Mode" };
+                let row_h = if self.controls_compact { 24.0 } else { 28.0 };
+                if ui
+                    .add_sized([ui.available_width(), row_h], egui::Button::selectable(self.studio_mode, label))
+                    .on_hover_text("Edit the next scene privately in a second preview, then push it live with Transition.")
+                    .clicked()
+                {
+                    self.studio_mode = !self.studio_mode;
+                    self.studio_scene = self.scenes.current;
+                    self.selected = None;
+                }
+            });
         });
     }
 
