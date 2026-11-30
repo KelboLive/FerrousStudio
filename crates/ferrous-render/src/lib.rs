@@ -8,13 +8,16 @@
 pub mod filters;
 pub mod matte;
 mod gpu;
+mod gpufx;
 pub mod transitions;
 
 use ferrous_core::{Transform, VideoFrame};
 use rayon::prelude::*;
 
 pub use ferrous_core::frame::FramePool;
-pub use gpu::GpuCompositor;
+pub use gpu::{share_window_device, GpuCompositor};
+pub use ferrous_nvenc;
+pub use wgpu;
 
 pub struct Composed {
     pub frame: VideoFrame,
@@ -40,15 +43,32 @@ pub struct Renderer {
     pipelined: bool,
     /// Have the GPU also produce the NV12 picture for encoders.
     nv12: bool,
+    /// See [`Renderer::set_bgra`].
+    bgra: bool,
+    /// See [`Renderer::set_nv12_jfif`].
+    nv12_jfif: bool,
+    /// See [`Renderer::set_preview_width`].
+    preview: Option<u32>,
     /// Inputs of the frame in flight on the GPU, so its result can be
     /// memoised under the right key when it arrives.
     in_flight: Option<Inputs>,
 }
 
-type Inputs = Vec<(std::sync::Arc<Vec<u8>>, u32, u32, Transform)>;
+type Inputs = Vec<(std::sync::Arc<Vec<u8>>, u32, u32, Transform, Vec<filters::GpuFilter>)>;
 
 fn inputs_of(layers: &[Layer<'_>]) -> Inputs {
-    layers.iter().map(|l| (l.frame.data.clone(), l.frame.width, l.frame.height, l.transform)).collect()
+    layers.iter().map(|l| (l.frame.identity().clone(), l.frame.width, l.frame.height, l.transform, l.filters.to_vec())).collect()
+}
+
+/// Each filtered layer's frame with its filters run on the CPU (`None` for an unfiltered layer), for
+/// compositors that can't run them as GPU passes.
+fn bake_filters(layers: &[Layer<'_>]) -> Vec<Option<VideoFrame>> {
+    layers.iter().map(|l| (!l.filters.is_empty()).then(|| filters::apply_plan_cpu(l.frame, l.filters))).collect()
+}
+
+/// `layers` drawing the baked frames in place of the originals, with no filters left to run.
+fn baked_layers<'a>(layers: &[Layer<'a>], baked: &'a [Option<VideoFrame>]) -> Vec<Layer<'a>> {
+    layers.iter().zip(baked).map(|(l, b)| Layer { frame: b.as_ref().unwrap_or(l.frame), transform: l.transform, filters: &[] }).collect()
 }
 
 pub enum Backend {
@@ -60,7 +80,7 @@ impl Renderer {
     /// `prefer_gpu = false` forces the CPU path.
     pub fn new(width: u32, height: u32, prefer_gpu: bool) -> (Self, Option<String>) {
         let (backend, err) = Self::backend(width, height, prefer_gpu);
-        (Self { backend, memo: Memo::default(), pool: FramePool::default(), pipelined: false, nv12: false, in_flight: None }, err)
+        (Self { backend, memo: Memo::default(), pool: FramePool::default(), pipelined: false, nv12: false, bgra: true, nv12_jfif: false, preview: None, in_flight: None }, err)
     }
 
     fn backend(width: u32, height: u32, prefer_gpu: bool) -> (Backend, Option<String>) {
@@ -86,6 +106,69 @@ impl Renderer {
         matches!(self.backend, Backend::Gpu(_))
     }
 
+    /// True when frames that live only in a shared GPU texture can be drawn: the GPU compositor on
+    /// the same adapter as the capture. Turns false for good if opening one fails.
+    /// Marks the next composition as the program picture for output frame `pts` (GPU encoders copy it).
+    pub fn set_encode_pts(&mut self, pts: Option<u64>) {
+        if let Backend::Gpu(g) = &mut self.backend {
+            g.set_encode_pts(pts);
+        }
+    }
+
+    /// Starts an in-process hardware encoder fed straight from the canvas texture (see
+    /// [`GpuCompositor::add_encoder`]).
+    pub fn add_gpu_encoder(&mut self, config: ferrous_nvenc::Config, sink: ferrous_nvenc::Sink) -> anyhow::Result<std::sync::Arc<ferrous_nvenc::Stats>> {
+        let r = match &mut self.backend {
+            Backend::Gpu(g) => g.add_encoder(config, sink),
+            Backend::Cpu(_) => anyhow::bail!("the CPU compositor can't feed a GPU encoder"),
+        };
+        // A memoised (static) scene would never be drawn again, so the new encoder would never get
+        // its first picture and FFmpeg would wait for video forever: draw the next frame for real.
+        self.memo.entries.clear();
+        r
+    }
+
+    /// Once per output frame, after the program picture (see [`GpuCompositor::encoders_tick`]).
+    pub fn encoders_tick(&mut self, pts: u64) {
+        if let Backend::Gpu(g) = &mut self.backend {
+            g.encoders_tick(pts);
+        }
+    }
+
+    pub fn gpu_encoder_count(&self) -> usize {
+        match &self.backend {
+            Backend::Gpu(g) => g.encoder_count(),
+            Backend::Cpu(_) => 0,
+        }
+    }
+
+    /// The adapter the GPU compositor draws on (a LUID), for things that must share textures with it.
+    pub fn adapter_luid(&self) -> Option<i64> {
+        match &self.backend {
+            Backend::Gpu(g) => g.adapter_luid(),
+            Backend::Cpu(_) => None,
+        }
+    }
+
+    pub fn takes_gpu_frames(&self) -> bool {
+        matches!(&self.backend, Backend::Gpu(g) if g.shared_ok())
+    }
+
+    /// Opens a shared GPU frame ahead of drawing it. False means: use the source's CPU frame instead.
+    pub fn accepts_gpu_frame(&mut self, frame: &VideoFrame) -> bool {
+        match &mut self.backend {
+            // NV12 planes the GPU compositor always takes; a shared texture only on the same adapter.
+            Backend::Gpu(g) => g.accepts_shared(frame),
+            Backend::Cpu(_) => !frame.is_gpu_only(),
+        }
+    }
+
+    /// True for the GPU compositor, which draws pictures that arrive as NV12 (see
+    /// [`ferrous_core::VideoFrame::src_nv12`]) by converting them on the GPU.
+    pub fn takes_nv12_frames(&self) -> bool {
+        matches!(&self.backend, Backend::Gpu(_))
+    }
+
     /// Reads GPU results a frame late, so the CPU never waits on the GPU.
     /// For one steady stream of compositions only (the program output): any
     /// other composition in between would be mistaken for it, so callers
@@ -99,23 +182,76 @@ impl Renderer {
         self.nv12 = on;
     }
 
+    /// Whether the GPU path copies the picture back as BGRA (default on). Turn it off for frames
+    /// where nothing on the CPU looks at the picture (no preview due, no virtual camera, outputs on
+    /// NV12 or the GPU encoders): the returned frame then has empty `data`. No effect on the CPU path.
+    pub fn set_bgra(&mut self, on: bool) {
+        self.bgra = on;
+    }
+
+    /// Make the GPU's NV12 in JPEG's YCbCr (BT.601 full range) for the JPEG Link, instead of video's
+    /// (BT.709 limited); frames say which in `nv12_jfif`. No effect on the CPU path.
+    pub fn set_nv12_jfif(&mut self, on: bool) {
+        self.nv12_jfif = on;
+    }
+
+    /// GPU path: with the next compositions, also draw an RGBA copy at most `width` wide for the UI
+    /// preview and read back only that (see [`Renderer::take_preview`]). `None` stops it.
+    pub fn set_preview_width(&mut self, width: Option<u32>) {
+        self.preview = width;
+    }
+
+    /// On the window's own device (see [`share_window_device`]): the texture the last composition drew
+    /// the preview into, and its generation (a new one for each new size).
+    pub fn window_preview(&self) -> Option<(wgpu::Texture, u64)> {
+        match &self.backend {
+            Backend::Gpu(g) => g.window_preview(),
+            Backend::Cpu(_) => None,
+        }
+    }
+
+    /// Whether the compositor draws on the window's own device.
+    pub fn on_window_device(&self) -> bool {
+        matches!(&self.backend, Backend::Gpu(g) if g.on_window_device())
+    }
+
+    /// The GPU-made preview of the frame last returned, if one was drawn: (width, height, RGBA).
+    pub fn take_preview(&mut self) -> Option<(u32, u32, Vec<u8>)> {
+        match &mut self.backend {
+            Backend::Gpu(g) => g.take_preview(),
+            Backend::Cpu(_) => None,
+        }
+    }
+
     /// Composes and reports per-layer cost: measured CPU milliseconds on the
     /// CPU path; on the GPU path, the pass's measured GPU time split across
     /// layers by covered area (an estimate, flagged as such). A memo hit
     /// reports zero cost, because nothing was drawn.
     pub fn compose_timed(&mut self, layers: &[Layer<'_>]) -> Composed {
-        if let Some(frame) = self.memo.get(false, layers) {
+        // A memoised frame only counts if it has what this frame needs.
+        let gpu = matches!(self.backend, Backend::Gpu(_));
+        // (A preview from the GPU needs a fresh drawing, or a memoised frame with BGRA to scale.)
+        // A preview drawn on the window's device holds whatever was drawn last, which needn't be the
+        // memoised frame (or its size): draw it fresh then.
+        let window_preview = self.preview.is_some() && self.on_window_device();
+        let (need_bgra, need_nv12) = (self.bgra || !gpu || self.preview.is_some(), self.nv12 && gpu);
+        if let Some(frame) = self.memo.get(false, layers).filter(|_| !window_preview).filter(|f| (!need_bgra || !f.data.is_empty()) && (!need_nv12 || (f.nv12.is_some() && f.nv12_jfif == self.nv12_jfif))) {
             return Composed { frame, cpu_ms: vec![0.0; layers.len()], gpu_ms: Vec::new(), gpu_total_ms: None };
         }
         let out = match &mut self.backend {
             Backend::Cpu(c) => {
-                let (frame, cpu_ms) = c.compose_timed_with(layers, &mut self.pool);
+                let baked = bake_filters(layers);
+                let plain = baked_layers(layers, &baked);
+                let (frame, cpu_ms) = c.compose_timed_with(&plain, &mut self.pool);
                 Composed { frame, cpu_ms, gpu_ms: Vec::new(), gpu_total_ms: None }
             }
             Backend::Gpu(g) => {
                 let t = std::time::Instant::now();
                 let (w, h) = g.size();
-                let (buf, _) = self.pool.take((w * h * 4) as usize);
+                g.set_want_bgra(self.bgra);
+                g.set_nv12_jfif(self.nv12_jfif);
+                g.set_preview_width(self.preview);
+                let (buf, _) = if self.bgra { self.pool.take((w * h * 4) as usize) } else { (Vec::new(), false) };
                 let frame = if self.pipelined {
                     let (frame, is_current) = g.compose_pipelined(layers, buf, self.nv12);
                     // The frame that came back belongs to the inputs it was
@@ -170,7 +306,8 @@ impl Renderer {
         let (w, h) = self.size();
         let mut c = Compositor::new(w, h);
         c.background = [0, 0, 0, 0];
-        let (frame, _) = c.compose_timed_with(layers, &mut self.pool);
+        let baked = bake_filters(layers);
+        let (frame, _) = c.compose_timed_with(&baked_layers(layers, &baked), &mut self.pool);
         self.memo.put(true, layers, &frame);
         if !layers.iter().any(|l| std::sync::Arc::ptr_eq(&l.frame.data, &frame.data)) {
             self.pool.track(&frame);
@@ -190,6 +327,30 @@ impl Renderer {
         match &self.backend {
             Backend::Gpu(g) => g.last_gpu_ms(),
             Backend::Cpu(_) => None,
+        }
+    }
+
+    /// GPU milliseconds of the last composite pass and of the NV12 conversion passes, once each (for the perf log).
+    pub fn take_perf_ms(&mut self) -> (Option<f32>, Option<f32>) {
+        match &mut self.backend {
+            Backend::Gpu(g) => g.take_perf_ms(),
+            Backend::Cpu(_) => (None, None),
+        }
+    }
+
+    /// Milliseconds the last GPU read-back blocked waiting for the GPU (0 on the CPU path).
+    pub fn gpu_wait_ms(&self) -> f32 {
+        match &self.backend {
+            Backend::Gpu(g) => g.last_wait_ms(),
+            Backend::Cpu(_) => 0.0,
+        }
+    }
+
+    /// (GPU waits that gave up in a row, in total); (0, 0) on the CPU path.
+    pub fn gpu_stalls(&self) -> (u32, u64) {
+        match &self.backend {
+            Backend::Gpu(g) => g.stalls(),
+            Backend::Cpu(_) => (0, 0),
         }
     }
 
@@ -223,8 +384,8 @@ impl Memo {
     fn matches(e: &MemoEntry, transparent: bool, layers: &[Layer<'_>]) -> bool {
         e.transparent == transparent
             && e.inputs.len() == layers.len()
-            && e.inputs.iter().zip(layers).all(|((d, w, h, t), l)| {
-                std::sync::Arc::ptr_eq(d, &l.frame.data) && *w == l.frame.width && *h == l.frame.height && *t == l.transform
+            && e.inputs.iter().zip(layers).all(|((d, w, h, t, f), l)| {
+                std::sync::Arc::ptr_eq(d, l.frame.identity()) && *w == l.frame.width && *h == l.frame.height && *t == l.transform && f.as_slice() == l.filters
             })
     }
 
@@ -247,7 +408,7 @@ impl Memo {
         let same_layout = |e: &MemoEntry| {
             e.transparent == transparent
                 && e.inputs.len() == entry.inputs.len()
-                && e.inputs.iter().zip(&entry.inputs).all(|((_, w, h, t), (_, w2, h2, t2))| (w, h, t) == (w2, h2, t2))
+                && e.inputs.iter().zip(&entry.inputs).all(|((_, w, h, t, f), (_, w2, h2, t2, f2))| (w, h, t) == (w2, h2, t2) && f.len() == f2.len())
         };
         if let Some(e) = self.entries.iter_mut().find(|e| same_layout(e)) {
             *e = entry;
@@ -265,6 +426,9 @@ impl Memo {
 pub struct Layer<'a> {
     pub frame: &'a VideoFrame,
     pub transform: Transform,
+    /// Video filters to run on `frame` before it is drawn: on the GPU as passes over the texture, on
+    /// the CPU through the matching CPU filters. Empty for an unfiltered layer.
+    pub filters: &'a [filters::GpuFilter],
 }
 
 pub struct Compositor {
@@ -378,6 +542,8 @@ impl Compositor {
         let sw = f.width as usize;
         let src = f.data.as_slice();
         let opacity = (t.opacity.clamp(0.0, 1.0) * 256.0) as u32;
+        let mode = t.blend;
+        let point = t.scale_filter == ferrous_core::ScaleFilter::Point;
         let identity = (t.scale_x - 1.0).abs() < 1e-6
             && (t.scale_y - 1.0).abs() < 1e-6
             && t.x.fract() == 0.0
@@ -388,12 +554,23 @@ impl Compositor {
         let inv_sy = 1.0 / t.scale_y;
         let cols: Vec<(usize, usize, u32)> = (x0..x1)
             .map(|x| {
-                let sx = ((x as f32 + 0.5 - t.x) * inv_sx - 0.5).clamp(0.0, (src_w - 1) as f32);
+                let mut sx = ((x as f32 + 0.5 - t.x) * inv_sx - 0.5).clamp(0.0, (src_w - 1) as f32);
+                if point {
+                    sx = sx.round();
+                }
                 let i = sx.floor() as usize;
                 let frac = ((sx - i as f32) * 256.0) as u32;
                 (cl as usize + i, cl as usize + (i + 1).min(src_w as usize - 1), frac)
             })
             .collect();
+
+        // Shrunk layers average an n x n grid of bilinear taps over each pixel's footprint (as the GPU
+        // path does), instead of skipping texels.
+        let shrink_n: Option<usize> = {
+            let r = inv_sx.max(inv_sy);
+            let single_tap = matches!(t.scale_filter, ferrous_core::ScaleFilter::Point | ferrous_core::ScaleFilter::Bilinear);
+            (r > 1.25 && !single_tap).then(|| (r.ceil() as usize).min(8))
+        };
 
         canvas
             .par_chunks_exact_mut(cw * 4)
@@ -401,14 +578,17 @@ impl Compositor {
             .skip(y0 as usize)
             .take((y1 - y0) as usize)
             .for_each(|(y, row)| {
-                let sy = ((y as f32 + 0.5 - t.y) * inv_sy - 0.5).clamp(0.0, (src_h - 1) as f32);
+                let mut sy = ((y as f32 + 0.5 - t.y) * inv_sy - 0.5).clamp(0.0, (src_h - 1) as f32);
+                if point {
+                    sy = sy.round();
+                }
                 let iy = sy.floor() as usize;
                 let fy = ((sy - iy as f32) * 256.0) as u32;
                 let r0 = (ct as usize + iy) * sw * 4;
                 let r1 = (ct as usize + (iy + 1).min(src_h as usize - 1)) * sw * 4;
                 // Unscaled, fully opaque row: a straight copy gives the same
                 // pixels as the blend below, an order of magnitude faster.
-                if identity && opacity >= 256 && !cols.is_empty() {
+                if identity && opacity >= 256 && !cols.is_empty() && mode == ferrous_core::BlendMode::Normal {
                     let (a0, n) = (cols[0].0, cols.len());
                     let s = &src[r0 + a0 * 4..r0 + (a0 + n) * 4];
                     if s.chunks_exact(4).all(|p| p[3] == 255) {
@@ -421,7 +601,29 @@ impl Compositor {
                 for (k, &(a, b, fx)) in cols.iter().enumerate() {
                     let d = (x0 as usize + k) * 4;
                     let mut px = [0u32; 4];
-                    if identity {
+                    if let Some(n) = shrink_n {
+                        let x = x0 as usize + k;
+                        let step = 1.0 / n as f32;
+                        let mut acc = [0f32; 4];
+                        for j in 0..n {
+                            let ty = (y as f32 + 0.5 - t.y) * inv_sy - 0.5 + ((j as f32 + 0.5) * step - 0.5) * inv_sy;
+                            for i in 0..n {
+                                let tx = (x as f32 + 0.5 - t.x) * inv_sx - 0.5 + ((i as f32 + 0.5) * step - 0.5) * inv_sx;
+                                let s = bilerp(src, sw, (cl as usize, ct as usize), (src_w as usize, src_h as usize), tx, ty);
+                                for c in 0..3 {
+                                    acc[c] += s[c] * s[3];
+                                }
+                                acc[3] += s[3];
+                            }
+                        }
+                        let a = acc[3] * step * step;
+                        if acc[3] > 0.0 {
+                            for c in 0..3 {
+                                px[c] = (acc[c] / acc[3]).round().clamp(0.0, 255.0) as u32;
+                            }
+                        }
+                        px[3] = a.round().clamp(0.0, 255.0) as u32;
+                    } else if identity {
                         let p = pixel(s0, a);
                         for c in 0..4 {
                             px[c] = p[c] as u32;
@@ -437,7 +639,9 @@ impl Compositor {
                     }
                     let alpha = (px[3] * opacity) >> 8;
                     let out = &mut row[d..d + 4];
-                    if alpha >= 255 {
+                    if mode != ferrous_core::BlendMode::Normal {
+                        blend_mode(out, px, alpha.min(255), mode);
+                    } else if alpha >= 255 {
                         out[0] = px[0] as u8;
                         out[1] = px[1] as u8;
                         out[2] = px[2] as u8;
@@ -459,6 +663,27 @@ impl Compositor {
                 }
             });
     }
+}
+
+/// Bilinear sample of the cropped source region at (`sx`, `sy`) in region pixels, clamped to its edge.
+fn bilerp(src: &[u8], stride_px: usize, origin: (usize, usize), size: (usize, usize), sx: f32, sy: f32) -> [f32; 4] {
+    let sx = sx.clamp(0.0, (size.0 - 1) as f32);
+    let sy = sy.clamp(0.0, (size.1 - 1) as f32);
+    let (ix, iy) = (sx.floor() as usize, sy.floor() as usize);
+    let (fx, fy) = (sx - ix as f32, sy - iy as f32);
+    let (jx, jy) = ((ix + 1).min(size.0 - 1), (iy + 1).min(size.1 - 1));
+    let at = |x: usize, y: usize| -> &[u8] {
+        let i = ((origin.1 + y) * stride_px + origin.0 + x) * 4;
+        &src[i..i + 4]
+    };
+    let (p00, p01, p10, p11) = (at(ix, iy), at(jx, iy), at(ix, jy), at(jx, jy));
+    let mut out = [0f32; 4];
+    for c in 0..4 {
+        let top = p00[c] as f32 * (1.0 - fx) + p01[c] as f32 * fx;
+        let bot = p10[c] as f32 * (1.0 - fx) + p11[c] as f32 * fx;
+        out[c] = top * (1.0 - fy) + bot * fy;
+    }
+    out
 }
 
 impl Compositor {
@@ -488,6 +713,7 @@ impl Compositor {
         let sw = f.width as usize;
         let src = f.data.as_slice();
         let opacity = t.opacity.clamp(0.0, 1.0);
+        let mode = t.blend;
         canvas.par_chunks_exact_mut(cw * 4).enumerate().skip(y0).take(y1 - y0).for_each(|(y, row)| {
             let dy = y as f32 + 0.5 - cy;
             for x in x0..x1 {
@@ -513,9 +739,34 @@ impl Compositor {
                     px[ch] = (top * (256 - fy) + bot * fy) >> 16;
                 }
                 let alpha = ((px[3] as f32) * opacity * cover).round() as u32;
-                blend(&mut row[x * 4..x * 4 + 4], px, alpha.min(255));
+                blend_mode(&mut row[x * 4..x * 4 + 4], px, alpha.min(255), mode);
             }
         });
+    }
+}
+
+/// `px` (alpha given separately) combined onto `out` by `mode`, matching the GPU compositor.
+fn blend_mode(out: &mut [u8], px: [u32; 4], alpha: u32, mode: ferrous_core::BlendMode) {
+    use ferrous_core::BlendMode as M;
+    if mode == M::Normal {
+        return blend(out, px, alpha);
+    }
+    if alpha == 0 {
+        return;
+    }
+    let a = alpha as f32 / 255.0;
+    for c in 0..3 {
+        let (s, d) = (px[c] as f32 / 255.0, out[c] as f32 / 255.0);
+        let v = match mode {
+            M::Normal => unreachable!(),
+            M::Additive => d + s * a,
+            M::Subtract => d - s * a,
+            M::Screen => d + s * a * (1.0 - d),
+            M::Multiply => d * (1.0 + (s - 1.0) * a),
+            M::Lighten => d.max(s * a),
+            M::Darken => d.min(1.0 + (s - 1.0) * a),
+        };
+        out[c] = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     }
 }
 
@@ -607,7 +858,7 @@ mod tests {
         r.set_pipelined(true);
         let (a, b) = (VideoFrame::solid(32, 32, [255, 0, 0, 255]), VideoFrame::solid(32, 32, [0, 0, 255, 255]));
         fn l(f: &VideoFrame) -> [Layer<'_>; 1] {
-            [Layer { frame: f, transform: Transform::default() }]
+            [Layer { frame: f, transform: Transform::default(), filters: &[] }]
         }
         for _ in 0..3 {
             assert_eq!(&r.compose(&l(&a)).data[..4], &[255, 0, 0, 255]);
@@ -623,11 +874,284 @@ mod tests {
         assert_eq!(&r.compose(&l(&a)).data[..4], &[255, 0, 0, 255]);
     }
 
+    /// Only the visible part of an NV12 picture is uploaded and converted, and the result is the same picture
+    /// as drawing the whole of it: every filter, scale, offset (hanging off any edge) and crop.
+    #[test]
+    fn a_partly_visible_nv12_picture_draws_exactly_like_the_whole_of_it() {
+        use ferrous_core::ScaleFilter::*;
+        std::env::set_var("FERROUS_FORCE_GPU", "1");
+        let (cw, ch) = (96u32, 72u32);
+        let (mut r, err) = Renderer::new(cw, ch, true);
+        if err.is_some() || !matches!(r.backend, Backend::Gpu(_)) {
+            eprintln!("no GPU; skipping");
+            return;
+        }
+        let (w, h) = (320u32, 180u32);
+        let luma = (w * h) as usize;
+        let mut saw_smaller = false;
+        let mut n = 0;
+        for (i, (x, y, sx, sy, crop)) in [
+            (-100.0f32, -20.0f32, 0.83f32, 0.83f32, [0u32, 0, 0, 0]),
+            (-150.5, 3.25, 1.0, 1.0, [0, 0, 0, 0]),
+            (10.0, -90.0, 0.47, 0.77, [0, 0, 0, 0]),
+            (-30.0, -30.0, 0.31, 0.31, [10, 6, 4, 2]),
+            (40.0, 20.0, 1.93, 1.93, [100, 40, 120, 60]),
+            (-200.3, 0.1, 1.37, 1.37, [0, 0, 0, 0]),
+            (0.0, 0.0, 0.21, 0.21, [0, 0, 0, 0]),
+            (-60.4, -45.2, 2.9, 2.9, [0, 0, 0, 0]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for filter in [Auto, Point, Bilinear, Bicubic, Lanczos, Area] {
+                let nv12 = noise(40 + i as u64, luma * 3 / 2);
+                let mut bgra = vec![0u8; luma * 4];
+                ferrous_core::nv12_to_bgra(&nv12, w as usize, h as usize, &mut bgra);
+                let whole = VideoFrame::new(w, h, bgra);
+                let part = VideoFrame::from_nv12(w, h, std::sync::Arc::new(nv12));
+                let tf = Transform { x, y, scale_x: sx, scale_y: sy, crop, scale_filter: filter, ..Transform::default() };
+                let a = r.compose(&[Layer { frame: &whole, transform: tf, filters: &[] }]);
+                let a = a.data.to_vec();
+                let b = r.compose(&[Layer { frame: &part, transform: tf, filters: &[] }]);
+                let worst = b.data.iter().zip(&a).map(|(p, q)| p.abs_diff(*q)).max().unwrap_or(0);
+                let count = b.data.iter().zip(&a).filter(|(p, q)| p != q).count();
+                eprintln!("case {i} {filter:?}: worst {worst}, {count} bytes differ");
+                if count > 0 {
+                    let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0, 0);
+                    for (k, (p, q)) in b.data.chunks(4).zip(a.chunks(4)).enumerate() {
+                        if p != q {
+                            let (px, py) = (k as u32 % cw, k as u32 / cw);
+                            x0 = x0.min(px); x1 = x1.max(px); y0 = y0.min(py); y1 = y1.max(py);
+                        }
+                    }
+                    eprintln!("   differing box x {x0}..={x1} y {y0}..={y1}; region {:?}", crate::gpu::nv12_region_for_test(&Layer { frame: &part, transform: tf, filters: &[] }, cw as f32, ch as f32));
+                }
+                // Nearest-pixel sampling flips to the neighbouring pixel where a sample lands on a texel boundary,
+                // and float rounding differs between the two textures there: a few rows or columns at most.
+                if filter == Point {
+                    assert!(count * 100 <= b.data.len() * 12, "case {i} {filter:?}: {count} bytes differ");
+                } else {
+                    assert!(worst <= 1, "case {i} {filter:?}: worst difference {worst} in {count} bytes");
+                }
+                let Backend::Gpu(g) = &r.backend else { unreachable!() };
+                let _ = g;
+                n += 1;
+            }
+            // Whether a smaller part was really used for this transform.
+            let tf = Transform { x, y, scale_x: sx, scale_y: sy, crop, ..Transform::default() };
+            let f = VideoFrame::from_nv12(w, h, std::sync::Arc::new(vec![0; luma * 3 / 2]));
+            saw_smaller |= crate::gpu::nv12_region_for_test(&Layer { frame: &f, transform: tf, filters: &[] }, cw as f32, ch as f32).is_some();
+        }
+        assert!(n > 40 && saw_smaller, "the test must exercise the partial path");
+    }
+
+    /// Layers that can't put a pixel on the canvas (invisible, or entirely outside it) cost nothing: no
+    /// texture is made for them, and the picture is exactly what the visible layers alone give.
+    #[test]
+    fn layers_that_draw_nothing_are_not_uploaded() {
+        std::env::set_var("FERROUS_FORCE_GPU", "1");
+        let (w, h) = (64u32, 48u32);
+        let (mut r, err) = Renderer::new(w, h, true);
+        if err.is_some() || !matches!(r.backend, Backend::Gpu(_)) {
+            eprintln!("no GPU; skipping");
+            return;
+        }
+        let pic = |seed: u64| VideoFrame::new(32, 24, noise(seed, 32 * 24 * 4));
+        let (a, off, hidden, rotated_off, edge) = (pic(1), pic(2), pic(3), pic(4), pic(5));
+        let tf = |x: f32, y: f32| Transform { x, y, ..Transform::default() };
+        let base = [Layer { frame: &a, transform: tf(10.0, 10.0), filters: &[] }];
+        let expected = r.compose(&base).data.to_vec();
+        let layers = [
+            Layer { frame: &a, transform: tf(10.0, 10.0), filters: &[] },
+            Layer { frame: &off, transform: tf(500.0, 10.0), filters: &[] },
+            Layer { frame: &hidden, transform: Transform { opacity: 0.0, ..tf(5.0, 5.0) }, filters: &[] },
+            Layer { frame: &rotated_off, transform: Transform { rotation: 33.0, ..tf(-400.0, -400.0) }, filters: &[] },
+        ];
+        let out = r.compose(&layers);
+        assert_eq!(out.data.as_slice(), expected.as_slice(), "the picture is only what the visible layer draws");
+        let Backend::Gpu(g) = &r.backend else { unreachable!() };
+        assert_eq!(g.cached_textures(), 1, "only the visible layer got a texture");
+        // One that just touches the canvas edge is still drawn.
+        let with_edge = [Layer { frame: &a, transform: tf(10.0, 10.0), filters: &[] }, Layer { frame: &edge, transform: tf(60.0, 40.0), filters: &[] }];
+        let out = r.compose(&with_edge);
+        assert_ne!(out.data.as_slice(), expected.as_slice(), "a layer overlapping the canvas edge must still draw");
+        let Backend::Gpu(g) = &r.backend else { unreachable!() };
+        assert_eq!(g.cached_textures(), 2);
+    }
+
+    fn noise(seed: u64, n: usize) -> Vec<u8> {
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 24) as u8
+            })
+            .collect()
+    }
+
+    /// A picture that arrives as NV12 is converted on the GPU with exactly the CPU function's result, for
+    /// every kind of value (random bytes cover the full ranges and the clamping at both ends).
+    #[test]
+    fn nv12_sources_convert_on_the_gpu_byte_for_byte_like_the_cpu() {
+        std::env::set_var("FERROUS_FORCE_GPU", "1");
+        let (w, h) = (192u32, 108u32);
+        let (mut r, err) = Renderer::new(w, h, true);
+        if err.is_some() || !matches!(r.backend, Backend::Gpu(_)) {
+            eprintln!("no GPU; skipping");
+            return;
+        }
+        assert!(r.takes_nv12_frames());
+        let luma = (w * h) as usize;
+        let mut cases: Vec<Vec<u8>> = (1..=6).map(|seed| noise(seed, luma * 3 / 2)).collect();
+        // Every luma value against every chroma corner, and flat extremes.
+        let mut ramp = vec![0u8; luma * 3 / 2];
+        for (i, v) in ramp[..luma].iter_mut().enumerate() {
+            *v = (i % 256) as u8;
+        }
+        for (i, v) in ramp[luma..].iter_mut().enumerate() {
+            *v = [0, 255, 16, 240, 128, 1, 254, 127][(i / 7) % 8];
+        }
+        cases.push(ramp);
+        cases.push(vec![0; luma * 3 / 2]);
+        cases.push(vec![255; luma * 3 / 2]);
+        for (n, nv12) in cases.into_iter().enumerate() {
+            let mut expected = vec![0u8; luma * 4];
+            ferrous_core::nv12_to_bgra(&nv12, w as usize, h as usize, &mut expected);
+            let frame = VideoFrame::from_nv12(w, h, std::sync::Arc::new(nv12));
+            assert!(frame.data.is_empty() && frame.is_gpu_only());
+            let layers = [Layer { frame: &frame, transform: Transform::default(), filters: &[] }];
+            let out = r.compose(&layers);
+            let bad = out.data.iter().zip(&expected).position(|(a, b)| a != b);
+            assert!(bad.is_none(), "case {n}: first difference at byte {:?}: gpu {:?} cpu {:?}", bad, bad.map(|i| out.data[i]), bad.map(|i| expected[i]));
+            // The CPU fallback for the same frame is the same picture.
+            assert_eq!(frame.to_bgra().data.as_slice(), expected.as_slice());
+            // Drawn again unchanged (memoised) it stays the same; a new frame is a new picture.
+            assert_eq!(r.compose(&layers).data, out.data);
+        }
+        // Where the adapter can time passes, both the composite pass and the conversion are reported (once).
+        let frame = VideoFrame::from_nv12(w, h, std::sync::Arc::new(noise(99, luma * 3 / 2)));
+        let _ = r.compose(&[Layer { frame: &frame, transform: Transform::default(), filters: &[] }]);
+        let (pass, yuv) = r.take_perf_ms();
+        if pass.is_some() {
+            assert!(yuv.is_some(), "the conversion pass was timed too");
+            assert_eq!(r.take_perf_ms(), (None, None), "handed out once");
+        }
+        // The CPU compositor can't draw such a frame: the engine must use the BGRA one.
+        let (mut cpu, _) = Renderer::new(w, h, false);
+        assert!(!cpu.accepts_gpu_frame(&VideoFrame::from_nv12(w, h, std::sync::Arc::new(vec![0; luma * 3 / 2]))));
+    }
+
+    /// Without the BGRA read-back the frame carries only NV12, and a memoised frame without BGRA is
+    /// never handed out when BGRA is wanted again.
+    #[test]
+    fn gpu_skips_the_bgra_readback_when_asked() {
+        std::env::set_var("FERROUS_FORCE_GPU", "1");
+        let (mut r, err) = Renderer::new(32, 32, true);
+        if err.is_some() || !matches!(r.backend, Backend::Gpu(_)) {
+            eprintln!("no GPU; skipping");
+            return;
+        }
+        let a = VideoFrame::solid(32, 32, [255, 0, 0, 255]);
+        let l = [Layer { frame: &a, transform: Transform::default(), filters: &[] }];
+        r.set_nv12(true);
+        r.set_bgra(false);
+        let f = r.compose(&l);
+        assert!(f.data.is_empty(), "no BGRA");
+        let nv12 = f.nv12.as_ref().expect("NV12 still produced");
+        assert_eq!(nv12.len(), 32 * 32 * 3 / 2);
+        // Same layers, BGRA wanted again: must not come back empty from the memo.
+        r.set_bgra(true);
+        let g = r.compose(&l);
+        assert_eq!(&g.data[..4], &[255, 0, 0, 255]);
+        // JPEG's YCbCr: the test colour (BGRA 255,0,0 = pure blue) is Y 29, Cb 255, Cr 107 in JFIF,
+        // not video's 32/240/118.
+        r.set_nv12_jfif(true);
+        r.set_bgra(false);
+        let j = r.compose(&l);
+        let nv = j.nv12.as_ref().expect("JFIF planes");
+        assert!(j.nv12_jfif);
+        let (y, cb, cr) = (nv[0], nv[32 * 32], nv[32 * 32 + 1]);
+        assert!((i32::from(y) - 29).abs() <= 2 && (i32::from(cb) - 255).abs() <= 2 && (i32::from(cr) - 107).abs() <= 2, "{y} {cb} {cr}");
+        r.set_nv12_jfif(false);
+        let v = r.compose(&l);
+        assert!(!v.nv12_jfif, "a video consumer never gets JPEG's YCbCr from the memo");
+        r.set_bgra(true);
+        // A GPU-made preview: half size, RGBA order, the frame's colour (BGRA 255,0,0 = blue).
+        r.set_bgra(false);
+        r.set_preview_width(Some(16));
+        let _ = r.compose(&[Layer { frame: &VideoFrame::solid(32, 32, [255, 0, 0, 255]), transform: Transform::default(), filters: &[] }]);
+        let (pw, ph, rgba) = r.take_preview().expect("a preview copy");
+        assert_eq!((pw, ph, rgba.len()), (16, 16, 16 * 16 * 4));
+        assert_eq!(&rgba[..4], &[0, 0, 255, 255]);
+        r.set_preview_width(None);
+        r.set_bgra(true);
+        // Pipelined, alternating (a preview every other frame): every BGRA frame is real.
+        r.set_pipelined(true);
+        for i in 0..6 {
+            r.set_bgra(i % 2 == 0);
+            let f = r.compose(&l);
+            if !f.data.is_empty() {
+                assert_eq!(&f.data[..4], &[255, 0, 0, 255]);
+            }
+        }
+    }
+
     use super::*;
 
     fn px(f: &VideoFrame, x: u32, y: u32) -> [u8; 4] {
         let i = ((y * f.width + x) * 4) as usize;
         f.data[i..i + 4].try_into().unwrap()
+    }
+
+    /// A layer shrunk 4:1 averages its source: 1-pixel lines every 4th pixel come out ~25% grey on
+    /// both compositors, and they agree with each other.
+    #[test]
+    fn shrunk_layers_average_on_cpu_and_gpu() {
+        let mut src = vec![0u8; 256 * 256 * 4];
+        for (i, px) in src.chunks_exact_mut(4).enumerate() {
+            let v = if (i % 256) % 4 == 0 { 255 } else { 0 };
+            px.copy_from_slice(&[v, v, v, 255]);
+        }
+        let f = ferrous_core::VideoFrame::new(256, 256, src);
+        let tf = ferrous_core::Transform { scale_x: 0.25, scale_y: 0.25, ..Default::default() };
+        let layers = [Layer { frame: &f, transform: tf, filters: &[] }];
+        let cpu = Compositor::new(64, 64).compose(&layers);
+        let inner = |v: &ferrous_core::VideoFrame| -> Vec<f32> {
+            v.data.chunks_exact(4).enumerate().filter(|(i, _)| (4..60).contains(&(i % 64)) && (4..60).contains(&(i / 64))).map(|(_, p)| p[0] as f32).collect()
+        };
+        let c = inner(&cpu);
+        let mean = c.iter().sum::<f32>() / c.len() as f32;
+        assert!((mean - 64.0).abs() < 8.0, "cpu mean {mean}");
+        assert!(c.iter().all(|v| (v - 64.0).abs() < 24.0), "cpu skipped lines");
+        if let Ok(mut g) = gpu::GpuCompositor::new(64, 64) {
+            let gp = inner(&g.compose_into(&layers, Vec::new(), false));
+            let worst = c.iter().zip(&gp).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+            assert!(worst < 24.0, "cpu and gpu differ by {worst}");
+        }
+    }
+
+    /// On the CPU path the same filter plan is baked in first, and the memo sees filter changes.
+    #[test]
+    fn cpu_renderer_runs_filter_plans_and_memo_notices_changes() {
+        use crate::filters::GpuFilter;
+        let (mut r, _) = Renderer::new(8, 1, false);
+        let mut px = vec![0u8; 8 * 4];
+        px[0] = 200; // pixel 0 is blue
+        px[3] = 255;
+        let f = ferrous_core::VideoFrame::new(8, 1, px);
+        let at = |dx: f32| [GpuFilter::Scroll { dx, dy: 0.0 }];
+        let one = at(1.0);
+        let a = r.compose(&[Layer { frame: &f, transform: Default::default(), filters: &one }]);
+        assert_eq!((a.data[0], a.data[4]), (0, 200), "scrolled one pixel right");
+        // Same frame buffer, different offset: must not come back from the memo.
+        let three = at(3.0);
+        let b = r.compose(&[Layer { frame: &f, transform: Default::default(), filters: &three }]);
+        assert_eq!(b.data[12], 200, "scrolled three pixels right");
+        // Same plan again is the memoised result.
+        let again = r.compose(&[Layer { frame: &f, transform: Default::default(), filters: &three }]);
+        assert!(std::sync::Arc::ptr_eq(&b.data, &again.data));
     }
 
     #[test]
@@ -637,6 +1161,7 @@ mod tests {
         let out = c.compose(&[Layer {
             frame: &red,
             transform: Transform { x: 20.0, y: 10.0, scale_x: 2.0, scale_y: 2.0, ..Default::default() },
+            filters: &[],
         }]);
         assert_eq!(px(&out, 25, 15), [0, 0, 255, 255]);
         assert_eq!(px(&out, 39, 29), [0, 0, 255, 255]);
@@ -651,6 +1176,7 @@ mod tests {
         let out = c.compose(&[Layer {
             frame: &white,
             transform: Transform { opacity: 0.5, crop: [0, 0, 2, 0], ..Default::default() },
+            filters: &[],
         }]);
         let p = px(&out, 0, 0);
         assert!((120..=135).contains(&p[0]), "{p:?}");
@@ -662,7 +1188,7 @@ mod tests {
         let f = VideoFrame::solid(8, 8, [1, 2, 3, 255]);
         let c = Compositor::new(16, 16);
         for (x, y) in [(-100.0, 0.0), (100.0, 0.0), (-4.0, -4.0), (12.0, 12.0)] {
-            c.compose(&[Layer { frame: &f, transform: Transform { x, y, ..Default::default() } }]);
+            c.compose(&[Layer { frame: &f, transform: Transform { x, y, ..Default::default() }, filters: &[] }]);
         }
     }
 
@@ -682,9 +1208,9 @@ mod tests {
         let red = VideoFrame::solid(10, 10, [0, 0, 255, 255]);
         let half = VideoFrame::solid(40, 40, [255, 255, 255, 128]);
         let layers = [
-            Layer { frame: &grad, transform: Transform { x: 10.0, y: 5.0, scale_x: 3.0, scale_y: 2.5, ..Default::default() } },
-            Layer { frame: &red, transform: Transform { x: 200.0, y: 100.0, ..Default::default() } },
-            Layer { frame: &half, transform: Transform { x: 150.0, y: 60.0, opacity: 0.8, ..Default::default() } },
+            Layer { frame: &grad, transform: Transform { x: 10.0, y: 5.0, scale_x: 3.0, scale_y: 2.5, ..Default::default() }, filters: &[] },
+            Layer { frame: &red, transform: Transform { x: 200.0, y: 100.0, ..Default::default() }, filters: &[] },
+            Layer { frame: &half, transform: Transform { x: 150.0, y: 60.0, opacity: 0.8, ..Default::default() }, filters: &[] },
         ];
         let a = Compositor::new(320, 180).compose(&layers);
         let b = gpu.compose(&layers);
@@ -711,11 +1237,11 @@ mod tests {
         // 10x40 bar.
         let bar = VideoFrame::solid(40, 10, [255, 255, 255, 255]);
         let c = Compositor::new(100, 100);
-        let out = c.compose(&[Layer { frame: &bar, transform: Transform { x: 30.0, y: 45.0, rotation: 90.0, ..Default::default() } }]);
+        let out = c.compose(&[Layer { frame: &bar, transform: Transform { x: 30.0, y: 45.0, rotation: 90.0, ..Default::default() }, filters: &[] }]);
         assert_eq!(px(&out, 50, 32), [255, 255, 255, 255], "inside, vertical extent");
         assert_eq!(px(&out, 35, 50), [0, 0, 0, 255], "outside, old horizontal extent");
         // 45°: an edge pixel is partly covered.
-        let out = c.compose(&[Layer { frame: &bar, transform: Transform { x: 30.0, y: 45.0, rotation: 45.0, ..Default::default() } }]);
+        let out = c.compose(&[Layer { frame: &bar, transform: Transform { x: 30.0, y: 45.0, rotation: 45.0, ..Default::default() }, filters: &[] }]);
         let partial = (0..100).flat_map(|y| (0..100).map(move |x| (x, y))).filter(|&(x, y)| { let v = px(&out, x, y)[0]; v > 20 && v < 235 }).count();
         assert!(partial > 20, "antialiased edge pixels: {partial}");
         assert_eq!(px(&out, 50, 50), [255, 255, 255, 255]);
@@ -733,7 +1259,7 @@ mod tests {
             p.copy_from_slice(&[(x * 8) as u8, (y * 10) as u8, 128, 255]);
         }
         let grad = VideoFrame::new(32, 24, data);
-        let layers = [Layer { frame: &grad, transform: Transform { x: 40.0, y: 30.0, scale_x: 2.0, scale_y: 2.0, rotation: 30.0, ..Default::default() } }];
+        let layers = [Layer { frame: &grad, transform: Transform { x: 40.0, y: 30.0, scale_x: 2.0, scale_y: 2.0, rotation: 30.0, ..Default::default() }, filters: &[] }];
         let a = Compositor::new(160, 120).compose(&layers);
         let b = gpu.compose(&layers);
         // Compare pixels well inside the box (edges differ only by AA rounding).
@@ -775,7 +1301,7 @@ mod tests {
             for round in 0..4 {
                 // Alternate sides so a stale buffer would show the old half.
                 let (f, t) = if round % 2 == 0 { (&red, left) } else { (&blue, right) };
-                let layers = [Layer { frame: f, transform: t }];
+                let layers = [Layer { frame: f, transform: t, filters: &[] }];
                 let out = if transparent { r.compose_transparent(&layers) } else { r.compose(&layers) };
                 let other_x = if round % 2 == 0 { 48 } else { 16 };
                 let px = &out.data[((16 * w + other_x) * 4) as usize..][..4];

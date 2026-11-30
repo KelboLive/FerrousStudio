@@ -15,7 +15,7 @@ use crate::{AudioSink, Source};
 fn pid_for(process: &str) -> Option<u32> {
     let want = process.to_ascii_lowercase();
     Window::enumerate().ok()?.into_iter().find_map(|w| {
-        let name = w.process_name().ok()?.to_ascii_lowercase();
+        let name = crate::wgc::process_name_of(&w)?.to_ascii_lowercase();
         (name == want).then(|| w.process_id().ok()).flatten()
     })
 }
@@ -29,6 +29,11 @@ pub struct AppAudioSource {
 impl AppAudioSource {
     pub fn start(process: &str, sink: AudioSink) -> anyhow::Result<Self> {
         let pid = pid_for(process).ok_or_else(|| anyhow::anyhow!("\"{process}\" isn't running"))?;
+        Self::start_pid(pid, sink)
+    }
+
+    /// Captures the audio of process `pid` and the programs it started.
+    pub fn start_pid(pid: u32, sink: AudioSink) -> anyhow::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let alive = Arc::new(AtomicBool::new(true));
         let (s2, a2) = (stop.clone(), alive.clone());
@@ -58,10 +63,14 @@ fn capture(pid: u32, sink: AudioSink, stop: &AtomicBool) -> Result<(), Box<dyn s
         if capture.get_next_packet_size()?.unwrap_or(0) > 0 {
             capture.read_from_device_to_deque(&mut bytes)?;
             samples.clear();
-            while bytes.len() >= 4 {
-                let b = [bytes.pop_front().unwrap(), bytes.pop_front().unwrap(), bytes.pop_front().unwrap(), bytes.pop_front().unwrap()];
-                samples.push(f32::from_le_bytes(b));
+            // Whole samples only; a partial one stays queued for the next packet.
+            let whole = bytes.len() / 4 * 4;
+            let (a, b) = bytes.as_slices();
+            let mut it = a.iter().chain(b.iter()).copied().take(whole);
+            while let (Some(b0), Some(b1), Some(b2), Some(b3)) = (it.next(), it.next(), it.next(), it.next()) {
+                samples.push(f32::from_le_bytes([b0, b1, b2, b3]));
             }
+            bytes.drain(..whole);
             sink(&samples);
         }
         // Silent apps deliver no events; just keep waiting.

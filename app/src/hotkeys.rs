@@ -64,14 +64,14 @@ impl Hotkeys {
         problems
     }
 
-    /// Actions triggered since the last call.
-    pub fn poll(&self) -> Vec<HotkeyAction> {
+    /// Every key-down and key-up since the last call, in order (`true` = pressed, `false` =
+    /// released). Needed for Soundboard "Hold" pads, which play only while the key is down; other
+    /// actions only ever act on the pressed half.
+    pub fn poll_with_release(&self) -> Vec<(HotkeyAction, bool)> {
         let mut out = Vec::new();
         while let Ok(ev) = self.events.try_recv() {
-            if ev.state == HotKeyState::Pressed {
-                if let Some(a) = self.actions.get(&ev.id) {
-                    out.push(a.clone());
-                }
+            if let Some(a) = self.actions.get(&ev.id) {
+                out.push((a.clone(), ev.state == HotKeyState::Pressed));
             }
         }
         out

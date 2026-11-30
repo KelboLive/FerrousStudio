@@ -30,7 +30,7 @@ fn record_with(format: RecordingFormat, encoder: &str, renderer: RendererMode) -
     let dir = std::env::temp_dir().join(format!("ferrous-e2e-{encoder}-{}-{renderer:?}", format.extension()));
     let _ = std::fs::remove_dir_all(&dir);
     let mut settings = Settings::default();
-    settings.video = VideoSettings { base_width: 640, base_height: 360, output_width: 320, output_height: 180, fps: 30, renderer, vertical: None, conversion: Default::default(), pipelined_readback: true, gpu_priority: false };
+    settings.video = VideoSettings { base_width: 640, base_height: 360, output_width: 320, output_height: 180, fps: 30, renderer, vertical: None, conversion: Default::default(), gpu_priority: false, zero_copy_encoding: false, gpu_preview: false, gpu_link_frames: false };
     settings.audio.desktop_enabled = false;
     settings.audio.mic_enabled = false;
     settings.record.folder = dir.clone();
@@ -127,7 +127,7 @@ fn media_source_video_and_audio_reach_recording() {
     assert!(ok);
 
     let mut settings = Settings::default();
-    settings.video = VideoSettings { base_width: 640, base_height: 360, output_width: 640, output_height: 360, fps: 30, renderer: RendererMode::Cpu, vertical: None, conversion: Default::default(), pipelined_readback: true, gpu_priority: false };
+    settings.video = VideoSettings { base_width: 640, base_height: 360, output_width: 640, output_height: 360, fps: 30, renderer: RendererMode::Cpu, vertical: None, conversion: Default::default(), gpu_priority: false, zero_copy_encoding: false, gpu_preview: false, gpu_link_frames: false };
     settings.audio.desktop_enabled = false;
     settings.audio.mic_enabled = false;
     settings.record.folder = dir.clone();
@@ -179,7 +179,7 @@ fn media_source_video_and_audio_reach_recording() {
 fn chroma_key_filter_applies_in_engine() {
     use ferrous_core::filters::{Filter, VideoFilter};
     let mut settings = Settings::default();
-    settings.video = VideoSettings { base_width: 64, base_height: 64, output_width: 64, output_height: 64, fps: 30, renderer: RendererMode::Cpu, vertical: None, conversion: Default::default(), pipelined_readback: true, gpu_priority: false };
+    settings.video = VideoSettings { base_width: 64, base_height: 64, output_width: 64, output_height: 64, fps: 30, renderer: RendererMode::Cpu, vertical: None, conversion: Default::default(), gpu_priority: false, zero_copy_encoding: false, gpu_preview: false, gpu_link_frames: false };
     settings.audio.desktop_enabled = false;
     settings.audio.mic_enabled = false;
     let mut scenes = SceneCollection::default();
@@ -204,7 +204,7 @@ fn chroma_key_filter_applies_in_engine() {
 #[test]
 fn fade_transition_and_studio_preview() {
     let mut settings = Settings::default();
-    settings.video = VideoSettings { base_width: 32, base_height: 32, output_width: 32, output_height: 32, fps: 60, renderer: RendererMode::Cpu, vertical: None, conversion: Default::default(), pipelined_readback: true, gpu_priority: false };
+    settings.video = VideoSettings { base_width: 32, base_height: 32, output_width: 32, output_height: 32, fps: 60, renderer: RendererMode::Cpu, vertical: None, conversion: Default::default(), gpu_priority: false, zero_copy_encoding: false, gpu_preview: false, gpu_link_frames: false };
     settings.audio.desktop_enabled = false;
     settings.audio.mic_enabled = false;
     let mut scenes = SceneCollection::default();
@@ -245,7 +245,7 @@ fn stinger_transition_overlays_video() {
         .unwrap()
         .success());
     let mut settings = Settings::default();
-    settings.video = VideoSettings { base_width: 64, base_height: 64, output_width: 64, output_height: 64, fps: 30, renderer: RendererMode::Cpu, vertical: None, conversion: Default::default(), pipelined_readback: true, gpu_priority: false };
+    settings.video = VideoSettings { base_width: 64, base_height: 64, output_width: 64, output_height: 64, fps: 30, renderer: RendererMode::Cpu, vertical: None, conversion: Default::default(), gpu_priority: false, zero_copy_encoding: false, gpu_preview: false, gpu_link_frames: false };
     settings.audio.desktop_enabled = false;
     settings.audio.mic_enabled = false;
     let mut scenes = SceneCollection::default();
@@ -301,7 +301,7 @@ fn mean_volume(path: &std::path::Path, stream: &str) -> f32 {
 
 fn small_settings(dir: &std::path::Path) -> Settings {
     let mut settings = Settings::default();
-    settings.video = VideoSettings { base_width: 64, base_height: 64, output_width: 64, output_height: 64, fps: 30, renderer: RendererMode::Cpu, vertical: None, conversion: Default::default(), pipelined_readback: true, gpu_priority: false };
+    settings.video = VideoSettings { base_width: 64, base_height: 64, output_width: 64, output_height: 64, fps: 30, renderer: RendererMode::Cpu, vertical: None, conversion: Default::default(), gpu_priority: false, zero_copy_encoding: false, gpu_preview: false, gpu_link_frames: false };
     settings.audio.desktop_enabled = false;
     settings.audio.mic_enabled = false;
     settings.record.folder = dir.to_path_buf();
@@ -391,7 +391,7 @@ fn replay_buffer_saves_clip() {
 #[test]
 fn nested_scene_source() {
     let mut settings = Settings::default();
-    settings.video = VideoSettings { base_width: 100, base_height: 100, output_width: 100, output_height: 100, fps: 30, renderer: RendererMode::Cpu, vertical: None, conversion: Default::default(), pipelined_readback: true, gpu_priority: false };
+    settings.video = VideoSettings { base_width: 100, base_height: 100, output_width: 100, output_height: 100, fps: 30, renderer: RendererMode::Cpu, vertical: None, conversion: Default::default(), gpu_priority: false, zero_copy_encoding: false, gpu_preview: false, gpu_link_frames: false };
     settings.audio.desktop_enabled = false;
     settings.audio.mic_enabled = false;
     let mut scenes = SceneCollection::default();
@@ -417,7 +417,7 @@ fn nested_scene_source() {
 #[test]
 fn text_source_renders() {
     let mut settings = Settings::default();
-    settings.video = VideoSettings { base_width: 320, base_height: 120, output_width: 320, output_height: 120, fps: 30, renderer: RendererMode::Cpu, vertical: None, conversion: Default::default(), pipelined_readback: true, gpu_priority: false };
+    settings.video = VideoSettings { base_width: 320, base_height: 120, output_width: 320, output_height: 120, fps: 30, renderer: RendererMode::Cpu, vertical: None, conversion: Default::default(), gpu_priority: false, zero_copy_encoding: false, gpu_preview: false, gpu_link_frames: false };
     settings.audio.desktop_enabled = false;
     settings.audio.mic_enabled = false;
     let mut scenes = SceneCollection::default();
@@ -444,7 +444,7 @@ fn text_source_renders() {
 fn ferrous_link_between_two_engines() {
     let mk = |w: u32| {
         let mut s = Settings::default();
-        s.video = VideoSettings { base_width: w, base_height: w / 2, output_width: w, output_height: w / 2, fps: 30, renderer: RendererMode::Cpu, vertical: None, conversion: Default::default(), pipelined_readback: true, gpu_priority: false };
+        s.video = VideoSettings { base_width: w, base_height: w / 2, output_width: w, output_height: w / 2, fps: 30, renderer: RendererMode::Cpu, vertical: None, conversion: Default::default(), gpu_priority: false, zero_copy_encoding: false, gpu_preview: false, gpu_link_frames: false };
         s.audio.desktop_enabled = false;
         s.audio.mic_enabled = false;
         s
@@ -483,6 +483,57 @@ fn ferrous_link_between_two_engines() {
     assert_eq!(stats.clients.load(std::sync::atomic::Ordering::Relaxed), 1);
 }
 
+/// The Teleport way: A composes on the GPU, converts to JPEG's YCbCr there and sends JPEGs made
+/// straight from those planes (no BGRA read-back, A's preview off); B must show A's colour.
+#[test]
+fn jpeg_link_from_gpu_ycbcr() {
+    std::env::set_var("FERROUS_FORCE_GPU", "1");
+    let mk = |renderer| {
+        let mut s = Settings::default();
+        s.video = VideoSettings { base_width: 128, base_height: 64, output_width: 128, output_height: 64, fps: 30, renderer, vertical: None, conversion: Default::default(), gpu_priority: false, zero_copy_encoding: false, gpu_preview: false, gpu_link_frames: false };
+        s.audio.desktop_enabled = false;
+        s.audio.mic_enabled = false;
+        s
+    };
+    let mut a_settings = mk(RendererMode::Auto);
+    a_settings.links = vec![ferrous_core::LinkOutputSettings {
+        enabled: true,
+        name: "GPU JPEG".into(),
+        codec: ferrous_core::LinkCodec::Jpeg { quality: 95, full_chroma: false },
+        port: 47911,
+        pin: "1357".into(),
+        ..Default::default()
+    }];
+    let mut a_scenes = SceneCollection::default();
+    a_scenes.scenes[0].items.clear();
+    a_scenes.add_item("Teal", SourceConfig::Color { bgra: [180, 140, 20, 255], width: 128, height: 64 });
+    let a = Engine::start(a_settings, a_scenes);
+    a.set_preview_config(ferrous_engine::PreviewConfig { enabled: false, ..Default::default() });
+    let mut b_scenes = SceneCollection::default();
+    b_scenes.scenes[0].items.clear();
+    let id = b_scenes.add_item("From A", SourceConfig::LinkReceiver { sender: "127.0.0.1:47911".into(), pin: "1357".into() });
+    let b = Engine::start(mk(RendererMode::Cpu), b_scenes);
+    let mut last = None;
+    for _ in 0..80 {
+        std::thread::sleep(Duration::from_millis(100));
+        if let Some(p) = b.preview() {
+            let px = [p.rgba[0], p.rgba[1], p.rgba[2]];
+            last = Some(px);
+            // RGBA preview of BGRA (180,140,20): R 20, G 140, B 180, within JPEG's rounding.
+            if (i32::from(px[0]) - 20).abs() <= 10 && (i32::from(px[1]) - 140).abs() <= 10 && (i32::from(px[2]) - 180).abs() <= 10 {
+                let (_, _, stats) = &a.link_stats()[0];
+                let yuv = stats.frames_from_gpu_yuv.load(std::sync::atomic::Ordering::Relaxed);
+                if std::env::var_os("FERROUS_FORCE_GPU").is_some() && yuv == 0 {
+                    eprintln!("note: no GPU here, so the JPEGs came from BGRA");
+                }
+                eprintln!("JPEGs from GPU YCbCr: {yuv}");
+                return;
+            }
+        }
+    }
+    panic!("B never showed A's colour; last {last:?}, source info {:?}", b.source_info(id));
+}
+
 /// TikTok-style: a vertical canvas streamed to a destination whose key is
 /// given per session, while the main canvas stays horizontal. A local FFmpeg
 /// RTMP listener plays the platform.
@@ -503,7 +554,7 @@ fn vertical_destination_with_session_key() {
     std::thread::sleep(Duration::from_millis(800));
 
     let mut settings = Settings::default();
-    settings.video = VideoSettings { base_width: 640, base_height: 360, output_width: 640, output_height: 360, fps: 30, renderer: RendererMode::Cpu, vertical: Some((360, 640)), conversion: Default::default(), pipelined_readback: true, gpu_priority: false };
+    settings.video = VideoSettings { base_width: 640, base_height: 360, output_width: 640, output_height: 360, fps: 30, renderer: RendererMode::Cpu, vertical: Some((360, 640)), conversion: Default::default(), gpu_priority: false, zero_copy_encoding: false, gpu_preview: false, gpu_link_frames: false };
     settings.audio.desktop_enabled = false;
     settings.audio.mic_enabled = false;
     settings.stream.server = String::new(); // only the destination
@@ -564,9 +615,88 @@ fn per_source_performance_is_measured() {
     assert!(b.source_ms > 0.01 && b.composite_ms > 0.01);
     let m = &perf[&media];
     assert_eq!(m.pids.len(), 1, "media source reports its FFmpeg process");
-    let sys = engine.system();
+    // On Windows the system monitor takes its first sample only ~5 s after start (it waits out the
+    // GPU's start-up), so wait for it rather than assuming it's there.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let sys = loop {
+        let sys = engine.system();
+        if sys.per_pid.contains_key(&m.pids[0]) && sys.own.cpu > 0.0 || std::time::Instant::now() > deadline {
+            break sys;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    };
     let p = sys.per_pid.get(&m.pids[0]).expect("helper process sampled");
     println!("ffmpeg decoder: {:.1}% CPU, {} MB", p.cpu, p.mem_bytes / 1_000_000);
     assert!(p.mem_bytes > 0);
     assert!(sys.own.cpu > 0.0);
+}
+
+/// A stream whose connection drops reconnects by itself (off the render thread), and the picture keeps
+/// rendering meanwhile.
+#[test]
+fn dropped_stream_reconnects() {
+    if !have_ffmpeg() {
+        return;
+    }
+    use std::io::Read;
+    let dir = std::env::temp_dir().join("ferrous-e2e-reconnect");
+    let _ = std::fs::remove_dir_all(&dir);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut settings = small_settings(&dir);
+    settings.stream.server = format!("tcp://127.0.0.1:{port}");
+    settings.stream.key = String::new();
+    settings.stream.encoder.encoder = "libx264".into();
+    let mut scenes = SceneCollection::default();
+    scenes.add_item("Bars", SourceConfig::TestPattern { width: 64, height: 64 });
+    let engine = Engine::start(settings, scenes);
+    engine.start_streaming().expect("stream starts");
+    listener.set_nonblocking(false).unwrap();
+    // First connection: read a little, then cut it.
+    let (mut first, _) = listener.accept().expect("FFmpeg connects");
+    let mut buf = [0u8; 4096];
+    let got = first.read(&mut buf).unwrap();
+    assert!(got > 0, "stream data arrives");
+    drop(first);
+    // The engine notices, waits its reconnect delay and connects again.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(listener.accept().map(|(mut s, _)| {
+            let mut b = [0u8; 4096];
+            s.read(&mut b).unwrap_or(0)
+        }));
+    });
+    let again = rx.recv_timeout(Duration::from_secs(30)).expect("reconnected within 30 s").expect("accept");
+    assert!(again > 0, "data after reconnecting");
+    let events = engine.drain_events();
+    assert!(events.iter().any(|e| format!("{e:?}").contains("Reconnecting")), "{events:?}");
+    assert!(engine.status().fps > 10.0, "rendering went on");
+    engine.stop_streaming();
+}
+
+/// Outputs can be started from another thread (the window does this so it never freezes while
+/// FFmpeg comes up), and the result is a normal recording.
+#[test]
+fn recording_starts_from_another_thread() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = std::env::temp_dir().join("ferrous-e2e-control");
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut settings = small_settings(&dir);
+    settings.record.encoder.encoder = "libx264".into();
+    let mut scenes = SceneCollection::default();
+    scenes.add_item("Bars", SourceConfig::TestPattern { width: 64, height: 64 });
+    let engine = Engine::start(settings, scenes);
+    let control = engine.control();
+    let path = std::thread::spawn(move || control.start_recording()).join().unwrap().expect("starts");
+    assert!(engine.is_recording());
+    std::thread::sleep(Duration::from_secs(2));
+    engine.stop_recording();
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) == 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 0, "a file was written: {}", path.display());
 }

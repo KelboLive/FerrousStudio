@@ -80,9 +80,9 @@ impl Cdp {
     }
 }
 
-/// Decodes a PNG to straight-alpha BGRA.
-fn decode_png(bytes: &[u8]) -> Option<VideoFrame> {
-    let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Png).ok()?.to_rgba8();
+/// Decodes a screencast frame (PNG or WebP) to straight-alpha BGRA.
+fn decode_frame(bytes: &[u8]) -> Option<VideoFrame> {
+    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
     let (w, h) = img.dimensions();
     let mut data = img.into_raw();
     for px in data.chunks_exact_mut(4) {
@@ -91,19 +91,20 @@ fn decode_png(bytes: &[u8]) -> Option<VideoFrame> {
     Some(VideoFrame::new(w, h, data))
 }
 
-pub struct BrowserSource {
-    latest: Arc<Mutex<Option<VideoFrame>>>,
-    alive: Arc<AtomicBool>,
-    stop: Arc<AtomicBool>,
-    child: Child,
+/// The one browser all browser sources share (as in OBS, where every browser source is a page in one
+/// embedded browser). Each source is a window of it, so the program runs one set of browser helper
+/// processes, one GPU process included, instead of a whole copy of Edge per source. It starts with the
+/// first source, and ends (with every process it started) when the last one is removed.
+struct SharedBrowser {
+    child: Mutex<Child>,
+    pid: u32,
+    ws_url: String,
     profile: PathBuf,
-    thread: Option<JoinHandle<()>>,
 }
 
-impl BrowserSource {
-    pub fn start(url: &str, width: u32, height: u32, fps: u32, css: &str) -> anyhow::Result<Self> {
+impl SharedBrowser {
+    fn start() -> anyhow::Result<Self> {
         let exe = find_browser().ok_or_else(|| anyhow::anyhow!("Microsoft Edge or Google Chrome not found"))?;
-        let (width, height) = (width.clamp(16, 3840), height.clamp(16, 2160));
         let profile = std::env::temp_dir().join(format!("ferrous-browser-{}-{}", std::process::id(), rand_suffix()));
         let mut cmd = Command::new(&exe);
         cmd.args([
@@ -118,7 +119,6 @@ impl BrowserSource {
             "--disable-renderer-backgrounding",
             "--disable-backgrounding-occluded-windows",
         ])
-        .arg(format!("--window-size={width},{height}"))
         .arg(format!("--user-data-dir={}", profile.display()))
         .arg("about:blank")
         .stdin(Stdio::null())
@@ -133,9 +133,14 @@ impl BrowserSource {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000);
         }
+        sweep_orphans();
         let mut child = cmd.spawn().map_err(|e| anyhow::anyhow!("couldn't start {}: {e}", exe.display()))?;
+        // Every helper process the browser starts belongs to this program: if Ferrous closes or crashes,
+        // Windows ends them too (see `bind_to_program`).
+        bind_to_program(&child);
 
-        // Chromium prints "DevTools listening on ws://…" once ready.
+        // Ready when the browser writes its DevTools address: to the `DevToolsActivePort` file in its profile
+        // (always, and the only way on some Windows setups) or as a "DevTools listening on ws://…" line.
         let stderr = child.stderr.take().expect("piped");
         let (tx, rx) = crossbeam_channel::bounded::<String>(1);
         std::thread::spawn(move || {
@@ -145,14 +150,97 @@ impl BrowserSource {
                 }
             }
         });
-        let ws_url = match rx.recv_timeout(Duration::from_secs(20)) {
-            Ok(u) => u,
-            Err(_) => {
-                let _ = child.kill();
-                anyhow::bail!("browser didn't start");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let ws_url = loop {
+            if let Ok(u) = rx.try_recv() {
+                break u;
             }
+            if let Some(u) = std::fs::read_to_string(profile.join("DevToolsActivePort")).ok().and_then(|t| {
+                let mut l = t.lines();
+                let (port, path) = (l.next()?.trim(), l.next()?.trim());
+                (!port.is_empty() && path.starts_with('/')).then(|| format!("ws://127.0.0.1:{port}{path}"))
+            }) {
+                break u;
+            }
+            // The process we launched can hand over to a child and exit cleanly (code 0) while the browser
+            // carries on, so only a failed exit, or running out of time, is a failure.
+            let failed = child.try_wait().ok().flatten().filter(|st| !st.success());
+            if failed.is_some() || Instant::now() >= deadline {
+                kill_tree(child.id());
+                kill_profile(&profile);
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = std::fs::remove_dir_all(&profile);
+                anyhow::bail!("browser didn't start{}", failed.map(|s| format!(" (it exited: {s})")).unwrap_or_default());
+            }
+            std::thread::sleep(Duration::from_millis(50));
         };
+        let pid = child.id();
+        Ok(Self { child: Mutex::new(child), pid, ws_url, profile })
+    }
 
+    /// Whether the browser still answers (its launcher process may have exited while it carries on).
+    fn running(&self) -> bool {
+        let Some(addr) = self.ws_url.strip_prefix("ws://").and_then(|r| r.split('/').next()).and_then(|a| a.parse::<std::net::SocketAddr>().ok()) else { return false };
+        std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_ok()
+    }
+
+    /// The browser every source uses: the running one, or a new one when there is none (or it died).
+    fn acquire() -> anyhow::Result<Arc<SharedBrowser>> {
+        static CURRENT: Mutex<std::sync::Weak<SharedBrowser>> = Mutex::new(std::sync::Weak::new());
+        // When starting fails, every source asking in the next while gets the same answer at once. Each
+        // attempt launches a whole browser, so retrying every few seconds for every source piled up
+        // processes and disk until the PC stalled.
+        static FAILED: Mutex<Option<(Instant, String)>> = Mutex::new(None);
+        const RETRY_AFTER: Duration = Duration::from_secs(30);
+        let mut cur = CURRENT.lock();
+        if let Some(b) = cur.upgrade().filter(|b| b.running()) {
+            return Ok(b);
+        }
+        if let Some((at, why)) = FAILED.lock().as_ref().filter(|(at, _)| at.elapsed() < RETRY_AFTER) {
+            let _ = at;
+            anyhow::bail!("{why} (will try again shortly)");
+        }
+        match Self::start() {
+            Ok(b) => {
+                *FAILED.lock() = None;
+                let b = Arc::new(b);
+                *cur = Arc::downgrade(&b);
+                Ok(b)
+            }
+            Err(e) => {
+                *FAILED.lock() = Some((Instant::now(), e.to_string()));
+                Err(e)
+            }
+        }
+    }
+}
+
+impl Drop for SharedBrowser {
+    fn drop(&mut self) {
+        kill_tree(self.pid);
+        kill_profile(&self.profile);
+        let mut child = self.child.lock();
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&self.profile);
+    }
+}
+
+pub struct BrowserSource {
+    latest: Arc<Mutex<Option<VideoFrame>>>,
+    alive: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    /// Keeps the shared browser running while this source exists.
+    browser: Arc<SharedBrowser>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl BrowserSource {
+    pub fn start(url: &str, width: u32, height: u32, fps: u32, css: &str) -> anyhow::Result<Self> {
+        let (width, height) = (width.clamp(16, 3840), height.clamp(16, 2160));
+        let browser = SharedBrowser::acquire()?;
+        let ws_url = browser.ws_url.clone();
         let latest: Arc<Mutex<Option<VideoFrame>>> = Arc::default();
         let alive = Arc::new(AtomicBool::new(true));
         let stop = Arc::new(AtomicBool::new(false));
@@ -166,7 +254,7 @@ impl BrowserSource {
             }
             a2.store(false, Ordering::Relaxed);
         })?;
-        Ok(Self { latest, alive, stop, child, profile, thread: Some(thread) })
+        Ok(Self { latest, alive, stop, browser, thread: Some(thread) })
     }
 }
 
@@ -174,6 +262,103 @@ impl BrowserSource {
 extern "C" {
     #[link_name = "geteuid"]
     fn libc_geteuid() -> u32;
+}
+
+/// Ends a browser and every helper process it started (renderer, GPU, utility…). Killing only the main
+/// process can leave those behind.
+fn kill_tree(pid: u32) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).creation_flags(0x0800_0000).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    }
+    #[cfg(not(windows))]
+    let _ = pid;
+}
+
+/// Puts the browser in a job object that ends all of its processes when Ferrous exits, however it exits
+/// (closed, crashed, killed from Task Manager). Without this, a browser source left Edge processes behind
+/// every time the program closed, and they piled up run after run.
+#[cfg(windows)]
+fn bind_to_program(child: &Child) {
+    use std::os::windows::io::AsRawHandle;
+    use std::sync::OnceLock;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    static JOB: OnceLock<isize> = OnceLock::new();
+    let job = *JOB.get_or_init(|| unsafe {
+        let Ok(job) = CreateJobObjectW(None, windows::core::PCWSTR::null()) else { return 0 };
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let set = SetInformationJobObject(job, JobObjectExtendedLimitInformation, &info as *const _ as *const std::ffi::c_void, std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32);
+        if set.is_err() {
+            return 0;
+        }
+        job.0 as isize
+    });
+    if job == 0 {
+        log::warn!("browser source: couldn't create the job that cleans up its processes");
+        return;
+    }
+    let ok = unsafe { AssignProcessToJobObject(HANDLE(job as *mut std::ffi::c_void), HANDLE(child.as_raw_handle())) };
+    if let Err(e) = ok {
+        log::warn!("browser source: couldn't add the browser to the cleanup job: {e}");
+    }
+}
+
+#[cfg(not(windows))]
+fn bind_to_program(_child: &Child) {}
+
+/// Browsers left running by an earlier Ferrous that didn't get to clean up (an older version, or a crash
+/// before the job existed): each one's profile folder is named `ferrous-browser-<owner pid>-…`. Ends the
+/// ones whose owner is no longer running and deletes their leftover folders. Runs once per launch.
+fn sweep_orphans() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+        let mut sys = System::new();
+        sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always));
+        let me = std::process::id();
+        let owner_of = |name: &str| -> Option<u32> { name.split("ferrous-browser-").nth(1)?.split('-').next()?.parse().ok() };
+        let mut ended = 0;
+        for p in sys.processes().values() {
+            let Some(owner) = p.cmd().iter().find_map(|a| a.to_str().filter(|s| s.starts_with("--user-data-dir=")).and_then(owner_of)) else { continue };
+            if owner != me && sys.process(sysinfo::Pid::from_u32(owner)).is_none() {
+                p.kill();
+                ended += 1;
+            }
+        }
+        if let Ok(dir) = std::fs::read_dir(std::env::temp_dir()) {
+            for e in dir.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if let Some(owner) = name.starts_with("ferrous-browser-").then(|| owner_of(&name)).flatten() {
+                    if owner != me && sys.process(sysinfo::Pid::from_u32(owner)).is_none() {
+                        let _ = std::fs::remove_dir_all(e.path());
+                    }
+                }
+            }
+        }
+        if ended > 0 {
+            log::info!("browser source: ended {ended} browser process(es) left over from an earlier run");
+        }
+    });
+}
+
+/// Ends every process started with this profile folder (the browser may have handed over to a child that
+/// is no longer under the launched process).
+fn kill_profile(profile: &std::path::Path) {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always));
+    let want = format!("--user-data-dir={}", profile.display());
+    for p in sys.processes().values() {
+        if p.cmd().iter().any(|a| a.to_str() == Some(want.as_str())) {
+            p.kill();
+        }
+    }
 }
 
 fn rand_suffix() -> u64 {
@@ -196,12 +381,16 @@ fn run(
         s.set_read_timeout(Some(Duration::from_millis(200)))?;
     }
     let mut cdp = Cdp { ws, next_id: 0 };
-    let target = cdp.call(None, "Target.createTarget", json!({ "url": "about:blank" }))?;
+    // A window of its own, sized for this source: a background tab of a shared window would stop painting.
+    let target = cdp.call(None, "Target.createTarget", json!({ "url": "about:blank", "width": width, "height": height, "newWindow": true }))?;
     let target_id = target["targetId"].as_str().unwrap_or_default().to_string();
     let attached = cdp.call(None, "Target.attachToTarget", json!({ "targetId": target_id, "flatten": true }))?;
     let session = attached["sessionId"].as_str().unwrap_or_default().to_string();
     let s = Some(session.as_str());
     cdp.call(s, "Page.enable", json!({}))?;
+    // With several windows open only the newest counts as visible and focused; the others stop painting.
+    // These make every source's page behave as the one in front.
+    cdp.call(s, "Emulation.setFocusEmulationEnabled", json!({ "enabled": true }))?;
     cdp.call(s, "Emulation.setDeviceMetricsOverride", json!({ "width": width, "height": height, "deviceScaleFactor": 1, "mobile": false }))?;
     // Transparent page background, like OBS's browser source.
     cdp.call(s, "Emulation.setDefaultBackgroundColorOverride", json!({ "color": { "r": 0, "g": 0, "b": 0, "a": 0 } }))?;
@@ -214,32 +403,69 @@ fn run(
     }
     // Chromium sends a frame per paint; skip frames to honour the fps cap.
     let every_nth = if fps == 0 || fps >= 60 { 1 } else { (60 / fps).max(1) };
-    cdp.call(s, "Page.startScreencast", json!({ "format": "png", "maxWidth": width, "maxHeight": height, "everyNthFrame": every_nth }))?;
+    // Lossless WebP: the same pixels and transparency as PNG (checked pixel for pixel), about 5x smaller and
+    // cheaper to decode. If frames in it ever can't be read, this source goes back to PNG.
+    let mut format = if std::env::var_os("FERROUS_BROWSER_PNG").is_some() { "png" } else { "webp" };
+    let screencast = |cdp: &mut Cdp, format: &str| cdp.call(s, "Page.startScreencast", json!({ "format": format, "quality": 100, "maxWidth": width, "maxHeight": height, "everyNthFrame": every_nth }));
+    screencast(&mut cdp, format)?;
+    let mut bad_frames = 0;
     // Navigate last: the screencast must already be running on the page.
     cdp.send(s, "Page.navigate", json!({ "url": url }))?;
 
+    // The screencast only sends a frame when the page repaints, so a page that sits still (or a window
+    // that missed its paint) can leave the source empty. After a quiet spell, one snapshot of the page
+    // fills the gap; a page that is animating never needs it.
+    const QUIET: Duration = Duration::from_secs(3);
+    let mut last_frame = Instant::now();
+    let mut snapshot: Option<u64> = None;
     while !stop.load(Ordering::Relaxed) {
         let msg = match cdp.ws.read() {
-            Ok(m) => m,
-            Err(tungstenite::Error::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => continue,
+            Ok(m) => Some(m),
+            Err(tungstenite::Error::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => None,
             Err(e) => return Err(e.into()),
         };
-        let Message::Text(t) = msg else { continue };
+        if snapshot.is_none() && last_frame.elapsed() >= QUIET {
+            last_frame = Instant::now();
+            snapshot = Some(cdp.send(s, "Page.captureScreenshot", json!({ "format": "png", "fromSurface": true }))?);
+        }
+        let Some(Message::Text(t)) = msg else { continue };
         let v: Value = serde_json::from_str(&t)?;
+        if snapshot.is_some() && v["id"].as_u64() == snapshot {
+            snapshot = None;
+            if let Some(f) = v["result"]["data"].as_str().and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok()).and_then(|b| decode_frame(&b)) {
+                *latest.lock() = Some(f);
+            }
+        }
         if v["method"] == "Page.screencastFrame" {
+            last_frame = Instant::now();
             let p = &v["params"];
             if let Some(ack) = p["sessionId"].as_i64() {
                 cdp.send(s, "Page.screencastFrameAck", json!({ "sessionId": ack }))?;
             }
             if let Some(b64) = p["data"].as_str() {
                 if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
-                    if let Some(f) = decode_png(&bytes) {
-                        *latest.lock() = Some(f);
+                    match decode_frame(&bytes) {
+                        Some(f) => {
+                            bad_frames = 0;
+                            *latest.lock() = Some(f);
+                        }
+                        None if format == "webp" => {
+                            bad_frames += 1;
+                            if bad_frames >= 3 {
+                                log::warn!("browser source: WebP frames can't be read here, switching this source to PNG");
+                                format = "png";
+                                cdp.call(s, "Page.stopScreencast", json!({}))?;
+                                screencast(&mut cdp, format)?;
+                            }
+                        }
+                        None => {}
                     }
                 }
             }
         }
     }
+    // Close this source's window; the browser itself stays for the other sources.
+    let _ = cdp.send(None, "Target.closeTarget", json!({ "targetId": target_id }));
     Ok(())
 }
 
@@ -253,7 +479,7 @@ impl Source for BrowserSource {
     }
 
     fn pids(&self) -> Vec<u32> {
-        vec![self.child.id()]
+        vec![self.browser.pid]
     }
 }
 
@@ -263,9 +489,7 @@ impl Drop for BrowserSource {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.profile);
+        // The shared browser ends with its last source (see `SharedBrowser::drop`).
     }
 }
 
@@ -273,8 +497,12 @@ impl Drop for BrowserSource {
 mod tests {
     use super::*;
 
+    /// The tests share one browser, so they run one at a time.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
     #[test]
     fn renders_page_with_transparent_background() {
+        let _one = SERIAL.lock();
         if find_browser().is_none() {
             eprintln!("no browser; skipping");
             return;
@@ -298,5 +526,91 @@ mod tests {
         assert_eq!(&f.data[..4], &[0, 0, 255, 255], "red box at top-left");
         let i = ((150 * 320 + 300) * 4) as usize;
         assert_eq!(f.data[i + 3], 0, "page background is transparent");
+    }
+
+    #[test]
+    fn sources_share_one_browser_and_it_ends_with_the_last() {
+        let _one = SERIAL.lock();
+        if find_browser().is_none() {
+            eprintln!("no browser; skipping");
+            return;
+        }
+        let page = |c: &str| format!("data:text/html,<html><body style='margin:0'><div style='width:50px;height:50px;background:{c}'></div></body></html>");
+        let mut a = BrowserSource::start(&page("%23ff0000"), 200, 100, 30, "").expect("first");
+        let mut b = BrowserSource::start(&page("%2300ff00"), 300, 150, 30, "").expect("second");
+        assert_eq!(a.browser.pid, b.browser.pid, "one browser for both");
+        let pid = a.browser.pid;
+        let mut got = (None, None);
+        for _ in 0..100 {
+            std::thread::sleep(Duration::from_millis(100));
+            got = (a.latest_frame(), b.latest_frame());
+            // Wait for painted frames (the first one can be the blank page before it loads).
+            if got.0.as_ref().is_some_and(|f| f.data[3] == 255) && got.1.as_ref().is_some_and(|f| f.data[3] == 255) {
+                break;
+            }
+        }
+        eprintln!("frames: first {} second {}", got.0.is_some(), got.1.is_some());
+        let (fa, fb) = (got.0.expect("frame from the first"), got.1.expect("frame from the second"));
+        assert_eq!((fa.width, fa.height), (200, 100));
+        assert_eq!((fb.width, fb.height), (300, 150));
+        assert_eq!(&fa.data[..4], &[0, 0, 255, 255], "red page");
+        assert_eq!(&fb.data[..4], &[0, 255, 0, 255], "green page");
+        drop(a);
+        // The second keeps working with the first gone.
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(b.is_alive());
+        drop(b);
+        std::thread::sleep(Duration::from_millis(500));
+        #[cfg(unix)]
+        assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists(), "the browser ends with its last source");
+        let _ = pid;
+    }
+
+    #[test]
+    #[ignore]
+    fn stress_many_sources() {
+        let page = "data:text/html,<html><body style='margin:0'><div style='width:50px;height:50px;background:red;animation:a 1s infinite alternate'></div><style>@keyframes a{to{transform:translateX(300px)}}</style></body></html>";
+        let n: usize = std::env::var("N").ok().and_then(|v| v.parse().ok()).unwrap_or(18);
+        let srcs: Vec<_> = (0..n).map(|_| BrowserSource::start(page, 1920, 1080, 60, "").expect("start")).collect();
+        std::thread::sleep(Duration::from_secs(15));
+        let alive = srcs.iter().filter(|s| s.is_alive()).count();
+        eprintln!("alive {alive}/{n}");
+        let out = std::process::Command::new("sh").args(["-c", "echo procs $(pgrep -fc ferrous-browser-); ps -eo rss,args | grep ferrous-browser- | grep -v grep | awk '{s+=$1} END {print \"rss_mb\", s/1024}'; du -sm /tmp/ferrous-browser-* | awk '{s+=$1} END {print \"disk_mb\", s}'; uptime"]).output().unwrap();
+        eprintln!("{}", String::from_utf8_lossy(&out.stdout));
+    }
+
+    #[test]
+    #[ignore]
+    fn probe_screencast_webp() {
+        let b = SharedBrowser::acquire().unwrap();
+        let page = "data:text/html,<body style='margin:0'><div style='width:300px;height:120px;background:linear-gradient(90deg,%23ff0040,%2300a0ff,%23ffee00)'></div><div style='margin:10px;width:200px;height:80px;background:rgba(10,200,90,0.37);border-radius:30px;box-shadow:0 0 25px rgba(0,0,0,0.6)'></div><p style='font:20px serif;color:%23123456'>Sharp text 12345</p>";
+        for f in ["png", "webp"] {
+            let (ws, _) = tungstenite::connect(b.ws_url.as_str()).unwrap();
+            if let MaybeTlsStream::Plain(s) = ws.get_ref() {
+                s.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+            }
+            let mut cdp = Cdp { ws, next_id: 0 };
+            let t = cdp.call(None, "Target.createTarget", json!({ "url": "about:blank", "width": 400, "height": 300, "newWindow": true })).unwrap();
+            let a = cdp.call(None, "Target.attachToTarget", json!({ "targetId": t["targetId"], "flatten": true })).unwrap();
+            let sid = a["sessionId"].as_str().unwrap().to_string();
+            let s = Some(sid.as_str());
+            cdp.call(s, "Page.enable", json!({})).unwrap();
+            cdp.call(s, "Emulation.setDeviceMetricsOverride", json!({ "width": 400, "height": 300, "deviceScaleFactor": 1, "mobile": false })).unwrap();
+            cdp.call(s, "Emulation.setDefaultBackgroundColorOverride", json!({ "color": { "r": 0, "g": 0, "b": 0, "a": 0 } })).unwrap();
+            cdp.call(s, "Page.startScreencast", json!({ "format": f, "quality": 100, "maxWidth": 400, "maxHeight": 300, "everyNthFrame": 1 })).unwrap();
+            cdp.send(s, "Page.navigate", json!({ "url": page })).unwrap();
+            let end = Instant::now() + Duration::from_secs(3);
+            let mut last = Vec::new();
+            while Instant::now() < end {
+                let Ok(Message::Text(t)) = cdp.ws.read() else { continue };
+                let v: Value = serde_json::from_str(&t).unwrap();
+                if v["method"] == "Page.screencastFrame" {
+                    last = base64::engine::general_purpose::STANDARD.decode(v["params"]["data"].as_str().unwrap()).unwrap();
+                    cdp.send(s, "Page.screencastFrameAck", json!({ "sessionId": v["params"]["sessionId"] })).unwrap();
+                }
+            }
+            eprintln!("{f}: last frame {} bytes", last.len());
+            std::fs::write(format!("/tmp/probe.{f}"), &last).unwrap();
+        }
     }
 }

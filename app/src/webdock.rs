@@ -41,10 +41,27 @@ pub fn covered(ctx: &egui::Context, f: &WebFrame) -> bool {
 }
 
 /// Opens a URL in the user's default browser.
+/// Whether a page's pop-up is a sign-in window that must share the dock's profile (and its opener):
+/// a blank pop-up the page fills in itself, or an account provider's sign-in page.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn is_sign_in_popup(url: &str) -> bool {
+    let u = url.trim().to_ascii_lowercase();
+    if u.is_empty() || u.starts_with("about:") {
+        return true;
+    }
+    let host = u.split("://").nth(1).unwrap_or("").split(['/', '?', '#']).next().unwrap_or("");
+    const PROVIDERS: [&str; 14] = [
+        "accounts.google.com", "appleid.apple.com", "facebook.com", "twitter.com", "x.com", "tiktok.com",
+        "tiktokv.com", "line.me", "kakao.com", "login.live.com", "login.microsoftonline.com", "discord.com", "twitch.tv", "streamlabs.com",
+    ];
+    PROVIDERS.iter().any(|p| host == *p || host.ends_with(&format!(".{p}")))
+}
+
 pub fn open_external(url: &str) {
     #[cfg(windows)]
     {
-        let _ = std::process::Command::new("explorer").arg(url).spawn();
+        // The URL handler (not Explorer, which mangles some long addresses).
+        let _ = std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", url]).spawn();
     }
     #[cfg(not(windows))]
     {
@@ -73,7 +90,7 @@ mod imp {
     use wry::dpi::{PhysicalPosition, PhysicalSize};
     use wry::{NewWindowResponse, Rect, WebContext, WebView, WebViewBuilder};
 
-    use super::{covered, open_external, WebFrame};
+    use super::{covered, is_sign_in_popup, open_external, WebFrame};
 
     struct View {
         webview: WebView,
@@ -132,10 +149,16 @@ mod imp {
                         .with_bounds(rect)
                         .with_visible(show)
                         .with_background_color((0x14, 0x15, 0x1a, 255))
-                        // Pop-ups (sign-in, links) go to the real browser.
+                        // Sign-in pop-ups (Google, Apple, …) open as their own window sharing the
+                        // docks' profile, so the dock is signed in afterwards; other links go to
+                        // the real browser.
                         .with_new_window_req_handler(|url, _| {
-                            open_external(&url);
-                            NewWindowResponse::Deny
+                            if is_sign_in_popup(&url) {
+                                NewWindowResponse::Allow
+                            } else {
+                                open_external(&url);
+                                NewWindowResponse::Deny
+                            }
                         })
                         .build_as_child(window);
                     match built {

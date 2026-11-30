@@ -1,7 +1,7 @@
 //! Windows Graphics Capture (Windows 10 1903+), the same API OBS uses for
 //! its "Windows 10 (1903 and up)" capture method.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use ferrous_core::VideoFrame;
@@ -16,19 +16,93 @@ use windows_capture::settings::{
 };
 use windows_capture::window::Window;
 
+use crate::gpu_ring::Ring;
+use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use crate::{MonitorInfo, Source, WindowInfo};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
+/// The name of the program that owns a window, e.g. `cod.exe`. `Window::process_name` asks Windows for
+/// rights that anti-cheat protected and elevated games refuse, so those games never showed up; the
+/// limited-information request below is allowed for them.
+pub(crate) fn process_name_of(w: &Window) -> Option<String> {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
+    if let Ok(n) = w.process_name() {
+        return Some(n);
+    }
+    let pid = w.process_id().ok()?;
+    // SAFETY: plain Win32 calls; the handle is closed before returning and the buffer outlives the call.
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 520];
+        let mut len = buf.len() as u32;
+        let r = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len);
+        let _ = CloseHandle(h);
+        r.ok()?;
+        let path = String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]);
+        path.rsplit(['\\', '/']).next().filter(|n| !n.is_empty()).map(str::to_string)
+    }
+}
+
 #[derive(Clone)]
 struct Shared {
     latest: Arc<Mutex<Option<VideoFrame>>>,
+    /// The newest frame as a shared GPU texture (GPU-resident mode only).
+    latest_gpu: Arc<Mutex<Option<VideoFrame>>>,
     alive: Arc<AtomicBool>,
+    /// GPU-resident mode was asked for and has not failed.
+    gpu: Arc<AtomicBool>,
+    /// When the CPU frame was last asked for, in ms since `epoch`; in GPU mode the CPU copy only runs
+    /// while someone wants it (a filter or consumer the GPU path can't serve).
+    cpu_wanted: Arc<AtomicU64>,
+    epoch: std::time::Instant,
+    /// Set when the display is in HDR: capture scRGB and tone-map it, with this SDR white (nits).
+    hdr_white: Option<f32>,
+}
+
+impl Shared {
+    /// GPU capture is on globally and hasn't failed for this source. The global switch is read live:
+    /// a capture can start before the render thread applies the setting (game capture did, so it
+    /// silently stayed on the CPU path).
+    fn gpu_on(&self) -> bool {
+        crate::gpu_capture() && self.gpu.load(Ordering::Relaxed)
+    }
+
+    fn cpu_needed(&self) -> bool {
+        if !self.gpu_on() {
+            return true;
+        }
+        let last = self.cpu_wanted.load(Ordering::Relaxed);
+        last != 0 && (self.epoch.elapsed().as_millis() as u64).saturating_sub(last) < 2000
+    }
 }
 
 struct Handler {
     shared: Shared,
     pool: ferrous_core::FramePool,
+    ring: Option<Ring>,
+    /// HDR displays only: scRGB -> SDR on the GPU.
+    tonemap: Option<crate::hdr::ToneMapper>,
+}
+
+impl Handler {
+    /// Copies the captured texture into the shared ring (GPU to GPU) and publishes it.
+    fn publish_gpu(&mut self, frame: &Frame, tex: Option<&ID3D11Texture2D>) -> Result<(), BoxError> {
+        let (w, h) = (frame.width(), frame.height());
+        if self.ring.as_ref().is_none_or(|r| r.size() != (w, h)) {
+            self.ring = Some(Ring::new(frame.device(), frame.device_context(), w, h)?);
+        }
+        let ring = self.ring.as_mut().expect("ring just made");
+        if let Some(f) = ring.publish(frame.device_context(), tex.unwrap_or(frame.as_raw_texture()))? {
+            if self.shared.latest_gpu.lock().is_none() {
+                log::info!("GPU capture: sharing captured frames on the GPU ({w}x{h})");
+            }
+            *self.shared.latest_gpu.lock() = Some(f);
+        }
+        Ok(())
+    }
 }
 
 impl GraphicsCaptureApiHandler for Handler {
@@ -36,7 +110,7 @@ impl GraphicsCaptureApiHandler for Handler {
     type Error = BoxError;
 
     fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
-        Ok(Self { shared: ctx.flags, pool: ferrous_core::FramePool::default() })
+        Ok(Self { shared: ctx.flags, pool: ferrous_core::FramePool::default(), ring: None, tonemap: None })
     }
 
     fn on_frame_arrived(
@@ -44,6 +118,41 @@ impl GraphicsCaptureApiHandler for Handler {
         frame: &mut Frame,
         _control: InternalCaptureControl,
     ) -> Result<(), Self::Error> {
+        // On an HDR display the capture is scRGB: tone-map it to an ordinary BGRA picture first.
+        let mapped = match self.shared.hdr_white {
+            Some(white) => {
+                if self.tonemap.is_none() {
+                    self.tonemap = Some(crate::hdr::ToneMapper::new(frame.device(), white)?);
+                }
+                let (w, h) = (frame.width(), frame.height());
+                let tm = self.tonemap.as_mut().expect("made above");
+                Some(tm.run(frame.device(), frame.device_context(), frame.as_raw_texture(), w, h)?)
+            }
+            None => None,
+        };
+        if self.shared.gpu_on() {
+            if let Err(e) = self.publish_gpu(frame, mapped.as_ref()) {
+                // Whatever went wrong, the ordinary CPU path still works: use it from now on.
+                log::warn!("GPU capture failed, using the CPU path: {e}");
+                self.shared.gpu.store(false, Ordering::Relaxed);
+                *self.shared.latest_gpu.lock() = None;
+                self.ring = None;
+            }
+        }
+        if !self.shared.cpu_needed() {
+            return Ok(());
+        }
+        if mapped.is_some() {
+            let (w, h) = (frame.width(), frame.height());
+            let row = w as usize * 4;
+            let (mut pixels, _) = self.pool.take(row * h as usize);
+            let tm = self.tonemap.as_mut().expect("made with `mapped`");
+            tm.read(frame.device(), frame.device_context(), |y, src| pixels[y * row..(y + 1) * row].copy_from_slice(src))?;
+            let f = VideoFrame::new(w, h, pixels);
+            self.pool.track(&f);
+            *self.shared.latest.lock() = Some(f);
+            return Ok(());
+        }
         let mut buffer = frame.buffer()?;
         let (w, h) = (buffer.width(), buffer.height());
         let (row, pitch) = (w as usize * 4, buffer.row_pitch() as usize);
@@ -77,8 +186,17 @@ pub struct WgcSource {
 /// for no more than ~1.3x the canvas rate keeps all the frames a canvas can
 /// use, at any rate: at 144 fps the limit sits above the monitor's own and
 /// changes nothing. Needs Windows 11 22H2; older versions deliver every frame.
-fn min_interval(canvas_fps: u32) -> MinimumUpdateIntervalSettings {
-    if canvas_fps == 0 || !GraphicsCaptureApi::is_minimum_update_interval_supported().unwrap_or(false) {
+///
+/// `max_fps` is the source's own limit (0 = none): below the canvas rate it wins, with a tenth of a
+/// frame of slack so display-refresh jitter doesn't drop every other frame.
+fn min_interval(canvas_fps: u32, max_fps: u32) -> MinimumUpdateIntervalSettings {
+    if !GraphicsCaptureApi::is_minimum_update_interval_supported().unwrap_or(false) {
+        return MinimumUpdateIntervalSettings::Default;
+    }
+    if max_fps > 0 && (canvas_fps == 0 || max_fps < canvas_fps) {
+        return MinimumUpdateIntervalSettings::Custom(std::time::Duration::from_secs_f64(0.9 / f64::from(max_fps)));
+    }
+    if canvas_fps == 0 {
         return MinimumUpdateIntervalSettings::Default;
     }
     MinimumUpdateIntervalSettings::Custom(std::time::Duration::from_secs_f64(0.75 / f64::from(canvas_fps)))
@@ -96,11 +214,21 @@ fn cursor(on: bool) -> CursorCaptureSettings {
 }
 
 impl WgcSource {
-    fn start<T>(item: T, capture_cursor: bool, canvas_fps: u32) -> anyhow::Result<Self>
+    fn start<T>(item: T, capture_cursor: bool, canvas_fps: u32, max_fps: u32) -> anyhow::Result<Self>
     where
         T: TryInto<windows_capture::settings::GraphicsCaptureItemType> + Send + 'static,
     {
-        let shared = Shared { latest: Arc::new(Mutex::new(None)), alive: Arc::new(AtomicBool::new(true)) };
+        let shared = Shared {
+            latest: Arc::new(Mutex::new(None)),
+            latest_gpu: Arc::new(Mutex::new(None)),
+            alive: Arc::new(AtomicBool::new(true)),
+            // "Not failed": whether GPU capture is wanted at all is `crate::gpu_capture()`, read live.
+            gpu: Arc::new(AtomicBool::new(true)),
+            cpu_wanted: Arc::new(AtomicU64::new(0)),
+            epoch: std::time::Instant::now(),
+            hdr_white: crate::hdr::hdr_display(),
+        };
+        let color = if shared.hdr_white.is_some() { ColorFormat::Rgba16F } else { ColorFormat::Bgra8 };
         let settings = Settings::new(
             item,
             cursor(capture_cursor),
@@ -111,9 +239,9 @@ impl WgcSource {
                 DrawBorderSettings::Default
             },
             SecondaryWindowSettings::Default,
-            min_interval(canvas_fps),
+            min_interval(canvas_fps, max_fps),
             DirtyRegionSettings::Default,
-            ColorFormat::Bgra8,
+            color,
             shared.clone(),
         );
         let control = Handler::start_free_threaded(settings)
@@ -122,29 +250,40 @@ impl WgcSource {
     }
 
     /// `index` is zero-based, in enumeration order.
-    pub fn monitor(index: usize, capture_cursor: bool, canvas_fps: u32) -> anyhow::Result<Self> {
+    pub fn monitor(index: usize, capture_cursor: bool, canvas_fps: u32, max_fps: u32) -> anyhow::Result<Self> {
         let monitors = Monitor::enumerate().map_err(|e| anyhow::anyhow!("{e}"))?;
         let monitor = monitors
             .get(index)
             .copied()
             .or_else(|| Monitor::primary().ok())
             .ok_or_else(|| anyhow::anyhow!("no monitor found"))?;
-        Self::start(monitor, capture_cursor, canvas_fps)
+        Self::start(monitor, capture_cursor, canvas_fps, max_fps)
     }
 
-    pub fn window(title_contains: &str, capture_cursor: bool, canvas_fps: u32) -> anyhow::Result<Self> {
+    pub fn window(title_contains: &str, capture_cursor: bool, canvas_fps: u32, max_fps: u32) -> anyhow::Result<Self> {
         if title_contains.trim().is_empty() {
             anyhow::bail!("no window selected");
         }
         let window = Window::from_contains_name(title_contains)
             .map_err(|_| anyhow::anyhow!("window \"{title_contains}\" not found"))?;
-        Self::start(window, capture_cursor, canvas_fps)
+        Self::start(window, capture_cursor, canvas_fps, max_fps)
     }
 }
 
 impl Source for WgcSource {
     fn latest_frame(&mut self) -> Option<VideoFrame> {
+        if self.shared.gpu_on() {
+            // A consumer that can't use the GPU frame: start (and keep) making CPU frames.
+            self.shared.cpu_wanted.store((self.shared.epoch.elapsed().as_millis() as u64).max(1), Ordering::Relaxed);
+        }
         self.shared.latest.lock().clone()
+    }
+
+    fn latest_gpu_frame(&mut self) -> Option<VideoFrame> {
+        if !self.shared.gpu_on() {
+            return None;
+        }
+        self.shared.latest_gpu.lock().clone()
     }
 
     fn is_alive(&self) -> bool {
@@ -164,12 +303,33 @@ impl Drop for WgcSource {
 }
 
 /// Programs that are never "the game" when detecting automatically.
-const NOT_GAMES: [&str; 8] = ["explorer.exe", "searchhost.exe", "startmenuexperiencehost.exe", "shellexperiencehost.exe", "applicationframehost.exe", "textinputhost.exe", "lockapp.exe", "dwm.exe"];
+// (ApplicationFrameHost is not listed: Game Pass / Microsoft Store games run in its windows, and a window that
+// covers the whole monitor is not the Settings app anyway.)
+const NOT_GAMES: [&str; 7] = ["explorer.exe", "searchhost.exe", "startmenuexperiencehost.exe", "shellexperiencehost.exe", "textinputhost.exe", "lockapp.exe", "dwm.exe"];
+
+/// A few pixels of slack: borderless games are often a pixel or two short of the monitor.
+const FULLSCREEN_SLACK: i32 = 4;
 
 fn covers_monitor(w: &Window) -> bool {
     let (Some(m), Ok(r)) = (w.monitor(), w.rect()) else { return false };
     let (mw, mh) = (m.width().unwrap_or(0) as i32, m.height().unwrap_or(0) as i32);
-    mw > 0 && (r.right - r.left) >= mw && (r.bottom - r.top) >= mh
+    mw > 0 && (r.right - r.left) >= mw - FULLSCREEN_SLACK && (r.bottom - r.top) >= mh - FULLSCREEN_SLACK
+}
+
+/// For the log when nothing qualifies: the biggest visible windows and the size of the monitor they are on.
+fn describe_big_windows() -> String {
+    let mut v: Vec<(i64, String)> = Window::enumerate()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|w| w.is_valid())
+        .filter_map(|w| {
+            let area = w.width().ok()? as i64 * w.height().ok()? as i64;
+            let mon = w.monitor().and_then(|m| Some((m.width().ok()?, m.height().ok()?))).unwrap_or((0, 0));
+            Some((area, format!("{} {}x{} (monitor {}x{})", process_name_of(&w).unwrap_or_default(), w.width().unwrap_or(0), w.height().unwrap_or(0), mon.0, mon.1)))
+        })
+        .collect();
+    v.sort_by_key(|(a, _)| std::cmp::Reverse(*a));
+    v.into_iter().take(4).map(|(_, d)| d).collect::<Vec<_>>().join("; ")
 }
 
 /// The window to capture: the named program's biggest window, or (automatic)
@@ -182,31 +342,89 @@ fn find_game(program: &str) -> Option<Window> {
         return Window::enumerate()
             .unwrap_or_default()
             .into_iter()
-            .filter(|w| usable(w) && w.process_name().is_ok_and(|p| p.to_lowercase() == want))
+            .filter(|w| usable(w) && process_name_of(w).is_some_and(|p| p.to_lowercase() == want))
             .max_by_key(|w| w.width().unwrap_or(0) as i64 * w.height().unwrap_or(0) as i64);
     }
-    let not_shell = |w: &Window| w.process_name().is_ok_and(|p| !NOT_GAMES.contains(&p.to_lowercase().as_str()));
+    let not_shell = |w: &Window| process_name_of(w).is_none_or(|p| !NOT_GAMES.contains(&p.to_lowercase().as_str()));
     let front = Window::foreground().ok().filter(|w| usable(w) && not_shell(w) && covers_monitor(w));
     front.or_else(|| Window::enumerate().unwrap_or_default().into_iter().find(|w| usable(w) && not_shell(w) && covers_monitor(w)))
 }
 
 /// Game Capture: finds the game itself and follows it, restarting the
 /// capture when the game closes, restarts or a different one comes up.
+///
+/// The search runs on a helper thread, never on the render thread: reading a window's title sends
+/// that window a message, and a game that is still loading (or hung) doesn't answer for seconds,
+/// which stalled rendering and with it every recording, stream and Link.
 pub struct GameSource {
     program: String,
     cursor: bool,
     fps: u32,
+    max_fps: u32,
     inner: Option<(WgcSource, u32, String)>,
     last_check: std::time::Instant,
+    last_report: Option<std::time::Instant>,
+    /// The search in flight, if any: its answer arrives here.
+    search: Option<crossbeam_channel::Receiver<Found>>,
+    /// Where the game's audio goes, when it is being captured, and the capture of the process
+    /// currently followed.
+    audio_sink: Option<crate::AudioSink>,
+    audio: Option<(u32, crate::appaudio::AppAudioSource)>,
+}
+
+/// What a search found.
+enum Found {
+    /// No game; with a description of the biggest windows when a report was due.
+    Nothing(Option<String>),
+    /// The same window that is already captured.
+    Same,
+    /// A new game window, its capture already started (or failed to start).
+    Started(anyhow::Result<WgcSource>, u32, String),
 }
 
 impl GameSource {
-    pub fn new(program: &str, cursor: bool, fps: u32) -> Self {
-        Self { program: program.to_string(), cursor, fps, inner: None, last_check: std::time::Instant::now() - std::time::Duration::from_secs(10) }
+    pub fn new(program: &str, cursor: bool, fps: u32, max_fps: u32, audio_sink: Option<crate::AudioSink>) -> Self {
+        Self { program: program.to_string(), cursor, fps, max_fps, inner: None, last_check: std::time::Instant::now() - std::time::Duration::from_secs(10), last_report: None, search: None, audio_sink, audio: None }
     }
 
-    /// Looks for the game about once a second (cheap, but not every frame).
+    /// Keeps the audio capture on the game being followed: started when one is found, replaced when
+    /// another comes up or the capture dies, dropped when the game goes. (Dropping waits for the
+    /// capture thread, so it happens off the render thread.)
+    fn sync_audio(&mut self) {
+        let Some(sink) = self.audio_sink.clone() else { return };
+        let want = self.inner.as_ref().map(|(_, pid, _)| *pid).filter(|pid| *pid != 0);
+        let stale = match (&self.audio, want) {
+            (Some((pid, a)), Some(w)) => *pid != w || !a.is_alive(),
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if stale {
+            if let Some(old) = self.audio.take() {
+                std::thread::spawn(move || drop(old));
+            }
+        }
+        if self.audio.is_none() {
+            if let Some(pid) = want {
+                match crate::appaudio::AppAudioSource::start_pid(pid, sink) {
+                    Ok(a) => self.audio = Some((pid, a)),
+                    Err(e) => log::warn!("game capture: audio: {e}"),
+                }
+            }
+        }
+    }
+
+    /// Looks for the game about once a second (cheap, but not every frame), without waiting for it.
     fn follow(&mut self) {
+        if let Some(rx) = &self.search {
+            match rx.try_recv() {
+                Ok(found) => {
+                    self.search = None;
+                    self.found(found);
+                }
+                Err(crossbeam_channel::TryRecvError::Empty) => return,
+                Err(crossbeam_channel::TryRecvError::Disconnected) => self.search = None,
+            }
+        }
         let dead = self.inner.as_ref().is_some_and(|(s, ..)| !s.is_alive());
         if !dead && self.last_check.elapsed() < std::time::Duration::from_secs(1) {
             return;
@@ -220,14 +438,51 @@ impl GameSource {
         if self.inner.is_some() && !self.program.trim().is_empty() {
             return;
         }
-        let Some(w) = find_game(&self.program) else { return };
-        let ident = (w.process_id().unwrap_or(0), w.title().unwrap_or_default());
-        if self.inner.as_ref().is_some_and(|(_, pid, title)| *pid == ident.0 && *title == ident.1) {
-            return;
+        // Say why every few minutes, so "it isn't detecting my game" can be answered from the log.
+        let report = self.last_report.is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(300));
+        let (program, cursor, fps, max_fps) = (self.program.clone(), self.cursor, self.fps, self.max_fps);
+        let current = self.inner.as_ref().map(|(_, pid, title)| (*pid, title.clone()));
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let spawned = std::thread::Builder::new().name("game search".into()).spawn(move || {
+            let found = match find_game(&program) {
+                None => Found::Nothing(report.then(describe_big_windows)),
+                Some(w) => {
+                    let ident = (w.process_id().unwrap_or(0), w.title().unwrap_or_default());
+                    if current.is_some_and(|c| c == ident) {
+                        Found::Same
+                    } else {
+                        log::info!("game capture: capturing {} \"{}\"", process_name_of(&w).unwrap_or_default(), ident.1.chars().filter(|c| !c.is_control() && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{feff}')).collect::<String>());
+                        Found::Started(WgcSource::start(w, cursor, fps, max_fps), ident.0, ident.1)
+                    }
+                }
+            };
+            // Nobody waiting any more (the source was removed): the capture just started is dropped.
+            let _ = tx.send(found);
+        });
+        if spawned.is_ok() {
+            self.search = Some(rx);
         }
-        match WgcSource::start(w, self.cursor, self.fps) {
-            Ok(s) => self.inner = Some((s, ident.0, ident.1)),
-            Err(e) => log::warn!("game capture: {e}"),
+    }
+
+    fn found(&mut self, found: Found) {
+        match found {
+            Found::Nothing(report) => {
+                if let Some(windows) = report {
+                    self.last_report = Some(std::time::Instant::now());
+                    if self.program.trim().is_empty() {
+                        log::info!("game capture: no full-screen window found; biggest windows: {windows}");
+                    } else {
+                        log::info!("game capture: no window from {} found; biggest windows: {windows}", self.program);
+                    }
+                }
+            }
+            Found::Same => {}
+            Found::Started(Ok(s), pid, title) => {
+                self.inner = Some((s, pid, title));
+                // Losing the game later is reported straight away.
+                self.last_report = None;
+            }
+            Found::Started(Err(e), ..) => log::warn!("game capture: {e}"),
         }
     }
 }
@@ -235,7 +490,14 @@ impl GameSource {
 impl Source for GameSource {
     fn latest_frame(&mut self) -> Option<VideoFrame> {
         self.follow();
+        self.sync_audio();
         self.inner.as_mut().and_then(|(s, ..)| s.latest_frame())
+    }
+
+    fn latest_gpu_frame(&mut self) -> Option<VideoFrame> {
+        self.follow();
+        self.sync_audio();
+        self.inner.as_mut().and_then(|(s, ..)| s.latest_gpu_frame())
     }
 
     fn is_alive(&self) -> bool {
@@ -243,11 +505,18 @@ impl Source for GameSource {
     }
 
     fn update(&mut self, config: &ferrous_core::SourceConfig) -> bool {
-        if let ferrous_core::SourceConfig::GameCapture { program, capture_cursor } = config {
-            if *program != self.program || *capture_cursor != self.cursor {
+        if let ferrous_core::SourceConfig::GameCapture { program, capture_cursor, capture_audio, max_fps } = config {
+            // Turning the audio on or off needs a mixer channel made or released: recreate.
+            if *capture_audio != self.audio_sink.is_some() {
+                return false;
+            }
+            if *program != self.program || *capture_cursor != self.cursor || *max_fps != self.max_fps {
                 self.program = program.clone();
                 self.cursor = *capture_cursor;
+                self.max_fps = *max_fps;
                 self.inner = None;
+                // A search for the old settings is forgotten (its capture, if any, is dropped).
+                self.search = None;
                 self.last_check = std::time::Instant::now() - std::time::Duration::from_secs(10);
             }
             return true;
@@ -282,7 +551,7 @@ pub fn list_windows() -> Vec<WindowInfo> {
             if title.trim().is_empty() {
                 return None;
             }
-            Some(WindowInfo { title, process: w.process_name().unwrap_or_default() })
+            Some(WindowInfo { title, process: process_name_of(&w).unwrap_or_default() })
         })
         .collect()
 }

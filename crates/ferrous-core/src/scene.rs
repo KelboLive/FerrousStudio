@@ -8,14 +8,36 @@ use serde::{Deserialize, Serialize};
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SourceConfig {
     /// Capture a whole monitor via Windows Graphics Capture.
-    DisplayCapture { monitor_index: usize, capture_cursor: bool },
+    DisplayCapture {
+        monitor_index: usize,
+        capture_cursor: bool,
+        /// Most pictures a second to capture; 0 = automatic (a little above the canvas rate).
+        #[serde(default)]
+        max_fps: u32,
+    },
     /// Capture a single window (matched by a substring of its title).
-    WindowCapture { title_contains: String, capture_cursor: bool },
+    WindowCapture {
+        title_contains: String,
+        capture_cursor: bool,
+        /// Most pictures a second to capture; 0 = automatic (a little above the canvas rate).
+        #[serde(default)]
+        max_fps: u32,
+    },
     /// Follows a game: the full-screen (or borderless) app in front, or the
     /// named program (`"game.exe"`; empty = detect automatically). Uses the
     /// same low-overhead Windows capture as the other sources, with no code
     /// injected into the game, so anti-cheat leaves it alone.
-    GameCapture { program: String, capture_cursor: bool },
+    GameCapture {
+        program: String,
+        capture_cursor: bool,
+        /// Also capture the audio of the game being captured (its process and the programs it
+        /// started), into this source's own mixer channel.
+        #[serde(default)]
+        capture_audio: bool,
+        /// Most pictures a second to capture; 0 = automatic (a little above the canvas rate).
+        #[serde(default)]
+        max_fps: u32,
+    },
     /// A still image from disk (PNG, JPEG, BMP, GIF, WebP).
     Image { path: PathBuf },
     /// A solid color rectangle.
@@ -152,6 +174,105 @@ pub struct Transform {
     /// Degrees clockwise, about the centre of the scaled, cropped box.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub rotation: f32,
+    /// How the source is resampled when scaled (OBS's Scale Filtering).
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub scale_filter: ScaleFilter,
+    /// How the source mixes with what's under it (OBS's Blending Mode).
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub blend: BlendMode,
+}
+
+fn is_default<T: Default + PartialEq>(v: &T) -> bool {
+    *v == T::default()
+}
+
+/// Resampling used when a source is drawn at another size.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScaleFilter {
+    /// Bilinear, averaging over the footprint when shrunk (sharp, no shimmer).
+    #[default]
+    Auto,
+    /// Nearest pixel: blocky, for pixel art.
+    Point,
+    /// One bilinear tap: soft, may shimmer when shrunk a lot.
+    Bilinear,
+    /// Sharper than bilinear when enlarging.
+    Bicubic,
+    /// Sharpest when enlarging; can ring around hard edges.
+    Lanczos,
+    /// Averages the source pixels each output pixel covers.
+    Area,
+}
+
+impl ScaleFilter {
+    pub const ALL: [ScaleFilter; 6] = [Self::Auto, Self::Point, Self::Bilinear, Self::Bicubic, Self::Lanczos, Self::Area];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Default",
+            Self::Point => "Point",
+            Self::Bilinear => "Bilinear",
+            Self::Bicubic => "Bicubic",
+            Self::Lanczos => "Lanczos",
+            Self::Area => "Area",
+        }
+    }
+
+    /// OBS's `scale_filter` name.
+    pub fn from_obs(name: &str) -> Self {
+        match name {
+            "point" => Self::Point,
+            "bilinear" => Self::Bilinear,
+            "bicubic" => Self::Bicubic,
+            "lanczos" => Self::Lanczos,
+            "area" => Self::Area,
+            _ => Self::Auto,
+        }
+    }
+}
+
+/// How a source's colours combine with the picture under it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlendMode {
+    #[default]
+    Normal,
+    Additive,
+    Subtract,
+    Screen,
+    Multiply,
+    Lighten,
+    Darken,
+}
+
+impl BlendMode {
+    pub const ALL: [BlendMode; 7] = [Self::Normal, Self::Additive, Self::Subtract, Self::Screen, Self::Multiply, Self::Lighten, Self::Darken];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "Normal",
+            Self::Additive => "Additive",
+            Self::Subtract => "Subtract",
+            Self::Screen => "Screen",
+            Self::Multiply => "Multiply",
+            Self::Lighten => "Lighten",
+            Self::Darken => "Darken",
+        }
+    }
+
+    /// OBS's `blend_type` name.
+    pub fn from_obs(name: &str) -> Self {
+        match name {
+            "additive" => Self::Additive,
+            "subtract" => Self::Subtract,
+            "screen" => Self::Screen,
+            "multiply" => Self::Multiply,
+            "lighten" => Self::Lighten,
+            "darken" => Self::Darken,
+            _ => Self::Normal,
+        }
+    }
 }
 
 fn is_zero(v: &f32) -> bool {
@@ -164,7 +285,7 @@ fn one() -> f32 {
 
 impl Default for Transform {
     fn default() -> Self {
-        Self { x: 0.0, y: 0.0, scale_x: 1.0, scale_y: 1.0, crop: [0; 4], opacity: 1.0, rotation: 0.0 }
+        Self { x: 0.0, y: 0.0, scale_x: 1.0, scale_y: 1.0, crop: [0; 4], opacity: 1.0, rotation: 0.0, scale_filter: ScaleFilter::Auto, blend: BlendMode::Normal }
     }
 }
 
@@ -360,6 +481,78 @@ pub struct SceneItem {
     /// Layout imported from OBS that needs the source's size to resolve.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_layout: Option<PendingLayout>,
+    /// Tint of the item's row in the Sources list (OBS's Set Color).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<[u8; 3]>,
+    /// Animations when the item is shown or hidden (on stream too). `None` = cut.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_transition: Option<ItemTransition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hide_transition: Option<ItemTransition>,
+}
+
+/// How a source appears or disappears when its visibility is switched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemTransition {
+    pub kind: ItemTransitionKind,
+    /// Length in milliseconds.
+    pub ms: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemTransitionKind {
+    Fade,
+    /// Slides (and fades) in from, or out towards, a side.
+    SlideLeft,
+    SlideRight,
+    SlideUp,
+    SlideDown,
+    /// Grows from (or shrinks to) its centre while fading.
+    Zoom,
+}
+
+impl ItemTransitionKind {
+    pub const ALL: [ItemTransitionKind; 6] = [Self::Fade, Self::SlideLeft, Self::SlideRight, Self::SlideUp, Self::SlideDown, Self::Zoom];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fade => "Fade",
+            Self::SlideLeft => "Slide left",
+            Self::SlideRight => "Slide right",
+            Self::SlideUp => "Slide up",
+            Self::SlideDown => "Slide down",
+            Self::Zoom => "Zoom",
+        }
+    }
+}
+
+impl ItemTransition {
+    /// `t` part way through: `shown` is how much of the item is in (0 gone, 1 fully there).
+    /// Slides move towards their side on the way in and out, by the item's own size.
+    pub fn apply(&self, t: &Transform, shown: f32, src: (u32, u32)) -> Transform {
+        let k = shown.clamp(0.0, 1.0);
+        let e = k * k * (3.0 - 2.0 * k);
+        let mut out = *t;
+        out.opacity = t.opacity * e;
+        let (w, h) = t.output_size(src.0, src.1);
+        let off = 1.0 - e;
+        match self.kind {
+            ItemTransitionKind::Fade => {}
+            ItemTransitionKind::SlideLeft => out.x += w * off,
+            ItemTransitionKind::SlideRight => out.x -= w * off,
+            ItemTransitionKind::SlideUp => out.y += h * off,
+            ItemTransitionKind::SlideDown => out.y -= h * off,
+            ItemTransitionKind::Zoom => {
+                let s = 0.6 + 0.4 * e;
+                out.scale_x *= s;
+                out.scale_y *= s;
+                out.x += w * (1.0 - s) / 2.0;
+                out.y += h * (1.0 - s) / 2.0;
+            }
+        }
+        out
+    }
 }
 
 /// OBS-style placement: `transform.x/y` is the item's alignment point, and
@@ -599,7 +792,9 @@ impl Default for Transition {
 pub struct SceneCollection {
     pub scenes: Vec<Scene>,
     /// The program (live) scene.
+    #[serde(default)]
     pub current: usize,
+    #[serde(default)]
     next_id: u64,
     /// Used whenever the program scene changes.
     #[serde(default)]
@@ -613,7 +808,7 @@ impl Default for SceneCollection {
         c.scenes[0].items.push(SceneItem {
             id,
             name: "Display Capture".into(),
-            source: SourceConfig::DisplayCapture { monitor_index: 0, capture_cursor: true },
+            source: SourceConfig::DisplayCapture { monitor_index: 0, capture_cursor: true, max_fps: 0 },
             visible: true,
             locked: false,
     keep_running: false,
@@ -626,6 +821,9 @@ impl Default for SceneCollection {
             audio_muted: false,
             audio_sync_ms: 0,
             pending_layout: None,
+            color: None,
+            show_transition: None,
+            hide_transition: None,
         });
         c
     }
@@ -663,6 +861,122 @@ impl SceneCollection {
         }
     }
 
+    /// Where `id` lives: (scene index, item index).
+    fn locate(&self, id: u64) -> Option<(usize, usize)> {
+        self.scenes.iter().enumerate().find_map(|(si, sc)| sc.items.iter().position(|i| i.id == id).map(|ii| (si, ii)))
+    }
+
+    /// The source a clone of `id` should point at: `id` itself, or, when
+    /// `id` is already a clone, what it clones (clones of clones show nothing).
+    pub fn clone_target(&self, id: u64) -> Option<u64> {
+        let (si, ii) = self.locate(id)?;
+        Some(match &self.scenes[si].items[ii].source {
+            SourceConfig::Clone { source } => *source,
+            _ => id,
+        })
+    }
+
+    /// Adds, right above `id` in `scene`, a Source Clone showing the same
+    /// picture with the same layout. Duplicating without opening the
+    /// capture a second time (a webcam can't be opened twice).
+    pub fn duplicate_item(&mut self, scene: usize, id: u64) -> Option<u64> {
+        let target = self.clone_target(id)?;
+        let scene = scene.min(self.scenes.len() - 1);
+        let at = self.scenes[scene].items.iter().position(|i| i.id == id)?;
+        let new_id = self.alloc_id();
+        let src = &self.scenes[scene].items[at];
+        let mut item = src.clone();
+        item.id = new_id;
+        item.name = format!("{} copy", src.name);
+        item.source = SourceConfig::Clone { source: target };
+        item.video_filters = Default::default();
+        item.audio_filters = Default::default();
+        item.audio_muted = true;
+        item.pending_layout = None;
+        self.scenes[scene].items.insert(at + 1, item);
+        if let Some(p) = self.scenes[scene].vertical.iter().find(|p| p.item_id == id).cloned() {
+            self.scenes[scene].vertical.push(VerticalPlacement { item_id: new_id, ..p });
+        }
+        Some(new_id)
+    }
+
+    /// Pastes a copied item into `scene` (above everything): as a reference (a Source Clone of the
+    /// original, nothing opened twice) or a duplicate (its own copy of the source).
+    pub fn paste_item(&mut self, scene: usize, copied: &SceneItem, reference: bool) -> u64 {
+        let new_id = self.alloc_id();
+        let scene = scene.min(self.scenes.len() - 1);
+        let mut item = copied.clone();
+        item.id = new_id;
+        item.pending_layout = None;
+        if reference {
+            let target = self.clone_target(copied.id).unwrap_or(copied.id);
+            if !matches!(copied.source, SourceConfig::Scene { .. }) {
+                item.source = SourceConfig::Clone { source: target };
+            }
+        }
+        let taken = |n: &str| self.scenes[scene].items.iter().any(|i| i.name == n);
+        if taken(&item.name) {
+            let base = item.name.clone();
+            item.name = (2..).map(|k| format!("{base} {k}")).find(|n| !taken(n)).unwrap_or(base);
+        }
+        self.scenes[scene].items.push(item);
+        new_id
+    }
+
+    /// Copies a scene with its layout. Captures (screens, cameras, browsers,
+    /// plugins) become clones of the originals so nothing is opened twice;
+    /// images, colours, text and the like are copied outright.
+    pub fn duplicate_scene(&mut self, index: usize) -> Option<usize> {
+        let mut copy = self.scenes.get(index)?.clone();
+        copy.name = format!("{} copy", copy.name);
+        let mut remap = Vec::new();
+        for item in &mut copy.items {
+            let old = item.id;
+            item.id = self.alloc_id();
+            remap.push((old, item.id));
+            let live = matches!(
+                item.source,
+                SourceConfig::DisplayCapture { .. }
+                    | SourceConfig::WindowCapture { .. }
+                    | SourceConfig::GameCapture { .. }
+                    | SourceConfig::VideoDevice { .. }
+                    | SourceConfig::Browser { .. }
+                    | SourceConfig::LinkReceiver { .. }
+                    | SourceConfig::Plugin { .. }
+                    | SourceConfig::ObsPlugin { .. }
+            );
+            if live {
+                item.source = SourceConfig::Clone { source: old };
+                item.audio_muted = true;
+            }
+        }
+        for p in &mut copy.vertical {
+            if let Some((_, new)) = remap.iter().find(|(o, _)| *o == p.item_id) {
+                p.item_id = *new;
+            }
+        }
+        let at = index + 1;
+        self.scenes.insert(at, copy);
+        if self.current >= at {
+            self.current += 1;
+        }
+        Some(at)
+    }
+
+    /// Moves a scene up (-1) or down (+1) the list; returns its new index.
+    pub fn move_scene(&mut self, index: usize, delta: isize) -> Option<usize> {
+        let to = index.checked_add_signed(delta).filter(|t| *t < self.scenes.len() && index < self.scenes.len())?;
+        let was_current = self.current == index;
+        let other_current = self.current == to;
+        self.scenes.swap(index, to);
+        if was_current {
+            self.current = to;
+        } else if other_current {
+            self.current = index;
+        }
+        Some(to)
+    }
+
     pub fn add_item(&mut self, name: impl Into<String>, source: SourceConfig) -> u64 {
         let cur = self.current;
         self.add_item_to(cur, name, source)
@@ -687,6 +1001,9 @@ impl SceneCollection {
             audio_muted: false,
             audio_sync_ms: 0,
             pending_layout: None,
+            color: None,
+            show_transition: None,
+            hide_transition: None,
         });
         id
     }
@@ -697,6 +1014,8 @@ impl SceneCollection {
         if c.scenes.is_empty() {
             c.scenes.push(Scene::new("Scene"));
         }
+        // A hand-edited file can point at a scene that isn't there.
+        c.current = c.current.min(c.scenes.len() - 1);
         // Repair id counter in case the file was edited by hand.
         let max = c.scenes.iter().flat_map(|s| &s.items).map(|i| i.id).max().unwrap_or(0);
         c.next_id = c.next_id.max(max + 1);
@@ -704,7 +1023,7 @@ impl SceneCollection {
     }
 
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
-        std::fs::write(path, serde_json::to_string_pretty(self)?)?;
+        crate::paths::write_atomic(path, serde_json::to_string_pretty(self)?, None)?;
         Ok(())
     }
 
@@ -716,6 +1035,25 @@ impl SceneCollection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loading_repairs_an_out_of_range_current_scene_and_an_empty_file() {
+        let dir = std::env::temp_dir().join("ferrous-scene-load-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut c = SceneCollection::default();
+        c.add_scene("Two");
+        c.current = 1;
+        c.save(&dir.join("c.json")).unwrap();
+        let text = std::fs::read_to_string(dir.join("c.json")).unwrap().replace("\"current\": 1", "\"current\": 40");
+        std::fs::write(dir.join("c.json"), text).unwrap();
+        let l = SceneCollection::load(&dir.join("c.json")).unwrap();
+        assert_eq!(l.current, l.scenes.len() - 1);
+        std::fs::write(dir.join("e.json"), "{\"scenes\": [], \"current\": 3}").unwrap();
+        let e = SceneCollection::load(&dir.join("e.json")).unwrap();
+        assert_eq!((e.scenes.len(), e.current), (1, 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn roundtrip_and_ids() {
@@ -835,5 +1173,97 @@ mod rotation_tests {
         let r = rot.drag_handle(400, 200, (1.0, 0.5), (-50.0, 0.0), HandleDrag::Crop);
         assert!(r.crop[2] > 0);
         assert!(near(r.point(400, 200, 0.0, 0.5), rot.point(400, 200, 0.0, 0.5)));
+    }
+
+    #[test]
+    fn duplicating_an_item_clones_it_instead_of_reopening_the_capture() {
+        let mut c = SceneCollection::default();
+        let cam = c.add_item("Cam", SourceConfig::VideoDevice { device: "x".into(), resolution: None, fps: None, audio_device: None });
+        let copy = c.duplicate_item(0, cam).unwrap();
+        let it = c.scenes[0].items.iter().find(|i| i.id == copy).unwrap();
+        assert_eq!(it.source, SourceConfig::Clone { source: cam });
+        assert_eq!(it.name, "Cam copy");
+        // A copy of a copy points at the original.
+        let again = c.duplicate_item(0, copy).unwrap();
+        let it = c.scenes[0].items.iter().find(|i| i.id == again).unwrap();
+        assert_eq!(it.source, SourceConfig::Clone { source: cam });
+        assert!(c.duplicate_item(0, 9999).is_none());
+    }
+
+    #[test]
+    fn duplicating_a_scene_keeps_cheap_sources_and_clones_captures() {
+        let mut c = SceneCollection::default();
+        let n = c.scenes[0].items.len();
+        let color = c.add_item("Bg", SourceConfig::Color { bgra: [1, 2, 3, 255], width: 8, height: 8 });
+        let disp = c.add_item("Screen", SourceConfig::DisplayCapture { monitor_index: 0, capture_cursor: true, max_fps: 0 });
+        let at = c.duplicate_scene(0).unwrap();
+        assert_eq!(at, 1);
+        assert_eq!(c.scenes.len(), 2);
+        let copy = &c.scenes[1];
+        assert_eq!(copy.name, format!("{} copy", c.scenes[0].name));
+        assert_eq!(copy.items.len(), n + 2);
+        let mut ids: Vec<u64> = c.scenes.iter().flat_map(|s| s.items.iter().map(|i| i.id)).collect();
+        let total = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), total, "ids must stay unique across scenes");
+        assert!(matches!(copy.items[n].source, SourceConfig::Color { .. }));
+        assert_eq!(copy.items[n + 1].source, SourceConfig::Clone { source: disp });
+        let _ = color;
+    }
+
+    #[test]
+    fn moving_a_scene_keeps_the_current_one_current() {
+        let mut c = SceneCollection::default();
+        c.add_scene("B");
+        c.add_scene("C");
+        c.current = 0;
+        assert_eq!(c.move_scene(0, 1), Some(1));
+        assert_eq!(c.current, 1);
+        assert_eq!(c.scenes[1].name, "Scene");
+        assert_eq!(c.move_scene(2, 1), None);
+        assert_eq!(c.move_scene(0, -1), None);
+        c.current = 2;
+        c.move_scene(0, 1);
+        assert_eq!(c.current, 2);
+    }
+
+    #[test]
+    fn item_transitions_run_from_gone_to_fully_shown() {
+        let t = Transform { x: 100.0, y: 50.0, ..Transform::default() };
+        let slide = ItemTransition { kind: ItemTransitionKind::SlideLeft, ms: 500 };
+        let gone = slide.apply(&t, 0.0, (200, 100));
+        assert_eq!(gone.opacity, 0.0);
+        assert_eq!(gone.x, 300.0);
+        assert_eq!(slide.apply(&t, 1.0, (200, 100)), t);
+        let mid = slide.apply(&t, 0.5, (200, 100));
+        assert!(mid.opacity > 0.4 && mid.opacity < 0.6 && mid.x > 100.0 && mid.x < 300.0);
+        let zoom = ItemTransition { kind: ItemTransitionKind::Zoom, ms: 500 }.apply(&t, 0.0, (200, 100));
+        assert!((zoom.scale_x - 0.6).abs() < 1e-5 && (zoom.x - (100.0 + 200.0 * 0.2)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn paste_reference_clones_the_source_and_paste_duplicate_copies_it() {
+        let mut c = SceneCollection::default();
+        let orig = c.scenes[0].items[0].clone();
+        let r = c.paste_item(0, &orig, true);
+        let d = c.paste_item(0, &orig, false);
+        let find = |id| c.scenes[0].items.iter().find(|i| i.id == id).unwrap().clone();
+        assert!(matches!(find(r).source, SourceConfig::Clone { source } if source == orig.id));
+        assert_eq!(find(d).source, orig.source);
+        let names: Vec<_> = c.scenes[0].items.iter().map(|i| i.name.clone()).collect();
+        assert_eq!(names.iter().collect::<std::collections::HashSet<_>>().len(), names.len(), "{names:?}");
+    }
+
+    #[test]
+    fn new_item_settings_default_to_the_old_behaviour_and_round_trip() {
+        let mut c = SceneCollection::default();
+        let json = serde_json::to_string(&c).unwrap();
+        assert!(!json.contains("scale_filter") && !json.contains("blend") && !json.contains("show_transition"), "{json}");
+        c.scenes[0].items[0].transform.blend = BlendMode::Screen;
+        c.scenes[0].items[0].transform.scale_filter = ScaleFilter::Lanczos;
+        c.scenes[0].items[0].color = Some([1, 2, 3]);
+        let back: SceneCollection = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert_eq!(back, c);
     }
 }

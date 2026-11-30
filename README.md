@@ -1,25 +1,29 @@
 <p align="center">
-  <img src="docs/icon.png" width="128" alt="Ferrous icon">
+  <img src="docs/icon.png" width="128" alt="Ferrous Studio icon">
 </p>
 
-# Ferrous
+# Ferrous Studio
 
-![Ferrous](docs/screenshot.png)
+![Ferrous Studio](docs/screenshot.png)
+
+**[Download Ferrous Studio 1.0 for Windows](https://github.com/KelboLive/FerrousStudio/releases/latest)**: one installer with everything included (FFmpeg, virtual camera, OBS plugin host).
 
 **A lean, fast recording and streaming studio for Windows, written in Rust: a modern successor to OBS Studio.**
 
 ## The goal
 
 OBS is the standard, but it spends more CPU, GPU and memory than it needs to, and it makes you hunt
-through plugins for things people use every day. Ferrous has one aim: **capture, composite, encode,
+through plugins for things people use every day. Ferrous Studio has one aim: **capture, composite, encode,
 record and stream with as little overhead as possible, and still give you the cleanest, smoothest picture
 your hardware can produce.** In practice that means:
 
-- **Low resource use first.** A multi-threaded GPU compositor with a CPU fallback, finished NV12 handed
-  straight to the encoder, memoised static scenes, and no work done for windows or previews you aren't
-  looking at. Every feature is judged against its cost.
+- **Low resource use first.** A GPU compositor (filters included) with a CPU fallback; on NVIDIA, encoding
+  inside Ferrous Studio straight from the GPU (as OBS does), with FFmpeg only writing the file or sending the stream;
+  only the read-back each frame actually needs; GPU capture; a preview drawn straight from the GPU; HDR tone-mapping on the GPU; memoised static
+  scenes; a capped window redraw rate; and no work done for windows or previews you aren't looking at.
+  Every feature is judged against its cost.
 - **Picture quality you can measure.** Every encoder is tuned (two-pass, lookahead, adaptive
-  quantisation, 10-bit internals), HDR10 output is built in, and a built-in benchmark compares
+  quantisation, 10-bit internals), and a built-in benchmark compares
   settings by speed *and* quality (SSIM/VMAF) so you pick settings from evidence, not guesses.
 - **The things OBS needs plugins for, built in.** Source clone, undo/redo, track-matte transitions, vertical
   canvas for TikTok/Shorts, Ferrous Link (a LAN video/audio link between PCs), virtual camera, VST3, and
@@ -27,16 +31,26 @@ your hardware can produce.** In practice that means:
 - **Familiar, not foreign.** obs-websocket 5 compatible (Stream Deck, Touch Portal and Streamer.bot work),
   OBS scene-collection import, and an OBS-style Add Source dialog.
 
-> **Status: v0.4, pre-release.** Built and tested on Linux with a Windows cross-build; much of the Windows-only
-> code (virtual camera, game capture, VST3 editors, the D3D12/Vulkan encoders, HDR playback) has not yet been
-> run on real hardware. Progress, test evidence and deferred items are in [`docs/PROGRESS.md`](docs/PROGRESS.md).
+> **Status: 1.0.** Used daily on a two-PC setup (gaming PC with an RTX 4070 Ti SUPER sending over Ferrous Link to
+> a streaming PC with an RTX 2070 SUPER): GPU compositing, game capture, zero-copy NVENC recording, the replay
+> buffer, the vertical canvas and Ferrous Link are tested there. Not yet run on real hardware: VST3 editors,
+> the D3D12/Vulkan Video encoders and AMD/Intel zero-copy encoding. Details and test evidence: [`docs/PROGRESS.md`](docs/PROGRESS.md).
 
 ## Highlights
 
 | | |
 |---|---|
+| **Filters on the GPU** | Chroma key, colour correction, scroll, LUTs and the background-removal mask run as GPU passes in the compositor (shaders compile the first time you use a filter). CPU twins stay as the fallback and are tested to give the same picture. |
+| **Zero-copy NVIDIA encoding** | Recording, streaming, the replay buffer and Hardware Links of the program picture encode with NVENC inside Ferrous Studio, straight from the canvas texture on the GPU: no picture copied to system memory, no raw frames through a pipe. FFmpeg only muxes and sends. Your rate control, preset, keyframes and B-frames carry over. Settings → Video → *Zero-copy encoding* (on); anything else falls back to the FFmpeg path by itself. |
+| **Only the read-back each frame needs** | The GPU path copies the picture back to the CPU only in the form something will use that frame: NV12 for encoders that take it, JPEG's YCbCr for the JPEG Link, nothing for GPU-encoded outputs, and full BGRA only when the preview is due, a transition runs or the virtual camera is on. |
+| **Preview straight from the GPU** | With *GPU preview* on, the compositor and the window share one GPU device and the preview is drawn from the canvas texture: nothing comes back to the CPU. Otherwise the GPU draws it at window size and reads back only that. Minimise Ferrous Studio and it costs nothing. |
+| **GPU capture** | Display, window and game capture hand each frame to the GPU compositor as a shared texture (synchronised with a shared GPU fence), skipping the copy through system memory, and fall back to the normal path by themselves when something needs the CPU copy. |
+| **HDR displays** | On a display in HDR, captures are taken in 16-bit and tone-mapped on the GPU, with Windows' SDR content brightness as white: highlights roll off instead of clipping to flat white. |
+| **Sharper downscaling** | Layers shrunk by more than about 1.25:1 (a 4K display on a 1080p canvas) are area-averaged, so fine lines and text stop shimmering. 1:1 and enlarged layers cost nothing extra. |
+| **A GPU figure you can trust** | The Performance Monitor reads the card's own utilisation (the same counter RTSS shows) instead of Windows' per-engine counters, which can read far too high. |
+| **Window frame rate** | Settings → General: cap Ferrous Studio's own window at 30/60/120/144/240 fps or unlimited, so it doesn't compete with your game for the GPU. Your video's frame rate is unaffected. |
+| **Smooth replays and a hardware Link with a quality preset** | Saved replays are joined seamlessly (no hitch at segment joins), and Hardware Links let you pick NVENC P1–P7. |
 | **Recording presets and a speed/quality benchmark** | Save named recording presets (built-in *Max quality*, *Balanced*, *Light*, *Small files* are generated for your encoders). The benchmark encodes the same footage with each setting, then reports speed, bitrate and quality (SSIM/PSNR, or VMAF if your FFmpeg has it) and flags the best quality, best value and lightest settings that still keep up in real time. |
-| **HDR10 output** | SDR sources mapped to 10-bit BT.2020/PQ for HEVC and AV1 (adjustable SDR white level). True HDR capture is planned. |
 | **Tuned encoders** | NVENC two-pass and lookahead, H.264 High profile, AV1 10-bit internals, Quick Sync adaptive I/B, AMF VBAQ, SVT-AV1 visual-quality tune. |
 | **Safe Game Capture** | Follows your game with Windows Graphics Capture: no DLL injection, so it is anti-cheat safe. |
 | **Source Clone and Track Matte** | Reuse a live source without a second capture; stinger-style transitions with a track matte. |
@@ -47,35 +61,33 @@ your hardware can produce.** In practice that means:
 
 | Area | What's included |
 |---|---|
-| **Rendering** | GPU compositor (wgpu: D3D12/Vulkan) with CPU fallback, studio mode, transitions (cut, fade, fade-to-colour, swipe, slide, stinger, **27 luma wipes** or your own wipe image), nested scenes, **source clone** (reuse a live source with its own crop and filters, no second capture), **rotation** (antialiased, with an on-canvas rotate handle) |
+| **Rendering** | GPU compositor (wgpu: D3D12/Vulkan) with the video filters as GPU passes and a CPU fallback, GPU-resident capture, studio mode, transitions (cut, fade, fade-to-colour, swipe, slide, stinger, **27 luma wipes** or your own wipe image), nested scenes, **source clone** (reuse a live source with its own crop and filters, no second capture), **rotation** (antialiased, with an on-canvas rotate handle) |
 | **Vertical canvas** | Second 9:16 canvas with its own per-scene layout, for TikTok, Shorts and Reels, alongside the main canvas |
 | **Sources** | Display, window, **game capture** (follows your game, no injection) and **application audio** capture; webcams and capture cards; media files and URLs; images; colour; **text** (from file too); **browser** (headless Edge, transparent); **Ferrous Link**; plugin sources; **OBS plugin sources** (run on your OBS install's libobs); test pattern |
 | **Filters** | Chroma key, colour correction, scroll, LUT; RNNoise noise suppression, gate, compressor, limiter, gain; **VST3 effects** (generic editor, plus the plugin's own editor window); plugin filters |
 | **Audio** | WASAPI desktop and mic plus per-source channels, 6 tracks, monitoring; **OBS-style animated mixer** (stereo peak/RMS meters with peak hold and clip lights, gliding faders, horizontal or vertical layout); volume and mute saved per source |
-| **Encoders** | NVENC, AMF, Quick Sync (H.264/HEVC/AV1), **DirectX 12 Video and Vulkan Video** (H.264/HEVC/AV1 on any GPU whose driver supports them), Media Foundation, x264, x265, SVT-AV1, AOM. Every encoder is test-encoded before it's offered. The canvas can be converted to the encoder's YUV format in Ferrous, multi-threaded, before it reaches FFmpeg (62% less data per frame) |
+| **Encoders** | NVENC, AMF, Quick Sync (H.264/HEVC/AV1), **DirectX 12 Video and Vulkan Video** (H.264/HEVC/AV1 on any GPU whose driver supports them), Media Foundation, x264, x265, SVT-AV1, AOM. Every encoder is test-encoded before it's offered. The canvas can be converted to the encoder's YUV format in Ferrous Studio, multi-threaded, before it reaches FFmpeg (62% less data per frame) |
 | **Outputs** | Recording (MKV, MP4, fragmented MP4, MOV, TS, FLV; multitrack; separate recording resolution), streaming (RTMP/RTMPS, SRT, WHIP) with auto-reconnect, **multistream destinations**, **replay buffer** (plus a vertical clip), **virtual camera** (Windows 11) |
 | **TikTok** | TikTok LIVE preset, per-session key prompt, vertical canvas output, vertical replay clips |
-| **Ferrous Link** | obs-teleport successor: LAN discovery on every network adapter, JPEG, lossless+alpha or hardware codecs, adaptive quality, PIN with encryption, live stats |
+| **Ferrous Link** | obs-teleport successor: LAN discovery on every network adapter; JPEG made the obs-teleport way (the GPU converts to YCbCr, the Link compresses the planes on every core, optional full colour detail), lossless+alpha, or a hardware codec (NVENC inside Ferrous Studio from the GPU, evenly paced on the receiver); a quality preset, find the sender by computer name, PIN with encryption, a port that stays put across setting changes, live stats |
 | **Control** | **Undo/redo** (Ctrl+Z), per-scene transitions, program projector and multiview windows, Global hotkeys, **obs-websocket 5 compatible** API (Stream Deck, Touch Portal, Streamer.bot, TikFinity) |
 | **Extensibility** | Native C-ABI plugin system (`docs/PLUGINS.md`); **OBS plugin bridge** for OBS plugin sources (`docs/OBS_PLUGIN_BRIDGE.md`); VST3 |
 | **Presets** | **Recording presets** (built-in and your own) and a **speed/quality benchmark** that ranks settings for your PC |
 | **Setup** | First-run **benchmark** (encoders, compositor, upload, ingest-server ranking) with separate streaming and recording recommendations; quick auto-config wizard |
 | **Organisation** | Profiles, scene collections, **OBS scene-collection import** |
+| **Ease of use** | **Simple mode** by default (switch to Advanced any time), empty-state tiles and scene templates, a **pre-flight check** before recording or going live, plain-language errors with fix buttons, Undo toasts, a **Ctrl+K command palette**, a first-run tour and troubleshooting page; accessibility: interface zoom, high-contrast theme, colour-blind meters, reduce motion |
 | **UI** | Fully modular docks: every card (preview, scenes, sources, mixer, controls, properties, stats, performance, vertical canvas) can be dragged and snapped beside, above, below or into any other dock with a live snap preview, resized, floated, closed and reopened; layout presets, named saved layouts and a layout lock; **custom browser docks** (chat, alerts, activity feeds as live pages, like OBS); **Stats** dock (choose your stats); **Performance Monitor** (per-source CPU/GPU with graphs); layout remembered between sessions |
 
 ## Screenshots
 
-The benchmark shots were taken on a slow shared CPU rendering a deliberately heavy test scene, so nothing there keeps up in real time. On a real gaming PC with hardware encoders the speeds are far higher.
+Taken from the 1.0 build on the streaming PC (RTX 2070 SUPER), receiving Call of Duty from the gaming PC over
+Ferrous Link, with the vertical canvas laid out for TikTok.
 
 | | |
 |---|---|
-| ![Main window](docs/screenshots/01-main-window-stats-performance.png) Main window with the Stats and Performance docks | ![Studio mode](docs/screenshots/05-studio-mode.png) Studio mode |
-| ![Add source](docs/screenshots/03-add-source-menu.png) Adding a source | ![Filters](docs/screenshots/04-filters-and-audio-channel.png) Filters and audio channel |
-| ![Mixer](docs/screenshots/20-mixer-animated.png) Animated mixer | ![Rotation](docs/screenshots/22-rotation.png) Rotation |
-| ![Vertical canvas](docs/screenshots/06-vertical-canvas-tiktok-go-live.png) Vertical canvas for TikTok | ![Multistream](docs/screenshots/07-multistream-destinations.png) Multistream destinations |
-| ![Benchmark](docs/screenshots/10-setup-benchmark-results.png) First-run setup benchmark | ![Docks](docs/screenshots/14-dock-tabbed.png) Modular docks |
-| ![Luma wipes](docs/screenshots/23-luma-wipe-picker.png) Luma wipe picker | ![Link](docs/screenshots/08-ferrous-link-settings.png) Ferrous Link |
-| ![Presets](docs/screenshots/25-recording-presets-benchmark.png) Recording presets and benchmark | ![Results](docs/screenshots/26-benchmark-results.png) Benchmark results: speed, bitrate and quality per setting |
+| ![Main window](docs/screenshots/01-main-window.png) **Advanced mode**: preview, sources, Performance Monitor, mixer with monitoring buttons, Stats, Controls and the vertical canvas | ![Themes](docs/screenshots/02-settings-general-themes.png) **Settings → General**: themes, glass effects, animations, window frame rate and accessibility |
+| ![Link preset](docs/screenshots/03-ferrous-link-hardware-preset.png) **Ferrous Link** with the Hardware codec and the new NVENC preset (P1–P7) | ![Video](docs/screenshots/04-settings-video.png) **Settings → Video**: canvases, compositor, GPU priority, zero-copy encoding and GPU preview |
+| ![Add Source](docs/screenshots/05-add-source.png) **Add Source**: OBS-style picker with recently created sources | ![View menu](docs/screenshots/06-view-menu-docks.png) **View**: every dock, preview rate, browser docks, layout presets and saved layouts |
 
 ## Architecture
 
@@ -87,7 +99,8 @@ crates/
   ferrous-render       GPU (wgpu) and CPU compositors, video filters, transitions
   ferrous-audio        WASAPI capture, mixer (6 tracks), audio filters, monitoring
   ferrous-encode       encoder catalog, hardware probe, FFmpeg args, auto-config
-  ferrous-output       FFmpeg outputs: record, stream, replay segments, multitrack
+  ferrous-output       FFmpeg outputs: record, stream, replay segments, multitrack; MPEG-TS/IVF for GPU-encoded video
+  ferrous-nvenc        in-process NVENC fed from the compositor's texture (D3D12 -> D3D11 video processor -> NVENC)
   ferrous-engine       render clock, source cache, outputs, destinations, links, perf accounting
   ferrous-link         Ferrous Link sender/receiver, codecs, discovery, encryption
   ferrous-remote       obs-websocket 5 protocol server
@@ -104,23 +117,33 @@ plugins/example      example plugin (gradient source, invert filter, gain filter
 plugins/vst3-test-gain  tiny VST3 effect used to test the VST3 host
 ```
 
-Encoding goes through FFmpeg, the same way OBS uses libavcodec for most of its outputs, which gives
-one stable interface to every hardware and software encoder.
+On NVIDIA, the program picture is encoded inside Ferrous Studio straight from the GPU, as OBS does: the canvas is
+copied GPU to GPU into textures shared with a Direct3D 11 device, the GPU's video processor converts it to
+NV12 (BT.709), NVENC encodes it, and FFmpeg only muxes the compressed stream. Every other encoder goes
+through FFmpeg, the same way OBS uses libavcodec for most of its outputs, which gives one stable interface
+to every hardware and software encoder.
 
 ## Building
+
+### Install
+
+Download `FerrousStudio-<version>-Setup.exe` from [Releases](https://github.com/KelboLive/FerrousStudio/releases)
+and run it. It includes FFmpeg, the virtual camera, the OBS plugin host and the example plugin, installs
+WebView2 if Windows lacks it, and can add a Windows Firewall rule for Ferrous Link. A portable zip is there too.
 
 ### Option A: GitHub Actions (no local setup)
 
 Push this folder to a GitHub repository. The included workflow (`.github/workflows/windows.yml`)
-runs the tests, builds a release `.exe`, bundles FFmpeg (a GPL build with every encoder above) and
-uploads `ferrous-windows-x64` as a downloadable artifact.
+runs the tests, builds the release, bundles FFmpeg (a GPL build with every encoder above), builds the
+installer with Inno Setup and uploads both as the `FerrousStudio-windows-x64` artifact. Pushing a `v*` tag
+publishes them as a GitHub release.
 
 ### Option B: locally on Windows 10 (1903+) or 11
 
 1. Install Rust: <https://rustup.rs> (pick the default MSVC toolchain and install the Visual Studio
    C++ Build Tools when prompted).
 2. Get FFmpeg: download `ffmpeg-master-latest-win64-gpl.zip` from
-   <https://github.com/BtbN/FFmpeg-Builds/releases>. Put `ffmpeg.exe` next to `ferrous.exe`
+   <https://github.com/BtbN/FFmpeg-Builds/releases>. Put `ffmpeg.exe` next to `ferrous.exe` (shipped as `Ferrous Studio.exe`)
    or on your `PATH`, or set its path in Settings > Advanced.
 3. Build and run:
    ```
@@ -131,7 +154,7 @@ uploads `ferrous-windows-x64` as a downloadable artifact.
    cargo test --workspace --release
    ```
 
-Profiles and scene collections are saved to `%APPDATA%\Ferrous`, and plugins go in `%APPDATA%\Ferrous\plugins`. Recordings go to your Videos folder by default.
+Profiles and scene collections are saved to `%APPDATA%\Ferrous Studio`, and plugins go in `%APPDATA%\Ferrous Studio\plugins` (settings from the older `%APPDATA%\Ferrous` are copied over on first launch). Recordings go to your Videos folder by default.
 
 ## What's next
 
@@ -140,10 +163,16 @@ The previous to-do list is done (see "README to-do list" in `docs/PROGRESS.md`).
 - **Run the Windows-only parts on real hardware.** The virtual camera source, VST3 editor windows,
   the D3D12/Vulkan encoders and the OBS host on `obs.dll` all compile for Windows, but haven't run
   on a Windows machine yet.
-- **True zero-copy encoding** (the canvas texture straight to the hardware encoder without a trip
-  through system memory). It needs the encoder in-process rather than through FFmpeg's pipe.
+- **Measure against OBS on real hardware** (same game, same Link or recording) and close what remains.
+  The preview is now drawn at window size on the GPU and only that small copy is read back; drawing it
+  straight from the compositor's texture (one GPU device for compositor and window, as OBS does) would
+  remove the last copy.
+- **Zero-copy encoding for AMD (AMF) and Intel (Quick Sync)**, the same way as NVENC; those cards use the
+  FFmpeg path until then.
 - **OBS plugin filters** through the bridge (sources work today).
 
 ## License
 
-GPL-2.0-or-later. This project contains no OBS code. The bundled FFmpeg GPL build is GPL-licensed.
+GPL-3.0-or-later (Ferrous Studio was GPL-2.0-or-later before 1.0's TikTok LIVE dock, which is derived from
+the GPL-3.0 [StreamLabsTikTokStreamKeyGenerator](https://github.com/Loukious/StreamLabsTikTokStreamKeyGenerator)).
+This project contains no OBS code. The bundled FFmpeg GPL build is GPL-licensed.

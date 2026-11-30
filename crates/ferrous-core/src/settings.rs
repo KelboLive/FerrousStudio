@@ -42,19 +42,8 @@ pub struct EncoderSettings {
     /// Extra raw FFmpeg arguments appended after the generated ones.
     #[serde(default)]
     pub custom_args: String,
-    /// Output HDR10 (10-bit, BT.2020, PQ). Only takes effect with HEVC or
-    /// AV1 encoders; SDR sources are mapped with SDR white at
-    /// `hdr_white_nits`.
-    #[serde(default)]
-    pub hdr: bool,
-    /// Where SDR white lands in HDR output (203 is the broadcast reference).
-    #[serde(default = "default_white")]
-    pub hdr_white_nits: u32,
 }
 
-fn default_white() -> u32 {
-    203
-}
 
 impl Default for EncoderSettings {
     fn default() -> Self {
@@ -73,8 +62,6 @@ impl EncoderSettings {
             keyframe_interval_secs: 2,
             b_frames: 2,
             custom_args: String::new(),
-            hdr: false,
-            hdr_white_nits: 203,
         }
     }
 
@@ -175,18 +162,27 @@ pub struct VideoSettings {
     /// Second canvas for vertical platforms (TikTok, Shorts, Reels). `None` = off.
     #[serde(default)]
     pub vertical: Option<(u32, u32)>,
-    /// Where the canvas is scaled and converted to the encoder's YUV format.
-    #[serde(default)]
+    /// Where the canvas is converted for FFmpeg encoders: always decided automatically (no longer a
+    /// setting); tests force one side to compare them.
+    #[serde(skip)]
     pub conversion: ConversionMode,
-    /// Read GPU results a frame late instead of waiting for them: smoother
-    /// frame times, one frame (16 ms at 60 fps) more latency.
-    #[serde(default = "yes")]
-    pub pipelined_readback: bool,
     /// Ask Windows to schedule Ferrous's GPU work ahead of other programs'
     /// (a game's), which cuts rendering lag when the game maxes the GPU.
-    /// Works best when Ferrous runs as administrator.
-    #[serde(default)]
+    /// Works best when Ferrous runs as administrator. On by default, as in OBS.
+    #[serde(default = "yes")]
     pub gpu_priority: bool,
+    /// NVIDIA encoders run inside Ferrous, fed straight from the canvas on the GPU (as in OBS);
+    /// FFmpeg only writes the file or sends the stream. Falls back by itself when unavailable.
+    #[serde(default = "yes")]
+    pub zero_copy_encoding: bool,
+    /// The compositor draws on the window's own GPU device and the window shows the preview straight
+    /// from it (as OBS does), with nothing copied to the CPU. Experimental; takes effect on restart.
+    #[serde(default)]
+    pub gpu_preview: bool,
+    /// Ferrous Link pictures decoded by the GPU stay there: converted to colour and handed to the compositor
+    /// without being copied to memory and back. Off until it has been proven on more machines.
+    #[serde(default)]
+    pub gpu_link_frames: bool,
 }
 
 fn yes() -> bool {
@@ -218,8 +214,7 @@ impl Default for VideoSettings {
             renderer: RendererMode::Auto,
             vertical: None,
             conversion: ConversionMode::Auto,
-            pipelined_readback: true,
-            gpu_priority: false,
+            gpu_priority: true, zero_copy_encoding: true, gpu_preview: false, gpu_link_frames: false,
         }
     }
 }
@@ -300,6 +295,11 @@ pub struct AudioSettings {
     /// Linear gain, 0.0 to 2.0.
     pub desktop_volume: f32,
     pub mic_volume: f32,
+    /// Names the person gave the two permanent mixer channels (empty = the built-in names).
+    #[serde(default)]
+    pub desktop_name: String,
+    #[serde(default)]
+    pub mic_name: String,
     #[serde(default)]
     pub desktop_muted: bool,
     #[serde(default)]
@@ -325,6 +325,61 @@ pub struct AudioSettings {
     /// Output device for audio monitoring. `None` = system default.
     #[serde(default)]
     pub monitor_device: Option<String>,
+    /// Extra mixer channels beyond the built-in Desktop Audio and Mic/Aux: each one is a named
+    /// Windows audio device, read either as a WASAPI loopback (an output device such as a GoXLR
+    /// playback channel) or as a normal input. Used for the GoXLR integration; anything else that
+    /// wants extra channels later reuses the same list.
+    #[serde(default)]
+    pub extra_inputs: Vec<ExtraAudioInput>,
+}
+
+/// One extra mixer channel sourced from a named Windows audio device (see `AudioSettings::extra_inputs`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExtraAudioInput {
+    /// Stable id (the mixer channel id); not shown to the user.
+    pub id: String,
+    pub name: String,
+    /// The device's label, matched the same way `desktop_device`/`mic_device` are.
+    pub device: String,
+    /// `true`: an output device, read via WASAPI loopback (a playback channel). `false`: a normal
+    /// input (recording) device.
+    pub loopback: bool,
+    pub enabled: bool,
+    pub volume: f32,
+    pub muted: bool,
+    #[serde(default = "track1")]
+    pub tracks: u32,
+    /// 0 off, 1 monitor only, 2 monitor and output.
+    #[serde(default)]
+    pub monitor: u8,
+    #[serde(default)]
+    pub delay_ms: u32,
+    #[serde(default)]
+    pub filters: crate::filters::AudioFilters,
+    /// Channels sharing a group name collapse into one row in the mixer (meter and mute only);
+    /// `None` is never grouped.
+    #[serde(default)]
+    pub group: Option<String>,
+}
+
+impl Default for ExtraAudioInput {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            device: String::new(),
+            loopback: true,
+            enabled: true,
+            volume: 1.0,
+            muted: false,
+            tracks: 1,
+            monitor: 0,
+            delay_ms: 0,
+            filters: Default::default(),
+            group: None,
+        }
+    }
 }
 
 fn track1() -> u32 {
@@ -363,6 +418,8 @@ impl Default for AudioSettings {
             mic_enabled: true,
             desktop_volume: 1.0,
             mic_volume: 1.0,
+            desktop_name: String::new(),
+            mic_name: String::new(),
             desktop_muted: false,
             mic_muted: false,
             desktop_filters: Vec::new(),
@@ -374,6 +431,7 @@ impl Default for AudioSettings {
             desktop_delay_ms: 0,
             mic_delay_ms: 0,
             monitor_device: None,
+            extra_inputs: Vec::new(),
         }
     }
 }
@@ -393,6 +451,11 @@ pub enum HotkeyAction {
     ToggleSourceVisibility { scene: String, source: String },
     /// Mixer channel name, e.g. "Mic/Aux".
     ToggleMute { channel: String },
+    /// Plays one Soundboard pad (by id). Bound from the pad itself, in the Soundboard dock, not
+    /// from the general hotkeys list, so it carries no entry in `all()`.
+    PlaySound { pad: String },
+    /// Stops every Soundboard pad that is currently playing.
+    StopAllSounds,
 }
 
 impl HotkeyAction {
@@ -406,6 +469,8 @@ impl HotkeyAction {
             Self::Transition => "Studio Mode Transition",
             Self::ToggleSourceVisibility { .. } => "Show/Hide Source",
             Self::ToggleMute { .. } => "Mute/Unmute",
+            Self::PlaySound { .. } => "Play Soundboard Pad",
+            Self::StopAllSounds => "Stop All Sounds",
         }
     }
 
@@ -419,6 +484,7 @@ impl HotkeyAction {
             Self::Transition,
             Self::ToggleSourceVisibility { scene: String::new(), source: String::new() },
             Self::ToggleMute { channel: "Mic/Aux".into() },
+            Self::StopAllSounds,
         ]
     }
 }
@@ -489,6 +555,82 @@ pub struct Settings {
     /// User-saved recording presets (the built-in ones are generated).
     #[serde(default)]
     pub recording_presets: Vec<RecordingPreset>,
+    #[serde(default)]
+    pub soundboard: SoundboardSettings,
+}
+
+/// How a pad behaves on repeated presses (ignored by `Hold`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Retrigger {
+    /// Pressing it again starts over from the beginning.
+    Restart,
+    /// Pressing it again starts a second, overlapping playback.
+    Overlap,
+    /// Pressing it again stops it if it's already playing.
+    StopIfPlaying,
+}
+
+/// When a pad plays and stops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PlayMode {
+    OneShot,
+    Loop,
+    /// Plays only while the hotkey is held down.
+    Hold,
+}
+
+/// One Soundboard pad: a sound clip, how it plays, and the hotkey that triggers it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SoundPad {
+    /// Stable id (also the mixer channel's voice id internally); not shown to the user.
+    pub id: String,
+    pub name: String,
+    /// Absolute path to the sound file.
+    pub file: String,
+    /// e.g. "Ctrl+Shift+1". Empty = no hotkey; registered alongside the general hotkeys.
+    pub hotkey: String,
+    pub mode: PlayMode,
+    pub retrigger: Retrigger,
+    /// Linear gain for this pad, 0.0 to 2.0, on top of the Soundboard channel's own fader.
+    pub volume: f32,
+    /// A colour for the pad button, as a hex string ("#rrggbb"); empty = the theme's default.
+    #[serde(default)]
+    pub color: String,
+}
+
+impl Default for SoundPad {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: "New sound".into(),
+            file: String::new(),
+            hotkey: String::new(),
+            mode: PlayMode::OneShot,
+            retrigger: Retrigger::Restart,
+            volume: 1.0,
+            color: String::new(),
+        }
+    }
+}
+
+/// The Soundboard: a grid of pads that play through their own mixer channel.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SoundboardSettings {
+    pub pads: Vec<SoundPad>,
+    /// Turn down other channels while any pad plays (a mic especially); 0 = off.
+    pub duck_db: f32,
+    /// Channel ids ducked while a pad plays (e.g. "mic"). Empty with `duck_db` > 0 ducks nothing.
+    pub duck_channels: Vec<String>,
+    /// The built-in starter sounds have been added once; never re-added, so deleting them sticks.
+    pub starters_added: bool,
+}
+
+impl Default for SoundboardSettings {
+    fn default() -> Self {
+        Self { pads: Vec::new(), duck_db: 0.0, duck_channels: vec!["mic".into()], starters_added: false }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -516,8 +658,6 @@ pub struct UiSettings {
     pub layout: Option<String>,
     /// Layouts the user saved by name.
     pub saved_layouts: std::collections::BTreeMap<String, String>,
-    /// How drop targets are shown while dragging a dock.
-    pub snap_guides: SnapGuides,
     /// Docks can't be dragged, closed or resized by accident.
     pub lock_layout: bool,
     /// Audio Mixer in OBS's vertical layout (strips side by side).
@@ -529,6 +669,15 @@ pub struct UiSettings {
     pub preview_enabled: bool,
     /// Preview frame-rate cap; 0 = the canvas frame rate.
     pub preview_max_fps: u32,
+    /// Vertical preview detail: 0 = as sharp as the dock shows it, 1 = half the width, 2 = quarter. Lower is
+    /// cheaper to draw; the stream and recordings are unaffected.
+    #[serde(default)]
+    pub vertical_preview_detail: u8,
+    /// Draw the preview at no more than 30 fps while another window (a game) is in front of Ferrous.
+    /// Nobody watches a covered window at full rate, and on a single PC the preview's GPU and CPU
+    /// time comes straight out of the game's.
+    #[serde(default = "yes")]
+    pub preview_slow_when_inactive: bool,
     /// One-time layout updates already applied to `layout` (1: the
     /// Properties dock closed when properties moved to the right-click menu).
     pub layout_rev: u32,
@@ -538,6 +687,32 @@ pub struct UiSettings {
     pub glass: u8,
     /// Animated theme backgrounds: 0 off, 1 reduced, 2 full.
     pub motion: u8,
+    /// How much blood the Bloodmoon theme spills: 0 Subtle, 1 Bloody, 2 Gruesome.
+    pub gore: u8,
+    /// Simple layout: only scenes, sources, preview, mixer and the big
+    /// record / stream buttons. Off = every dock and menu.
+    pub simple_mode: bool,
+    /// The Advanced layout, parked here while Simple mode is on.
+    pub advanced_layout: Option<String>,
+    /// Interface zoom, 0.8 to 2.0.
+    pub ui_scale: f32,
+    /// Black background, white text, strong outlines.
+    pub high_contrast: bool,
+    /// Meters add hatching and a colour-blind-safe palette to the colours.
+    pub meter_patterns: bool,
+    /// Old "Reduce motion" switch, now part of `motion` (Off): read once from older settings.
+    #[serde(default, skip_serializing)]
+    pub reduce_motion: bool,
+    /// The first-run tour has been finished or skipped.
+    pub tour_done: bool,
+    /// Check for common problems when Start Recording / Start Streaming is clicked.
+    pub preflight: bool,
+    /// The most times a second the Ferrous window redraws itself; 0 = no limit. Doesn't change the
+    /// video's frame rate, only how often the interface (and its preview) is drawn.
+    pub max_fps: u32,
+    /// Mixer channel groups the user collapsed into one row (meter and mute only); e.g. "GoXLR".
+    #[serde(default)]
+    pub mixer_collapsed_groups: Vec<String>,
 }
 
 /// A custom browser dock: a named dock showing a web page, like OBS's
@@ -550,32 +725,37 @@ pub struct CustomDock {
     pub url: String,
 }
 
-/// How drop targets are shown while dragging a dock.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub enum SnapGuides {
-    /// The half of the panel the dock would take lights up as you approach an edge.
-    #[default]
-    Zones,
-    /// A compass of drop buttons appears in the panel under the pointer (Visual Studio style).
-    Compass,
-}
 
 impl Default for UiSettings {
     fn default() -> Self {
-        Self { docks: Default::default(), hidden_stats: Vec::new(), recent_sources: Vec::new(), perf_current_scene_only: false, setup_done: false, layout: None, saved_layouts: Default::default(), snap_guides: SnapGuides::Zones, lock_layout: false, mixer_vertical: false, custom_docks: Vec::new(), preview_enabled: true, preview_max_fps: 0, layout_rev: 0, theme: "ember".into(), glass: 2, motion: 1 }
+        Self { docks: Default::default(), hidden_stats: Vec::new(), recent_sources: Vec::new(), perf_current_scene_only: false, setup_done: false, layout: None, saved_layouts: Default::default(), lock_layout: false, mixer_vertical: false, custom_docks: Vec::new(), preview_enabled: true, preview_max_fps: 0, vertical_preview_detail: 0, preview_slow_when_inactive: true, layout_rev: 0, theme: "ember".into(), glass: 2, motion: 1, gore: 1, simple_mode: true, advanced_layout: None, ui_scale: 1.0, high_contrast: false, meter_patterns: false, reduce_motion: false, tour_done: false, preflight: true, max_fps: 60, mixer_collapsed_groups: Vec::new() }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "codec", rename_all = "snake_case")]
 pub enum LinkCodec {
-    /// Parallel JPEG: lowest latency, moderate bandwidth. `adaptive` lowers
-    /// quality automatically when a receiver can't keep up.
-    Jpeg { quality: u8, adaptive: bool },
+    /// Parallel JPEG: lowest latency, moderate bandwidth. `full_chroma` keeps colour at full resolution
+    /// (4:4:4: sharper coloured text and HUD edges, about twice the encode work); off sends 4:2:0 like obs-teleport.
+    Jpeg {
+        quality: u8,
+        #[serde(default)]
+        full_chroma: bool,
+    },
     /// Exact pixels including alpha (LZ4 + frame deltas): best for overlays.
     Lossless,
     /// FFmpeg encoder (e.g. h264_nvenc): lowest bandwidth, a little more latency.
-    Hardware { encoder: String, bitrate_kbps: u32 },
+    Hardware {
+        encoder: String,
+        bitrate_kbps: u32,
+        /// NVENC preset 1 (fastest) to 7 (best quality); other encoders ignore it.
+        #[serde(default = "default_link_preset")]
+        preset: u8,
+    },
+}
+
+fn default_link_preset() -> u8 {
+    6
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -614,7 +794,7 @@ impl Default for LinkOutputSettings {
             enabled: false,
             name: "Ferrous Link".into(),
             target: LinkSourceTarget::Program,
-            codec: LinkCodec::Jpeg { quality: 92, adaptive: true },
+            codec: LinkCodec::Jpeg { quality: 92, full_chroma: false },
             width: 0,
             height: 0,
             fps: 0,
@@ -632,13 +812,15 @@ impl Default for LinkOutputSettings {
 pub struct RemoteSettings {
     pub enabled: bool,
     pub port: u16,
-    /// Empty = no authentication (not recommended on shared networks).
+    /// Empty = no authentication (only allowed while the server listens on this PC alone).
     pub password: String,
+    /// Let other PCs on the network connect. Off = this PC only. Needs a password.
+    pub allow_network: bool,
 }
 
 impl Default for RemoteSettings {
     fn default() -> Self {
-        Self { enabled: false, port: 4455, password: String::new() }
+        Self { enabled: false, port: 4455, password: String::new(), allow_network: false }
     }
 }
 
@@ -650,17 +832,57 @@ impl Settings {
     /// Loads settings, falling back to defaults (and logging) on any error so
     /// a corrupt file never prevents the app from starting.
     pub fn load_or_default(path: &Path) -> Self {
-        match std::fs::read_to_string(path) {
+        let mut s = match std::fs::read_to_string(path) {
             Ok(text) => serde_json::from_str(&text).unwrap_or_else(|e| {
-                log::warn!("settings file is invalid ({e}); using defaults");
+                // The last good save, if there is one, beats starting from scratch.
+                if let Some(old) = std::fs::read_to_string(path.with_extension("json.bak")).ok().and_then(|t| serde_json::from_str::<Self>(&t).ok()) {
+                    let _ = std::fs::copy(path, path.with_extension("json.bad"));
+                    log::warn!("settings file is invalid ({e}); restored the previous save");
+                    return old;
+                }
+                // Keep the damaged file instead of silently overwriting it
+                // with defaults the next time settings are saved.
+                let bad = path.with_extension("json.bad");
+                let kept = std::fs::copy(path, &bad).is_ok();
+                log::warn!("settings file is invalid ({e}); using defaults{}", if kept { format!(", the old file is kept as {}", bad.display()) } else { String::new() });
                 Self::default()
             }),
             Err(_) => Self::default(),
+        };
+        s.sanitize();
+        s
+    }
+
+    /// Puts hand-edited or damaged values back into a range the rest of the
+    /// program can work with (a frame rate of 0 or a NaN zoom would otherwise
+    /// crash something far from where the bad value came from).
+    pub fn sanitize(&mut self) {
+        let v = &mut self.video;
+        v.fps = v.fps.clamp(1, 240);
+        let even = |x: u32| (x.clamp(16, 16384)) & !1;
+        v.base_width = even(v.base_width);
+        v.base_height = even(v.base_height);
+        v.output_width = even(v.output_width);
+        v.output_height = even(v.output_height);
+        v.vertical = v.vertical.map(|(w, h)| (even(w), even(h)));
+        let u = &mut self.ui;
+        u.ui_scale = if u.ui_scale.is_finite() { u.ui_scale.clamp(0.8, 2.0) } else { 1.0 };
+        u.glass = u.glass.min(2);
+        u.motion = u.motion.min(2);
+        // "Reduce motion" was its own switch; it is now Animations: Off.
+        if std::mem::take(&mut u.reduce_motion) {
+            u.motion = 0;
+        }
+        u.max_fps = if u.max_fps == 0 { 0 } else { u.max_fps.clamp(15, 480) };
+        for e in [&mut self.stream.encoder, &mut self.record.encoder] {
+            e.bitrate_kbps = e.bitrate_kbps.clamp(100, 500_000);
+            e.keyframe_interval_secs = e.keyframe_interval_secs.clamp(1, 20);
+            e.b_frames = e.b_frames.min(8);
         }
     }
 
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
-        std::fs::write(path, serde_json::to_string_pretty(self)?)?;
+        crate::paths::write_atomic(path, serde_json::to_string_pretty(self)?, Some("json.bak"))?;
         Ok(())
     }
 
@@ -770,5 +992,53 @@ mod tests {
         assert_eq!(s.video.fps, 30);
         assert_eq!(s.video.base_width, 1920);
         assert_eq!(s.stream.encoder.encoder, "libx264");
+    }
+}
+
+#[cfg(test)]
+mod sanitize_tests {
+    use super::*;
+
+    #[test]
+    fn damaged_values_are_pulled_back_into_range() {
+        let mut s = Settings::default();
+        s.video.fps = 0;
+        s.video.base_width = 0;
+        s.video.output_height = 1_000_001;
+        s.video.vertical = Some((1, 99_999));
+        s.ui.ui_scale = f32::NAN;
+        s.ui.glass = 9;
+        s.stream.encoder.bitrate_kbps = 0;
+        s.stream.encoder.keyframe_interval_secs = 0;
+        s.sanitize();
+        assert_eq!(s.video.fps, 1);
+        assert!(s.video.base_width >= 16 && s.video.base_width % 2 == 0);
+        assert_eq!(s.video.output_height, 16384);
+        assert_eq!(s.video.vertical, Some((16, 16384)));
+        assert_eq!(s.ui.ui_scale, 1.0);
+        assert_eq!(s.ui.glass, 2);
+        assert_eq!(s.stream.encoder.bitrate_kbps, 100);
+        assert_eq!(s.stream.encoder.keyframe_interval_secs, 1);
+    }
+
+    #[test]
+    fn defaults_are_already_sane() {
+        let mut s = Settings::default();
+        let before = serde_json::to_string(&s).unwrap();
+        s.sanitize();
+        assert_eq!(before, serde_json::to_string(&s).unwrap());
+    }
+
+    #[test]
+    fn a_broken_file_is_kept_aside_not_lost() {
+        let dir = std::env::temp_dir().join("ferrous-bad-settings-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("p.json");
+        std::fs::write(&f, "{ \"video\": { \"fps\": \"sixty\" } }").unwrap();
+        let s = Settings::load_or_default(&f);
+        assert_eq!(s.video.fps, Settings::default().video.fps);
+        assert!(dir.join("p.json.bad").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -22,12 +22,6 @@ pub struct ImportReport {
     pub skipped: Vec<String>,
 }
 
-/// Where OBS keeps scene collections on this machine.
-pub fn obs_collections_dir() -> Option<PathBuf> {
-    let d = dirs::config_dir()?.join("obs-studio").join("basic").join("scenes");
-    d.is_dir().then_some(d)
-}
-
 /// OBS stores colours as 0xAABBGGRR.
 fn abgr_to_bgra(v: u64) -> [u8; 4] {
     let r = (v & 0xff) as u8;
@@ -47,18 +41,19 @@ fn map_source(kind: &str, s: &Value, name: &str) -> Result<SourceConfig, String>
         "monitor_capture" => SourceConfig::DisplayCapture {
             monitor_index: s["monitor"].as_u64().unwrap_or(0) as usize,
             capture_cursor: s["capture_cursor"].as_bool().unwrap_or(true),
+            max_fps: 0,
         },
         "game_capture" => {
             // "Title:WindowClass:process.exe"; "any_fullscreen" follows whatever game is up.
             let exe = s["window"].as_str().unwrap_or_default().rsplit(':').next().unwrap_or_default().to_string();
             let program = if s["capture_mode"].as_str() == Some("window") { exe } else { String::new() };
-            SourceConfig::GameCapture { program, capture_cursor: s["capture_cursor"].as_bool().unwrap_or(true) }
+            SourceConfig::GameCapture { program, capture_cursor: s["capture_cursor"].as_bool().unwrap_or(true), capture_audio: false, max_fps: 0 }
         }
         "window_capture" => {
             // "Title:WindowClass:process.exe"
             let w = s["window"].as_str().unwrap_or_default();
             let title = w.split(':').next().unwrap_or_default().replace("#3A", ":");
-            SourceConfig::WindowCapture { title_contains: title, capture_cursor: s["cursor"].as_bool().unwrap_or(true) }
+            SourceConfig::WindowCapture { title_contains: title, capture_cursor: s["cursor"].as_bool().unwrap_or(true), max_fps: 0 }
         }
         "image_source" => SourceConfig::Image { path: PathBuf::from(s["file"].as_str().unwrap_or_default()) },
         "color_source" | "color_source_v2" | "color_source_v3" => SourceConfig::Color {
@@ -352,6 +347,8 @@ pub fn import_json(text: &str) -> anyhow::Result<(SceneCollection, ImportReport)
                 ],
                 opacity: 1.0,
                 rotation: it["rot"].as_f64().unwrap_or(0.0) as f32,
+                scale_filter: crate::scene::ScaleFilter::from_obs(it["scale_filter"].as_str().unwrap_or("")),
+                blend: crate::scene::BlendMode::from_obs(it["blend_type"].as_str().unwrap_or("")),
             };
             let bounds_type = it["bounds_type"].as_u64().unwrap_or(0) as u32;
             let pending = PendingLayout {
@@ -391,6 +388,9 @@ pub fn import_json(text: &str) -> anyhow::Result<(SceneCollection, ImportReport)
                 // OBS stores the sync offset in nanoseconds (negative = earlier, which we can't do).
                 audio_sync_ms: s["sync"].as_i64().map(|ns| (ns / 1_000_000).clamp(0, 5000) as u32).unwrap_or(0),
                 pending_layout: Some(pending),
+                color: None,
+                show_transition: None,
+                hide_transition: None,
             });
             report.items += 1;
         }
@@ -412,10 +412,135 @@ pub fn import_json(text: &str) -> anyhow::Result<(SceneCollection, ImportReport)
     coll.transition = Transition { kind, duration_ms: root["transition_duration"].as_u64().unwrap_or(300) as u32 };
     for name in ["DesktopAudioDevice1", "AuxAudioDevice1"] {
         if root[name].is_object() {
-            report.skipped.push(format!("{name}: global audio device settings stay in your Ferrous profile"));
+            report.skipped.push(format!("{name}: global audio device settings stay in your Ferrous Studio profile"));
         }
     }
     Ok((coll, report))
+}
+
+/// An OBS Studio installation's saved data: where its scene collections and profiles live.
+#[derive(Debug, Clone, Default)]
+pub struct ObsInstall {
+    pub root: PathBuf,
+    /// (display name, file) for every scene collection `.json`.
+    pub collections: Vec<(String, PathBuf)>,
+    /// (display name, profile folder) for every OBS profile.
+    pub profiles: Vec<(String, PathBuf)>,
+}
+
+/// Finds OBS's data folder (`%APPDATA%\obs-studio`) and lists what is in it.
+pub fn detect() -> Option<ObsInstall> {
+    scan(&dirs::config_dir()?.join("obs-studio"))
+}
+
+/// Lists the scene collections and profiles under an OBS data folder (the one holding `basic`).
+pub fn scan(root: &Path) -> Option<ObsInstall> {
+    let basic = root.join("basic");
+    if !basic.is_dir() {
+        return None;
+    }
+    let mut collections: Vec<(String, PathBuf)> = std::fs::read_dir(basic.join("scenes"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")))
+        .filter_map(|p| Some((p.file_stem()?.to_string_lossy().into_owned(), p)))
+        .collect();
+    collections.sort_by_key(|c| c.0.to_lowercase());
+    let mut profiles: Vec<(String, PathBuf)> = std::fs::read_dir(basic.join("profiles"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.join("basic.ini").is_file())
+        .filter_map(|p| Some((p.file_name()?.to_string_lossy().into_owned(), p)))
+        .collect();
+    profiles.sort_by_key(|c| c.0.to_lowercase());
+    Some(ObsInstall { root: root.to_path_buf(), collections, profiles })
+}
+
+/// Minimal INI reader: `section -> key -> value`.
+fn parse_ini(text: &str) -> HashMap<String, HashMap<String, String>> {
+    let mut out: HashMap<String, HashMap<String, String>> = HashMap::new();
+    let mut section = String::new();
+    for line in text.lines() {
+        let line = line.trim().trim_start_matches('\u{feff}');
+        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            section = name.to_string();
+        } else if let Some((k, v)) = line.split_once('=') {
+            out.entry(section.clone()).or_default().insert(k.trim().to_string(), v.trim().to_string());
+        }
+    }
+    out
+}
+
+/// Copies what an OBS profile (`basic.ini`, `service.json`) says into `settings`: canvas and output size,
+/// frame rate, video and audio bitrate, recording folder, and the streaming service and server. The
+/// stream key is deliberately never read. Returns a plain-language note for each thing applied or left.
+pub fn apply_profile(dir: &Path, settings: &mut crate::Settings) -> anyhow::Result<Vec<String>> {
+    let ini = parse_ini(&std::fs::read_to_string(dir.join("basic.ini"))?);
+    let get = |sec: &str, key: &str| ini.get(sec).and_then(|s| s.get(key)).map(String::as_str);
+    let num = |sec: &str, key: &str| get(sec, key).and_then(|v| v.parse::<u32>().ok()).filter(|v| *v > 0);
+    let mut notes = Vec::new();
+
+    if let (Some(w), Some(h)) = (num("Video", "BaseCX"), num("Video", "BaseCY")) {
+        settings.video.base_width = w;
+        settings.video.base_height = h;
+        notes.push(format!("Canvas size {w}×{h}"));
+        let (ow, oh) = (num("Video", "OutputCX").unwrap_or(w), num("Video", "OutputCY").unwrap_or(h));
+        settings.video.output_width = ow;
+        settings.video.output_height = oh;
+        notes.push(format!("Output size {ow}×{oh}"));
+    }
+    let fps = match get("Video", "FPSType") {
+        Some("1") => num("Video", "FPSInt"),
+        Some("2") => match (num("Video", "FPSNum"), num("Video", "FPSDen")) {
+            (Some(n), Some(d)) => Some(((n as f32 / d as f32).round() as u32).max(1)),
+            _ => None,
+        },
+        _ => get("Video", "FPSCommon").and_then(|v| v.parse::<f32>().ok()).map(|v| v.round() as u32),
+    };
+    if let Some(fps) = fps.filter(|f| (1..=240).contains(f)) {
+        settings.video.fps = fps;
+        notes.push(format!("Frame rate {fps} fps"));
+    }
+
+    let advanced = get("Output", "Mode") == Some("Advanced");
+    let (vbit, abit, rec) = if advanced {
+        let enc = std::fs::read_to_string(dir.join("streamEncoder.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
+        (
+            enc.as_ref().and_then(|e| e["bitrate"].as_u64()).map(|b| b as u32),
+            num("AdvOut", "Track1Bitrate"),
+            get("AdvOut", "RecFilePath"),
+        )
+    } else {
+        (num("SimpleOutput", "VBitrate"), num("SimpleOutput", "ABitrate"), get("SimpleOutput", "FilePath"))
+    };
+    if let Some(b) = vbit {
+        settings.stream.encoder.bitrate_kbps = b;
+        notes.push(format!("Stream video bitrate {b} kbps"));
+    }
+    if let Some(b) = abit {
+        settings.stream.audio_bitrate_kbps = b;
+        settings.record.audio_bitrate_kbps = b;
+        notes.push(format!("Audio bitrate {b} kbps"));
+    }
+    if let Some(f) = rec.filter(|f| !f.is_empty()) {
+        settings.record.folder = PathBuf::from(f);
+        notes.push(format!("Recordings folder {f}"));
+    }
+    if let Some(svc) = std::fs::read_to_string(dir.join("service.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
+        if let Some(name) = svc["settings"]["service"].as_str().filter(|n| !n.is_empty()) {
+            settings.stream.service = name.to_string();
+            notes.push(format!("Streaming service {name}"));
+        }
+        if let Some(server) = svc["settings"]["server"].as_str().filter(|n| !n.is_empty() && *n != "auto") {
+            settings.stream.server = server.to_string();
+        }
+    }
+    notes.push("Encoder choice is left as set in Ferrous Studio; the stream key is never copied (enter it in Settings → Stream)".into());
+    Ok(notes)
 }
 
 #[cfg(test)]
@@ -469,7 +594,7 @@ mod tests {
         assert!(r.skipped.iter().any(|s| s.contains("shader_filter")));
 
         let display = &g.items[0];
-        assert_eq!(display.source, SourceConfig::DisplayCapture { monitor_index: 1, capture_cursor: false });
+        assert_eq!(display.source, SourceConfig::DisplayCapture { monitor_index: 1, capture_cursor: false, max_fps: 0 });
         assert!(display.locked);
         assert_eq!(display.transform.crop, [10, 0, 0, 20]);
         assert_eq!(display.transform.scale_x, 0.5);
@@ -536,5 +661,30 @@ mod transition_import_tests {
         assert_eq!(k, TransitionKind::Stinger { path: "C:/x.webm".into(), cut_point_ms: 900 });
         assert_eq!(with_transition(r#"{"name": "Z", "id": "zoom_thing", "settings": {}}"#, "Z"), TransitionKind::Fade);
         assert_eq!(with_transition(r#"{"name": "Q", "id": "fade_transition", "settings": {}}"#, "Cut"), TransitionKind::Cut);
+    }
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+
+    #[test]
+    fn profile_import_reads_video_audio_and_never_the_key() {
+        let dir = std::env::temp_dir().join(format!("ferrous_obs_profile_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("basic.ini"),
+            "[Video]\nBaseCX=2560\nBaseCY=1440\nOutputCX=1920\nOutputCY=1080\nFPSType=0\nFPSCommon=60\n[Output]\nMode=Simple\n[SimpleOutput]\nVBitrate=6000\nABitrate=160\nFilePath=D:/Rec\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("service.json"), r#"{"type":"rtmp_common","settings":{"service":"TikTok","server":"auto","key":"SECRET"}}"#).unwrap();
+        let mut s = crate::Settings::default();
+        let notes = apply_profile(&dir, &mut s).unwrap();
+        assert_eq!((s.video.base_width, s.video.base_height, s.video.output_width, s.video.fps), (2560, 1440, 1920, 60));
+        assert_eq!((s.stream.encoder.bitrate_kbps, s.stream.audio_bitrate_kbps), (6000, 160));
+        assert_eq!(s.record.folder, PathBuf::from("D:/Rec"));
+        assert_eq!(s.stream.service, "TikTok");
+        assert!(s.stream.key.is_empty() && !notes.iter().any(|n| n.contains("SECRET")));
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

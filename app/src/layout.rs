@@ -11,7 +11,7 @@ use std::collections::HashMap;
 
 use eframe::egui::{self, Color32, CornerRadius, Margin, Stroke};
 use egui_stack::{DockState, NodeIndex, OverlayType, Style, TabPath};
-use ferrous_core::{DockState as LegacyDockState, SnapGuides, UiSettings};
+use ferrous_core::{DockState as LegacyDockState, UiSettings};
 use serde::{Deserialize, Serialize};
 
 use crate::theme;
@@ -27,12 +27,30 @@ pub enum Dock {
     Properties,
     Stats,
     Performance,
+    /// TikTok LIVE: sign in, room title and category, go live with a fresh key.
+    TikTok,
+    /// TikTok LIVE Chat: the room's chat, gifts, follows and live numbers.
+    TikTokChat,
+    /// Sound pads with configurable hotkeys.
+    Soundboard,
     /// A custom browser dock, by `CustomDock::id`.
     Custom(u32),
 }
 
-pub const ALL: [Dock; 9] =
-    [Dock::Preview, Dock::Vertical, Dock::Scenes, Dock::Sources, Dock::Controls, Dock::Mixer, Dock::Properties, Dock::Stats, Dock::Performance];
+pub const ALL: [Dock; 12] = [
+    Dock::Preview,
+    Dock::Vertical,
+    Dock::Scenes,
+    Dock::Sources,
+    Dock::Controls,
+    Dock::Mixer,
+    Dock::Properties,
+    Dock::Stats,
+    Dock::Performance,
+    Dock::TikTok,
+    Dock::TikTokChat,
+    Dock::Soundboard,
+];
 
 impl Dock {
     pub fn id(self) -> &'static str {
@@ -46,6 +64,9 @@ impl Dock {
             Dock::Properties => "properties",
             Dock::Stats => "stats",
             Dock::Performance => "performance",
+            Dock::TikTok => "tiktok",
+            Dock::TikTokChat => "tiktok-chat",
+            Dock::Soundboard => "soundboard",
             Dock::Custom(_) => "custom",
         }
     }
@@ -60,21 +81,21 @@ impl Dock {
             Dock::Properties => "Properties",
             Dock::Stats => "Stats",
             Dock::Performance => "Performance Monitor",
+            Dock::TikTok => "TikTok LIVE",
+            Dock::TikTokChat => "TikTok LIVE Chat",
+            Dock::Soundboard => "Soundboard",
             // Named from settings by the dock viewer.
             Dock::Custom(_) => "Custom Dock",
         }
     }
-    /// The preview can be moved anywhere but never closed.
-    pub fn closeable(self) -> bool {
-        self != Dock::Preview
-    }
+
     /// Docks whose content fills them edge to edge: no scroll bars, no
     /// padding (the canvases, and web pages, which scroll themselves).
     pub fn is_canvas(self) -> bool {
         matches!(self, Dock::Preview | Dock::Vertical | Dock::Custom(_))
     }
     fn wide(self) -> bool {
-        matches!(self, Dock::Stats | Dock::Performance | Dock::Vertical)
+        matches!(self, Dock::Stats | Dock::Performance | Dock::Vertical | Dock::Soundboard)
     }
 }
 
@@ -90,6 +111,9 @@ pub enum Preset {
     Analytics,
     /// Ferrous with the 9:16 canvas beside the preview, for TikTok/Shorts.
     Vertical,
+    /// The Simple mode: the Ferrous layout with room for the big buttons.
+    /// Not offered in the presets menu.
+    Simple,
 }
 
 pub const PRESETS: [Preset; 4] = [Preset::Ferrous, Preset::Classic, Preset::Analytics, Preset::Vertical];
@@ -97,10 +121,11 @@ pub const PRESETS: [Preset; 4] = [Preset::Ferrous, Preset::Classic, Preset::Anal
 impl Preset {
     pub fn label(self) -> &'static str {
         match self {
-            Preset::Ferrous => "Ferrous (default)",
+            Preset::Ferrous => "Ferrous Studio (default)",
             Preset::Classic => "Classic (OBS-style)",
             Preset::Analytics => "Analytics",
             Preset::Vertical => "Vertical / TikTok",
+            Preset::Simple => "Simple",
         }
     }
 
@@ -108,17 +133,18 @@ impl Preset {
         let mut s = DockState::new(vec![Dock::Preview]);
         let t = s.main_surface_mut();
         let root = NodeIndex::root();
+        let controls = if self == Preset::Simple { 0.40 } else { 0.30 };
         let ember = |t: &mut egui_stack::Tree<Dock>| -> NodeIndex {
             let [center, left] = t.split_left(root, 0.19, vec![Dock::Scenes]);
             t.split_below(left, 0.42, vec![Dock::Sources]);
             let [center, right] = t.split_right(center, 0.74, vec![Dock::Controls]);
             // Properties open from a source's right-click menu (as in OBS);
             // the dock is still in View → Docks for anyone who wants it.
-            t.split_below(right, 0.30, vec![Dock::Mixer]);
+            t.split_below(right, controls, vec![Dock::Mixer]);
             center
         };
         match self {
-            Preset::Ferrous => {
+            Preset::Ferrous | Preset::Simple => {
                 ember(t);
             }
             Preset::Classic => {
@@ -158,7 +184,7 @@ impl Layout {
         if let Some(tree) = ui.layout.as_deref().and_then(parse) {
             return Self { tree, anchors: HashMap::new(), saved: ui.layout.clone() };
         }
-        let mut l = Self::from_preset(Preset::Ferrous);
+        let mut l = Self::from_preset(if ui.simple_mode { Preset::Simple } else { Preset::Ferrous });
         // Docks that were never part of the old layout start closed.
         l.close(Dock::Vertical);
         for d in [Dock::Scenes, Dock::Sources, Dock::Controls, Dock::Mixer, Dock::Properties] {
@@ -190,6 +216,14 @@ impl Layout {
             // Properties moved to the sources' right-click menu (as in OBS).
             l.close(Dock::Properties);
             ui.layout_rev = 1;
+        }
+        if ui.layout_rev < 2 {
+            // Simple mode is new: anyone who already arranged their docks
+            // keeps the full interface.
+            if ui.layout.is_some() {
+                ui.simple_mode = false;
+            }
+            ui.layout_rev = 2;
         }
         l
     }
@@ -243,8 +277,18 @@ impl Layout {
         self.anchors.insert(d, mate);
     }
 
+    /// Whether `d` may be closed now: any dock but a canvas, and either canvas while the other one is
+    /// open (so a vertical-only streamer can close the main preview, but there is always a preview).
+    pub fn can_close(&self, d: Dock) -> bool {
+        match d {
+            Dock::Preview => self.is_open(Dock::Vertical),
+            Dock::Vertical => self.is_open(Dock::Preview),
+            _ => true,
+        }
+    }
+
     pub fn close(&mut self, d: Dock) {
-        if !d.closeable() {
+        if !self.can_close(d) {
             return;
         }
         self.remferrous_anchor(d);
@@ -315,10 +359,10 @@ impl Layout {
         self.open(d);
     }
 
-    /// The preview must always exist somewhere; a layout that lost it (an old
-    /// or hand-edited file) gets it back.
+    /// A canvas must always exist somewhere; a layout that lost both (an old or hand-edited file)
+    /// gets the preview back. The vertical canvas alone is fine: that's the vertical-only setup.
     pub fn ensure_preview(&mut self) {
-        if !self.is_open(Dock::Preview) {
+        if !self.is_open(Dock::Preview) && !self.is_open(Dock::Vertical) {
             let t = self.tree.main_surface_mut();
             if t.is_empty() {
                 *t = egui_stack::Tree::new(vec![Dock::Preview]);
@@ -339,12 +383,15 @@ impl Layout {
 pub fn keep_layout(old: &UiSettings, new: &mut UiSettings) {
     new.layout = old.layout.clone();
     new.saved_layouts = old.saved_layouts.clone();
-    new.snap_guides = old.snap_guides;
     new.lock_layout = old.lock_layout;
     new.custom_docks = old.custom_docks.clone();
     new.preview_enabled = old.preview_enabled;
     new.preview_max_fps = old.preview_max_fps;
+    new.vertical_preview_detail = old.vertical_preview_detail;
     new.layout_rev = old.layout_rev;
+    new.simple_mode = old.simple_mode;
+    new.advanced_layout = old.advanced_layout.clone();
+    new.tour_done = old.tour_done;
 }
 
 /// RON rather than JSON: panel rects that haven't been laid out yet are
@@ -360,26 +407,27 @@ pub fn parse(s: &str) -> Option<DockState<Dock>> {
 // -------------------------------------------------------------------- style
 
 /// Dock chrome matched to the Ferrous theme, with accent-coloured snap guides.
-pub fn style(egui_style: &egui::Style, cfg: &UiSettings) -> Style {
+pub fn style(egui_style: &egui::Style) -> Style {
     let mut s = Style::from_egui(egui_style);
     let accent = theme::accent();
-    s.dock_area_padding = Some(Margin::same(6));
+    // Tight, so tiles use the screen rather than gaps (tabs only where a tile holds several docks).
+    s.dock_area_padding = Some(Margin::same(3));
     s.main_surface_border_stroke = Stroke::NONE;
 
-    s.separator.width = 6.0;
-    s.separator.extra_interact_width = 4.0;
+    s.separator.width = 3.0;
+    s.separator.extra_interact_width = 6.0;
     s.separator.color_idle = theme::chrome();
     s.separator.color_hovered = accent.linear_multiply(0.55);
     s.separator.color_dragged = accent;
 
     s.tab_bar.bg_fill = theme::chrome();
-    s.tab_bar.height = 28.0;
+    s.tab_bar.height = 22.0;
     s.tab_bar.hline_color = theme::border();
-    s.tab_bar.corner_radius = CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 };
+    s.tab_bar.corner_radius = CornerRadius { nw: 5, ne: 5, sw: 0, se: 0 };
 
     let tab = |bg: Color32, text: Color32, outline: Color32| egui_stack::TabInteractionStyle {
         outline_color: outline,
-        corner_radius: CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 },
+        corner_radius: CornerRadius { nw: 4, ne: 4, sw: 0, se: 0 },
         bg_fill: bg,
         text_color: text,
     };
@@ -391,22 +439,27 @@ pub fn style(egui_style: &egui::Style, cfg: &UiSettings) -> Style {
     s.tab.focused_with_kb_focus = s.tab.focused.clone();
     s.tab.inactive_with_kb_focus = s.tab.inactive.clone();
     s.tab.hline_below_active_tab_name = true;
-    s.tab.tab_body.inner_margin = Margin::same(8);
+    s.tab.tab_body.inner_margin = Margin::same(5);
+    // A tile without a tab bar is dragged by the strip holding its corner title.
+    s.tab.tab_body.hidden_tab_bar_drag_height = Some(5.0 + crate::app::CORNER_TITLE_H);
     s.tab.tab_body.stroke = Stroke::new(1.0, if theme::glassy() { theme::border().lerp_to_gamma(Color32::WHITE, 0.22) } else { theme::border() });
-    let br = if theme::glassy() { 12 } else { 8 };
-    s.tab.tab_body.corner_radius = CornerRadius { nw: 0, ne: br, sw: br, se: br };
+    let br = if theme::glassy() { 8 } else { 5 };
+    s.tab.tab_body.corner_radius = CornerRadius::same(br);
     s.tab.tab_body.bg_fill = theme::tint(theme::panel(), 0.5);
 
+    // The dock library's own "show tab bar" triangle would sit on a tile's corner title; tab bars
+    // are shown and hidden by the app (only tiles holding several docks have one), so it goes.
+    s.buttons.show_tab_bar_size = 0.0;
+    s.buttons.show_tab_bar_hover_expand = 0.0;
+    s.buttons.show_tab_bar_color = Color32::TRANSPARENT;
+    s.buttons.show_tab_bar_active_color = Color32::TRANSPARENT;
     s.buttons.close_tab_color = theme::muted();
     s.buttons.close_tab_active_color = theme::live();
     s.buttons.close_tab_bg_fill = theme::surface();
 
     // Snap guides.
     let o = &mut s.overlay;
-    o.overlay_type = match cfg.snap_guides {
-        SnapGuides::Zones => OverlayType::Zones,
-        SnapGuides::Compass => OverlayType::Widgets,
-    };
+    o.overlay_type = OverlayType::Zones;
     o.selection_color = accent.linear_multiply(0.35);
     o.selection_stroke_width = 2.0;
     o.zone_fill = accent.linear_multiply(0.18);
@@ -425,6 +478,28 @@ pub fn style(egui_style: &egui::Style, cfg: &UiSettings) -> Style {
     o.feel.zone_edge_coverage = 0.30;
     o.feel.fade_hold_time = 0.15;
     s
+}
+
+// ------------------------------------------------------------ simple/advanced
+
+impl Layout {
+    /// Switch between the Simple and Advanced interfaces. The layout of the
+    /// mode being left is parked in `ui.advanced_layout` (Advanced only), and
+    /// the other one comes back.
+    pub fn set_simple(&mut self, ui: &mut UiSettings, simple: bool) {
+        if ui.simple_mode == simple {
+            return;
+        }
+        ui.simple_mode = simple;
+        if simple {
+            ui.advanced_layout = Some(serialize(&self.tree));
+            *self = Self::from_preset(Preset::Simple);
+        } else {
+            let back = ui.advanced_layout.take().as_deref().and_then(parse);
+            self.tree = back.unwrap_or_else(|| Preset::Ferrous.build());
+            self.ensure_preview();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -495,6 +570,15 @@ mod tests {
     }
 
     #[test]
+    fn vertical_only_keeps_the_preview_closed() {
+        let mut l = Layout::from_preset(Preset::Vertical);
+        assert!(l.is_open(Dock::Vertical));
+        l.close(Dock::Preview);
+        l.ensure_preview();
+        assert!(!l.is_open(Dock::Preview) && l.is_open(Dock::Vertical));
+    }
+
+    #[test]
     fn preview_cannot_be_closed_and_is_restored() {
         let mut l = Layout::from_preset(Preset::Ferrous);
         l.close(Dock::Preview);
@@ -536,12 +620,42 @@ mod tests {
 
         let mut l = Layout::load_migrated(&mut ui);
         assert!(!l.is_open(Dock::Properties), "closed by the one-time update");
-        assert_eq!(ui.layout_rev, 1);
+        assert_eq!(ui.layout_rev, 2);
+        assert!(!ui.simple_mode, "an existing, customised layout keeps the full interface");
 
         // Re-opened by hand: stays open on the next load.
         l.open(Dock::Properties);
         l.store(&mut ui);
         assert!(Layout::load_migrated(&mut ui).is_open(Dock::Properties));
+    }
+
+    #[test]
+    fn fresh_profiles_start_simple_and_modes_swap_layouts() {
+        let mut ui = UiSettings::default();
+        let mut l = Layout::load_migrated(&mut ui);
+        assert!(ui.simple_mode && ui.layout_rev == 2);
+        // Advanced: arrange something, go Simple and back; it comes back.
+        l.set_simple(&mut ui, false);
+        l.open(Dock::Stats);
+        let advanced = serialize(&l.tree);
+        l.set_simple(&mut ui, true);
+        assert!(!l.is_open(Dock::Stats) && ui.advanced_layout.is_some());
+        l.set_simple(&mut ui, false);
+        assert!(l.is_open(Dock::Stats));
+        assert_eq!(serialize(&l.tree), advanced);
+        assert!(ui.advanced_layout.is_none());
+    }
+
+    #[test]
+    fn garbage_layouts_fall_back_instead_of_crashing() {
+        assert!(parse("").is_none() && parse("(((").is_none() && parse("{\"a\":1}").is_none());
+        let mut ui = UiSettings { layout: Some("not a layout".into()), advanced_layout: Some("???".into()), simple_mode: true, layout_rev: 2, ..Default::default() };
+        let l = Layout::load_migrated(&mut ui);
+        assert!(l.is_open(Dock::Preview) && l.is_open(Dock::Scenes));
+        // Leaving Simple mode with a damaged parked layout gives the default one.
+        let mut l = l;
+        l.set_simple(&mut ui, false);
+        assert!(l.is_open(Dock::Preview) && l.is_open(Dock::Controls));
     }
 
     #[test]

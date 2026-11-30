@@ -16,9 +16,27 @@ pub struct OutputStats {
     error: Mutex<Option<String>>,
     /// Last non-progress line FFmpeg printed.
     last_line: Mutex<String>,
+    /// Stream keys to hide from FFmpeg's own messages (it often prints the full URL when a connection fails).
+    secrets: Mutex<Vec<String>>,
 }
 
 impl OutputStats {
+    /// Sets the secrets (stream keys) that must never reach the log or the UI.
+    pub(crate) fn set_secrets(&self, secrets: Vec<String>) {
+        *self.secrets.lock() = secrets;
+    }
+
+    /// `line` with every known secret replaced.
+    pub(crate) fn scrub(&self, line: &str) -> String {
+        let mut out = line.to_string();
+        for s in self.secrets.lock().iter() {
+            if !s.is_empty() && out.contains(s.as_str()) {
+                out = out.replace(s.as_str(), "****");
+            }
+        }
+        out
+    }
+
     pub fn bitrate_kbps(&self) -> f32 {
         f32::from_bits(self.bitrate_kbps_bits.load(Ordering::Relaxed))
     }
@@ -64,8 +82,9 @@ impl OutputStats {
             }
             return;
         }
+        let line = self.scrub(line);
         log::warn!("ffmpeg: {line}");
-        *self.last_line.lock() = line.to_string();
+        *self.last_line.lock() = line;
     }
 }
 

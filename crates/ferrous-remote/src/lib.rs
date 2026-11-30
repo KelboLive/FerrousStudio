@@ -67,8 +67,20 @@ pub fn auth_response(password: &str, salt: &str, challenge: &str) -> String {
     b64.encode(Sha256::digest(format!("{secret}{challenge}").as_bytes()))
 }
 
+/// Equal-length comparison that does not stop at the first difference.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Most remote clients connected at once; further connections are refused.
+const MAX_CLIENTS: usize = 8;
+
 fn random_token() -> String {
-    // Not security-critical randomness beyond replay protection; mix time and address entropy.
+    let mut bytes = [0u8; 24];
+    if getrandom::fill(&mut bytes).is_ok() {
+        return base64::engine::general_purpose::STANDARD.encode(bytes);
+    }
+    // The OS refused randomness (it practically never does): fall back to time and address entropy.
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let x = Box::new(0u8);
     let addr = &*x as *const u8 as usize;
@@ -89,15 +101,25 @@ pub struct RemoteServer {
 }
 
 impl RemoteServer {
-    /// Listens on `0.0.0.0:port` (port 0 picks a free one). `wake` is called
+    /// Listens on this PC only (`127.0.0.1:port`; port 0 picks a free one). `wake` is called
     /// whenever a request is queued, so a sleeping UI can process it.
-    pub fn start(
+    pub fn start(port: u16, password: Option<String>, calls: Sender<RemoteCall>, wake: Arc<dyn Fn() + Send + Sync>) -> anyhow::Result<Self> {
+        Self::start_on(false, port, password, calls, wake)
+    }
+
+    /// Like [`start`](Self::start), and with `allow_network` listens on every network interface so other
+    /// PCs can connect. That needs a password: without one anybody on the network could take control.
+    pub fn start_on(
+        allow_network: bool,
         port: u16,
         password: Option<String>,
         calls: Sender<RemoteCall>,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> anyhow::Result<Self> {
-        let listener = TcpListener::bind(("0.0.0.0", port))?;
+        if allow_network && password.as_deref().is_none_or(str::is_empty) {
+            anyhow::bail!("a password is required to let other PCs connect");
+        }
+        let listener = TcpListener::bind((if allow_network { "0.0.0.0" } else { "127.0.0.1" }, port))?;
         let port = listener.local_addr()?.port();
         listener.set_nonblocking(true)?;
         let stop = Arc::new(AtomicBool::new(false));
@@ -109,12 +131,19 @@ impl RemoteServer {
             while !s2.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, addr)) => {
+                        if n2.load(Ordering::Relaxed) >= MAX_CLIENTS {
+                            log::warn!("remote client from {addr} refused: {MAX_CLIENTS} already connected");
+                            continue; // dropping the stream closes it
+                        }
                         log::info!("remote client connected from {addr}");
-                        let (tx, rx) = crossbeam_channel::unbounded();
+                        // Forget clients that have gone (an empty message at intent 0 reaches nobody).
+                        c2.lock().retain(|c| !matches!(c.tx.try_send((0, String::new())), Err(crossbeam_channel::TrySendError::Disconnected(_))));
+                        n2.fetch_add(1, Ordering::Relaxed); // counted now, so a burst of connections can't slip past the limit
+                        // Bounded per client: a stalled client drops updates instead of growing memory.
+                        let (tx, rx) = crossbeam_channel::bounded(256);
                         c2.lock().push(Client { tx });
                         let (calls, wake, password, stop, n) = (calls.clone(), wake.clone(), password.clone(), s2.clone(), n2.clone());
                         thread::spawn(move || {
-                            n.fetch_add(1, Ordering::Relaxed);
                             if let Err(e) = serve(stream, password.as_deref(), &calls, &wake, &rx, &stop) {
                                 log::info!("remote client: {e}");
                             }
@@ -143,7 +172,7 @@ impl RemoteServer {
     /// Broadcasts an event (op 5) to subscribed clients.
     pub fn emit(&self, event_type: &str, event_intent: u64, data: Value) {
         let msg = json!({ "op": 5, "d": { "eventType": event_type, "eventIntent": event_intent, "eventData": data } }).to_string();
-        self.clients.lock().retain(|c| c.tx.send((event_intent, msg.clone())).is_ok());
+        self.clients.lock().retain(|c| !matches!(c.tx.try_send((event_intent, msg.clone())), Err(crossbeam_channel::TrySendError::Disconnected(_))));
     }
 }
 
@@ -200,6 +229,8 @@ fn serve(
     stop: &AtomicBool,
 ) -> anyhow::Result<()> {
     stream.set_nonblocking(false)?;
+    // A peer that connects and says nothing must not hold a thread forever.
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     // obs-websocket clients negotiate the `obswebsocket.json` subprotocol.
     // (The callback's error type is fixed by tungstenite.)
     #[allow(clippy::result_large_err)]
@@ -221,15 +252,19 @@ fn serve(
     }
     send(&mut ws, json!({ "op": 0, "d": hello }))?;
 
+    let started = std::time::Instant::now();
     let mut identified = false;
     let mut subscriptions = intent::ALL;
     while !stop.load(Ordering::Relaxed) {
-        if identified {
-            while let Ok((intent, msg)) = events.try_recv() {
-                if subscriptions & intent != 0 {
-                    ws.send(Message::text(msg))?;
-                }
+        // Events queue per connection from the moment it connects; an unidentified client must not let them pile up.
+        while let Ok((intent, msg)) = events.try_recv() {
+            if identified && subscriptions & intent != 0 {
+                ws.send(Message::text(msg))?;
             }
+        }
+        if !identified && started.elapsed() > Duration::from_secs(10) {
+            close(&mut ws, 4007, "not identified in time");
+            return Ok(());
         }
         let msg = match ws.read() {
             Ok(m) => m,
@@ -249,6 +284,11 @@ fn serve(
         let op = v["op"].as_u64().unwrap_or(u64::MAX);
         let d = &v["d"];
         match op {
+            // Reidentify only updates an identified session. Accepting it first would skip the password.
+            3 if !identified => {
+                close(&mut ws, 4007, "not identified");
+                return Ok(());
+            }
             1 | 3 => {
                 // Identify / Reidentify
                 if op == 1 {
@@ -258,7 +298,7 @@ fn serve(
                     }
                     if let Some(pw) = password {
                         let expected = auth_response(pw, &salt, &challenge);
-                        if d["authentication"].as_str() != Some(expected.as_str()) {
+                        if !constant_time_eq(d["authentication"].as_str().unwrap_or("").as_bytes(), expected.as_bytes()) {
                             close(&mut ws, 4009, "authentication failed");
                             return Ok(());
                         }
@@ -402,6 +442,22 @@ mod tests {
     }
 
     #[test]
+    fn network_access_needs_a_password() {
+        let (calls, _h) = responder();
+        assert!(RemoteServer::start_on(true, 0, None, calls.clone(), Arc::new(|| {})).is_err());
+        assert!(RemoteServer::start_on(true, 0, Some(String::new()), calls.clone(), Arc::new(|| {})).is_err());
+        assert!(RemoteServer::start_on(true, 0, Some("pw".into()), calls.clone(), Arc::new(|| {})).is_ok());
+        assert!(RemoteServer::start(0, None, calls, Arc::new(|| {})).is_ok());
+    }
+
+    #[test]
+    fn tokens_are_random_and_long() {
+        let (a, b) = (random_token(), random_token());
+        assert_ne!(a, b);
+        assert_eq!(a.len(), 32);
+    }
+
+    #[test]
     fn wrong_password_is_rejected() {
         let (calls, _h) = responder();
         let server = RemoteServer::start(0, Some("right".into()), calls, Arc::new(|| {})).unwrap();
@@ -416,6 +472,32 @@ mod tests {
                 }
                 Ok(_) => continue,
                 Err(e) => panic!("expected close frame, got {e}"),
+            }
+        }
+    }
+
+    /// Reidentify (op 3) must not be a way around the password: before the
+    /// first successful Identify the server has to refuse it.
+    #[test]
+    fn reidentify_cannot_skip_authentication() {
+        let (calls, _h) = responder();
+        let server = RemoteServer::start(0, Some("right".into()), calls, Arc::new(|| {})).unwrap();
+        let mut ws = connect(server.port());
+        let _hello = read_json(&mut ws);
+        ws.send(Message::text(json!({ "op": 3, "d": {} }).to_string())).unwrap();
+        ws.send(Message::text(
+            json!({ "op": 6, "d": { "requestType": "GetCurrentProgramScene", "requestId": "x" } }).to_string(),
+        ))
+        .unwrap();
+        loop {
+            match ws.read() {
+                Ok(Message::Close(_)) | Err(_) => break, // refused: good
+                Ok(Message::Text(t)) => {
+                    let v: Value = serde_json::from_str(&t).unwrap();
+                    assert_ne!(v["op"], 7, "an unauthenticated client got a request response: {v}");
+                    assert_ne!(v["op"], 2, "Reidentify identified an unauthenticated client");
+                }
+                Ok(_) => continue,
             }
         }
     }

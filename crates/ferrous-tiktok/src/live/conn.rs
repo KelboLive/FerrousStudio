@@ -1,0 +1,390 @@
+//! Connects to a TikTok LIVE room's public event feed (what tiktok.com's own player reads): finds
+//! the account's room, gets the anonymous `ttwid` cookie, joins over WebSocket, keeps it alive with
+//! heartbeats and acks, and reconnects with a backoff. While the account isn't live it checks
+//! again every 20 s, so it can be started before the stream.
+//!
+//! Protocol details follow PirateTok/live-rs (0BSD), rewritten lean: no proxy support, and no
+//! user-agent rotation to get round TikTok's blocking — when TikTok refuses, it waits and says so.
+
+use std::io::Read;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use futures_util::{SinkExt, StreamExt};
+use prost::Message as _;
+use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::Message;
+
+use super::event::{decode, Event};
+use super::proto;
+
+const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36";
+const WEB: &str = "https://www.tiktok.com/";
+const WS_HOST: &str = "wss://webcast-ws.tiktok.com";
+const HEARTBEAT: Duration = Duration::from_secs(10);
+/// No data for this long means the connection is dead.
+const STALE: Duration = Duration::from_secs(60);
+/// How often to look again while the account isn't live.
+const OFFLINE_POLL: Duration = Duration::from_secs(20);
+/// A connection that lasted this long was healthy: the backoff starts over.
+const HEALTHY: Duration = Duration::from_secs(30);
+const BLOCKED_WAIT: Duration = Duration::from_secs(300);
+
+/// A running connection to one account's LIVE room. Dropping it disconnects.
+pub struct LiveRoom {
+    rx: mpsc::UnboundedReceiver<Event>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl LiveRoom {
+    /// Starts watching `@username`'s LIVE on `rt`. `notify` runs after each batch of events (e.g. to
+    /// repaint the window).
+    pub fn connect(rt: &tokio::runtime::Handle, username: &str, notify: Arc<dyn Fn() + Send + Sync>) -> Self {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let user = username.trim().trim_start_matches('@').to_string();
+        let task = rt.spawn(run(user, Sink { tx, notify }));
+        Self { rx, task }
+    }
+
+    /// The events that arrived since the last call.
+    pub fn drain(&mut self) -> impl Iterator<Item = Event> + '_ {
+        std::iter::from_fn(|| self.rx.try_recv().ok())
+    }
+}
+
+impl Drop for LiveRoom {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+struct Sink {
+    tx: mpsc::UnboundedSender<Event>,
+    notify: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl Sink {
+    /// False once the receiver is gone (the room was dropped).
+    fn send(&self, e: Event) -> bool {
+        let ok = self.tx.send(e).is_ok();
+        (self.notify)();
+        ok
+    }
+}
+
+enum End {
+    /// The socket closed or went quiet.
+    Dropped(String),
+    /// TikTok ended the LIVE.
+    LiveEnded,
+    Blocked(String),
+    /// The window let go of the room.
+    Gone,
+}
+
+async fn run(user: String, sink: Sink) {
+    let http = match reqwest::Client::builder().user_agent(USER_AGENT).timeout(Duration::from_secs(10)).redirect(reqwest::redirect::Policy::none()).build() {
+        Ok(c) => c,
+        Err(e) => {
+            sink.send(Event::Error(format!("network setup failed: {e}")));
+            return;
+        }
+    };
+    let mut failures = 0u32;
+    let mut waiting_said = false;
+    loop {
+        let room = match room_id(&http, &user).await {
+            Ok(Some(id)) => id,
+            Ok(None) => {
+                if !waiting_said && !sink.send(Event::Waiting) {
+                    return;
+                }
+                waiting_said = true;
+                tokio::time::sleep(OFFLINE_POLL).await;
+                continue;
+            }
+            Err(e) => {
+                if !sink.send(Event::Error(e)) {
+                    return;
+                }
+                failures += 1;
+                if !backoff(&sink, failures).await {
+                    return;
+                }
+                continue;
+            }
+        };
+        waiting_said = false;
+        let started = Instant::now();
+        let end = match ttwid(&http).await {
+            Ok(ttwid) => session(&room, &ttwid, &sink).await,
+            Err(e) => End::Dropped(e),
+        };
+        match end {
+            End::Gone => return,
+            End::LiveEnded => {
+                failures = 0;
+                if !sink.send(Event::LiveEnded) {
+                    return;
+                }
+                tokio::time::sleep(OFFLINE_POLL).await;
+            }
+            End::Blocked(why) => {
+                if !sink.send(Event::Blocked(why)) {
+                    return;
+                }
+                tokio::time::sleep(BLOCKED_WAIT).await;
+            }
+            End::Dropped(why) => {
+                failures = if started.elapsed() >= HEALTHY { 1 } else { failures + 1 };
+                log::info!("TikTok LIVE feed dropped: {why}");
+                if !backoff(&sink, failures).await {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Waits 2, 4, 8 … up to 30 s, saying so first. False if the room was dropped.
+async fn backoff(sink: &Sink, attempt: u32) -> bool {
+    let delay = Duration::from_secs(1u64.checked_shl(attempt.min(5)).unwrap_or(30).min(30));
+    if !sink.send(Event::Reconnecting { attempt, delay_secs: delay.as_secs() }) {
+        return false;
+    }
+    tokio::time::sleep(delay).await;
+    true
+}
+
+/// The account's current room, or None if it isn't live.
+async fn room_id(http: &reqwest::Client, user: &str) -> Result<Option<String>, String> {
+    let url = format!(
+        "{WEB}api-live/user/room?aid=1988&app_name=tiktok_web&device_platform=web_pc&app_language=en&browser_language=en-US&region=US&user_is_login=false&sourceType=54&staleTime=600000&uniqueId={}",
+        urlencode(user)
+    );
+    let resp = http.get(url).header("Referer", WEB).send().await.map_err(|e| format!("couldn't reach TikTok: {e}"))?;
+    let status = resp.status().as_u16();
+    if status == 403 || status == 429 {
+        return Err(format!("TikTok is limiting requests (HTTP {status})"));
+    }
+    let json: serde_json::Value = resp.json().await.map_err(|e| format!("unexpected answer from TikTok: {e}"))?;
+    room_from_json(&json, user)
+}
+
+fn room_from_json(json: &serde_json::Value, user: &str) -> Result<Option<String>, String> {
+    match json.get("statusCode").and_then(|v| v.as_i64()) {
+        Some(0) => {}
+        Some(19881007) => return Err(format!("no TikTok account @{user}")),
+        Some(code) => return Err(format!("TikTok answered with code {code}")),
+        None => return Err("unexpected answer from TikTok".into()),
+    }
+    let room = json.pointer("/data/user/roomId").and_then(|v| v.as_str()).unwrap_or("");
+    let status = json.pointer("/data/liveRoom/status").or_else(|| json.pointer("/data/user/status")).and_then(|v| v.as_i64());
+    Ok((!room.is_empty() && room != "0" && status == Some(2)).then(|| room.to_string()))
+}
+
+/// The anonymous visitor cookie the feed requires (TikTok sometimes leaves it out; ask a few times).
+async fn ttwid(http: &reqwest::Client) -> Result<String, String> {
+    for _ in 0..6 {
+        let resp = http.get(WEB).send().await.map_err(|e| format!("couldn't reach TikTok: {e}"))?;
+        let found = resp.headers().get_all("set-cookie").iter().filter_map(|v| v.to_str().ok()).find_map(|v| v.strip_prefix("ttwid=")).and_then(|v| v.split(';').next()).filter(|v| !v.is_empty()).map(str::to_string);
+        if let Some(t) = found {
+            return Ok(t);
+        }
+        tokio::time::sleep(Duration::from_millis(750)).await;
+    }
+    Err("TikTok didn't hand out a visitor cookie".into())
+}
+
+fn ws_url(room: &str) -> String {
+    let rtt = format!("{:.3}", 100.0 + rand::random::<f64>() * 100.0);
+    let hb = HEARTBEAT.as_millis().to_string();
+    let params: [(&str, &str); 26] = [
+        ("version_code", "180800"),
+        ("device_platform", "web"),
+        ("cookie_enabled", "true"),
+        ("screen_width", "1920"),
+        ("screen_height", "1080"),
+        ("browser_language", "en-US"),
+        ("browser_platform", "Win32"),
+        ("browser_name", "Mozilla"),
+        ("browser_version", "5.0 (Windows)"),
+        ("browser_online", "true"),
+        ("tz_name", "Etc/UTC"),
+        ("app_name", "tiktok_web"),
+        ("sup_ws_ds_opt", "1"),
+        ("update_version_code", "2.0.0"),
+        ("compress", "gzip"),
+        ("webcast_language", "en"),
+        ("ws_direct", "1"),
+        ("aid", "1988"),
+        ("live_id", "12"),
+        ("app_language", "en"),
+        ("client_enter", "1"),
+        ("room_id", room),
+        ("identity", "audience"),
+        ("history_comment_count", "6"),
+        ("last_rtt", &rtt),
+        ("heartbeat_duration", &hb),
+    ];
+    let q: Vec<String> = params.iter().map(|(k, v)| format!("{k}={}", urlencode(v))).collect();
+    format!("{WS_HOST}/webcast/im/ws_proxy/ws_reuse_supplement/?{}&resp_content_type=protobuf&did_rule=3", q.join("&"))
+}
+
+fn frame(kind: &str, payload: Vec<u8>, log_id: i64) -> Vec<u8> {
+    proto::PushFrame { log_id, payload_encoding: "pb".into(), payload_type: kind.into(), payload }.encode_to_vec()
+}
+
+async fn session(room: &str, ttwid: &str, sink: &Sink) -> End {
+    let Ok(room_num) = room.parse::<u64>() else { return End::Dropped(format!("odd room id {room}")) };
+    let mut req = match ws_url(room).into_client_request() {
+        Ok(r) => r,
+        Err(e) => return End::Dropped(e.to_string()),
+    };
+    for (k, v) in [("User-Agent", USER_AGENT.to_string()), ("Referer", WEB.to_string()), ("Origin", "https://www.tiktok.com".into()), ("Cookie", format!("ttwid={ttwid}"))] {
+        if let Ok(v) = HeaderValue::from_str(&v) {
+            req.headers_mut().insert(k, v);
+        }
+    }
+    let ws = match tokio_tungstenite::connect_async(req).await {
+        Ok((ws, _)) => ws,
+        Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+            let msg = resp.headers().get("Handshake-Msg").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+            return if msg == "DEVICE_BLOCKED" {
+                End::Blocked("TikTok is blocking this connection for now; trying again in 5 minutes".into())
+            } else {
+                End::Dropped(format!("TikTok refused the connection (HTTP {} {msg})", resp.status()))
+            };
+        }
+        Err(e) => return End::Dropped(e.to_string()),
+    };
+    let (mut write, mut read) = ws.split();
+    let heartbeat = frame("hb", proto::Heartbeat { room_id: room_num }.encode_to_vec(), 0);
+    let enter = frame("im_enter_room", proto::EnterRoom { room_id: room_num as i64, live_id: 12, identity: "audience".into(), filter_welcome_msg: "0".into() }.encode_to_vec(), 0);
+    if write.send(Message::Binary(heartbeat.clone().into())).await.is_err() || write.send(Message::Binary(enter.into())).await.is_err() {
+        return End::Dropped("couldn't join the room".into());
+    }
+    if !sink.send(Event::Connected { room_id: room.to_string() }) {
+        return End::Gone;
+    }
+    let mut beat = tokio::time::interval(HEARTBEAT);
+    beat.tick().await;
+    let stale = tokio::time::sleep(STALE);
+    tokio::pin!(stale);
+    loop {
+        tokio::select! {
+            _ = beat.tick() => {
+                if write.send(Message::Binary(heartbeat.clone().into())).await.is_err() {
+                    return End::Dropped("heartbeat failed".into());
+                }
+            }
+            () = &mut stale => return End::Dropped("no data for a minute".into()),
+            msg = read.next() => {
+                stale.as_mut().reset(tokio::time::Instant::now() + STALE);
+                let data = match msg {
+                    Some(Ok(Message::Binary(d))) => d,
+                    Some(Ok(Message::Ping(p))) => {
+                        let _ = write.send(Message::Pong(p)).await;
+                        continue;
+                    }
+                    Some(Ok(Message::Close(_))) | None => return End::Dropped("TikTok closed the connection".into()),
+                    Some(Ok(_)) => continue,
+                    Some(Err(e)) => return End::Dropped(e.to_string()),
+                };
+                let Ok(f) = proto::PushFrame::decode(&data[..]) else { continue };
+                if f.payload_type != "msg" {
+                    continue;
+                }
+                let Some(body) = gunzip(&f.payload) else { continue };
+                let Ok(resp) = proto::Response::decode(&body[..]) else { continue };
+                if resp.needs_ack && !resp.internal_ext.is_empty() {
+                    let _ = write.send(Message::Binary(frame("ack", resp.internal_ext.into_bytes(), f.log_id).into())).await;
+                }
+                let mut ended = false;
+                for m in &resp.messages {
+                    if let Some(ev) = decode(&m.method, &m.payload) {
+                        if ev == Event::LiveEnded {
+                            ended = true;
+                        } else if sink.tx.send(ev).is_err() {
+                            return End::Gone;
+                        }
+                    }
+                }
+                (sink.notify)();
+                if ended {
+                    return End::LiveEnded;
+                }
+            }
+        }
+    }
+}
+
+/// The payload, un-gzipped when it is gzipped.
+fn gunzip(data: &[u8]) -> Option<Vec<u8>> {
+    if data.starts_with(&[0x1f, 0x8b]) {
+        let mut out = Vec::with_capacity(data.len() * 4);
+        flate2::read::GzDecoder::new(data).read_to_end(&mut out).ok()?;
+        Some(out)
+    } else {
+        Some(data.to_vec())
+    }
+}
+
+fn urlencode(s: &str) -> String {
+    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn room_lookup_reads_live_and_offline_answers() {
+        let live = serde_json::json!({"statusCode": 0, "data": {"user": {"roomId": "7300000000000000001", "status": 2}, "liveRoom": {"status": 2}}});
+        assert_eq!(room_from_json(&live, "x").unwrap().as_deref(), Some("7300000000000000001"));
+        let offline = serde_json::json!({"statusCode": 0, "data": {"user": {"roomId": "", "status": 4}}});
+        assert_eq!(room_from_json(&offline, "x").unwrap(), None);
+        let missing = serde_json::json!({"statusCode": 19881007});
+        assert!(room_from_json(&missing, "nobody").unwrap_err().contains("@nobody"));
+    }
+
+    #[test]
+    fn frames_round_trip_and_gzip_is_undone() {
+        let f = frame("hb", proto::Heartbeat { room_id: 42 }.encode_to_vec(), 7);
+        let back = proto::PushFrame::decode(&f[..]).unwrap();
+        assert_eq!((back.payload_type.as_str(), back.log_id), ("hb", 7));
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut gz, b"hello").unwrap();
+        assert_eq!(gunzip(&gz.finish().unwrap()).unwrap(), b"hello");
+        assert_eq!(gunzip(b"plain").unwrap(), b"plain");
+    }
+
+    #[test]
+    fn messages_decode_into_events() {
+        let user = proto::User { id: 1, nickname: "Kel".into(), unique_id: "kelbolive".into() };
+        let chat = proto::Chat { user: Some(user.clone()), comment: "gg".into(), identity: Some(proto::Identity { moderator: true, ..Default::default() }) };
+        match decode("WebcastChatMessage", &chat.encode_to_vec()) {
+            Some(Event::Chat { viewer, text }) => assert!(viewer.moderator && text == "gg" && viewer.display() == "Kel"),
+            other => panic!("{other:?}"),
+        }
+        let gift = proto::Gift {
+            gift_id: 5655,
+            repeat_count: 3,
+            user: Some(user),
+            repeat_end: 0,
+            group_id: 9,
+            details: Some(proto::GiftDetails { gift_type: 1, diamonds: 1, name: "Rose".into(), image: Some(proto::Image { urls: vec!["https://p16-webcast.tiktokcdn.com/rose.webp".into()] }), icon: None }),
+        };
+        match decode("WebcastGiftMessage", &gift.encode_to_vec()) {
+            Some(Event::Gift { gift, count, streak_done, .. }) => {
+                assert_eq!((gift.name.as_str(), gift.diamonds, count, streak_done), ("Rose", 1, 3, false));
+                assert!(gift.image_url.ends_with("rose.webp"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(decode("WebcastControlMessage", &proto::Control { action: 3 }.encode_to_vec()), Some(Event::LiveEnded));
+        assert_eq!(decode("WebcastSomethingElse", b""), None);
+    }
+}

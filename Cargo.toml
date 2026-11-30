@@ -4,6 +4,7 @@ members = [
     "crates/ferrous-core",
     "crates/ferrous-encode",
     "crates/ferrous-render",
+    "crates/ferrous-nvenc",
     "crates/ferrous-capture",
     "crates/ferrous-audio",
     "crates/ferrous-output",
@@ -17,6 +18,7 @@ members = [
     "crates/ferrous-vcam",
     "crates/ferrous-vcam-source",
     "crates/ferrous-obs",
+    "crates/ferrous-tiktok",
     "tools/obs-host",
     "plugins/vst3-test-gain",
     "crates/ferrous-plugin-api",
@@ -26,9 +28,9 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
-license = "GPL-2.0-or-later"
+license = "GPL-3.0-or-later"
 rust-version = "1.85"
 
 [workspace.dependencies]
@@ -49,6 +51,7 @@ ferrous-plugins = { path = "crates/ferrous-plugins" }
 ferrous-vst3 = { path = "crates/ferrous-vst3" }
 ferrous-vcam = { path = "crates/ferrous-vcam" }
 ferrous-obs = { path = "crates/ferrous-obs" }
+ferrous-tiktok = { path = "crates/ferrous-tiktok" }
 
 anyhow = "1"
 thiserror = "2"
@@ -68,6 +71,7 @@ egui_stack = { version = "0.25", features = ["serde"] }
 ron = "0.12"
 rfd = "0.15"
 windows-capture = "2.0"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security", "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_System_Threading"] }
 wgpu = "30"
 wasapi = "0.27"
 fontdue = "0.9"

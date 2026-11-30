@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 use eframe::egui::{self, Color32, CornerRadius, Stroke, Visuals};
 
@@ -18,6 +18,8 @@ pub enum Detail {
     Storm,
     /// Dots plus drifting blossom petals.
     Petals,
+    /// Blood: stains on the backdrop, drips down the docks' edges (see `gore`).
+    Blood,
 }
 
 /// A soft coloured glow behind the panels: centre and radius as fractions of
@@ -52,6 +54,7 @@ pub static PALETTES: &[Palette] = &[
     Palette { id: "nebula", name: "Nebula", tagline: "starfield, violet and electric blue", bg: rgb(0x02000a), panel: rgb(0x0c0820), surface: rgb(0x150f33), border: rgb(0x352a7a), text: rgb(0xefeaff), muted: rgb(0x9a8fd0), accent: rgb(0x8b5cff), accent2: rgb(0x38a8ff), blobs: &[Blob(0.15, 0.15, 0.5, 0x4a14a0, 160), Blob(0.85, 0.75, 0.55, 0x0a46a8, 160), Blob(0.55, 0.05, 0.3, 0x7a1e70, 120)], detail: Detail::Stars, glass: true },
     Palette { id: "vapor", name: "Vapor Sunset", tagline: "plum with pink-to-orange sunset", bg: rgb(0x0e0220), panel: rgb(0x1a0a30), surface: rgb(0x28123f), border: rgb(0x6a2d7a), text: rgb(0xfff0f8), muted: rgb(0xc79ad6), accent: rgb(0xff5fa8), accent2: rgb(0xffa04d), blobs: &[Blob(0.5, 1.1, 0.7, 0xc0406a, 190), Blob(0.05, 0.05, 0.4, 0x5a14a0, 150), Blob(0.95, 0.9, 0.4, 0xc06a2a, 120)], detail: Detail::None, glass: true },
     Palette { id: "thunderhead", name: "Thunderhead", tagline: "storm slate, lightning blue", bg: rgb(0x04060a), panel: rgb(0x0c111c), surface: rgb(0x141b2c), border: rgb(0x2c3b55), text: rgb(0xeef3ff), muted: rgb(0x8493b3), accent: rgb(0x7aa8ff), accent2: rgb(0xe6f0ff), blobs: &[Blob(0.6, 0.0, 0.55, 0x2a4a9a, 150), Blob(0.05, 0.95, 0.4, 0x1a2a50, 120)], detail: Detail::Storm, glass: true },
+    Palette { id: "bloodmoon", name: "Bloodmoon", tagline: "black and crimson, blood spatter and drips (Gore level in Settings)", bg: rgb(0x070203), panel: rgb(0x120608), surface: rgb(0x1c0a0d), border: rgb(0x4a1218), text: rgb(0xf4e6e6), muted: rgb(0xa88084), accent: rgb(0xd0202c), accent2: rgb(0x8a0f16), blobs: &[Blob(0.82, 0.08, 0.32, 0x9a1a14, 170), Blob(0.1, 0.95, 0.5, 0x4a0608, 140)], detail: Detail::Blood, glass: true },
     Palette { id: "rainfall", name: "Rainfall", tagline: "steady rain that lands on the panels and drips down the glass", bg: rgb(0x04070b), panel: rgb(0x0b1219), surface: rgb(0x131c27), border: rgb(0x2a3d52), text: rgb(0xe6eef7), muted: rgb(0x7f93a8), accent: rgb(0x5fc8ff), accent2: rgb(0x3a7bd5), blobs: &[Blob(0.5, 0.0, 0.7, 0x1c3f66, 150), Blob(0.0, 1.0, 0.5, 0x10304a, 120), Blob(1.0, 0.9, 0.45, 0x143a58, 110)], detail: Detail::Weather, glass: true },
 ];
 
@@ -60,6 +63,36 @@ static CURRENT: AtomicUsize = AtomicUsize::new(0);
 static GLASS: AtomicU8 = AtomicU8::new(2);
 /// Animated backdrops: 0 off, 1 reduced, 2 full.
 static MOTION: AtomicU8 = AtomicU8::new(2);
+
+/// Accessibility switches, set every frame from the settings.
+static CONTRAST: AtomicBool = AtomicBool::new(false);
+static PATTERNS: AtomicBool = AtomicBool::new(false);
+static CALM: AtomicBool = AtomicBool::new(false);
+
+/// High-contrast colours are on.
+pub fn high_contrast() -> bool {
+    CONTRAST.load(Ordering::Relaxed)
+}
+
+/// Meters draw hatching and use the colour-blind-safe palette.
+pub fn patterns() -> bool {
+    PATTERNS.load(Ordering::Relaxed)
+}
+
+/// Nothing animates: no backgrounds, no fades.
+pub fn calm() -> bool {
+    CALM.load(Ordering::Relaxed)
+}
+
+/// Applies the accessibility settings; cheap to call every frame.
+pub fn sync_access(ctx: &egui::Context, contrast: bool, patterns: bool, calm: bool) {
+    PATTERNS.store(patterns, Ordering::Relaxed);
+    let changed = CONTRAST.swap(contrast, Ordering::Relaxed) != contrast || CALM.swap(calm, Ordering::Relaxed) != calm;
+    if changed {
+        apply(ctx);
+        ctx.request_repaint();
+    }
+}
 
 fn p() -> &'static Palette {
     &PALETTES[CURRENT.load(Ordering::Relaxed).min(PALETTES.len() - 1)]
@@ -89,37 +122,61 @@ pub fn set_active(active: bool) {
 }
 
 fn motion() -> u8 {
+    if calm() {
+        return 0;
+    }
     if glassy() && ACTIVE.load(Ordering::Relaxed) == 1 { MOTION.load(Ordering::Relaxed) } else { 0 }
 }
 
 /// The panels are glass: the theme has a backdrop and the user hasn't turned it off.
 pub fn glassy() -> bool {
-    p().glass && GLASS.load(Ordering::Relaxed) > 0
+    !high_contrast() && p().glass && GLASS.load(Ordering::Relaxed) > 0
 }
 
 fn full_glass() -> bool {
-    p().glass && GLASS.load(Ordering::Relaxed) >= 2
+    !high_contrast() && p().glass && GLASS.load(Ordering::Relaxed) >= 2
 }
 
 pub fn bg() -> Color32 {
+    if high_contrast() {
+        return Color32::BLACK;
+    }
     p().bg
 }
 pub fn panel() -> Color32 {
+    if high_contrast() {
+        return rgb(0x0a0a0a);
+    }
     p().panel
 }
 pub fn surface() -> Color32 {
+    if high_contrast() {
+        return rgb(0x1c1c1c);
+    }
     p().surface
 }
 pub fn border() -> Color32 {
+    if high_contrast() {
+        return rgb(0xbdbdbd);
+    }
     p().border
 }
 pub fn text() -> Color32 {
+    if high_contrast() {
+        return Color32::WHITE;
+    }
     p().text
 }
 pub fn muted() -> Color32 {
+    if high_contrast() {
+        return rgb(0xd4d4d4);
+    }
     p().muted
 }
 pub fn accent() -> Color32 {
+    if high_contrast() {
+        return p().accent.lerp_to_gamma(Color32::WHITE, 0.25);
+    }
     p().accent
 }
 pub fn accent2() -> Color32 {
@@ -171,8 +228,9 @@ pub fn apply(ctx: &egui::Context) {
     v.window_stroke = Stroke::new(1.0, if glassy() { border().lerp_to_gamma(Color32::WHITE, 0.25) } else { border() });
     v.window_corner_radius = CornerRadius::same(r + 2);
     v.menu_corner_radius = CornerRadius::same(r);
-    v.selection.bg_fill = accent().linear_multiply(0.35);
-    v.selection.stroke = Stroke::new(1.0, accent());
+    v.selection.bg_fill = accent().linear_multiply(if high_contrast() { 0.8 } else { 0.35 });
+    // The keyboard focus ring: thick enough to follow with the eye.
+    v.selection.stroke = Stroke::new(if high_contrast() { 3.0 } else { 2.0 }, accent());
     v.hyperlink_color = accent();
     for w in [
         &mut v.widgets.noninteractive,
@@ -195,6 +253,7 @@ pub fn apply(ctx: &egui::Context) {
         s.spacing.item_spacing = egui::vec2(8.0, 6.0);
         s.spacing.button_padding = egui::vec2(10.0, 5.0);
         s.spacing.interact_size.y = 26.0;
+        s.animation_time = if calm() { 0.0 } else { 1.0 / 12.0 };
     });
 }
 
@@ -278,6 +337,7 @@ pub fn paint_backdrop(ctx: &egui::Context) {
                 }
             }
         }
+        Detail::Blood => crate::gore::paint_backdrop(ctx, &paint, area),
         Detail::Petals => {
             if t.detail == Detail::Petals && motion() > 0 {
                 let tm = time();
@@ -428,6 +488,11 @@ pub fn weather() -> Option<(u8, bool)> {
         Detail::Storm if m > 0 => Some((m, true)),
         _ => None,
     }
+}
+
+/// The theme spills blood (Bloodmoon), and whether it should move.
+pub fn gory() -> Option<bool> {
+    (p().detail == Detail::Blood && glassy()).then(|| motion() > 0)
 }
 
 /// The theme has anything that moves besides weather (drifting glows etc.).

@@ -1304,3 +1304,286 @@ which items count as shown, and the grace period.
 - Settings → Recording gains a Preset chooser and a "Presets & benchmark…" window. Built-in presets (Max quality, Balanced, Light, Small files) are generated for the encoders that passed the test; your own are saved with the profile (`recording_presets`). A preset holds encoder, quality, container, audio and recording size.
 - Benchmark (`ferrous-bench::compare`): renders lossless test footage once (built-in fractal+test-card scene, or your own clip), encodes it with each setting one at a time, and measures encode speed, bitrate and quality (SSIM/PSNR; VMAF when the FFmpeg build has libvmaf). Flags ★ best quality, ◆ best value (within a barely visible difference of the best, but the lightest), ⚡ lightest, among settings that keep up with 25% headroom. Options: equal-bitrate mode, sweep of each encoder's slow/middle/fast preset, cancel. Results have Use / Save as preset.
 - Tested end to end with real FFmpeg/libx264 here; the window itself and GPU encoders are not yet verified visually/on hardware.
+
+## GPU filters, GPU-resident capture, GPU figure, frame cap, audit pass
+- **GPU filters** (`ferrous-render/src/gpufx.rs`): chroma key, colour correction, scroll, LUT and the background-removal mask as render passes before the composite; compiled lazily on first use. CPU twins remain and tests compare both.
+- **GPU-resident capture** (`ferrous-capture/src/gpu_ring.rs`, `VideoSettings.gpu_capture`, off by default): the Windows Graphics Capture callback copies each frame GPU-to-GPU into a ring of 4 shared D3D11 textures and publishes a `SharedFrame`; the DX12 compositor opens the NT handle (adapter LUID checked) and caches it per slot. Only top-level scenes and layers without plugin or background-removal filters take this path; everything else, any error, or a different GPU falls back to the CPU frame, which keeps being produced for a short while after it was last needed. Not yet measured on real hardware.
+- **Sharper downscaling**: area-averaged sampling for layers shrunk more than ~1.25:1 on both compositors.
+- **System GPU figure**: `ferrous-sysmon/src/nvml.rs` loads `nvml.dll` dynamically (5 s after start) and reports card-level utilisation; the Windows "GPU Engine" counters are only a fallback because they were seen reading 50%+ on an idle app that RTSS showed at 5%. Task Manager's per-process figure shows the same inflation for a bare eframe window, so it is a counter artefact, not Ferrous.
+- **Window frame rate** (`ui.max_fps`, default 60, clamped 15–480, 0 = unlimited): the UI thread sleeps to the frame interval; video frame rate is separate.
+- **Startup stability**: wgpu on Windows is limited to Vulkan and DX12 unless `WGPU_BACKEND` is set; DX12 is tried first only when GPU capture is on; stage logging while the compositor starts; `native-crash.txt` from an unhandled-exception filter. The crash was intermittent and the OpenGL enumeration is the suspected cause, so it needs more launches to call it closed.
+- **Audit pass** (static review, no real-GPU timings): persistent dynamic-offset uniform buffer instead of one buffer per layer per frame; capture wait sleeps after 50 spins; audio scratch buffers pre-sized; bounded engine-event, remote-client and remote-call channels; `convert` skips a wrong-sized frame instead of panicking; poisoned-lock recovery in transitions; `saturating_sub` on scene indices; bulk byte-to-float conversion in app-audio capture.
+- Checked on Linux: workspace clippy with `-D warnings`, render/engine/output/remote/audio/capture/sysmon tests (compositor tests on a software Vulkan driver), Windows target type-checks. Screenshots in the README were retaken from this build.
+- Still to do: measure GPU capture on and off at 1080p/1440p/4K on a real PC, move the background-removal mask readback to the GPU so those layers can stay GPU-resident, and retire the CPU render path except as a fallback once the GPU path is proven.
+
+## Zero-copy NVENC, lean read-back, obs-teleport JPEG, HDR capture (tested on a Windows PC)
+- **In-process NVENC** (`crates/ferrous-nvenc`): bindings generated with bindgen from FFmpeg's nv-codec-headers (SDK 13.1); `nvEncodeAPI64.dll` loaded at run time. `GpuEncoder` creates a D3D11 device on the compositor's adapter (by LUID), three BGRA slots shared D3D11 -> D3D12 (NT handles) that wgpu copies the canvas into, and two shared fences ("ready": D3D12 signals after the copy via wgpu's `add_signal_fence`; "free": D3D11 signals after the video processor read the slot, the render thread only reuses a free slot). The D3D11 video processor converts BGRA (sRGB, full) to NV12 (BT.709 limited) and scales; NVENC (sync mode, a pool of NV12 inputs and bitstream buffers sized for look-ahead and B-frames) encodes; a worker thread collects packets in order. Missed ticks and static scenes are filled by re-encoding the previous picture, so the stream is exactly one frame per tick. Rate control, preset, keyframes, look-ahead (recordings), quarter-res two-pass and B-frames map from the encoder settings; BT.709 VUI is written.
+- **Muxing**: FFmpeg gets `-c:v copy` of MPEG-TS (H.264/HEVC) or IVF (AV1) written by `ferrous-output/src/es_mux.rs`, with PTS/DTS per frame and the random-access flag on keyframes. A bare elementary stream had no timestamps, and the user's FFmpeg (a November 2026 development build) then stopped reading the audio input after about 1.5 s; with TS the recording had complete audio (78.1 s of 78.1 s). Tests: CRC check value, packet framing, exact timing through FFmpeg for H.264 and HEVC, and B-frame (x264 `-bf 2`) timing through FFmpeg.
+- **Engine**: outputs request a GPU encoder from the render thread (which owns the compositor) and fall back to FFmpeg on any failure; packets that arrive before the muxer is up are kept; a newly attached encoder clears the composition memo so a static scene still yields a first picture; during a transition the CPU-blended picture is pushed through the GPU for the encoders. Hardware Links of the program picture use the same encoder and feed the Link's existing MPEG-TS path (receivers unchanged). Audio received while FFmpeg is still opening its inputs is kept, so sound starts with the picture (a 3.5 s offset was measured before).
+- **Read-back on demand**: `Renderer::set_bgra` / `set_nv12` / `set_nv12_jfif`; the GPU compositor skips the BGRA copy and map when nothing on the CPU looks at the picture that frame (outputs on GPU NV12 or GPU encoders, no preview due including the next pipelined frame, no transition, no virtual camera, no studio mode). The memo never hands out a frame lacking what is now wanted. Tested on the GPU compositor (software Vulkan): frames without BGRA carry NV12, the memo doesn't leak empty frames, alternating preview frames are all real.
+- **JPEG Link like obs-teleport**: a JFIF variant of the NV12 shader (BT.601 full range); when a JPEG Link (4:2:0, canvas size) is the only YUV consumer, the program comes back as JFIF YCbCr and the Link compresses the planes with libjpeg-turbo's YUV path. Verified: JFIF values for a known colour on the GPU; a YCbCr JPEG decodes to the right colour; an engine-to-engine test (GPU sender, preview off) shows the colour on the receiver and counts frames made from GPU YCbCr.
+- **HDR capture** (`ferrous-capture/src/hdr.rs`): when a display is in HDR (DisplayConfig advanced colour), Windows Graphics Capture runs in R16G16B16A16F (scRGB) and a D3D11 pixel shader (compiled at run time) tone-maps to BGRA: SDR white = Windows' SDR content brightness, highlights above 0.75 rolled off on max(RGB), sRGB encoded. The capture's own staging texture is reused for the CPU copy (the capture library made a new one every frame).
+- **Fixes from testing on the user's PC**: GPU capture read the setting once at capture start (game capture started first, so it never ran); `-thread_queue_size` is rejected by new FFmpeg on inputs (probed and dropped); stopping a zero-copy recording left FFmpeg's input open (killed after 15 s, unplayable until Ferrous closed); a window saved at 64x64 reopened tiny every time; Game Capture didn't list anti-cheat/elevated games (limited-rights process query); the Link changed port on every setting change; the Hardware Link burst frames (look-ahead) and the receiver didn't pace them.
+- Measured on the user's PC: recording 1440p60 HEVC, encoder 4,976 frames + repeats, 0 skipped; audio and video lengths equal; colour tags BT.709 limited. Over a remote-desktop session CoD ran at ~15 fps and HDR was off, so smoothness and HDR tone-mapping still need a test at the PC.
+- Next: compare against OBS + obs-teleport on the same game; GPU preview (one device for compositor and window); AMF/QSV zero-copy.
+
+
+## Overhead trims: GPU preview, off-thread game search, DX12 window, capture fences
+- **GPU preview** (`gpu.rs` `PreviewPass`): with a preview due, the compositor also draws an RGBA copy at the preview width (aspect kept) with a box filter of up to 4x4 bilinear taps per output pixel, and reads back only that, per pipelined slot. The engine publishes it as the preview directly; the full BGRA read-back is no longer forced for the preview. Lavapipe test: 32x32 blue canvas -> 16x16 RGBA preview of the right colour.
+- **Game search off the render thread**: `GameSource::follow` spawns a short-lived "game search" thread that finds the window and starts its capture; the render thread only polls for the answer. Cause found in the user's log: a recording started while CoD was loading got 2 frames in 23 s (the render loop was blocked reading window titles: `GetWindowText` sends WM_GETTEXT, which waits on a busy window), so FFmpeg never got data and the audio input timed out.
+- **DX12 window**: eframe's adapter selector prefers a discrete DX12 adapter that can present to the window, then Vulkan; logged as "window drawn with ...".
+- **Capture fences**: the GPU ring creates a shared `ID3D11Fence`, signals it after each copy and passes (fence id, handle, value) in `SharedFrame`; the DX12 compositor opens the fence once and stages `add_wait_fence` for the submission that draws the frame. No fence -> the old event-query wait; a fence that can't be opened -> CPU frames.
+- **Measured here** (2-core cloud VM, 1440p JPEG q85): BGRA -> JPEG 4:2:0 18.3 ms/frame, 4:4:4 33.9 ms, GPU-made YCbCr -> JPEG 17.6 ms. The GPU YCbCr path saves read-back (5.5 MB vs 14.7 MB a frame), barely any CPU; 4:4:4 nearly doubles CPU and bytes.
+- **CI**: `per_source_performance_is_measured` waited 4 s while Windows' system monitor deliberately takes its first sample after 5 s; it now waits for the sample (up to 20 s).
+- Not yet run on the user's PC.
+
+## Nothing slow on the render thread or the window thread
+- **Source starts** (`sync_sources`): sources other than colour, test pattern and text are created on a "start source" thread; the render pass polls for the result (`CachedSource::starting`), ignores a start made with settings that have since changed, and abandons it when the source goes idle. Test: an image source's result arrives on a later pass; a settings change mid-start restarts with the new settings.
+- **Supervisor** (`supervise`): the render thread only inspects output state; reconnects (main stream and extra destinations) run on a "reconnect" thread through `start_output`, so they get zero-copy NVENC (the render thread serves the encoder request instead of waiting on itself), and the outputs lock is not held while FFmpeg starts. Test: a TCP stream target that drops the connection gets a second connection with data, and rendering continues.
+- **Links** are synced after the render thread starts.
+- **Window**: `Engine::control()` returns a cloneable handle (shared state, audio engine, settings); the app starts record/stream/replay through it on a helper thread and shows the result as a toast; buttons read "Starting…" meanwhile and repeated presses are ignored. Test: a recording started from another thread writes a file.
+- **CI fix**: `b_frames_keep_their_timing` ran FFmpeg's tee muxer with absolute Windows paths; it now runs in the temp folder with relative names.
+
+## 1.0: Ferrous Studio, installer, Link and replay fixes: done
+
+**Rename.** Everything a user sees is now *Ferrous Studio*: window and projector titles, `Ferrous Studio.exe`
+(with Windows version info), the virtual camera ("Ferrous Studio Virtual Camera"), the VST3 host name, messages,
+docs and the GitHub repository (`KelboLive/FerrousStudio`). Internal crate names stay `ferrous-*`. Settings move
+to `%APPDATA%\Ferrous Studio`: on first launch the old `%APPDATA%\Ferrous` folder is copied there (replay
+buffers, logs and hand-kept builds left out) and left untouched. Test: `paths::settings_carry_over_from_ferrous_without_scratch`.
+
+**Installer.** `installer/FerrousStudio.iss` (Inno Setup 6), built by the Windows workflow: the app, FFmpeg and
+ffprobe, the virtual camera DLL, the OBS plugin host, the example plugin, licences; the C runtime is linked into
+the binaries (`.cargo/config.toml`, `+crt-static`); WebView2 is installed only where Windows lacks it; an optional
+Windows Firewall rule lets Ferrous Link through. A `v*` tag publishes the installer and a portable zip as a
+GitHub release with `docs/RELEASE_NOTES.md`.
+
+**Hardware Link restart freeze.** Changing any Hardware Link setting with the in-process NVENC encoder froze the
+app until Windows closed it: dropping the old Link joined its stream thread, which waited for data from the GPU
+encoder, which only stops once the Link is gone. The stream reader now polls the Link's stop flag and the sender
+drops its end of the channel first. Test: `externally_fed_link_stops_while_its_encoder_still_runs`; an HEVC
+end-to-end test of the same path (`externally_fed_hevc_stream_decodes`) runs when its sample stream exists.
+
+**Receiver "os error 3".** A saved FFmpeg path that no longer exists (an older install's folder) made every
+Hardware Link receiver fail to start its decoder. `ffmpeg::locate` now falls back to the bundled FFmpeg, and the
+error names the path tried. Confirmed on the stream PC: the Link showed a picture once the path was cleared.
+
+**Hardware Link quality.** NVENC preset is a setting (P1–P7, default P6, also passed to the FFmpeg fallback);
+keyframe every 2 s.
+
+**Replay hitch every 2 s.** Measured on a saved vertical replay: 1,502 frames over 25.5 s, with a 37–67 ms hole at
+every 2.0 s (both main and vertical replays). Cause: segments were cut with `-reset_timestamps 1` and joined with
+FFmpeg's concat demuxer, which spaced them by an estimated duration. Segments now keep continuous timestamps and
+are piped back to back into FFmpeg. Reproduced and fixed locally (gaps of 32–49 ms before, none after); test
+`saved_replay_has_no_gaps_between_segments`. On the stream PC afterwards: 1,846 frames over 30.8 s, no gaps,
+59.9 unique frames a second in motion.
+
+**Startup "frame size mismatch".** The first frame or two after a vertical output starts come from a read-back
+requested before the output existed (preview only, no picture); they are now skipped quietly.
+
+## After 1.0: TikTok LIVE Chat, Bloodmoon, Stats and source menu (in progress)
+
+Nothing in this section has been in a Windows build yet; it builds and tests on the Linux host.
+
+**TikTok LIVE Chat dock.** Rebuilt in the "Stream Deck" design: LIVE pill with timer, Watching now tile with a
+5-minute trend and peak, Diamonds tile with an estimated USD value (rate settable, default $0.005 a diamond), chips
+for likes, follows, shares and top gifter, All / Chat / Gifts / Activity tabs, gift cards with TikTok's own gift
+picture, name, value and count. Right-click sets the number tiles and chat text sizes separately (S–XL, Ctrl +
+scroll to fine-tune). New messages fade in and the list glides to them on an S-curve; scrolling up shows a "↓ N
+new" button. All motion follows Settings › Animations.
+
+**Bloodmoon theme and Gore level.** Black-and-crimson theme. Spatter and smears are drawn behind the docks (never
+over controls); drips run down the docks' side edges in the gutters, beading, branching and dropping. Gore level:
+Subtle, Bloody, Gruesome (adds pools and gushes). Spatter and smears are made once as textures from metaballs and
+noise (no two alike, none round). Handprints were tried and left out: they didn't look real. Tests:
+`gore::tests::*`.
+
+**HEVC / AV1 to Twitch warning.** The pre-flight check warns before going live when Twitch (main stream or a
+destination) is set to HEVC or AV1, which Twitch refuses.
+
+**Scale filtering and blending modes (per source, as in OBS).** Each source now has a Scale Filtering choice
+(Default, Point, Bilinear, Bicubic, Lanczos, Area) and a Blending Mode (Normal, Additive, Subtract, Screen,
+Multiply, Lighten, Darken), saved with the scene and read from OBS imports. Default and Normal are exactly the
+previous behaviour, so nothing changes until you pick something else. GPU: one pipeline per blend mode, filters
+in the layer shader (Bicubic is Catmull-Rom 4 x 4, Lanczos is Lanczos-3 6 x 6). CPU fallback: same blending and
+Point/Bilinear; Bicubic and Lanczos use Default there. Tests: `blend_modes_and_filters_match_the_cpu` (every
+mode, GPU vs CPU within 3 levels), `bicubic_and_lanczos_are_sharper_than_bilinear`.
+
+**Stats dock redesign (option B, "health board").** A health pill (All smooth / Under strain / Struggling) and
+groups (Rendering, Ferrous Studio, System, Storage) with bars for frame time, CPU, GPU and memory, which turn
+amber and red as they near their limits. Missed frames show as a red pill when there are any. Groups flow into
+columns when the dock is wide. Outputs, audio and network sections are unchanged.
+
+**Sources and Scenes docks.** The bottom toolbar no longer wraps onto a second line: it is pinned to the bottom of the
+dock as one row of equal buttons that shrink together as the dock narrows, and the list above it scrolls on its own.
+Scenes gained Move up / Move down buttons.
+
+**OBS's source right-click menu.** Same order and names as OBS, in the Sources list and on the canvas: Add Source, Open
+Source Projector (windowed; double-click for full screen), Save Source Screenshot (PNG in the screenshots folder, the
+source alone with its filters), Set Color (row tint), Scale Filtering, Blending Mode, Show / Hide Transition (Fade,
+Slide, Zoom with a duration; they play on stream and recordings too), Resize output (source size) (asks first), Order,
+Transform, Copy, Paste (Reference), Paste (Duplicate), Copy / Paste Filters, then Hide, Lock, Duplicate, Keep running,
+Remove, Rename, Filters and Properties. Keys as in OBS: F2, Del, Ctrl+C, Ctrl+V. The engine got `watch_source`, which
+renders one item alone about 30 times a second only while a projector or screenshot needs it. Tests:
+`item_transitions_run_from_gone_to_fully_shown`, `paste_reference_clones_the_source_and_paste_duplicate_copies_it`,
+`new_item_settings_default_to_the_old_behaviour_and_round_trip`.
+
+**Not verified here:** the full engine test suite did not finish inside the time limit on this host, so only the
+core, render and app suites were run to completion; the engine's end-to-end tests run in CI.
+
+**Performance Monitor redesign (option B, source cards).** One chart with both lines (Ferrous Studio CPU as a share of
+all cores, system GPU), a legend with live numbers, gridlines labelled in percent, "60 s ago" / "now" under the ends and
+the latest value written at the end of each line. Below it one card per source or output: name and total ms on top,
+Capture / Compositing / GPU est. in three labelled columns, then small graphs captioned "CPU, last 60 s" and "GPU, last
+60 s". Cards flow into columns in a wide dock; the old seven-column table is gone. Sort by cost now orders by the
+per-frame time shown on the cards.
+
+**Pending:** Windows testing of the new Performance Monitor, menu, projector and transitions on the stream PC.
+
+### Game Capture audio, Link audio and OBS import (after 1.0)
+
+- Game Capture has a "Capture the game's audio" option (per-process WASAPI loopback of the followed game) that feeds the source's mixer channel and so track 0, which Ferrous Link sends. The Link transport itself was already covered by `jpeg_link_with_pin_audio_and_stats`; the missing audio was Game Capture having none. Not verified on Windows yet.
+- TikTok LIVE Chat dock: width is clamped to the visible clip so tiles, tabs and text no longer run off the right edge; every tile and chip has a hover tooltip.
+- Guided OBS import (File menu and Scene Collection menu): detects OBS's data folder, imports chosen collections and an OBS profile (sizes, fps, bitrates, recordings folder, service; never the stream key) as new "(from OBS)" entries, then shows a checklist. Test: `profile_import_reads_video_audio_and_never_the_key`.
+
+## Efficiency plan from the OBS comparison (agreed; steps 1-3 written, none built or run on Windows yet)
+
+**Why.** Measured on a dual-PC setup: the stream PC (RTX 2070 SUPER) receives a 2560x1440 60 fps HEVC Ferrous Link
+feed and streams a vertical 1080x1920 canvas to TikTok LIVE. A run with the performance log showed the engine healthy
+(60 fps, no missed frames, 3-5 ms of work per frame, all of it in the vertical canvas step), but Task Manager showed
+3D at about 43 % and Video Decode at about 33 %, with ffmpeg.exe at about 32 % GPU and Ferrous Studio at about 20 % GPU
+and 13 % CPU. The window was not the cause there (effects off, 30 fps cap).
+
+**What the code does that OBS does not.**
+- The Link feed is decoded by a separate ffmpeg.exe (`-hwaccel auto`), copied from the GPU into system memory, piped to
+  Ferrous (5.5 MB of NV12 per frame), converted to BGRA on the CPU (`codec::nv12_to_bgra`, 14.7 MB per frame) and
+  uploaded to the GPU again. Media and webcam sources take the same path.
+- Vertical outputs (TikTok stream, vertical replay, vertical recording) started through `Output::start` (FFmpeg pipe),
+  not `start_output`, so they skipped the in-process NVENC path the horizontal output uses. (Correction: the NV12 for
+  them was made on the CPU from a BGRA read-back, not on the GPU.)
+- Browser sources go through headless Edge, CPU readback, WebP, a socket, a decode and an upload. OBS shares a GPU texture.
+
+**Agreed order (each step is its own change, built and verified before the next).**
+1. **Vertical zero-copy encoding.** Route vertical stream, replay and recording through the in-process encoder.
+   Quality gate: confirm the in-process encoder applies the configured preset, tune, multipass, B-frames, B-ref mode and
+   spatial AQ; if any is not supported, match it or keep that output on the FFmpeg path and say so. Falls back to FFmpeg on any
+   failure, as the horizontal path does.
+   *Status: written. Vertical outputs ask the render thread for an encoder on the vertical renderer
+   (`EncoderRequest.vertical`). The in-process encoder now matches FFmpeg for all outputs: full-resolution first pass on
+   p6/p7 (quarter otherwise). B-frames as references (middle mode) is written but OFF unless FERROUS_NVENC_BREF is set: on the
+   first real TikTok run (HEVC, 3 B-frames) the picture froze while the sound carried on, and B-frames at 0 moved. Whether B-frames
+   alone are fine in-process, or only the reference mode breaks, is untested.
+   Not verified on hardware: spatial-AQ strength defaults and the D3D11 RGB-to-NV12 conversion against the old CPU
+   converter need a side-by-side look at the TikTok stream.*
+2. **Link feed NV12 on the GPU (phase 1).** The receiver keeps NV12 (new `VideoFrame::src_nv12`, `data` empty) and the
+   compositor uploads the Y and UV planes and converts in a shader. The shader does the same integer maths as
+   `nv12_to_bgra` (BT.709 limited range, Q13, nearest chroma), so the result must match it bit for bit; a test runs it on the
+   software Vulkan device here and compares every byte. CPU consumers get a lazily converted BGRA frame (cached); the engine
+   falls back to it whenever the compositor is the CPU one or a CPU-only filter is in the chain.
+   *Status: written; the bit-for-bit test passes (test `nv12_sources_convert_on_the_gpu_byte_for_byte_like_the_cpu`).*
+3. **Decode inside the program** instead of a separate ffmpeg.exe, for the Link feed first, then media and webcam sources.
+   Removes the pipe and the extra process and lets decoded frames stay on the GPU.
+   *Status: Link done in code, not run on Windows. `tsdemux.rs` splits the transport stream into pictures (tested
+   against real FFmpeg output, any chunking); `mfdec.rs` decodes them with Windows' Media Foundation decoder through
+   Direct3D 11 (GPU video engine) and reads NV12 back; `native.rs` runs the loop. The receiver tries it first and
+   switches to the old ffmpeg.exe path if it can't start, errors, or shows nothing for 3 s (setting
+   `FERROUS_LINK_FFMPEG=1` forces FFmpeg). Pictures still make one GPU-to-memory copy, so "no round trip" is not done yet.
+   H.264 decodes with Windows alone; HEVC needs Windows' HEVC extension, else it falls back. Media and webcam
+   sources are not moved yet.*
+4. **Browser sources as GPU textures** (shared texture, per-source switch, transparency self-test, fallback to the current
+   WebP path). The largest job; matters most where several browser overlays run.
+
+**Audit of the OBS techniques we might be missing (written, not built).**
+- *Hidden sources:* already handled: only visible items of scenes on screen run, the rest stop after 10 s (tests exist). Two gaps
+  fixed: the program scene's items now follow the canvases actually drawn (a main-only item rests while only the vertical canvas
+  is drawn, and a vertical-only item now starts, which it did not before when its main visibility was off); sources that bring
+  sound keep running while visible on either layout (`CanvasUse`, `shown_items_for`, test
+  `only_the_canvas_being_drawn_decides_what_runs`).
+- *Culling:* the GPU compositor now skips layers that can't draw (invisible, zero size, or entirely outside the canvas): no
+  upload, no NV12 conversion, no filter passes, no bind group (`layer_draws`; test `layers_that_draw_nothing_are_not_uploaded`).
+- *Scaler:* already area-aware for downscaling (several taps above ~1.25 texels per pixel); nothing cheap to gain without
+  losing sharpness.
+- *One encode for stream and recording:* not done. Each output starts its own encoder, and a recording normally uses different
+  settings (quality mode, bitrate) from the stream, so sharing only helps when the user picks "same as stream". It needs a setting
+  and a packet fan-out; worth doing only if streaming and recording at once is common.
+
+**Per-pass GPU timing (written, not built).** The perf log now ends each summary with `GPU per pass: main canvas X ms,
+vertical canvas Y ms, NV12 conversion ... ms` (average over the frames each pass actually ran, with a count). It uses the
+adapter's timestamp queries, so it reads "not measured" where those aren't available. Test:
+`nv12_sources_convert_on_the_gpu_byte_for_byte_like_the_cpu` also checks the timings are handed out once.
+
+**Crop-aware NV12 conversion (done, tested on software Vulkan, not yet run on hardware).** An NV12 layer that is unrotated, unfiltered and not drawn twice uploads and converts only the part of the picture its transform puts on the canvas (plus a filter margin, even-aligned, clamped to the picture, past the crop edge too). A 2560x1440 source shown 52% wide (the vertical canvas) uploads about half the bytes and converts about half the pixels; a crop or a layer hanging off the canvas saves more. Texture coordinates become relative to the region and the cache is keyed by region. Test: 8 transforms x 6 filters compared with the whole-picture path: bilinear/area/auto identical, bicubic/Lanczos within 1 level (rounding), nearest-pixel allowed to flip on exact texel boundaries. Found and fixed while testing: the region was clamped to the crop box, but filters read pixels just past the crop edge.
+
+**In-process webcam (item 7: written, type-checked for Windows, not run).** `crates/ferrous-capture/src/mfcam.rs`: Media Foundation source reader on the device (found by friendly name), picks the native format closest to the requested size and rate, asks the reader for NV12 (it converts YUY2 and decodes Motion JPEG), hands frames to the compositor as `src_nv12` so the GPU converts them. Default for devices with no audio of their own (decision 2026-11-17: FFmpeg stays as a fallback only); `FERROUS_FFMPEG_CAMERA=1` forces FFmpeg, and a failed start logs why and uses it. Media files are not done: FFmpeg's decode and `-re` pacing, looping and audio are a larger job, and the Link decoder path can't be reused until it takes file input. First hardware check: look for `camera picture: WxH, row pitch N` in the log and a correct picture.
+
+**Link pictures kept on the GPU (item 3: written, type-checked for Windows, not run; checkbox, off by default).** Settings → Video → "Keep Ferrous Link pictures on the GPU (experimental)" (`VideoSettings::gpu_link_frames`). When on, and the compositor takes shared textures, the engine tells `ferrous-link` the compositor's adapter LUID (`set_gpu_frames`). The decoder then creates its D3D11 device on that adapter, converts each decoded NV12 texture to BGRA with the video processor (BT.709 limited to full, source rect = announced size) and publishes it through the shared ring (`gpu_ring.rs`, moved from `ferrous-capture` into `ferrous-link`), so the compositor imports it like a game capture and the picture never visits memory. Fallbacks: any failure in that path (logged once) returns to the NV12 readback; if the compositor stops taking shared frames, or a consumer asks for pixels of a GPU picture, `set_gpu_frames(None)` switches the decoder back with its next picture. Takes effect when the Link reconnects. Not yet checked: the video processor's colours against the shader's (look for a shift on a known colour), and the GPU reading with it on vs off. Promotion: checkbox now; default on after clean streams, including a second machine.
+
+**Media files in the program (item 7b: written, type-checked for Windows, not run).** `crates/ferrous-capture/src/mfmedia.rs`: Media Foundation source reader on the file or URL; with "hardware decoding" on, the GPU's decoder (a D3D11 device manager) and NV12 straight to the compositor's NV12 path; software decode otherwise. Audio is asked for as 48 kHz stereo float and fed to the mixer. Samples are paced to their own timestamps (like `-re`), looping seeks to the start and carries on the clock without gaps beyond the decoder flush, a stall doesn't make it rush. The default for Media sources; FFmpeg is the fallback when Windows can't open the file (MKV, WebM, codecs Windows lacks) and `FERROUS_FFMPEG_MEDIA=1` forces FFmpeg. Not verified on hardware: chroma alignment on software pictures (look at colours), audio/video sync over a long loop, and the loop seam.
+
+**Limit capture framerate (written, type-checked for Windows, not run).** Display, Window and Game capture each have "Limit capture framerate" (`max_fps`, 0 = automatic). Windows Graphics Capture is asked for a minimum update interval of 0.9/N seconds when N is below the canvas rate; otherwise the automatic limit (0.75/canvas rate) stays. Needs Windows 11 22H2; older versions capture every frame. Changing it on a Game capture restarts that capture.
+
+**What the Stream PC measurements say about the next steps (2026-11-17).**
+- With NVIDIA Broadcast closed the whole GPU was at 18 %, and Ferrous was 17.5 % with Link on against 17.8 % with the Link
+  source off: the Link feed now costs Ferrous almost no extra GPU time. The 18 % baseline is something else (not the window:
+  minimised and preview-off readings matched). The per-pass timing above is how to find it.
+- Decode: the GPU's decoder is the only thing the Link feed still loads (about 35 % Video Decode at 2560x1440 60 fps).
+- The collection on that PC has a single item, Ferrous Link, scaled 0.8165 on the 1080x1920 canvas and shifted 505 px left, so
+  only the middle ~52 % of the width (about 1,320 x 1,440 source pixels of 2,560 x 1,440) is visible. A feed sized to what is
+  shown (for example 1,080 x 1,176) is about a third of the pixels, so decode and network would fall by about that much.
+- Webcam, media and browser sources are not in that collection, so in-process decode for them (step 3b) and browser
+  textures (step 4) would change nothing there. Browser textures are also not reachable through the current approach (headless
+  Edge over the DevTools protocol cannot hand over a GPU texture; it needs CEF or WebView2 with a window capture, and whether
+  the alpha channel survives that is unproven).
+- Estimated gains of keeping decoded frames on the GPU (5.5 MB per frame copied out and back, about 330 MB/s each way) and of
+  converting NV12 only at the drawn size (one 1440p BGRA write and read per frame) are each well under 1 % of CPU or GPU on
+  these numbers; held until the new timing says otherwise.
+- Proposed next: let the receiver tell the sender what part of the picture and at what size it needs (a new Link message), so
+  the Gaming PC encodes only that.
+
+**Suggestions for later.**
+- Keep decoded frames on the GPU with no round trip. Step 3 is most of the way there.
+- A window that redraws only what changed (egui repaints the whole window about 59 times a second while a preview plays;
+  low priority where effects are off and the frame rate is capped).
+
+**Already done and waiting for a build.** `FramePool` in `ferrous-capture/src/ffsource.rs` reuses frame buffers for
+FFmpeg-backed sources (they allocated and zeroed a new 8 MB buffer per 1080p frame); test
+`frame_pool_reuses_buffers_once_released`. `ferrous_core::FramePool` does a similar job for the Link receiver; the two could be merged.
+
+**Rules for all of the above.** Nothing that changes picture quality ships without being flagged and approved first.
+GPU code is tested on the software Vulkan device here; the Windows-specific parts need a run on a real PC with the
+performance log (`Run with performance log.bat`) before they count as verified.
+
+### OBS second pass and feature audit (2026-11-17)
+
+Read libobs, obs-nvenc, win-capture, win-dshow, obs-ffmpeg and obs-browser against Ferrous. Changes: Windows is kept awake while streaming or recording (as OBS does); the audio mix thread registers with MMCSS ("Audio"); the compositor reuses a layer's bind group while its texture is unchanged; the in-process webcam and media readers recycle their picture buffers (no per-frame allocation or clearing), the webcam reader asks for the picture size only when the reader flags a type change, and the Link GPU path keeps its video context instead of querying it per frame. Not done: a shared scaled mix for outputs of the same size (each encoder converts and scales on its own thread; sharing needs a restructure of the encode path that can't be tested off Windows). Not yet run on Windows hardware.
+
+### NVIDIA follow-ups (2026-11-17)
+
+New profiles use NVENC by default when an NVIDIA driver is present. HEVC B-frames as references are on for recordings only (`Config::b_ref`; `FERROUS_NVENC_BREF` still forces them on everywhere, for the TikTok freeze investigation). The Stats dock shows the GPU clock (red when the card is busy but below 60% of its maximum), a "limited (not administrator)" GPU priority line, and the names of other programs holding a video-encoder session (NVML). The performance log writes the GPU clock, power state and encoder load every 10 s. Not yet run on Windows hardware.
+
+### Leak and growth audit (2026-11-17)
+Walked every long-lived queue, cache, map, thread and COM/NVENC handle. Fixed: the Link receiver's decoded-frame timeline was capped at 240 frames (up to ~2 GB at 1080p when a Link source ran undrawn); now 32 (jitter delay is at most 150 ms, so live pictures are never affected). Media Foundation start/shutdown is now balanced in the webcam, media and Link decoder paths (new `MfSession` guard in `ferrous-capture::mfcam`; decoder shuts down on a failed build too). Verified bounded or correctly released: render bind-group/texture caches (evicted), NVENC `Worker`/`Session`/`GpuEncoder` drops (unmap, unregister, destroy bitstream, then session), FFmpeg child processes (kill, wait, join), audio and capture channels. Unconfirmed until a Windows 30+ minute run: whether the timeline cap fully explains the earlier ~1.5 GB growth.
+
+### Optimization pass on recent features (2026-11-19)
+Reviewed the Link decode path, sysmon/NVML, render timing, camera/media readers and the Performance dock. Changes: the Performance dock's per-source histories and smoothing values are now pruned when a source or output goes away (they grew with every source ever seen) and smoothing no longer allocates a String per value per frame; NVML entry points are resolved once instead of every second, and NVML is shut down when the monitor ends. Checked and left alone: Link frame buffers are already pooled (no per-frame allocation or zero-fill), cached decoder views keep their textures alive so addresses can't be reused, per-frame GPU timestamps cost one 16-byte read-back (not worth gating), the 240→32 Link backlog cap stands. Not verified on Windows hardware.
+
+### Single-PC streaming audit (2026-11-19)
+Looked for anything that takes GPU/CPU/memory from a game on the same PC. Changes: while another window is in front of Ferrous (not just minimised), the preview is drawn at no more than 30 fps (setting "Slow the preview to 30 fps while another window is in front", on by default, in the preview menu; a lower user cap stays), and the mixer's meter repaint drops from 60 fps to 20 fps (10 fps -> 4 fps idle; 2 fps minimised) instead of redrawing the whole window at full rate to animate meters behind a game. Checked and fine: scene collection is shared by Arc (no per-frame clone), per-source perf copy runs twice a second, theme animations already stop when unfocused, render thread is above-normal and GPU priority realtime/high like OBS, hidden browser sources are stopped after the idle grace. Open, not changed: a large animated browser source costs a core or more to decode (WebP via CDP screencast); a covered window still redraws if Windows doesn't report it minimised, as winit has no occlusion event on Windows; not measured on hardware.
+
+### GoXLR integration and Soundboard (2026-11-19)
+Built both features requested for Kristen's single-PC setup, per her go-ahead; no packaged build made yet (not requested).
+
+**GoXLR/GoXLR Mini (`ferrous-audio::goxlr`).** Detected purely by Windows audio device name (no stream opened, so polling every few seconds is cheap): any output device labelled System/Game/Chat/Music/Sample from a device whose name contains "GoXLR"/"TC-Helicon", plus its "Chat Mic" input. Detection runs at startup and every 3 s thereafter; the mixer group and the Settings "Set up my GoXLR" button only appear when one is actually plugged in (`FerrousApp::goxlr`). "Set up my GoXLR" adds each playback channel and the mic as its own permanent mixer channel (own fader, mute, filters, tracks, monitor, delay — all persisted per-channel in the new `AudioSettings.extra_inputs`), tagged `group: "GoXLR"`. If the GoXLR is later unplugged, its channels grey out ("no device") rather than disappearing, and "Remove GoXLR channels" clears them. In the Audio Mixer, grouped channels can be collapsed into one meter+mute row (chosen over a combined master fader, so individual faders are never hidden/merged) via a new ▾/▸ header in both the strip (vertical) and list (horizontal) layouts; the collapsed state persists in `UiSettings.mixer_collapsed_groups`.
+
+**Soundboard (`ferrous-audio::soundboard`, `Dock::Soundboard`).** A grid of sound pads (custom audio files, OneShot/Loop/Hold playback, Restart/Overlap/StopIfPlaying retrigger, per-pad volume and color), each bindable to a global hotkey chosen by the user (`HotkeyAction::PlaySound`/`StopAllSounds`; hotkeys now report press *and* release, needed for Hold mode). Playback mixes on its own real-time thread into a single permanent "Soundboard" mixer channel, reusing the existing mixer/metering/mute machinery. A pad can duck other channels (default: the mic) by a configurable dB amount while it plays, via a new per-channel `duck` multiplier separate from the user's own fader. Pads decode audio with Media Foundation (WAV/MP3/AAC/FLAC/WMA) — no FFmpeg, no extra process; **OGG Vorbis is not supported** (no built-in Windows decoder) and a pad using one shows a clear error rather than failing silently. Pads are re-read from settings at trigger time, so editing one takes effect on its next press with no restart.
+
+**Known gap:** the Soundboard's ducking amount/channels (`SoundboardSettings.duck_db`/`duck_channels`) has no editor yet — only settable by hand-editing the settings file. Not yet run on Windows hardware (GoXLR device-name matching, Media Foundation decoding, and the hold-release hotkey path are all unverified against real hardware/devices). `cargo check` is clean on both the host and `x86_64-pc-windows-gnu` targets, and `ferrous-audio`'s unit tests (goxlr matching, soundboard voice/retrigger/ducking logic) all pass.
+
+### GoXLR/Soundboard optimization and leak pass (2026-11-19)
+Reviewed the two features just built for background overhead (cost paid even while neither is being used) and unbounded growth. Fixed:
+- **Hotkey sync was rebuilding and cloning the whole hotkey list every repaint**, not just while the Soundboard dock is open — it runs in the main per-frame loop. Now the merge only happens on frames where a pad actually has a hotkey bound (most setups won't); otherwise it's the original cheap `sync` call, unchanged from before this feature existed.
+- **Soundboard's mix thread reallocated its 10 ms scratch buffer every tick, forever**, including while completely idle (no pads playing) — the normal state for most of a session. It now reuses one buffer (`mix.fill(0.0)` instead of `vec![0f32; n]`), matching the `scratch` buffer pattern the main audio mixer already uses.
+- **The "which pads are playing" snapshot was rebuilt and re-locked every 10 ms tick even when nothing changed** (again, the idle case). Now skipped unless the audible set actually differs from last tick.
+- **Ducking could leave a channel stuck quiet.** If the ducked channel list changed, or ducking was turned off, while a channel's `duck` multiplier was mid-fade, nothing ever pushed it back to 1.0 — it would stay however quiet it last was for the rest of the session. `release_departing` now resets any channel leaving the ducked set immediately when the setting changes, and on the engine's own shutdown.
+
+Checked and already fine: the decoded-clip cache is LRU-bounded at 24 clips (`CACHE_CLIPS`), so a big sound library can't be decoded into memory all at once; `SoundboardEngine::drop` joins its thread; GoXLR's 3 s re-detect poll only enumerates device names (no stream opened), the same cost already paid by the existing device-picker UI. Added tests: cache eviction bookkeeping, duck-release-on-change (both directions), and a soak test that hammers the real engine's command channel for 300 ms then confirms its thread drops promptly and ducking is released on shutdown. `cargo check` stays clean (zero warnings) on host, full workspace, and `x86_64-pc-windows-gnu`; all 9 soundboard unit/integration tests pass. Not yet measured on Windows hardware — the fixes are all allocation/lock-contention level, worth a real CPU/memory trace before and after once there's a build.

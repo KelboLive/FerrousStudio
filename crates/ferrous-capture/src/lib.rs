@@ -11,6 +11,10 @@ pub mod browser;
 #[cfg(windows)]
 mod appaudio;
 #[cfg(windows)]
+pub(crate) use ferrous_link::gpu_ring;
+#[cfg(windows)]
+mod hdr;
+#[cfg(windows)]
 mod wgc;
 
 use std::path::PathBuf;
@@ -19,6 +23,10 @@ use std::sync::Arc;
 use ferrous_core::{SourceConfig, VideoFrame};
 
 pub use basic::{ColorSource, ImageSource, TestPatternSource};
+#[cfg(windows)]
+mod mfcam;
+#[cfg(windows)]
+mod mfmedia;
 pub use ffsource::{list_audio_devices, list_video_devices, FfmpegSource};
 
 /// Video and audio from another Ferrous (Ferrous Link). Reconnects by itself.
@@ -27,6 +35,12 @@ pub struct LinkSource(ferrous_link::LinkReceiver);
 impl Source for LinkSource {
     fn latest_frame(&mut self) -> Option<VideoFrame> {
         self.0.latest_frame()
+    }
+
+    /// A hardware-codec link's picture as NV12 planes, for the GPU compositor to convert (see
+    /// [`ferrous_core::VideoFrame::src_nv12`]); `None` for the other link codecs.
+    fn latest_gpu_frame(&mut self) -> Option<VideoFrame> {
+        self.0.latest_nv12_frame()
     }
 }
 
@@ -53,9 +67,26 @@ pub struct SourceContext {
     pub fps: u32,
 }
 
+static GPU_CAPTURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turns GPU-resident capture on for sources created from now on (Windows display, window and game
+/// capture; off by default). Harmless elsewhere.
+pub fn set_gpu_capture(on: bool) {
+    GPU_CAPTURE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn gpu_capture() -> bool {
+    GPU_CAPTURE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub trait Source: Send {
     /// Latest frame, or `None` if nothing has arrived yet.
     fn latest_frame(&mut self) -> Option<VideoFrame>;
+    /// Latest frame as a shared GPU texture (see [`ferrous_core::SharedFrame`]), for sources that can
+    /// hand one over. Asking for it instead of [`Source::latest_frame`] is what saves the CPU copy.
+    fn latest_gpu_frame(&mut self) -> Option<VideoFrame> {
+        None
+    }
     /// False once the source has died (e.g. captured window closed); the
     /// engine will try to recreate it.
     fn is_alive(&self) -> bool {
@@ -111,6 +142,15 @@ pub fn create_source(config: &SourceConfig, ctx: &SourceContext) -> anyhow::Resu
             if input.trim().is_empty() {
                 anyhow::bail!("no media file selected");
             }
+            // Played in this process when Windows can (no helper process, hardware decoding straight to the
+            // compositor's NV12 path); FFmpeg when it can't, or when FERROUS_FFMPEG_MEDIA is set.
+            #[cfg(windows)]
+            if std::env::var_os("FERROUS_FFMPEG_MEDIA").is_none() {
+                match mfmedia::MfMediaSource::start(input, *looping, *hw_decode, ctx.audio.clone()) {
+                    Ok(s) => return Ok(Box::new(s)),
+                    Err(e) => log::info!("media '{input}': in-process playback unavailable ({e:#}); using FFmpeg"),
+                }
+            }
             Box::new(FfmpegSource::start(
                 &ctx.ffmpeg,
                 ffsource::Input::Media { input, looping: *looping, hw_decode: *hw_decode },
@@ -128,6 +168,15 @@ pub fn create_source(config: &SourceConfig, ctx: &SourceContext) -> anyhow::Resu
             if device.trim().is_empty() {
                 anyhow::bail!("no device selected");
             }
+            // A webcam without audio of its own can be read in this process (no helper process, no CPU colour
+            // conversion). FFmpeg is the fallback when this can't start, or when FERROUS_FFMPEG_CAMERA is set.
+            #[cfg(windows)]
+            if audio_device.is_none() && std::env::var_os("FERROUS_FFMPEG_CAMERA").is_none() {
+                match mfcam::MfCamSource::start(device, *resolution, *fps) {
+                    Ok(s) => return Ok(Box::new(s)),
+                    Err(e) => log::warn!("camera '{device}': in-process capture failed ({e:#}); using FFmpeg"),
+                }
+            }
             Box::new(FfmpegSource::start(
                 &ctx.ffmpeg,
                 ffsource::Input::Device {
@@ -143,15 +192,15 @@ pub fn create_source(config: &SourceConfig, ctx: &SourceContext) -> anyhow::Resu
         SourceConfig::Image { path } => Box::new(ImageSource::open(path)?),
         SourceConfig::TestPattern { width, height } => Box::new(TestPatternSource::new(*width, *height)),
         #[cfg(windows)]
-        SourceConfig::DisplayCapture { monitor_index, capture_cursor } => {
-            Box::new(wgc::WgcSource::monitor(*monitor_index, *capture_cursor, ctx.fps)?)
+        SourceConfig::DisplayCapture { monitor_index, capture_cursor, max_fps } => {
+            Box::new(wgc::WgcSource::monitor(*monitor_index, *capture_cursor, ctx.fps, *max_fps)?)
         }
         #[cfg(windows)]
-        SourceConfig::WindowCapture { title_contains, capture_cursor } => {
-            Box::new(wgc::WgcSource::window(title_contains, *capture_cursor, ctx.fps)?)
+        SourceConfig::WindowCapture { title_contains, capture_cursor, max_fps } => {
+            Box::new(wgc::WgcSource::window(title_contains, *capture_cursor, ctx.fps, *max_fps)?)
         }
         #[cfg(windows)]
-        SourceConfig::GameCapture { program, capture_cursor } => Box::new(wgc::GameSource::new(program, *capture_cursor, ctx.fps)),
+        SourceConfig::GameCapture { program, capture_cursor, capture_audio, max_fps } => Box::new(wgc::GameSource::new(program, *capture_cursor, ctx.fps, *max_fps, capture_audio.then(|| ctx.audio.clone()).flatten())),
         #[cfg(not(windows))]
         SourceConfig::DisplayCapture { .. } | SourceConfig::WindowCapture { .. } | SourceConfig::GameCapture { .. } => {
             anyhow::bail!("screen and window capture are only available on Windows")

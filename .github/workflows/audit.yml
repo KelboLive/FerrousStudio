@@ -1,0 +1,21 @@
+name: Dependency audit
+
+# Checks Cargo.lock against the RustSec advisory database. Fails on a known vulnerability;
+# "unmaintained" crates are reported as warnings only.
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  push:
+    paths: ["Cargo.lock", ".github/workflows/audit.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo install cargo-audit --locked
+      - run: cargo audit

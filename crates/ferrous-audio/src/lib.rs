@@ -3,6 +3,8 @@
 //! 10 ms chunks to every active output.
 
 pub mod filters;
+pub mod goxlr;
+pub mod soundboard;
 mod resample;
 
 use std::collections::VecDeque;
@@ -121,6 +123,9 @@ pub struct AudioChannel {
     delay: Mutex<DelayLine>,
     buffer: Buffer,
     permanent: bool,
+    /// Extra gain multiplier the Soundboard applies to duck this channel while a pad plays
+    /// (1.0 = no ducking). Separate from `volume` so ducking doesn't fight the user's fader.
+    duck: AtomicF32,
 }
 
 impl AudioChannel {
@@ -140,6 +145,7 @@ impl AudioChannel {
             delay: Mutex::new(DelayLine::default()),
             buffer: Arc::default(),
             permanent,
+            duck: AtomicF32::new(1.0),
         }
     }
     pub fn volume(&self) -> f32 {
@@ -153,6 +159,15 @@ impl AudioChannel {
     }
     pub fn set_muted(&self, m: bool) {
         self.muted.store(m, Ordering::Relaxed)
+    }
+    /// Current ducking multiplier (1.0 = none).
+    pub fn duck(&self) -> f32 {
+        self.duck.get()
+    }
+    /// Set by the Soundboard: a smoothed 0.0-1.0 multiplier applied on top of the fader while a
+    /// pad plays, so a mic (or any chosen channel) ducks instead of fighting the pad for headroom.
+    pub fn set_duck(&self, v: f32) {
+        self.duck.set(v.clamp(0.0, 1.0))
     }
     /// Peak of the last chunk after filters and gain, 0.0 to 1.0+.
     pub fn peak(&self) -> f32 {
@@ -299,6 +314,21 @@ impl AudioEngine {
         let mixer = Arc::new(Mixer::default());
         let desktop = mixer.add_permanent("desktop", "Desktop Audio", settings.desktop_volume);
         let mic = mixer.add_permanent("mic", "Mic/Aux", settings.mic_volume);
+        // Extra channels (e.g. GoXLR channels): each is a named device, opened the same way as
+        // Desktop Audio (loopback) or Mic/Aux (input). Created here so they exist as mixer
+        // channels (with the right name/volume/mute/tracks) even before their stream opens, the
+        // same as the two built-in channels.
+        let extras: Vec<(Arc<AudioChannel>, ferrous_core::ExtraAudioInput)> = settings
+            .extra_inputs
+            .iter()
+            .map(|e| {
+                let ch = mixer.add_permanent(&e.id, &e.name, e.volume);
+                ch.set_muted(e.muted);
+                ch.set_tracks(e.tracks);
+                ch.filters.lock().set(&e.filters);
+                (ch, e.clone())
+            })
+            .collect();
         let subscribers: Arc<Mutex<Vec<Subscriber>>> = Arc::default();
         let stop = Arc::new(AtomicBool::new(false));
 
@@ -329,6 +359,23 @@ impl AudioEngine {
                                 streams.push(s)
                             }
                             Err(e) => log::warn!("microphone unavailable: {e}"),
+                        }
+                    }
+                    for (ch, e) in &extras {
+                        if !e.enabled || e.device.trim().is_empty() {
+                            continue;
+                        }
+                        let opened = if e.loopback {
+                            open_desktop(&host, Some(e.device.as_str()), ch.buffer.clone())
+                        } else {
+                            open_mic(&host, Some(e.device.as_str()), ch.buffer.clone())
+                        };
+                        match opened {
+                            Ok(s) => {
+                                ch.active.store(true, Ordering::Relaxed);
+                                streams.push(s)
+                            }
+                            Err(e2) => log::warn!("\"{}\" unavailable: {e2}", e.name),
                         }
                     }
                     // Monitoring output: plays the mix of channels set to monitor.
@@ -383,6 +430,15 @@ fn mix_loop(
     subs: Arc<Mutex<Vec<Subscriber>>>,
     monitor: Arc<Mutex<Option<Sender<Chunk>>>>,
 ) {
+    // Register with the Windows multimedia scheduler (class "Audio", as OBS does) so the 10 ms mix
+    // tick keeps its slot when a game saturates the CPU. The registration ends with the thread.
+    #[cfg(windows)]
+    // SAFETY: plain Win32 call; the task name is a NUL-terminated UTF-16 literal and the index is an out value.
+    unsafe {
+        let mut index = 0u32;
+        let name: Vec<u16> = "Audio\0".encode_utf16().collect();
+        let _ = windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW(windows::core::PCWSTR(name.as_ptr()), &mut index);
+    }
     let period = Duration::from_millis(10);
     let mut next = Instant::now() + period;
     let n = CHUNK_FRAMES * CHANNELS;
@@ -414,7 +470,7 @@ fn mix_loop(
             let delay = ch.delay_ms() as usize * SAMPLE_RATE as usize / 1000 * CHANNELS;
             ch.delay.lock().process(&mut scratch, delay);
             ch.filters.lock().process(&mut scratch);
-            let gain = if ch.muted() { 0.0 } else { ch.volume() };
+            let gain = if ch.muted() { 0.0 } else { ch.volume() * ch.duck() };
             let mut pk = 0f32;
             for s in scratch.iter_mut() {
                 *s *= gain;
@@ -554,8 +610,9 @@ fn open_monitor(host: &cpal::Host, name: Option<&str>, rx: Receiver<Chunk>) -> a
     }
     let channels = config.channels() as usize;
     let mut resampler = LinearResampler::new(SAMPLE_RATE, config.sample_rate());
-    let mut queue: VecDeque<f32> = VecDeque::new();
-    let mut tmp = Vec::new();
+    // Sized up front so the realtime callback doesn't allocate (~100 ms cap plus one block of headroom).
+    let mut queue: VecDeque<f32> = VecDeque::with_capacity((SAMPLE_RATE as usize / 10) * CHANNELS * 2);
+    let mut tmp: Vec<f32> = Vec::with_capacity(16 * 1024);
     let stream = device.build_output_stream(
         config.config(),
         move |out: &mut [f32], _: &cpal::OutputCallbackInfo| {
@@ -612,8 +669,8 @@ where
 {
     let channels = config.channels() as usize;
     let mut resampler = LinearResampler::new(config.sample_rate(), SAMPLE_RATE);
-    let mut stereo: Vec<f32> = Vec::new();
-    let mut resampled: Vec<f32> = Vec::new();
+    let mut stereo: Vec<f32> = Vec::with_capacity(16 * 1024);
+    let mut resampled: Vec<f32> = Vec::with_capacity(16 * 1024);
     let stream = device.build_input_stream(
         config.config(),
         move |data: &[T], _: &cpal::InputCallbackInfo| {

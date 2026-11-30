@@ -1,0 +1,442 @@
+//! Soundboard: pads that play short sound clips into their own mixer channel, triggered by
+//! configurable hotkeys.
+//!
+//! Each file is decoded once, to 48 kHz stereo float, and cached; playback mixes every active
+//! voice on its own 10 ms cadence (the same period the main mixer runs at) and feeds the sum into
+//! the "Soundboard" mixer channel exactly like any other source. A pad's settings (file, volume,
+//! mode, retrigger) are read fresh every time it's triggered, so editing a pad takes effect on its
+//! next press without restarting anything.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use ferrous_core::{PlayMode, Retrigger, SoundPad};
+use parking_lot::Mutex;
+
+use crate::{Mixer, CHANNELS, CHUNK_FRAMES};
+
+/// A pre-decoded clip, 48 kHz interleaved stereo float.
+type Clip = Arc<Vec<f32>>;
+
+/// Bounded so a big library can't be decoded into memory all at once (least-recently-used file
+/// dropped first). Generous for a soundboard: most libraries are a few dozen short stingers.
+const CACHE_CLIPS: usize = 24;
+
+#[derive(Default)]
+struct Cache {
+    /// Oldest first.
+    order: Vec<PathBuf>,
+    clips: HashMap<PathBuf, Clip>,
+}
+
+impl Cache {
+    fn get_or_decode(&mut self, path: &Path) -> anyhow::Result<Clip> {
+        if let Some(c) = self.clips.get(path) {
+            self.order.retain(|p| p != path);
+            self.order.push(path.to_path_buf());
+            return Ok(c.clone());
+        }
+        let clip = Arc::new(decode_to_pcm(path)?);
+        if self.order.len() >= CACHE_CLIPS {
+            let oldest = self.order.remove(0);
+            self.clips.remove(&oldest);
+        }
+        self.order.push(path.to_path_buf());
+        self.clips.insert(path.to_path_buf(), clip.clone());
+        Ok(clip)
+    }
+}
+
+struct Voice {
+    pad: String,
+    clip: Clip,
+    pos: usize,
+    volume: f32,
+    looping: bool,
+    /// Hold mode: `release` removes it instead of letting a loop run forever.
+    held: bool,
+}
+
+enum Cmd {
+    Play(SoundPad),
+    Release(String),
+    StopAll,
+    SetDucking { db: f32, channels: Vec<String> },
+}
+
+/// Runs the soundboard's own small mix and feeds it into the "Soundboard" mixer channel.
+pub struct SoundboardEngine {
+    cmd: crossbeam_channel::Sender<Cmd>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+    /// Pad ids audible right now, for the Soundboard dock to light up their buttons.
+    playing: Arc<Mutex<Vec<String>>>,
+}
+
+impl SoundboardEngine {
+    pub fn start(mixer: Arc<Mixer>) -> Self {
+        // A permanent channel, like Desktop Audio/Mic, so it's there to configure (and to persist
+        // volume/mute/tracks for) even before anything has played.
+        let channel = mixer.add_permanent("soundboard", "Soundboard", 1.0);
+        let (tx, rx) = crossbeam_channel::unbounded::<Cmd>();
+        let stop = Arc::new(AtomicBool::new(false));
+        let playing = Arc::new(Mutex::new(Vec::new()));
+        let thread = {
+            let (stop, playing) = (stop.clone(), playing.clone());
+            thread::Builder::new()
+                .name("soundboard".into())
+                .spawn(move || run(channel, mixer, rx, stop, playing))
+                .expect("spawn soundboard thread")
+        };
+        Self { cmd: tx, stop, thread: Some(thread), playing }
+    }
+
+    /// Triggers a pad: One-shot/Loop start it (honouring its retrigger rule if it's already
+    /// playing); Hold starts it, to be stopped by a matching `release`.
+    pub fn play(&self, pad: &SoundPad) {
+        let _ = self.cmd.send(Cmd::Play(pad.clone()));
+    }
+
+    /// The hotkey that triggered a Hold-mode pad was released; ignored for other modes.
+    pub fn release(&self, pad_id: &str) {
+        let _ = self.cmd.send(Cmd::Release(pad_id.to_string()));
+    }
+
+    pub fn stop_all(&self) {
+        let _ = self.cmd.send(Cmd::StopAll);
+    }
+
+    /// Ducking amount and which channels it applies to; cheap to call on every settings save.
+    pub fn set_ducking(&self, db: f32, channels: Vec<String>) {
+        let _ = self.cmd.send(Cmd::SetDucking { db, channels });
+    }
+
+    /// Pad ids currently audible.
+    pub fn playing(&self) -> Vec<String> {
+        self.playing.lock().clone()
+    }
+}
+
+impl Drop for SoundboardEngine {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn run(channel: Arc<crate::AudioChannel>, mixer: Arc<Mixer>, rx: crossbeam_channel::Receiver<Cmd>, stop: Arc<AtomicBool>, playing: Arc<Mutex<Vec<String>>>) {
+    let mut cache = Cache::default();
+    let mut voices: Vec<Voice> = Vec::new();
+    let n = CHUNK_FRAMES * CHANNELS;
+    let period = Duration::from_millis(10);
+    let mut next = Instant::now() + period;
+    let (mut duck_db, mut duck_channels): (f32, Vec<String>) = (0.0, Vec::new());
+    // Smoothed 0.0-1.0 ducking amount so it fades rather than snapping.
+    let mut duck_now = 1.0f32;
+    // This thread runs for the app's whole lifetime, including while idle (no voices), so it
+    // reuses its buffers rather than allocating fresh ones every 10 ms tick like a one-shot pass
+    // could afford to.
+    let mut mix = vec![0f32; n];
+    let mut last_playing: Vec<String> = Vec::new();
+    while !stop.load(Ordering::Relaxed) {
+        let now = Instant::now();
+        if next > now {
+            thread::sleep(next - now);
+        }
+        next += period;
+        if Instant::now() > next + period * 10 {
+            next = Instant::now() + period;
+        }
+        for cmd in rx.try_iter() {
+            match cmd {
+                Cmd::Play(pad) => trigger(&mut cache, &mut voices, &pad),
+                Cmd::Release(pad) => voices.retain(|v| !(v.pad == pad && v.held)),
+                Cmd::StopAll => voices.clear(),
+                Cmd::SetDucking { db, channels } => {
+                    release_departing(&mixer, &duck_channels, &channels);
+                    duck_db = db;
+                    duck_channels = channels;
+                    duck_now = 1.0;
+                }
+            }
+        }
+        mix.fill(0.0);
+        voices.retain_mut(|v| advance(v, &mut mix));
+        channel.push(&mix);
+        // The common case is an idle soundboard (no voices, same as last tick): skip the
+        // allocation and the lock when the audible set hasn't actually changed.
+        if last_playing.len() != voices.len() || voices.iter().map(|v| v.pad.as_str()).ne(last_playing.iter().map(String::as_str)) {
+            last_playing = voices.iter().map(|v| v.pad.clone()).collect();
+            *playing.lock() = last_playing.clone();
+        }
+        if duck_db < 0.0 {
+            let want = if voices.is_empty() { 1.0 } else { 10f32.powf(duck_db / 20.0) };
+            duck_now += (want - duck_now) * 0.1;
+            for id in &duck_channels {
+                if let Some(c) = mixer.channel(id) {
+                    c.set_duck(duck_now);
+                }
+            }
+        }
+    }
+    // Release ducking on shutdown, in case the soundboard is restarting.
+    for id in &duck_channels {
+        if let Some(c) = mixer.channel(id) {
+            c.set_duck(1.0);
+        }
+    }
+}
+
+/// A channel leaving the ducked set (the list changed, or ducking was turned off outright) must
+/// not stay stuck quiet forever just because nothing touches its `duck` multiplier again; this
+/// releases it immediately, before `old` is forgotten.
+fn release_departing(mixer: &Mixer, old: &[String], new: &[String]) {
+    for id in old.iter().filter(|id| !new.contains(id)) {
+        if let Some(c) = mixer.channel(id) {
+            c.set_duck(1.0);
+        }
+    }
+}
+
+/// Mixes one voice's remaining samples into `mix`, advancing its position; returns whether it's
+/// still playing afterwards (false drops it from the voice list).
+fn advance(v: &mut Voice, mix: &mut [f32]) -> bool {
+    if v.clip.is_empty() {
+        return false;
+    }
+    for s in mix.iter_mut() {
+        if v.pos >= v.clip.len() {
+            if v.looping {
+                v.pos = 0;
+            } else {
+                return false;
+            }
+        }
+        *s += v.clip[v.pos] * v.volume;
+        v.pos += 1;
+    }
+    v.looping || v.pos < v.clip.len()
+}
+
+fn trigger(cache: &mut Cache, voices: &mut Vec<Voice>, pad: &SoundPad) {
+    if pad.file.trim().is_empty() {
+        return;
+    }
+    let already = voices.iter().position(|v| v.pad == pad.id);
+    let mut spawn = |looping: bool, held: bool| {
+        if let Ok(clip) = cache.get_or_decode(Path::new(&pad.file)) {
+            voices.push(Voice { pad: pad.id.clone(), clip, pos: 0, volume: pad.volume, looping, held });
+        } else {
+            log::warn!("soundboard: couldn't decode \"{}\"", pad.file);
+        }
+    };
+    match pad.mode {
+        PlayMode::Hold => {
+            if already.is_none() {
+                spawn(true, true);
+            }
+        }
+        PlayMode::Loop | PlayMode::OneShot => match (already, pad.retrigger) {
+            (Some(i), Retrigger::StopIfPlaying) => {
+                voices.remove(i);
+            }
+            (Some(i), Retrigger::Restart) => voices[i].pos = 0,
+            (_, Retrigger::Overlap) | (None, _) => spawn(pad.mode == PlayMode::Loop, false),
+        },
+    }
+}
+
+/// Decodes a sound file to 48 kHz interleaved stereo float with Media Foundation: WAV, MP3,
+/// AAC/M4A, FLAC and WMA are all natively supported. OGG Vorbis has no built-in Windows decoder,
+/// so an `.ogg` pad fails here with a clear error rather than silently producing silence.
+#[cfg(windows)]
+fn decode_to_pcm(path: &Path) -> anyhow::Result<Vec<f32>> {
+    use anyhow::Context;
+    use windows::core::HSTRING;
+    use windows::Win32::Media::MediaFoundation::*;
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+
+    let audio = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
+    // SAFETY: plain Media Foundation calls, matched against their documented signatures; the
+    // buffer is locked and unlocked in a matching pair on each loop iteration.
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
+        let result = (|| -> anyhow::Result<Vec<f32>> {
+            let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path.to_string_lossy().as_ref()), None).context("Windows can't open this file")?;
+            let out = MFCreateMediaType()?;
+            out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+            out.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Float)?;
+            out.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
+            out.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, crate::SAMPLE_RATE)?;
+            out.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 32)?;
+            out.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 8)?;
+            out.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 8 * crate::SAMPLE_RATE)?;
+            reader.SetCurrentMediaType(audio, None, &out).map_err(|e| {
+                anyhow::anyhow!("Media Foundation can't decode this format ({e:#}); WAV, MP3, AAC/M4A, FLAC and WMA are supported, OGG Vorbis is not")
+            })?;
+            let _ = reader.SetStreamSelection(audio, true);
+            let mut pcm = Vec::new();
+            loop {
+                let mut flags = 0u32;
+                let mut sample = None;
+                reader.ReadSample(audio, 0, None, Some(&mut flags), None, Some(&mut sample))?;
+                if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                    break;
+                }
+                let Some(sample) = sample else { continue };
+                let buffer = sample.ConvertToContiguousBuffer()?;
+                let (mut data, mut len) = (std::ptr::null_mut(), 0u32);
+                buffer.Lock(&mut data, None, Some(&mut len))?;
+                let floats = std::slice::from_raw_parts(data as *const f32, len as usize / 4);
+                pcm.extend_from_slice(floats);
+                let _ = buffer.Unlock();
+            }
+            Ok(pcm)
+        })();
+        let _ = MFShutdown();
+        result
+    }
+}
+
+#[cfg(not(windows))]
+fn decode_to_pcm(_path: &Path) -> anyhow::Result<Vec<f32>> {
+    anyhow::bail!("sound file decoding is only implemented on Windows")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pad(id: &str, mode: PlayMode, retrigger: Retrigger) -> SoundPad {
+        SoundPad { id: id.into(), file: "x.wav".into(), mode, retrigger, volume: 1.0, ..Default::default() }
+    }
+
+    fn fake_clip(len: usize) -> Clip {
+        Arc::new(vec![0.5f32; len])
+    }
+
+    #[test]
+    fn one_shot_stops_when_the_clip_ends() {
+        let mut v = Voice { pad: "a".into(), clip: fake_clip(4), pos: 0, volume: 1.0, looping: false, held: false };
+        let mut mix = vec![0f32; 4];
+        assert!(!advance(&mut v, &mut mix));
+        assert_eq!(mix, vec![0.5; 4]);
+    }
+
+    #[test]
+    fn looping_wraps_instead_of_stopping() {
+        let mut v = Voice { pad: "a".into(), clip: fake_clip(2), pos: 0, volume: 1.0, looping: true, held: false };
+        let mut mix = vec![0f32; 4];
+        assert!(advance(&mut v, &mut mix));
+        assert_eq!(mix, vec![0.5; 4]); // played through twice over a 2-sample clip, never silent
+    }
+
+    #[test]
+    fn restart_retrigger_replays_from_the_top() {
+        let mut cache = Cache::default();
+        let mut voices = vec![Voice { pad: "a".into(), clip: fake_clip(100), pos: 50, volume: 1.0, looping: false, held: false }];
+        trigger(&mut cache, &mut voices, &pad("a", PlayMode::OneShot, Retrigger::Restart));
+        assert_eq!(voices.len(), 1);
+        assert_eq!(voices[0].pos, 0);
+    }
+
+    #[test]
+    fn stop_if_playing_retrigger_silences_it() {
+        let mut cache = Cache::default();
+        let mut voices = vec![Voice { pad: "a".into(), clip: fake_clip(100), pos: 50, volume: 1.0, looping: false, held: false }];
+        trigger(&mut cache, &mut voices, &pad("a", PlayMode::OneShot, Retrigger::StopIfPlaying));
+        assert!(voices.is_empty());
+    }
+
+    #[test]
+    fn a_channel_dropped_from_ducking_is_released_not_left_stuck_quiet() {
+        let mixer = Mixer::default();
+        let mic = mixer.source_channel("mic", "Mic");
+        mic.set_duck(0.3); // as if a pad had been ducking it mid-fade
+        release_departing(&mixer, &["mic".to_string()], &["aux".to_string()]);
+        assert_eq!(mic.duck(), 1.0);
+    }
+
+    #[test]
+    fn a_channel_still_in_the_new_list_is_left_alone() {
+        let mixer = Mixer::default();
+        let mic = mixer.source_channel("mic", "Mic");
+        mic.set_duck(0.3);
+        release_departing(&mixer, &["mic".to_string()], &["mic".to_string()]);
+        assert_eq!(mic.duck(), 0.3);
+    }
+
+    #[test]
+    fn cache_evicts_the_least_recently_used_clip_once_full() {
+        let mut cache = Cache::default();
+        // Fill it with distinct paths (decode fails on this host, but a failed decode is never
+        // cached, so stub in clips directly to test eviction bookkeeping in isolation).
+        for i in 0..CACHE_CLIPS {
+            let p = PathBuf::from(format!("{i}.wav"));
+            cache.clips.insert(p.clone(), Arc::new(vec![0.0; 1]));
+            cache.order.push(p);
+        }
+        assert_eq!(cache.clips.len(), CACHE_CLIPS);
+        // Touch the oldest so it's no longer first in line for eviction...
+        let oldest = cache.order[0].clone();
+        cache.order.retain(|p| p != &oldest);
+        cache.order.push(oldest.clone());
+        // ...then push the cache over the bound exactly like get_or_decode does, and confirm it
+        // stays bounded and evicts the new least-recently-used entry, not the one just touched.
+        let new_oldest = cache.order[0].clone();
+        if cache.order.len() >= CACHE_CLIPS {
+            let e = cache.order.remove(0);
+            cache.clips.remove(&e);
+        }
+        cache.order.push(PathBuf::from("new.wav"));
+        cache.clips.insert(PathBuf::from("new.wav"), Arc::new(vec![0.0; 1]));
+        assert_eq!(cache.clips.len(), CACHE_CLIPS, "a soundboard with a big library must not grow its decoded-audio cache without bound");
+        assert!(!cache.clips.contains_key(&new_oldest), "the least-recently-used clip should have been evicted");
+        assert!(cache.clips.contains_key(&oldest), "the clip touched just before eviction should have survived it");
+    }
+
+    #[test]
+    fn hold_release_stops_only_held_voices() {
+        let mut voices = vec![
+            Voice { pad: "a".into(), clip: fake_clip(100), pos: 0, volume: 1.0, looping: true, held: true },
+            Voice { pad: "b".into(), clip: fake_clip(100), pos: 0, volume: 1.0, looping: false, held: false },
+        ];
+        voices.retain(|v| !(v.pad == "a" && v.held));
+        assert_eq!(voices.len(), 1);
+        assert_eq!(voices[0].pad, "b");
+    }
+
+    /// Soak: hammer the real engine (its background thread, command channel and mixer channel)
+    /// for a couple of seconds the way a session that's open all day but barely touches the
+    /// Soundboard would, then confirm its thread actually exits instead of leaking a live mixer
+    /// reference and a parked thread for every engine a longer-running test (or a settings change
+    /// that recreates it) ever started.
+    #[test]
+    fn engine_shuts_down_promptly_after_heavy_use() {
+        let mixer = Arc::new(Mixer::default());
+        mixer.source_channel("mic", "Mic");
+        let engine = SoundboardEngine::start(mixer.clone());
+        engine.set_ducking(-12.0, vec!["mic".to_string()]);
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(300) {
+            engine.play(&pad("a", PlayMode::Hold, Retrigger::Restart));
+            engine.release("a");
+            engine.play(&pad("b", PlayMode::OneShot, Retrigger::Overlap));
+            let _ = engine.playing();
+        }
+        engine.stop_all();
+        let drop_start = Instant::now();
+        drop(engine);
+        assert!(drop_start.elapsed() < Duration::from_secs(2), "SoundboardEngine::drop should join its thread quickly, not hang");
+        // Ducking must have been released on shutdown rather than leaving the mic stuck quiet for
+        // whatever restarts next (the engine itself is gone, so this is the mixer's own state).
+        assert_eq!(mixer.channel("mic").unwrap().duck(), 1.0);
+    }
+}

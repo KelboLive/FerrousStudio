@@ -15,6 +15,7 @@ use parking_lot::Mutex;
 
 use crate::codec::{self, LosslessDecoder};
 use crate::discovery;
+use crate::native;
 use crate::protocol::{self, kind, Cipher, CodecKind, Hello};
 
 pub type AudioSink = Arc<dyn Fn(&[f32]) + Send + Sync>;
@@ -61,11 +62,13 @@ pub(crate) struct Timeline {
 }
 
 /// More waiting than this means nobody is taking frames (the source isn't
-/// on screen): drop the oldest rather than hold seconds of video.
-const TIMELINE_MAX: usize = 240;
+/// on screen): drop the oldest rather than hold seconds of video. The jitter delay never exceeds 150 ms
+/// (9 to 22 frames at 60 to 144 fps), so 32 never costs a live picture, and a 1080p picture is 3 MB (NV12)
+/// to 8 MB (BGRA): the old 240 held up to 2 GB when a Link source was running but not drawn.
+const TIMELINE_MAX: usize = 32;
 
 impl Timeline {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self { epoch: Instant::now(), queue: Default::default(), current: None }
     }
 
@@ -99,6 +102,9 @@ impl Timeline {
 pub struct LinkReceiver {
     pub stats: Arc<ReceiverStats>,
     timeline: Arc<Mutex<Timeline>>,
+    /// The BGRA version of the newest NV12-only frame (see [`LinkReceiver::latest_frame`]), by the
+    /// frame's buffer, so a CPU consumer polling every tick converts each picture once.
+    bgra: Mutex<Option<(usize, VideoFrame)>>,
     stop: Arc<AtomicBool>,
     stream: Arc<Mutex<Option<TcpStream>>>,
     thread: Option<JoinHandle<()>>,
@@ -108,7 +114,7 @@ pub struct LinkReceiver {
 /// (default port), or `host:port`.
 fn resolve(target: &str) -> Option<String> {
     let t = target.trim();
-    if let Some(a) = discovery::discovered().into_iter().find(|a| a.name == t) {
+    if let Some(a) = discovery::discovered().into_iter().find(|a| discovery::names_match(a, t)) {
         return Some(a.address());
     }
     if let Some(addr) = discovery::last_known_address(t) {
@@ -184,12 +190,41 @@ impl LinkReceiver {
             })
             .expect("spawn link receiver");
         registry().lock().push((target.to_string(), Arc::downgrade(&stats)));
-        Self { stats, timeline, stop, stream, thread: Some(thread) }
+        Self { stats, timeline, bgra: Mutex::new(None), stop, stream, thread: Some(thread) }
     }
 
-    /// The frame to show now (called once per render tick).
+    /// The frame to show now (called once per render tick), always with BGRA pixels: a picture that
+    /// arrived as NV12 is converted here, once, for consumers that can't take NV12 themselves.
     pub fn latest_frame(&self) -> Option<VideoFrame> {
-        self.timeline.lock().take_due()
+        let f = self.timeline.lock().take_due()?;
+        if f.gpu.is_some() {
+            // A picture kept on the GPU, asked for by a consumer that needs pixels it can read: the
+            // compositor can't draw it directly here, so stop keeping pictures on the GPU (the decoder
+            // switches back to memory with its next picture) and show nothing for this tick.
+            if crate::gpu_frames().is_some() {
+                log::warn!("a Link picture on the GPU was asked for as pixels; keeping Link pictures in memory instead");
+                crate::set_gpu_frames(None);
+            }
+            return None;
+        }
+        let Some(nv12) = &f.src_nv12 else { return Some(f) };
+        let key = Arc::as_ptr(nv12) as usize;
+        let mut cache = self.bgra.lock();
+        if let Some((k, converted)) = cache.as_ref() {
+            if *k == key {
+                return Some(converted.clone());
+            }
+        }
+        let converted = f.to_bgra();
+        *cache = Some((key, converted.clone()));
+        Some(converted)
+    }
+
+    /// The frame to show now as NV12 planes, if it arrived that way (hardware-codec links): the GPU
+    /// compositor converts it itself, which saves the CPU conversion and most of the upload. `None` for
+    /// a picture that is already BGRA (JPEG and lossless links): use [`LinkReceiver::latest_frame`].
+    pub fn latest_nv12_frame(&self) -> Option<VideoFrame> {
+        self.timeline.lock().take_due().filter(|f| f.src_nv12.is_some() || f.gpu.is_some())
     }
 }
 
@@ -205,17 +240,59 @@ impl Drop for LinkReceiver {
     }
 }
 
+/// The PCM part of an audio message (after its 8-byte timestamp); empty if the message is too short.
+fn audio_pcm(p: &[u8]) -> &[u8] {
+    p.get(8..).unwrap_or(&[])
+}
+
+/// Stops the pinger thread however `session` is left, including early `?` returns.
+struct StopOnDrop(Arc<AtomicBool>);
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Plays decoded pictures out evenly. The decoder hands frames out unevenly (network bursts, decode
+/// bunching), and showing each one the moment it arrived made the picture judder, so they are shown one
+/// frame period apart, a frame behind, and the backlog is dropped if we ever fall more than a few frames behind.
+pub(crate) struct PlayOut {
+    period: u64,
+    last_due: Option<u64>,
+}
+
+impl PlayOut {
+    pub(crate) fn new(fps: u32) -> Self {
+        Self { period: 1_000_000 / u64::from(fps.max(1)), last_due: None }
+    }
+
+    pub(crate) fn push(&mut self, timeline: &Mutex<Timeline>, stats: &ReceiverStats, f: VideoFrame) {
+        let mut t = timeline.lock();
+        let ready = t.now_us();
+        let period = self.period;
+        let due = match self.last_due {
+            Some(prev) if prev + period >= ready && prev + period <= ready + 4 * period => prev + period,
+            _ => ready + period,
+        };
+        self.last_due = Some(due);
+        t.push(due, Some(f));
+        drop(t);
+        stats.frames.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Feeds an FFmpeg decoder for byte-stream (hardware codec) links. FFmpeg
 /// decodes on the GPU where it can and hands back NV12 (1.5 bytes per pixel
-/// through the pipe instead of 4), which Ferrous converts on all cores.
+/// through the pipe instead of 4), which stays NV12 until something needs pixels (the GPU compositor converts it).
 struct StreamDecoder {
     child: Child,
     stdin: ChildStdin,
 }
 
 impl StreamDecoder {
-    fn start(ffmpeg: &std::path::Path, w: u32, h: u32, timeline: Arc<Mutex<Timeline>>, stats: Arc<ReceiverStats>) -> anyhow::Result<Self> {
+    fn start(ffmpeg: &std::path::Path, w: u32, h: u32, fps: u32, timeline: Arc<Mutex<Timeline>>, stats: Arc<ReceiverStats>) -> anyhow::Result<Self> {
         let (w, h) = ((w & !1).max(2), (h & !1).max(2));
+        anyhow::ensure!(codec::frame_bytes(w, h).is_some(), "unusable picture size {w}x{h}");
         let mut child = ferrous_encode::ffmpeg::command(ffmpeg)
             .args(["-hide_banner", "-loglevel", "error", "-fflags", "nobuffer", "-flags", "low_delay", "-probesize", "32", "-analyzeduration", "0"])
             // The stream starts on PAT + PMT + keyframe, so the parameters are in the first few
@@ -228,22 +305,27 @@ impl StreamDecoder {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .spawn()?;
+            .spawn()
+            .map_err(|e| anyhow::anyhow!("couldn't start FFmpeg ({}) to decode the hardware stream: {e}. Set the FFmpeg path in Settings, or keep the ffmpeg folder next to Ferrous.exe.", ffmpeg.display()))?;
         let stdin = child.stdin.take().unwrap();
         let mut stdout = child.stdout.take().unwrap();
         thread::Builder::new().name("link-stream-dec".into()).spawn(move || {
-            let mut nv12 = vec![0u8; (w * h + 2 * (w / 2) * (h / 2)) as usize];
+            let len = w as usize * h as usize * 3 / 2;
             let mut pool = ferrous_core::FramePool::default();
+            // The decoder hands frames out unevenly (network bursts, decode bunching). Showing each one the
+            // moment it arrives made the picture judder, so play them out one frame period apart, a frame
+            // behind, and catch up (drop the backlog) if we ever fall more than a few frames behind.
+            let mut play = PlayOut::new(fps);
             loop {
+                // The picture stays NV12 (a third of BGRA's size): the GPU compositor converts it, and a
+                // CPU consumer converts it on demand (see `LinkReceiver::latest_frame`).
+                let (mut nv12, _) = pool.take(len);
                 if stdout.read_exact(&mut nv12).is_err() {
                     break;
                 }
-                let (mut bgra, _) = pool.take((w * h * 4) as usize);
-                codec::nv12_to_bgra(&nv12, w as usize, h as usize, &mut bgra);
-                let f = VideoFrame::new(w, h, bgra);
-                pool.track(&f);
-                timeline.lock().push(0, Some(f));
-                stats.frames.fetch_add(1, Ordering::Relaxed);
+                let nv12 = Arc::new(nv12);
+                pool.track_buffer(&nv12);
+                play.push(&timeline, &stats, VideoFrame::from_nv12(w, h, nv12));
             }
         })?;
         Ok(Self { child, stdin })
@@ -255,6 +337,12 @@ impl Drop for StreamDecoder {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// Whichever decoder is turning the hardware stream into pictures.
+enum StreamDec {
+    Native(native::NativeDecoder),
+    Ffmpeg(StreamDecoder),
 }
 
 /// A frame (or repeat) on its way from the network to the timeline.
@@ -358,11 +446,14 @@ fn session(
     let hello: Hello = serde_json::from_slice(&protocol::read_raw(&mut reader)?)?;
     if hello.proto != protocol::PROTO_VERSION {
         anyhow::bail!(
-            "\"{}\" runs a different Ferrous version (link protocol {}, this one speaks {}). Install the same build on both PCs.",
+            "\"{}\" runs a different Ferrous Studio version (link protocol {}, this one speaks {}). Install the same build on both PCs.",
             hello.name,
             hello.proto,
             protocol::PROTO_VERSION
         );
+    }
+    if codec::frame_bytes(hello.width, hello.height).is_none() || hello.fps == 0 || hello.fps > 1000 {
+        anyhow::bail!("\"{}\" announced a picture size this PC can't use ({}x{} at {} fps)", hello.name, hello.width, hello.height, hello.fps);
     }
     if hello.encrypted && pin.is_empty() {
         anyhow::bail!("\"{}\" needs a PIN", hello.name);
@@ -381,6 +472,7 @@ fn session(
     // Pinger: one round trip per second for RTT and clock offset (µs).
     let offset = Arc::new(Mutex::new(0i64));
     let alive = Arc::new(AtomicBool::new(true));
+    let _alive_guard = StopOnDrop(alive.clone());
     {
         let (tx, alive) = (tx.clone(), alive.clone());
         let mut w = stream.try_clone()?;
@@ -462,7 +554,9 @@ fn session(
         })?
     };
     let mut seq = 0u64;
-    let mut stream_dec: Option<StreamDecoder> = None;
+    let mut stream_dec: Option<StreamDec> = None;
+    // In-process decoding is tried first; FERROUS_LINK_FFMPEG=1 (or any failure) keeps FFmpeg doing it.
+    let mut native_ok = std::env::var_os("FERROUS_LINK_FFMPEG").is_none();
     let mut bytes_window = (Instant::now(), 0u64, stats.frames.load(Ordering::Relaxed));
     let mut first = true;
     // Hardware stream: bytes arriving but no picture coming out means the
@@ -486,7 +580,8 @@ fn session(
             first = false;
             stats.connected.store(true, Ordering::Relaxed);
         }
-        let (k, p) = (body[0], &body[1..]);
+        // A zero-length message is legal framing: it must not index past the end.
+        let Some((&k, p)) = body.split_first() else { continue };
         match k {
             kind::VIDEO => {
                 let job = (seq, arrived, p.to_vec());
@@ -521,12 +616,51 @@ fn session(
                     continue;
                 }
                 if stream_dec.is_none() {
-                    stream_dec = Some(StreamDecoder::start(ffmpeg, hello.width, hello.height, timeline.clone(), stats.clone())?);
+                    stream_dec = Some(if native_ok {
+                        match native::NativeDecoder::start(hello.width, hello.height, hello.fps, timeline.clone(), stats.clone()) {
+                            Ok(n) => {
+                                log::info!("Ferrous Link: decoding the hardware stream inside Ferrous");
+                                stream_watch = (Instant::now(), stats.frames.load(Ordering::Relaxed));
+                                StreamDec::Native(n)
+                            }
+                            Err(e) => {
+                                log::info!("Ferrous Link: in-process decoding unavailable ({e:#}); using FFmpeg");
+                                native_ok = false;
+                                StreamDec::Ffmpeg(StreamDecoder::start(ffmpeg, hello.width, hello.height, hello.fps, timeline.clone(), stats.clone())?)
+                            }
+                        }
+                    } else {
+                        StreamDec::Ffmpeg(StreamDecoder::start(ffmpeg, hello.width, hello.height, hello.fps, timeline.clone(), stats.clone())?)
+                    });
                 }
-                if let Some(d) = &mut stream_dec {
-                    if d.stdin.write_all(&p[8..]).is_err() {
-                        break Err(anyhow::anyhow!("decoder stopped"));
+                // The in-process decoder gave up, or showed nothing for a few seconds: hand over to FFmpeg
+                // (which starts showing at the next keyframe, at most a second away).
+                let give_up = match &stream_dec {
+                    Some(StreamDec::Native(n)) => {
+                        if n.failed.load(Ordering::Relaxed) {
+                            log::warn!("Ferrous Link: in-process decoder stopped ({}); switching to FFmpeg", n.why.lock());
+                            true
+                        } else if stats.frames.load(Ordering::Relaxed) == stream_watch.1 && stream_watch.0.elapsed() > Duration::from_secs(3) {
+                            log::warn!("Ferrous Link: in-process decoder showed no picture; switching to FFmpeg");
+                            true
+                        } else {
+                            false
+                        }
                     }
+                    _ => false,
+                };
+                if give_up {
+                    native_ok = false;
+                    stream_dec = Some(StreamDec::Ffmpeg(StreamDecoder::start(ffmpeg, hello.width, hello.height, hello.fps, timeline.clone(), stats.clone())?));
+                    stream_watch = (Instant::now(), stats.frames.load(Ordering::Relaxed));
+                }
+                let wrote = match &mut stream_dec {
+                    Some(StreamDec::Native(n)) => n.write(&p[8..]),
+                    Some(StreamDec::Ffmpeg(d)) => d.stdin.write_all(&p[8..]).is_ok(),
+                    None => true,
+                };
+                if !wrote {
+                    break Err(anyhow::anyhow!("decoder stopped"));
                 }
                 let frames = stats.frames.load(Ordering::Relaxed);
                 if frames != stream_watch.1 {
@@ -537,7 +671,7 @@ fn session(
             }
             kind::AUDIO => {
                 if let Some(sink) = &audio {
-                    let samples: Vec<f32> = p[8..].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).collect();
+                    let samples: Vec<f32> = audio_pcm(p).chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).collect();
                     sink(&samples);
                 }
             }
@@ -572,8 +706,47 @@ fn session(
 }
 
 #[cfg(test)]
+mod hostile_input_tests {
+    use super::*;
+
+    #[test]
+    fn short_audio_messages_are_empty_not_fatal() {
+        assert!(audio_pcm(&[]).is_empty());
+        assert!(audio_pcm(&[0; 7]).is_empty());
+        assert_eq!(audio_pcm(&[0; 12]).len(), 4);
+    }
+
+    #[test]
+    fn stopping_the_session_stops_the_pinger() {
+        let alive = Arc::new(AtomicBool::new(true));
+        drop(StopOnDrop(alive.clone()));
+        assert!(!alive.load(Ordering::Relaxed));
+    }
+}
+
+#[cfg(test)]
 mod resolve_tests {
     use super::*;
+
+    #[test]
+    fn names_match_ignoring_case_spaces_and_by_computer_name() {
+        let a = crate::discovery::Announcement {
+            ember_link: 1,
+            id: "x".into(),
+            name: "Gaming PC ".into(),
+            port: 47778,
+            codec: crate::protocol::CodecKind::Jpeg,
+            width: 1,
+            height: 1,
+            fps: 60,
+            encrypted: false,
+            host: "192.168.1.20".into(),
+            computer: "KELBOSGAMINGPC".into(),
+        };
+        use crate::discovery::names_match;
+        assert!(names_match(&a, "Gaming PC") && names_match(&a, " gaming pc ") && names_match(&a, "kelbosgamingpc"));
+        assert!(!names_match(&a, "Stream PC") && !names_match(&a, "  "));
+    }
 
     #[test]
     fn display_names_wait_instead_of_dns_lookup() {

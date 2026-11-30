@@ -38,6 +38,38 @@ fn media_has_audio(ffmpeg_path: &Path, input: &str) -> bool {
     }
 }
 
+/// How many times the loop list repeats the file. The source ends after the last one and is started again
+/// (a single hitch), so this is hours of playback for any normal clip.
+const LOOP_REPEATS: usize = 5000;
+
+/// A looping file played with FFmpeg's `-stream_loop` hitches at every wrap: the decoder is flushed, and the
+/// few frames it was holding back are lost (about 4 frames, 130 ms, measured on a 30 fps H.264 clip). The concat
+/// demuxer instead keeps one decoder running over the file repeated back to back, with no gap.
+/// Writes that list (a temporary `.ffconcat` file) for `input` and returns its path; `None` when `input`
+/// isn't a local file.
+fn loop_list(input: &str) -> Option<String> {
+    let path = std::path::Path::new(input);
+    if !path.is_file() {
+        return None;
+    }
+    let abs = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    // Forward slashes work on Windows too, and need no escaping; only a quote must be escaped.
+    let name = abs.to_string_lossy().trim_start_matches(r"\\?\").replace('\\', "/").replace('\'', "'\\''");
+    let mut hash = 0xcbf29ce484222325u64;
+    for b in name.bytes() {
+        hash = (hash ^ u64::from(b)).wrapping_mul(0x100000001b3);
+    }
+    let list = std::env::temp_dir().join(format!("ferrous-loop-{hash:016x}.ffconcat"));
+    let line = format!("file '{name}'\n");
+    let mut text = String::with_capacity(20 + line.len() * LOOP_REPEATS);
+    text.push_str("ffconcat version 1.0\n");
+    for _ in 0..LOOP_REPEATS {
+        text.push_str(&line);
+    }
+    std::fs::write(&list, text).ok()?;
+    Some(list.to_string_lossy().replace('\\', "/"))
+}
+
 /// Arguments for the input side.
 pub fn input_args(input: &Input<'_>) -> Vec<String> {
     let mut a: Vec<String> = Vec::new();
@@ -45,13 +77,18 @@ pub fn input_args(input: &Input<'_>) -> Vec<String> {
         Input::Media { input, looping, hw_decode } => {
             // Read at native speed, like playing it.
             a.push("-re".into());
-            if *looping {
+            let list = if *looping { loop_list(input) } else { None };
+            if *looping && list.is_none() {
+                // Not a local file (a URL): FFmpeg's own loop, which hitches at the loop point.
                 a.extend(["-stream_loop".into(), "-1".into()]);
             }
             if *hw_decode {
                 a.extend(["-hwaccel".into(), "auto".into()]);
             }
-            a.extend(["-i".into(), input.to_string()]);
+            match list {
+                Some(list) => a.extend(["-f".into(), "concat".into(), "-safe".into(), "0".into(), "-i".into(), list]),
+                None => a.extend(["-i".into(), input.to_string()]),
+            }
         }
         Input::Device { device, resolution, fps, audio_device } => {
             #[cfg(windows)]
@@ -95,6 +132,40 @@ pub fn parse_output_size(line: &str) -> Option<(u32, u32)> {
     })
 }
 
+/// Reuses frame buffers. A new 8 MB buffer (1080p BGRA) for every frame meant allocating and zeroing about
+/// 500 MB a second per source; instead, a frame that has been replaced is taken back once nothing else is
+/// holding it (the engine may still be drawing from it for a moment) and its memory is read into again.
+#[derive(Default)]
+struct FramePool {
+    free: Vec<Vec<u8>>,
+    waiting: std::collections::VecDeque<Arc<Vec<u8>>>,
+}
+
+impl FramePool {
+    /// A buffer of `len` bytes (contents are overwritten by the caller).
+    fn take(&mut self, len: usize) -> Vec<u8> {
+        for _ in 0..self.waiting.len() {
+            let Some(a) = self.waiting.pop_front() else { break };
+            match Arc::try_unwrap(a) {
+                Ok(v) => self.free.push(v),
+                Err(a) => self.waiting.push_back(a),
+            }
+        }
+        match self.free.pop() {
+            Some(v) if v.len() == len => v,
+            _ => vec![0u8; len],
+        }
+    }
+
+    /// A replaced frame's data, to be reused once nobody else holds it.
+    fn give_back(&mut self, data: Arc<Vec<u8>>) {
+        // A few buffers at most: if the consumer holds on to more, the rest are simply freed.
+        if self.waiting.len() < 6 {
+            self.waiting.push_back(data);
+        }
+    }
+}
+
 pub struct FfmpegSource {
     latest: Arc<Mutex<Option<VideoFrame>>>,
     alive: Arc<AtomicBool>,
@@ -112,7 +183,7 @@ impl FfmpegSource {
                 Input::Media { input, .. } => media_has_audio(ffmpeg_path, input),
                 Input::Device { audio_device, .. } => audio_device.is_some(),
             };
-        let restart_on_exit = matches!(input, Input::Device { .. });
+        let restart_on_exit = matches!(input, Input::Device { .. } | Input::Media { looping: true, .. });
 
         let listener = if want_audio { Some(TcpListener::bind("127.0.0.1:0")?) } else { None };
         let mut args: Vec<String> =
@@ -191,12 +262,15 @@ impl FfmpegSource {
                     return;
                 };
                 let len = (w * h * 4) as usize;
+                let mut pool = FramePool::default();
                 loop {
-                    let mut buf = vec![0u8; len];
+                    let mut buf = pool.take(len);
                     if out.read_exact(&mut buf).is_err() || stop.load(Ordering::Relaxed) {
                         break;
                     }
-                    *latest.lock() = Some(VideoFrame::new(w, h, buf));
+                    if let Some(old) = latest.lock().replace(VideoFrame::new(w, h, buf)) {
+                        pool.give_back(old.data);
+                    }
                 }
                 alive.store(false, Ordering::Relaxed);
             })
@@ -348,6 +422,47 @@ pub fn parse_dshow_devices(text: &str) -> (Vec<String>, Vec<String>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn frame_pool_reuses_buffers_once_released() {
+        let mut pool = FramePool::default();
+        let mut a = pool.take(16);
+        a[0] = 7;
+        let ptr = a.as_ptr();
+        let shared = Arc::new(a);
+        let held = shared.clone();
+        pool.give_back(shared);
+        // Still held elsewhere: a fresh buffer, and the old one keeps waiting.
+        assert_ne!(pool.take(16).as_ptr(), ptr);
+        drop(held);
+        // Released: the same memory comes back.
+        let again = pool.take(16);
+        assert_eq!(again.as_ptr(), ptr);
+        // A different size is never reused.
+        pool.give_back(Arc::new(again));
+        assert_eq!(pool.take(32).len(), 32);
+    }
+
+    #[test]
+    fn looping_local_files_use_the_gapless_concat_loop() {
+        let dir = std::env::temp_dir().join(format!("ferrous-loop-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip = dir.join("it's a clip.mp4");
+        std::fs::write(&clip, b"x").unwrap();
+        let a = input_args(&Input::Media { input: clip.to_str().unwrap(), looping: true, hw_decode: false });
+        assert!(a.windows(2).any(|w| w == ["-f", "concat"]), "{a:?}");
+        assert!(!a.iter().any(|x| x == "-stream_loop"));
+        let list = std::fs::read_to_string(a.last().unwrap()).unwrap();
+        assert!(list.starts_with("ffconcat version 1.0\n"));
+        assert_eq!(list.lines().count(), 1 + LOOP_REPEATS);
+        assert!(list.contains("it'\\''s a clip.mp4"), "the quote must be escaped");
+        // A URL, or a missing file, keeps FFmpeg's own loop; a one-shot file isn't looped at all.
+        let url = input_args(&Input::Media { input: "http://example.com/a.mp4", looping: true, hw_decode: false });
+        assert!(url.iter().any(|x| x == "-stream_loop"));
+        let once = input_args(&Input::Media { input: clip.to_str().unwrap(), looping: false, hw_decode: false });
+        assert!(!once.iter().any(|x| x == "concat" || x == "-stream_loop"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     #[test]

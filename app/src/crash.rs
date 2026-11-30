@@ -9,9 +9,9 @@ use std::path::PathBuf;
 pub fn rotate_log() -> PathBuf {
     let dir = ferrous_core::paths::config_dir();
     let _ = std::fs::create_dir_all(&dir);
-    let log = dir.join("ferrous.log");
+    let log = dir.join("ferrous-studio.log");
     if log.exists() {
-        let _ = std::fs::rename(&log, dir.join("ferrous.previous.log"));
+        let _ = std::fs::rename(&log, dir.join("ferrous-studio.previous.log"));
     }
     log
 }
@@ -28,7 +28,7 @@ pub fn install_panic_hook() {
         let name = thread.name().unwrap_or("unnamed").to_string();
         let backtrace = std::backtrace::Backtrace::force_capture();
         let report = format!(
-            "Ferrous {} crashed.\nThread: {name}\n{info}\n\nBacktrace:\n{backtrace}\n",
+            "Ferrous Studio {} crashed.\nThread: {name}\n{info}\n\nBacktrace:\n{backtrace}\n",
             env!("CARGO_PKG_VERSION")
         );
         log::error!("{report}");
@@ -49,15 +49,52 @@ pub fn install_panic_hook() {
             let at = info.location().map(|l| format!(" ({}:{})", l.file(), l.line())).unwrap_or_default();
             let _ = rfd::MessageDialog::new()
                 .set_level(rfd::MessageLevel::Error)
-                .set_title("Ferrous crashed")
+                .set_title("Ferrous Studio crashed")
                 .set_description(format!(
-                    "Ferrous hit an internal error and has to close.\n\n{msg}{at}\n\nA report was saved to:\n{}",
+                    "Ferrous Studio hit an internal error and has to close.\n\n{msg}{at}\n\nA report was saved to:\n{}",
                     path.display()
                 ))
                 .set_buttons(rfd::MessageButtons::Ok)
                 .show();
         }
     }));
+}
+
+/// On Windows, records a hard crash (a driver or access violation, which Rust never sees as a panic)
+/// in `native-crash.txt` next to the settings: the exception code and which DLL it happened in.
+#[cfg(windows)]
+pub fn install_native_crash_log() {
+    use windows::Win32::System::Diagnostics::Debug::{SetUnhandledExceptionFilter, EXCEPTION_POINTERS};
+    use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT};
+
+    unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
+        // SAFETY: Windows passes a valid pointer; everything below only reads from it.
+        unsafe {
+            let (mut code, mut addr) = (0u32, std::ptr::null_mut());
+            if !info.is_null() && !(*info).ExceptionRecord.is_null() {
+                code = (*(*info).ExceptionRecord).ExceptionCode.0 as u32;
+                addr = (*(*info).ExceptionRecord).ExceptionAddress;
+            }
+            let mut module = String::from("unknown");
+            let mut handle = Default::default();
+            if GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, windows::core::PCWSTR(addr as *const u16), &mut handle).is_ok() {
+                let mut buf = [0u16; 520];
+                let n = GetModuleFileNameW(Some(handle), &mut buf) as usize;
+                module = String::from_utf16_lossy(&buf[..n.min(buf.len())]);
+            }
+            let text = format!("Ferrous Studio {} native crash: exception 0x{code:08X} at {addr:p} in {module}\n", env!("CARGO_PKG_VERSION"));
+            log::error!("{text}");
+            log::logger().flush();
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(ferrous_core::paths::config_dir().join("native-crash.txt")) {
+                let _ = f.write_all(text.as_bytes());
+            }
+        }
+        0 // EXCEPTION_CONTINUE_SEARCH: let Windows handle it as usual
+    }
+    // SAFETY: installs a process-wide handler that only writes a file.
+    unsafe {
+        SetUnhandledExceptionFilter(Some(filter));
+    }
 }
 
 /// `YYYYMMDD-HHMMSS` in UTC, without pulling in a date crate.

@@ -6,7 +6,6 @@
 //! - per-link codec: parallel JPEG (lowest latency), lossless LZ4 delta
 //!   (keeps alpha, ideal for overlays), or hardware H.264/HEVC via FFmpeg
 //!   (lowest bandwidth)
-//! - adaptive quality: JPEG quality backs off when a receiver can't keep up
 //! - send the program output, any scene, or a single source
 //! - per-link resolution, frame rate and audio-track choice
 //! - optional pairing PIN, which also encrypts the link (ChaCha20-Poly1305)
@@ -18,9 +17,31 @@ pub mod protocol;
 pub mod receiver;
 pub mod sender;
 pub mod ts;
+pub mod tsdemux;
+pub(crate) mod native;
+#[cfg(windows)]
+mod mfdec;
+#[cfg(windows)]
+pub mod gpu_ring;
 
 pub use discovery::{discovered, Announcement};
 pub use receiver::{LinkReceiver, ReceiverStats};
 pub use sender::{LinkSender, SenderStats};
 
 pub const DEFAULT_PORT: u16 = 47778;
+
+/// The adapter (as a LUID) the compositor draws on while it wants Link pictures kept on the GPU, or
+/// `i64::MIN` for "no". Set by the engine from the "Keep Link pictures on the GPU" setting, and cleared when
+/// the compositor can't take shared textures; the decoder reads it for every picture.
+static GPU_FRAMES: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(i64::MIN);
+
+/// Turns GPU-resident Link pictures on (for decoders on the adapter with this LUID) or off.
+pub fn set_gpu_frames(adapter_luid: Option<i64>) {
+    let v = adapter_luid.map_or(i64::MIN, |l| if l == i64::MIN { 0 } else { l });
+    GPU_FRAMES.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn gpu_frames() -> Option<i64> {
+    let v = GPU_FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+    (v != i64::MIN).then_some(v)
+}

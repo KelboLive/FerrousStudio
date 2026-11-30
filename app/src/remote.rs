@@ -42,9 +42,9 @@ pub struct Remote {
 }
 
 pub fn start(cfg: &ferrous_core::RemoteSettings, ctx: &eframe::egui::Context) -> anyhow::Result<Remote> {
-    let (tx, rx) = crossbeam_channel::unbounded();
+    let (tx, rx) = crossbeam_channel::bounded(64); // senders are per-client threads, so a full queue only pauses that client
     let ctx = ctx.clone();
-    let server = RemoteServer::start(cfg.port, Some(cfg.password.clone()), tx, Arc::new(move || ctx.request_repaint()))?;
+    let server = RemoteServer::start_on(cfg.allow_network, cfg.port, Some(cfg.password.clone()), tx, Arc::new(move || ctx.request_repaint()))?;
     Ok(Remote { server, calls: rx, config: cfg.clone() })
 }
 
@@ -82,7 +82,7 @@ impl FerrousApp {
                 "availableRequests": REQUESTS,
                 "supportedImageFormats": [],
                 "platform": if cfg!(windows) { "windows" } else { "linux" },
-                "platformDescription": format!("Ferrous {}", env!("CARGO_PKG_VERSION")),
+                "platformDescription": format!("Ferrous Studio {}", env!("CARGO_PKG_VERSION")),
             })),
             "GetStats" => {
                 let st = self.engine.status();
@@ -292,7 +292,7 @@ impl FerrousApp {
                 }
                 Ok(Value::Null)
             }
-            _ => Err((status::UNKNOWN_REQUEST_TYPE, format!("{rt} isn't supported by Ferrous"))),
+            _ => Err((status::UNKNOWN_REQUEST_TYPE, format!("{rt} isn't supported by Ferrous Studio"))),
         }
     }
 }

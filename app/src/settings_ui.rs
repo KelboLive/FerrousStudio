@@ -36,6 +36,7 @@ pub fn start_probe(ffmpeg_setting: &str, ctx: egui::Context) -> SharedProbe {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
+    General,
     Stream,
     Recording,
     Video,
@@ -45,16 +46,117 @@ enum Tab {
     Advanced,
 }
 
+/// Everything worth finding in Settings, for the search box:
+/// (what the setting is called, where it lives, extra words people might type).
+const INDEX: &[(&str, Tab, &str)] = &[
+    ("Theme and colours", Tab::General, "appearance look dark light skin"),
+    ("Glass effects", Tab::General, "blur translucent transparency"),
+    ("Animations", Tab::General, "rain stars motion animation fade reduce calm"),
+    ("Gore level", Tab::General, "bloodmoon blood gore horror splatter drips theme"),
+    ("Window frame rate", Tab::General, "fps cap limit redraw refresh 60 120 144 240 gpu"),
+    ("Interface size and zoom", Tab::General, "accessibility bigger smaller text scale ctrl"),
+    ("High-contrast colours", Tab::General, "accessibility contrast low vision black white"),
+    ("Colour-blind-friendly level meters", Tab::General, "accessibility colorblind red green hatch"),
+    ("Check for problems before starting", Tab::General, "preflight warning helper muted problems"),
+    ("Stream service and server", Tab::Stream, "twitch youtube tiktok rtmp srt whip url"),
+    ("Stream key", Tab::Stream, "password secret"),
+    ("Streaming encoder and bitrate", Tab::Stream, "quality cbr nvenc x264 upload"),
+    ("Multistream destinations", Tab::Stream, "extra second simulcast restream"),
+    ("Recording folder", Tab::Recording, "save location path videos directory"),
+    ("File name format", Tab::Recording, "naming date time"),
+    ("Recording format", Tab::Recording, "mkv mp4 mov container"),
+    ("Audio tracks", Tab::Recording, "multitrack separate mic desktop"),
+    ("Replay buffer", Tab::Recording, "instant replay clip save last seconds"),
+    ("Recording presets and benchmark", Tab::Recording, "quality profile best settings compare test"),
+    ("Recording encoder", Tab::Recording, "nvenc quality crf hevc av1"),
+    ("Canvas and output resolution", Tab::Video, "base size 1080p 1440p 4k scale"),
+    ("Frame rate", Tab::Video, "fps 30 60 120 144"),
+    ("Renderer (GPU or CPU)", Tab::Video, "compositor gpu cpu graphics"),
+    ("Vertical canvas", Tab::Video, "tiktok shorts reels 9:16 portrait"),
+    ("GPU priority", Tab::Video, "lag latency game priority"),
+    ("Zero-copy encoding", Tab::Video, "nvenc gpu encoder zero copy in-process ffmpeg pipe"),
+    ("GPU preview", Tab::Video, "preview gpu shared device window copy readback experimental"),
+    ("Desktop and microphone devices", Tab::Audio, "input output speaker wasapi"),
+    ("Audio delay (sync offset)", Tab::Audio, "lip sync latency"),
+    ("Hotkeys", Tab::Hotkeys, "shortcut keyboard keys bind"),
+    ("Ferrous Link", Tab::Link, "send receive network lan second pc teleport"),
+    ("FFmpeg path", Tab::Advanced, "ffmpeg.exe encoder binary location"),
+    ("Remote control (obs-websocket)", Tab::Advanced, "stream deck touch portal streamer.bot port password"),
+    ("Plugins", Tab::Advanced, "dll extension"),
+    ("Encoders on this PC", Tab::Advanced, "scan test hardware nvenc amf qsv"),
+];
+
+impl Tab {
+    fn key(self) -> &'static str {
+        match self {
+            Tab::General => "general",
+            Tab::Stream => "stream",
+            Tab::Recording => "recording",
+            Tab::Video => "video",
+            Tab::Audio => "audio",
+            Tab::Hotkeys => "hotkeys",
+            Tab::Link => "link",
+            Tab::Advanced => "advanced",
+        }
+    }
+
+    fn from_key(k: &str) -> Self {
+        [Tab::General, Tab::Stream, Tab::Recording, Tab::Video, Tab::Audio, Tab::Hotkeys, Tab::Link, Tab::Advanced]
+            .into_iter()
+            .find(|t| t.key() == k)
+            .unwrap_or(Tab::General)
+    }
+}
+
+/// Every setting as `(name, tab key, extra search words)`, for the command palette.
+pub fn index() -> Vec<(&'static str, &'static str, &'static str)> {
+    INDEX.iter().map(|(n, t, w)| (*n, t.key(), *w)).collect()
+}
+
+fn tab_name(t: Tab) -> &'static str {
+    match t {
+        Tab::General => "General",
+        Tab::Stream => "Stream",
+        Tab::Recording => "Recording",
+        Tab::Video => "Video",
+        Tab::Audio => "Audio",
+        Tab::Hotkeys => "Hotkeys",
+        Tab::Link => "Ferrous Link",
+        Tab::Advanced => "Advanced",
+    }
+}
+
+/// Entries matching every word of `query`.
+fn search_hits(query: &str) -> Vec<(&'static str, Tab)> {
+    let words: Vec<String> = query.split_whitespace().map(|w| w.to_lowercase()).collect();
+    if words.is_empty() {
+        return Vec::new();
+    }
+    INDEX
+        .iter()
+        .filter(|(name, tab, extra)| {
+            let hay = format!("{} {} {}", name, tab_name(*tab), extra).to_lowercase();
+            words.iter().all(|w| hay.contains(w.as_str()))
+        })
+        .map(|(n, t, _)| (*n, *t))
+        .collect()
+}
+
 pub struct SettingsWindow {
     pub open: bool,
     draft: Settings,
     tab: Tab,
+    /// What's typed in the search box.
+    search: String,
     show_key: bool,
     outputs: Vec<String>,
     inputs: Vec<String>,
     scenes: Vec<(String, Vec<String>)>,
     /// Running Ferrous Link outputs as (name, listening port), set by the app.
     pub link_ports: Vec<(String, u16)>,
+    /// The GoXLR/GoXLR Mini currently detected on this PC (by its Windows device names), if any;
+    /// set each frame by the app. `None` hides the GoXLR setup control entirely.
+    pub goxlr: Option<ferrous_audio::goxlr::GoxlrDevice>,
     presets: crate::presets_ui::PresetsUi,
 }
 
@@ -70,12 +172,14 @@ impl SettingsWindow {
         Self {
             open: false,
             draft: Settings::default(),
-            tab: Tab::Stream,
+            tab: Tab::General,
+            search: String::new(),
             show_key: false,
             outputs: Vec::new(),
             inputs: Vec::new(),
             scenes: Vec::new(),
             link_ports: Vec::new(),
+            goxlr: None,
             presets: Default::default(),
         }
     }
@@ -86,6 +190,13 @@ impl SettingsWindow {
         self.outputs = ferrous_audio::list_output_devices();
         self.inputs = ferrous_audio::list_input_devices();
         self.open = true;
+    }
+
+    /// [`open_with`](Self::open_with) on a given tab ("stream", "audio"…).
+    pub fn open_at(&mut self, current: &Settings, scenes: &ferrous_core::SceneCollection, tab: &str) {
+        self.open_with(current, scenes);
+        self.tab = Tab::from_key(tab);
+        self.search.clear();
     }
 
     pub fn show(&mut self, ctx: &egui::Context, probe: &ProbeState) -> SettingsAction {
@@ -100,20 +211,32 @@ impl SettingsWindow {
             .collapsible(false)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    for (tab, label) in [
-                        (Tab::Stream, "Stream"),
-                        (Tab::Recording, "Recording"),
-                        (Tab::Video, "Video"),
-                        (Tab::Audio, "Audio"),
-                        (Tab::Hotkeys, "Hotkeys"),
-                        (Tab::Link, "Ferrous Link"),
-                        (Tab::Advanced, "Advanced"),
-                    ] {
-                        ui.selectable_value(&mut self.tab, tab, label);
+                    ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("🔍 Search settings…").desired_width(220.0));
+                    if !self.search.is_empty() && ui.small_button("✖").clicked() {
+                        self.search.clear();
+                    }
+                });
+                let hits = search_hits(&self.search);
+                if !self.search.trim().is_empty() {
+                    if hits.is_empty() {
+                        ui.label(RichText::new("Nothing matches. Try a shorter word, like \"key\" or \"fps\".").small().color(theme::muted()));
+                    }
+                    for (name, tab) in hits.iter().take(8) {
+                        if ui.add(egui::Button::new(format!("{name}   ›   {}", tab_name(*tab))).frame(false)).clicked() {
+                            self.tab = *tab;
+                            self.search.clear();
+                        }
+                    }
+                }
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    for tab in [Tab::General, Tab::Stream, Tab::Recording, Tab::Video, Tab::Audio, Tab::Hotkeys, Tab::Link, Tab::Advanced] {
+                        ui.selectable_value(&mut self.tab, tab, tab_name(tab));
                     }
                 });
                 ui.separator();
                 egui::ScrollArea::vertical().max_height(440.0).show(ui, |ui| match self.tab {
+                    Tab::General => self.appearance(ui),
                     Tab::Stream => self.stream_tab(ui, probe),
                     Tab::Recording => self.record_tab(ui, probe),
                     Tab::Video => self.video_tab(ui),
@@ -394,30 +517,21 @@ impl SettingsWindow {
                     ui.selectable_value(&mut v.renderer, RendererMode::Cpu, "CPU only");
                 });
             ui.end_row();
-            crate::widgets::row_label(ui, "Encoder input");
-            {
-                use ferrous_core::ConversionMode as C;
-                let label = |c: C| match c {
-                    C::Auto => "Auto",
-                    C::Ferrous => "Convert in Ferrous (multi-threaded, 62% less pipe traffic)",
-                    C::Ffmpeg => "Convert in FFmpeg (Lanczos scaler)",
-                };
-                ComboBox::from_id_salt("conversion").selected_text(label(v.conversion)).width(330.0).show_ui(ui, |ui| {
-                    for c in [C::Auto, C::Ferrous, C::Ffmpeg] {
-                        ui.selectable_value(&mut v.conversion, c, label(c));
-                    }
-                })
-                .response
-                .on_hover_text("Where the canvas is scaled to the output size and converted to the encoder's YUV format. Auto converts in Ferrous above 1080p60 (where the pipe to FFmpeg gets busy) or on 8+ core CPUs, and whenever the GPU renderer can hand over finished NV12.");
-            }
-            ui.end_row();
-            crate::widgets::row_label(ui, "GPU readback");
-            ui.checkbox(&mut v.pipelined_readback, "Pipelined (smoother frames, one frame more latency)")
-                .on_hover_text("Reads each GPU frame back one frame later, so the program never waits for the GPU (it matters most when a game is using the same GPU). It adds one frame of delay: 16 ms at 60 fps, 7 ms at 144 fps. Turn it off for the lowest latency. Studio mode and transitions always read back immediately. Takes effect on restart.");
-            ui.end_row();
             crate::widgets::row_label(ui, "GPU priority");
-            ui.checkbox(&mut v.gpu_priority, "Schedule Ferrous's GPU work ahead of other programs")
-                .on_hover_text("Helps when a game uses the whole GPU and Ferrous reports rendering lag (frames missed in the Stats dock). Works best when Ferrous runs as administrator, and with Windows Game Mode on. Takes effect on restart.");
+            ui.checkbox(&mut v.gpu_priority, "Schedule Ferrous Studio's GPU work ahead of other programs")
+                .on_hover_text("Helps when a game uses the whole GPU and Ferrous Studio reports rendering lag (frames missed in the Stats dock). Works best when Ferrous Studio runs as administrator, and with Windows Game Mode on. Takes effect on restart.");
+            ui.end_row();
+            crate::widgets::row_label(ui, "Zero-copy encoding");
+            ui.checkbox(&mut v.zero_copy_encoding, "Encode on the GPU without copying frames (NVIDIA)")
+                .on_hover_text("Recording, streaming and the replay buffer encode with NVENC inside Ferrous Studio, straight from the picture on the graphics card, the way OBS does; FFmpeg only writes the file or sends the stream. Much less CPU and memory traffic. Used with NVIDIA encoders on the GPU renderer; anything else, or any problem starting it, uses the FFmpeg path automatically. Turn off if a recording misbehaves. Applies to the next recording or stream.");
+            ui.end_row();
+            crate::widgets::row_label(ui, "Link pictures");
+            ui.checkbox(&mut v.gpu_link_frames, "Keep Ferrous Link pictures on the GPU (experimental)")
+                .on_hover_text("A Link picture decoded by the graphics card is converted to colour and drawn without being copied to system memory and back, which saves memory traffic and a little GPU work. Only for hardware (H.264/HEVC) Links with the GPU renderer, on the same graphics card. Anything that goes wrong uses the normal path by itself. Takes effect when the Link reconnects or on restart.");
+            ui.end_row();
+            crate::widgets::row_label(ui, "GPU preview");
+            ui.checkbox(&mut v.gpu_preview, "Show the preview straight from the GPU (experimental)")
+                .on_hover_text("The window and the renderer share one graphics device, so the preview is drawn where the window shows it and never copied to system memory, as in OBS. Turn off if the preview looks wrong or the window misbehaves. Takes effect on restart.");
             ui.end_row();
         });
         // Encoders want even dimensions for 4:2:0 chroma.
@@ -449,12 +563,46 @@ impl SettingsWindow {
                 .small()
                 .color(theme::muted()),
         );
+        self.goxlr_section(ui);
+    }
+
+    /// The GoXLR setup control: offers to add its channels when one is detected and not already
+    /// configured, or to remove them when it's configured, so the feature only ever shows up on a
+    /// PC that actually has a GoXLR plugged in.
+    fn goxlr_section(&mut self, ui: &mut egui::Ui) {
+        let configured = self.draft.audio.extra_inputs.iter().any(|e| e.group.as_deref() == Some("GoXLR"));
+        if !configured && self.goxlr.is_none() {
+            return;
+        }
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("GoXLR").strong());
+            if self.goxlr.is_none() {
+                ui.label(RichText::new("not detected").small().color(theme::muted()));
+            } else if let Some(d) = &self.goxlr {
+                ui.label(RichText::new(if d.mini { "GoXLR Mini detected" } else { "GoXLR detected" }).small().color(theme::muted()));
+            }
+        });
+        if configured {
+            ui.label(RichText::new("Its channels are in the Audio Mixer as a collapsible \"GoXLR\" group.").small().color(theme::muted()));
+            if ui.button("Remove GoXLR channels").clicked() {
+                self.draft.audio.extra_inputs.retain(|e| e.group.as_deref() != Some("GoXLR"));
+            }
+        } else if let Some(d) = self.goxlr.clone() {
+            ui.label(RichText::new("Adds System, Game, Chat, Music, Sample and the Chat Mic as their own mixer channels, grouped together.").small().color(theme::muted()));
+            if ui.button("Set up my GoXLR").clicked() {
+                let mut chans = ferrous_audio::goxlr::build_channels(&d);
+                self.draft.audio.extra_inputs.append(&mut chans);
+            }
+        }
     }
 
     fn link_tab(&mut self, ui: &mut egui::Ui, probe: &ProbeState) {
         use ferrous_core::{LinkCodec, LinkSourceTarget};
         let link_ports = self.link_ports.clone();
-        ui.label(RichText::new("Send this PC's video and audio to another Ferrous on your network (e.g. gaming PC → streaming PC). Receivers add an \"Ferrous Link\" source.").small().color(theme::muted()));
+        ui.label(RichText::new("Send this PC's video and audio to another Ferrous Studio on your network (e.g. gaming PC → streaming PC). Receivers add an \"Ferrous Link\" source.").small().color(theme::muted()));
         let scenes = self.scenes.clone();
         let hw: Vec<String> = match probe {
             ProbeState::Done(p) => p.working.iter().filter(|e| e.codec != ferrous_encode::Codec::Av1).map(|e| e.name.to_string()).collect(),
@@ -492,22 +640,24 @@ impl SettingsWindow {
                         ui.horizontal(|ui| {
                             let is = |c: &LinkCodec, k: u8| matches!((c, k), (LinkCodec::Jpeg { .. }, 0) | (LinkCodec::Lossless, 1) | (LinkCodec::Hardware { .. }, 2));
                             if ui.selectable_label(is(&l.codec, 0), "JPEG (lowest latency)").clicked() && !is(&l.codec, 0) {
-                                l.codec = LinkCodec::Jpeg { quality: 92, adaptive: true };
+                                l.codec = LinkCodec::Jpeg { quality: 92, full_chroma: false };
                             }
                             if ui.selectable_label(is(&l.codec, 1), "Lossless + alpha").clicked() {
                                 l.codec = LinkCodec::Lossless;
                             }
                             if ui.selectable_label(is(&l.codec, 2), "Hardware (lowest bandwidth)").clicked() && !is(&l.codec, 2) {
-                                l.codec = LinkCodec::Hardware { encoder: hw.first().cloned().unwrap_or("libx264".into()), bitrate_kbps: 20_000 };
+                                l.codec = LinkCodec::Hardware { encoder: hw.first().cloned().unwrap_or("libx264".into()), bitrate_kbps: 20_000, preset: 6 };
                             }
                         });
                         ui.end_row();
                         match &mut l.codec {
-                            LinkCodec::Jpeg { quality, adaptive } => {
+                            LinkCodec::Jpeg { quality, full_chroma } => {
                                 crate::widgets::row_label(ui, "Quality");
                                 ui.horizontal(|ui| {
                                     ui.add(egui::Slider::new(quality, 30..=100));
-                                    ui.checkbox(adaptive, "Adapt to network");
+                                    ui.checkbox(full_chroma, "Full colour detail").on_hover_text(
+                                        "Keeps colour at full resolution (4:4:4): sharper coloured text, HUD and thin lines, but about twice the CPU work and more bandwidth. Off sends colour at quarter resolution, like obs-teleport.",
+                                    );
                                 });
                                 ui.end_row();
                                 ui.label("");
@@ -518,7 +668,7 @@ impl SettingsWindow {
                                 );
                                 ui.end_row();
                             }
-                            LinkCodec::Hardware { encoder, bitrate_kbps } => {
+                            LinkCodec::Hardware { encoder, bitrate_kbps, preset } => {
                                 crate::widgets::row_label(ui, "Encoder");
                                 ui.horizontal(|ui| {
                                     ComboBox::from_id_salt("lenc").selected_text(encoder.clone()).show_ui(ui, |ui| {
@@ -528,6 +678,19 @@ impl SettingsWindow {
                                     });
                                     ui.add(DragValue::new(bitrate_kbps).range(1000..=200_000).speed(100).suffix(" kbps"));
                                 });
+                                ui.end_row();
+                                crate::widgets::row_label(ui, "Preset");
+                                ui.add_enabled_ui(encoder.contains("nvenc"), |ui| {
+                                    const NAMES: [&str; 7] = ["P1 (fastest)", "P2", "P3", "P4 (balanced)", "P5", "P6 (recommended)", "P7 (best quality)"];
+                                    let current = NAMES[(*preset).clamp(1, 7) as usize - 1];
+                                    ComboBox::from_id_salt("lpreset").selected_text(current).show_ui(ui, |ui| {
+                                        for (i, n) in NAMES.iter().enumerate() {
+                                            ui.selectable_value(preset, i as u8 + 1, *n);
+                                        }
+                                    });
+                                })
+                                .response
+                                .on_hover_text("NVENC quality preset. Higher = cleaner detail at the same bitrate. It runs on the graphics card's own video engine, so games keep their frame rate; P7 adds a little encode time.");
                                 ui.end_row();
                                 ui.label("");
                                 ui.label(
@@ -673,6 +836,10 @@ impl SettingsWindow {
 
     /// Returns true if the user asked to re-run the encoder probe.
     /// The theme being picked while the window is open (previewed live).
+    pub fn gore_preview(&self) -> Option<u8> {
+        self.open.then_some(self.draft.ui.gore)
+    }
+
     pub fn theme_preview(&self) -> Option<(&str, u8, u8)> {
         self.open.then_some((self.draft.ui.theme.as_str(), self.draft.ui.glass, self.draft.ui.motion))
     }
@@ -713,27 +880,64 @@ impl SettingsWindow {
             ui.label(RichText::new("Translucent panels over the theme's backdrop. Light skips the sheen; Off is flat.").small().color(theme::muted()));
         });
         ui.horizontal(|ui| {
-            crate::widgets::row_label(ui, "Animated backgrounds");
-            let names = ["Off", "Reduced (30 fps)", "Full"];
+            crate::widgets::row_label(ui, "Animations");
+            let names = ["Off", "Reduced", "Full"];
             egui::ComboBox::from_id_salt("motion").selected_text(names[usize::from(self.draft.ui.motion.min(2))]).show_ui(ui, |ui| {
                 for (i, n) in names.iter().enumerate() {
                     ui.selectable_value(&mut self.draft.ui.motion, i as u8, *n);
                 }
             });
-            ui.label(RichText::new("Rain, drifting glows, twinkling stars. Costs a little GPU; Off is fully static.").small().color(theme::muted()));
+            ui.label(RichText::new("Animated backgrounds (rain, glows, stars), fades and sliding. Reduced runs backgrounds at 30 fps; Off: nothing moves unless you move it.").small().color(theme::muted()));
         });
+        if self.draft.ui.theme == "bloodmoon" {
+            ui.horizontal(|ui| {
+                crate::widgets::row_label(ui, "Gore level");
+                let names = crate::gore::LEVELS;
+                egui::ComboBox::from_id_salt("gore").selected_text(names[usize::from(self.draft.ui.gore.min(2))]).show_ui(ui, |ui| {
+                    for (i, n) in names.iter().enumerate() {
+                        ui.selectable_value(&mut self.draft.ui.gore, i as u8, *n);
+                    }
+                });
+                ui.label(RichText::new("How much the Bloodmoon theme bleeds. Gruesome adds pools and gushes. Stains stay behind the panels; drips run down the gutters, never over your controls.").small().color(theme::muted()));
+            });
+        }
+        ui.horizontal(|ui| {
+            crate::widgets::row_label(ui, "Window frame rate");
+            let label = |v: u32| if v == 0 { "Unlimited".to_string() } else { format!("{v} fps") };
+            egui::ComboBox::from_id_salt("ui_max_fps").selected_text(label(self.draft.ui.max_fps)).show_ui(ui, |ui| {
+                for v in [30, 60, 120, 144, 240, 0] {
+                    ui.selectable_value(&mut self.draft.ui.max_fps, v, label(v));
+                }
+            });
+            ui.label(RichText::new("The most times a second Ferrous Studio redraws its own window. It doesn't change your video's frame rate. Lower uses less GPU.").small().color(theme::muted()));
+        });
+        ui.add_space(10.0);
+        crate::widgets::section_title(ui, "Accessibility");
+        ui.horizontal(|ui| {
+            crate::widgets::row_label(ui, "Interface size");
+            for (label, v) in [("Small", 0.85), ("Normal", 1.0), ("Large", 1.25), ("Larger", 1.5), ("Huge", 2.0)] {
+                if ui.selectable_label((self.draft.ui.ui_scale - v).abs() < 0.04, label).clicked() {
+                    self.draft.ui.ui_scale = v;
+                }
+            }
+        });
+        ui.label(RichText::new("Makes text, buttons and everything else bigger or smaller. Ctrl + / Ctrl − / Ctrl 0 work anywhere.").small().color(theme::muted()));
+        ui.checkbox(&mut self.draft.ui.high_contrast, "High-contrast colours").on_hover_text("Black background, white text and strong outlines. Easier on tired or low-vision eyes.");
+        ui.checkbox(&mut self.draft.ui.meter_patterns, "Colour-blind-friendly level meters").on_hover_text("Meters get a hatched pattern in the loud zones and a palette that doesn't rely on red versus green.");
+        ui.add_space(6.0);
+        crate::widgets::section_title(ui, "Helpers");
+        ui.checkbox(&mut self.draft.ui.preflight, "Check for problems before recording or streaming").on_hover_text("Looks for a missing stream key, a muted microphone, a full drive and similar, and offers a one-click fix.");
         ui.add_space(10.0);
     }
 
     fn advanced_tab(&mut self, ui: &mut egui::Ui, probe: &ProbeState) -> bool {
         let mut reprobe = false;
-        self.appearance(ui);
         egui::Grid::new("adv").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
             crate::widgets::row_label(ui, "FFmpeg path");
             ui.horizontal(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.draft.ffmpeg_path)
-                        .hint_text("auto: next to ferrous.exe, then PATH")
+                        .hint_text("auto: next to Ferrous Studio.exe, then PATH")
                         .desired_width(330.0),
                 );
                 if ui.button("Browse…").clicked() {
@@ -755,8 +959,11 @@ impl SettingsWindow {
             ui.add(egui::TextEdit::singleline(&mut r.password).password(!self.show_key).desired_width(160.0));
             ui.toggle_value(&mut self.show_key, "Show");
         });
-        if r.enabled && r.password.is_empty() {
-            ui.colored_label(theme::warn(), "Without a password anyone on your network can control Ferrous.");
+        crate::widgets::tip(ui.checkbox(&mut r.allow_network, "Let other PCs on my network connect"), "Let other PCs on my network connect");
+        if r.enabled && r.allow_network && r.password.is_empty() {
+            ui.colored_label(theme::warn(), "Set a password: other PCs can't connect without one.");
+        } else if r.enabled && !r.allow_network && r.password.is_empty() {
+            ui.label(RichText::new("Only apps on this PC can connect.").small().color(theme::muted()));
         }
         ui.label(
             RichText::new("Works with tools built for OBS WebSocket 5: Stream Deck, Touch Portal, Streamer.bot, TikFinity and others.")
@@ -767,7 +974,7 @@ impl SettingsWindow {
         crate::widgets::section_title(ui, "Plugins");
         let plugins = ferrous_plugins::list();
         if plugins.is_empty() {
-            ui.label(RichText::new("No plugins installed. Put plugin DLLs in %APPDATA%\\Ferrous\\plugins.").small().color(theme::muted()));
+            ui.label(RichText::new("No plugins installed. Put plugin DLLs in %APPDATA%\\Ferrous Studio\\plugins.").small().color(theme::muted()));
         }
         for (id, name, kind) in plugins {
             ui.label(format!("{name}  ({id}, {kind:?})"));
@@ -876,6 +1083,28 @@ pub fn encoder_editor(ui: &mut egui::Ui, id: &str, e: &mut EncoderSettings, prob
             }
         }
 
+        if let Some(info) = catalog::find(&e.encoder) {
+            crate::widgets::row_label(ui, "Quality profile");
+            ui.horizontal(|ui| {
+                let quality_mode = matches!(e.rate_control, RateControl::Quality | RateControl::Cqp);
+                for level in ferrous_encode::presets::Level::ALL {
+                    if level == ferrous_encode::presets::Level::Small && !quality_mode {
+                        continue;
+                    }
+                    let want = ferrous_encode::presets::encoder_settings(info, level);
+                    let on = e.preset == want.preset && e.b_frames == want.b_frames && (!quality_mode || e.quality == want.quality);
+                    if ui.selectable_label(on, level.label()).on_hover_text(level.blurb()).clicked() {
+                        e.preset = want.preset;
+                        e.b_frames = want.b_frames;
+                        if quality_mode {
+                            e.quality = want.quality;
+                        }
+                    }
+                }
+            });
+            ui.end_row();
+        }
+
         crate::widgets::row_label(ui, "Rate control");
         ComboBox::from_id_salt((id, "rc")).selected_text(e.rate_control.label()).show_ui(ui, |ui| {
             for rc in RateControl::ALL {
@@ -896,7 +1125,24 @@ pub fn encoder_editor(ui: &mut egui::Ui, id: &str, e: &mut EncoderSettings, prob
             }
         }
         ui.end_row();
+        ui.label("");
+        let hint = match e.rate_control {
+            RateControl::Cbr | RateControl::Vbr => format!(
+                "≈ {:.1} GB per hour of video. Streaming it needs about {:.0} Mbps of upload speed.",
+                crate::preflight::per_hour_gb(e.bitrate_kbps, 0),
+                (e.bitrate_kbps as f32 * 1.3 / 1000.0).ceil()
+            ),
+            RateControl::Quality | RateControl::Cqp => "File size follows the picture: busy games make bigger files than a still desktop.".to_string(),
+        };
+        ui.label(RichText::new(hint).small().color(theme::muted()));
+        ui.end_row();
 
+    });
+    egui::CollapsingHeader::new(RichText::new("Advanced options").small().color(theme::muted()))
+        .id_salt((id, "adv"))
+        .default_open(!e.custom_args.is_empty())
+        .show(ui, |ui| {
+            egui::Grid::new((id, "advgrid")).num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
         if let Some(info) = catalog::find(&e.encoder) {
             if !info.presets.is_empty() {
                 crate::widgets::row_label(ui, "Preset");
@@ -916,20 +1162,33 @@ pub fn encoder_editor(ui: &mut egui::Ui, id: &str, e: &mut EncoderSettings, prob
         crate::widgets::row_label(ui, "B-frames");
         ui.add(DragValue::new(&mut e.b_frames).range(0..=4));
         ui.end_row();
-        crate::widgets::row_label(ui, "HDR10");
-        let can = ferrous_encode::args::supports_hdr(&e.encoder);
-        ui.horizontal(|ui| {
-            ui.add_enabled(can, egui::Checkbox::new(&mut e.hdr, "Output HDR10 (10-bit, BT.2020, PQ)"))
-                .on_hover_text("Encodes 10-bit HDR10. Your SDR sources are mapped into HDR with white at the level on the right, so they look as they do now on an HDR display; true HDR capture is not in yet. Needs an HEVC or AV1 encoder and a player that understands HDR; most live services don't accept it. Recordings only, in practice.")
-                .on_disabled_hover_text("HDR10 needs an HEVC or AV1 encoder (H.264 is 8-bit).");
-            if e.hdr && can {
-                ui.add(DragValue::new(&mut e.hdr_white_nits).range(80..=400).suffix(" nits"))
-                    .on_hover_text("Brightness of SDR white inside the HDR picture. 203 is the broadcast reference; raise it if the result looks dim.");
-            }
-        });
-        ui.end_row();
         crate::widgets::row_label(ui, "Custom FFmpeg options");
         ui.add(egui::TextEdit::singleline(&mut e.custom_args).hint_text("-tune zerolatency").desired_width(340.0));
         ui.end_row();
-    });
+            });
+        });
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+
+    #[test]
+    fn search_finds_settings_by_name_or_by_what_people_type() {
+        let names = |q: &str| search_hits(q).into_iter().map(|(n, _)| n).collect::<Vec<_>>();
+        assert!(names("key").contains(&"Stream key"));
+        assert!(names("fps").contains(&"Frame rate"));
+        assert!(names("tiktok").contains(&"Vertical canvas"));
+        // Every word has to match.
+        assert_eq!(names("stream key"), vec!["Stream key"]);
+        assert!(names("zzzz").is_empty() && names("   ").is_empty());
+        // The tab name counts too.
+    }
+
+    #[test]
+    fn every_index_entry_points_at_a_real_tab() {
+        for (name, tab, _) in INDEX {
+            assert!(!tab_name(*tab).is_empty(), "{name}");
+        }
+    }
 }
