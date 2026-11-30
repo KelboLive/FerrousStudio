@@ -71,7 +71,12 @@ impl Palette {
         let hits = search(items, &self.query, 9);
         self.selected = self.selected.min(hits.len().saturating_sub(1));
         let (down, up, enter, esc) = ctx.input_mut(|i| {
-            (i.consume_key(egui::Modifiers::NONE, Key::ArrowDown), i.consume_key(egui::Modifiers::NONE, Key::ArrowUp), i.consume_key(egui::Modifiers::NONE, Key::Enter), i.consume_key(egui::Modifiers::NONE, Key::Escape))
+            (
+                i.consume_key(egui::Modifiers::NONE, Key::ArrowDown),
+                i.consume_key(egui::Modifiers::NONE, Key::ArrowUp),
+                i.consume_key(egui::Modifiers::NONE, Key::Enter),
+                i.consume_key(egui::Modifiers::NONE, Key::Escape),
+            )
         });
         if down && self.selected + 1 < hits.len() {
             self.selected += 1;
@@ -90,7 +95,8 @@ impl Palette {
             .anchor(Align2::CENTER_TOP, [0.0, 80.0])
             .fixed_size([520.0, 0.0])
             .show(ctx, |ui| {
-                let r = ui.add(egui::TextEdit::singleline(&mut self.query).hint_text("🔍 Type a command, scene, source or setting…").desired_width(f32::INFINITY));
+                let r =
+                    ui.add(egui::TextEdit::singleline(&mut self.query).hint_text("🔍 Type a command, scene, source or setting…").desired_width(f32::INFINITY));
                 if self.just_opened {
                     r.request_focus();
                     self.just_opened = false;

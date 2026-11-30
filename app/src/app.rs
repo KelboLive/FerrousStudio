@@ -2,8 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align, Align2, Color32, ColorImage, CornerRadius, Layout, Pos2, Rect, RichText, Sense, Stroke,
-    StrokeKind, TextureHandle, TextureOptions, Vec2,
+    self, Align, Align2, Color32, ColorImage, CornerRadius, Layout, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2,
 };
 use ferrous_capture::{MonitorInfo, WindowInfo};
 use ferrous_core::{HotkeyAction, SceneCollection, Settings, SourceConfig, TextAlign, Transform, TransitionDirection, TransitionKind};
@@ -341,7 +340,11 @@ impl FerrousApp {
     /// otherwise the program scene.
     fn edit_index(&self) -> usize {
         let n = self.scenes.scenes.len();
-        if self.studio_mode { self.studio_scene.min(n - 1) } else { self.scenes.current.min(n - 1) }
+        if self.studio_mode {
+            self.studio_scene.min(n - 1)
+        } else {
+            self.scenes.current.min(n - 1)
+        }
     }
 
     /// Items a clone can show: every capturable item in any scene, as
@@ -481,9 +484,7 @@ impl FerrousApp {
                 self.preview_serial = p.serial;
                 let img = ColorImage::from_rgba_premultiplied([p.width as usize, p.height as usize], &p.rgba);
                 match &mut self.preview_tex {
-                    Some(t) if t.size() == [p.width as usize, p.height as usize] => {
-                        t.set(img, TextureOptions::LINEAR)
-                    }
+                    Some(t) if t.size() == [p.width as usize, p.height as usize] => t.set(img, TextureOptions::LINEAR),
                     _ => self.preview_tex = Some(ctx.load_texture("preview", img, TextureOptions::LINEAR)),
                 }
             }
@@ -604,20 +605,28 @@ impl FerrousApp {
                 ui.menu_button("Scene Collection", |ui| self.library_menu(ui, ferrous_core::library::Kind::Collection));
             }
             if !simple {
-            ui.menu_button("View", |ui| {
-                ui.label(RichText::new("Docks").strong());
-                if crate::docks::view_menu(ui, &mut self.layout, &mut self.settings.ui, &mut self.layout_name) {
-                    self.dock_editor = Some(self.settings.ui.custom_docks.clone());
-                }
-                ui.separator();
-                ui.label(RichText::new("Monitoring windows").strong());
-                if ui.checkbox(&mut self.projector_open, "Program projector").on_hover_text("A window with the live program. Drag it to another monitor and double-click it for full screen.").changed() {
-                    ui.close();
-                }
-                if ui.checkbox(&mut self.multiview_open, "Multiview (all scenes)").on_hover_text("Every scene at once; click one to switch. Starts the sources of scenes that aren't live while it's open.").changed() {
-                    ui.close();
-                }
-            });
+                ui.menu_button("View", |ui| {
+                    ui.label(RichText::new("Docks").strong());
+                    if crate::docks::view_menu(ui, &mut self.layout, &mut self.settings.ui, &mut self.layout_name) {
+                        self.dock_editor = Some(self.settings.ui.custom_docks.clone());
+                    }
+                    ui.separator();
+                    ui.label(RichText::new("Monitoring windows").strong());
+                    if ui
+                        .checkbox(&mut self.projector_open, "Program projector")
+                        .on_hover_text("A window with the live program. Drag it to another monitor and double-click it for full screen.")
+                        .changed()
+                    {
+                        ui.close();
+                    }
+                    if ui
+                        .checkbox(&mut self.multiview_open, "Multiview (all scenes)")
+                        .on_hover_text("Every scene at once; click one to switch. Starts the sources of scenes that aren't live while it's open.")
+                        .changed()
+                    {
+                        ui.close();
+                    }
+                });
             }
             ui.menu_button("Tools", |ui| {
                 #[cfg(windows)]
@@ -625,7 +634,11 @@ impl FerrousApp {
                     let dll = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("ferrous_vcam.dll")));
                     let installed = ferrous_vcam::win::installed();
                     let label = if installed { "Reinstall Virtual Camera…" } else { "Install Virtual Camera…" };
-                    if ui.add_enabled(dll.as_ref().is_some_and(|d| d.exists()), egui::Button::new(label)).on_hover_text("Registers Ferrous Studio's camera with Windows (asks for administrator rights once)").clicked() {
+                    if ui
+                        .add_enabled(dll.as_ref().is_some_and(|d| d.exists()), egui::Button::new(label))
+                        .on_hover_text("Registers Ferrous Studio's camera with Windows (asks for administrator rights once)")
+                        .clicked()
+                    {
                         if let Some(d) = &dll {
                             match ferrous_vcam::win::install(d) {
                                 Ok(()) => self.toast("Virtual camera installed", false),
@@ -723,7 +736,11 @@ impl FerrousApp {
                 // Simple / Advanced, always one click away.
                 let mut simple_now = self.settings.ui.simple_mode;
                 ui.horizontal(|ui| {
-                    if ui.selectable_label(!simple_now, "Advanced").on_hover_text("Every panel and menu: studio mode, transitions, filters, stats, more.").clicked() {
+                    if ui
+                        .selectable_label(!simple_now, "Advanced")
+                        .on_hover_text("Every panel and menu: studio mode, transitions, filters, stats, more.")
+                        .clicked()
+                    {
                         simple_now = false;
                     }
                     if ui.selectable_label(simple_now, "Simple").on_hover_text("Just scenes, sources, the preview, the mixer and the big buttons.").clicked() {
@@ -770,10 +787,7 @@ impl FerrousApp {
                     let total = (o.frames_written + o.frames_skipped).max(1);
                     let pct = o.frames_skipped as f32 * 100.0 / total as f32;
                     let speed_color = if o.speed > 0.0 && o.speed < 0.97 { theme::warn() } else { theme::muted() };
-                    ui.label(small(format!(
-                        "{name}: {:.0} kb/s · skipped {} ({pct:.1}%)",
-                        o.bitrate_kbps, o.frames_skipped
-                    )));
+                    ui.label(small(format!("{name}: {:.0} kb/s · skipped {} ({pct:.1}%)", o.bitrate_kbps, o.frames_skipped)));
                     ui.label(RichText::new(format!("{:.2}x", o.speed)).small().color(speed_color))
                         .on_hover_text("Encoder speed vs real time. Below 1.0x means the encoder is overloaded.");
                 }
@@ -823,7 +837,13 @@ impl FerrousApp {
                         self.rename = Some(Rename::Scene(i, self.scenes.scenes[i].name.clone()));
                         ui.close();
                     }
-                    if ui.button("⧉  Duplicate").on_hover_text("Copies the scene. Screens, cameras and other live sources become clones of the originals, so nothing is captured twice.").clicked() {
+                    if ui
+                        .button("⧉  Duplicate")
+                        .on_hover_text(
+                            "Copies the scene. Screens, cameras and other live sources become clones of the originals, so nothing is captured twice.",
+                        )
+                        .clicked()
+                    {
                         if let Some(at) = self.scenes.duplicate_scene(i) {
                             self.history_note_scene_added(at);
                         }
@@ -852,7 +872,11 @@ impl FerrousApp {
                         }
                     });
                     ui.separator();
-                    if ui.add_enabled(count > 1, egui::Button::new(RichText::new("🗑  Delete").color(theme::live()))).on_hover_text("Ctrl+Z brings it back.").clicked() {
+                    if ui
+                        .add_enabled(count > 1, egui::Button::new(RichText::new("🗑  Delete").color(theme::live())))
+                        .on_hover_text("Ctrl+Z brings it back.")
+                        .clicked()
+                    {
                         let name = self.scenes.scenes[i].name.clone();
                         self.scenes.remove_scene(i);
                         self.studio_scene = self.studio_scene.min(self.scenes.scenes.len() - 1);
@@ -1087,7 +1111,10 @@ impl FerrousApp {
                 let path = rfd::FileDialog::new()
                     .add_filter("Media", &["mp4", "mkv", "mov", "webm", "avi", "flv", "ts", "mp3", "wav", "ogg", "flac", "gif"])
                     .pick_file()?;
-                (path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or("Media".into()), SourceConfig::Media { input: path.display().to_string(), looping: true, hw_decode: true })
+                (
+                    path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or("Media".into()),
+                    SourceConfig::Media { input: path.display().to_string(), looping: true, hw_decode: true },
+                )
             }
             Kind::AppAudio => {
                 self.audio_apps = ferrous_capture::list_audio_apps();
@@ -1097,12 +1124,20 @@ impl FerrousApp {
             Kind::Text => (
                 "Text".into(),
                 SourceConfig::Text {
-                    text: "Hello!".into(), from_file: None, font: String::new(), size: 72.0,
-                    bgra: [255, 255, 255, 255], outline: ([0, 0, 0, 255], 0), background: [0, 0, 0, 0],
-                    align: TextAlign::Left, wrap_width: 0,
+                    text: "Hello!".into(),
+                    from_file: None,
+                    font: String::new(),
+                    size: 72.0,
+                    bgra: [255, 255, 255, 255],
+                    outline: ([0, 0, 0, 255], 0),
+                    background: [0, 0, 0, 0],
+                    align: TextAlign::Left,
+                    wrap_width: 0,
                 },
             ),
-            Kind::Browser => ("Browser".into(), SourceConfig::Browser { url: "https://example.com".into(), width: 800, height: 600, fps: 30, css: String::new() }),
+            Kind::Browser => {
+                ("Browser".into(), SourceConfig::Browser { url: "https://example.com".into(), width: 800, height: 600, fps: 30, css: String::new() })
+            }
             Kind::Scene => {
                 let own = self.edit_scene().name.clone();
                 let other = self.scenes.scenes.iter().map(|s| s.name.clone()).find(|n| *n != own)?;
@@ -1133,11 +1168,8 @@ impl FerrousApp {
             .flat_map(|s| s.items.iter().map(move |i| (s, i)))
             .filter_map(|(s, i)| Some(Existing { id: i.id, name: i.name.clone(), scene: s.name.clone(), kind: Kind::of(&i.source)? }))
             .collect();
-        let plugins: Vec<(String, String)> = ferrous_plugins::list()
-            .into_iter()
-            .filter(|(_, _, k)| *k == ferrous_plugins::Kind::VideoSource)
-            .map(|(id, name, _)| (id, name))
-            .collect();
+        let plugins: Vec<(String, String)> =
+            ferrous_plugins::list().into_iter().filter(|(_, _, k)| *k == ferrous_plugins::Kind::VideoSource).map(|(id, name, _)| (id, name)).collect();
         let obs = crate::obs_ui::types();
         let other_scenes = self.scenes.scenes.iter().any(|s| s.name != own);
         let recent = self.settings.ui.recent_sources.clone();
@@ -1236,7 +1268,13 @@ impl FerrousApp {
                     let (cw, ch) = self.canvas_size();
                     let aspect = cw / ch;
                     let n = self.scenes.scenes.len();
-                    let cols = if n <= 4 { 2 } else if n <= 9 { 3 } else { 4 };
+                    let cols = if n <= 4 {
+                        2
+                    } else if n <= 9 {
+                        3
+                    } else {
+                        4
+                    };
                     let gap = 8.0;
                     let cell_w = ((ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32).max(60.0);
                     let cell = Vec2::new(cell_w, cell_w / aspect);
@@ -1252,13 +1290,20 @@ impl FerrousApp {
                                 if let Some(Some((_, tex))) = self.multiview_tex.get(i) {
                                     p.image(tex.id(), rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
                                 }
-                                let colour = if i == live { Some(theme::live()) } else if preview == Some(i) { Some(theme::ok()) } else { None };
+                                let colour = if i == live {
+                                    Some(theme::live())
+                                } else if preview == Some(i) {
+                                    Some(theme::ok())
+                                } else {
+                                    None
+                                };
                                 if let Some(c) = colour {
                                     p.rect_stroke(rect, 2.0, Stroke::new(3.0, c), StrokeKind::Inside);
                                 } else if resp.hovered() {
                                     p.rect_stroke(rect, 2.0, Stroke::new(2.0, theme::accent()), StrokeKind::Inside);
                                 }
-                                let label = p.layout_no_wrap(format!("{}  {}", i + 1, self.scenes.scenes[i].name), egui::FontId::proportional(13.0), Color32::WHITE);
+                                let label =
+                                    p.layout_no_wrap(format!("{}  {}", i + 1, self.scenes.scenes[i].name), egui::FontId::proportional(13.0), Color32::WHITE);
                                 let tag = Rect::from_min_size(rect.min, label.size() + Vec2::new(12.0, 6.0));
                                 p.rect_filled(tag, 2.0, Color32::from_black_alpha(170));
                                 p.galley(tag.min + Vec2::new(6.0, 3.0), label, Color32::WHITE);
@@ -1312,7 +1357,8 @@ impl FerrousApp {
         let typing = ctx.egui_wants_keyboard_input();
         if !typing {
             let (undo, redo) = ctx.input_mut(|i| {
-                let redo = i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Z) || i.consume_key(egui::Modifiers::COMMAND, egui::Key::Y);
+                let redo =
+                    i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Z) || i.consume_key(egui::Modifiers::COMMAND, egui::Key::Y);
                 (!redo && i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z), redo)
             });
             if undo {
@@ -1373,7 +1419,11 @@ impl FerrousApp {
             }
             if before.1 != now.1 {
                 let state = if now.1 { "OBS_WEBSOCKET_OUTPUT_STARTED" } else { "OBS_WEBSOCKET_OUTPUT_STOPPED" };
-                r.server.emit("RecordStateChanged", intent::OUTPUTS, json!({ "outputActive": now.1, "outputState": state, "outputPath": st.recording_path.map(|p| p.display().to_string()) }));
+                r.server.emit(
+                    "RecordStateChanged",
+                    intent::OUTPUTS,
+                    json!({ "outputActive": now.1, "outputState": state, "outputPath": st.recording_path.map(|p| p.display().to_string()) }),
+                );
             }
             if before.2 != now.2 {
                 let state = if now.2 { "OBS_WEBSOCKET_OUTPUT_STARTED" } else { "OBS_WEBSOCKET_OUTPUT_STOPPED" };
@@ -1402,8 +1452,12 @@ impl FerrousApp {
         if ui.button("New").clicked() {
             let name = self.library.unique_name(kind, if kind == Kind::Profile { "Profile" } else { "Scenes" });
             match kind {
-                Kind::Profile => { let _ = self.library.save_profile(&name, &Settings::default()); }
-                Kind::Collection => { let _ = self.library.save_collection(&name, &SceneCollection::default()); }
+                Kind::Profile => {
+                    let _ = self.library.save_profile(&name, &Settings::default());
+                }
+                Kind::Collection => {
+                    let _ = self.library.save_collection(&name, &SceneCollection::default());
+                }
             }
             self.switch_library(kind, name);
             ui.close();
@@ -1411,8 +1465,12 @@ impl FerrousApp {
         if widgets::tip(ui.button("Duplicate"), "Duplicate").clicked() {
             let name = self.library.unique_name(kind, &format!("{current} copy"));
             match kind {
-                Kind::Profile => { let _ = self.library.save_profile(&name, &self.settings); }
-                Kind::Collection => { let _ = self.library.save_collection(&name, &self.scenes); }
+                Kind::Profile => {
+                    let _ = self.library.save_profile(&name, &self.settings);
+                }
+                Kind::Collection => {
+                    let _ = self.library.save_collection(&name, &self.scenes);
+                }
             }
             self.switch_library(kind, name);
             ui.close();
@@ -1517,7 +1575,11 @@ impl FerrousApp {
         let mut cancel = false;
         egui::Window::new("Go live").collapsible(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).default_width(460.0).show(ctx, |ui| {
             ui.label("These destinations issue a new server URL and stream key for every LIVE session. Paste this session's details (they aren't saved).");
-            ui.label(RichText::new("TikTok: open LIVE Studio or LIVE Center on tiktok.com, set up your LIVE, then copy the Server URL and Stream Key.").small().color(theme::muted()));
+            ui.label(
+                RichText::new("TikTok: open LIVE Studio or LIVE Center on tiktok.com, set up your LIVE, then copy the Server URL and Stream Key.")
+                    .small()
+                    .color(theme::muted()),
+            );
             for (name, server, key) in entries.iter_mut() {
                 ui.add_space(6.0);
                 ui.label(RichText::new(name.as_str()).strong());
@@ -1621,7 +1683,13 @@ impl FerrousApp {
                     }
                     for it in &sc.items {
                         if let Some(p) = perf.get(&it.id) {
-                            rows.push(crate::docks::PerfRow { id: it.id, scene: sc.name.clone(), name: it.name.clone(), kind: it.source.kind_label(), perf: p.clone() });
+                            rows.push(crate::docks::PerfRow {
+                                id: it.id,
+                                scene: sc.name.clone(),
+                                name: it.name.clone(),
+                                kind: it.source.kind_label(),
+                                perf: p.clone(),
+                            });
                         }
                     }
                 }
@@ -1720,8 +1788,12 @@ impl FerrousApp {
                     self.engine.stop_streaming();
                 } else if self.settings.destinations.iter().any(|d| d.enabled && d.ask_each_time) {
                     self.session_prompt = Some(
-                        self.settings.destinations.iter().filter(|d| d.enabled && d.ask_each_time)
-                            .map(|d| (d.name.clone(), String::new(), String::new())).collect(),
+                        self.settings
+                            .destinations
+                            .iter()
+                            .filter(|d| d.enabled && d.ask_each_time)
+                            .map(|d| (d.name.clone(), String::new(), String::new()))
+                            .collect(),
                     );
                 } else if self.settings.stream.key.trim().is_empty() && self.settings.stream.server.starts_with("rtmp") {
                     self.toast("Add your stream key in Settings > Stream first.", true);
@@ -1832,7 +1904,11 @@ impl FerrousApp {
                 if let Some(i) = items.iter().position(|it| it.id == id) {
                     let it = items.remove(i);
                     // Items are drawn bottom-up: the top of the list is the end.
-                    if action == SourceAction::MoveTop { items.push(it) } else { items.insert(0, it) }
+                    if action == SourceAction::MoveTop {
+                        items.push(it)
+                    } else {
+                        items.insert(0, it)
+                    }
                 }
             }
             SourceAction::ToggleVisible if vert => {
@@ -1889,7 +1965,11 @@ impl FerrousApp {
         for (filters, slot) in [(false, self.props_win), (true, self.filters_win)] {
             let Some(id) = slot else { continue };
             let Some(name) = self.item_mut(id).map(|i| i.name.clone()) else {
-                if filters { self.filters_win = None } else { self.props_win = None }
+                if filters {
+                    self.filters_win = None
+                } else {
+                    self.props_win = None
+                }
                 continue;
             };
             let title = if filters { format!("Filters for '{name}'") } else { format!("Properties for '{name}'") };
@@ -1914,7 +1994,11 @@ impl FerrousApp {
                     });
                 });
             if !open || done {
-                if filters { self.filters_win = None } else { self.props_win = None }
+                if filters {
+                    self.filters_win = None
+                } else {
+                    self.props_win = None
+                }
             }
         }
     }
@@ -1962,18 +2046,34 @@ impl FerrousApp {
                 widgets::dock_title(ui, "Controls");
             }
             let streaming = self.engine.is_streaming();
-            let label = if self.is_starting(StartKind::Stream) { "Starting…" } else if streaming { "Stop Streaming" } else { "Start Streaming" };
+            let label = if self.is_starting(StartKind::Stream) {
+                "Starting…"
+            } else if streaming {
+                "Stop Streaming"
+            } else {
+                "Start Streaming"
+            };
             if widgets::action_button_h(ui, label, streaming, action_h).clicked() {
                 self.request_start(crate::preflight::Kind::Stream);
             }
             let recording = self.engine.is_recording();
-            let label = if self.is_starting(StartKind::Record) { "Starting…" } else if recording { "Stop Recording" } else { "Start Recording" };
+            let label = if self.is_starting(StartKind::Record) {
+                "Starting…"
+            } else if recording {
+                "Stop Recording"
+            } else {
+                "Start Recording"
+            };
             if widgets::action_button_h(ui, label, recording, action_h).clicked() {
                 self.request_start(crate::preflight::Kind::Record);
             }
             self.replay_and_vcam(ui);
             let label = if self.studio_mode { "Exit Studio Mode" } else { "Studio Mode" };
-            if ui.add_sized([ui.available_width(), row_h], egui::Button::selectable(self.studio_mode, label)).on_hover_text("Edit the next scene privately in a second preview, then push it live with Transition.").clicked() {
+            if ui
+                .add_sized([ui.available_width(), row_h], egui::Button::selectable(self.studio_mode, label))
+                .on_hover_text("Edit the next scene privately in a second preview, then push it live with Transition.")
+                .clicked()
+            {
                 self.studio_mode = !self.studio_mode;
                 self.studio_scene = self.scenes.current;
                 self.selected = None;
@@ -1994,19 +2094,38 @@ impl FerrousApp {
             widgets::dock_title(ui, "Controls");
             let big = |ui: &mut egui::Ui, text: &str, active: bool| -> egui::Response {
                 let base = if active { theme::live() } else { theme::accent().linear_multiply(0.75) };
-                ui.add_sized([ui.available_width(), 52.0], egui::Button::new(RichText::new(text).size(18.0).strong().color(Color32::WHITE)).fill(base).corner_radius(10))
+                ui.add_sized(
+                    [ui.available_width(), 52.0],
+                    egui::Button::new(RichText::new(text).size(18.0).strong().color(Color32::WHITE)).fill(base).corner_radius(10),
+                )
             };
             let recording = self.engine.is_recording();
-            let label = if self.is_starting(Start2::Record) { "…  Starting" } else if recording { "■  Stop Recording" } else { "●  Start Recording" };
+            let label = if self.is_starting(Start2::Record) {
+                "…  Starting"
+            } else if recording {
+                "■  Stop Recording"
+            } else {
+                "●  Start Recording"
+            };
             if big(ui, label, recording).on_hover_text("Saves a video of what's in the preview.").clicked() {
                 self.request_start(Start::Record);
             }
             let st = self.engine.status();
-            let hint = if recording { format!("Recording… {}", fmt_duration(st.recording.elapsed)) } else { format!("Saves to {}", self.settings.record.folder.display()) };
+            let hint = if recording {
+                format!("Recording… {}", fmt_duration(st.recording.elapsed))
+            } else {
+                format!("Saves to {}", self.settings.record.folder.display())
+            };
             ui.label(RichText::new(hint).small().color(theme::muted()));
             ui.add_space(6.0);
             let streaming = self.engine.is_streaming();
-            let label = if self.is_starting(Start2::Stream) { "…  Starting" } else if streaming { "■  Stop Streaming" } else { "📡  Go Live" };
+            let label = if self.is_starting(Start2::Stream) {
+                "…  Starting"
+            } else if streaming {
+                "■  Stop Streaming"
+            } else {
+                "📡  Go Live"
+            };
             if big(ui, label, streaming).on_hover_text("Streams the preview to your streaming service.").clicked() {
                 self.request_start(Start::Stream);
             }
@@ -2027,7 +2146,10 @@ impl FerrousApp {
         let gap = ui.spacing().item_spacing.x;
         let (settings, recordings) = if full >= 220.0 {
             let w = (full - gap) / 2.0;
-            ui.horizontal(|ui| (ui.add_sized([w, 28.0], egui::Button::new("⚙ Settings")).clicked(), ui.add_sized([w, 28.0], egui::Button::new("📁 Recordings")).clicked())).inner
+            ui.horizontal(|ui| {
+                (ui.add_sized([w, 28.0], egui::Button::new("⚙ Settings")).clicked(), ui.add_sized([w, 28.0], egui::Button::new("📁 Recordings")).clicked())
+            })
+            .inner
         } else {
             (ui.add_sized([full, 28.0], egui::Button::new("⚙ Settings")).clicked(), ui.add_sized([full, 28.0], egui::Button::new("📁 Recordings")).clicked())
         };
@@ -2045,18 +2167,42 @@ impl FerrousApp {
         let replay = self.engine.is_replay_active();
         // Side by side when both labels fit, stacked full-width when the
         // dock is narrow (a fixed minimum width ran past the dock edge).
-        let label = if self.is_starting(StartKind::Replay) { "Starting…" } else if replay { "Stop Replay Buffer" } else { "Start Replay Buffer" };
+        let label = if self.is_starting(StartKind::Replay) {
+            "Starting…"
+        } else if replay {
+            "Stop Replay Buffer"
+        } else {
+            "Start Replay Buffer"
+        };
         let (mut toggle, mut save) = (false, false);
         let full = ui.available_width();
         if full >= 300.0 {
             ui.horizontal(|ui| {
                 let w = (full - ui.spacing().item_spacing.x) / 2.0;
-                toggle = ui.add_sized([w, row_h], egui::Button::selectable(replay, label)).on_hover_text("Keeps the last few seconds in memory so you can save a replay after something happens.").clicked();
-                save = ui.add_enabled_ui(replay, |ui| ui.add_sized([w, row_h], egui::Button::new("💾 Save Replay")).on_hover_text("Saves the last stretch of the replay buffer to a file. Available while the buffer is running.")).inner.clicked();
+                toggle = ui
+                    .add_sized([w, row_h], egui::Button::selectable(replay, label))
+                    .on_hover_text("Keeps the last few seconds in memory so you can save a replay after something happens.")
+                    .clicked();
+                save = ui
+                    .add_enabled_ui(replay, |ui| {
+                        ui.add_sized([w, row_h], egui::Button::new("💾 Save Replay"))
+                            .on_hover_text("Saves the last stretch of the replay buffer to a file. Available while the buffer is running.")
+                    })
+                    .inner
+                    .clicked();
             });
         } else {
-            toggle = ui.add_sized([full, row_h], egui::Button::selectable(replay, label)).on_hover_text("Keeps the last few seconds in memory so you can save a replay after something happens.").clicked();
-            save = ui.add_enabled_ui(replay, |ui| ui.add_sized([full, row_h], egui::Button::new("💾 Save Replay")).on_hover_text("Saves the last stretch of the replay buffer to a file. Available while the buffer is running.")).inner.clicked();
+            toggle = ui
+                .add_sized([full, row_h], egui::Button::selectable(replay, label))
+                .on_hover_text("Keeps the last few seconds in memory so you can save a replay after something happens.")
+                .clicked();
+            save = ui
+                .add_enabled_ui(replay, |ui| {
+                    ui.add_sized([full, row_h], egui::Button::new("💾 Save Replay"))
+                        .on_hover_text("Saves the last stretch of the replay buffer to a file. Available while the buffer is running.")
+                })
+                .inner
+                .clicked();
         }
         if toggle {
             self.perform(HotkeyAction::ToggleReplayBuffer);
@@ -2088,11 +2234,7 @@ impl FerrousApp {
     fn mixer_dock(&mut self, ui: &mut egui::Ui) {
         use crate::mixer;
         let mixer_handle = self.engine.mixer();
-        let channels: Vec<_> = mixer_handle
-            .channels()
-            .into_iter()
-            .filter(|ch| ch.id == "desktop" || ch.id == "mic" || ch.active())
-            .collect();
+        let channels: Vec<_> = mixer_handle.channels().into_iter().filter(|ch| ch.id == "desktop" || ch.id == "mic" || ch.active()).collect();
         // Advance every strip's ballistics once per frame.
         let mut animating = false;
         for ch in &channels {
@@ -2118,7 +2260,11 @@ impl FerrousApp {
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             widgets::dock_title(ui, "Audio Mixer");
-            let strip_menu = |ui: &mut egui::Ui, ch: &ferrous_audio::AudioChannel, set_volume: &mut Vec<(String, f32)>, open_props: &mut Option<String>, toggle_layout: &mut bool| {
+            let strip_menu = |ui: &mut egui::Ui,
+                              ch: &ferrous_audio::AudioChannel,
+                              set_volume: &mut Vec<(String, f32)>,
+                              open_props: &mut Option<String>,
+                              toggle_layout: &mut bool| {
                 if ui.button(if ch.muted() { "Unmute" } else { "Mute" }).clicked() {
                     ch.set_muted(!ch.muted());
                     ui.close();
@@ -2150,7 +2296,13 @@ impl FerrousApp {
                             p.rect_filled(rect.shrink(1.0), 6, theme::surface().linear_multiply(0.35));
                             let name = ch.name.lock().clone();
                             p.text(rect.center_top() + Vec2::new(0.0, 10.0), Align2::CENTER_CENTER, &name, egui::FontId::proportional(11.5), theme::text());
-                            p.text(rect.center_top() + Vec2::new(0.0, 25.0), Align2::CENTER_CENTER, mixer::fmt_db(ch.volume()), egui::FontId::proportional(9.5), if ch.active() { theme::muted() } else { theme::muted().linear_multiply(0.5) });
+                            p.text(
+                                rect.center_top() + Vec2::new(0.0, 25.0),
+                                Align2::CENTER_CENTER,
+                                mixer::fmt_db(ch.volume()),
+                                egui::FontId::proportional(9.5),
+                                if ch.active() { theme::muted() } else { theme::muted().linear_multiply(0.5) },
+                            );
                             let body = Rect::from_min_max(rect.min + Vec2::new(8.0, 36.0), rect.max - Vec2::new(8.0, 34.0));
                             let meter_rect = Rect::from_min_size(body.min, Vec2::new(34.0, body.height()));
                             let fader_rect = Rect::from_min_max(Pos2::new(meter_rect.right() + 6.0, body.top() + 9.0), Pos2::new(body.right(), body.bottom()));
@@ -2160,7 +2312,8 @@ impl FerrousApp {
                                 set_volume.push((ch.id.clone(), g));
                             }
                             f.response.context_menu(|ui| strip_menu(ui, ch, &mut set_volume, &mut open_props, &mut toggle_layout));
-                            let btn_row = Rect::from_min_max(Pos2::new(rect.left() + 6.0, rect.bottom() - 30.0), Pos2::new(rect.right() - 6.0, rect.bottom() - 6.0));
+                            let btn_row =
+                                Rect::from_min_max(Pos2::new(rect.left() + 6.0, rect.bottom() - 30.0), Pos2::new(rect.right() - 6.0, rect.bottom() - 6.0));
                             ui.scope_builder(egui::UiBuilder::new().max_rect(btn_row), |ui| {
                                 ui.horizontal_centered(|ui| {
                                     ui.spacing_mut().item_spacing.x = 3.0;
@@ -2602,7 +2755,10 @@ impl FerrousApp {
         if refresh_apps {
             self.audio_apps = ferrous_capture::list_audio_apps();
         }
-        if refresh_windows || (self.windows.is_empty() && matches!(self.item_mut(id).map(|i| &i.source), Some(SourceConfig::WindowCapture { .. } | SourceConfig::GameCapture { .. }))) {
+        if refresh_windows
+            || (self.windows.is_empty()
+                && matches!(self.item_mut(id).map(|i| &i.source), Some(SourceConfig::WindowCapture { .. } | SourceConfig::GameCapture { .. })))
+        {
             self.windows = ferrous_capture::list_windows();
         }
     }
@@ -2763,7 +2919,11 @@ impl FerrousApp {
                 ui.menu_button("+ Common…", |ui| {
                     for (name, url, tip) in [
                         ("Twitch Chat", "https://www.twitch.tv/popout/CHANNEL/chat?darkpopout", "Replace CHANNEL with your channel name"),
-                        ("Twitch Activity Feed", "https://dashboard.twitch.tv/popout/u/CHANNEL/stream-manager/activity-feed", "Replace CHANNEL with your channel name"),
+                        (
+                            "Twitch Activity Feed",
+                            "https://dashboard.twitch.tv/popout/u/CHANNEL/stream-manager/activity-feed",
+                            "Replace CHANNEL with your channel name",
+                        ),
                         ("YouTube Live Chat", "https://www.youtube.com/live_chat?is_popout=1&v=VIDEO_ID", "Replace VIDEO_ID with your stream's video id"),
                     ] {
                         if ui.button(name).on_hover_text(tip).clicked() {
@@ -2773,7 +2933,9 @@ impl FerrousApp {
                     }
                 });
             });
-            ui.label(RichText::new("StreamElements, Streamlabs and other services give you a dock or popout URL in their dashboards.").small().color(theme::muted()));
+            ui.label(
+                RichText::new("StreamElements, Streamlabs and other services give you a dock or popout URL in their dashboards.").small().color(theme::muted()),
+            );
             ui.separator();
             ui.horizontal(|ui| {
                 apply = ui.button("Apply").clicked();
@@ -2843,7 +3005,13 @@ impl FerrousApp {
             if self.edit_scene().items.is_empty() && self.settings.ui.preview_enabled {
                 let p = ui.painter_at(full);
                 p.text(full.center() - Vec2::new(0.0, 12.0), Align2::CENTER_CENTER, "This scene is empty", egui::FontId::proportional(22.0), theme::text());
-                p.text(full.center() + Vec2::new(0.0, 18.0), Align2::CENTER_CENTER, "Add your screen, a game or a camera from the Sources panel", egui::FontId::proportional(14.0), theme::muted());
+                p.text(
+                    full.center() + Vec2::new(0.0, 18.0),
+                    Align2::CENTER_CENTER,
+                    "Add your screen, a game or a camera from the Sources panel",
+                    egui::FontId::proportional(14.0),
+                    theme::muted(),
+                );
             }
             return;
         }
@@ -2861,7 +3029,11 @@ impl FerrousApp {
         ui.scope_builder(egui::UiBuilder::new().max_rect(mid.shrink2(Vec2::new(10.0, 0.0))), |ui| {
             ui.add_space(full.height() / 2.0 - 70.0);
             let t = &mut self.scenes.transition;
-            if ui.add_sized([ui.available_width(), 34.0], egui::Button::new(RichText::new("Transition ▶").strong()).fill(theme::accent().linear_multiply(0.5))).on_hover_text("Sends the preview scene to the live output using the chosen transition.").clicked() {
+            if ui
+                .add_sized([ui.available_width(), 34.0], egui::Button::new(RichText::new("Transition ▶").strong()).fill(theme::accent().linear_multiply(0.5)))
+                .on_hover_text("Sends the preview scene to the live output using the chosen transition.")
+                .clicked()
+            {
                 self.scenes.current = self.studio_scene.min(self.scenes.scenes.len() - 1);
             }
             ui.add_space(6.0);
@@ -2979,7 +3151,13 @@ impl FerrousApp {
 
         painter.rect_filled(rect, 0, Color32::BLACK);
         self.note_preview_drawn(ui, rect, vert);
-        let tex = if vert { self.window_vertical.map(|(_, id)| id).or_else(|| self.vertical_tex.as_ref().map(|t| t.id())) } else if self.studio_mode { self.studio_tex.as_ref().map(|t| t.id()) } else { self.program_texture() };
+        let tex = if vert {
+            self.window_vertical.map(|(_, id)| id).or_else(|| self.vertical_tex.as_ref().map(|t| t.id()))
+        } else if self.studio_mode {
+            self.studio_tex.as_ref().map(|t| t.id())
+        } else {
+            self.program_texture()
+        };
         if !self.settings.ui.preview_enabled {
             self.preview_disabled_overlay(ui, rect);
         } else if let Some(tex) = tex {
@@ -3037,9 +3215,9 @@ impl FerrousApp {
 
         let handle_size = 10.0;
         let rot_arm = 26.0; // screen px from the top edge to the rotation knob
-        // Screen positions of the selected item's resize and rotate handles.
-        // Screen positions of the eight handles, the top-middle point and the
-        // rotation knob above it.
+                            // Screen positions of the selected item's resize and rotate handles.
+                            // Screen positions of the eight handles, the top-middle point and the
+                            // rotation knob above it.
         let handles = |t: &Transform, src: (u32, u32)| -> ([Pos2; 8], Pos2, Pos2) {
             let pts = HANDLES.map(|(fx, fy)| {
                 let (x, y) = t.point(src.0, src.1, fx, fy);
@@ -3175,7 +3353,8 @@ impl FerrousApp {
                     ui.ctx().set_cursor_icon(handle_cursor(h, alt));
                 }
                 painter.line_segment([top_mid, knob], Stroke::new(1.0, color));
-                let hot = resp.hover_pos().is_some_and(|p| (p - knob).length() <= handle_size) || self.drag.as_ref().is_some_and(|d| matches!(d.mode, DragMode::Rotate));
+                let hot = resp.hover_pos().is_some_and(|p| (p - knob).length() <= handle_size)
+                    || self.drag.as_ref().is_some_and(|d| matches!(d.mode, DragMode::Rotate));
                 painter.circle_filled(knob, if hot { 6.5 } else { 5.0 }, color);
                 painter.circle_stroke(knob, if hot { 6.5 } else { 5.0 }, Stroke::new(1.0, theme::bg()));
                 if hot {
@@ -3229,11 +3408,14 @@ impl FerrousApp {
                 ui.label(RichText::new("Holds this audio back to line it up with the picture.").small().color(theme::muted()));
             });
             widgets::section_title(ui, "Monitoring");
-            egui::ComboBox::from_id_salt("mon").selected_text(["Off", "Monitor only (mute output)", "Monitor and output"][monitor.min(2) as usize]).show_ui(ui, |ui| {
-                ui.selectable_value(&mut monitor, 0, "Off");
-                ui.selectable_value(&mut monitor, 1, "Monitor only (mute output)");
-                ui.selectable_value(&mut monitor, 2, "Monitor and output");
-            });
+            egui::ComboBox::from_id_salt("mon").selected_text(["Off", "Monitor only (mute output)", "Monitor and output"][monitor.min(2) as usize]).show_ui(
+                ui,
+                |ui| {
+                    ui.selectable_value(&mut monitor, 0, "Off");
+                    ui.selectable_value(&mut monitor, 1, "Monitor only (mute output)");
+                    ui.selectable_value(&mut monitor, 2, "Monitor and output");
+                },
+            );
             if monitor != 0 && id == "desktop" {
                 ui.colored_label(theme::warn(), "Monitoring desktop audio on the same device will echo.");
             }
@@ -3309,38 +3491,36 @@ impl FerrousApp {
         }
         let mut clicked: Option<ToastAction> = None;
         let mut dismiss: Option<usize> = None;
-        egui::Area::new(egui::Id::new("toasts"))
-            .anchor(Align2::RIGHT_BOTTOM, [-16.0, -40.0])
-            .show(ctx, |ui| {
-                for (n, t) in self.toasts.iter().enumerate() {
-                    let color = if t.error { theme::live() } else { theme::ok() };
-                    egui::Frame::new()
-                        .fill(theme::surface())
-                        .stroke(Stroke::new(1.0, color))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(egui::Margin::symmetric(12, 8))
-                        .show(ui, |ui| {
-                            ui.set_max_width(420.0);
-                            ui.label(&t.text);
-                            if let Some(d) = &t.detail {
-                                ui.label(RichText::new(d).small().color(theme::muted()));
-                            }
-                            if let Some(a) = &t.action {
-                                let label = match a {
-                                    ToastAction::Undo => "↶ Undo".to_string(),
-                                    ToastAction::Fix(f) => f.label().to_string(),
-                                };
-                                ui.horizontal(|ui| {
-                                    if ui.button(label).clicked() {
-                                        clicked = Some(a.clone());
-                                        dismiss = Some(n);
-                                    }
-                                });
-                            }
-                        });
-                    ui.add_space(6.0);
-                }
-            });
+        egui::Area::new(egui::Id::new("toasts")).anchor(Align2::RIGHT_BOTTOM, [-16.0, -40.0]).show(ctx, |ui| {
+            for (n, t) in self.toasts.iter().enumerate() {
+                let color = if t.error { theme::live() } else { theme::ok() };
+                egui::Frame::new()
+                    .fill(theme::surface())
+                    .stroke(Stroke::new(1.0, color))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.set_max_width(420.0);
+                        ui.label(&t.text);
+                        if let Some(d) = &t.detail {
+                            ui.label(RichText::new(d).small().color(theme::muted()));
+                        }
+                        if let Some(a) = &t.action {
+                            let label = match a {
+                                ToastAction::Undo => "↶ Undo".to_string(),
+                                ToastAction::Fix(f) => f.label().to_string(),
+                            };
+                            ui.horizontal(|ui| {
+                                if ui.button(label).clicked() {
+                                    clicked = Some(a.clone());
+                                    dismiss = Some(n);
+                                }
+                            });
+                        }
+                    });
+                ui.add_space(6.0);
+            }
+        });
         if let Some(n) = dismiss {
             self.toasts.remove(n);
         }
@@ -3532,7 +3712,13 @@ impl FerrousApp {
                     // Painted by hand so the icon and the label are each centred.
                     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 56.0), Sense::click());
                     let resp = resp.on_hover_text(*tip);
-                    let fill = if resp.is_pointer_button_down_on() { theme::surface().gamma_multiply(0.8) } else if resp.hovered() { theme::surface().lerp_to_gamma(Color32::WHITE, 0.1) } else { theme::surface() };
+                    let fill = if resp.is_pointer_button_down_on() {
+                        theme::surface().gamma_multiply(0.8)
+                    } else if resp.hovered() {
+                        theme::surface().lerp_to_gamma(Color32::WHITE, 0.1)
+                    } else {
+                        theme::surface()
+                    };
                     let p = ui.painter();
                     p.rect_filled(rect, 8.0, fill);
                     if resp.hovered() {
@@ -3652,7 +3838,12 @@ impl FerrousApp {
             Item::new(Cmd::ToggleStreaming, if live { "Stop streaming" } else { "Go live (start streaming)" }, "Action", "stream broadcast twitch youtube"),
             Item::new(Cmd::OpenSettings, "Open settings", "Action", "preferences options"),
             Item::new(Cmd::OpenRecordings, "Open the recordings folder", "Action", "videos files saved"),
-            Item::new(Cmd::ToggleMode, if self.settings.ui.simple_mode { "Switch to Advanced mode" } else { "Switch to Simple mode" }, "Action", "layout panels easy more controls"),
+            Item::new(
+                Cmd::ToggleMode,
+                if self.settings.ui.simple_mode { "Switch to Advanced mode" } else { "Switch to Simple mode" },
+                "Action",
+                "layout panels easy more controls",
+            ),
             Item::new(Cmd::Undo, "Undo", "Action", "back revert ctrl+z"),
             Item::new(Cmd::Redo, "Redo", "Action", "forward ctrl+y"),
             Item::new(Cmd::NewScene, "New scene", "Scene", "add create"),
@@ -3845,15 +4036,11 @@ impl eframe::App for FerrousApp {
         }
         self.tick(&ctx);
 
-        egui::Panel::top("top")
-            .frame(egui::Frame::new().fill(theme::chrome()).inner_margin(egui::Margin::symmetric(12, 8)))
-            .show(ui, |ui| self.top_bar(ui));
+        egui::Panel::top("top").frame(egui::Frame::new().fill(theme::chrome()).inner_margin(egui::Margin::symmetric(12, 8))).show(ui, |ui| self.top_bar(ui));
         egui::Panel::bottom("status")
             .frame(egui::Frame::new().fill(theme::chrome()).inner_margin(egui::Margin::symmetric(12, 4)))
             .show(ui, |ui| self.status_bar(ui));
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme::chrome()))
-            .show(ui, |ui| self.dock_area(ui));
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::chrome())).show(ui, |ui| self.dock_area(ui));
         if weather.is_some() {
             fx::paint(&ctx, theme::accent().lerp_to_gamma(Color32::WHITE, 0.45));
         }
@@ -3899,7 +4086,11 @@ impl eframe::App for FerrousApp {
         if !self.settings.ui.setup_done && self.setup.is_none() && !self.setup_dismissed {
             self.setup = Some(crate::setup::Setup::new(&self.settings));
         }
-        let display = self.monitors.first().map(|m| (m.width, m.height)).filter(|(w, h)| *w > 0 && *h > 0)
+        let display = self
+            .monitors
+            .first()
+            .map(|m| (m.width, m.height))
+            .filter(|(w, h)| *w > 0 && *h > 0)
             .unwrap_or((self.settings.video.base_width, self.settings.video.base_height));
         let ffmpeg = ferrous_encode::ffmpeg::locate(&self.settings.ffmpeg_path);
         let setup_out = self.setup.as_mut().map(|s| s.show(&ctx, &probe_state, display, ffmpeg));
@@ -3934,7 +4125,7 @@ impl eframe::App for FerrousApp {
                 crate::wizard::Outcome::Open => {}
                 crate::wizard::Outcome::Cancel => self.wizard = None,
                 crate::wizard::Outcome::Apply(new) => {
-                let new = *new;
+                    let new = *new;
                     self.wizard = None;
                     let new = self.with_mixer_state(new);
                     match self.engine.apply_settings(new.clone()) {
@@ -4056,7 +4247,11 @@ fn transition_options(ui: &mut egui::Ui, kind: &mut TransitionKind) {
                 }
             });
             ui.checkbox(invert, "Invert (white = outgoing)");
-            ui.label(RichText::new("White parts of the video show the new scene, black parts the old one. Set the duration to the video's length.").small().color(theme::muted()));
+            ui.label(
+                RichText::new("White parts of the video show the new scene, black parts the old one. Set the duration to the video's length.")
+                    .small()
+                    .color(theme::muted()),
+            );
         }
         _ => {}
     }
@@ -4125,7 +4320,10 @@ impl DockViewer<'_> {
             let clicked = egui::Area::new(egui::Id::new(("dock_close", tab.id(), ui.id())))
                 .order(egui::Order::Middle)
                 .fixed_pos(pos)
-                .show(ui.ctx(), |ui| ui.add_sized([18.0, CORNER_TITLE_H], egui::Button::new(RichText::new("✕").size(10.0).color(theme::muted())).frame(false)).on_hover_text("Close"))
+                .show(ui.ctx(), |ui| {
+                    ui.add_sized([18.0, CORNER_TITLE_H], egui::Button::new(RichText::new("✕").size(10.0).color(theme::muted())).frame(false))
+                        .on_hover_text("Close")
+                })
                 .inner
                 .clicked();
             if clicked {
@@ -4194,7 +4392,11 @@ impl egui_stack::TabViewer for DockViewer<'_> {
     }
 
     fn scroll_bars(&self, tab: &Self::Tab) -> [bool; 2] {
-        if tab.is_canvas() { [false, false] } else { [false, true] }
+        if tab.is_canvas() {
+            [false, false]
+        } else {
+            [false, true]
+        }
     }
 }
 
@@ -4283,8 +4485,11 @@ const ICON_BUTTON: Vec2 = Vec2::new(22.0, 20.0);
 /// Speaker button that crossfades to red when muted.
 fn mute_button(ui: &mut egui::Ui, muted: bool, t: f32) -> egui::Response {
     let fill = theme::surface().lerp_to_gamma(theme::live().linear_multiply(0.55), t);
-    ui.add_sized(ICON_BUTTON, egui::Button::new(RichText::new(if muted { "🔇" } else { "🔊" }).size(11.0)).fill(fill))
-        .on_hover_text(if muted { "Unmute" } else { "Mute" })
+    ui.add_sized(ICON_BUTTON, egui::Button::new(RichText::new(if muted { "🔇" } else { "🔊" }).size(11.0)).fill(fill)).on_hover_text(if muted {
+        "Unmute"
+    } else {
+        "Mute"
+    })
 }
 
 /// A mixer icon button at the shared size; `on` fills it with the accent.

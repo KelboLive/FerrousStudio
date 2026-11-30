@@ -193,13 +193,7 @@ impl EsMux {
 
 fn pts_bytes(prefix: u8, pts: u64) -> [u8; 5] {
     let p = pts & 0x1_FFFF_FFFF;
-    [
-        (prefix << 4) | (((p >> 30) as u8 & 0x07) << 1) | 1,
-        (p >> 22) as u8,
-        (((p >> 15) as u8 & 0x7F) << 1) | 1,
-        (p >> 7) as u8,
-        ((p as u8 & 0x7F) << 1) | 1,
-    ]
+    [(prefix << 4) | (((p >> 30) as u8 & 0x07) << 1) | 1, (p >> 22) as u8, (((p >> 15) as u8 & 0x7F) << 1) | 1, (p >> 7) as u8, ((p as u8 & 0x7F) << 1) | 1]
 }
 
 fn pcr_bytes(base: u64) -> [u8; 6] {
@@ -271,7 +265,27 @@ mod tests {
         let tee = "[f=h264]v.h264|[f=mpegts]ref.ts";
         let ok = Command::new("ffmpeg")
             .current_dir(&dir)
-            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=2", "-c:v", "libx264", "-bf", "2", "-x264-params", "aud=1", "-map", "0", "-f", "tee", tee])
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=320x180:r=30:d=2",
+                "-c:v",
+                "libx264",
+                "-bf",
+                "2",
+                "-x264-params",
+                "aud=1",
+                "-map",
+                "0",
+                "-f",
+                "tee",
+                tee,
+            ])
             .stderr(Stdio::null())
             .status()
             .is_ok_and(|s| s.success());
@@ -280,7 +294,8 @@ mod tests {
             return;
         }
         // The encoder's timestamps, per packet in decode order.
-        let probe = Command::new("ffprobe").args(["-v", "error", "-show_entries", "packet=pts_time,dts_time,flags", "-of", "csv=p=0"]).arg(&mkv).output().unwrap();
+        let probe =
+            Command::new("ffprobe").args(["-v", "error", "-show_entries", "packet=pts_time,dts_time,flags", "-of", "csv=p=0"]).arg(&mkv).output().unwrap();
         let times: Vec<(f64, f64, bool)> = String::from_utf8_lossy(&probe.stdout)
             .lines()
             .filter_map(|l| {
@@ -308,7 +323,13 @@ mod tests {
         let ts = dir.join("v.ts");
         std::fs::write(&ts, &out).unwrap();
         let mux = dir.join("out.mkv");
-        let st = Command::new("ffmpeg").args(["-hide_banner", "-loglevel", "error", "-y", "-f", "mpegts", "-i"]).arg(&ts).args(["-c", "copy"]).arg(&mux).status().unwrap();
+        let st = Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "mpegts", "-i"])
+            .arg(&ts)
+            .args(["-c", "copy"])
+            .arg(&mux)
+            .status()
+            .unwrap();
         assert!(st.success());
         // Decoding gives every frame once, at 1/30 s steps from 0.
         let frames = Command::new("ffprobe").args(["-v", "error", "-show_entries", "frame=pts_time", "-of", "csv=p=0"]).arg(&mux).output().unwrap();
@@ -330,7 +351,24 @@ mod tests {
         for (kind, enc, params, aud) in [(EsKind::H264, "libx264", "-x264-params", "aud=1"), (EsKind::Hevc, "libx265", "-x265-params", "aud=1:log-level=0")] {
             let es = dir.join("v.es");
             let ok = Command::new("ffmpeg")
-                .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=2", "-c:v", enc, "-bf", "0", params, aud, "-f", if kind == EsKind::H264 { "h264" } else { "hevc" }])
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=s=320x180:r=30:d=2",
+                    "-c:v",
+                    enc,
+                    "-bf",
+                    "0",
+                    params,
+                    aud,
+                    "-f",
+                    if kind == EsKind::H264 { "h264" } else { "hevc" },
+                ])
                 .arg(&es)
                 .stderr(Stdio::null())
                 .status()
@@ -359,7 +397,13 @@ mod tests {
             let ts = dir.join("v.ts");
             std::fs::write(&ts, &out).unwrap();
             let mkv = dir.join("v.mkv");
-            let st = Command::new("ffmpeg").args(["-hide_banner", "-loglevel", "error", "-y", "-f", "mpegts", "-i"]).arg(&ts).args(["-c", "copy"]).arg(&mkv).status().unwrap();
+            let st = Command::new("ffmpeg")
+                .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "mpegts", "-i"])
+                .arg(&ts)
+                .args(["-c", "copy"])
+                .arg(&mkv)
+                .status()
+                .unwrap();
             assert!(st.success(), "{kind:?}: ffmpeg couldn't read the stream");
             let probe = Command::new("ffprobe")
                 .args(["-v", "error", "-count_packets", "-show_entries", "stream=nb_read_packets:format=duration", "-of", "csv=p=0"])

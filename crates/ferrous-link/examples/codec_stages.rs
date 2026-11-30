@@ -9,7 +9,9 @@ fn frame(w: u32, h: u32) -> VideoFrame {
     let mut s = 0x9e3779b9u32;
     let mut d = vec![0u8; (w * h * 4) as usize];
     for (i, p) in d.chunks_exact_mut(4).enumerate() {
-        s ^= s << 13; s ^= s >> 17; s ^= s << 5;
+        s ^= s << 13;
+        s ^= s >> 17;
+        s ^= s << 5;
         let (x, y) = (i as u32 % w, i as u32 / w);
         let t = (s & 0x1f) as u8;
         p.copy_from_slice(&[(x * 127 / w) as u8 + t, (y * 127 / h) as u8 + t, 60 + t, 255]);
@@ -20,7 +22,9 @@ fn frame(w: u32, h: u32) -> VideoFrame {
 fn time<T>(name: &str, n: u32, mut f: impl FnMut() -> T) -> T {
     let mut out = f();
     let t = Instant::now();
-    for _ in 0..n { out = f(); }
+    for _ in 0..n {
+        out = f();
+    }
     println!("{name:<34} {:7.2} ms", t.elapsed().as_secs_f64() * 1000.0 / n as f64);
     out
 }

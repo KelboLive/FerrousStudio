@@ -49,11 +49,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let codec_arg = args.get(1).map(String::as_str).unwrap_or("jpeg85");
     let secs: u64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(10);
-    let (w, h) = args
-        .get(3)
-        .and_then(|s| s.split_once('x'))
-        .map(|(a, b)| (a.parse().unwrap(), b.parse().unwrap()))
-        .unwrap_or((1920u32, 1080u32));
+    let (w, h) = args.get(3).and_then(|s| s.split_once('x')).map(|(a, b)| (a.parse().unwrap(), b.parse().unwrap())).unwrap_or((1920u32, 1080u32));
     let fps: u32 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(60);
     let pin = args.get(5).cloned().unwrap_or_default();
     let codec = match codec_arg {
@@ -113,7 +109,12 @@ fn main() {
         })
     };
     let start = Instant::now();
-    let base = (rx.stats.frames.load(Ordering::Relaxed), sender.stats.frames_dropped.load(Ordering::Relaxed), sender.stats.frames_skipped.load(Ordering::Relaxed), sender.stats.bytes_sent.load(Ordering::Relaxed));
+    let base = (
+        rx.stats.frames.load(Ordering::Relaxed),
+        sender.stats.frames_dropped.load(Ordering::Relaxed),
+        sender.stats.frames_skipped.load(Ordering::Relaxed),
+        sender.stats.bytes_sent.load(Ordering::Relaxed),
+    );
     let mut next = Instant::now();
     let mut i = 0usize;
     let mut disconnects = 0;

@@ -615,7 +615,8 @@ mod tests {
     #[test]
     fn garbage_layouts_fall_back_instead_of_crashing() {
         assert!(parse("").is_none() && parse("(((").is_none() && parse("{\"a\":1}").is_none());
-        let mut ui = UiSettings { layout: Some("not a layout".into()), advanced_layout: Some("???".into()), simple_mode: true, layout_rev: 2, ..Default::default() };
+        let mut ui =
+            UiSettings { layout: Some("not a layout".into()), advanced_layout: Some("???".into()), simple_mode: true, layout_rev: 2, ..Default::default() };
         let l = Layout::load_migrated(&mut ui);
         assert!(l.is_open(Dock::Preview) && l.is_open(Dock::Scenes));
         // Leaving Simple mode with a damaged parked layout gives the default one.

@@ -216,7 +216,11 @@ fn broadcast_video(clients: &Clients, stats: &SenderStats, body: Vec<u8>, kind: 
                 return true; // the pending frame already carries the picture
             }
             q.push_back(body.clone());
-            if q.len() > VIDEO_QUEUE { q.pop_front() } else { None }
+            if q.len() > VIDEO_QUEUE {
+                q.pop_front()
+            } else {
+                None
+            }
         };
         if replaced.is_some() {
             stats.frames_dropped.fetch_add(1, Ordering::Relaxed);
@@ -530,74 +534,79 @@ impl LinkSender {
                     let _ = (&es, &frames_rx);
                     Box::new(ChanReader { rx, buf: Vec::new(), pos: 0, stop: stop.clone() })
                 } else {
-                let (w, h) = ((cfg.width & !1).max(2), (cfg.height & !1).max(2));
-                let mut args: Vec<String> = ["-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "nv12"].iter().map(|s| s.to_string()).collect();
-                args.extend(["-s".into(), format!("{w}x{h}"), "-r".into(), fps.to_string(), "-i".into(), "pipe:0".into()]);
-                let want = ferrous_encode::args::encoder_pix_fmt(&encoder);
-                if want != "nv12" {
-                    args.extend(["-vf".into(), format!("format={want}")]);
-                }
-                args.extend(ferrous_encode::args::video_args(&es, fps));
-                // Low-latency tuning per encoder family (later options win).
-                if encoder == "libx264" || encoder == "libx265" {
-                    args.extend(["-tune".into(), "zerolatency".into()]);
-                } else if encoder.ends_with("_nvenc") {
-                    // The recording settings above add a 20-frame lookahead, which holds frames back and
-                    // releases them in bursts (stutter on the receiver); `-delay 0` makes NVENC hand each
-                    // frame out as soon as it is encoded. "hq" with no B-frames or lookahead keeps the latency
-                    // low and looks clearly better than the "ll" tune at the same bitrate.
-                    args.extend(
-                        ["-tune", "hq", "-zerolatency", "1", "-delay", "0", "-rc-lookahead", "0", "-temporal-aq", "0", "-bf", "0"]
-                            .iter()
-                            .map(|s| s.to_string()),
-                    );
-                } else if encoder.ends_with("_qsv") || encoder.ends_with("_amf") {
-                    args.extend(["-bf", "0"].iter().map(|s| s.to_string()));
-                }
-                args.extend(["-f", "mpegts", "-flush_packets", "1", "-muxdelay", "0", "pipe:1"].iter().map(|s| s.to_string()));
-                let mut child = ferrous_encode::ffmpeg::command(&cfg.ffmpeg)
-                    .args(&args)
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .map_err(|e| anyhow::anyhow!("couldn't start FFmpeg for Ferrous Link: {e}"))?;
-                let mut stdin = child.stdin.take().unwrap();
-                let stdout = child.stdout.take().unwrap();
-                let child = Arc::new(Mutex::new(child));
-                encoder_proc = Some(child);
-                let stats2 = stats.clone();
-                threads.push(thread::Builder::new().name("link-encode".into()).spawn(move || {
-                    let mut conv: Option<ferrous_output::convert::Converter> = None;
-                    let mut nv12 = Vec::new();
-                    let mut last: Option<Arc<Vec<u8>>> = None;
-                    for f in frames_rx {
-                        // The GPU compositor may have converted it already.
-                        if let Some(ready) = f.nv12.as_ref().filter(|n| !f.nv12_jfif && (f.width, f.height) == (w, h) && n.len() == ferrous_output::convert::frame_bytes(w, h)) {
-                            if stdin.write_all(ready).is_err() {
+                    let (w, h) = ((cfg.width & !1).max(2), (cfg.height & !1).max(2));
+                    let mut args: Vec<String> =
+                        ["-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "nv12"].iter().map(|s| s.to_string()).collect();
+                    args.extend(["-s".into(), format!("{w}x{h}"), "-r".into(), fps.to_string(), "-i".into(), "pipe:0".into()]);
+                    let want = ferrous_encode::args::encoder_pix_fmt(&encoder);
+                    if want != "nv12" {
+                        args.extend(["-vf".into(), format!("format={want}")]);
+                    }
+                    args.extend(ferrous_encode::args::video_args(&es, fps));
+                    // Low-latency tuning per encoder family (later options win).
+                    if encoder == "libx264" || encoder == "libx265" {
+                        args.extend(["-tune".into(), "zerolatency".into()]);
+                    } else if encoder.ends_with("_nvenc") {
+                        // The recording settings above add a 20-frame lookahead, which holds frames back and
+                        // releases them in bursts (stutter on the receiver); `-delay 0` makes NVENC hand each
+                        // frame out as soon as it is encoded. "hq" with no B-frames or lookahead keeps the latency
+                        // low and looks clearly better than the "ll" tune at the same bitrate.
+                        args.extend(
+                            ["-tune", "hq", "-zerolatency", "1", "-delay", "0", "-rc-lookahead", "0", "-temporal-aq", "0", "-bf", "0"]
+                                .iter()
+                                .map(|s| s.to_string()),
+                        );
+                    } else if encoder.ends_with("_qsv") || encoder.ends_with("_amf") {
+                        args.extend(["-bf", "0"].iter().map(|s| s.to_string()));
+                    }
+                    args.extend(["-f", "mpegts", "-flush_packets", "1", "-muxdelay", "0", "pipe:1"].iter().map(|s| s.to_string()));
+                    let mut child = ferrous_encode::ffmpeg::command(&cfg.ffmpeg)
+                        .args(&args)
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::null())
+                        .spawn()
+                        .map_err(|e| anyhow::anyhow!("couldn't start FFmpeg for Ferrous Link: {e}"))?;
+                    let mut stdin = child.stdin.take().unwrap();
+                    let stdout = child.stdout.take().unwrap();
+                    let child = Arc::new(Mutex::new(child));
+                    encoder_proc = Some(child);
+                    let stats2 = stats.clone();
+                    threads.push(thread::Builder::new().name("link-encode".into()).spawn(move || {
+                        let mut conv: Option<ferrous_output::convert::Converter> = None;
+                        let mut nv12 = Vec::new();
+                        let mut last: Option<Arc<Vec<u8>>> = None;
+                        for f in frames_rx {
+                            // The GPU compositor may have converted it already.
+                            if let Some(ready) = f
+                                .nv12
+                                .as_ref()
+                                .filter(|n| !f.nv12_jfif && (f.width, f.height) == (w, h) && n.len() == ferrous_output::convert::frame_bytes(w, h))
+                            {
+                                if stdin.write_all(ready).is_err() {
+                                    break;
+                                }
+                                last = None;
+                                nv12.clear();
+                                stats2.frames_sent.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            }
+                            // An unchanged frame still has to be fed (the encoder
+                            // runs at a constant rate), but needn't be converted.
+                            if !last.as_ref().is_some_and(|l| Arc::ptr_eq(l, &f.data)) || nv12.is_empty() {
+                                if conv.as_ref().is_none_or(|c| c.output_size() != (w, h) || c.input_size() != (f.width, f.height)) {
+                                    conv = Some(ferrous_output::convert::Converter::new((f.width, f.height), (w, h), ferrous_output::convert::YuvLayout::Nv12));
+                                }
+                                conv.as_ref().unwrap().convert(&f.data, &mut nv12);
+                                last = Some(f.data.clone());
+                            }
+                            if stdin.write_all(&nv12).is_err() {
                                 break;
                             }
-                            last = None;
-                            nv12.clear();
                             stats2.frames_sent.fetch_add(1, Ordering::Relaxed);
-                            continue;
                         }
-                        // An unchanged frame still has to be fed (the encoder
-                        // runs at a constant rate), but needn't be converted.
-                        if !last.as_ref().is_some_and(|l| Arc::ptr_eq(l, &f.data)) || nv12.is_empty() {
-                            if conv.as_ref().is_none_or(|c| c.output_size() != (w, h) || c.input_size() != (f.width, f.height)) {
-                                conv = Some(ferrous_output::convert::Converter::new((f.width, f.height), (w, h), ferrous_output::convert::YuvLayout::Nv12));
-                            }
-                            conv.as_ref().unwrap().convert(&f.data, &mut nv12);
-                            last = Some(f.data.clone());
-                        }
-                        if stdin.write_all(&nv12).is_err() {
-                            break;
-                        }
-                        stats2.frames_sent.fetch_add(1, Ordering::Relaxed);
-                    }
-                })?);
-                Box::new(stdout)
+                    })?);
+                    Box::new(stdout)
                 };
                 let (clients, stats) = (clients.clone(), stats.clone());
                 threads.push(thread::Builder::new().name("link-stream".into()).spawn(move || {

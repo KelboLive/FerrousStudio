@@ -97,13 +97,7 @@ impl Converter {
     pub fn new(src: (u32, u32), dst: (u32, u32), layout: YuvLayout) -> Self {
         let dst = ((dst.0 & !1).max(2), (dst.1 & !1).max(2));
         let same = src == dst;
-        Self {
-            src,
-            dst,
-            layout,
-            x: (!same).then(|| Axis::new(src.0 as usize, dst.0 as usize)),
-            y: (!same).then(|| Axis::new(src.1 as usize, dst.1 as usize)),
-        }
+        Self { src, dst, layout, x: (!same).then(|| Axis::new(src.0 as usize, dst.0 as usize)), y: (!same).then(|| Axis::new(src.1 as usize, dst.1 as usize)) }
     }
 
     pub fn output_size(&self) -> (u32, u32) {
@@ -141,35 +135,28 @@ impl Converter {
         let (y_plane, chroma) = out.split_at_mut(dw * dh);
         let (cw, ch) = (dw / 2, dh / 2);
 
-
         if self.x.is_none() {
             // Same size: straight from BGRA bytes, two rows at a time.
             let row = sw * 4;
             match self.layout {
-                YuvLayout::Nv12 => y_plane
-                    .par_chunks_exact_mut(dw * 2)
-                    .zip(chroma.par_chunks_exact_mut(cw * 2))
-                    .enumerate()
-                    .for_each(|(pair, (yr, uv))| {
-                        let src = &bgra[pair * 2 * row..(pair * 2 + 2) * row];
-                        direct_pair(src, row, yr, dw, |cx, u, v| {
-                            uv[cx * 2] = u;
-                            uv[cx * 2 + 1] = v;
-                        });
-                    }),
+                YuvLayout::Nv12 => y_plane.par_chunks_exact_mut(dw * 2).zip(chroma.par_chunks_exact_mut(cw * 2)).enumerate().for_each(|(pair, (yr, uv))| {
+                    let src = &bgra[pair * 2 * row..(pair * 2 + 2) * row];
+                    direct_pair(src, row, yr, dw, |cx, u, v| {
+                        uv[cx * 2] = u;
+                        uv[cx * 2 + 1] = v;
+                    });
+                }),
                 YuvLayout::I420 => {
                     let (u_plane, v_plane) = chroma.split_at_mut(cw * ch);
-                    y_plane
-                        .par_chunks_exact_mut(dw * 2)
-                        .zip(u_plane.par_chunks_exact_mut(cw).zip(v_plane.par_chunks_exact_mut(cw)))
-                        .enumerate()
-                        .for_each(|(pair, (yr, (ur, vr)))| {
+                    y_plane.par_chunks_exact_mut(dw * 2).zip(u_plane.par_chunks_exact_mut(cw).zip(v_plane.par_chunks_exact_mut(cw))).enumerate().for_each(
+                        |(pair, (yr, (ur, vr)))| {
                             let src = &bgra[pair * 2 * row..(pair * 2 + 2) * row];
                             direct_pair(src, row, yr, dw, |cx, u, v| {
                                 ur[cx] = u;
                                 vr[cx] = v;
                             });
-                        });
+                        },
+                    );
                 }
             }
             return;
@@ -177,29 +164,31 @@ impl Converter {
         let init = || ([vec![0i32; dw * 3], vec![0i32; dw * 3]], vec![0i32; sw * 3]);
         match self.layout {
             YuvLayout::Nv12 => {
-                y_plane.par_chunks_exact_mut(dw * 2).zip(chroma.par_chunks_exact_mut(cw * 2)).enumerate().for_each_init(init, |(rgb, tmp), (pair, (yr, uv))| {
-                    self.luma_pair(bgra, sw, pair, yr, rgb, tmp);
-                    for cx in 0..cw {
-                        let (r, g, b) = avg4(rgb, cx);
-                        uv[cx * 2] = u_of(r, g, b);
-                        uv[cx * 2 + 1] = v_of(r, g, b);
-                    }
-                });
+                y_plane.par_chunks_exact_mut(dw * 2).zip(chroma.par_chunks_exact_mut(cw * 2)).enumerate().for_each_init(
+                    init,
+                    |(rgb, tmp), (pair, (yr, uv))| {
+                        self.luma_pair(bgra, sw, pair, yr, rgb, tmp);
+                        for cx in 0..cw {
+                            let (r, g, b) = avg4(rgb, cx);
+                            uv[cx * 2] = u_of(r, g, b);
+                            uv[cx * 2 + 1] = v_of(r, g, b);
+                        }
+                    },
+                );
             }
             YuvLayout::I420 => {
                 let (u_plane, v_plane) = chroma.split_at_mut(cw * ch);
-                y_plane
-                    .par_chunks_exact_mut(dw * 2)
-                    .zip(u_plane.par_chunks_exact_mut(cw).zip(v_plane.par_chunks_exact_mut(cw)))
-                    .enumerate()
-                    .for_each_init(init, |(rgb, tmp), (pair, (yr, (ur, vr)))| {
+                y_plane.par_chunks_exact_mut(dw * 2).zip(u_plane.par_chunks_exact_mut(cw).zip(v_plane.par_chunks_exact_mut(cw))).enumerate().for_each_init(
+                    init,
+                    |(rgb, tmp), (pair, (yr, (ur, vr)))| {
                         self.luma_pair(bgra, sw, pair, yr, rgb, tmp);
                         for cx in 0..cw {
                             let (r, g, b) = avg4(rgb, cx);
                             ur[cx] = u_of(r, g, b);
                             vr[cx] = v_of(r, g, b);
                         }
-                    });
+                    },
+                );
             }
         }
     }

@@ -234,10 +234,33 @@ pub fn import_file(path: &Path) -> anyhow::Result<(SceneCollection, ImportReport
 
 /// The built-in luma wipe names (OBS's set, generated rather than shipped as images).
 pub const LUMA_WIPES: &[&str] = &[
-    "linear-h", "linear-v", "linear-topleft", "linear-topright", "barndoor-h", "barndoor-v", "barndoor-topleft",
-    "barndoor-botleft", "blinds-h", "blinds-v", "box-topleft", "box-topright", "box-botleft", "box-botright", "iris",
-    "square", "circles", "clock", "fan", "burst", "spiral", "checkerboard-small", "zigzag-h", "zigzag-v", "sinus9",
-    "cloud", "dissolve",
+    "linear-h",
+    "linear-v",
+    "linear-topleft",
+    "linear-topright",
+    "barndoor-h",
+    "barndoor-v",
+    "barndoor-topleft",
+    "barndoor-botleft",
+    "blinds-h",
+    "blinds-v",
+    "box-topleft",
+    "box-topright",
+    "box-botleft",
+    "box-botright",
+    "iris",
+    "square",
+    "circles",
+    "clock",
+    "fan",
+    "burst",
+    "spiral",
+    "checkerboard-small",
+    "zigzag-h",
+    "zigzag-v",
+    "sinus9",
+    "cloud",
+    "dissolve",
 ];
 
 fn map_transition(id: &str, s: &Value, report: &mut ImportReport) -> TransitionKind {
@@ -267,10 +290,9 @@ fn map_transition(id: &str, s: &Value, report: &mut ImportReport) -> TransitionK
             },
             invert: s["invert_matte"].as_bool().unwrap_or(false),
         },
-        "stinger_transition" => TransitionKind::Stinger {
-            path: s["path"].as_str().unwrap_or_default().into(),
-            cut_point_ms: s["transition_point"].as_u64().unwrap_or(500) as u32,
-        },
+        "stinger_transition" => {
+            TransitionKind::Stinger { path: s["path"].as_str().unwrap_or_default().into(), cut_point_ms: s["transition_point"].as_u64().unwrap_or(500) as u32 }
+        }
         "wipe_transition" => {
             let img = s["luma_image"].as_str().unwrap_or("linear-h.png");
             let stem = img.rsplit(['/', '\\']).next().unwrap_or(img).trim_end_matches(".png");
@@ -304,10 +326,8 @@ pub fn import_json(text: &str) -> anyhow::Result<(SceneCollection, ImportReport)
     let mut report = ImportReport::default();
 
     // Scenes in OBS's display order, falling back to source order.
-    let mut scene_names: Vec<String> = root["scene_order"]
-        .as_array()
-        .map(|a| a.iter().filter_map(|o| o["name"].as_str().map(String::from)).collect())
-        .unwrap_or_default();
+    let mut scene_names: Vec<String> =
+        root["scene_order"].as_array().map(|a| a.iter().filter_map(|o| o["name"].as_str().map(String::from)).collect()).unwrap_or_default();
     if scene_names.is_empty() {
         scene_names = sources.iter().filter(|s| s["id"] == "scene").filter_map(|s| s["name"].as_str().map(String::from)).collect();
     }
@@ -356,7 +376,8 @@ pub fn import_json(text: &str) -> anyhow::Result<(SceneCollection, ImportReport)
             let bounds_type = it["bounds_type"].as_u64().unwrap_or(0) as u32;
             let pending = PendingLayout {
                 align: it["align"].as_u64().unwrap_or(5) as u32,
-                bounds: (bounds_type != 0).then(|| (f(&it["bounds"], "x", 0.0), f(&it["bounds"], "y", 0.0), bounds_type, it["bounds_align"].as_u64().unwrap_or(0) as u32)),
+                bounds: (bounds_type != 0)
+                    .then(|| (f(&it["bounds"], "x", 0.0), f(&it["bounds"], "y", 0.0), bounds_type, it["bounds_align"].as_u64().unwrap_or(0) as u32)),
             };
             let mut video_filters = Vec::new();
             let mut audio_filters = Vec::new();
@@ -528,7 +549,10 @@ mod transition_import_tests {
 
     #[test]
     fn imports_luma_wipe_and_others() {
-        let k = with_transition(r#"{"name": "Wipe", "id": "wipe_transition", "settings": {"luma_image": "clock.png", "luma_softness": 0.2, "luma_invert": true}}"#, "Wipe");
+        let k = with_transition(
+            r#"{"name": "Wipe", "id": "wipe_transition", "settings": {"luma_image": "clock.png", "luma_softness": 0.2, "luma_invert": true}}"#,
+            "Wipe",
+        );
         assert_eq!(k, TransitionKind::Luma { wipe: "clock".into(), image: None, softness: 0.2, invert: true });
         let k = with_transition(r#"{"name": "S", "id": "swipe_transition", "settings": {"direction": "up"}}"#, "S");
         assert_eq!(k, TransitionKind::Swipe { direction: crate::TransitionDirection::Up });

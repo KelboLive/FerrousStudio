@@ -95,7 +95,11 @@ pub fn bench_compositor(w: u32, h: u32, gpu: bool, frames: u32) -> (String, f32)
         let live = VideoFrame::new(w, h, live);
         let layers = [
             Layer { frame: &live, transform: Transform::default(), filters: &[] },
-            Layer { frame: &cam, transform: Transform { x: w as f32 * 0.6, y: h as f32 * 0.6, scale_x: 1.1, scale_y: 1.1, ..Default::default() }, filters: &[] },
+            Layer {
+                frame: &cam,
+                transform: Transform { x: w as f32 * 0.6, y: h as f32 * 0.6, scale_x: 1.1, scale_y: 1.1, ..Default::default() },
+                filters: &[],
+            },
             Layer { frame: &overlay, transform: Transform { y: h as f32 * 0.8, opacity: 0.8, ..Default::default() }, filters: &[] },
         ];
         let t = Instant::now();
@@ -182,16 +186,14 @@ pub fn recommend(r: &BenchReport, goal: Goal, display: (u32, u32), platform_max_
         v.dedup_by_key(|e| e.name);
         v
     };
-    let base = autoconfig::recommend(&autoconfig::Inputs {
-        goal,
-        working: &working,
-        display,
-        prefer_fps: 60,
-        upload_kbps: r.upload_kbps,
-        platform_max_kbps,
-    });
+    let base = autoconfig::recommend(&autoconfig::Inputs { goal, working: &working, display, prefer_fps: 60, upload_kbps: r.upload_kbps, platform_max_kbps });
     // Keep the encoder/bitrate reasoning; resolution is decided below from measurements.
-    let mut notes: Vec<String> = base.notes.iter().filter(|n| !n.starts_with("Streaming at") && !n.starts_with("Recording at") && !n.starts_with("Frame rate lowered")).cloned().collect();
+    let mut notes: Vec<String> = base
+        .notes
+        .iter()
+        .filter(|n| !n.starts_with("Streaming at") && !n.starts_with("Recording at") && !n.starts_with("Frame rate lowered"))
+        .cloned()
+        .collect();
     let enc_name = base.encoder.encoder.clone();
     // Walk down from the autoconfig choice until the measured encoder and
     // compositor both keep up.

@@ -37,7 +37,8 @@ impl Mapping {
             // processes of any integrity level can open it.
             ConvertStringSecurityDescriptorToSecurityDescriptorW(&HSTRING::from("D:(A;;GA;;;WD)S:(ML;;NW;;;LW)"), SDDL_REVISION_1, &mut sd, None)
                 .context("security descriptor")?;
-            let sa = SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd.0, bInheritHandle: false.into() };
+            let sa =
+                SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd.0, bInheritHandle: false.into() };
             let handle = CreateFileMappingW(INVALID_HANDLE_VALUE, Some(&sa), PAGE_READWRITE, (size as u64 >> 32) as u32, size as u32, &HSTRING::from(name));
             let _ = LocalFree(Some(HLOCAL(sd.0)));
             Self::map(handle.with_context(|| format!("creating {name}"))?)

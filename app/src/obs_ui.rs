@@ -26,7 +26,9 @@ fn load_types() {
     }
     t.loading = true;
     std::thread::spawn(|| {
-        let r = ferrous_obs::list_types().map(|(inputs, _)| inputs.into_iter().filter(|i| i.video && !i.id.starts_with("audio_line")).collect()).map_err(|e| format!("{e:#}"));
+        let r = ferrous_obs::list_types()
+            .map(|(inputs, _)| inputs.into_iter().filter(|i| i.video && !i.id.starts_with("audio_line")).collect())
+            .map_err(|e| format!("{e:#}"));
         let mut t = TYPES.lock();
         t.list = Some(r);
         t.loading = false;

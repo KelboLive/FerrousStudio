@@ -126,15 +126,7 @@ pub fn chroma_key(frame: &VideoFrame, key_rgb: [u8; 3], similarity: u32, smoothn
 
 /// OBS-style colour correction. Ranges: gamma -3..3, contrast -4..4,
 /// brightness -1..1, saturation -1..5, hue -180..180°, opacity 0..1.
-pub fn color_correction(
-    frame: &VideoFrame,
-    gamma: f32,
-    contrast: f32,
-    brightness: f32,
-    saturation: f32,
-    hue_shift: f32,
-    opacity: f32,
-) -> VideoFrame {
+pub fn color_correction(frame: &VideoFrame, gamma: f32, contrast: f32, brightness: f32, saturation: f32, hue_shift: f32, opacity: f32) -> VideoFrame {
     // Tone curve as a 256-entry table: gamma, then contrast about mid-grey, then brightness.
     let g = if gamma < 0.0 { 1.0 - gamma } else { 1.0 / (1.0 + gamma) };
     let c = contrast + 1.0;
@@ -210,25 +202,52 @@ pub fn apply_lut(frame: &VideoFrame, lut: &Lut3d, amount: f32) -> VideoFrame {
 /// the CPU fallback ([`GpuFilter::apply_cpu`]), so both produce the same picture.
 #[derive(Clone)]
 pub enum GpuFilter {
-    ChromaKey { key_rgb: [u8; 3], similarity: u32, smoothness: u32, spill: u32 },
-    ColorCorrection { gamma: f32, contrast: f32, brightness: f32, saturation: f32, hue_shift: f32, opacity: f32 },
+    ChromaKey {
+        key_rgb: [u8; 3],
+        similarity: u32,
+        smoothness: u32,
+        spill: u32,
+    },
+    ColorCorrection {
+        gamma: f32,
+        contrast: f32,
+        brightness: f32,
+        saturation: f32,
+        hue_shift: f32,
+        opacity: f32,
+    },
     /// Offset in pixels (wraps).
-    Scroll { dx: f32, dy: f32 },
-    Lut { lut: std::sync::Arc<Lut3d>, amount: f32 },
-    Matte { mask: std::sync::Arc<crate::matte::Mask>, threshold: f32, softness: f32 },
+    Scroll {
+        dx: f32,
+        dy: f32,
+    },
+    Lut {
+        lut: std::sync::Arc<Lut3d>,
+        amount: f32,
+    },
+    Matte {
+        mask: std::sync::Arc<crate::matte::Mask>,
+        threshold: f32,
+        softness: f32,
+    },
 }
 
 impl PartialEq for GpuFilter {
     fn eq(&self, other: &Self) -> bool {
         use GpuFilter::*;
         match (self, other) {
-            (ChromaKey { key_rgb: a, similarity: b, smoothness: c, spill: d }, ChromaKey { key_rgb: a2, similarity: b2, smoothness: c2, spill: d2 }) => (a, b, c, d) == (a2, b2, c2, d2),
-            (ColorCorrection { gamma: a, contrast: b, brightness: c, saturation: d, hue_shift: e, opacity: f }, ColorCorrection { gamma: a2, contrast: b2, brightness: c2, saturation: d2, hue_shift: e2, opacity: f2 }) => {
-                (a, b, c, d, e, f) == (a2, b2, c2, d2, e2, f2)
+            (ChromaKey { key_rgb: a, similarity: b, smoothness: c, spill: d }, ChromaKey { key_rgb: a2, similarity: b2, smoothness: c2, spill: d2 }) => {
+                (a, b, c, d) == (a2, b2, c2, d2)
             }
+            (
+                ColorCorrection { gamma: a, contrast: b, brightness: c, saturation: d, hue_shift: e, opacity: f },
+                ColorCorrection { gamma: a2, contrast: b2, brightness: c2, saturation: d2, hue_shift: e2, opacity: f2 },
+            ) => (a, b, c, d, e, f) == (a2, b2, c2, d2, e2, f2),
             (Scroll { dx, dy }, Scroll { dx: dx2, dy: dy2 }) => (dx, dy) == (dx2, dy2),
             (Lut { lut, amount }, Lut { lut: l2, amount: a2 }) => std::sync::Arc::ptr_eq(lut, l2) && amount == a2,
-            (Matte { mask, threshold, softness }, Matte { mask: m2, threshold: t2, softness: s2 }) => mask.version == m2.version && (threshold, softness) == (t2, s2),
+            (Matte { mask, threshold, softness }, Matte { mask: m2, threshold: t2, softness: s2 }) => {
+                mask.version == m2.version && (threshold, softness) == (t2, s2)
+            }
             _ => false,
         }
     }
@@ -287,7 +306,10 @@ impl VideoFilterChain {
     pub fn apply(&mut self, frame: VideoFrame, filters: &VideoFilters) -> (VideoFrame, Option<String>) {
         // A static source through stateless filters gives the same result
         // every tick; reuse it rather than re-filtering every pixel.
-        let pure = filters.iter().filter(|f| f.enabled).all(|f| !matches!(f.filter, VideoFilter::Scroll { .. } | VideoFilter::Plugin { .. } | VideoFilter::BackgroundRemoval { .. }));
+        let pure = filters
+            .iter()
+            .filter(|f| f.enabled)
+            .all(|f| !matches!(f.filter, VideoFilter::Scroll { .. } | VideoFilter::Plugin { .. } | VideoFilter::BackgroundRemoval { .. }));
         if pure {
             if let Some((input, cfg, out, err)) = &self.memo {
                 if std::sync::Arc::ptr_eq(input, &frame.data) && cfg == filters {
@@ -381,7 +403,9 @@ impl VideoFilterChain {
                         // No mask yet (model still loading): show the picture as it is.
                         None => f,
                         Some(mask) => match &self.matte_memo {
-                            Some((input, v, t, s, out)) if std::sync::Arc::ptr_eq(input, &f.data) && *v == mask.version && t == threshold && s == softness => out.clone(),
+                            Some((input, v, t, s, out)) if std::sync::Arc::ptr_eq(input, &f.data) && *v == mask.version && t == threshold && s == softness => {
+                                out.clone()
+                            }
                             _ => {
                                 let out = crate::matte::apply_mask(&f, &mask, *threshold, *softness);
                                 self.matte_memo = Some((f.data.clone(), mask.version, *threshold, *softness, out.clone()));
@@ -390,9 +414,7 @@ impl VideoFilterChain {
                         },
                     }
                 }
-                VideoFilter::ChromaKey { key_rgb, similarity, smoothness, spill } => {
-                    chroma_key(&f, *key_rgb, *similarity, *smoothness, *spill)
-                }
+                VideoFilter::ChromaKey { key_rgb, similarity, smoothness, spill } => chroma_key(&f, *key_rgb, *similarity, *smoothness, *spill),
                 VideoFilter::ColorCorrection { gamma, contrast, brightness, saturation, hue_shift, opacity } => {
                     color_correction(&f, *gamma, *contrast, *brightness, *saturation, *hue_shift, *opacity)
                 }

@@ -20,11 +20,7 @@ where
 {
     #[inline]
     fn extract_bit(byte: u8, index: usize) -> bool {
-        let bit_index = if cfg!(target_endian = "big") {
-            7 - (index % 8)
-        } else {
-            index % 8
-        };
+        let bit_index = if cfg!(target_endian = "big") { 7 - (index % 8) } else { index % 8 };
         let mask = 1 << bit_index;
         byte & mask == mask
     }
@@ -39,18 +35,12 @@ where
     pub unsafe fn raw_get_bit(this: *const Self, index: usize) -> bool {
         debug_assert!(index / 8 < core::mem::size_of::<Storage>());
         let byte_index = index / 8;
-        let byte = unsafe {
-            *(core::ptr::addr_of!((*this).storage) as *const u8).offset(byte_index as isize)
-        };
+        let byte = unsafe { *(core::ptr::addr_of!((*this).storage) as *const u8).offset(byte_index as isize) };
         Self::extract_bit(byte, index)
     }
     #[inline]
     fn change_bit(byte: u8, index: usize, val: bool) -> u8 {
-        let bit_index = if cfg!(target_endian = "big") {
-            7 - (index % 8)
-        } else {
-            index % 8
-        };
+        let bit_index = if cfg!(target_endian = "big") { 7 - (index % 8) } else { index % 8 };
         let mask = 1 << bit_index;
         if val {
             byte | mask
@@ -69,9 +59,7 @@ where
     pub unsafe fn raw_set_bit(this: *mut Self, index: usize, val: bool) {
         debug_assert!(index / 8 < core::mem::size_of::<Storage>());
         let byte_index = index / 8;
-        let byte = unsafe {
-            (core::ptr::addr_of_mut!((*this).storage) as *mut u8).offset(byte_index as isize)
-        };
+        let byte = unsafe { (core::ptr::addr_of_mut!((*this).storage) as *mut u8).offset(byte_index as isize) };
         unsafe { *byte = Self::change_bit(*byte, index, val) };
     }
     #[inline]
@@ -109,9 +97,7 @@ where
     pub unsafe fn raw_get(this: *const Self, bit_offset: usize, bit_width: u8) -> u64 {
         debug_assert!(bit_width <= 64);
         debug_assert!(bit_offset / 8 < core::mem::size_of::<Storage>());
-        debug_assert!(
-            (bit_offset + (bit_width as usize) + 7) / 8 <= core::mem::size_of::<Storage>()
-        );
+        debug_assert!((bit_offset + (bit_width as usize) + 7) / 8 <= core::mem::size_of::<Storage>());
         if bit_width == 0 {
             return 0;
         }
@@ -160,11 +146,7 @@ where
         let bit_shift = bit_offset % 8;
         let bytes_needed = (bit_width as usize + bit_shift + 7) / 8;
         val <<= bit_shift;
-        let field_mask = if bit_width as usize + bit_shift >= 64 {
-            !0u64 << bit_shift
-        } else {
-            ((1u64 << bit_width) - 1) << bit_shift
-        };
+        let field_mask = if bit_width as usize + bit_shift >= 64 { !0u64 << bit_shift } else { ((1u64 << bit_width) - 1) << bit_shift };
         for i in 0..bytes_needed {
             let byte_val = (val >> (i * 8)) as u8;
             let byte_mask = (field_mask >> (i * 8)) as u8;
@@ -173,8 +155,7 @@ where
                 let new_byte = (byte & !byte_mask) | (byte_val & byte_mask);
                 storage[start_byte + i] = new_byte.reverse_bits();
             } else {
-                storage[start_byte + i] =
-                    (storage[start_byte + i] & !byte_mask) | (byte_val & byte_mask);
+                storage[start_byte + i] = (storage[start_byte + i] & !byte_mask) | (byte_val & byte_mask);
             }
         }
     }
@@ -182,9 +163,7 @@ where
     pub unsafe fn raw_set(this: *mut Self, bit_offset: usize, bit_width: u8, val: u64) {
         debug_assert!(bit_width <= 64);
         debug_assert!(bit_offset / 8 < core::mem::size_of::<Storage>());
-        debug_assert!(
-            (bit_offset + (bit_width as usize) + 7) / 8 <= core::mem::size_of::<Storage>()
-        );
+        debug_assert!((bit_offset + (bit_width as usize) + 7) / 8 <= core::mem::size_of::<Storage>());
         if bit_width == 0 {
             return;
         }
@@ -199,11 +178,7 @@ where
         let bit_shift = bit_offset % 8;
         let bytes_needed = (bit_width as usize + bit_shift + 7) / 8;
         val <<= bit_shift;
-        let field_mask = if bit_width as usize + bit_shift >= 64 {
-            !0u64 << bit_shift
-        } else {
-            ((1u64 << bit_width) - 1) << bit_shift
-        };
+        let field_mask = if bit_width as usize + bit_shift >= 64 { !0u64 << bit_shift } else { ((1u64 << bit_width) - 1) << bit_shift };
         let storage_ptr = unsafe { core::ptr::addr_of_mut!((*this).storage) as *mut u8 };
         for i in 0..bytes_needed {
             let byte_val = (val >> (i * 8)) as u8;
@@ -305,11 +280,8 @@ impl<const N: usize> __BindgenBitfieldUnit<[u8; N]> {
                 val = val.reverse_bits() >> (usize::BITS as usize - BIT_WIDTH as usize);
             }
             val <<= bit_shift;
-            let field_mask = if BIT_WIDTH as usize + bit_shift >= usize::BITS as usize {
-                !0usize << bit_shift
-            } else {
-                ((1usize << BIT_WIDTH) - 1) << bit_shift
-            };
+            let field_mask =
+                if BIT_WIDTH as usize + bit_shift >= usize::BITS as usize { !0usize << bit_shift } else { ((1usize << BIT_WIDTH) - 1) << bit_shift };
             let mut i = 0;
             while i < bytes_needed {
                 let byte_val = (val >> (i * 8)) as u8;
@@ -319,8 +291,7 @@ impl<const N: usize> __BindgenBitfieldUnit<[u8; N]> {
                     let new_byte = (byte & !byte_mask) | (byte_val & byte_mask);
                     self.storage[start_byte + i] = new_byte.reverse_bits();
                 } else {
-                    self.storage[start_byte + i] =
-                        (self.storage[start_byte + i] & !byte_mask) | (byte_val & byte_mask);
+                    self.storage[start_byte + i] = (self.storage[start_byte + i] & !byte_mask) | (byte_val & byte_mask);
                 }
                 i += 1;
             }
@@ -333,11 +304,7 @@ impl<const N: usize> __BindgenBitfieldUnit<[u8; N]> {
                 val = val.reverse_bits() >> (64 - BIT_WIDTH as usize);
             }
             val <<= bit_shift;
-            let field_mask = if BIT_WIDTH as usize + bit_shift >= 64 {
-                !0u64 << bit_shift
-            } else {
-                ((1u64 << BIT_WIDTH) - 1) << bit_shift
-            };
+            let field_mask = if BIT_WIDTH as usize + bit_shift >= 64 { !0u64 << bit_shift } else { ((1u64 << BIT_WIDTH) - 1) << bit_shift };
             let mut i = 0;
             while i < bytes_needed {
                 let byte_val = (val >> (i * 8)) as u8;
@@ -347,8 +314,7 @@ impl<const N: usize> __BindgenBitfieldUnit<[u8; N]> {
                     let new_byte = (byte & !byte_mask) | (byte_val & byte_mask);
                     self.storage[start_byte + i] = new_byte.reverse_bits();
                 } else {
-                    self.storage[start_byte + i] =
-                        (self.storage[start_byte + i] & !byte_mask) | (byte_val & byte_mask);
+                    self.storage[start_byte + i] = (self.storage[start_byte + i] & !byte_mask) | (byte_val & byte_mask);
                 }
                 i += 1;
             }
@@ -357,9 +323,7 @@ impl<const N: usize> __BindgenBitfieldUnit<[u8; N]> {
     #[doc = " Raw pointer get using const generics for compile-time optimization."]
     #[doc = " Uses native word size operations when the field fits in usize."]
     #[inline]
-    pub const unsafe fn raw_get_const<const BIT_OFFSET: usize, const BIT_WIDTH: u8>(
-        this: *const Self,
-    ) -> u64 {
+    pub const unsafe fn raw_get_const<const BIT_OFFSET: usize, const BIT_WIDTH: u8>(this: *const Self) -> u64 {
         debug_assert!(BIT_WIDTH <= 64);
         debug_assert!(BIT_OFFSET / 8 < N);
         debug_assert!((BIT_OFFSET + (BIT_WIDTH as usize) + 7) / 8 <= N);
@@ -425,10 +389,7 @@ impl<const N: usize> __BindgenBitfieldUnit<[u8; N]> {
     #[doc = " Raw pointer set using const generics for compile-time optimization."]
     #[doc = " Uses native word size operations when the field fits in usize."]
     #[inline]
-    pub unsafe fn raw_set_const<const BIT_OFFSET: usize, const BIT_WIDTH: u8>(
-        this: *mut Self,
-        val: u64,
-    ) {
+    pub unsafe fn raw_set_const<const BIT_OFFSET: usize, const BIT_WIDTH: u8>(this: *mut Self, val: u64) {
         debug_assert!(BIT_WIDTH <= 64);
         debug_assert!(BIT_OFFSET / 8 < N);
         debug_assert!((BIT_OFFSET + (BIT_WIDTH as usize) + 7) / 8 <= N);
@@ -448,11 +409,8 @@ impl<const N: usize> __BindgenBitfieldUnit<[u8; N]> {
                 val = val.reverse_bits() >> (usize::BITS as usize - BIT_WIDTH as usize);
             }
             val <<= bit_shift;
-            let field_mask = if BIT_WIDTH as usize + bit_shift >= usize::BITS as usize {
-                !0usize << bit_shift
-            } else {
-                ((1usize << BIT_WIDTH) - 1) << bit_shift
-            };
+            let field_mask =
+                if BIT_WIDTH as usize + bit_shift >= usize::BITS as usize { !0usize << bit_shift } else { ((1usize << BIT_WIDTH) - 1) << bit_shift };
             let mut i = 0;
             while i < bytes_needed {
                 let byte_val = (val >> (i * 8)) as u8;
@@ -476,11 +434,7 @@ impl<const N: usize> __BindgenBitfieldUnit<[u8; N]> {
                 val = val.reverse_bits() >> (64 - BIT_WIDTH as usize);
             }
             val <<= bit_shift;
-            let field_mask = if BIT_WIDTH as usize + bit_shift >= 64 {
-                !0u64 << bit_shift
-            } else {
-                ((1u64 << BIT_WIDTH) - 1) << bit_shift
-            };
+            let field_mask = if BIT_WIDTH as usize + bit_shift >= 64 { !0u64 << bit_shift } else { ((1u64 << BIT_WIDTH) - 1) << bit_shift };
             let mut i = 0;
             while i < bytes_needed {
                 let byte_val = (val >> (i * 8)) as u8;
@@ -518,10 +472,8 @@ pub type NV_ENC_INPUT_PTR = *mut ::std::os::raw::c_void;
 pub type NV_ENC_OUTPUT_PTR = *mut ::std::os::raw::c_void;
 pub type NV_ENC_REGISTERED_PTR = *mut ::std::os::raw::c_void;
 pub type NV_ENC_CUSTREAM_PTR = *mut ::std::os::raw::c_void;
-pub const _NV_ENC_PARAMS_FRAME_FIELD_MODE_NV_ENC_PARAMS_FRAME_FIELD_MODE_FRAME:
-    _NV_ENC_PARAMS_FRAME_FIELD_MODE = 1;
-pub const _NV_ENC_PARAMS_FRAME_FIELD_MODE_NV_ENC_PARAMS_FRAME_FIELD_MODE_FIELD:
-    _NV_ENC_PARAMS_FRAME_FIELD_MODE = 2;
+pub const _NV_ENC_PARAMS_FRAME_FIELD_MODE_NV_ENC_PARAMS_FRAME_FIELD_MODE_FRAME: _NV_ENC_PARAMS_FRAME_FIELD_MODE = 1;
+pub const _NV_ENC_PARAMS_FRAME_FIELD_MODE_NV_ENC_PARAMS_FRAME_FIELD_MODE_FIELD: _NV_ENC_PARAMS_FRAME_FIELD_MODE = 2;
 pub type _NV_ENC_PARAMS_FRAME_FIELD_MODE = ::std::os::raw::c_uint;
 pub use self::_NV_ENC_PARAMS_FRAME_FIELD_MODE as NV_ENC_PARAMS_FRAME_FIELD_MODE;
 pub const _NV_ENC_PARAMS_RC_MODE_NV_ENC_PARAMS_RC_CONSTQP: _NV_ENC_PARAMS_RC_MODE = 0;
@@ -535,14 +487,12 @@ pub const _NV_ENC_MULTI_PASS_NV_ENC_TWO_PASS_FULL_RESOLUTION: _NV_ENC_MULTI_PASS
 pub type _NV_ENC_MULTI_PASS = ::std::os::raw::c_uint;
 pub use self::_NV_ENC_MULTI_PASS as NV_ENC_MULTI_PASS;
 pub const _NV_ENC_STATE_RESTORE_TYPE_NV_ENC_STATE_RESTORE_FULL: _NV_ENC_STATE_RESTORE_TYPE = 1;
-pub const _NV_ENC_STATE_RESTORE_TYPE_NV_ENC_STATE_RESTORE_RATE_CONTROL: _NV_ENC_STATE_RESTORE_TYPE =
-    2;
+pub const _NV_ENC_STATE_RESTORE_TYPE_NV_ENC_STATE_RESTORE_RATE_CONTROL: _NV_ENC_STATE_RESTORE_TYPE = 2;
 pub const _NV_ENC_STATE_RESTORE_TYPE_NV_ENC_STATE_RESTORE_ENCODE: _NV_ENC_STATE_RESTORE_TYPE = 3;
 pub type _NV_ENC_STATE_RESTORE_TYPE = ::std::os::raw::c_uint;
 pub use self::_NV_ENC_STATE_RESTORE_TYPE as NV_ENC_STATE_RESTORE_TYPE;
 pub const _NV_ENC_OUTPUT_STATS_LEVEL_NV_ENC_OUTPUT_STATS_NONE: _NV_ENC_OUTPUT_STATS_LEVEL = 0;
-pub const _NV_ENC_OUTPUT_STATS_LEVEL_NV_ENC_OUTPUT_STATS_BLOCK_LEVEL: _NV_ENC_OUTPUT_STATS_LEVEL =
-    1;
+pub const _NV_ENC_OUTPUT_STATS_LEVEL_NV_ENC_OUTPUT_STATS_BLOCK_LEVEL: _NV_ENC_OUTPUT_STATS_LEVEL = 1;
 pub const _NV_ENC_OUTPUT_STATS_LEVEL_NV_ENC_OUTPUT_STATS_ROW_LEVEL: _NV_ENC_OUTPUT_STATS_LEVEL = 2;
 pub type _NV_ENC_OUTPUT_STATS_LEVEL = ::std::os::raw::c_uint;
 pub use self::_NV_ENC_OUTPUT_STATS_LEVEL as NV_ENC_OUTPUT_STATS_LEVEL;
@@ -565,16 +515,11 @@ pub const _NV_ENC_PIC_STRUCT_NV_ENC_PIC_STRUCT_FIELD_TOP_BOTTOM: _NV_ENC_PIC_STR
 pub const _NV_ENC_PIC_STRUCT_NV_ENC_PIC_STRUCT_FIELD_BOTTOM_TOP: _NV_ENC_PIC_STRUCT = 3;
 pub type _NV_ENC_PIC_STRUCT = ::std::os::raw::c_uint;
 pub use self::_NV_ENC_PIC_STRUCT as NV_ENC_PIC_STRUCT;
-pub const _NV_ENC_DISPLAY_PIC_STRUCT_NV_ENC_PIC_STRUCT_DISPLAY_FRAME: _NV_ENC_DISPLAY_PIC_STRUCT =
-    0;
-pub const _NV_ENC_DISPLAY_PIC_STRUCT_NV_ENC_PIC_STRUCT_DISPLAY_FIELD_TOP_BOTTOM:
-    _NV_ENC_DISPLAY_PIC_STRUCT = 1;
-pub const _NV_ENC_DISPLAY_PIC_STRUCT_NV_ENC_PIC_STRUCT_DISPLAY_FIELD_BOTTOM_TOP:
-    _NV_ENC_DISPLAY_PIC_STRUCT = 2;
-pub const _NV_ENC_DISPLAY_PIC_STRUCT_NV_ENC_PIC_STRUCT_DISPLAY_FRAME_DOUBLING:
-    _NV_ENC_DISPLAY_PIC_STRUCT = 3;
-pub const _NV_ENC_DISPLAY_PIC_STRUCT_NV_ENC_PIC_STRUCT_DISPLAY_FRAME_TRIPLING:
-    _NV_ENC_DISPLAY_PIC_STRUCT = 4;
+pub const _NV_ENC_DISPLAY_PIC_STRUCT_NV_ENC_PIC_STRUCT_DISPLAY_FRAME: _NV_ENC_DISPLAY_PIC_STRUCT = 0;
+pub const _NV_ENC_DISPLAY_PIC_STRUCT_NV_ENC_PIC_STRUCT_DISPLAY_FIELD_TOP_BOTTOM: _NV_ENC_DISPLAY_PIC_STRUCT = 1;
+pub const _NV_ENC_DISPLAY_PIC_STRUCT_NV_ENC_PIC_STRUCT_DISPLAY_FIELD_BOTTOM_TOP: _NV_ENC_DISPLAY_PIC_STRUCT = 2;
+pub const _NV_ENC_DISPLAY_PIC_STRUCT_NV_ENC_PIC_STRUCT_DISPLAY_FRAME_DOUBLING: _NV_ENC_DISPLAY_PIC_STRUCT = 3;
+pub const _NV_ENC_DISPLAY_PIC_STRUCT_NV_ENC_PIC_STRUCT_DISPLAY_FRAME_TRIPLING: _NV_ENC_DISPLAY_PIC_STRUCT = 4;
 pub type _NV_ENC_DISPLAY_PIC_STRUCT = ::std::os::raw::c_uint;
 pub use self::_NV_ENC_DISPLAY_PIC_STRUCT as NV_ENC_DISPLAY_PIC_STRUCT;
 pub const _NV_ENC_PIC_TYPE_NV_ENC_PIC_TYPE_P: _NV_ENC_PIC_TYPE = 0;
@@ -728,19 +673,14 @@ pub const _NV_ENC_BFRAME_REF_MODE_NV_ENC_BFRAME_REF_MODE_MIDDLE: _NV_ENC_BFRAME_
 pub const _NV_ENC_BFRAME_REF_MODE_NV_ENC_BFRAME_REF_MODE_HIERARCHICAL: _NV_ENC_BFRAME_REF_MODE = 4;
 pub type _NV_ENC_BFRAME_REF_MODE = ::std::os::raw::c_uint;
 pub use self::_NV_ENC_BFRAME_REF_MODE as NV_ENC_BFRAME_REF_MODE;
-pub const _NV_ENC_H264_ENTROPY_CODING_MODE_NV_ENC_H264_ENTROPY_CODING_MODE_AUTOSELECT:
-    _NV_ENC_H264_ENTROPY_CODING_MODE = 0;
-pub const _NV_ENC_H264_ENTROPY_CODING_MODE_NV_ENC_H264_ENTROPY_CODING_MODE_CABAC:
-    _NV_ENC_H264_ENTROPY_CODING_MODE = 1;
-pub const _NV_ENC_H264_ENTROPY_CODING_MODE_NV_ENC_H264_ENTROPY_CODING_MODE_CAVLC:
-    _NV_ENC_H264_ENTROPY_CODING_MODE = 2;
+pub const _NV_ENC_H264_ENTROPY_CODING_MODE_NV_ENC_H264_ENTROPY_CODING_MODE_AUTOSELECT: _NV_ENC_H264_ENTROPY_CODING_MODE = 0;
+pub const _NV_ENC_H264_ENTROPY_CODING_MODE_NV_ENC_H264_ENTROPY_CODING_MODE_CABAC: _NV_ENC_H264_ENTROPY_CODING_MODE = 1;
+pub const _NV_ENC_H264_ENTROPY_CODING_MODE_NV_ENC_H264_ENTROPY_CODING_MODE_CAVLC: _NV_ENC_H264_ENTROPY_CODING_MODE = 2;
 pub type _NV_ENC_H264_ENTROPY_CODING_MODE = ::std::os::raw::c_uint;
 pub use self::_NV_ENC_H264_ENTROPY_CODING_MODE as NV_ENC_H264_ENTROPY_CODING_MODE;
-pub const _NV_ENC_H264_BDIRECT_MODE_NV_ENC_H264_BDIRECT_MODE_AUTOSELECT: _NV_ENC_H264_BDIRECT_MODE =
-    0;
+pub const _NV_ENC_H264_BDIRECT_MODE_NV_ENC_H264_BDIRECT_MODE_AUTOSELECT: _NV_ENC_H264_BDIRECT_MODE = 0;
 pub const _NV_ENC_H264_BDIRECT_MODE_NV_ENC_H264_BDIRECT_MODE_DISABLE: _NV_ENC_H264_BDIRECT_MODE = 1;
-pub const _NV_ENC_H264_BDIRECT_MODE_NV_ENC_H264_BDIRECT_MODE_TEMPORAL: _NV_ENC_H264_BDIRECT_MODE =
-    2;
+pub const _NV_ENC_H264_BDIRECT_MODE_NV_ENC_H264_BDIRECT_MODE_TEMPORAL: _NV_ENC_H264_BDIRECT_MODE = 2;
 pub const _NV_ENC_H264_BDIRECT_MODE_NV_ENC_H264_BDIRECT_MODE_SPATIAL: _NV_ENC_H264_BDIRECT_MODE = 3;
 pub type _NV_ENC_H264_BDIRECT_MODE = ::std::os::raw::c_uint;
 pub use self::_NV_ENC_H264_BDIRECT_MODE as NV_ENC_H264_BDIRECT_MODE;
@@ -749,38 +689,24 @@ pub const _NV_ENC_H264_FMO_MODE_NV_ENC_H264_FMO_ENABLE: _NV_ENC_H264_FMO_MODE = 
 pub const _NV_ENC_H264_FMO_MODE_NV_ENC_H264_FMO_DISABLE: _NV_ENC_H264_FMO_MODE = 2;
 pub type _NV_ENC_H264_FMO_MODE = ::std::os::raw::c_uint;
 pub use self::_NV_ENC_H264_FMO_MODE as NV_ENC_H264_FMO_MODE;
-pub const _NV_ENC_H264_ADAPTIVE_TRANSFORM_MODE_NV_ENC_H264_ADAPTIVE_TRANSFORM_AUTOSELECT:
-    _NV_ENC_H264_ADAPTIVE_TRANSFORM_MODE = 0;
-pub const _NV_ENC_H264_ADAPTIVE_TRANSFORM_MODE_NV_ENC_H264_ADAPTIVE_TRANSFORM_DISABLE:
-    _NV_ENC_H264_ADAPTIVE_TRANSFORM_MODE = 1;
-pub const _NV_ENC_H264_ADAPTIVE_TRANSFORM_MODE_NV_ENC_H264_ADAPTIVE_TRANSFORM_ENABLE:
-    _NV_ENC_H264_ADAPTIVE_TRANSFORM_MODE = 2;
+pub const _NV_ENC_H264_ADAPTIVE_TRANSFORM_MODE_NV_ENC_H264_ADAPTIVE_TRANSFORM_AUTOSELECT: _NV_ENC_H264_ADAPTIVE_TRANSFORM_MODE = 0;
+pub const _NV_ENC_H264_ADAPTIVE_TRANSFORM_MODE_NV_ENC_H264_ADAPTIVE_TRANSFORM_DISABLE: _NV_ENC_H264_ADAPTIVE_TRANSFORM_MODE = 1;
+pub const _NV_ENC_H264_ADAPTIVE_TRANSFORM_MODE_NV_ENC_H264_ADAPTIVE_TRANSFORM_ENABLE: _NV_ENC_H264_ADAPTIVE_TRANSFORM_MODE = 2;
 pub type _NV_ENC_H264_ADAPTIVE_TRANSFORM_MODE = ::std::os::raw::c_uint;
 pub use self::_NV_ENC_H264_ADAPTIVE_TRANSFORM_MODE as NV_ENC_H264_ADAPTIVE_TRANSFORM_MODE;
-pub const _NV_ENC_STEREO_PACKING_MODE_NV_ENC_STEREO_PACKING_MODE_NONE: _NV_ENC_STEREO_PACKING_MODE =
-    0;
-pub const _NV_ENC_STEREO_PACKING_MODE_NV_ENC_STEREO_PACKING_MODE_CHECKERBOARD:
-    _NV_ENC_STEREO_PACKING_MODE = 1;
-pub const _NV_ENC_STEREO_PACKING_MODE_NV_ENC_STEREO_PACKING_MODE_COLINTERLEAVE:
-    _NV_ENC_STEREO_PACKING_MODE = 2;
-pub const _NV_ENC_STEREO_PACKING_MODE_NV_ENC_STEREO_PACKING_MODE_ROWINTERLEAVE:
-    _NV_ENC_STEREO_PACKING_MODE = 3;
-pub const _NV_ENC_STEREO_PACKING_MODE_NV_ENC_STEREO_PACKING_MODE_SIDEBYSIDE:
-    _NV_ENC_STEREO_PACKING_MODE = 4;
-pub const _NV_ENC_STEREO_PACKING_MODE_NV_ENC_STEREO_PACKING_MODE_TOPBOTTOM:
-    _NV_ENC_STEREO_PACKING_MODE = 5;
-pub const _NV_ENC_STEREO_PACKING_MODE_NV_ENC_STEREO_PACKING_MODE_FRAMESEQ:
-    _NV_ENC_STEREO_PACKING_MODE = 6;
+pub const _NV_ENC_STEREO_PACKING_MODE_NV_ENC_STEREO_PACKING_MODE_NONE: _NV_ENC_STEREO_PACKING_MODE = 0;
+pub const _NV_ENC_STEREO_PACKING_MODE_NV_ENC_STEREO_PACKING_MODE_CHECKERBOARD: _NV_ENC_STEREO_PACKING_MODE = 1;
+pub const _NV_ENC_STEREO_PACKING_MODE_NV_ENC_STEREO_PACKING_MODE_COLINTERLEAVE: _NV_ENC_STEREO_PACKING_MODE = 2;
+pub const _NV_ENC_STEREO_PACKING_MODE_NV_ENC_STEREO_PACKING_MODE_ROWINTERLEAVE: _NV_ENC_STEREO_PACKING_MODE = 3;
+pub const _NV_ENC_STEREO_PACKING_MODE_NV_ENC_STEREO_PACKING_MODE_SIDEBYSIDE: _NV_ENC_STEREO_PACKING_MODE = 4;
+pub const _NV_ENC_STEREO_PACKING_MODE_NV_ENC_STEREO_PACKING_MODE_TOPBOTTOM: _NV_ENC_STEREO_PACKING_MODE = 5;
+pub const _NV_ENC_STEREO_PACKING_MODE_NV_ENC_STEREO_PACKING_MODE_FRAMESEQ: _NV_ENC_STEREO_PACKING_MODE = 6;
 pub type _NV_ENC_STEREO_PACKING_MODE = ::std::os::raw::c_uint;
 pub use self::_NV_ENC_STEREO_PACKING_MODE as NV_ENC_STEREO_PACKING_MODE;
-pub const _NV_ENC_INPUT_RESOURCE_TYPE_NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX:
-    _NV_ENC_INPUT_RESOURCE_TYPE = 0;
-pub const _NV_ENC_INPUT_RESOURCE_TYPE_NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR:
-    _NV_ENC_INPUT_RESOURCE_TYPE = 1;
-pub const _NV_ENC_INPUT_RESOURCE_TYPE_NV_ENC_INPUT_RESOURCE_TYPE_CUDAARRAY:
-    _NV_ENC_INPUT_RESOURCE_TYPE = 2;
-pub const _NV_ENC_INPUT_RESOURCE_TYPE_NV_ENC_INPUT_RESOURCE_TYPE_OPENGL_TEX:
-    _NV_ENC_INPUT_RESOURCE_TYPE = 3;
+pub const _NV_ENC_INPUT_RESOURCE_TYPE_NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX: _NV_ENC_INPUT_RESOURCE_TYPE = 0;
+pub const _NV_ENC_INPUT_RESOURCE_TYPE_NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR: _NV_ENC_INPUT_RESOURCE_TYPE = 1;
+pub const _NV_ENC_INPUT_RESOURCE_TYPE_NV_ENC_INPUT_RESOURCE_TYPE_CUDAARRAY: _NV_ENC_INPUT_RESOURCE_TYPE = 2;
+pub const _NV_ENC_INPUT_RESOURCE_TYPE_NV_ENC_INPUT_RESOURCE_TYPE_OPENGL_TEX: _NV_ENC_INPUT_RESOURCE_TYPE = 3;
 pub type _NV_ENC_INPUT_RESOURCE_TYPE = ::std::os::raw::c_uint;
 pub use self::_NV_ENC_INPUT_RESOURCE_TYPE as NV_ENC_INPUT_RESOURCE_TYPE;
 pub const _NV_ENC_BUFFER_USAGE_NV_ENC_INPUT_IMAGE: _NV_ENC_BUFFER_USAGE = 0;
@@ -804,10 +730,8 @@ pub const _NV_ENC_NUM_REF_FRAMES_NV_ENC_NUM_REF_FRAMES_6: _NV_ENC_NUM_REF_FRAMES
 pub const _NV_ENC_NUM_REF_FRAMES_NV_ENC_NUM_REF_FRAMES_7: _NV_ENC_NUM_REF_FRAMES = 7;
 pub type _NV_ENC_NUM_REF_FRAMES = ::std::os::raw::c_uint;
 pub use self::_NV_ENC_NUM_REF_FRAMES as NV_ENC_NUM_REF_FRAMES;
-pub const _NV_ENC_TEMPORAL_FILTER_LEVEL_NV_ENC_TEMPORAL_FILTER_LEVEL_0:
-    _NV_ENC_TEMPORAL_FILTER_LEVEL = 0;
-pub const _NV_ENC_TEMPORAL_FILTER_LEVEL_NV_ENC_TEMPORAL_FILTER_LEVEL_4:
-    _NV_ENC_TEMPORAL_FILTER_LEVEL = 4;
+pub const _NV_ENC_TEMPORAL_FILTER_LEVEL_NV_ENC_TEMPORAL_FILTER_LEVEL_0: _NV_ENC_TEMPORAL_FILTER_LEVEL = 0;
+pub const _NV_ENC_TEMPORAL_FILTER_LEVEL_NV_ENC_TEMPORAL_FILTER_LEVEL_4: _NV_ENC_TEMPORAL_FILTER_LEVEL = 4;
 pub type _NV_ENC_TEMPORAL_FILTER_LEVEL = ::std::os::raw::c_uint;
 pub use self::_NV_ENC_TEMPORAL_FILTER_LEVEL as NV_ENC_TEMPORAL_FILTER_LEVEL;
 pub const _NV_ENC_CAPS_NV_ENC_CAPS_NUM_MAX_BFRAMES: _NV_ENC_CAPS = 0;
@@ -893,99 +817,58 @@ pub const _NV_ENC_VUI_VIDEO_FORMAT_NV_ENC_VUI_VIDEO_FORMAT_PAL: _NV_ENC_VUI_VIDE
 pub const _NV_ENC_VUI_VIDEO_FORMAT_NV_ENC_VUI_VIDEO_FORMAT_NTSC: _NV_ENC_VUI_VIDEO_FORMAT = 2;
 pub const _NV_ENC_VUI_VIDEO_FORMAT_NV_ENC_VUI_VIDEO_FORMAT_SECAM: _NV_ENC_VUI_VIDEO_FORMAT = 3;
 pub const _NV_ENC_VUI_VIDEO_FORMAT_NV_ENC_VUI_VIDEO_FORMAT_MAC: _NV_ENC_VUI_VIDEO_FORMAT = 4;
-pub const _NV_ENC_VUI_VIDEO_FORMAT_NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED: _NV_ENC_VUI_VIDEO_FORMAT =
-    5;
+pub const _NV_ENC_VUI_VIDEO_FORMAT_NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED: _NV_ENC_VUI_VIDEO_FORMAT = 5;
 pub type _NV_ENC_VUI_VIDEO_FORMAT = ::std::os::raw::c_uint;
 pub use self::_NV_ENC_VUI_VIDEO_FORMAT as NV_ENC_VUI_VIDEO_FORMAT;
-pub const _NV_ENC_VUI_COLOR_PRIMARIES_NV_ENC_VUI_COLOR_PRIMARIES_UNDEFINED:
-    _NV_ENC_VUI_COLOR_PRIMARIES = 0;
-pub const _NV_ENC_VUI_COLOR_PRIMARIES_NV_ENC_VUI_COLOR_PRIMARIES_BT709:
-    _NV_ENC_VUI_COLOR_PRIMARIES = 1;
-pub const _NV_ENC_VUI_COLOR_PRIMARIES_NV_ENC_VUI_COLOR_PRIMARIES_UNSPECIFIED:
-    _NV_ENC_VUI_COLOR_PRIMARIES = 2;
-pub const _NV_ENC_VUI_COLOR_PRIMARIES_NV_ENC_VUI_COLOR_PRIMARIES_RESERVED:
-    _NV_ENC_VUI_COLOR_PRIMARIES = 3;
-pub const _NV_ENC_VUI_COLOR_PRIMARIES_NV_ENC_VUI_COLOR_PRIMARIES_BT470M:
-    _NV_ENC_VUI_COLOR_PRIMARIES = 4;
-pub const _NV_ENC_VUI_COLOR_PRIMARIES_NV_ENC_VUI_COLOR_PRIMARIES_BT470BG:
-    _NV_ENC_VUI_COLOR_PRIMARIES = 5;
-pub const _NV_ENC_VUI_COLOR_PRIMARIES_NV_ENC_VUI_COLOR_PRIMARIES_SMPTE170M:
-    _NV_ENC_VUI_COLOR_PRIMARIES = 6;
-pub const _NV_ENC_VUI_COLOR_PRIMARIES_NV_ENC_VUI_COLOR_PRIMARIES_SMPTE240M:
-    _NV_ENC_VUI_COLOR_PRIMARIES = 7;
-pub const _NV_ENC_VUI_COLOR_PRIMARIES_NV_ENC_VUI_COLOR_PRIMARIES_FILM: _NV_ENC_VUI_COLOR_PRIMARIES =
-    8;
-pub const _NV_ENC_VUI_COLOR_PRIMARIES_NV_ENC_VUI_COLOR_PRIMARIES_BT2020:
-    _NV_ENC_VUI_COLOR_PRIMARIES = 9;
-pub const _NV_ENC_VUI_COLOR_PRIMARIES_NV_ENC_VUI_COLOR_PRIMARIES_SMPTE428:
-    _NV_ENC_VUI_COLOR_PRIMARIES = 10;
-pub const _NV_ENC_VUI_COLOR_PRIMARIES_NV_ENC_VUI_COLOR_PRIMARIES_SMPTE431:
-    _NV_ENC_VUI_COLOR_PRIMARIES = 11;
-pub const _NV_ENC_VUI_COLOR_PRIMARIES_NV_ENC_VUI_COLOR_PRIMARIES_SMPTE432:
-    _NV_ENC_VUI_COLOR_PRIMARIES = 12;
-pub const _NV_ENC_VUI_COLOR_PRIMARIES_NV_ENC_VUI_COLOR_PRIMARIES_JEDEC_P22:
-    _NV_ENC_VUI_COLOR_PRIMARIES = 22;
+pub const _NV_ENC_VUI_COLOR_PRIMARIES_NV_ENC_VUI_COLOR_PRIMARIES_UNDEFINED: _NV_ENC_VUI_COLOR_PRIMARIES = 0;
+pub const _NV_ENC_VUI_COLOR_PRIMARIES_NV_ENC_VUI_COLOR_PRIMARIES_BT709: _NV_ENC_VUI_COLOR_PRIMARIES = 1;
+pub const _NV_ENC_VUI_COLOR_PRIMARIES_NV_ENC_VUI_COLOR_PRIMARIES_UNSPECIFIED: _NV_ENC_VUI_COLOR_PRIMARIES = 2;
+pub const _NV_ENC_VUI_COLOR_PRIMARIES_NV_ENC_VUI_COLOR_PRIMARIES_RESERVED: _NV_ENC_VUI_COLOR_PRIMARIES = 3;
+pub const _NV_ENC_VUI_COLOR_PRIMARIES_NV_ENC_VUI_COLOR_PRIMARIES_BT470M: _NV_ENC_VUI_COLOR_PRIMARIES = 4;
+pub const _NV_ENC_VUI_COLOR_PRIMARIES_NV_ENC_VUI_COLOR_PRIMARIES_BT470BG: _NV_ENC_VUI_COLOR_PRIMARIES = 5;
+pub const _NV_ENC_VUI_COLOR_PRIMARIES_NV_ENC_VUI_COLOR_PRIMARIES_SMPTE170M: _NV_ENC_VUI_COLOR_PRIMARIES = 6;
+pub const _NV_ENC_VUI_COLOR_PRIMARIES_NV_ENC_VUI_COLOR_PRIMARIES_SMPTE240M: _NV_ENC_VUI_COLOR_PRIMARIES = 7;
+pub const _NV_ENC_VUI_COLOR_PRIMARIES_NV_ENC_VUI_COLOR_PRIMARIES_FILM: _NV_ENC_VUI_COLOR_PRIMARIES = 8;
+pub const _NV_ENC_VUI_COLOR_PRIMARIES_NV_ENC_VUI_COLOR_PRIMARIES_BT2020: _NV_ENC_VUI_COLOR_PRIMARIES = 9;
+pub const _NV_ENC_VUI_COLOR_PRIMARIES_NV_ENC_VUI_COLOR_PRIMARIES_SMPTE428: _NV_ENC_VUI_COLOR_PRIMARIES = 10;
+pub const _NV_ENC_VUI_COLOR_PRIMARIES_NV_ENC_VUI_COLOR_PRIMARIES_SMPTE431: _NV_ENC_VUI_COLOR_PRIMARIES = 11;
+pub const _NV_ENC_VUI_COLOR_PRIMARIES_NV_ENC_VUI_COLOR_PRIMARIES_SMPTE432: _NV_ENC_VUI_COLOR_PRIMARIES = 12;
+pub const _NV_ENC_VUI_COLOR_PRIMARIES_NV_ENC_VUI_COLOR_PRIMARIES_JEDEC_P22: _NV_ENC_VUI_COLOR_PRIMARIES = 22;
 pub type _NV_ENC_VUI_COLOR_PRIMARIES = ::std::os::raw::c_uint;
 pub use self::_NV_ENC_VUI_COLOR_PRIMARIES as NV_ENC_VUI_COLOR_PRIMARIES;
-pub const _NV_ENC_VUI_TRANSFER_CHARACTERISTIC_NV_ENC_VUI_TRANSFER_CHARACTERISTIC_UNDEFINED:
-    _NV_ENC_VUI_TRANSFER_CHARACTERISTIC = 0;
-pub const _NV_ENC_VUI_TRANSFER_CHARACTERISTIC_NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709:
-    _NV_ENC_VUI_TRANSFER_CHARACTERISTIC = 1;
-pub const _NV_ENC_VUI_TRANSFER_CHARACTERISTIC_NV_ENC_VUI_TRANSFER_CHARACTERISTIC_UNSPECIFIED:
-    _NV_ENC_VUI_TRANSFER_CHARACTERISTIC = 2;
-pub const _NV_ENC_VUI_TRANSFER_CHARACTERISTIC_NV_ENC_VUI_TRANSFER_CHARACTERISTIC_RESERVED:
-    _NV_ENC_VUI_TRANSFER_CHARACTERISTIC = 3;
-pub const _NV_ENC_VUI_TRANSFER_CHARACTERISTIC_NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT470M:
-    _NV_ENC_VUI_TRANSFER_CHARACTERISTIC = 4;
-pub const _NV_ENC_VUI_TRANSFER_CHARACTERISTIC_NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT470BG:
-    _NV_ENC_VUI_TRANSFER_CHARACTERISTIC = 5;
-pub const _NV_ENC_VUI_TRANSFER_CHARACTERISTIC_NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SMPTE170M:
-    _NV_ENC_VUI_TRANSFER_CHARACTERISTIC = 6;
-pub const _NV_ENC_VUI_TRANSFER_CHARACTERISTIC_NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SMPTE240M:
-    _NV_ENC_VUI_TRANSFER_CHARACTERISTIC = 7;
-pub const _NV_ENC_VUI_TRANSFER_CHARACTERISTIC_NV_ENC_VUI_TRANSFER_CHARACTERISTIC_LINEAR:
-    _NV_ENC_VUI_TRANSFER_CHARACTERISTIC = 8;
-pub const _NV_ENC_VUI_TRANSFER_CHARACTERISTIC_NV_ENC_VUI_TRANSFER_CHARACTERISTIC_LOG:
-    _NV_ENC_VUI_TRANSFER_CHARACTERISTIC = 9;
-pub const _NV_ENC_VUI_TRANSFER_CHARACTERISTIC_NV_ENC_VUI_TRANSFER_CHARACTERISTIC_LOG_SQRT:
-    _NV_ENC_VUI_TRANSFER_CHARACTERISTIC = 10;
-pub const _NV_ENC_VUI_TRANSFER_CHARACTERISTIC_NV_ENC_VUI_TRANSFER_CHARACTERISTIC_IEC61966_2_4:
-    _NV_ENC_VUI_TRANSFER_CHARACTERISTIC = 11;
-pub const _NV_ENC_VUI_TRANSFER_CHARACTERISTIC_NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT1361_ECG:
-    _NV_ENC_VUI_TRANSFER_CHARACTERISTIC = 12;
-pub const _NV_ENC_VUI_TRANSFER_CHARACTERISTIC_NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SRGB:
-    _NV_ENC_VUI_TRANSFER_CHARACTERISTIC = 13;
-pub const _NV_ENC_VUI_TRANSFER_CHARACTERISTIC_NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT2020_10:
-    _NV_ENC_VUI_TRANSFER_CHARACTERISTIC = 14;
-pub const _NV_ENC_VUI_TRANSFER_CHARACTERISTIC_NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT2020_12:
-    _NV_ENC_VUI_TRANSFER_CHARACTERISTIC = 15;
-pub const _NV_ENC_VUI_TRANSFER_CHARACTERISTIC_NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SMPTE2084:
-    _NV_ENC_VUI_TRANSFER_CHARACTERISTIC = 16;
-pub const _NV_ENC_VUI_TRANSFER_CHARACTERISTIC_NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SMPTE428:
-    _NV_ENC_VUI_TRANSFER_CHARACTERISTIC = 17;
-pub const _NV_ENC_VUI_TRANSFER_CHARACTERISTIC_NV_ENC_VUI_TRANSFER_CHARACTERISTIC_ARIB_STD_B67:
-    _NV_ENC_VUI_TRANSFER_CHARACTERISTIC = 18;
+pub const _NV_ENC_VUI_TRANSFER_CHARACTERISTIC_NV_ENC_VUI_TRANSFER_CHARACTERISTIC_UNDEFINED: _NV_ENC_VUI_TRANSFER_CHARACTERISTIC = 0;
+pub const _NV_ENC_VUI_TRANSFER_CHARACTERISTIC_NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709: _NV_ENC_VUI_TRANSFER_CHARACTERISTIC = 1;
+pub const _NV_ENC_VUI_TRANSFER_CHARACTERISTIC_NV_ENC_VUI_TRANSFER_CHARACTERISTIC_UNSPECIFIED: _NV_ENC_VUI_TRANSFER_CHARACTERISTIC = 2;
+pub const _NV_ENC_VUI_TRANSFER_CHARACTERISTIC_NV_ENC_VUI_TRANSFER_CHARACTERISTIC_RESERVED: _NV_ENC_VUI_TRANSFER_CHARACTERISTIC = 3;
+pub const _NV_ENC_VUI_TRANSFER_CHARACTERISTIC_NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT470M: _NV_ENC_VUI_TRANSFER_CHARACTERISTIC = 4;
+pub const _NV_ENC_VUI_TRANSFER_CHARACTERISTIC_NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT470BG: _NV_ENC_VUI_TRANSFER_CHARACTERISTIC = 5;
+pub const _NV_ENC_VUI_TRANSFER_CHARACTERISTIC_NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SMPTE170M: _NV_ENC_VUI_TRANSFER_CHARACTERISTIC = 6;
+pub const _NV_ENC_VUI_TRANSFER_CHARACTERISTIC_NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SMPTE240M: _NV_ENC_VUI_TRANSFER_CHARACTERISTIC = 7;
+pub const _NV_ENC_VUI_TRANSFER_CHARACTERISTIC_NV_ENC_VUI_TRANSFER_CHARACTERISTIC_LINEAR: _NV_ENC_VUI_TRANSFER_CHARACTERISTIC = 8;
+pub const _NV_ENC_VUI_TRANSFER_CHARACTERISTIC_NV_ENC_VUI_TRANSFER_CHARACTERISTIC_LOG: _NV_ENC_VUI_TRANSFER_CHARACTERISTIC = 9;
+pub const _NV_ENC_VUI_TRANSFER_CHARACTERISTIC_NV_ENC_VUI_TRANSFER_CHARACTERISTIC_LOG_SQRT: _NV_ENC_VUI_TRANSFER_CHARACTERISTIC = 10;
+pub const _NV_ENC_VUI_TRANSFER_CHARACTERISTIC_NV_ENC_VUI_TRANSFER_CHARACTERISTIC_IEC61966_2_4: _NV_ENC_VUI_TRANSFER_CHARACTERISTIC = 11;
+pub const _NV_ENC_VUI_TRANSFER_CHARACTERISTIC_NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT1361_ECG: _NV_ENC_VUI_TRANSFER_CHARACTERISTIC = 12;
+pub const _NV_ENC_VUI_TRANSFER_CHARACTERISTIC_NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SRGB: _NV_ENC_VUI_TRANSFER_CHARACTERISTIC = 13;
+pub const _NV_ENC_VUI_TRANSFER_CHARACTERISTIC_NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT2020_10: _NV_ENC_VUI_TRANSFER_CHARACTERISTIC = 14;
+pub const _NV_ENC_VUI_TRANSFER_CHARACTERISTIC_NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT2020_12: _NV_ENC_VUI_TRANSFER_CHARACTERISTIC = 15;
+pub const _NV_ENC_VUI_TRANSFER_CHARACTERISTIC_NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SMPTE2084: _NV_ENC_VUI_TRANSFER_CHARACTERISTIC = 16;
+pub const _NV_ENC_VUI_TRANSFER_CHARACTERISTIC_NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SMPTE428: _NV_ENC_VUI_TRANSFER_CHARACTERISTIC = 17;
+pub const _NV_ENC_VUI_TRANSFER_CHARACTERISTIC_NV_ENC_VUI_TRANSFER_CHARACTERISTIC_ARIB_STD_B67: _NV_ENC_VUI_TRANSFER_CHARACTERISTIC = 18;
 pub type _NV_ENC_VUI_TRANSFER_CHARACTERISTIC = ::std::os::raw::c_uint;
 pub use self::_NV_ENC_VUI_TRANSFER_CHARACTERISTIC as NV_ENC_VUI_TRANSFER_CHARACTERISTIC;
 pub const _NV_ENC_VUI_MATRIX_COEFFS_NV_ENC_VUI_MATRIX_COEFFS_RGB: _NV_ENC_VUI_MATRIX_COEFFS = 0;
 pub const _NV_ENC_VUI_MATRIX_COEFFS_NV_ENC_VUI_MATRIX_COEFFS_BT709: _NV_ENC_VUI_MATRIX_COEFFS = 1;
-pub const _NV_ENC_VUI_MATRIX_COEFFS_NV_ENC_VUI_MATRIX_COEFFS_UNSPECIFIED:
-    _NV_ENC_VUI_MATRIX_COEFFS = 2;
-pub const _NV_ENC_VUI_MATRIX_COEFFS_NV_ENC_VUI_MATRIX_COEFFS_RESERVED: _NV_ENC_VUI_MATRIX_COEFFS =
-    3;
+pub const _NV_ENC_VUI_MATRIX_COEFFS_NV_ENC_VUI_MATRIX_COEFFS_UNSPECIFIED: _NV_ENC_VUI_MATRIX_COEFFS = 2;
+pub const _NV_ENC_VUI_MATRIX_COEFFS_NV_ENC_VUI_MATRIX_COEFFS_RESERVED: _NV_ENC_VUI_MATRIX_COEFFS = 3;
 pub const _NV_ENC_VUI_MATRIX_COEFFS_NV_ENC_VUI_MATRIX_COEFFS_FCC: _NV_ENC_VUI_MATRIX_COEFFS = 4;
 pub const _NV_ENC_VUI_MATRIX_COEFFS_NV_ENC_VUI_MATRIX_COEFFS_BT470BG: _NV_ENC_VUI_MATRIX_COEFFS = 5;
-pub const _NV_ENC_VUI_MATRIX_COEFFS_NV_ENC_VUI_MATRIX_COEFFS_SMPTE170M: _NV_ENC_VUI_MATRIX_COEFFS =
-    6;
-pub const _NV_ENC_VUI_MATRIX_COEFFS_NV_ENC_VUI_MATRIX_COEFFS_SMPTE240M: _NV_ENC_VUI_MATRIX_COEFFS =
-    7;
+pub const _NV_ENC_VUI_MATRIX_COEFFS_NV_ENC_VUI_MATRIX_COEFFS_SMPTE170M: _NV_ENC_VUI_MATRIX_COEFFS = 6;
+pub const _NV_ENC_VUI_MATRIX_COEFFS_NV_ENC_VUI_MATRIX_COEFFS_SMPTE240M: _NV_ENC_VUI_MATRIX_COEFFS = 7;
 pub const _NV_ENC_VUI_MATRIX_COEFFS_NV_ENC_VUI_MATRIX_COEFFS_YCGCO: _NV_ENC_VUI_MATRIX_COEFFS = 8;
-pub const _NV_ENC_VUI_MATRIX_COEFFS_NV_ENC_VUI_MATRIX_COEFFS_BT2020_NCL: _NV_ENC_VUI_MATRIX_COEFFS =
-    9;
-pub const _NV_ENC_VUI_MATRIX_COEFFS_NV_ENC_VUI_MATRIX_COEFFS_BT2020_CL: _NV_ENC_VUI_MATRIX_COEFFS =
-    10;
-pub const _NV_ENC_VUI_MATRIX_COEFFS_NV_ENC_VUI_MATRIX_COEFFS_SMPTE2085: _NV_ENC_VUI_MATRIX_COEFFS =
-    11;
+pub const _NV_ENC_VUI_MATRIX_COEFFS_NV_ENC_VUI_MATRIX_COEFFS_BT2020_NCL: _NV_ENC_VUI_MATRIX_COEFFS = 9;
+pub const _NV_ENC_VUI_MATRIX_COEFFS_NV_ENC_VUI_MATRIX_COEFFS_BT2020_CL: _NV_ENC_VUI_MATRIX_COEFFS = 10;
+pub const _NV_ENC_VUI_MATRIX_COEFFS_NV_ENC_VUI_MATRIX_COEFFS_SMPTE2085: _NV_ENC_VUI_MATRIX_COEFFS = 11;
 pub type _NV_ENC_VUI_MATRIX_COEFFS = ::std::os::raw::c_uint;
 pub use self::_NV_ENC_VUI_MATRIX_COEFFS as NV_ENC_VUI_MATRIX_COEFFS;
 pub const _NV_ENC_LOOKAHEAD_LEVEL_NV_ENC_LOOKAHEAD_LEVEL_0: _NV_ENC_LOOKAHEAD_LEVEL = 0;
@@ -1188,23 +1071,14 @@ impl _NV_ENC_RC_PARAMS {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn enableMinQP_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<0usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<0usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_enableMinQP_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<0usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<0usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -1223,23 +1097,14 @@ impl _NV_ENC_RC_PARAMS {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn enableMaxQP_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<1usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<1usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_enableMaxQP_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<1usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<1usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -1258,23 +1123,14 @@ impl _NV_ENC_RC_PARAMS {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn enableInitialRCQP_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<2usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<2usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_enableInitialRCQP_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<2usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<2usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -1293,23 +1149,14 @@ impl _NV_ENC_RC_PARAMS {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn enableAQ_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<3usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<3usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_enableAQ_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<3usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<3usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -1328,23 +1175,14 @@ impl _NV_ENC_RC_PARAMS {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn reservedBitField1_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<4usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<4usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_reservedBitField1_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<4usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<4usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -1363,23 +1201,14 @@ impl _NV_ENC_RC_PARAMS {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn enableLookahead_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<5usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<5usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_enableLookahead_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<5usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<5usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -1398,23 +1227,14 @@ impl _NV_ENC_RC_PARAMS {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn disableIadapt_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<6usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<6usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_disableIadapt_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<6usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<6usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -1433,23 +1253,14 @@ impl _NV_ENC_RC_PARAMS {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn disableBadapt_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<7usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<7usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_disableBadapt_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<7usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<7usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -1468,23 +1279,14 @@ impl _NV_ENC_RC_PARAMS {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn enableTemporalAQ_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<8usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<8usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_enableTemporalAQ_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<8usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<8usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -1503,23 +1305,14 @@ impl _NV_ENC_RC_PARAMS {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn zeroReorderDelay_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<9usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<9usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_zeroReorderDelay_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<9usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<9usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -1538,23 +1331,14 @@ impl _NV_ENC_RC_PARAMS {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn enableNonRefP_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<10usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<10usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_enableNonRefP_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<10usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<10usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -1573,23 +1357,14 @@ impl _NV_ENC_RC_PARAMS {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn strictGOPTarget_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<11usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<11usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_strictGOPTarget_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<11usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<11usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -1608,23 +1383,14 @@ impl _NV_ENC_RC_PARAMS {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn aqStrength_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<12usize, 4u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<12usize, 4u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_aqStrength_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<12usize, 4u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<12usize, 4u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -1643,23 +1409,14 @@ impl _NV_ENC_RC_PARAMS {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn enableExtLookahead_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<16usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<16usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_enableExtLookahead_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<16usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<16usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -1679,11 +1436,7 @@ impl _NV_ENC_RC_PARAMS {
     #[allow(unnecessary_transmutes)]
     pub unsafe fn reservedBitFields_raw(this: *const Self) -> u32 {
         unsafe {
-            ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<
-                17usize,
-                15u8,
-            >(::std::ptr::addr_of!((*this)._bitfield_1))
-                as u32)
+            ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<17usize, 15u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32)
         }
     }
     #[inline]
@@ -1691,10 +1444,7 @@ impl _NV_ENC_RC_PARAMS {
     pub unsafe fn set_reservedBitFields_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<17usize, 15u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<17usize, 15u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -1804,23 +1554,14 @@ impl _NV_ENC_CLOCK_TIMESTAMP_SET {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn countingTypeLSB_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<0usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<0usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_countingTypeLSB_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<0usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<0usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -1839,23 +1580,14 @@ impl _NV_ENC_CLOCK_TIMESTAMP_SET {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn discontinuityFlag_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<1usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<1usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_discontinuityFlag_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<1usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<1usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -1874,23 +1606,14 @@ impl _NV_ENC_CLOCK_TIMESTAMP_SET {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn cntDroppedFrames_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<2usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<2usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_cntDroppedFrames_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<2usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<2usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -1909,23 +1632,14 @@ impl _NV_ENC_CLOCK_TIMESTAMP_SET {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn nFrames_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<3usize, 8u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<3usize, 8u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_nFrames_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<3usize, 8u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<3usize, 8u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -1944,23 +1658,14 @@ impl _NV_ENC_CLOCK_TIMESTAMP_SET {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn secondsValue_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<11usize, 6u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<11usize, 6u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_secondsValue_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<11usize, 6u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<11usize, 6u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -1979,23 +1684,14 @@ impl _NV_ENC_CLOCK_TIMESTAMP_SET {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn minutesValue_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<17usize, 6u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<17usize, 6u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_minutesValue_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<17usize, 6u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<17usize, 6u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -2014,23 +1710,14 @@ impl _NV_ENC_CLOCK_TIMESTAMP_SET {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn hoursValue_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<23usize, 5u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<23usize, 5u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_hoursValue_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<23usize, 5u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<23usize, 5u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -2049,23 +1736,14 @@ impl _NV_ENC_CLOCK_TIMESTAMP_SET {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn countingTypeMSB_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<28usize, 4u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<28usize, 4u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_countingTypeMSB_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<28usize, 4u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<28usize, 4u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -2159,23 +1837,14 @@ impl _HEVC_3D_REFERENCE_DISPLAY_INFO {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn refViewingDistanceFlag_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<0usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<0usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_refViewingDistanceFlag_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<0usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<0usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -2194,26 +1863,14 @@ impl _HEVC_3D_REFERENCE_DISPLAY_INFO {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn threeDimensionalReferenceDisplaysExtensionFlag_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<1usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<1usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
-    pub unsafe fn set_threeDimensionalReferenceDisplaysExtensionFlag_raw(
-        this: *mut Self,
-        val: u32,
-    ) {
+    pub unsafe fn set_threeDimensionalReferenceDisplaysExtensionFlag_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<1usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<1usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -2232,23 +1889,14 @@ impl _HEVC_3D_REFERENCE_DISPLAY_INFO {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn reserved_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<2usize, 30u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<2usize, 30u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_reserved_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<2usize, 30u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<2usize, 30u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -2260,13 +1908,11 @@ impl _HEVC_3D_REFERENCE_DISPLAY_INFO {
     ) -> __BindgenBitfieldUnit<[u8; 4usize]> {
         let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 4usize]> = Default::default();
         __bindgen_bitfield_unit.set_const::<0usize, 1u8>({
-            let refViewingDistanceFlag: u32 =
-                unsafe { ::std::mem::transmute(refViewingDistanceFlag) };
+            let refViewingDistanceFlag: u32 = unsafe { ::std::mem::transmute(refViewingDistanceFlag) };
             refViewingDistanceFlag as u64
         });
         __bindgen_bitfield_unit.set_const::<1usize, 1u8>({
-            let threeDimensionalReferenceDisplaysExtensionFlag: u32 =
-                unsafe { ::std::mem::transmute(threeDimensionalReferenceDisplaysExtensionFlag) };
+            let threeDimensionalReferenceDisplaysExtensionFlag: u32 = unsafe { ::std::mem::transmute(threeDimensionalReferenceDisplaysExtensionFlag) };
             threeDimensionalReferenceDisplaysExtensionFlag as u64
         });
         __bindgen_bitfield_unit.set_const::<2usize, 30u8>({
@@ -2348,23 +1994,14 @@ impl _NVENC_EXTERNAL_ME_HINT_COUNTS_PER_BLOCKTYPE {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn numCandsPerBlk16x16_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<0usize, 4u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<0usize, 4u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_numCandsPerBlk16x16_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<0usize, 4u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<0usize, 4u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -2383,23 +2020,14 @@ impl _NVENC_EXTERNAL_ME_HINT_COUNTS_PER_BLOCKTYPE {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn numCandsPerBlk16x8_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<4usize, 4u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<4usize, 4u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_numCandsPerBlk16x8_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<4usize, 4u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<4usize, 4u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -2418,23 +2046,14 @@ impl _NVENC_EXTERNAL_ME_HINT_COUNTS_PER_BLOCKTYPE {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn numCandsPerBlk8x16_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<8usize, 4u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<8usize, 4u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_numCandsPerBlk8x16_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<8usize, 4u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<8usize, 4u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -2453,23 +2072,14 @@ impl _NVENC_EXTERNAL_ME_HINT_COUNTS_PER_BLOCKTYPE {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn numCandsPerBlk8x8_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<12usize, 4u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<12usize, 4u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_numCandsPerBlk8x8_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<12usize, 4u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<12usize, 4u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -2488,23 +2098,14 @@ impl _NVENC_EXTERNAL_ME_HINT_COUNTS_PER_BLOCKTYPE {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn numCandsPerSb_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<16usize, 8u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<16usize, 8u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_numCandsPerSb_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<16usize, 8u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<16usize, 8u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -2523,23 +2124,14 @@ impl _NVENC_EXTERNAL_ME_HINT_COUNTS_PER_BLOCKTYPE {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn reserved_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<24usize, 8u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<24usize, 8u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_reserved_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<24usize, 8u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<24usize, 8u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -2604,23 +2196,14 @@ impl _NVENC_EXTERNAL_ME_HINT {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn mvx_raw(this: *const Self) -> i32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<0usize, 12u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<0usize, 12u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_mvx_raw(this: *mut Self, val: i32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<0usize, 12u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<0usize, 12u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -2640,11 +2223,7 @@ impl _NVENC_EXTERNAL_ME_HINT {
     #[allow(unnecessary_transmutes)]
     pub unsafe fn mvy_raw(this: *const Self) -> i32 {
         unsafe {
-            ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<
-                12usize,
-                10u8,
-            >(::std::ptr::addr_of!((*this)._bitfield_1))
-                as u32)
+            ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<12usize, 10u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32)
         }
     }
     #[inline]
@@ -2652,10 +2231,7 @@ impl _NVENC_EXTERNAL_ME_HINT {
     pub unsafe fn set_mvy_raw(this: *mut Self, val: i32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<12usize, 10u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<12usize, 10u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -2674,23 +2250,14 @@ impl _NVENC_EXTERNAL_ME_HINT {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn refidx_raw(this: *const Self) -> i32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<22usize, 5u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<22usize, 5u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_refidx_raw(this: *mut Self, val: i32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<22usize, 5u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<22usize, 5u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -2709,23 +2276,14 @@ impl _NVENC_EXTERNAL_ME_HINT {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn dir_raw(this: *const Self) -> i32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<27usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<27usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_dir_raw(this: *mut Self, val: i32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<27usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<27usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -2744,23 +2302,14 @@ impl _NVENC_EXTERNAL_ME_HINT {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn partType_raw(this: *const Self) -> i32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<28usize, 2u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<28usize, 2u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_partType_raw(this: *mut Self, val: i32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<28usize, 2u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<28usize, 2u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -2779,23 +2328,14 @@ impl _NVENC_EXTERNAL_ME_HINT {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn lastofPart_raw(this: *const Self) -> i32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<30usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<30usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_lastofPart_raw(this: *mut Self, val: i32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<30usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<30usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -2814,36 +2354,19 @@ impl _NVENC_EXTERNAL_ME_HINT {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn lastOfMB_raw(this: *const Self) -> i32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<31usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<31usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_lastOfMB_raw(this: *mut Self, val: i32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<31usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<31usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
-    pub fn new_bitfield_1(
-        mvx: i32,
-        mvy: i32,
-        refidx: i32,
-        dir: i32,
-        partType: i32,
-        lastofPart: i32,
-        lastOfMB: i32,
-    ) -> __BindgenBitfieldUnit<[u8; 4usize]> {
+    pub fn new_bitfield_1(mvx: i32, mvy: i32, refidx: i32, dir: i32, partType: i32, lastofPart: i32, lastOfMB: i32) -> __BindgenBitfieldUnit<[u8; 4usize]> {
         let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 4usize]> = Default::default();
         __bindgen_bitfield_unit.set_const::<0usize, 12u8>({
             let mvx: u32 = unsafe { ::std::mem::transmute(mvx) };
@@ -2900,23 +2423,14 @@ impl _NVENC_EXTERNAL_ME_SB_HINT {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn refidx_raw(this: *const Self) -> i16 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 6usize]>>::raw_get_const::<0usize, 5u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u16,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 6usize]>>::raw_get_const::<0usize, 5u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u16) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_refidx_raw(this: *mut Self, val: i16) {
         unsafe {
             let val: u16 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 6usize]>>::raw_set_const::<0usize, 5u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 6usize]>>::raw_set_const::<0usize, 5u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -2935,23 +2449,14 @@ impl _NVENC_EXTERNAL_ME_SB_HINT {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn direction_raw(this: *const Self) -> i16 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 6usize]>>::raw_get_const::<5usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u16,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 6usize]>>::raw_get_const::<5usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u16) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_direction_raw(this: *mut Self, val: i16) {
         unsafe {
             let val: u16 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 6usize]>>::raw_set_const::<5usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 6usize]>>::raw_set_const::<5usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -2970,23 +2475,14 @@ impl _NVENC_EXTERNAL_ME_SB_HINT {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn bi_raw(this: *const Self) -> i16 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 6usize]>>::raw_get_const::<6usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u16,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 6usize]>>::raw_get_const::<6usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u16) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_bi_raw(this: *mut Self, val: i16) {
         unsafe {
             let val: u16 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 6usize]>>::raw_set_const::<6usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 6usize]>>::raw_set_const::<6usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -3005,23 +2501,14 @@ impl _NVENC_EXTERNAL_ME_SB_HINT {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn partition_type_raw(this: *const Self) -> i16 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 6usize]>>::raw_get_const::<7usize, 3u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u16,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 6usize]>>::raw_get_const::<7usize, 3u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u16) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_partition_type_raw(this: *mut Self, val: i16) {
         unsafe {
             let val: u16 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 6usize]>>::raw_set_const::<7usize, 3u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 6usize]>>::raw_set_const::<7usize, 3u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -3040,23 +2527,14 @@ impl _NVENC_EXTERNAL_ME_SB_HINT {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn x8_raw(this: *const Self) -> i16 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 6usize]>>::raw_get_const::<10usize, 3u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u16,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 6usize]>>::raw_get_const::<10usize, 3u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u16) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_x8_raw(this: *mut Self, val: i16) {
         unsafe {
             let val: u16 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 6usize]>>::raw_set_const::<10usize, 3u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 6usize]>>::raw_set_const::<10usize, 3u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -3075,23 +2553,14 @@ impl _NVENC_EXTERNAL_ME_SB_HINT {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn last_of_cu_raw(this: *const Self) -> i16 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 6usize]>>::raw_get_const::<13usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u16,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 6usize]>>::raw_get_const::<13usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u16) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_last_of_cu_raw(this: *mut Self, val: i16) {
         unsafe {
             let val: u16 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 6usize]>>::raw_set_const::<13usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 6usize]>>::raw_set_const::<13usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -3110,23 +2579,14 @@ impl _NVENC_EXTERNAL_ME_SB_HINT {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn last_of_sb_raw(this: *const Self) -> i16 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 6usize]>>::raw_get_const::<14usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u16,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 6usize]>>::raw_get_const::<14usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u16) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_last_of_sb_raw(this: *mut Self, val: i16) {
         unsafe {
             let val: u16 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 6usize]>>::raw_set_const::<14usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 6usize]>>::raw_set_const::<14usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -3145,23 +2605,14 @@ impl _NVENC_EXTERNAL_ME_SB_HINT {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn reserved0_raw(this: *const Self) -> i16 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 6usize]>>::raw_get_const::<15usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u16,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 6usize]>>::raw_get_const::<15usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u16) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_reserved0_raw(this: *mut Self, val: i16) {
         unsafe {
             let val: u16 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 6usize]>>::raw_set_const::<15usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 6usize]>>::raw_set_const::<15usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -3181,11 +2632,7 @@ impl _NVENC_EXTERNAL_ME_SB_HINT {
     #[allow(unnecessary_transmutes)]
     pub unsafe fn mvx_raw(this: *const Self) -> i16 {
         unsafe {
-            ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 6usize]>>::raw_get_const::<
-                16usize,
-                14u8,
-            >(::std::ptr::addr_of!((*this)._bitfield_1))
-                as u16)
+            ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 6usize]>>::raw_get_const::<16usize, 14u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u16)
         }
     }
     #[inline]
@@ -3193,10 +2640,7 @@ impl _NVENC_EXTERNAL_ME_SB_HINT {
     pub unsafe fn set_mvx_raw(this: *mut Self, val: i16) {
         unsafe {
             let val: u16 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 6usize]>>::raw_set_const::<16usize, 14u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 6usize]>>::raw_set_const::<16usize, 14u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -3215,23 +2659,14 @@ impl _NVENC_EXTERNAL_ME_SB_HINT {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn cu_size_raw(this: *const Self) -> i16 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 6usize]>>::raw_get_const::<30usize, 2u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u16,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 6usize]>>::raw_get_const::<30usize, 2u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u16) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_cu_size_raw(this: *mut Self, val: i16) {
         unsafe {
             let val: u16 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 6usize]>>::raw_set_const::<30usize, 2u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 6usize]>>::raw_set_const::<30usize, 2u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -3251,11 +2686,7 @@ impl _NVENC_EXTERNAL_ME_SB_HINT {
     #[allow(unnecessary_transmutes)]
     pub unsafe fn mvy_raw(this: *const Self) -> i16 {
         unsafe {
-            ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 6usize]>>::raw_get_const::<
-                32usize,
-                12u8,
-            >(::std::ptr::addr_of!((*this)._bitfield_1))
-                as u16)
+            ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 6usize]>>::raw_get_const::<32usize, 12u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u16)
         }
     }
     #[inline]
@@ -3263,10 +2694,7 @@ impl _NVENC_EXTERNAL_ME_SB_HINT {
     pub unsafe fn set_mvy_raw(this: *mut Self, val: i16) {
         unsafe {
             let val: u16 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 6usize]>>::raw_set_const::<32usize, 12u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 6usize]>>::raw_set_const::<32usize, 12u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -3285,23 +2713,14 @@ impl _NVENC_EXTERNAL_ME_SB_HINT {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn y8_raw(this: *const Self) -> i16 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 6usize]>>::raw_get_const::<44usize, 3u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u16,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 6usize]>>::raw_get_const::<44usize, 3u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u16) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_y8_raw(this: *mut Self, val: i16) {
         unsafe {
             let val: u16 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 6usize]>>::raw_set_const::<44usize, 3u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 6usize]>>::raw_set_const::<44usize, 3u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -3320,23 +2739,14 @@ impl _NVENC_EXTERNAL_ME_SB_HINT {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn reserved1_raw(this: *const Self) -> i16 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 6usize]>>::raw_get_const::<47usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u16,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 6usize]>>::raw_get_const::<47usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u16) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_reserved1_raw(this: *mut Self, val: i16) {
         unsafe {
             let val: u16 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 6usize]>>::raw_set_const::<47usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 6usize]>>::raw_set_const::<47usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -3465,23 +2875,14 @@ impl _NV_ENC_CONFIG_H264 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn enableTemporalSVC_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<0usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<0usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_enableTemporalSVC_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<0usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<0usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -3500,23 +2901,14 @@ impl _NV_ENC_CONFIG_H264 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn enableStereoMVC_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<1usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<1usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_enableStereoMVC_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<1usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<1usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -3535,23 +2927,14 @@ impl _NV_ENC_CONFIG_H264 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn hierarchicalPFrames_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<2usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<2usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_hierarchicalPFrames_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<2usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<2usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -3570,23 +2953,14 @@ impl _NV_ENC_CONFIG_H264 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn hierarchicalBFrames_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<3usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<3usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_hierarchicalBFrames_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<3usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<3usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -3605,23 +2979,14 @@ impl _NV_ENC_CONFIG_H264 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn outputBufferingPeriodSEI_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<4usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<4usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_outputBufferingPeriodSEI_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<4usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<4usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -3640,23 +3005,14 @@ impl _NV_ENC_CONFIG_H264 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn outputPictureTimingSEI_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<5usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<5usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_outputPictureTimingSEI_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<5usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<5usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -3675,23 +3031,14 @@ impl _NV_ENC_CONFIG_H264 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn outputAUD_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<6usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<6usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_outputAUD_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<6usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<6usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -3710,23 +3057,14 @@ impl _NV_ENC_CONFIG_H264 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn disableSPSPPS_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<7usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<7usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_disableSPSPPS_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<7usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<7usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -3745,23 +3083,14 @@ impl _NV_ENC_CONFIG_H264 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn outputFramePackingSEI_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<8usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<8usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_outputFramePackingSEI_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<8usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<8usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -3780,23 +3109,14 @@ impl _NV_ENC_CONFIG_H264 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn outputRecoveryPointSEI_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<9usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<9usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_outputRecoveryPointSEI_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<9usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<9usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -3815,23 +3135,14 @@ impl _NV_ENC_CONFIG_H264 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn enableIntraRefresh_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<10usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<10usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_enableIntraRefresh_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<10usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<10usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -3850,23 +3161,14 @@ impl _NV_ENC_CONFIG_H264 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn enableConstrainedEncoding_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<11usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<11usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_enableConstrainedEncoding_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<11usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<11usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -3885,23 +3187,14 @@ impl _NV_ENC_CONFIG_H264 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn repeatSPSPPS_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<12usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<12usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_repeatSPSPPS_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<12usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<12usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -3920,23 +3213,14 @@ impl _NV_ENC_CONFIG_H264 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn enableVFR_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<13usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<13usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_enableVFR_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<13usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<13usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -3955,23 +3239,14 @@ impl _NV_ENC_CONFIG_H264 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn enableLTR_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<14usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<14usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_enableLTR_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<14usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<14usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -3990,23 +3265,14 @@ impl _NV_ENC_CONFIG_H264 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn qpPrimeYZeroTransformBypassFlag_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<15usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<15usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_qpPrimeYZeroTransformBypassFlag_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<15usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<15usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -4025,23 +3291,14 @@ impl _NV_ENC_CONFIG_H264 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn useConstrainedIntraPred_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<16usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<16usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_useConstrainedIntraPred_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<16usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<16usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -4060,23 +3317,14 @@ impl _NV_ENC_CONFIG_H264 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn enableFillerDataInsertion_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<17usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<17usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_enableFillerDataInsertion_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<17usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<17usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -4095,23 +3343,14 @@ impl _NV_ENC_CONFIG_H264 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn disableSVCPrefixNalu_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<18usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<18usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_disableSVCPrefixNalu_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<18usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<18usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -4130,23 +3369,14 @@ impl _NV_ENC_CONFIG_H264 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn enableScalabilityInfoSEI_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<19usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<19usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_enableScalabilityInfoSEI_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<19usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<19usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -4165,23 +3395,14 @@ impl _NV_ENC_CONFIG_H264 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn singleSliceIntraRefresh_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<20usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<20usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_singleSliceIntraRefresh_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<20usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<20usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -4200,23 +3421,14 @@ impl _NV_ENC_CONFIG_H264 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn enableTimeCode_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<21usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<21usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_enableTimeCode_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<21usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<21usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -4236,11 +3448,7 @@ impl _NV_ENC_CONFIG_H264 {
     #[allow(unnecessary_transmutes)]
     pub unsafe fn reservedBitFields_raw(this: *const Self) -> u32 {
         unsafe {
-            ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<
-                22usize,
-                10u8,
-            >(::std::ptr::addr_of!((*this)._bitfield_1))
-                as u32)
+            ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<22usize, 10u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32)
         }
     }
     #[inline]
@@ -4248,10 +3456,7 @@ impl _NV_ENC_CONFIG_H264 {
     pub unsafe fn set_reservedBitFields_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<22usize, 10u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<22usize, 10u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -4299,13 +3504,11 @@ impl _NV_ENC_CONFIG_H264 {
             hierarchicalBFrames as u64
         });
         __bindgen_bitfield_unit.set_const::<4usize, 1u8>({
-            let outputBufferingPeriodSEI: u32 =
-                unsafe { ::std::mem::transmute(outputBufferingPeriodSEI) };
+            let outputBufferingPeriodSEI: u32 = unsafe { ::std::mem::transmute(outputBufferingPeriodSEI) };
             outputBufferingPeriodSEI as u64
         });
         __bindgen_bitfield_unit.set_const::<5usize, 1u8>({
-            let outputPictureTimingSEI: u32 =
-                unsafe { ::std::mem::transmute(outputPictureTimingSEI) };
+            let outputPictureTimingSEI: u32 = unsafe { ::std::mem::transmute(outputPictureTimingSEI) };
             outputPictureTimingSEI as u64
         });
         __bindgen_bitfield_unit.set_const::<6usize, 1u8>({
@@ -4317,13 +3520,11 @@ impl _NV_ENC_CONFIG_H264 {
             disableSPSPPS as u64
         });
         __bindgen_bitfield_unit.set_const::<8usize, 1u8>({
-            let outputFramePackingSEI: u32 =
-                unsafe { ::std::mem::transmute(outputFramePackingSEI) };
+            let outputFramePackingSEI: u32 = unsafe { ::std::mem::transmute(outputFramePackingSEI) };
             outputFramePackingSEI as u64
         });
         __bindgen_bitfield_unit.set_const::<9usize, 1u8>({
-            let outputRecoveryPointSEI: u32 =
-                unsafe { ::std::mem::transmute(outputRecoveryPointSEI) };
+            let outputRecoveryPointSEI: u32 = unsafe { ::std::mem::transmute(outputRecoveryPointSEI) };
             outputRecoveryPointSEI as u64
         });
         __bindgen_bitfield_unit.set_const::<10usize, 1u8>({
@@ -4331,8 +3532,7 @@ impl _NV_ENC_CONFIG_H264 {
             enableIntraRefresh as u64
         });
         __bindgen_bitfield_unit.set_const::<11usize, 1u8>({
-            let enableConstrainedEncoding: u32 =
-                unsafe { ::std::mem::transmute(enableConstrainedEncoding) };
+            let enableConstrainedEncoding: u32 = unsafe { ::std::mem::transmute(enableConstrainedEncoding) };
             enableConstrainedEncoding as u64
         });
         __bindgen_bitfield_unit.set_const::<12usize, 1u8>({
@@ -4348,18 +3548,15 @@ impl _NV_ENC_CONFIG_H264 {
             enableLTR as u64
         });
         __bindgen_bitfield_unit.set_const::<15usize, 1u8>({
-            let qpPrimeYZeroTransformBypassFlag: u32 =
-                unsafe { ::std::mem::transmute(qpPrimeYZeroTransformBypassFlag) };
+            let qpPrimeYZeroTransformBypassFlag: u32 = unsafe { ::std::mem::transmute(qpPrimeYZeroTransformBypassFlag) };
             qpPrimeYZeroTransformBypassFlag as u64
         });
         __bindgen_bitfield_unit.set_const::<16usize, 1u8>({
-            let useConstrainedIntraPred: u32 =
-                unsafe { ::std::mem::transmute(useConstrainedIntraPred) };
+            let useConstrainedIntraPred: u32 = unsafe { ::std::mem::transmute(useConstrainedIntraPred) };
             useConstrainedIntraPred as u64
         });
         __bindgen_bitfield_unit.set_const::<17usize, 1u8>({
-            let enableFillerDataInsertion: u32 =
-                unsafe { ::std::mem::transmute(enableFillerDataInsertion) };
+            let enableFillerDataInsertion: u32 = unsafe { ::std::mem::transmute(enableFillerDataInsertion) };
             enableFillerDataInsertion as u64
         });
         __bindgen_bitfield_unit.set_const::<18usize, 1u8>({
@@ -4367,13 +3564,11 @@ impl _NV_ENC_CONFIG_H264 {
             disableSVCPrefixNalu as u64
         });
         __bindgen_bitfield_unit.set_const::<19usize, 1u8>({
-            let enableScalabilityInfoSEI: u32 =
-                unsafe { ::std::mem::transmute(enableScalabilityInfoSEI) };
+            let enableScalabilityInfoSEI: u32 = unsafe { ::std::mem::transmute(enableScalabilityInfoSEI) };
             enableScalabilityInfoSEI as u64
         });
         __bindgen_bitfield_unit.set_const::<20usize, 1u8>({
-            let singleSliceIntraRefresh: u32 =
-                unsafe { ::std::mem::transmute(singleSliceIntraRefresh) };
+            let singleSliceIntraRefresh: u32 = unsafe { ::std::mem::transmute(singleSliceIntraRefresh) };
             singleSliceIntraRefresh as u64
         });
         __bindgen_bitfield_unit.set_const::<21usize, 1u8>({
@@ -4438,23 +3633,14 @@ impl _NV_ENC_CONFIG_HEVC {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn useConstrainedIntraPred_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<0usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<0usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_useConstrainedIntraPred_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<0usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<0usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -4473,23 +3659,14 @@ impl _NV_ENC_CONFIG_HEVC {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn disableDeblockAcrossSliceBoundary_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<1usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<1usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_disableDeblockAcrossSliceBoundary_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<1usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<1usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -4508,23 +3685,14 @@ impl _NV_ENC_CONFIG_HEVC {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn outputBufferingPeriodSEI_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<2usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<2usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_outputBufferingPeriodSEI_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<2usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<2usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -4543,23 +3711,14 @@ impl _NV_ENC_CONFIG_HEVC {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn outputPictureTimingSEI_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<3usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<3usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_outputPictureTimingSEI_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<3usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<3usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -4578,23 +3737,14 @@ impl _NV_ENC_CONFIG_HEVC {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn outputAUD_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<4usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<4usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_outputAUD_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<4usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<4usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -4613,23 +3763,14 @@ impl _NV_ENC_CONFIG_HEVC {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn enableLTR_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<5usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<5usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_enableLTR_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<5usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<5usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -4648,23 +3789,14 @@ impl _NV_ENC_CONFIG_HEVC {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn disableSPSPPS_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<6usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<6usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_disableSPSPPS_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<6usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<6usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -4683,23 +3815,14 @@ impl _NV_ENC_CONFIG_HEVC {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn repeatSPSPPS_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<7usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<7usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_repeatSPSPPS_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<7usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<7usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -4718,23 +3841,14 @@ impl _NV_ENC_CONFIG_HEVC {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn enableIntraRefresh_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<8usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<8usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_enableIntraRefresh_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<8usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<8usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -4753,23 +3867,14 @@ impl _NV_ENC_CONFIG_HEVC {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn chromaFormatIDC_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<9usize, 2u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<9usize, 2u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_chromaFormatIDC_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<9usize, 2u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<9usize, 2u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -4788,23 +3893,14 @@ impl _NV_ENC_CONFIG_HEVC {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn reserved3_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<11usize, 3u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<11usize, 3u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_reserved3_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<11usize, 3u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<11usize, 3u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -4823,23 +3919,14 @@ impl _NV_ENC_CONFIG_HEVC {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn enableFillerDataInsertion_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<14usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<14usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_enableFillerDataInsertion_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<14usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<14usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -4858,23 +3945,14 @@ impl _NV_ENC_CONFIG_HEVC {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn enableConstrainedEncoding_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<15usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<15usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_enableConstrainedEncoding_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<15usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<15usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -4893,23 +3971,14 @@ impl _NV_ENC_CONFIG_HEVC {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn enableAlphaLayerEncoding_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<16usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<16usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_enableAlphaLayerEncoding_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<16usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<16usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -4928,23 +3997,14 @@ impl _NV_ENC_CONFIG_HEVC {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn singleSliceIntraRefresh_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<17usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<17usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_singleSliceIntraRefresh_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<17usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<17usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -4963,23 +4023,14 @@ impl _NV_ENC_CONFIG_HEVC {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn outputRecoveryPointSEI_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<18usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<18usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_outputRecoveryPointSEI_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<18usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<18usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -4998,23 +4049,14 @@ impl _NV_ENC_CONFIG_HEVC {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn outputTimeCodeSEI_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<19usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<19usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_outputTimeCodeSEI_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<19usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<19usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -5033,23 +4075,14 @@ impl _NV_ENC_CONFIG_HEVC {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn enableTemporalSVC_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<20usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<20usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_enableTemporalSVC_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<20usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<20usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -5068,23 +4101,14 @@ impl _NV_ENC_CONFIG_HEVC {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn enableMVHEVC_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<21usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<21usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_enableMVHEVC_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<21usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<21usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -5103,23 +4127,14 @@ impl _NV_ENC_CONFIG_HEVC {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn outputHevc3DReferenceDisplayInfo_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<22usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<22usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_outputHevc3DReferenceDisplayInfo_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<22usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<22usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -5138,23 +4153,14 @@ impl _NV_ENC_CONFIG_HEVC {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn outputMaxCll_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<23usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<23usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_outputMaxCll_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<23usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<23usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -5173,23 +4179,14 @@ impl _NV_ENC_CONFIG_HEVC {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn outputMasteringDisplay_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<24usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<24usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_outputMasteringDisplay_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<24usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<24usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -5208,23 +4205,14 @@ impl _NV_ENC_CONFIG_HEVC {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn reserved0_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<25usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<25usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_reserved0_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<25usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<25usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -5243,23 +4231,14 @@ impl _NV_ENC_CONFIG_HEVC {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn enableRefPicListModification_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<26usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<26usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_enableRefPicListModification_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<26usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<26usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -5278,23 +4257,14 @@ impl _NV_ENC_CONFIG_HEVC {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn reserved_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<27usize, 5u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<27usize, 5u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_reserved_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<27usize, 5u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<27usize, 5u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -5328,23 +4298,19 @@ impl _NV_ENC_CONFIG_HEVC {
     ) -> __BindgenBitfieldUnit<[u8; 4usize]> {
         let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 4usize]> = Default::default();
         __bindgen_bitfield_unit.set_const::<0usize, 1u8>({
-            let useConstrainedIntraPred: u32 =
-                unsafe { ::std::mem::transmute(useConstrainedIntraPred) };
+            let useConstrainedIntraPred: u32 = unsafe { ::std::mem::transmute(useConstrainedIntraPred) };
             useConstrainedIntraPred as u64
         });
         __bindgen_bitfield_unit.set_const::<1usize, 1u8>({
-            let disableDeblockAcrossSliceBoundary: u32 =
-                unsafe { ::std::mem::transmute(disableDeblockAcrossSliceBoundary) };
+            let disableDeblockAcrossSliceBoundary: u32 = unsafe { ::std::mem::transmute(disableDeblockAcrossSliceBoundary) };
             disableDeblockAcrossSliceBoundary as u64
         });
         __bindgen_bitfield_unit.set_const::<2usize, 1u8>({
-            let outputBufferingPeriodSEI: u32 =
-                unsafe { ::std::mem::transmute(outputBufferingPeriodSEI) };
+            let outputBufferingPeriodSEI: u32 = unsafe { ::std::mem::transmute(outputBufferingPeriodSEI) };
             outputBufferingPeriodSEI as u64
         });
         __bindgen_bitfield_unit.set_const::<3usize, 1u8>({
-            let outputPictureTimingSEI: u32 =
-                unsafe { ::std::mem::transmute(outputPictureTimingSEI) };
+            let outputPictureTimingSEI: u32 = unsafe { ::std::mem::transmute(outputPictureTimingSEI) };
             outputPictureTimingSEI as u64
         });
         __bindgen_bitfield_unit.set_const::<4usize, 1u8>({
@@ -5376,28 +4342,23 @@ impl _NV_ENC_CONFIG_HEVC {
             reserved3 as u64
         });
         __bindgen_bitfield_unit.set_const::<14usize, 1u8>({
-            let enableFillerDataInsertion: u32 =
-                unsafe { ::std::mem::transmute(enableFillerDataInsertion) };
+            let enableFillerDataInsertion: u32 = unsafe { ::std::mem::transmute(enableFillerDataInsertion) };
             enableFillerDataInsertion as u64
         });
         __bindgen_bitfield_unit.set_const::<15usize, 1u8>({
-            let enableConstrainedEncoding: u32 =
-                unsafe { ::std::mem::transmute(enableConstrainedEncoding) };
+            let enableConstrainedEncoding: u32 = unsafe { ::std::mem::transmute(enableConstrainedEncoding) };
             enableConstrainedEncoding as u64
         });
         __bindgen_bitfield_unit.set_const::<16usize, 1u8>({
-            let enableAlphaLayerEncoding: u32 =
-                unsafe { ::std::mem::transmute(enableAlphaLayerEncoding) };
+            let enableAlphaLayerEncoding: u32 = unsafe { ::std::mem::transmute(enableAlphaLayerEncoding) };
             enableAlphaLayerEncoding as u64
         });
         __bindgen_bitfield_unit.set_const::<17usize, 1u8>({
-            let singleSliceIntraRefresh: u32 =
-                unsafe { ::std::mem::transmute(singleSliceIntraRefresh) };
+            let singleSliceIntraRefresh: u32 = unsafe { ::std::mem::transmute(singleSliceIntraRefresh) };
             singleSliceIntraRefresh as u64
         });
         __bindgen_bitfield_unit.set_const::<18usize, 1u8>({
-            let outputRecoveryPointSEI: u32 =
-                unsafe { ::std::mem::transmute(outputRecoveryPointSEI) };
+            let outputRecoveryPointSEI: u32 = unsafe { ::std::mem::transmute(outputRecoveryPointSEI) };
             outputRecoveryPointSEI as u64
         });
         __bindgen_bitfield_unit.set_const::<19usize, 1u8>({
@@ -5413,8 +4374,7 @@ impl _NV_ENC_CONFIG_HEVC {
             enableMVHEVC as u64
         });
         __bindgen_bitfield_unit.set_const::<22usize, 1u8>({
-            let outputHevc3DReferenceDisplayInfo: u32 =
-                unsafe { ::std::mem::transmute(outputHevc3DReferenceDisplayInfo) };
+            let outputHevc3DReferenceDisplayInfo: u32 = unsafe { ::std::mem::transmute(outputHevc3DReferenceDisplayInfo) };
             outputHevc3DReferenceDisplayInfo as u64
         });
         __bindgen_bitfield_unit.set_const::<23usize, 1u8>({
@@ -5422,8 +4382,7 @@ impl _NV_ENC_CONFIG_HEVC {
             outputMaxCll as u64
         });
         __bindgen_bitfield_unit.set_const::<24usize, 1u8>({
-            let outputMasteringDisplay: u32 =
-                unsafe { ::std::mem::transmute(outputMasteringDisplay) };
+            let outputMasteringDisplay: u32 = unsafe { ::std::mem::transmute(outputMasteringDisplay) };
             outputMasteringDisplay as u64
         });
         __bindgen_bitfield_unit.set_const::<25usize, 1u8>({
@@ -5431,8 +4390,7 @@ impl _NV_ENC_CONFIG_HEVC {
             reserved0 as u64
         });
         __bindgen_bitfield_unit.set_const::<26usize, 1u8>({
-            let enableRefPicListModification: u32 =
-                unsafe { ::std::mem::transmute(enableRefPicListModification) };
+            let enableRefPicListModification: u32 = unsafe { ::std::mem::transmute(enableRefPicListModification) };
             enableRefPicListModification as u64
         });
         __bindgen_bitfield_unit.set_const::<27usize, 5u8>({
@@ -5482,23 +4440,14 @@ impl _NV_ENC_FILM_GRAIN_PARAMS_AV1 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn applyGrain_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<0usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<0usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_applyGrain_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<0usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<0usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -5517,23 +4466,14 @@ impl _NV_ENC_FILM_GRAIN_PARAMS_AV1 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn chromaScalingFromLuma_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<1usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<1usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_chromaScalingFromLuma_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<1usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<1usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -5552,23 +4492,14 @@ impl _NV_ENC_FILM_GRAIN_PARAMS_AV1 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn overlapFlag_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<2usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<2usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_overlapFlag_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<2usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<2usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -5587,23 +4518,14 @@ impl _NV_ENC_FILM_GRAIN_PARAMS_AV1 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn clipToRestrictedRange_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<3usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<3usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_clipToRestrictedRange_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<3usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<3usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -5622,23 +4544,14 @@ impl _NV_ENC_FILM_GRAIN_PARAMS_AV1 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn grainScalingMinus8_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<4usize, 2u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<4usize, 2u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_grainScalingMinus8_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<4usize, 2u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<4usize, 2u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -5657,23 +4570,14 @@ impl _NV_ENC_FILM_GRAIN_PARAMS_AV1 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn arCoeffLag_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<6usize, 2u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<6usize, 2u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_arCoeffLag_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<6usize, 2u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<6usize, 2u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -5692,23 +4596,14 @@ impl _NV_ENC_FILM_GRAIN_PARAMS_AV1 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn numYPoints_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<8usize, 4u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<8usize, 4u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_numYPoints_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<8usize, 4u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<8usize, 4u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -5727,23 +4622,14 @@ impl _NV_ENC_FILM_GRAIN_PARAMS_AV1 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn numCbPoints_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<12usize, 4u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<12usize, 4u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_numCbPoints_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<12usize, 4u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<12usize, 4u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -5762,23 +4648,14 @@ impl _NV_ENC_FILM_GRAIN_PARAMS_AV1 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn numCrPoints_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<16usize, 4u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<16usize, 4u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_numCrPoints_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<16usize, 4u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<16usize, 4u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -5797,23 +4674,14 @@ impl _NV_ENC_FILM_GRAIN_PARAMS_AV1 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn arCoeffShiftMinus6_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<20usize, 2u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<20usize, 2u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_arCoeffShiftMinus6_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<20usize, 2u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<20usize, 2u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -5832,23 +4700,14 @@ impl _NV_ENC_FILM_GRAIN_PARAMS_AV1 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn grainScaleShift_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<22usize, 2u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<22usize, 2u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_grainScaleShift_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<22usize, 2u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<22usize, 2u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -5867,23 +4726,14 @@ impl _NV_ENC_FILM_GRAIN_PARAMS_AV1 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn reserved1_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<24usize, 8u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<24usize, 8u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_reserved1_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<24usize, 8u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<24usize, 8u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -5908,8 +4758,7 @@ impl _NV_ENC_FILM_GRAIN_PARAMS_AV1 {
             applyGrain as u64
         });
         __bindgen_bitfield_unit.set_const::<1usize, 1u8>({
-            let chromaScalingFromLuma: u32 =
-                unsafe { ::std::mem::transmute(chromaScalingFromLuma) };
+            let chromaScalingFromLuma: u32 = unsafe { ::std::mem::transmute(chromaScalingFromLuma) };
             chromaScalingFromLuma as u64
         });
         __bindgen_bitfield_unit.set_const::<2usize, 1u8>({
@@ -5917,8 +4766,7 @@ impl _NV_ENC_FILM_GRAIN_PARAMS_AV1 {
             overlapFlag as u64
         });
         __bindgen_bitfield_unit.set_const::<3usize, 1u8>({
-            let clipToRestrictedRange: u32 =
-                unsafe { ::std::mem::transmute(clipToRestrictedRange) };
+            let clipToRestrictedRange: u32 = unsafe { ::std::mem::transmute(clipToRestrictedRange) };
             clipToRestrictedRange as u64
         });
         __bindgen_bitfield_unit.set_const::<4usize, 2u8>({
@@ -6009,23 +4857,14 @@ impl _NV_ENC_CONFIG_AV1 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn outputAnnexBFormat_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<0usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<0usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_outputAnnexBFormat_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<0usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<0usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -6044,23 +4883,14 @@ impl _NV_ENC_CONFIG_AV1 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn enableTimingInfo_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<1usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<1usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_enableTimingInfo_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<1usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<1usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -6079,23 +4909,14 @@ impl _NV_ENC_CONFIG_AV1 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn enableDecoderModelInfo_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<2usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<2usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_enableDecoderModelInfo_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<2usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<2usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -6114,23 +4935,14 @@ impl _NV_ENC_CONFIG_AV1 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn enableFrameIdNumbers_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<3usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<3usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_enableFrameIdNumbers_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<3usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<3usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -6149,23 +4961,14 @@ impl _NV_ENC_CONFIG_AV1 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn disableSeqHdr_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<4usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<4usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_disableSeqHdr_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<4usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<4usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -6184,23 +4987,14 @@ impl _NV_ENC_CONFIG_AV1 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn repeatSeqHdr_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<5usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<5usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_repeatSeqHdr_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<5usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<5usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -6219,23 +5013,14 @@ impl _NV_ENC_CONFIG_AV1 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn enableIntraRefresh_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<6usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<6usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_enableIntraRefresh_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<6usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<6usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -6254,23 +5039,14 @@ impl _NV_ENC_CONFIG_AV1 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn chromaFormatIDC_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<7usize, 2u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<7usize, 2u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_chromaFormatIDC_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<7usize, 2u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<7usize, 2u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -6289,23 +5065,14 @@ impl _NV_ENC_CONFIG_AV1 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn enableBitstreamPadding_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<9usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<9usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_enableBitstreamPadding_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<9usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<9usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -6324,23 +5091,14 @@ impl _NV_ENC_CONFIG_AV1 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn enableCustomTileConfig_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<10usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<10usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_enableCustomTileConfig_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<10usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<10usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -6359,23 +5117,14 @@ impl _NV_ENC_CONFIG_AV1 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn enableFilmGrainParams_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<11usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<11usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_enableFilmGrainParams_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<11usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<11usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -6394,23 +5143,14 @@ impl _NV_ENC_CONFIG_AV1 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn enableLTR_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<12usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<12usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_enableLTR_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<12usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<12usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -6429,23 +5169,14 @@ impl _NV_ENC_CONFIG_AV1 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn enableTemporalSVC_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<13usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<13usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_enableTemporalSVC_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<13usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<13usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -6464,23 +5195,14 @@ impl _NV_ENC_CONFIG_AV1 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn outputMaxCll_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<14usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<14usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_outputMaxCll_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<14usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<14usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -6499,23 +5221,14 @@ impl _NV_ENC_CONFIG_AV1 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn outputMasteringDisplay_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<15usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<15usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_outputMasteringDisplay_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<15usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<15usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -6534,23 +5247,14 @@ impl _NV_ENC_CONFIG_AV1 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn reserved4_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<16usize, 2u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<16usize, 2u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_reserved4_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<16usize, 2u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<16usize, 2u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -6570,11 +5274,7 @@ impl _NV_ENC_CONFIG_AV1 {
     #[allow(unnecessary_transmutes)]
     pub unsafe fn reserved_raw(this: *const Self) -> u32 {
         unsafe {
-            ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<
-                18usize,
-                14u8,
-            >(::std::ptr::addr_of!((*this)._bitfield_1))
-                as u32)
+            ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<18usize, 14u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32)
         }
     }
     #[inline]
@@ -6582,10 +5282,7 @@ impl _NV_ENC_CONFIG_AV1 {
     pub unsafe fn set_reserved_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<18usize, 14u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<18usize, 14u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -6619,8 +5316,7 @@ impl _NV_ENC_CONFIG_AV1 {
             enableTimingInfo as u64
         });
         __bindgen_bitfield_unit.set_const::<2usize, 1u8>({
-            let enableDecoderModelInfo: u32 =
-                unsafe { ::std::mem::transmute(enableDecoderModelInfo) };
+            let enableDecoderModelInfo: u32 = unsafe { ::std::mem::transmute(enableDecoderModelInfo) };
             enableDecoderModelInfo as u64
         });
         __bindgen_bitfield_unit.set_const::<3usize, 1u8>({
@@ -6644,18 +5340,15 @@ impl _NV_ENC_CONFIG_AV1 {
             chromaFormatIDC as u64
         });
         __bindgen_bitfield_unit.set_const::<9usize, 1u8>({
-            let enableBitstreamPadding: u32 =
-                unsafe { ::std::mem::transmute(enableBitstreamPadding) };
+            let enableBitstreamPadding: u32 = unsafe { ::std::mem::transmute(enableBitstreamPadding) };
             enableBitstreamPadding as u64
         });
         __bindgen_bitfield_unit.set_const::<10usize, 1u8>({
-            let enableCustomTileConfig: u32 =
-                unsafe { ::std::mem::transmute(enableCustomTileConfig) };
+            let enableCustomTileConfig: u32 = unsafe { ::std::mem::transmute(enableCustomTileConfig) };
             enableCustomTileConfig as u64
         });
         __bindgen_bitfield_unit.set_const::<11usize, 1u8>({
-            let enableFilmGrainParams: u32 =
-                unsafe { ::std::mem::transmute(enableFilmGrainParams) };
+            let enableFilmGrainParams: u32 = unsafe { ::std::mem::transmute(enableFilmGrainParams) };
             enableFilmGrainParams as u64
         });
         __bindgen_bitfield_unit.set_const::<12usize, 1u8>({
@@ -6671,8 +5364,7 @@ impl _NV_ENC_CONFIG_AV1 {
             outputMaxCll as u64
         });
         __bindgen_bitfield_unit.set_const::<15usize, 1u8>({
-            let outputMasteringDisplay: u32 =
-                unsafe { ::std::mem::transmute(outputMasteringDisplay) };
+            let outputMasteringDisplay: u32 = unsafe { ::std::mem::transmute(outputMasteringDisplay) };
             outputMasteringDisplay as u64
         });
         __bindgen_bitfield_unit.set_const::<16usize, 2u8>({
@@ -6711,23 +5403,14 @@ impl _NV_ENC_CONFIG_H264_MEONLY {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn disablePartition16x16_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<0usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<0usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_disablePartition16x16_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<0usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<0usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -6746,23 +5429,14 @@ impl _NV_ENC_CONFIG_H264_MEONLY {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn disablePartition8x16_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<1usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<1usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_disablePartition8x16_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<1usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<1usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -6781,23 +5455,14 @@ impl _NV_ENC_CONFIG_H264_MEONLY {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn disablePartition16x8_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<2usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<2usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_disablePartition16x8_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<2usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<2usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -6816,23 +5481,14 @@ impl _NV_ENC_CONFIG_H264_MEONLY {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn disablePartition8x8_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<3usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<3usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_disablePartition8x8_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<3usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<3usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -6851,23 +5507,14 @@ impl _NV_ENC_CONFIG_H264_MEONLY {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn disableIntraSearch_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<4usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<4usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_disableIntraSearch_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<4usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<4usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -6886,23 +5533,14 @@ impl _NV_ENC_CONFIG_H264_MEONLY {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn bStereoEnable_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<5usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<5usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_bStereoEnable_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<5usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<5usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -6921,23 +5559,14 @@ impl _NV_ENC_CONFIG_H264_MEONLY {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn reserved_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<6usize, 26u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<6usize, 26u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_reserved_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<6usize, 26u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<6usize, 26u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -6953,8 +5582,7 @@ impl _NV_ENC_CONFIG_H264_MEONLY {
     ) -> __BindgenBitfieldUnit<[u8; 4usize]> {
         let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 4usize]> = Default::default();
         __bindgen_bitfield_unit.set_const::<0usize, 1u8>({
-            let disablePartition16x16: u32 =
-                unsafe { ::std::mem::transmute(disablePartition16x16) };
+            let disablePartition16x16: u32 = unsafe { ::std::mem::transmute(disablePartition16x16) };
             disablePartition16x16 as u64
         });
         __bindgen_bitfield_unit.set_const::<1usize, 1u8>({
@@ -7081,23 +5709,14 @@ impl _NV_ENC_INITIALIZE_PARAMS {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn reportSliceOffsets_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<0usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<0usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_reportSliceOffsets_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<0usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<0usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -7116,23 +5735,14 @@ impl _NV_ENC_INITIALIZE_PARAMS {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn enableSubFrameWrite_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<1usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<1usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_enableSubFrameWrite_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<1usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<1usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -7151,23 +5761,14 @@ impl _NV_ENC_INITIALIZE_PARAMS {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn enableExternalMEHints_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<2usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<2usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_enableExternalMEHints_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<2usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<2usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -7186,23 +5787,14 @@ impl _NV_ENC_INITIALIZE_PARAMS {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn enableMEOnlyMode_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<3usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<3usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_enableMEOnlyMode_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<3usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<3usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -7221,23 +5813,14 @@ impl _NV_ENC_INITIALIZE_PARAMS {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn enableWeightedPrediction_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<4usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<4usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_enableWeightedPrediction_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<4usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<4usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -7256,23 +5839,14 @@ impl _NV_ENC_INITIALIZE_PARAMS {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn splitEncodeMode_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<5usize, 4u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<5usize, 4u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_splitEncodeMode_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<5usize, 4u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<5usize, 4u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -7291,23 +5865,14 @@ impl _NV_ENC_INITIALIZE_PARAMS {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn enableOutputInVidmem_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<9usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<9usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_enableOutputInVidmem_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<9usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<9usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -7326,23 +5891,14 @@ impl _NV_ENC_INITIALIZE_PARAMS {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn enableReconFrameOutput_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<10usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<10usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_enableReconFrameOutput_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<10usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<10usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -7361,23 +5917,14 @@ impl _NV_ENC_INITIALIZE_PARAMS {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn enableOutputStats_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<11usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<11usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_enableOutputStats_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<11usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<11usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -7396,23 +5943,14 @@ impl _NV_ENC_INITIALIZE_PARAMS {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn enableUniDirectionalB_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<12usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<12usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_enableUniDirectionalB_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<12usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<12usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -7432,11 +5970,7 @@ impl _NV_ENC_INITIALIZE_PARAMS {
     #[allow(unnecessary_transmutes)]
     pub unsafe fn reservedBitFields_raw(this: *const Self) -> u32 {
         unsafe {
-            ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<
-                13usize,
-                19u8,
-            >(::std::ptr::addr_of!((*this)._bitfield_1))
-                as u32)
+            ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<13usize, 19u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32)
         }
     }
     #[inline]
@@ -7444,10 +5978,7 @@ impl _NV_ENC_INITIALIZE_PARAMS {
     pub unsafe fn set_reservedBitFields_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<13usize, 19u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<13usize, 19u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -7475,8 +6006,7 @@ impl _NV_ENC_INITIALIZE_PARAMS {
             enableSubFrameWrite as u64
         });
         __bindgen_bitfield_unit.set_const::<2usize, 1u8>({
-            let enableExternalMEHints: u32 =
-                unsafe { ::std::mem::transmute(enableExternalMEHints) };
+            let enableExternalMEHints: u32 = unsafe { ::std::mem::transmute(enableExternalMEHints) };
             enableExternalMEHints as u64
         });
         __bindgen_bitfield_unit.set_const::<3usize, 1u8>({
@@ -7484,8 +6014,7 @@ impl _NV_ENC_INITIALIZE_PARAMS {
             enableMEOnlyMode as u64
         });
         __bindgen_bitfield_unit.set_const::<4usize, 1u8>({
-            let enableWeightedPrediction: u32 =
-                unsafe { ::std::mem::transmute(enableWeightedPrediction) };
+            let enableWeightedPrediction: u32 = unsafe { ::std::mem::transmute(enableWeightedPrediction) };
             enableWeightedPrediction as u64
         });
         __bindgen_bitfield_unit.set_const::<5usize, 4u8>({
@@ -7497,8 +6026,7 @@ impl _NV_ENC_INITIALIZE_PARAMS {
             enableOutputInVidmem as u64
         });
         __bindgen_bitfield_unit.set_const::<10usize, 1u8>({
-            let enableReconFrameOutput: u32 =
-                unsafe { ::std::mem::transmute(enableReconFrameOutput) };
+            let enableReconFrameOutput: u32 = unsafe { ::std::mem::transmute(enableReconFrameOutput) };
             enableReconFrameOutput as u64
         });
         __bindgen_bitfield_unit.set_const::<11usize, 1u8>({
@@ -7506,8 +6034,7 @@ impl _NV_ENC_INITIALIZE_PARAMS {
             enableOutputStats as u64
         });
         __bindgen_bitfield_unit.set_const::<12usize, 1u8>({
-            let enableUniDirectionalB: u32 =
-                unsafe { ::std::mem::transmute(enableUniDirectionalB) };
+            let enableUniDirectionalB: u32 = unsafe { ::std::mem::transmute(enableUniDirectionalB) };
             enableUniDirectionalB as u64
         });
         __bindgen_bitfield_unit.set_const::<13usize, 19u8>({
@@ -7544,23 +6071,14 @@ impl _NV_ENC_RECONFIGURE_PARAMS {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn resetEncoder_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<0usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<0usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_resetEncoder_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<0usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<0usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -7579,23 +6097,14 @@ impl _NV_ENC_RECONFIGURE_PARAMS {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn forceIDR_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<1usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<1usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_forceIDR_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<1usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<1usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -7614,32 +6123,19 @@ impl _NV_ENC_RECONFIGURE_PARAMS {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn reserved1_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<2usize, 30u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<2usize, 30u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_reserved1_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<2usize, 30u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<2usize, 30u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
-    pub fn new_bitfield_1(
-        resetEncoder: u32,
-        forceIDR: u32,
-        reserved1: u32,
-    ) -> __BindgenBitfieldUnit<[u8; 4usize]> {
+    pub fn new_bitfield_1(resetEncoder: u32, forceIDR: u32, reserved1: u32) -> __BindgenBitfieldUnit<[u8; 4usize]> {
         let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 4usize]> = Default::default();
         __bindgen_bitfield_unit.set_const::<0usize, 1u8>({
             let resetEncoder: u32 = unsafe { ::std::mem::transmute(resetEncoder) };
@@ -7735,23 +6231,14 @@ impl _NV_ENC_PIC_PARAMS_H264 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn constrainedFrame_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<0usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<0usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_constrainedFrame_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<0usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<0usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -7770,23 +6257,14 @@ impl _NV_ENC_PIC_PARAMS_H264 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn sliceModeDataUpdate_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<1usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<1usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_sliceModeDataUpdate_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<1usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<1usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -7805,23 +6283,14 @@ impl _NV_ENC_PIC_PARAMS_H264 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn ltrMarkFrame_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<2usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<2usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_ltrMarkFrame_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<2usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<2usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -7840,23 +6309,14 @@ impl _NV_ENC_PIC_PARAMS_H264 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn ltrUseFrames_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<3usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<3usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_ltrUseFrames_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<3usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<3usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -7875,23 +6335,14 @@ impl _NV_ENC_PIC_PARAMS_H264 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn reservedBitFields_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<4usize, 28u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<4usize, 28u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_reservedBitFields_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<4usize, 28u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<4usize, 28u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -7973,23 +6424,14 @@ impl _NV_ENC_PIC_PARAMS_HEVC {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn constrainedFrame_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<0usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<0usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_constrainedFrame_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<0usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<0usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -8008,23 +6450,14 @@ impl _NV_ENC_PIC_PARAMS_HEVC {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn sliceModeDataUpdate_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<1usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<1usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_sliceModeDataUpdate_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<1usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<1usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -8043,23 +6476,14 @@ impl _NV_ENC_PIC_PARAMS_HEVC {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn ltrMarkFrame_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<2usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<2usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_ltrMarkFrame_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<2usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<2usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -8078,23 +6502,14 @@ impl _NV_ENC_PIC_PARAMS_HEVC {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn ltrUseFrames_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<3usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<3usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_ltrUseFrames_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<3usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<3usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -8113,23 +6528,14 @@ impl _NV_ENC_PIC_PARAMS_HEVC {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn temporalConfigUpdate_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<4usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<4usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_temporalConfigUpdate_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<4usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<4usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -8148,23 +6554,14 @@ impl _NV_ENC_PIC_PARAMS_HEVC {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn reservedBitFields_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<5usize, 27u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<5usize, 27u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_reservedBitFields_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<5usize, 27u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<5usize, 27u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -8249,23 +6646,14 @@ impl _NV_ENC_PIC_PARAMS_AV1 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn goldenFrameFlag_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<0usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<0usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_goldenFrameFlag_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<0usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<0usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -8284,23 +6672,14 @@ impl _NV_ENC_PIC_PARAMS_AV1 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn arfFrameFlag_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<1usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<1usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_arfFrameFlag_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<1usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<1usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -8319,23 +6698,14 @@ impl _NV_ENC_PIC_PARAMS_AV1 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn arf2FrameFlag_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<2usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<2usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_arf2FrameFlag_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<2usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<2usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -8354,23 +6724,14 @@ impl _NV_ENC_PIC_PARAMS_AV1 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn bwdFrameFlag_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<3usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<3usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_bwdFrameFlag_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<3usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<3usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -8389,23 +6750,14 @@ impl _NV_ENC_PIC_PARAMS_AV1 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn overlayFrameFlag_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<4usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<4usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_overlayFrameFlag_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<4usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<4usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -8424,23 +6776,14 @@ impl _NV_ENC_PIC_PARAMS_AV1 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn showExistingFrameFlag_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<5usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<5usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_showExistingFrameFlag_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<5usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<5usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -8459,23 +6802,14 @@ impl _NV_ENC_PIC_PARAMS_AV1 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn errorResilientModeFlag_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<6usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<6usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_errorResilientModeFlag_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<6usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<6usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -8494,23 +6828,14 @@ impl _NV_ENC_PIC_PARAMS_AV1 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn tileConfigUpdate_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<7usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<7usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_tileConfigUpdate_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<7usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<7usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -8529,23 +6854,14 @@ impl _NV_ENC_PIC_PARAMS_AV1 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn enableCustomTileConfig_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<8usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<8usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_enableCustomTileConfig_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<8usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<8usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -8564,23 +6880,14 @@ impl _NV_ENC_PIC_PARAMS_AV1 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn filmGrainParamsUpdate_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<9usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<9usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_filmGrainParamsUpdate_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<9usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<9usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -8599,23 +6906,14 @@ impl _NV_ENC_PIC_PARAMS_AV1 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn ltrMarkFrame_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<10usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<10usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_ltrMarkFrame_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<10usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<10usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -8634,23 +6932,14 @@ impl _NV_ENC_PIC_PARAMS_AV1 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn ltrUseFrames_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<11usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<11usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_ltrUseFrames_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<11usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<11usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -8669,23 +6958,14 @@ impl _NV_ENC_PIC_PARAMS_AV1 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn temporalConfigUpdate_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<12usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<12usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_temporalConfigUpdate_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<12usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<12usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -8705,11 +6985,7 @@ impl _NV_ENC_PIC_PARAMS_AV1 {
     #[allow(unnecessary_transmutes)]
     pub unsafe fn reservedBitFields_raw(this: *const Self) -> u32 {
         unsafe {
-            ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<
-                13usize,
-                19u8,
-            >(::std::ptr::addr_of!((*this)._bitfield_1))
-                as u32)
+            ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<13usize, 19u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32)
         }
     }
     #[inline]
@@ -8717,10 +6993,7 @@ impl _NV_ENC_PIC_PARAMS_AV1 {
     pub unsafe fn set_reservedBitFields_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<13usize, 19u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<13usize, 19u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -8763,13 +7036,11 @@ impl _NV_ENC_PIC_PARAMS_AV1 {
             overlayFrameFlag as u64
         });
         __bindgen_bitfield_unit.set_const::<5usize, 1u8>({
-            let showExistingFrameFlag: u32 =
-                unsafe { ::std::mem::transmute(showExistingFrameFlag) };
+            let showExistingFrameFlag: u32 = unsafe { ::std::mem::transmute(showExistingFrameFlag) };
             showExistingFrameFlag as u64
         });
         __bindgen_bitfield_unit.set_const::<6usize, 1u8>({
-            let errorResilientModeFlag: u32 =
-                unsafe { ::std::mem::transmute(errorResilientModeFlag) };
+            let errorResilientModeFlag: u32 = unsafe { ::std::mem::transmute(errorResilientModeFlag) };
             errorResilientModeFlag as u64
         });
         __bindgen_bitfield_unit.set_const::<7usize, 1u8>({
@@ -8777,13 +7048,11 @@ impl _NV_ENC_PIC_PARAMS_AV1 {
             tileConfigUpdate as u64
         });
         __bindgen_bitfield_unit.set_const::<8usize, 1u8>({
-            let enableCustomTileConfig: u32 =
-                unsafe { ::std::mem::transmute(enableCustomTileConfig) };
+            let enableCustomTileConfig: u32 = unsafe { ::std::mem::transmute(enableCustomTileConfig) };
             enableCustomTileConfig as u64
         });
         __bindgen_bitfield_unit.set_const::<9usize, 1u8>({
-            let filmGrainParamsUpdate: u32 =
-                unsafe { ::std::mem::transmute(filmGrainParamsUpdate) };
+            let filmGrainParamsUpdate: u32 = unsafe { ::std::mem::transmute(filmGrainParamsUpdate) };
             filmGrainParamsUpdate as u64
         });
         __bindgen_bitfield_unit.set_const::<10usize, 1u8>({
@@ -8922,23 +7191,14 @@ impl _NV_ENC_LOCK_BITSTREAM {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn doNotWait_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<0usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<0usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_doNotWait_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<0usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<0usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -8957,23 +7217,14 @@ impl _NV_ENC_LOCK_BITSTREAM {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn ltrFrame_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<1usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<1usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_ltrFrame_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<1usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<1usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -8992,23 +7243,14 @@ impl _NV_ENC_LOCK_BITSTREAM {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn getRCStats_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<2usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<2usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_getRCStats_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<2usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<2usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -9027,33 +7269,19 @@ impl _NV_ENC_LOCK_BITSTREAM {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn reservedBitFields_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<3usize, 29u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<3usize, 29u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_reservedBitFields_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<3usize, 29u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<3usize, 29u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
-    pub fn new_bitfield_1(
-        doNotWait: u32,
-        ltrFrame: u32,
-        getRCStats: u32,
-        reservedBitFields: u32,
-    ) -> __BindgenBitfieldUnit<[u8; 4usize]> {
+    pub fn new_bitfield_1(doNotWait: u32, ltrFrame: u32, getRCStats: u32, reservedBitFields: u32) -> __BindgenBitfieldUnit<[u8; 4usize]> {
         let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 4usize]> = Default::default();
         __bindgen_bitfield_unit.set_const::<0usize, 1u8>({
             let doNotWait: u32 = unsafe { ::std::mem::transmute(doNotWait) };
@@ -9103,23 +7331,14 @@ impl _NV_ENC_LOCK_INPUT_BUFFER {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn doNotWait_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<0usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<0usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_doNotWait_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<0usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<0usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -9138,31 +7357,19 @@ impl _NV_ENC_LOCK_INPUT_BUFFER {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn reservedBitFields_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<1usize, 31u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<1usize, 31u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_reservedBitFields_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<1usize, 31u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<1usize, 31u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
-    pub fn new_bitfield_1(
-        doNotWait: u32,
-        reservedBitFields: u32,
-    ) -> __BindgenBitfieldUnit<[u8; 4usize]> {
+    pub fn new_bitfield_1(doNotWait: u32, reservedBitFields: u32) -> __BindgenBitfieldUnit<[u8; 4usize]> {
         let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 4usize]> = Default::default();
         __bindgen_bitfield_unit.set_const::<0usize, 1u8>({
             let doNotWait: u32 = unsafe { ::std::mem::transmute(doNotWait) };
@@ -9224,23 +7431,14 @@ impl _NV_ENC_FENCE_POINT_D3D12 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn bWait_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<0usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<0usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_bWait_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<0usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<0usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -9259,23 +7457,14 @@ impl _NV_ENC_FENCE_POINT_D3D12 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn bSignal_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<1usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<1usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_bSignal_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<1usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<1usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -9294,32 +7483,19 @@ impl _NV_ENC_FENCE_POINT_D3D12 {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn reservedBitField_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<2usize, 30u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<2usize, 30u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_reservedBitField_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<2usize, 30u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<2usize, 30u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
-    pub fn new_bitfield_1(
-        bWait: u32,
-        bSignal: u32,
-        reservedBitField: u32,
-    ) -> __BindgenBitfieldUnit<[u8; 4usize]> {
+    pub fn new_bitfield_1(bWait: u32, bSignal: u32, reservedBitField: u32) -> __BindgenBitfieldUnit<[u8; 4usize]> {
         let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 4usize]> = Default::default();
         __bindgen_bitfield_unit.set_const::<0usize, 1u8>({
             let bWait: u32 = unsafe { ::std::mem::transmute(bWait) };
@@ -9417,23 +7593,14 @@ impl _NV_ENC_STAT {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn ltrFrame_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<0usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<0usize, 1u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_ltrFrame_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<0usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<0usize, 1u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
@@ -9452,31 +7619,19 @@ impl _NV_ENC_STAT {
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn reservedBitFields_raw(this: *const Self) -> u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<1usize, 31u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
+        unsafe { ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<1usize, 31u8>(::std::ptr::addr_of!((*this)._bitfield_1)) as u32) }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
     pub unsafe fn set_reservedBitFields_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<1usize, 31u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<1usize, 31u8>(::std::ptr::addr_of_mut!((*this)._bitfield_1), val as u64)
         }
     }
     #[inline]
     #[allow(unnecessary_transmutes)]
-    pub fn new_bitfield_1(
-        ltrFrame: u32,
-        reservedBitFields: u32,
-    ) -> __BindgenBitfieldUnit<[u8; 4usize]> {
+    pub fn new_bitfield_1(ltrFrame: u32, reservedBitFields: u32) -> __BindgenBitfieldUnit<[u8; 4usize]> {
         let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 4usize]> = Default::default();
         __bindgen_bitfield_unit.set_const::<0usize, 1u8>({
             let ltrFrame: u32 = unsafe { ::std::mem::transmute(ltrFrame) };
@@ -9525,34 +7680,13 @@ pub struct _NV_ENC_OPEN_ENCODE_SESSIONEX_PARAMS {
     pub reserved2: [*mut ::std::os::raw::c_void; 64usize],
 }
 pub type NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS = _NV_ENC_OPEN_ENCODE_SESSIONEX_PARAMS;
-pub type PNVENCOPENENCODESESSION = ::std::option::Option<
-    unsafe extern "C" fn(
-        device: *mut ::std::os::raw::c_void,
-        deviceType: u32,
-        encoder: *mut *mut ::std::os::raw::c_void,
-    ) -> NVENCSTATUS,
->;
-pub type PNVENCGETENCODEGUIDCOUNT = ::std::option::Option<
-    unsafe extern "C" fn(
-        encoder: *mut ::std::os::raw::c_void,
-        encodeGUIDCount: *mut u32,
-    ) -> NVENCSTATUS,
->;
-pub type PNVENCGETENCODEGUIDS = ::std::option::Option<
-    unsafe extern "C" fn(
-        encoder: *mut ::std::os::raw::c_void,
-        GUIDs: *mut GUID,
-        guidArraySize: u32,
-        GUIDCount: *mut u32,
-    ) -> NVENCSTATUS,
->;
-pub type PNVENCGETENCODEPROFILEGUIDCOUNT = ::std::option::Option<
-    unsafe extern "C" fn(
-        encoder: *mut ::std::os::raw::c_void,
-        encodeGUID: GUID,
-        encodeProfileGUIDCount: *mut u32,
-    ) -> NVENCSTATUS,
->;
+pub type PNVENCOPENENCODESESSION =
+    ::std::option::Option<unsafe extern "C" fn(device: *mut ::std::os::raw::c_void, deviceType: u32, encoder: *mut *mut ::std::os::raw::c_void) -> NVENCSTATUS>;
+pub type PNVENCGETENCODEGUIDCOUNT = ::std::option::Option<unsafe extern "C" fn(encoder: *mut ::std::os::raw::c_void, encodeGUIDCount: *mut u32) -> NVENCSTATUS>;
+pub type PNVENCGETENCODEGUIDS =
+    ::std::option::Option<unsafe extern "C" fn(encoder: *mut ::std::os::raw::c_void, GUIDs: *mut GUID, guidArraySize: u32, GUIDCount: *mut u32) -> NVENCSTATUS>;
+pub type PNVENCGETENCODEPROFILEGUIDCOUNT =
+    ::std::option::Option<unsafe extern "C" fn(encoder: *mut ::std::os::raw::c_void, encodeGUID: GUID, encodeProfileGUIDCount: *mut u32) -> NVENCSTATUS>;
 pub type PNVENCGETENCODEPROFILEGUIDS = ::std::option::Option<
     unsafe extern "C" fn(
         encoder: *mut ::std::os::raw::c_void,
@@ -9562,13 +7696,8 @@ pub type PNVENCGETENCODEPROFILEGUIDS = ::std::option::Option<
         GUIDCount: *mut u32,
     ) -> NVENCSTATUS,
 >;
-pub type PNVENCGETINPUTFORMATCOUNT = ::std::option::Option<
-    unsafe extern "C" fn(
-        encoder: *mut ::std::os::raw::c_void,
-        encodeGUID: GUID,
-        inputFmtCount: *mut u32,
-    ) -> NVENCSTATUS,
->;
+pub type PNVENCGETINPUTFORMATCOUNT =
+    ::std::option::Option<unsafe extern "C" fn(encoder: *mut ::std::os::raw::c_void, encodeGUID: GUID, inputFmtCount: *mut u32) -> NVENCSTATUS>;
 pub type PNVENCGETINPUTFORMATS = ::std::option::Option<
     unsafe extern "C" fn(
         encoder: *mut ::std::os::raw::c_void,
@@ -9586,13 +7715,8 @@ pub type PNVENCGETENCODECAPS = ::std::option::Option<
         capsVal: *mut ::std::os::raw::c_int,
     ) -> NVENCSTATUS,
 >;
-pub type PNVENCGETENCODEPRESETCOUNT = ::std::option::Option<
-    unsafe extern "C" fn(
-        encoder: *mut ::std::os::raw::c_void,
-        encodeGUID: GUID,
-        encodePresetGUIDCount: *mut u32,
-    ) -> NVENCSTATUS,
->;
+pub type PNVENCGETENCODEPRESETCOUNT =
+    ::std::option::Option<unsafe extern "C" fn(encoder: *mut ::std::os::raw::c_void, encodeGUID: GUID, encodePresetGUIDCount: *mut u32) -> NVENCSTATUS>;
 pub type PNVENCGETENCODEPRESETGUIDS = ::std::option::Option<
     unsafe extern "C" fn(
         encoder: *mut ::std::os::raw::c_void,
@@ -9603,12 +7727,7 @@ pub type PNVENCGETENCODEPRESETGUIDS = ::std::option::Option<
     ) -> NVENCSTATUS,
 >;
 pub type PNVENCGETENCODEPRESETCONFIG = ::std::option::Option<
-    unsafe extern "C" fn(
-        encoder: *mut ::std::os::raw::c_void,
-        encodeGUID: GUID,
-        presetGUID: GUID,
-        presetConfig: *mut NV_ENC_PRESET_CONFIG,
-    ) -> NVENCSTATUS,
+    unsafe extern "C" fn(encoder: *mut ::std::os::raw::c_void, encodeGUID: GUID, presetGUID: GUID, presetConfig: *mut NV_ENC_PRESET_CONFIG) -> NVENCSTATUS,
 >;
 pub type PNVENCGETENCODEPRESETCONFIGEX = ::std::option::Option<
     unsafe extern "C" fn(
@@ -9619,162 +7738,58 @@ pub type PNVENCGETENCODEPRESETCONFIGEX = ::std::option::Option<
         presetConfig: *mut NV_ENC_PRESET_CONFIG,
     ) -> NVENCSTATUS,
 >;
-pub type PNVENCINITIALIZEENCODER = ::std::option::Option<
-    unsafe extern "C" fn(
-        encoder: *mut ::std::os::raw::c_void,
-        createEncodeParams: *mut NV_ENC_INITIALIZE_PARAMS,
-    ) -> NVENCSTATUS,
->;
-pub type PNVENCCREATEINPUTBUFFER = ::std::option::Option<
-    unsafe extern "C" fn(
-        encoder: *mut ::std::os::raw::c_void,
-        createInputBufferParams: *mut NV_ENC_CREATE_INPUT_BUFFER,
-    ) -> NVENCSTATUS,
->;
-pub type PNVENCDESTROYINPUTBUFFER = ::std::option::Option<
-    unsafe extern "C" fn(
-        encoder: *mut ::std::os::raw::c_void,
-        inputBuffer: NV_ENC_INPUT_PTR,
-    ) -> NVENCSTATUS,
->;
+pub type PNVENCINITIALIZEENCODER =
+    ::std::option::Option<unsafe extern "C" fn(encoder: *mut ::std::os::raw::c_void, createEncodeParams: *mut NV_ENC_INITIALIZE_PARAMS) -> NVENCSTATUS>;
+pub type PNVENCCREATEINPUTBUFFER =
+    ::std::option::Option<unsafe extern "C" fn(encoder: *mut ::std::os::raw::c_void, createInputBufferParams: *mut NV_ENC_CREATE_INPUT_BUFFER) -> NVENCSTATUS>;
+pub type PNVENCDESTROYINPUTBUFFER =
+    ::std::option::Option<unsafe extern "C" fn(encoder: *mut ::std::os::raw::c_void, inputBuffer: NV_ENC_INPUT_PTR) -> NVENCSTATUS>;
 pub type PNVENCCREATEBITSTREAMBUFFER = ::std::option::Option<
-    unsafe extern "C" fn(
-        encoder: *mut ::std::os::raw::c_void,
-        createBitstreamBufferParams: *mut NV_ENC_CREATE_BITSTREAM_BUFFER,
-    ) -> NVENCSTATUS,
+    unsafe extern "C" fn(encoder: *mut ::std::os::raw::c_void, createBitstreamBufferParams: *mut NV_ENC_CREATE_BITSTREAM_BUFFER) -> NVENCSTATUS,
 >;
-pub type PNVENCDESTROYBITSTREAMBUFFER = ::std::option::Option<
-    unsafe extern "C" fn(
-        encoder: *mut ::std::os::raw::c_void,
-        bitstreamBuffer: NV_ENC_OUTPUT_PTR,
-    ) -> NVENCSTATUS,
->;
-pub type PNVENCENCODEPICTURE = ::std::option::Option<
-    unsafe extern "C" fn(
-        encoder: *mut ::std::os::raw::c_void,
-        encodePicParams: *mut NV_ENC_PIC_PARAMS,
-    ) -> NVENCSTATUS,
->;
-pub type PNVENCLOCKBITSTREAM = ::std::option::Option<
-    unsafe extern "C" fn(
-        encoder: *mut ::std::os::raw::c_void,
-        lockBitstreamBufferParams: *mut NV_ENC_LOCK_BITSTREAM,
-    ) -> NVENCSTATUS,
->;
-pub type PNVENCUNLOCKBITSTREAM = ::std::option::Option<
-    unsafe extern "C" fn(
-        encoder: *mut ::std::os::raw::c_void,
-        bitstreamBuffer: NV_ENC_OUTPUT_PTR,
-    ) -> NVENCSTATUS,
->;
-pub type PNVENCLOCKINPUTBUFFER = ::std::option::Option<
-    unsafe extern "C" fn(
-        encoder: *mut ::std::os::raw::c_void,
-        lockInputBufferParams: *mut NV_ENC_LOCK_INPUT_BUFFER,
-    ) -> NVENCSTATUS,
->;
-pub type PNVENCUNLOCKINPUTBUFFER = ::std::option::Option<
-    unsafe extern "C" fn(
-        encoder: *mut ::std::os::raw::c_void,
-        inputBuffer: NV_ENC_INPUT_PTR,
-    ) -> NVENCSTATUS,
->;
-pub type PNVENCGETENCODESTATS = ::std::option::Option<
-    unsafe extern "C" fn(
-        encoder: *mut ::std::os::raw::c_void,
-        encodeStats: *mut NV_ENC_STAT,
-    ) -> NVENCSTATUS,
->;
-pub type PNVENCGETSEQUENCEPARAMS = ::std::option::Option<
-    unsafe extern "C" fn(
-        encoder: *mut ::std::os::raw::c_void,
-        sequenceParamPayload: *mut NV_ENC_SEQUENCE_PARAM_PAYLOAD,
-    ) -> NVENCSTATUS,
->;
-pub type PNVENCREGISTERASYNCEVENT = ::std::option::Option<
-    unsafe extern "C" fn(
-        encoder: *mut ::std::os::raw::c_void,
-        eventParams: *mut NV_ENC_EVENT_PARAMS,
-    ) -> NVENCSTATUS,
->;
-pub type PNVENCUNREGISTERASYNCEVENT = ::std::option::Option<
-    unsafe extern "C" fn(
-        encoder: *mut ::std::os::raw::c_void,
-        eventParams: *mut NV_ENC_EVENT_PARAMS,
-    ) -> NVENCSTATUS,
->;
-pub type PNVENCMAPINPUTRESOURCE = ::std::option::Option<
-    unsafe extern "C" fn(
-        encoder: *mut ::std::os::raw::c_void,
-        mapInputResParams: *mut NV_ENC_MAP_INPUT_RESOURCE,
-    ) -> NVENCSTATUS,
->;
-pub type PNVENCUNMAPINPUTRESOURCE = ::std::option::Option<
-    unsafe extern "C" fn(
-        encoder: *mut ::std::os::raw::c_void,
-        mappedInputBuffer: NV_ENC_INPUT_PTR,
-    ) -> NVENCSTATUS,
->;
-pub type PNVENCDESTROYENCODER = ::std::option::Option<
-    unsafe extern "C" fn(encoder: *mut ::std::os::raw::c_void) -> NVENCSTATUS,
->;
-pub type PNVENCINVALIDATEREFFRAMES = ::std::option::Option<
-    unsafe extern "C" fn(
-        encoder: *mut ::std::os::raw::c_void,
-        invalidRefFrameTimeStamp: u64,
-    ) -> NVENCSTATUS,
->;
+pub type PNVENCDESTROYBITSTREAMBUFFER =
+    ::std::option::Option<unsafe extern "C" fn(encoder: *mut ::std::os::raw::c_void, bitstreamBuffer: NV_ENC_OUTPUT_PTR) -> NVENCSTATUS>;
+pub type PNVENCENCODEPICTURE =
+    ::std::option::Option<unsafe extern "C" fn(encoder: *mut ::std::os::raw::c_void, encodePicParams: *mut NV_ENC_PIC_PARAMS) -> NVENCSTATUS>;
+pub type PNVENCLOCKBITSTREAM =
+    ::std::option::Option<unsafe extern "C" fn(encoder: *mut ::std::os::raw::c_void, lockBitstreamBufferParams: *mut NV_ENC_LOCK_BITSTREAM) -> NVENCSTATUS>;
+pub type PNVENCUNLOCKBITSTREAM =
+    ::std::option::Option<unsafe extern "C" fn(encoder: *mut ::std::os::raw::c_void, bitstreamBuffer: NV_ENC_OUTPUT_PTR) -> NVENCSTATUS>;
+pub type PNVENCLOCKINPUTBUFFER =
+    ::std::option::Option<unsafe extern "C" fn(encoder: *mut ::std::os::raw::c_void, lockInputBufferParams: *mut NV_ENC_LOCK_INPUT_BUFFER) -> NVENCSTATUS>;
+pub type PNVENCUNLOCKINPUTBUFFER =
+    ::std::option::Option<unsafe extern "C" fn(encoder: *mut ::std::os::raw::c_void, inputBuffer: NV_ENC_INPUT_PTR) -> NVENCSTATUS>;
+pub type PNVENCGETENCODESTATS = ::std::option::Option<unsafe extern "C" fn(encoder: *mut ::std::os::raw::c_void, encodeStats: *mut NV_ENC_STAT) -> NVENCSTATUS>;
+pub type PNVENCGETSEQUENCEPARAMS =
+    ::std::option::Option<unsafe extern "C" fn(encoder: *mut ::std::os::raw::c_void, sequenceParamPayload: *mut NV_ENC_SEQUENCE_PARAM_PAYLOAD) -> NVENCSTATUS>;
+pub type PNVENCREGISTERASYNCEVENT =
+    ::std::option::Option<unsafe extern "C" fn(encoder: *mut ::std::os::raw::c_void, eventParams: *mut NV_ENC_EVENT_PARAMS) -> NVENCSTATUS>;
+pub type PNVENCUNREGISTERASYNCEVENT =
+    ::std::option::Option<unsafe extern "C" fn(encoder: *mut ::std::os::raw::c_void, eventParams: *mut NV_ENC_EVENT_PARAMS) -> NVENCSTATUS>;
+pub type PNVENCMAPINPUTRESOURCE =
+    ::std::option::Option<unsafe extern "C" fn(encoder: *mut ::std::os::raw::c_void, mapInputResParams: *mut NV_ENC_MAP_INPUT_RESOURCE) -> NVENCSTATUS>;
+pub type PNVENCUNMAPINPUTRESOURCE =
+    ::std::option::Option<unsafe extern "C" fn(encoder: *mut ::std::os::raw::c_void, mappedInputBuffer: NV_ENC_INPUT_PTR) -> NVENCSTATUS>;
+pub type PNVENCDESTROYENCODER = ::std::option::Option<unsafe extern "C" fn(encoder: *mut ::std::os::raw::c_void) -> NVENCSTATUS>;
+pub type PNVENCINVALIDATEREFFRAMES =
+    ::std::option::Option<unsafe extern "C" fn(encoder: *mut ::std::os::raw::c_void, invalidRefFrameTimeStamp: u64) -> NVENCSTATUS>;
 pub type PNVENCOPENENCODESESSIONEX = ::std::option::Option<
-    unsafe extern "C" fn(
-        openSessionExParams: *mut NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS,
-        encoder: *mut *mut ::std::os::raw::c_void,
-    ) -> NVENCSTATUS,
+    unsafe extern "C" fn(openSessionExParams: *mut NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS, encoder: *mut *mut ::std::os::raw::c_void) -> NVENCSTATUS,
 >;
-pub type PNVENCREGISTERRESOURCE = ::std::option::Option<
-    unsafe extern "C" fn(
-        encoder: *mut ::std::os::raw::c_void,
-        registerResParams: *mut NV_ENC_REGISTER_RESOURCE,
-    ) -> NVENCSTATUS,
->;
-pub type PNVENCUNREGISTERRESOURCE = ::std::option::Option<
-    unsafe extern "C" fn(
-        encoder: *mut ::std::os::raw::c_void,
-        registeredRes: NV_ENC_REGISTERED_PTR,
-    ) -> NVENCSTATUS,
->;
-pub type PNVENCRECONFIGUREENCODER = ::std::option::Option<
-    unsafe extern "C" fn(
-        encoder: *mut ::std::os::raw::c_void,
-        reInitEncodeParams: *mut NV_ENC_RECONFIGURE_PARAMS,
-    ) -> NVENCSTATUS,
->;
-pub type PNVENCCREATEMVBUFFER = ::std::option::Option<
-    unsafe extern "C" fn(
-        encoder: *mut ::std::os::raw::c_void,
-        createMVBufferParams: *mut NV_ENC_CREATE_MV_BUFFER,
-    ) -> NVENCSTATUS,
->;
-pub type PNVENCDESTROYMVBUFFER = ::std::option::Option<
-    unsafe extern "C" fn(
-        encoder: *mut ::std::os::raw::c_void,
-        mvBuffer: NV_ENC_OUTPUT_PTR,
-    ) -> NVENCSTATUS,
->;
-pub type PNVENCRUNMOTIONESTIMATIONONLY = ::std::option::Option<
-    unsafe extern "C" fn(
-        encoder: *mut ::std::os::raw::c_void,
-        meOnlyParams: *mut NV_ENC_MEONLY_PARAMS,
-    ) -> NVENCSTATUS,
->;
-pub type PNVENCGETLASTERROR = ::std::option::Option<
-    unsafe extern "C" fn(encoder: *mut ::std::os::raw::c_void) -> *const ::std::os::raw::c_char,
->;
+pub type PNVENCREGISTERRESOURCE =
+    ::std::option::Option<unsafe extern "C" fn(encoder: *mut ::std::os::raw::c_void, registerResParams: *mut NV_ENC_REGISTER_RESOURCE) -> NVENCSTATUS>;
+pub type PNVENCUNREGISTERRESOURCE =
+    ::std::option::Option<unsafe extern "C" fn(encoder: *mut ::std::os::raw::c_void, registeredRes: NV_ENC_REGISTERED_PTR) -> NVENCSTATUS>;
+pub type PNVENCRECONFIGUREENCODER =
+    ::std::option::Option<unsafe extern "C" fn(encoder: *mut ::std::os::raw::c_void, reInitEncodeParams: *mut NV_ENC_RECONFIGURE_PARAMS) -> NVENCSTATUS>;
+pub type PNVENCCREATEMVBUFFER =
+    ::std::option::Option<unsafe extern "C" fn(encoder: *mut ::std::os::raw::c_void, createMVBufferParams: *mut NV_ENC_CREATE_MV_BUFFER) -> NVENCSTATUS>;
+pub type PNVENCDESTROYMVBUFFER = ::std::option::Option<unsafe extern "C" fn(encoder: *mut ::std::os::raw::c_void, mvBuffer: NV_ENC_OUTPUT_PTR) -> NVENCSTATUS>;
+pub type PNVENCRUNMOTIONESTIMATIONONLY =
+    ::std::option::Option<unsafe extern "C" fn(encoder: *mut ::std::os::raw::c_void, meOnlyParams: *mut NV_ENC_MEONLY_PARAMS) -> NVENCSTATUS>;
+pub type PNVENCGETLASTERROR = ::std::option::Option<unsafe extern "C" fn(encoder: *mut ::std::os::raw::c_void) -> *const ::std::os::raw::c_char>;
 pub type PNVENCSETIOCUDASTREAMS = ::std::option::Option<
-    unsafe extern "C" fn(
-        encoder: *mut ::std::os::raw::c_void,
-        inputStream: NV_ENC_CUSTREAM_PTR,
-        outputStream: NV_ENC_CUSTREAM_PTR,
-    ) -> NVENCSTATUS,
+    unsafe extern "C" fn(encoder: *mut ::std::os::raw::c_void, inputStream: NV_ENC_CUSTREAM_PTR, outputStream: NV_ENC_CUSTREAM_PTR) -> NVENCSTATUS,
 >;
 pub type PNVENCGETSEQUENCEPARAMEX = ::std::option::Option<
     unsafe extern "C" fn(
@@ -9783,18 +7798,10 @@ pub type PNVENCGETSEQUENCEPARAMEX = ::std::option::Option<
         sequenceParamPayload: *mut NV_ENC_SEQUENCE_PARAM_PAYLOAD,
     ) -> NVENCSTATUS,
 >;
-pub type PNVENCRESTOREENCODERSTATE = ::std::option::Option<
-    unsafe extern "C" fn(
-        encoder: *mut ::std::os::raw::c_void,
-        restoreState: *mut NV_ENC_RESTORE_ENCODER_STATE_PARAMS,
-    ) -> NVENCSTATUS,
->;
-pub type PNVENCLOOKAHEADPICTURE = ::std::option::Option<
-    unsafe extern "C" fn(
-        encoder: *mut ::std::os::raw::c_void,
-        lookaheadParams: *mut NV_ENC_LOOKAHEAD_PIC_PARAMS,
-    ) -> NVENCSTATUS,
->;
+pub type PNVENCRESTOREENCODERSTATE =
+    ::std::option::Option<unsafe extern "C" fn(encoder: *mut ::std::os::raw::c_void, restoreState: *mut NV_ENC_RESTORE_ENCODER_STATE_PARAMS) -> NVENCSTATUS>;
+pub type PNVENCLOOKAHEADPICTURE =
+    ::std::option::Option<unsafe extern "C" fn(encoder: *mut ::std::os::raw::c_void, lookaheadParams: *mut NV_ENC_LOOKAHEAD_PIC_PARAMS) -> NVENCSTATUS>;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct _NV_ENCODE_API_FUNCTION_LIST {

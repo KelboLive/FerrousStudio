@@ -36,11 +36,19 @@ fn preview_is_drawn_on_the_lent_device() {
 
     // Read it back here (as the window would sample it) to check the picture.
     let first_pixel = |tex: &wgpu::Texture| -> Vec<u8> {
-        let buf = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 256 * u64::from(tex.height()), usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+        let buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 256 * u64::from(tex.height()),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
         let mut enc = device.create_command_encoder(&Default::default());
         enc.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo { texture: tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-            wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: Some(tex.height()) } },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buf,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: Some(tex.height()) },
+            },
             wgpu::Extent3d { width: tex.width(), height: tex.height(), depth_or_array_layers: 1 },
         );
         queue.submit([enc.finish()]);
@@ -49,7 +57,12 @@ fn preview_is_drawn_on_the_lent_device() {
         let px = buf.slice(..).get_mapped_range().expect("mapped")[..4].to_vec();
         px
     };
-    let buf = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 256 * 16, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 256 * 16,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
     let mut enc = device.create_command_encoder(&Default::default());
     enc.copy_texture_to_buffer(
         wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },

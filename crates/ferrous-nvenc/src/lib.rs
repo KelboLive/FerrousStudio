@@ -150,16 +150,20 @@ impl Api {
         type GetMax = unsafe extern "C" fn(*mut u32) -> NVENCSTATUS;
         type Create = unsafe extern "C" fn(*mut NV_ENCODE_API_FUNCTION_LIST) -> NVENCSTATUS;
         // SAFETY: symbol types match the header's declarations.
-        let (get_max, create) = unsafe {
-            (*lib.get::<GetMax>(b"NvEncodeAPIGetMaxSupportedVersion\0")?, *lib.get::<Create>(b"NvEncodeAPICreateInstance\0")?)
-        };
+        let (get_max, create) = unsafe { (*lib.get::<GetMax>(b"NvEncodeAPIGetMaxSupportedVersion\0")?, *lib.get::<Create>(b"NvEncodeAPICreateInstance\0")?) };
         let mut v = 0u32;
         // SAFETY: writes one u32.
         check("version query", unsafe { get_max(&mut v) })?;
         let driver_version = (v >> 4, v & 0xf);
         let ours = (NVENCAPI_MAJOR_VERSION, NVENCAPI_MINOR_VERSION);
         if driver_version < ours {
-            anyhow::bail!("the NVIDIA driver supports encoder API {}.{}, Ferrous Studio needs {}.{}: update the driver", driver_version.0, driver_version.1, ours.0, ours.1);
+            anyhow::bail!(
+                "the NVIDIA driver supports encoder API {}.{}, Ferrous Studio needs {}.{}: update the driver",
+                driver_version.0,
+                driver_version.1,
+                ours.0,
+                ours.1
+            );
         }
         // SAFETY: the list is plain data (u32s, pointers); all-zero is its documented initial state.
         let mut f: NV_ENCODE_API_FUNCTION_LIST = unsafe { std::mem::zeroed() };
@@ -196,7 +200,8 @@ impl Session<'_> {
     /// Codecs this GPU can encode.
     pub fn codecs(&self) -> anyhow::Result<Vec<Codec>> {
         let f = &self.api.f;
-        let (count_fn, list_fn) = (f.nvEncGetEncodeGUIDCount.ok_or_else(|| anyhow::anyhow!("no GUID count"))?, f.nvEncGetEncodeGUIDs.ok_or_else(|| anyhow::anyhow!("no GUID list"))?);
+        let (count_fn, list_fn) =
+            (f.nvEncGetEncodeGUIDCount.ok_or_else(|| anyhow::anyhow!("no GUID count"))?, f.nvEncGetEncodeGUIDs.ok_or_else(|| anyhow::anyhow!("no GUID list"))?);
         let mut n = 0u32;
         // SAFETY: valid session; writes one u32.
         check("codec count", unsafe { count_fn(self.enc, &mut n) })?;

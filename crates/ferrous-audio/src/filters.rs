@@ -36,24 +36,24 @@ impl State {
     fn new(f: &AudioFilter) -> Self {
         match *f {
             AudioFilter::Plugin { ref plugin, ref settings } => State::Plugin(
-                ferrous_plugins::Instance::new(plugin, settings, ferrous_plugins::Kind::AudioFilter)
-                    .map_err(|e| log::warn!("audio plugin: {e}"))
-                    .ok(),
+                ferrous_plugins::Instance::new(plugin, settings, ferrous_plugins::Kind::AudioFilter).map_err(|e| log::warn!("audio plugin: {e}")).ok(),
             ),
             AudioFilter::Vst3 { ref path, ref cid, ref name, ref state } => State::Vst3(
-                ferrous_vst3::Plugin::load(std::path::Path::new(path), cid, SAMPLE_RATE as f64, crate::CHUNK_FRAMES, (!state.is_empty()).then_some(state.as_str()))
-                    .map(Box::new)
-                    .map_err(|e| log::warn!("VST3 {name}: {e:#}"))
-                    .ok(),
+                ferrous_vst3::Plugin::load(
+                    std::path::Path::new(path),
+                    cid,
+                    SAMPLE_RATE as f64,
+                    crate::CHUNK_FRAMES,
+                    (!state.is_empty()).then_some(state.as_str()),
+                )
+                .map(Box::new)
+                .map_err(|e| log::warn!("VST3 {name}: {e:#}"))
+                .ok(),
             ),
             AudioFilter::Gain { db } => State::Gain { gain: db_to_lin(db) },
-            AudioFilter::NoiseSuppression => State::Suppress {
-                l: DenoiseState::new(),
-                r: DenoiseState::new(),
-                inl: Vec::new(),
-                inr: Vec::new(),
-                out: Vec::new(),
-            },
+            AudioFilter::NoiseSuppression => {
+                State::Suppress { l: DenoiseState::new(), r: DenoiseState::new(), inl: Vec::new(), inr: Vec::new(), out: Vec::new() }
+            }
             AudioFilter::NoiseGate { open_db, close_db, attack_ms, hold_ms, release_ms } => State::Gate {
                 open: db_to_lin(open_db),
                 close: db_to_lin(close_db.min(open_db)),
@@ -75,14 +75,9 @@ impl State {
             },
             // A limiter is a compressor with an infinite ratio and a
             // near-instant attack, followed by a safety clip below.
-            AudioFilter::Limiter { threshold_db, release_ms } => State::Comp {
-                ratio: f32::INFINITY,
-                thr: threshold_db,
-                attack: 0.0,
-                release: coef(release_ms),
-                makeup: 1.0,
-                env_db: -120.0,
-            },
+            AudioFilter::Limiter { threshold_db, release_ms } => {
+                State::Comp { ratio: f32::INFINITY, thr: threshold_db, attack: 0.0, release: coef(release_ms), makeup: 1.0, env_db: -120.0 }
+            }
         }
     }
 

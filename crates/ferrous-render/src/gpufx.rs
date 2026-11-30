@@ -140,7 +140,11 @@ fn target_usage() -> wgpu::TextureUsages {
 impl Fx {
     pub(crate) fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         let entry = |binding: u32, ty: wgpu::BindingType| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::FRAGMENT, ty, count: None };
-        let tex = |dim: wgpu::TextureViewDimension| wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: dim, multisampled: false };
+        let tex = |dim: wgpu::TextureViewDimension| wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+            view_dimension: dim,
+            multisampled: false,
+        };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("fx"),
             entries: &[
@@ -151,7 +155,8 @@ impl Fx {
             ],
         });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("fx"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("fx"), bind_group_layouts: &[Some(&layout)], ..Default::default() });
+        let pl =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("fx"), bind_group_layouts: &[Some(&layout)], ..Default::default() });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("fx"),
             layout: Some(&pl),
@@ -340,7 +345,11 @@ impl Fx {
         let mut cur = src.clone();
         for op in ops {
             let params = Self::params(op, size);
-            let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("fx params"), contents: bytemuck::bytes_of(&params), usage: wgpu::BufferUsages::UNIFORM });
+            let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("fx params"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
             let lut = match op {
                 GpuFilter::Lut { lut, .. } => self.lut_view(device, queue, lut),
                 _ => self.dummy_lut.clone(),

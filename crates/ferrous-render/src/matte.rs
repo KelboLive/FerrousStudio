@@ -48,10 +48,7 @@ impl MatteWorker {
         let shared = Arc::new(Shared::default());
         let stop = Arc::new(AtomicBool::new(false));
         let (sh, st) = (shared.clone(), stop.clone());
-        let thread = thread::Builder::new()
-            .name("background-removal".into())
-            .spawn(move || run(sh, st))
-            .ok();
+        let thread = thread::Builder::new().name("background-removal".into()).spawn(move || run(sh, st)).ok();
         Self { shared, stop, thread, last_sent: None }
     }
 

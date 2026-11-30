@@ -163,13 +163,8 @@ impl JpegDecoder {
             return None;
         }
         let (mut buf, _) = self.pool.take(size);
-        let image = turbojpeg::Image {
-            pixels: buf.as_mut_slice(),
-            width: w as usize,
-            pitch: w as usize * 4,
-            height: h as usize,
-            format: turbojpeg::PixelFormat::BGRA,
-        };
+        let image =
+            turbojpeg::Image { pixels: buf.as_mut_slice(), width: w as usize, pitch: w as usize * 4, height: h as usize, format: turbojpeg::PixelFormat::BGRA };
         self.d.decompress(jpeg, image).ok()?;
         // The decoder writes B, G, R and padding; make the padding opaque.
         buf.par_chunks_exact_mut(4 * 1024).for_each(|c| c.chunks_exact_mut(4).for_each(|p| p[3] = 255));
@@ -224,9 +219,7 @@ impl LosslessEncoder {
     /// `force_key` when a new receiver joins or one missed a delta.
     /// Returns the payload and whether it is a keyframe.
     pub fn encode(&mut self, frame: &VideoFrame, ts: u64, force_key: bool) -> (Vec<u8>, bool) {
-        let key = force_key
-            || self.since_key >= 120
-            || self.prev.as_ref().is_none_or(|p| (p.width, p.height) != (frame.width, frame.height));
+        let key = force_key || self.since_key >= 120 || self.prev.as_ref().is_none_or(|p| (p.width, p.height) != (frame.width, frame.height));
         self.since_key = if key { 0 } else { self.since_key + 1 };
         let cur = frame.data.as_slice();
         let n = chunk_len(cur.len());
@@ -352,9 +345,9 @@ mod tests {
         assert_eq!((ts, w, h), (42, 320, 180));
         let d = JpegDecoder::new().unwrap().decode(rest, w, h).unwrap();
         assert!(d.data.chunks_exact(4).all(|p| p[3] == 255), "decoded frames are opaque");
-        let err: f64 = f.data.chunks_exact(4).zip(d.data.chunks_exact(4))
-            .map(|(a, b)| (0..3).map(|c| (a[c] as f64 - b[c] as f64).abs()).sum::<f64>())
-            .sum::<f64>() / (320.0 * 180.0 * 3.0);
+        let err: f64 =
+            f.data.chunks_exact(4).zip(d.data.chunks_exact(4)).map(|(a, b)| (0..3).map(|c| (a[c] as f64 - b[c] as f64).abs()).sum::<f64>()).sum::<f64>()
+                / (320.0 * 180.0 * 3.0);
         assert!(err < 4.0, "mean error {err}");
         assert!(enc.len() < f.byte_len() / 5, "compressed {} vs {}", enc.len(), f.byte_len());
     }
@@ -427,9 +420,14 @@ mod tests {
         let mut back = vec![0u8; (w * h * 4) as usize];
         nv12_to_bgra(&nv12, w as usize, h as usize, &mut back);
         // Chroma is shared by 2x2 pixels, so compare a smooth area's average.
-        let err: f64 = f.data.chunks_exact(4).zip(back.chunks_exact(4)).skip(16 * w as usize)
+        let err: f64 = f
+            .data
+            .chunks_exact(4)
+            .zip(back.chunks_exact(4))
+            .skip(16 * w as usize)
             .map(|(a, b)| (0..3).map(|c| (a[c] as f64 - b[c] as f64).abs()).sum::<f64>())
-            .sum::<f64>() / ((w * h / 2) as f64 * 3.0);
+            .sum::<f64>()
+            / ((w * h / 2) as f64 * 3.0);
         assert!(err < 6.0, "mean error {err}");
         let grey = VideoFrame::solid(w, h, [128, 128, 128, 255]);
         conv.convert(&grey.data, &mut nv12);

@@ -1,9 +1,7 @@
 use std::sync::Arc;
 
 use eframe::egui::{self, ComboBox, DragValue, RichText};
-use ferrous_core::{
-    AudioCodec, EncoderSettings, RateControl, RecordingFormat, RendererMode, Settings, STREAM_SERVICES,
-};
+use ferrous_core::{AudioCodec, EncoderSettings, RateControl, RecordingFormat, RendererMode, Settings, STREAM_SERVICES};
 use ferrous_encode::{catalog, ProbeResult};
 use parking_lot::Mutex;
 
@@ -200,64 +198,60 @@ impl SettingsWindow {
             return action;
         }
         let mut open = self.open;
-        egui::Window::new("Settings")
-            .open(&mut open)
-            .default_size([720.0, 560.0])
-            .collapsible(false)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("🔍 Search settings…").desired_width(220.0));
-                    if !self.search.is_empty() && ui.small_button("✖").clicked() {
+        egui::Window::new("Settings").open(&mut open).default_size([720.0, 560.0]).collapsible(false).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("🔍 Search settings…").desired_width(220.0));
+                if !self.search.is_empty() && ui.small_button("✖").clicked() {
+                    self.search.clear();
+                }
+            });
+            let hits = search_hits(&self.search);
+            if !self.search.trim().is_empty() {
+                if hits.is_empty() {
+                    ui.label(RichText::new("Nothing matches. Try a shorter word, like \"key\" or \"fps\".").small().color(theme::muted()));
+                }
+                for (name, tab) in hits.iter().take(8) {
+                    if ui.add(egui::Button::new(format!("{name}   ›   {}", tab_name(*tab))).frame(false)).clicked() {
+                        self.tab = *tab;
                         self.search.clear();
                     }
-                });
-                let hits = search_hits(&self.search);
-                if !self.search.trim().is_empty() {
-                    if hits.is_empty() {
-                        ui.label(RichText::new("Nothing matches. Try a shorter word, like \"key\" or \"fps\".").small().color(theme::muted()));
-                    }
-                    for (name, tab) in hits.iter().take(8) {
-                        if ui.add(egui::Button::new(format!("{name}   ›   {}", tab_name(*tab))).frame(false)).clicked() {
-                            self.tab = *tab;
-                            self.search.clear();
-                        }
+                }
+            }
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                for tab in [Tab::General, Tab::Stream, Tab::Recording, Tab::Video, Tab::Audio, Tab::Hotkeys, Tab::Link, Tab::Advanced] {
+                    ui.selectable_value(&mut self.tab, tab, tab_name(tab));
+                }
+            });
+            ui.separator();
+            egui::ScrollArea::vertical().max_height(440.0).show(ui, |ui| match self.tab {
+                Tab::General => self.appearance(ui),
+                Tab::Stream => self.stream_tab(ui, probe),
+                Tab::Recording => self.record_tab(ui, probe),
+                Tab::Video => self.video_tab(ui),
+                Tab::Audio => self.audio_tab(ui),
+                Tab::Hotkeys => self.hotkeys_tab(ui),
+                Tab::Link => self.link_tab(ui, probe),
+                Tab::Advanced => {
+                    if self.advanced_tab(ui, probe) {
+                        action = SettingsAction::Reprobe;
                     }
                 }
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    for tab in [Tab::General, Tab::Stream, Tab::Recording, Tab::Video, Tab::Audio, Tab::Hotkeys, Tab::Link, Tab::Advanced] {
-                        ui.selectable_value(&mut self.tab, tab, tab_name(tab));
-                    }
-                });
-                ui.separator();
-                egui::ScrollArea::vertical().max_height(440.0).show(ui, |ui| match self.tab {
-                    Tab::General => self.appearance(ui),
-                    Tab::Stream => self.stream_tab(ui, probe),
-                    Tab::Recording => self.record_tab(ui, probe),
-                    Tab::Video => self.video_tab(ui),
-                    Tab::Audio => self.audio_tab(ui),
-                    Tab::Hotkeys => self.hotkeys_tab(ui),
-                    Tab::Link => self.link_tab(ui, probe),
-                    Tab::Advanced => {
-                        if self.advanced_tab(ui, probe) {
-                            action = SettingsAction::Reprobe;
-                        }
-                    }
-                });
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button("Apply").clicked() {
-                        action = SettingsAction::Apply(Box::new(self.draft.clone()));
-                    }
-                    if ui.button(RichText::new("OK").strong()).clicked() {
-                        action = SettingsAction::Apply(Box::new(self.draft.clone()));
-                        self.open = false;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        self.open = false;
-                    }
-                });
             });
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("Apply").clicked() {
+                    action = SettingsAction::Apply(Box::new(self.draft.clone()));
+                }
+                if ui.button(RichText::new("OK").strong()).clicked() {
+                    action = SettingsAction::Apply(Box::new(self.draft.clone()));
+                    self.open = false;
+                }
+                if ui.button("Cancel").clicked() {
+                    self.open = false;
+                }
+            });
+        });
         if !open {
             self.open = false;
         }
@@ -304,11 +298,7 @@ impl SettingsWindow {
             });
             ui.end_row();
         });
-        ui.label(
-            RichText::new("RTMP/RTMPS, SRT (srt://…) and WHIP (https://…) are supported.")
-                .small()
-                .color(theme::muted()),
-        );
+        ui.label(RichText::new("RTMP/RTMPS, SRT (srt://…) and WHIP (https://…) are supported.").small().color(theme::muted()));
         ui.add_space(10.0);
         crate::widgets::section_title(ui, "Video encoder");
         encoder_editor(ui, "stream_enc", &mut s.encoder, probe);
@@ -324,10 +314,15 @@ impl SettingsWindow {
                     ui.horizontal(|ui| {
                         ui.checkbox(&mut d.enabled, "");
                         ui.add(egui::TextEdit::singleline(&mut d.name).desired_width(160.0));
-                        ComboBox::from_id_salt("canvas").selected_text(match d.canvas { ferrous_core::Canvas::Main => "Main canvas", ferrous_core::Canvas::Vertical => "Vertical canvas" }).show_ui(ui, |ui| {
-                            ui.selectable_value(&mut d.canvas, ferrous_core::Canvas::Main, "Main canvas");
-                            ui.selectable_value(&mut d.canvas, ferrous_core::Canvas::Vertical, "Vertical canvas");
-                        });
+                        ComboBox::from_id_salt("canvas")
+                            .selected_text(match d.canvas {
+                                ferrous_core::Canvas::Main => "Main canvas",
+                                ferrous_core::Canvas::Vertical => "Vertical canvas",
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut d.canvas, ferrous_core::Canvas::Main, "Main canvas");
+                                ui.selectable_value(&mut d.canvas, ferrous_core::Canvas::Vertical, "Vertical canvas");
+                            });
                         if ui.small_button("✖").clicked() {
                             remove = Some(i);
                         }
@@ -360,11 +355,15 @@ impl SettingsWindow {
         }
         ui.horizontal(|ui| {
             if ui.button("+ Add destination").clicked() {
-                self.draft.destinations.push(ferrous_core::StreamDestination { name: format!("Destination {}", self.draft.destinations.len() + 1), ..Default::default() });
+                self.draft
+                    .destinations
+                    .push(ferrous_core::StreamDestination { name: format!("Destination {}", self.draft.destinations.len() + 1), ..Default::default() });
             }
             if ui.button("+ TikTok LIVE (vertical)").clicked() {
                 let enc = match probe {
-                    ProbeState::Done(p) => ferrous_encode::autoconfig::pick_encoder(&p.working, ferrous_encode::autoconfig::Goal::Streaming).map(|e| e.name).unwrap_or("libx264"),
+                    ProbeState::Done(p) => {
+                        ferrous_encode::autoconfig::pick_encoder(&p.working, ferrous_encode::autoconfig::Goal::Streaming).map(|e| e.name).unwrap_or("libx264")
+                    }
                     _ => "libx264",
                 };
                 self.draft.destinations.push(ferrous_core::StreamDestination::tiktok(enc));
@@ -392,8 +391,7 @@ impl SettingsWindow {
             });
             ui.end_row();
             crate::widgets::row_label(ui, "File name");
-            ui.add(egui::TextEdit::singleline(&mut r.filename_format).desired_width(220.0))
-                .on_hover_text("strftime format, e.g. %Y-%m-%d %H-%M-%S");
+            ui.add(egui::TextEdit::singleline(&mut r.filename_format).desired_width(220.0)).on_hover_text("strftime format, e.g. %Y-%m-%d %H-%M-%S");
             ui.end_row();
             crate::widgets::row_label(ui, "Format");
             ComboBox::from_id_salt("fmt").selected_text(r.format.label()).show_ui(ui, |ui| {
@@ -421,9 +419,7 @@ impl SettingsWindow {
         });
         if matches!(r.format, RecordingFormat::Mp4 | RecordingFormat::Mov) {
             ui.label(
-                RichText::new("⚠ MP4/MOV files are unreadable if the app crashes mid-recording. MKV or fragmented MP4 are safer.")
-                    .small()
-                    .color(theme::warn()),
+                RichText::new("⚠ MP4/MOV files are unreadable if the app crashes mid-recording. MKV or fragmented MP4 are safer.").small().color(theme::warn()),
             );
         }
         ui.horizontal(|ui| {
@@ -466,8 +462,7 @@ impl SettingsWindow {
 
     fn video_tab(&mut self, ui: &mut egui::Ui) {
         let v = &mut self.draft.video;
-        const PRESETS: &[(u32, u32)] =
-            &[(3840, 2160), (2560, 1440), (1920, 1080), (1600, 900), (1280, 720), (854, 480)];
+        const PRESETS: &[(u32, u32)] = &[(3840, 2160), (2560, 1440), (1920, 1080), (1600, 900), (1280, 720), (854, 480)];
         egui::Grid::new("video").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
             crate::widgets::row_label(ui, "Base (canvas) resolution");
             res_picker(ui, "base", &mut v.base_width, &mut v.base_height, PRESETS);
@@ -549,11 +544,7 @@ impl SettingsWindow {
             device_picker(ui, "mondev", &mut a.monitor_device, &self.outputs);
             ui.end_row();
         });
-        ui.label(
-            RichText::new("Desktop audio is captured with WASAPI loopback from the chosen output device.")
-                .small()
-                .color(theme::muted()),
-        );
+        ui.label(RichText::new("Desktop audio is captured with WASAPI loopback from the chosen output device.").small().color(theme::muted()));
     }
 
     fn link_tab(&mut self, ui: &mut egui::Ui, probe: &ProbeState) {
@@ -740,8 +731,11 @@ impl SettingsWindow {
             ui.push_id(i, |ui| {
                 ui.horizontal(|ui| {
                     let valid = crate::hotkeys::parse(&hk.keys).is_ok();
-                    ui.add(egui::TextEdit::singleline(&mut hk.keys).desired_width(130.0).hint_text("Ctrl+Shift+R"))
-                        .on_hover_text(if valid { "OK" } else { "Not a valid key combination" });
+                    ui.add(egui::TextEdit::singleline(&mut hk.keys).desired_width(130.0).hint_text("Ctrl+Shift+R")).on_hover_text(if valid {
+                        "OK"
+                    } else {
+                        "Not a valid key combination"
+                    });
                     ui.label(if valid { RichText::new("✔").color(theme::ok()) } else { RichText::new("✖").color(theme::live()) });
                     ComboBox::from_id_salt("act").selected_text(hk.action.label()).width(190.0).show_ui(ui, |ui| {
                         for a in ferrous_core::HotkeyAction::all() {
@@ -810,10 +804,16 @@ impl SettingsWindow {
                     let chosen = self.draft.ui.theme == t.id;
                     let p = ui.painter();
                     p.rect_filled(rect, 10.0, t.bg);
-                    let strip = egui::Rect::from_min_max(egui::pos2(rect.left() + 10.0, rect.bottom() - 18.0), egui::pos2(rect.right() - 10.0, rect.bottom() - 10.0));
+                    let strip =
+                        egui::Rect::from_min_max(egui::pos2(rect.left() + 10.0, rect.bottom() - 18.0), egui::pos2(rect.right() - 10.0, rect.bottom() - 10.0));
                     theme::gradient_rect(p, strip, t.accent, t.accent2, 4.0);
                     p.text(rect.left_top() + egui::vec2(10.0, 8.0), egui::Align2::LEFT_TOP, t.name, egui::FontId::proportional(13.0), t.text);
-                    p.rect_stroke(rect, 10.0, egui::Stroke::new(if chosen { 2.0 } else { 1.0 }, if chosen { t.accent } else { t.border }), egui::StrokeKind::Inside);
+                    p.rect_stroke(
+                        rect,
+                        10.0,
+                        egui::Stroke::new(if chosen { 2.0 } else { 1.0 }, if chosen { t.accent } else { t.border }),
+                        egui::StrokeKind::Inside,
+                    );
                     if resp.clicked() {
                         self.draft.ui.theme = t.id.to_string();
                     }
@@ -840,7 +840,13 @@ impl SettingsWindow {
                     ui.selectable_value(&mut self.draft.ui.motion, i as u8, *n);
                 }
             });
-            ui.label(RichText::new("Animated backgrounds (rain, glows, stars), fades and sliding. Reduced runs backgrounds at 30 fps; Off: nothing moves unless you move it.").small().color(theme::muted()));
+            ui.label(
+                RichText::new(
+                    "Animated backgrounds (rain, glows, stars), fades and sliding. Reduced runs backgrounds at 30 fps; Off: nothing moves unless you move it.",
+                )
+                .small()
+                .color(theme::muted()),
+            );
         });
         ui.horizontal(|ui| {
             crate::widgets::row_label(ui, "Window frame rate");
@@ -850,7 +856,11 @@ impl SettingsWindow {
                     ui.selectable_value(&mut self.draft.ui.max_fps, v, label(v));
                 }
             });
-            ui.label(RichText::new("The most times a second Ferrous Studio redraws its own window. It doesn't change your video's frame rate. Lower uses less GPU.").small().color(theme::muted()));
+            ui.label(
+                RichText::new("The most times a second Ferrous Studio redraws its own window. It doesn't change your video's frame rate. Lower uses less GPU.")
+                    .small()
+                    .color(theme::muted()),
+            );
         });
         ui.add_space(10.0);
         crate::widgets::section_title(ui, "Accessibility");
@@ -862,12 +872,17 @@ impl SettingsWindow {
                 }
             }
         });
-        ui.label(RichText::new("Makes text, buttons and everything else bigger or smaller. Ctrl + / Ctrl − / Ctrl 0 work anywhere.").small().color(theme::muted()));
-        ui.checkbox(&mut self.draft.ui.high_contrast, "High-contrast colours").on_hover_text("Black background, white text and strong outlines. Easier on tired or low-vision eyes.");
-        ui.checkbox(&mut self.draft.ui.meter_patterns, "Colour-blind-friendly level meters").on_hover_text("Meters get a hatched pattern in the loud zones and a palette that doesn't rely on red versus green.");
+        ui.label(
+            RichText::new("Makes text, buttons and everything else bigger or smaller. Ctrl + / Ctrl − / Ctrl 0 work anywhere.").small().color(theme::muted()),
+        );
+        ui.checkbox(&mut self.draft.ui.high_contrast, "High-contrast colours")
+            .on_hover_text("Black background, white text and strong outlines. Easier on tired or low-vision eyes.");
+        ui.checkbox(&mut self.draft.ui.meter_patterns, "Colour-blind-friendly level meters")
+            .on_hover_text("Meters get a hatched pattern in the loud zones and a palette that doesn't rely on red versus green.");
         ui.add_space(6.0);
         crate::widgets::section_title(ui, "Helpers");
-        ui.checkbox(&mut self.draft.ui.preflight, "Check for problems before recording or streaming").on_hover_text("Looks for a missing stream key, a muted microphone, a full drive and similar, and offers a one-click fix.");
+        ui.checkbox(&mut self.draft.ui.preflight, "Check for problems before recording or streaming")
+            .on_hover_text("Looks for a missing stream key, a muted microphone, a full drive and similar, and offers a one-click fix.");
         ui.add_space(10.0);
     }
 
@@ -876,11 +891,7 @@ impl SettingsWindow {
         egui::Grid::new("adv").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
             crate::widgets::row_label(ui, "FFmpeg path");
             ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.draft.ffmpeg_path)
-                        .hint_text("auto: next to Ferrous Studio.exe, then PATH")
-                        .desired_width(330.0),
-                );
+                ui.add(egui::TextEdit::singleline(&mut self.draft.ffmpeg_path).hint_text("auto: next to Ferrous Studio.exe, then PATH").desired_width(330.0));
                 if ui.button("Browse…").clicked() {
                     if let Some(f) = rfd::FileDialog::new().add_filter("ffmpeg", &["exe"]).pick_file() {
                         self.draft.ffmpeg_path = f.display().to_string();
@@ -940,8 +951,7 @@ impl SettingsWindow {
                     ui.label(RichText::new(format!("✔ {}", e.display_name())).color(theme::ok()));
                 }
                 for (e, why) in &p.failed {
-                    ui.label(RichText::new(format!("✖ {}", e.display_name())).color(theme::muted()))
-                        .on_hover_text(why);
+                    ui.label(RichText::new(format!("✖ {}", e.display_name())).color(theme::muted())).on_hover_text(why);
                 }
                 let missing: Vec<_> = catalog::ENCODERS
                     .iter()
@@ -949,11 +959,7 @@ impl SettingsWindow {
                     .map(|e| e.name)
                     .collect();
                 if !missing.is_empty() {
-                    ui.label(
-                        RichText::new(format!("Not in this FFmpeg build: {}", missing.join(", ")))
-                            .small()
-                            .color(theme::muted()),
-                    );
+                    ui.label(RichText::new(format!("Not in this FFmpeg build: {}", missing.join(", "))).small().color(theme::muted()));
                 }
             }
         }
@@ -1058,8 +1064,7 @@ pub fn encoder_editor(ui: &mut egui::Ui, id: &str, e: &mut EncoderSettings, prob
             }
             RateControl::Quality | RateControl::Cqp => {
                 ui.label(if e.rate_control == RateControl::Quality { "Quality (CRF/CQ)" } else { "QP" });
-                ui.add(DragValue::new(&mut e.quality).range(0..=63))
-                    .on_hover_text("Lower is better quality and bigger files. ~18–23 is typical for H.264.");
+                ui.add(DragValue::new(&mut e.quality).range(0..=63)).on_hover_text("Lower is better quality and bigger files. ~18–23 is typical for H.264.");
             }
         }
         ui.end_row();
@@ -1074,35 +1079,34 @@ pub fn encoder_editor(ui: &mut egui::Ui, id: &str, e: &mut EncoderSettings, prob
         };
         ui.label(RichText::new(hint).small().color(theme::muted()));
         ui.end_row();
-
     });
     egui::CollapsingHeader::new(RichText::new("Advanced options").small().color(theme::muted()))
         .id_salt((id, "adv"))
         .default_open(!e.custom_args.is_empty())
         .show(ui, |ui| {
             egui::Grid::new((id, "advgrid")).num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
-        if let Some(info) = catalog::find(&e.encoder) {
-            if !info.presets.is_empty() {
-                crate::widgets::row_label(ui, "Preset");
-                let shown = if e.preset.is_empty() { info.default_preset } else { e.preset.as_str() };
-                ComboBox::from_id_salt((id, "preset")).selected_text(shown.to_string()).show_ui(ui, |ui| {
-                    for p in info.presets {
-                        ui.selectable_value(&mut e.preset, p.to_string(), *p);
+                if let Some(info) = catalog::find(&e.encoder) {
+                    if !info.presets.is_empty() {
+                        crate::widgets::row_label(ui, "Preset");
+                        let shown = if e.preset.is_empty() { info.default_preset } else { e.preset.as_str() };
+                        ComboBox::from_id_salt((id, "preset")).selected_text(shown.to_string()).show_ui(ui, |ui| {
+                            for p in info.presets {
+                                ui.selectable_value(&mut e.preset, p.to_string(), *p);
+                            }
+                        });
+                        ui.end_row();
                     }
-                });
-                ui.end_row();
-            }
-        }
+                }
 
-        crate::widgets::row_label(ui, "Keyframe interval");
-        ui.add(DragValue::new(&mut e.keyframe_interval_secs).range(1..=10).suffix(" s"));
-        ui.end_row();
-        crate::widgets::row_label(ui, "B-frames");
-        ui.add(DragValue::new(&mut e.b_frames).range(0..=4));
-        ui.end_row();
-        crate::widgets::row_label(ui, "Custom FFmpeg options");
-        ui.add(egui::TextEdit::singleline(&mut e.custom_args).hint_text("-tune zerolatency").desired_width(340.0));
-        ui.end_row();
+                crate::widgets::row_label(ui, "Keyframe interval");
+                ui.add(DragValue::new(&mut e.keyframe_interval_secs).range(1..=10).suffix(" s"));
+                ui.end_row();
+                crate::widgets::row_label(ui, "B-frames");
+                ui.add(DragValue::new(&mut e.b_frames).range(0..=4));
+                ui.end_row();
+                crate::widgets::row_label(ui, "Custom FFmpeg options");
+                ui.add(egui::TextEdit::singleline(&mut e.custom_args).hint_text("-tune zerolatency").desired_width(340.0));
+                ui.end_row();
             });
         });
 }

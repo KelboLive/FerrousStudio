@@ -52,7 +52,9 @@ impl Wizard {
                 ui.horizontal(|ui| {
                     ui.label("Platform limit");
                     egui::ComboBox::from_id_salt("plat").selected_text(format!("{} kbps", self.platform_max_kbps)).show_ui(ui, |ui| {
-                        for (label, kbps) in [("6000 kbps (Twitch and most platforms)", 6000), ("9000 kbps", 9000), ("12000 kbps", 12000), ("20000 kbps", 20000)] {
+                        for (label, kbps) in
+                            [("6000 kbps (Twitch and most platforms)", 6000), ("9000 kbps", 9000), ("12000 kbps", 12000), ("20000 kbps", 20000)]
+                        {
                             ui.selectable_value(&mut self.platform_max_kbps, kbps, label);
                         }
                     });
@@ -66,7 +68,10 @@ impl Wizard {
                 });
                 return;
             };
-            let display = monitors.first().map(|m| (m.width, m.height)).filter(|(w, h)| *w > 0 && *h > 0)
+            let display = monitors
+                .first()
+                .map(|m| (m.width, m.height))
+                .filter(|(w, h)| *w > 0 && *h > 0)
                 .unwrap_or((self.base.video.base_width, self.base.video.base_height));
             let rec = autoconfig::recommend(&Inputs {
                 goal: self.goal,

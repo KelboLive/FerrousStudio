@@ -80,14 +80,10 @@ fn test_encode(ffmpeg_path: &Path, enc: &EncoderInfo) -> Result<(), String> {
 /// run it off the UI thread.
 pub fn probe(ffmpeg_path: &Path) -> anyhow::Result<ProbeResult> {
     let ffmpeg_version = ffmpeg::version(ffmpeg_path)?;
-    let out = ffmpeg::command(ffmpeg_path)
-        .args(["-hide_banner", "-encoders"])
-        .stdin(Stdio::null())
-        .output()?;
+    let out = ffmpeg::command(ffmpeg_path).args(["-hide_banner", "-encoders"]).stdin(Stdio::null()).output()?;
     let listed = parse_encoder_list(&String::from_utf8_lossy(&out.stdout));
 
-    let candidates: Vec<&'static EncoderInfo> =
-        ENCODERS.iter().filter(|e| listed.contains(e.name)).collect();
+    let candidates: Vec<&'static EncoderInfo> = ENCODERS.iter().filter(|e| listed.contains(e.name)).collect();
 
     // Hardware sessions are limited on consumer GPUs, so run tests per vendor
     // in parallel but encoders of the same vendor sequentially.
@@ -99,14 +95,8 @@ pub fn probe(ffmpeg_path: &Path) -> anyhow::Result<ProbeResult> {
         }
     }
     let results: Vec<(&'static EncoderInfo, Result<(), String>)> = thread::scope(|s| {
-        let handles: Vec<_> = by_vendor
-            .into_iter()
-            .map(|group| {
-                s.spawn(move || {
-                    group.into_iter().map(|e| (e, test_encode(ffmpeg_path, e))).collect::<Vec<_>>()
-                })
-            })
-            .collect();
+        let handles: Vec<_> =
+            by_vendor.into_iter().map(|group| s.spawn(move || group.into_iter().map(|e| (e, test_encode(ffmpeg_path, e))).collect::<Vec<_>>())).collect();
         handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
     });
 
@@ -121,12 +111,7 @@ pub fn probe(ffmpeg_path: &Path) -> anyhow::Result<ProbeResult> {
         }
     }
 
-    Ok(ProbeResult {
-        ffmpeg_version,
-        working,
-        failed,
-        audio: AudioSupport { opus: listed.contains("libopus"), flac: listed.contains("flac") },
-    })
+    Ok(ProbeResult { ffmpeg_version, working, failed, audio: AudioSupport { opus: listed.contains("libopus"), flac: listed.contains("flac") } })
 }
 
 #[cfg(test)]

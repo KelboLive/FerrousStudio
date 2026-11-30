@@ -181,16 +181,7 @@ fn rand_suffix() -> u64 {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run(
-    ws_url: &str,
-    url: &str,
-    width: u32,
-    height: u32,
-    fps: u32,
-    css: &str,
-    latest: &Mutex<Option<VideoFrame>>,
-    stop: &AtomicBool,
-) -> anyhow::Result<()> {
+fn run(ws_url: &str, url: &str, width: u32, height: u32, fps: u32, css: &str, latest: &Mutex<Option<VideoFrame>>, stop: &AtomicBool) -> anyhow::Result<()> {
     let (ws, _) = tungstenite::connect(ws_url)?;
     if let MaybeTlsStream::Plain(s) = ws.get_ref() {
         s.set_read_timeout(Some(Duration::from_millis(200)))?;

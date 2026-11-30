@@ -47,7 +47,15 @@ pub fn action_button_h(ui: &mut egui::Ui, text: &str, active: bool, height: f32)
     let gradient = !active && theme::glassy();
     if gradient {
         let (a, b) = (theme::accent(), theme::accent2());
-        let lift = |c: egui::Color32| if resp.is_pointer_button_down_on() { c.gamma_multiply(0.8) } else if resp.hovered() { c.lerp_to_gamma(egui::Color32::WHITE, 0.14) } else { c };
+        let lift = |c: egui::Color32| {
+            if resp.is_pointer_button_down_on() {
+                c.gamma_multiply(0.8)
+            } else if resp.hovered() {
+                c.lerp_to_gamma(egui::Color32::WHITE, 0.14)
+            } else {
+                c
+            }
+        };
         theme::gradient_rect(p, rect.expand(1.0), lift(a).gamma_multiply(0.35), lift(b).gamma_multiply(0.35), 9.0);
         theme::gradient_rect(p, rect, lift(a), lift(b), 8.0);
     } else {
@@ -77,7 +85,6 @@ pub fn action_button_h(ui: &mut egui::Ui, text: &str, active: bool, height: f32)
     }
     tip(resp, text)
 }
-
 
 /// What a setting or button does, shown when hovering its label. Keyed by
 /// the label text, so the same wording gets the same explanation everywhere.

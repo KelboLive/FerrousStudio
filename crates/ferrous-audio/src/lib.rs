@@ -350,10 +350,7 @@ impl AudioEngine {
 
         let mix_thread = {
             let (stop, mixer, subs, mon) = (stop.clone(), mixer.clone(), subscribers.clone(), monitor.clone());
-            thread::Builder::new()
-                .name("audio-mixer".into())
-                .spawn(move || mix_loop(stop, mixer, subs, mon))
-                .expect("spawn audio mixer thread")
+            thread::Builder::new().name("audio-mixer".into()).spawn(move || mix_loop(stop, mixer, subs, mon)).expect("spawn audio mixer thread")
         };
 
         Self { mixer, subscribers, stop, threads: vec![device_thread, mix_thread] }
@@ -377,12 +374,7 @@ impl Drop for AudioEngine {
     }
 }
 
-fn mix_loop(
-    stop: Arc<AtomicBool>,
-    mixer: Arc<Mixer>,
-    subs: Arc<Mutex<Vec<Subscriber>>>,
-    monitor: Arc<Mutex<Option<Sender<Chunk>>>>,
-) {
+fn mix_loop(stop: Arc<AtomicBool>, mixer: Arc<Mixer>, subs: Arc<Mutex<Vec<Subscriber>>>, monitor: Arc<Mutex<Option<Sender<Chunk>>>>) {
     let period = Duration::from_millis(10);
     let mut next = Instant::now() + period;
     let n = CHUNK_FRAMES * CHANNELS;
@@ -506,17 +498,11 @@ pub fn device_label(d: &cpal::Device) -> String {
 
 /// Names of output devices (the ones desktop audio can be captured from).
 pub fn list_output_devices() -> Vec<String> {
-    cpal::default_host()
-        .output_devices()
-        .map(|it| it.map(|d| device_label(&d)).collect())
-        .unwrap_or_default()
+    cpal::default_host().output_devices().map(|it| it.map(|d| device_label(&d)).collect()).unwrap_or_default()
 }
 
 pub fn list_input_devices() -> Vec<String> {
-    cpal::default_host()
-        .input_devices()
-        .map(|it| it.map(|d| device_label(&d)).collect())
-        .unwrap_or_default()
+    cpal::default_host().input_devices().map(|it| it.map(|d| device_label(&d)).collect()).unwrap_or_default()
 }
 
 fn open_desktop(host: &cpal::Host, name: Option<&str>, buf: Buffer) -> anyhow::Result<cpal::Stream> {
@@ -585,11 +571,7 @@ fn open_monitor(host: &cpal::Host, name: Option<&str>, rx: Receiver<Chunk>) -> a
     Ok(stream)
 }
 
-fn build_stream(
-    device: &cpal::Device,
-    config: cpal::SupportedStreamConfig,
-    buf: Buffer,
-) -> anyhow::Result<cpal::Stream> {
+fn build_stream(device: &cpal::Device, config: cpal::SupportedStreamConfig, buf: Buffer) -> anyhow::Result<cpal::Stream> {
     let stream = match config.sample_format() {
         SampleFormat::F32 => typed::<f32>(device, &config, buf)?,
         SampleFormat::I16 => typed::<i16>(device, &config, buf)?,
@@ -602,11 +584,7 @@ fn build_stream(
     Ok(stream)
 }
 
-fn typed<T>(
-    device: &cpal::Device,
-    config: &cpal::SupportedStreamConfig,
-    buf: Buffer,
-) -> anyhow::Result<cpal::Stream>
+fn typed<T>(device: &cpal::Device, config: &cpal::SupportedStreamConfig, buf: Buffer) -> anyhow::Result<cpal::Stream>
 where
     T: SizedSample + Send + 'static,
     f32: FromSample<T>,

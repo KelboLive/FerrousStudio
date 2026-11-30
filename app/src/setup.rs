@@ -60,7 +60,9 @@ enum Page {
 
 pub enum Outcome {
     Open,
-    Close { completed: bool },
+    Close {
+        completed: bool,
+    },
     /// Boxed: returned every frame, and Settings is large.
     Apply(Box<Settings>),
 }

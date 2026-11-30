@@ -25,13 +25,41 @@ fn str_field<'a>(d: &'a Value, f: &str) -> Result<&'a str, (u16, String)> {
 
 /// Request types handled below (reported by GetVersion).
 pub const REQUESTS: &[&str] = &[
-    "GetVersion", "GetStats", "GetSceneList", "GetCurrentProgramScene", "SetCurrentProgramScene",
-    "GetCurrentPreviewScene", "SetCurrentPreviewScene", "GetStudioModeEnabled", "SetStudioModeEnabled",
-    "TriggerStudioModeTransition", "GetSceneItemList", "GetSceneItemId", "GetSceneItemEnabled",
-    "SetSceneItemEnabled", "GetInputList", "GetInputSettings", "SetInputSettings", "GetInputMute",
-    "SetInputMute", "ToggleInputMute", "GetInputVolume", "SetInputVolume", "GetRecordStatus", "StartRecord",
-    "StopRecord", "ToggleRecord", "GetStreamStatus", "StartStream", "StopStream", "ToggleStream",
-    "GetReplayBufferStatus", "StartReplayBuffer", "StopReplayBuffer", "ToggleReplayBuffer", "SaveReplayBuffer",
+    "GetVersion",
+    "GetStats",
+    "GetSceneList",
+    "GetCurrentProgramScene",
+    "SetCurrentProgramScene",
+    "GetCurrentPreviewScene",
+    "SetCurrentPreviewScene",
+    "GetStudioModeEnabled",
+    "SetStudioModeEnabled",
+    "TriggerStudioModeTransition",
+    "GetSceneItemList",
+    "GetSceneItemId",
+    "GetSceneItemEnabled",
+    "SetSceneItemEnabled",
+    "GetInputList",
+    "GetInputSettings",
+    "SetInputSettings",
+    "GetInputMute",
+    "SetInputMute",
+    "ToggleInputMute",
+    "GetInputVolume",
+    "SetInputVolume",
+    "GetRecordStatus",
+    "StartRecord",
+    "StopRecord",
+    "ToggleRecord",
+    "GetStreamStatus",
+    "StartStream",
+    "StopStream",
+    "ToggleStream",
+    "GetReplayBufferStatus",
+    "StartReplayBuffer",
+    "StopReplayBuffer",
+    "ToggleReplayBuffer",
+    "SaveReplayBuffer",
     "BroadcastCustomEvent",
 ];
 
@@ -97,7 +125,12 @@ impl FerrousApp {
             }
             "GetSceneList" => {
                 // obs-websocket lists scenes bottom-to-top with sceneIndex.
-                let scenes: Vec<Value> = self.scenes.scenes.iter().enumerate().rev()
+                let scenes: Vec<Value> = self
+                    .scenes
+                    .scenes
+                    .iter()
+                    .enumerate()
+                    .rev()
                     .map(|(i, s)| json!({ "sceneName": s.name, "sceneIndex": n - 1 - i, "sceneUuid": format!("ferrous-scene-{i}") }))
                     .collect();
                 let program = &self.scenes.scenes[self.scenes.current.min(n - 1)].name;
@@ -141,12 +174,19 @@ impl FerrousApp {
             }
             "GetSceneItemList" => {
                 let i = scene_idx(self, str_field(d, "sceneName")?).ok_or_else(|| not_found("scene"))?;
-                let items: Vec<Value> = self.scenes.scenes[i].items.iter().enumerate().map(|(idx, it)| json!({
-                    "sceneItemId": it.id, "sceneItemIndex": idx, "sourceName": it.name,
-                    "sceneItemEnabled": it.visible, "sceneItemLocked": it.locked,
-                    "inputKind": input_kind(&it.source), "isGroup": false,
-                    "sourceType": if matches!(it.source, SourceConfig::Scene { .. }) { "OBS_SOURCE_TYPE_SCENE" } else { "OBS_SOURCE_TYPE_INPUT" },
-                })).collect();
+                let items: Vec<Value> = self.scenes.scenes[i]
+                    .items
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, it)| {
+                        json!({
+                            "sceneItemId": it.id, "sceneItemIndex": idx, "sourceName": it.name,
+                            "sceneItemEnabled": it.visible, "sceneItemLocked": it.locked,
+                            "inputKind": input_kind(&it.source), "isGroup": false,
+                            "sourceType": if matches!(it.source, SourceConfig::Scene { .. }) { "OBS_SOURCE_TYPE_SCENE" } else { "OBS_SOURCE_TYPE_INPUT" },
+                        })
+                    })
+                    .collect();
                 Ok(json!({ "sceneItems": items }))
             }
             "GetSceneItemId" => {
@@ -194,18 +234,30 @@ impl FerrousApp {
                 // The settings alert/overlay tools change most: text, URL, file.
                 match &mut item.source {
                     SourceConfig::Text { text, .. } => {
-                        if let Some(t) = s["text"].as_str() { *text = t.to_string(); }
+                        if let Some(t) = s["text"].as_str() {
+                            *text = t.to_string();
+                        }
                     }
                     SourceConfig::Browser { url, css, .. } => {
-                        if let Some(u) = s["url"].as_str() { *url = u.to_string(); }
-                        if let Some(c) = s["css"].as_str() { *css = c.to_string(); }
+                        if let Some(u) = s["url"].as_str() {
+                            *url = u.to_string();
+                        }
+                        if let Some(c) = s["css"].as_str() {
+                            *css = c.to_string();
+                        }
                     }
                     SourceConfig::Media { input, looping, .. } => {
-                        if let Some(f) = s["local_file"].as_str().or(s["input"].as_str()) { *input = f.to_string(); }
-                        if let Some(l) = s["looping"].as_bool() { *looping = l; }
+                        if let Some(f) = s["local_file"].as_str().or(s["input"].as_str()) {
+                            *input = f.to_string();
+                        }
+                        if let Some(l) = s["looping"].as_bool() {
+                            *looping = l;
+                        }
                     }
                     SourceConfig::Image { path } => {
-                        if let Some(f) = s["file"].as_str() { *path = f.into(); }
+                        if let Some(f) = s["file"].as_str() {
+                            *path = f.into();
+                        }
                     }
                     _ => return Err((status::INVALID_REQUEST_FIELD, "this input's settings can't be changed remotely".into())),
                 }
@@ -243,11 +295,15 @@ impl FerrousApp {
             }
             "GetRecordStatus" => {
                 let st = self.engine.status().recording;
-                Ok(json!({ "outputActive": st.active, "outputPaused": false, "outputTimecode": crate::widgets::fmt_duration(st.elapsed) + ".000", "outputDuration": st.elapsed.as_millis() as u64, "outputBytes": 0 }))
+                Ok(
+                    json!({ "outputActive": st.active, "outputPaused": false, "outputTimecode": crate::widgets::fmt_duration(st.elapsed) + ".000", "outputDuration": st.elapsed.as_millis() as u64, "outputBytes": 0 }),
+                )
             }
             "GetStreamStatus" => {
                 let st = self.engine.status().streaming;
-                Ok(json!({ "outputActive": st.active, "outputReconnecting": st.reconnecting, "outputTimecode": crate::widgets::fmt_duration(st.elapsed) + ".000", "outputDuration": st.elapsed.as_millis() as u64, "outputSkippedFrames": st.frames_skipped, "outputTotalFrames": st.frames_written, "outputBytes": 0, "outputCongestion": 0.0 }))
+                Ok(
+                    json!({ "outputActive": st.active, "outputReconnecting": st.reconnecting, "outputTimecode": crate::widgets::fmt_duration(st.elapsed) + ".000", "outputDuration": st.elapsed.as_millis() as u64, "outputSkippedFrames": st.frames_skipped, "outputTotalFrames": st.frames_written, "outputBytes": 0, "outputCongestion": 0.0 }),
+                )
             }
             "GetReplayBufferStatus" => Ok(json!({ "outputActive": self.engine.is_replay_active() })),
             "StartRecord" | "StopRecord" | "ToggleRecord" => {

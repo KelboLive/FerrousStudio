@@ -34,10 +34,12 @@ fn build_bundle() -> PathBuf {
 }
 
 fn tone(n: usize) -> Vec<f32> {
-    (0..n).flat_map(|i| {
-        let v = (i as f32 * 0.05).sin() * 0.5;
-        [v, -v * 0.5]
-    }).collect()
+    (0..n)
+        .flat_map(|i| {
+            let v = (i as f32 * 0.05).sin() * 0.5;
+            [v, -v * 0.5]
+        })
+        .collect()
 }
 
 #[test]

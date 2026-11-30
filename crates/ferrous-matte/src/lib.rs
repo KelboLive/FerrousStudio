@@ -21,11 +21,8 @@ pub struct Segmenter {
 
 impl Segmenter {
     pub fn new() -> anyhow::Result<Self> {
-        let plan = tract_onnx::onnx()
-            .model_for_read(&mut &MODEL[..])?
-            .with_input_fact(0, f32::fact([1, 3, SIZE, SIZE]).into())?
-            .into_optimized()?
-            .into_runnable()?;
+        let plan =
+            tract_onnx::onnx().model_for_read(&mut &MODEL[..])?.with_input_fact(0, f32::fact([1, 3, SIZE, SIZE]).into())?.into_optimized()?.into_runnable()?;
         Ok(Self { plan, input: vec![0.0; 3 * SIZE * SIZE] })
     }
 

@@ -182,7 +182,13 @@ const IDLE_GRACE: Duration = Duration::from_secs(10);
 /// Items whose sources should be running: the visible items of every scene
 /// on screen (program, studio preview, a transition's outgoing scene, and
 /// whatever Ferrous Link outputs send), through nested scenes.
-fn shown_items(scenes: &SceneCollection, program: usize, studio: Option<usize>, from: Option<&ferrous_core::Scene>, links: &[ferrous_core::LinkSourceTarget]) -> HashSet<u64> {
+fn shown_items(
+    scenes: &SceneCollection,
+    program: usize,
+    studio: Option<usize>,
+    from: Option<&ferrous_core::Scene>,
+    links: &[ferrous_core::LinkSourceTarget],
+) -> HashSet<u64> {
     fn walk<'a>(sc: &'a ferrous_core::Scene, all: &'a SceneCollection, seen: &mut Vec<&'a str>, out: &mut HashSet<u64>) {
         if seen.contains(&sc.name.as_str()) {
             return;
@@ -412,7 +418,13 @@ fn start_output(shared: &Shared, audio: &AudioEngine, cfg: OutputConfig) -> anyh
     Output::start(cfg.clone(), subscribe_all(audio, &cfg))
 }
 
-fn start_zero_copy(shared: &Shared, audio: &AudioEngine, cfg: &OutputConfig, config: ferrous_render::ferrous_nvenc::Config, format: &str) -> anyhow::Result<Output> {
+fn start_zero_copy(
+    shared: &Shared,
+    audio: &AudioEngine,
+    cfg: &OutputConfig,
+    config: ferrous_render::ferrous_nvenc::Config,
+    format: &str,
+) -> anyhow::Result<Output> {
     let state = Arc::new(Mutex::new(SinkState::Waiting(Vec::new())));
     let sink: ferrous_render::ferrous_nvenc::Sink = {
         let state = state.clone();
@@ -524,8 +536,7 @@ impl Engine {
     /// Applies new settings. Video/audio pipeline changes restart the render
     /// thread and audio devices, so they're refused while outputs are live.
     pub fn apply_settings(&mut self, settings: Settings) -> anyhow::Result<()> {
-        let pipeline_changed =
-            settings.video != self.settings.video || audio_devices_changed(&settings, &self.settings);
+        let pipeline_changed = settings.video != self.settings.video || audio_devices_changed(&settings, &self.settings);
         if pipeline_changed {
             if self.is_recording() || self.is_streaming() {
                 anyhow::bail!("stop recording and streaming before changing video or audio devices");
@@ -677,11 +688,17 @@ impl Engine {
 
     /// Extra destinations: (name, live, reconnecting, kbps, skipped).
     pub fn destination_status(&self) -> Vec<(String, bool, bool, f32, u64)> {
-        self.shared.outputs.lock().extras.iter().map(|e| {
-            let live = e.output.as_ref().is_some_and(|o| o.is_running());
-            let (kbps, skipped) = e.output.as_ref().map(|o| (o.stats.bitrate_kbps(), o.stats.frames_skipped.load(Ordering::Relaxed))).unwrap_or((0.0, 0));
-            (e.name.clone(), live, e.retry_at.is_some(), kbps, skipped)
-        }).collect()
+        self.shared
+            .outputs
+            .lock()
+            .extras
+            .iter()
+            .map(|e| {
+                let live = e.output.as_ref().is_some_and(|o| o.is_running());
+                let (kbps, skipped) = e.output.as_ref().map(|o| (o.stats.bitrate_kbps(), o.stats.frames_skipped.load(Ordering::Relaxed))).unwrap_or((0.0, 0));
+                (e.name.clone(), live, e.retry_at.is_some(), kbps, skipped)
+            })
+            .collect()
     }
 
     pub fn vertical_preview(&self) -> Option<Arc<PreviewFrame>> {
@@ -844,7 +861,8 @@ impl Control {
                 audio_bitrate_kbps: d.audio_bitrate_kbps,
                 audio_tracks: vec![d.audio_track],
             };
-            let started = if vertical { Output::start(cfg.clone(), subscribe_all(&self.audio, &cfg)) } else { start_output(&self.shared, &self.audio, cfg.clone()) };
+            let started =
+                if vertical { Output::start(cfg.clone(), subscribe_all(&self.audio, &cfg)) } else { start_output(&self.shared, &self.audio, cfg.clone()) };
             match started {
                 Ok(out) => extras.push(ExtraStream { name: d.name.clone(), vertical, cfg, output: Some(out), attempts: 0, retry_at: None, starting: false }),
                 Err(e) => errors.push(format!("{}: {e}", d.name)),
@@ -997,14 +1015,12 @@ impl Control {
                 }
             });
         }
-        thread::spawn(move || {
-            match ferrous_output::save_replay(&ffmpeg, &dir, secs, REPLAY_SEGMENT_SECS, &path, fmt) {
-                Ok(()) => {
-                    let _ = events.try_send(EngineEvent::Info(format!("Replay saved: {}", path.display())));
-                }
-                Err(e) => {
-                    let _ = events.try_send(EngineEvent::Error(format!("Replay save failed: {e}")));
-                }
+        thread::spawn(move || match ferrous_output::save_replay(&ffmpeg, &dir, secs, REPLAY_SEGMENT_SECS, &path, fmt) {
+            Ok(()) => {
+                let _ = events.try_send(EngineEvent::Info(format!("Replay saved: {}", path.display())));
+            }
+            Err(e) => {
+                let _ = events.try_send(EngineEvent::Error(format!("Replay save failed: {e}")));
             }
         });
         Ok(out)
@@ -1164,7 +1180,10 @@ fn vcam_worker(rx: crossbeam_channel::Receiver<VideoFrame>, stop: Arc<std::sync:
         last_src = Some(frame.data.clone());
         let size = (frame.width, frame.height);
         if conv.as_ref().map(|c| c.0) != Some(size) {
-            conv = Some((size, ferrous_output::convert::Converter::new(size, (ferrous_vcam::WIDTH, ferrous_vcam::HEIGHT), ferrous_output::convert::YuvLayout::Nv12)));
+            conv = Some((
+                size,
+                ferrous_output::convert::Converter::new(size, (ferrous_vcam::WIDTH, ferrous_vcam::HEIGHT), ferrous_output::convert::YuvLayout::Nv12),
+            ));
         }
         conv.as_ref().unwrap().1.convert(&frame.data, &mut nv12);
         p.write(&nv12);
@@ -1268,11 +1287,7 @@ const FRAME_HISTORY: usize = 600;
 fn render_loop(shared: Arc<Shared>, audio: Arc<AudioEngine>, video: ferrous_core::VideoSettings, ffmpeg_path: PathBuf) {
     let fps = video.fps.clamp(1, 240);
     let period = Duration::from_secs_f64(1.0 / fps as f64);
-    let (mut compositor, gpu_error) = Renderer::new(
-        video.base_width,
-        video.base_height,
-        video.renderer != ferrous_core::RendererMode::Cpu,
-    );
+    let (mut compositor, gpu_error) = Renderer::new(video.base_width, video.base_height, video.renderer != ferrous_core::RendererMode::Cpu);
     if let Some(e) = gpu_error {
         let _ = shared.events.try_send(EngineEvent::Error(format!("GPU compositor unavailable, using CPU: {e}")));
     }
@@ -1405,10 +1420,17 @@ fn render_loop(shared: Arc<Shared>, audio: Arc<AudioEngine>, video: ferrous_core
             //   converts once, as OBS does for obs-teleport; with both wanted, the JPEG link uses BGRA);
             // - BGRA (4 bytes a pixel, the GPU path's biggest per-frame cost) only when something on
             //   the CPU looks at the picture itself.
-            let canvas_size = |l: &ActiveLink| l.cfg.width == 0 || l.cfg.height == 0 || ((l.cfg.width & !1), (l.cfg.height & !1)) == (video.base_width, video.base_height);
+            let canvas_size =
+                |l: &ActiveLink| l.cfg.width == 0 || l.cfg.height == 0 || ((l.cfg.width & !1), (l.cfg.height & !1)) == (video.base_width, video.base_height);
             let (outputs_nv12, outputs_bgra) = {
                 let o = shared.outputs.lock();
-                let all: Vec<&Output> = o.record.iter().chain(o.stream.iter()).chain(o.replay.iter().map(|(x, _)| x)).chain(o.extras.iter().filter(|e| !e.vertical).filter_map(|e| e.output.as_ref())).collect();
+                let all: Vec<&Output> = o
+                    .record
+                    .iter()
+                    .chain(o.stream.iter())
+                    .chain(o.replay.iter().map(|(x, _)| x))
+                    .chain(o.extras.iter().filter(|e| !e.vertical).filter_map(|e| e.output.as_ref()))
+                    .collect();
                 (all.iter().any(|x| x.takes_nv12()), o.vcam.is_some() || all.iter().any(|x| x.needs_bgra()))
             };
             let (links_nv12, jpeg_yuv_links, links_bgra) = {
@@ -1420,8 +1442,10 @@ fn render_loop(shared: Arc<Shared>, audio: Arc<AudioEngine>, video: ferrous_core
                 (
                     ls.iter().filter(program).any(|l| hw_frames(&l) && canvas_size(l)),
                     ls.iter().filter(program).any(|l| jpeg_420(&l)),
-                    ls.iter().filter(program).any(|l| !(matches!(l.cfg.codec, ferrous_core::LinkCodec::Hardware { .. }) && (l.sender.stream_input().is_some() || canvas_size(l))) && !jpeg_420(&l))
-                        || ls.iter().filter(program).any(|l| hw_frames(&l) && !canvas_size(l)),
+                    ls.iter().filter(program).any(|l| {
+                        !(matches!(l.cfg.codec, ferrous_core::LinkCodec::Hardware { .. }) && (l.sender.stream_input().is_some() || canvas_size(l)))
+                            && !jpeg_420(&l)
+                    }) || ls.iter().filter(program).any(|l| hw_frames(&l) && !canvas_size(l)),
                 )
             };
             let video_nv12 = outputs_nv12 || links_nv12;
@@ -1437,7 +1461,12 @@ fn render_loop(shared: Arc<Shared>, audio: Arc<AudioEngine>, video: ferrous_core
             compositor.set_preview_width(preview_soon.then_some(pcfg.width));
             compositor.set_bgra(outputs_bgra || links_bgra || jpeg_needs_bgra || transition.is_some() || shared.studio_scene.lock().is_some());
         }
-        compositor.set_pipelined(pipelined_readback && transition.is_none() && shared.studio_scene.lock().is_none() && !shared.links.lock().iter().any(|l| matches!(l.cfg.target, ferrous_core::LinkSourceTarget::Scene { .. })));
+        compositor.set_pipelined(
+            pipelined_readback
+                && transition.is_none()
+                && shared.studio_scene.lock().is_none()
+                && !shared.links.lock().iter().any(|l| matches!(l.cfg.target, ferrous_core::LinkSourceTarget::Scene { .. })),
+        );
         // GPU encoders copy the program picture as it is composed; during a transition the blend is
         // made on the CPU, so they get that instead (below).
         let in_transition = transition.is_some();
@@ -1447,10 +1476,11 @@ fn render_loop(shared: Arc<Shared>, audio: Arc<AudioEngine>, video: ferrous_core
         }
         // Nothing uses the main canvas this frame (vertical-only on screen, or the window minimised,
         // and no output, Link, virtual camera, studio mode or transition): don't composite it.
-        let main_idle = !(pcfg.enabled && pcfg.main) && !in_transition && !encoding && shared.studio_scene.lock().is_none() && shared.links.lock().is_empty() && {
-            let o = shared.outputs.lock();
-            o.record.is_none() && o.stream.is_none() && o.replay.is_none() && o.vcam.is_none() && o.extras.iter().all(|e| e.vertical)
-        };
+        let main_idle =
+            !(pcfg.enabled && pcfg.main) && !in_transition && !encoding && shared.studio_scene.lock().is_none() && shared.links.lock().is_empty() && {
+                let o = shared.outputs.lock();
+                o.record.is_none() && o.stream.is_none() && o.replay.is_none() && o.vcam.is_none() && o.extras.iter().all(|e| e.vertical)
+            };
         let to = if main_idle {
             VideoFrame { width: video.base_width, height: video.base_height, data: Arc::new(Vec::new()), nv12: None, nv12_jfif: false, gpu: None }
         } else {
@@ -1494,7 +1524,10 @@ fn render_loop(shared: Arc<Shared>, audio: Arc<AudioEngine>, video: ferrous_core
                                 match picture {
                                     Some(pic) => {
                                         let tf = ferrous_core::Transform::fit_to(pic.width, pic.height, video.base_width, video.base_height);
-                                        compositor.compose(&[Layer { frame: &mixed, transform: ferrous_core::Transform::default(), filters: &[] }, Layer { frame: &pic, transform: tf, filters: &[] }])
+                                        compositor.compose(&[
+                                            Layer { frame: &mixed, transform: ferrous_core::Transform::default(), filters: &[] },
+                                            Layer { frame: &pic, transform: tf, filters: &[] },
+                                        ])
                                     }
                                     None => mixed,
                                 }
@@ -1858,12 +1891,20 @@ fn sync_links(shared: &Shared, audio: &AudioEngine, settings: &Settings) {
 /// Starts a link's sender. A Hardware link of the program picture with an NVIDIA encoder is fed by an
 /// in-process GPU encoder straight from the canvas (no read-back, no FFmpeg on this PC), the way
 /// recording is; anything else, or any failure starting that, uses the FFmpeg encoder.
-fn start_link_sender(shared: &Shared, mut sc: ferrous_link::sender::SenderConfig, cfg: &ferrous_core::LinkOutputSettings, settings: &Settings) -> anyhow::Result<ferrous_link::LinkSender> {
+fn start_link_sender(
+    shared: &Shared,
+    mut sc: ferrous_link::sender::SenderConfig,
+    cfg: &ferrous_core::LinkOutputSettings,
+    settings: &Settings,
+) -> anyhow::Result<ferrous_link::LinkSender> {
     use ferrous_render::ferrous_nvenc::{Codec, Config, Rate};
     let v = &settings.video;
     let gpu = match &cfg.codec {
         ferrous_core::LinkCodec::Hardware { encoder, bitrate_kbps, preset }
-            if v.zero_copy_encoding && v.renderer != ferrous_core::RendererMode::Cpu && matches!(cfg.target, ferrous_core::LinkSourceTarget::Program) && sc.fps == v.fps =>
+            if v.zero_copy_encoding
+                && v.renderer != ferrous_core::RendererMode::Cpu
+                && matches!(cfg.target, ferrous_core::LinkSourceTarget::Program)
+                && sc.fps == v.fps =>
         {
             let codec = match encoder.as_str() {
                 "h264_nvenc" => Some(Codec::H264),
@@ -1950,10 +1991,7 @@ fn run_filters(cache: &mut HashMap<u64, CachedSource>, jobs: Vec<FilterJob<'_>>)
         out
     }
     if jobs.len() < 2 {
-        return jobs
-            .into_iter()
-            .filter_map(|j| cache.get_mut(&j.id).map(|c| (j.slot, one(c, j.frame, j.filters))))
-            .collect();
+        return jobs.into_iter().filter_map(|j| cache.get_mut(&j.id).map(|c| (j.slot, one(c, j.frame, j.filters)))).collect();
     }
     let mut refs: HashMap<u64, &mut CachedSource> = cache.iter_mut().filter(|(id, _)| jobs.iter().any(|j| j.id == **id)).map(|(k, v)| (*k, v)).collect();
     let work: Vec<_> = jobs.into_iter().filter_map(|j| refs.remove(&j.id).map(|c| (j.slot, c, j.frame, j.filters))).collect();
@@ -2111,7 +2149,11 @@ fn compose_vertical(
         if visible {
             let mut plan = Vec::new();
             if filtered {
-                let planned = if compositor.is_gpu() { cache.get_mut(&item.id).and_then(|c| c.filters.plan(&f, &item.video_filters).map(|(p, err)| (c, p, err))) } else { None };
+                let planned = if compositor.is_gpu() {
+                    cache.get_mut(&item.id).and_then(|c| c.filters.plan(&f, &item.video_filters).map(|(p, err)| (c, p, err)))
+                } else {
+                    None
+                };
                 match planned {
                     Some((c, p, err)) => {
                         c.filter_error = err;
@@ -2218,7 +2260,11 @@ fn sync_sources(cache: &mut HashMap<u64, CachedSource>, scenes: &SceneCollection
             entry.last_attempt = Instant::now();
             let has_audio = matches!(
                 config,
-                SourceConfig::Media { .. } | SourceConfig::VideoDevice { .. } | SourceConfig::ApplicationAudio { .. } | SourceConfig::LinkReceiver { .. } | SourceConfig::ObsPlugin { .. }
+                SourceConfig::Media { .. }
+                    | SourceConfig::VideoDevice { .. }
+                    | SourceConfig::ApplicationAudio { .. }
+                    | SourceConfig::LinkReceiver { .. }
+                    | SourceConfig::ObsPlugin { .. }
             );
             let channel = has_audio.then(|| env.mixer.source_channel(&format!("source-{id}"), &item.name));
             let sink: Option<ferrous_capture::AudioSink> = channel.clone().map(|c| {
@@ -2478,9 +2524,13 @@ mod idle_tests {
         let green = c.add_item_to(0, "green", SourceConfig::Color { bgra: [30, 200, 40, 255], width: 64, height: 72 });
         for it in c.scenes[0].items.iter_mut() {
             if it.id == skin {
-                it.video_filters = vec![Filter { enabled: true, filter: VideoFilter::ColorCorrection { gamma: 0.2, contrast: 0.2, brightness: 0.05, saturation: 0.5, hue_shift: 30.0, opacity: 0.9 } }];
+                it.video_filters = vec![Filter {
+                    enabled: true,
+                    filter: VideoFilter::ColorCorrection { gamma: 0.2, contrast: 0.2, brightness: 0.05, saturation: 0.5, hue_shift: 30.0, opacity: 0.9 },
+                }];
             } else if it.id == green {
-                it.video_filters = vec![Filter { enabled: true, filter: VideoFilter::ChromaKey { key_rgb: [0, 255, 0], similarity: 400, smoothness: 80, spill: 100 } }];
+                it.video_filters =
+                    vec![Filter { enabled: true, filter: VideoFilter::ChromaKey { key_rgb: [0, 255, 0], similarity: 400, smoothness: 80, spill: 100 } }];
             }
         }
         let env = SourceEnv { fps: 60, ffmpeg: PathBuf::from("ffmpeg"), mixer: Arc::new(Mixer::default()) };

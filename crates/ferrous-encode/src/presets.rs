@@ -131,7 +131,12 @@ pub fn summary(e: &EncoderSettings) -> String {
 
 /// Whether `r` currently matches `p` (for highlighting the active preset).
 pub fn matches(p: &RecordingPreset, r: &RecordSettings) -> bool {
-    !r.same_as_stream && p.encoder == r.encoder && p.format == r.format && p.audio_codec == r.audio_codec && p.audio_bitrate_kbps == r.audio_bitrate_kbps && p.output_size == r.output_size
+    !r.same_as_stream
+        && p.encoder == r.encoder
+        && p.format == r.format
+        && p.audio_codec == r.audio_codec
+        && p.audio_bitrate_kbps == r.audio_bitrate_kbps
+        && p.output_size == r.output_size
 }
 
 #[cfg(test)]

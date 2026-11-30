@@ -191,14 +191,16 @@ mod tests {
     #[test]
     fn loads_and_runs_example_plugin() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let status = std::process::Command::new(env!("CARGO"))
-            .args(["build", "-q", "-p", "ferrous-example-plugin"])
-            .current_dir(&root)
-            .status()
-            .unwrap();
+        let status = std::process::Command::new(env!("CARGO")).args(["build", "-q", "-p", "ferrous-example-plugin"]).current_dir(&root).status().unwrap();
         assert!(status.success());
         let target = std::env::var("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or(root.join("target"));
-        let name = if cfg!(windows) { "ferrous_example_plugin.dll" } else if cfg!(target_os = "macos") { "libferrous_example_plugin.dylib" } else { "libferrous_example_plugin.so" };
+        let name = if cfg!(windows) {
+            "ferrous_example_plugin.dll"
+        } else if cfg!(target_os = "macos") {
+            "libferrous_example_plugin.dylib"
+        } else {
+            "libferrous_example_plugin.so"
+        };
         let ids = load_file(&target.join("debug").join(name)).unwrap();
         assert_eq!(ids, vec!["example.gradient", "example.invert", "example.gain"]);
 

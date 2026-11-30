@@ -311,7 +311,11 @@ pub fn show(ctx: &egui::Context, st: &mut State, cat: &Catalog) -> Outcome {
                     ui.separator();
                     let on_existing = matches!(st.page, Page::Kind(_)) && st.picked.is_some();
                     ui.horizontal(|ui| {
-                        if ui.add_enabled(on_existing, egui::Button::new("Add existing").min_size(Vec2::new(120.0, 28.0))).on_hover_text("Adds the selected source again. It shares the original's live picture, so nothing is captured twice.").clicked() {
+                        if ui
+                            .add_enabled(on_existing, egui::Button::new("Add existing").min_size(Vec2::new(120.0, 28.0)))
+                            .on_hover_text("Adds the selected source again. It shares the original's live picture, so nothing is captured twice.")
+                            .clicked()
+                        {
                             if let Some(id) = st.picked {
                                 out = Outcome::Existing(id);
                             }

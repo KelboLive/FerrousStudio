@@ -63,27 +63,18 @@ impl EncoderInfo {
     }
 }
 
-const X26X_PRESETS: &[&str] = &[
-    "ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow",
-];
+const X26X_PRESETS: &[&str] = &["ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow"];
 const NVENC_PRESETS: &[&str] = &["p1", "p2", "p3", "p4", "p5", "p6", "p7"];
 const QSV_PRESETS: &[&str] = &["veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow"];
 const AMF_PRESETS: &[&str] = &["speed", "balanced", "quality"];
 const AMF_AV1_PRESETS: &[&str] = &["speed", "balanced", "quality", "high_quality"];
-const SVT_PRESETS: &[&str] =
-    &["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13"];
+const SVT_PRESETS: &[&str] = &["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13"];
 const AOM_PRESETS: &[&str] = &["0", "1", "2", "3", "4", "5", "6", "7", "8"];
 const NONE: &[&str] = &[];
 
 macro_rules! enc {
     ($name:literal, $codec:ident, $vendor:ident, $presets:expr, $default:literal) => {
-        EncoderInfo {
-            name: $name,
-            codec: Codec::$codec,
-            vendor: Vendor::$vendor,
-            presets: $presets,
-            default_preset: $default,
-        }
+        EncoderInfo { name: $name, codec: Codec::$codec, vendor: Vendor::$vendor, presets: $presets, default_preset: $default }
     };
 }
 

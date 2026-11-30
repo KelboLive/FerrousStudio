@@ -27,9 +27,7 @@ impl Nvml {
     pub fn new() -> Option<Self> {
         // SAFETY: loading NVIDIA's driver library and looking up its documented C entry points.
         unsafe {
-            let lib = libloading::Library::new("nvml.dll")
-                .or_else(|_| libloading::Library::new(r"C:\Program Files\NVIDIA Corporation\NVSMI\nvml.dll"))
-                .ok()?;
+            let lib = libloading::Library::new("nvml.dll").or_else(|_| libloading::Library::new(r"C:\Program Files\NVIDIA Corporation\NVSMI\nvml.dll")).ok()?;
             let init: libloading::Symbol<unsafe extern "C" fn() -> i32> = lib.get(b"nvmlInit_v2\0").ok()?;
             let by_index: libloading::Symbol<unsafe extern "C" fn(u32, *mut Handle) -> i32> = lib.get(b"nvmlDeviceGetHandleByIndex_v2\0").ok()?;
             let utilization: libloading::Symbol<unsafe extern "C" fn(Handle, *mut Utilization) -> i32> = lib.get(b"nvmlDeviceGetUtilizationRates\0").ok()?;

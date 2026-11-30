@@ -175,7 +175,13 @@ pub fn add_menu(ui: &mut egui::Ui) -> Option<AudioFilter> {
 /// Body of a VST3 filter: its parameters (live) and the editor button.
 /// Edits made here or in the plugin's editor are saved into `f`'s state
 /// (debounced) so they persist.
-pub fn filter_body(ui: &mut egui::Ui, salt: impl std::hash::Hash + std::fmt::Debug, index: usize, f: &mut AudioFilter, live: Option<&Mutex<ferrous_audio::filters::FilterChain>>) {
+pub fn filter_body(
+    ui: &mut egui::Ui,
+    salt: impl std::hash::Hash + std::fmt::Debug,
+    index: usize,
+    f: &mut AudioFilter,
+    live: Option<&Mutex<ferrous_audio::filters::FilterChain>>,
+) {
     if !matches!(f, AudioFilter::Vst3 { .. }) {
         return;
     }

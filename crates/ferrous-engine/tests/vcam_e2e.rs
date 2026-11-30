@@ -3,7 +3,6 @@
 //! (so Ferrous must keep retrying), frames arrive at 1080p NV12, and colours
 //! survive the conversion.
 #![allow(clippy::field_reassign_with_default)] // tests tweak a few settings fields
-
 #![cfg(unix)]
 
 use std::time::Duration;
@@ -16,7 +15,19 @@ fn program_reaches_the_camera() {
     let path = ferrous_vcam::unix_path();
     let _ = std::fs::remove_file(&path);
     let mut settings = Settings::default();
-    settings.video = VideoSettings { base_width: 640, base_height: 360, output_width: 640, output_height: 360, fps: 30, renderer: RendererMode::Cpu, vertical: None, conversion: Default::default(), gpu_priority: false, zero_copy_encoding: false, gpu_preview: false };
+    settings.video = VideoSettings {
+        base_width: 640,
+        base_height: 360,
+        output_width: 640,
+        output_height: 360,
+        fps: 30,
+        renderer: RendererMode::Cpu,
+        vertical: None,
+        conversion: Default::default(),
+        gpu_priority: false,
+        zero_copy_encoding: false,
+        gpu_preview: false,
+    };
     settings.audio.desktop_enabled = false;
     settings.audio.mic_enabled = false;
     let mut scenes = SceneCollection::default();

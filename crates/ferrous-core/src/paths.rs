@@ -57,9 +57,7 @@ fn copy_settings(from: &Path, to: &Path) -> std::io::Result<()> {
 
 /// Default folder for recordings: the user's Videos folder.
 pub fn default_recording_dir() -> PathBuf {
-    dirs::video_dir()
-        .or_else(dirs::home_dir)
-        .unwrap_or_else(|| PathBuf::from("."))
+    dirs::video_dir().or_else(dirs::home_dir).unwrap_or_else(|| PathBuf::from("."))
 }
 
 #[cfg(test)]

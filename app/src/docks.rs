@@ -44,7 +44,11 @@ pub fn view_menu(ui: &mut egui::Ui, l: &mut Layout, settings: &mut UiSettings, n
             // Reopening is always allowed; closing only if `can_close` (a canvas needs the other open).
             let r = ui.add_enabled(!open || l.can_close(d), egui::Checkbox::new(&mut shown, title));
             if r.changed() {
-                if shown { l.open(d) } else { l.close(d) }
+                if shown {
+                    l.open(d)
+                } else {
+                    l.close(d)
+                }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if open {
@@ -193,7 +197,11 @@ impl Smooth {
 
 fn fmt_bytes(b: u64) -> String {
     let gb = b as f64 / 1_073_741_824.0;
-    if gb >= 1.0 { format!("{gb:.1} GB") } else { format!("{:.0} MB", b as f64 / 1_048_576.0) }
+    if gb >= 1.0 {
+        format!("{gb:.1} GB")
+    } else {
+        format!("{:.0} MB", b as f64 / 1_048_576.0)
+    }
 }
 
 // ---------------------------------------------------------------- stats
@@ -211,8 +219,28 @@ pub struct StatsInput<'a> {
 }
 
 const STAT_GROUPS: &[(&str, &[(&str, &str)])] = &[
-    ("Rendering", &[("fps", "Frame rate"), ("frame_time", "Average frame time"), ("max_frame", "Worst frame (1 s)"), ("lagged", "Frames missed by rendering"), ("renderer", "Compositor"), ("gpu_pass", "GPU compositing time")]),
-    ("System", &[("ember_cpu", "Ferrous Studio CPU"), ("ember_mem", "Ferrous Studio memory"), ("sys_cpu", "System CPU"), ("sys_mem", "System memory"), ("gpu", "GPU usage"), ("vram", "GPU memory (VRAM)")]),
+    (
+        "Rendering",
+        &[
+            ("fps", "Frame rate"),
+            ("frame_time", "Average frame time"),
+            ("max_frame", "Worst frame (1 s)"),
+            ("lagged", "Frames missed by rendering"),
+            ("renderer", "Compositor"),
+            ("gpu_pass", "GPU compositing time"),
+        ],
+    ),
+    (
+        "System",
+        &[
+            ("ember_cpu", "Ferrous Studio CPU"),
+            ("ember_mem", "Ferrous Studio memory"),
+            ("sys_cpu", "System CPU"),
+            ("sys_mem", "System memory"),
+            ("gpu", "GPU usage"),
+            ("vram", "GPU memory (VRAM)"),
+        ],
+    ),
     ("Storage", &[("disk_free", "Free space (recordings drive)"), ("rec_left", "Recording time left")]),
     ("Outputs", &[("outputs", "Stream, destinations, recording")]),
     ("Audio", &[("audio_buffers", "Audio buffer per channel")]),
@@ -230,7 +258,13 @@ fn row(ui: &mut egui::Ui, label: &str, value: impl Into<RichText>) {
 }
 
 fn level(v: f32, warn: f32, bad: f32) -> Color32 {
-    if v >= bad { theme::live() } else if v >= warn { theme::warn() } else { theme::text() }
+    if v >= bad {
+        theme::live()
+    } else if v >= warn {
+        theme::warn()
+    } else {
+        theme::text()
+    }
 }
 
 pub fn stats_dock(ui: &mut egui::Ui, s: &StatsInput<'_>, cfg: &mut UiSettings, smooth: &mut Smooth) {
@@ -265,65 +299,93 @@ pub fn stats_dock(ui: &mut egui::Ui, s: &StatsInput<'_>, cfg: &mut UiSettings, s
         // Collected first, then laid out in as many columns as the dock's width holds (a wide dock
         // used to show one column with empty space beside it, and needed scrolling).
         let mut items: Vec<(String, RichText)> = Vec::new();
-            if on("fps") {
-                let fps = smooth.get("fps", st.fps);
-                add(&mut items, "Frame rate", RichText::new(format!("{fps:.1} / {} fps", s.fps_target)).color(level(s.fps_target as f32 - fps, 1.0, 5.0)));
-            }
-            if on("frame_time") {
-                let budget = 1000.0 / s.fps_target.max(1) as f32;
-                add(&mut items, "Average frame time", RichText::new(format!("{:.2} ms (budget {budget:.1} ms)", smooth.get("ft", st.render_ms))).color(level(st.render_ms / budget, 0.7, 1.0)));
-            }
-            if on("max_frame") {
-                add(&mut items, "Worst frame (1 s)", format!("{:.2} ms", st.max_frame_ms));
-            }
-            if on("lagged") {
-                add(&mut items, "Frames missed by rendering", RichText::new(st.lagged_frames.to_string()).color(if st.lagged_frames > 0 { theme::warn() } else { theme::text() }));
-            }
-            if on("renderer") {
-                add(&mut items, "Compositor", st.renderer.clone());
-            }
-            if on("gpu_pass") {
-                add(&mut items, "GPU compositing time", st.gpu_ms.map(|g| format!("{:.3} ms", smooth.get("gpu_ms", g))).unwrap_or_else(|| "n/a (CPU compositor or no timestamps)".into()));
-            }
-            if on("ember_cpu") {
-                let v = smooth.get("own_cpu", sys.own.cpu / sys.cores.max(1) as f32);
-                add(&mut items, "Ferrous Studio CPU", RichText::new(format!("{v:.1}% of all cores ({:.0}% of one core)", sys.own.cpu)).color(level(v, 50.0, 80.0)));
-            }
-            if on("ember_mem") {
-                add(&mut items, "Ferrous Studio memory", fmt_bytes(sys.own.mem_bytes));
-            }
-            if on("sys_cpu") {
-                let v = smooth.get("sys_cpu", sys.sys_cpu);
-                add(&mut items, "System CPU", RichText::new(format!("{v:.1}% ({} threads)", sys.cores)).color(level(v, 70.0, 90.0)));
-            }
-            if on("sys_mem") {
-                let pct = sys.sys_mem_used as f32 / sys.sys_mem_total.max(1) as f32 * 100.0;
-                add(&mut items, "System memory", RichText::new(format!("{} / {} ({pct:.0}%)", fmt_bytes(sys.sys_mem_used), fmt_bytes(sys.sys_mem_total))).color(level(pct, 80.0, 92.0)));
-            }
-            if on("gpu") {
-                add(&mut items, "GPU usage", match sys.gpu {
+        if on("fps") {
+            let fps = smooth.get("fps", st.fps);
+            add(&mut items, "Frame rate", RichText::new(format!("{fps:.1} / {} fps", s.fps_target)).color(level(s.fps_target as f32 - fps, 1.0, 5.0)));
+        }
+        if on("frame_time") {
+            let budget = 1000.0 / s.fps_target.max(1) as f32;
+            add(
+                &mut items,
+                "Average frame time",
+                RichText::new(format!("{:.2} ms (budget {budget:.1} ms)", smooth.get("ft", st.render_ms))).color(level(st.render_ms / budget, 0.7, 1.0)),
+            );
+        }
+        if on("max_frame") {
+            add(&mut items, "Worst frame (1 s)", format!("{:.2} ms", st.max_frame_ms));
+        }
+        if on("lagged") {
+            add(
+                &mut items,
+                "Frames missed by rendering",
+                RichText::new(st.lagged_frames.to_string()).color(if st.lagged_frames > 0 { theme::warn() } else { theme::text() }),
+            );
+        }
+        if on("renderer") {
+            add(&mut items, "Compositor", st.renderer.clone());
+        }
+        if on("gpu_pass") {
+            add(
+                &mut items,
+                "GPU compositing time",
+                st.gpu_ms.map(|g| format!("{:.3} ms", smooth.get("gpu_ms", g))).unwrap_or_else(|| "n/a (CPU compositor or no timestamps)".into()),
+            );
+        }
+        if on("ember_cpu") {
+            let v = smooth.get("own_cpu", sys.own.cpu / sys.cores.max(1) as f32);
+            add(&mut items, "Ferrous Studio CPU", RichText::new(format!("{v:.1}% of all cores ({:.0}% of one core)", sys.own.cpu)).color(level(v, 50.0, 80.0)));
+        }
+        if on("ember_mem") {
+            add(&mut items, "Ferrous Studio memory", fmt_bytes(sys.own.mem_bytes));
+        }
+        if on("sys_cpu") {
+            let v = smooth.get("sys_cpu", sys.sys_cpu);
+            add(&mut items, "System CPU", RichText::new(format!("{v:.1}% ({} threads)", sys.cores)).color(level(v, 70.0, 90.0)));
+        }
+        if on("sys_mem") {
+            let pct = sys.sys_mem_used as f32 / sys.sys_mem_total.max(1) as f32 * 100.0;
+            add(
+                &mut items,
+                "System memory",
+                RichText::new(format!("{} / {} ({pct:.0}%)", fmt_bytes(sys.sys_mem_used), fmt_bytes(sys.sys_mem_total))).color(level(pct, 80.0, 92.0)),
+            );
+        }
+        if on("gpu") {
+            add(
+                &mut items,
+                "GPU usage",
+                match sys.gpu {
                     Some(g) => RichText::new(format!("{:.0}% (busiest engine)", smooth.get("gpu", g))).color(level(g, 80.0, 95.0)),
                     None => RichText::new("n/a on this system"),
-                });
-            }
-            if on("vram") {
-                add(&mut items, "GPU memory (VRAM)", sys.vram_used.map(fmt_bytes).unwrap_or_else(|| "n/a on this system".into()));
-            }
-            if on("disk_free") {
-                add(&mut items, "Free space (recordings drive)", sys.disk_free.map(fmt_bytes).unwrap_or_else(|| "unknown".into()));
-            }
-            if on("rec_left") {
-                let kbps = if st.recording.active && st.recording.bitrate_kbps > 0.0 { st.recording.bitrate_kbps } else { s.record_kbps_setting as f32 };
-                let left = sys.disk_free.map(|b| b as f32 * 8.0 / 1000.0 / kbps.max(1.0));
-                add(&mut items, "Recording time left", match left {
+                },
+            );
+        }
+        if on("vram") {
+            add(&mut items, "GPU memory (VRAM)", sys.vram_used.map(fmt_bytes).unwrap_or_else(|| "n/a on this system".into()));
+        }
+        if on("disk_free") {
+            add(&mut items, "Free space (recordings drive)", sys.disk_free.map(fmt_bytes).unwrap_or_else(|| "unknown".into()));
+        }
+        if on("rec_left") {
+            let kbps = if st.recording.active && st.recording.bitrate_kbps > 0.0 { st.recording.bitrate_kbps } else { s.record_kbps_setting as f32 };
+            let left = sys.disk_free.map(|b| b as f32 * 8.0 / 1000.0 / kbps.max(1.0));
+            add(
+                &mut items,
+                "Recording time left",
+                match left {
                     Some(secs) => {
                         let h = (secs / 3600.0) as u32;
-                        RichText::new(format!("~{h} h {:02} min at {:.1} Mbps", (secs / 60.0) as u32 % 60, kbps / 1000.0)).color(if secs < 1800.0 { theme::warn() } else { theme::text() })
+                        RichText::new(format!("~{h} h {:02} min at {:.1} Mbps", (secs / 60.0) as u32 % 60, kbps / 1000.0)).color(if secs < 1800.0 {
+                            theme::warn()
+                        } else {
+                            theme::text()
+                        })
                     }
                     None => RichText::new("unknown"),
-                });
-            }
-                let width = ui.available_width();
+                },
+            );
+        }
+        let width = ui.available_width();
         let cols = ((width + 18.0) / 380.0).floor().clamp(1.0, 3.0) as usize;
         let per = items.len().div_ceil(cols).max(1);
         let col_w = (width - 18.0 * (cols as f32 - 1.0)) / cols as f32;
@@ -346,7 +408,13 @@ pub fn stats_dock(ui: &mut egui::Ui, s: &StatsInput<'_>, cfg: &mut UiSettings, s
             let out = |ui: &mut egui::Ui, name: &str, o: &ferrous_engine::OutputStatus| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(name).strong());
-                    let (txt, col) = if o.reconnecting && !o.active { ("Reconnecting", theme::warn()) } else if o.active { ("Live", theme::ok()) } else { ("Off", theme::muted()) };
+                    let (txt, col) = if o.reconnecting && !o.active {
+                        ("Reconnecting", theme::warn())
+                    } else if o.active {
+                        ("Live", theme::ok())
+                    } else {
+                        ("Off", theme::muted())
+                    };
                     ui.colored_label(col, txt);
                     if o.active {
                         let total = (o.frames_written + o.frames_skipped).max(1);
@@ -365,7 +433,16 @@ pub fn stats_dock(ui: &mut egui::Ui, s: &StatsInput<'_>, cfg: &mut UiSettings, s
             for (name, live, retry, kbps, skipped) in s.destinations {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(name).strong());
-                    ui.colored_label(if *live { theme::ok() } else { theme::warn() }, if *live { "Live" } else if *retry { "Reconnecting" } else { "Down" });
+                    ui.colored_label(
+                        if *live { theme::ok() } else { theme::warn() },
+                        if *live {
+                            "Live"
+                        } else if *retry {
+                            "Reconnecting"
+                        } else {
+                            "Down"
+                        },
+                    );
                     ui.label(format!("{kbps:.0} kbps · {skipped} skipped"));
                 });
             }
@@ -383,21 +460,39 @@ pub fn stats_dock(ui: &mut egui::Ui, s: &StatsInput<'_>, cfg: &mut UiSettings, s
                 ui.end_row();
                 let mut out = |name: &str, o: &ferrous_engine::OutputStatus| {
                     ui.label(name);
-                    let (txt, col) = if o.reconnecting && !o.active { ("Reconnecting", theme::warn()) } else if o.active { ("Live", theme::ok()) } else { ("Off", theme::muted()) };
+                    let (txt, col) = if o.reconnecting && !o.active {
+                        ("Reconnecting", theme::warn())
+                    } else if o.active {
+                        ("Live", theme::ok())
+                    } else {
+                        ("Off", theme::muted())
+                    };
                     ui.colored_label(col, txt);
                     ui.label(if o.active { crate::widgets::fmt_duration(o.elapsed) } else { "-".into() });
                     ui.label(if o.active { format!("{:.0} kbps", o.bitrate_kbps) } else { "-".into() });
                     let total = (o.frames_written + o.frames_skipped).max(1);
                     let pct = o.frames_skipped as f32 * 100.0 / total as f32;
                     ui.colored_label(level(pct, 0.5, 2.0), if o.active { format!("{} ({pct:.1}%)", o.frames_skipped) } else { "-".into() });
-                    ui.colored_label(if o.active && o.speed > 0.0 && o.speed < 0.97 { theme::warn() } else { theme::text() }, if o.active && o.speed > 0.0 { format!("{:.2}x", o.speed) } else { "-".into() });
+                    ui.colored_label(
+                        if o.active && o.speed > 0.0 && o.speed < 0.97 { theme::warn() } else { theme::text() },
+                        if o.active && o.speed > 0.0 { format!("{:.2}x", o.speed) } else { "-".into() },
+                    );
                     ui.end_row();
                 };
                 out("Stream", &st.streaming);
                 out("Recording", &st.recording);
                 for (name, live, retry, kbps, skipped) in s.destinations {
                     ui.label(name);
-                    ui.colored_label(if *live { theme::ok() } else { theme::warn() }, if *live { "Live" } else if *retry { "Reconnecting" } else { "Down" });
+                    ui.colored_label(
+                        if *live { theme::ok() } else { theme::warn() },
+                        if *live {
+                            "Live"
+                        } else if *retry {
+                            "Reconnecting"
+                        } else {
+                            "Down"
+                        },
+                    );
                     ui.label("-");
                     ui.label(format!("{kbps:.0} kbps"));
                     ui.label(skipped.to_string());
@@ -448,10 +543,13 @@ pub fn stats_dock(ui: &mut egui::Ui, s: &StatsInput<'_>, cfg: &mut UiSettings, s
         }
         if on("remote") {
             ui.add_space(6.0);
-            ui.label(RichText::new(match s.remote_clients {
-                Some(n) => format!("Remote control: {n} client(s) connected"),
-                None => "Remote control: off".into(),
-            }).color(theme::muted()));
+            ui.label(
+                RichText::new(match s.remote_clients {
+                    Some(n) => format!("Remote control: {n} client(s) connected"),
+                    None => "Remote control: off".into(),
+                })
+                .color(theme::muted()),
+            );
         }
     });
 }
@@ -594,7 +692,12 @@ pub fn perf_dock(
                     let c: f32 = helpers.iter().map(|p| p.cpu).sum();
                     let g: Option<f32> = helpers.iter().map(|p| p.gpu).sum();
                     let m: u64 = helpers.iter().map(|p| p.mem_bytes).sum();
-                    ui.label(format!("{:.0}% of a core{} · {}", smooth.get(&format!("h{}", r.id), c), g.map(|g| format!(" · {g:.0}% GPU")).unwrap_or_default(), fmt_bytes(m)));
+                    ui.label(format!(
+                        "{:.0}% of a core{} · {}",
+                        smooth.get(&format!("h{}", r.id), c),
+                        g.map(|g| format!(" · {g:.0}% GPU")).unwrap_or_default(),
+                        fmt_bytes(m)
+                    ));
                 }
                 if let Some(h) = st.cpu.get(&r.id) {
                     sparkline(ui, h, 10.0, theme::accent(), Vec2::new(table_spark, 24.0));
@@ -628,7 +731,12 @@ pub fn perf_dock(
                 ui.label("-");
                 ui.label("-");
                 let p = sys.per_pid.get(pid).copied().unwrap_or_default();
-                ui.label(format!("{:.0}% of a core{} · {}", smooth.get(label, p.cpu), p.gpu.map(|g| format!(" · {g:.0}% GPU")).unwrap_or_default(), fmt_bytes(p.mem_bytes)));
+                ui.label(format!(
+                    "{:.0}% of a core{} · {}",
+                    smooth.get(label, p.cpu),
+                    p.gpu.map(|g| format!(" · {g:.0}% GPU")).unwrap_or_default(),
+                    fmt_bytes(p.mem_bytes)
+                ));
                 if let Some(h) = st.proc_cpu.get(label) {
                     sparkline(ui, h, 100.0, theme::accent(), Vec2::new(table_spark, 24.0));
                 } else {
@@ -686,7 +794,12 @@ fn perf_cards(ui: &mut egui::Ui, st: &PerfState, order: &[&PerfRow], outputs: &[
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(label).strong());
                 ui.label(RichText::new("output · FFmpeg").small().color(theme::muted()));
-                ui.label(format!("{:.0}% of a core{} · {}", smooth.get(label, p.cpu), p.gpu.map(|g| format!(" · {g:.0}% GPU")).unwrap_or_default(), fmt_bytes(p.mem_bytes)));
+                ui.label(format!(
+                    "{:.0}% of a core{} · {}",
+                    smooth.get(label, p.cpu),
+                    p.gpu.map(|g| format!(" · {g:.0}% GPU")).unwrap_or_default(),
+                    fmt_bytes(p.mem_bytes)
+                ));
             });
             if let Some(h) = st.proc_cpu.get(label) {
                 sparkline(ui, h, 100.0, theme::accent(), graph);

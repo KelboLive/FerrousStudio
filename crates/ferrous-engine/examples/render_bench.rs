@@ -23,27 +23,53 @@ fn main() {
     let heavy = a.get(3).is_some_and(|s| s == "heavy");
     let mut settings = Settings::default();
     settings.video = VideoSettings {
-        base_width: 1920, base_height: 1080, output_width: 1920, output_height: 1080, fps: 60,
+        base_width: 1920,
+        base_height: 1080,
+        output_width: 1920,
+        output_height: 1080,
+        fps: 60,
         renderer: if gpu { RendererMode::Auto } else { RendererMode::Cpu },
-        vertical: heavy.then_some((1080, 1920)), conversion: Default::default(), gpu_priority: false, zero_copy_encoding: false, gpu_preview: false,
+        vertical: heavy.then_some((1080, 1920)),
+        conversion: Default::default(),
+        gpu_priority: false,
+        zero_copy_encoding: false,
+        gpu_preview: false,
     };
     settings.audio.desktop_enabled = false;
     settings.audio.mic_enabled = false;
     if heavy {
         settings.links = vec![LinkOutputSettings {
-            enabled: true, name: "bench".into(), target: LinkSourceTarget::Program,
-            codec: LinkCodec::Jpeg { quality: 85, full_chroma: false }, width: 1280, height: 720, fps: 0, port: 0,
-            pin: String::new(), audio: false, ..Default::default()
+            enabled: true,
+            name: "bench".into(),
+            target: LinkSourceTarget::Program,
+            codec: LinkCodec::Jpeg { quality: 85, full_chroma: false },
+            width: 1280,
+            height: 720,
+            fps: 0,
+            port: 0,
+            pin: String::new(),
+            audio: false,
+            ..Default::default()
         }];
     }
     let mut scenes = SceneCollection::default();
     scenes.current_scene_mut().items.clear();
     scenes.add_item("Game", SourceConfig::TestPattern { width: 1920, height: 1080 });
     let cam = scenes.add_item("Cam", SourceConfig::TestPattern { width: 640, height: 360 });
-    scenes.add_item("Text", SourceConfig::Text {
-        text: "Ferrous benchmark".into(), from_file: None, font: String::new(), size: 48.0,
-        bgra: [255, 255, 255, 255], outline: ([0, 0, 0, 255], 2), background: [0, 0, 0, 0], align: TextAlign::Left, wrap_width: 0,
-    });
+    scenes.add_item(
+        "Text",
+        SourceConfig::Text {
+            text: "Ferrous benchmark".into(),
+            from_file: None,
+            font: String::new(),
+            size: 48.0,
+            bgra: [255, 255, 255, 255],
+            outline: ([0, 0, 0, 255], 2),
+            background: [0, 0, 0, 0],
+            align: TextAlign::Left,
+            wrap_width: 0,
+        },
+    );
     if let Some(i) = scenes.current_scene_mut().items.iter_mut().find(|i| i.id == cam) {
         i.transform = Transform { x: 1380.0, y: 760.0, scale_x: 0.8, scale_y: 0.8, ..Default::default() };
     }

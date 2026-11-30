@@ -101,7 +101,11 @@ pub fn quick_row(ui: &mut egui::Ui, ui_state: &mut PresetsUi, settings: &mut Set
                 ui.label(RichText::new("Built-in presets appear once the encoder test finishes.").small().color(theme::muted()));
             }
         });
-        if ui.button("Presets & benchmark…").on_hover_text("Save your own presets and measure which settings give the best picture your PC can record in real time.").clicked() {
+        if ui
+            .button("Presets & benchmark…")
+            .on_hover_text("Save your own presets and measure which settings give the best picture your PC can record in real time.")
+            .clicked()
+        {
             ui_state.open = true;
         }
     });
@@ -131,7 +135,11 @@ impl PresetsUi {
         egui::Grid::new("preset_list").num_columns(3).spacing([14.0, 6.0]).striped(true).show(ui, |ui| {
             for e in &list {
                 let on = presets::matches(&e.preset, &settings.record);
-                ui.label(RichText::new(format!("{}{}", if on { "● " } else { "" }, e.preset.name)).strong().color(if on { theme::accent() } else { theme::text() }));
+                ui.label(RichText::new(format!("{}{}", if on { "● " } else { "" }, e.preset.name)).strong().color(if on {
+                    theme::accent()
+                } else {
+                    theme::text()
+                }));
                 ui.label(RichText::new(presets::summary(&e.preset.encoder)).small().color(theme::muted()));
                 ui.horizontal(|ui| {
                     if ui.add_enabled(!on, egui::Button::new("Use")).clicked() {
@@ -164,7 +172,11 @@ impl PresetsUi {
                 self.save_name.clear();
             }
         });
-        ui.label(RichText::new("A preset holds the encoder, quality, container, audio and recording size. Press Apply or OK in Settings to keep changes.").small().color(theme::muted()));
+        ui.label(
+            RichText::new("A preset holds the encoder, quality, container, audio and recording size. Press Apply or OK in Settings to keep changes.")
+                .small()
+                .color(theme::muted()),
+        );
     }
 
     fn bench_section(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, settings: &mut Settings, probe: &ProbeState) {
@@ -180,7 +192,11 @@ impl PresetsUi {
                 for e in &list {
                     let mut on = !self.skipped.contains(&e.preset.name);
                     if ui.checkbox(&mut on, &e.preset.name).changed() {
-                        if on { self.skipped.remove(&e.preset.name) } else { self.skipped.insert(e.preset.name.clone()) };
+                        if on {
+                            self.skipped.remove(&e.preset.name)
+                        } else {
+                            self.skipped.insert(e.preset.name.clone())
+                        };
                     }
                 }
             });
@@ -208,7 +224,16 @@ impl PresetsUi {
                 ui.label("Length per test");
                 ui.add(egui::Slider::new(&mut self.secs, 3.0..=20.0).suffix(" s"));
                 let v = &settings.video;
-                ui.label(RichText::new(format!("at {}×{} {} fps", settings.record.output_size.map_or(v.output_width, |s| s.0), settings.record.output_size.map_or(v.output_height, |s| s.1), v.fps)).small().color(theme::muted()));
+                ui.label(
+                    RichText::new(format!(
+                        "at {}×{} {} fps",
+                        settings.record.output_size.map_or(v.output_width, |s| s.0),
+                        settings.record.output_size.map_or(v.output_height, |s| s.1),
+                        v.fps
+                    ))
+                    .small()
+                    .color(theme::muted()),
+                );
             });
         });
         ui.add_space(6.0);
@@ -230,8 +255,16 @@ impl PresetsUi {
         let r = run.lock();
         if !r.done {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
-            ui.add(egui::ProgressBar::new(r.step as f32 / r.total.max(1) as f32).text(if r.preparing { "Preparing test footage…".to_string() } else { format!("{} ({}/{})", r.current, r.step + 1, r.total) }));
-            ui.label(RichText::new("Keep other heavy programs closed while this runs: they would slow the encoders and skew the numbers.").small().color(theme::muted()));
+            ui.add(egui::ProgressBar::new(r.step as f32 / r.total.max(1) as f32).text(if r.preparing {
+                "Preparing test footage…".to_string()
+            } else {
+                format!("{} ({}/{})", r.current, r.step + 1, r.total)
+            }));
+            ui.label(
+                RichText::new("Keep other heavy programs closed while this runs: they would slow the encoders and skew the numbers.")
+                    .small()
+                    .color(theme::muted()),
+            );
         }
         if let Some(e) = &r.error {
             ui.label(RichText::new(e).color(theme::warn()));
@@ -259,13 +292,22 @@ impl PresetsUi {
                 let t = &r.results[i];
                 ui.label(&t.label).on_hover_text(presets::summary(&t.encoder));
                 let col = if t.realtime() { theme::ok() } else { theme::warn() };
-                ui.label(RichText::new(format!("{:.0} fps ({:.1}×)", t.fps, t.speed())).color(col)).on_hover_text(if t.realtime() { "Keeps up in real time with headroom." } else { "Too slow to record live at this frame rate with headroom." });
+                ui.label(RichText::new(format!("{:.0} fps ({:.1}×)", t.fps, t.speed())).color(col)).on_hover_text(if t.realtime() {
+                    "Keeps up in real time with headroom."
+                } else {
+                    "Too slow to record live at this frame rate with headroom."
+                });
                 ui.label(format!("{:.1} Mbps", t.bitrate_kbps / 1000.0));
                 let q = match t.vmaf {
                     Some(v) => format!("VMAF {v:.1}"),
                     None => format!("{:.1} dB", compare::ssim_db(t.ssim)),
                 };
-                ui.label(q).on_hover_text(format!("SSIM {:.4}   PSNR {:.1} dB{}", t.ssim, t.psnr, t.vmaf.map(|v| format!("   VMAF {v:.1}")).unwrap_or_default()));
+                ui.label(q).on_hover_text(format!(
+                    "SSIM {:.4}   PSNR {:.1} dB{}",
+                    t.ssim,
+                    t.psnr,
+                    t.vmaf.map(|v| format!("   VMAF {v:.1}")).unwrap_or_default()
+                ));
                 let mut tags = String::new();
                 if picks.best_quality == Some(i) {
                     tags.push_str("★ best quality  ");
@@ -347,7 +389,12 @@ impl PresetsUi {
         let (cancel, ctx) = (self.cancel.clone(), ctx.clone());
         std::thread::spawn(move || {
             let vmaf = compare::has_vmaf(&ffmpeg);
-            run.lock().vmaf_note = if vmaf { "Quality is VMAF (0–100, higher is better).".into() } else { "Quality is SSIM in decibels (higher is better; about 0.5 dB is the smallest difference worth caring about). This FFmpeg build has no VMAF.".into() };
+            run.lock().vmaf_note = if vmaf {
+                "Quality is VMAF (0–100, higher is better).".into()
+            } else {
+                "Quality is SSIM in decibels (higher is better; about 0.5 dB is the smallest difference worth caring about). This FFmpeg build has no VMAF."
+                    .into()
+            };
             let out = compare::run_all(&ffmpeg, &spec, &trials, &cancel, |ev| {
                 let mut r = run.lock();
                 match ev {

@@ -51,12 +51,7 @@ pub fn parse_twitch(json: &str) -> anyhow::Result<Vec<Ingest>> {
     Ok(list
         .ingests
         .into_iter()
-        .map(|i| Ingest {
-            name: i.name,
-            server: i.url_template.replace("/{stream_key}", "").replace("{stream_key}", ""),
-            priority: i.priority,
-            backup: false,
-        })
+        .map(|i| Ingest { name: i.name, server: i.url_template.replace("/{stream_key}", "").replace("{stream_key}", ""), priority: i.priority, backup: false })
         .collect())
 }
 
@@ -207,7 +202,11 @@ mod tests {
         // Two local "ingests": one answers immediately, one is closed.
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
-        std::thread::spawn(move || for s in l.incoming() { drop(s) });
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                drop(s)
+            }
+        });
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let ingests = vec![
             Ingest { name: "down".into(), server: format!("rtmp://127.0.0.1:{closed}/app"), priority: 0, backup: false },

@@ -242,4 +242,3 @@ pub fn registry() -> &'static Mutex<std::collections::HashMap<u64, std::sync::We
     static R: std::sync::LazyLock<Mutex<std::collections::HashMap<u64, std::sync::Weak<Host>>>> = std::sync::LazyLock::new(Default::default);
     &R
 }
-

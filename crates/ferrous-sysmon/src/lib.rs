@@ -68,12 +68,7 @@ fn plain_path(path: std::path::PathBuf) -> std::path::PathBuf {
 
 fn disk_free(disks: &Disks, path: &Path) -> Option<u64> {
     let path = plain_path(path.canonicalize().unwrap_or_else(|_| path.to_path_buf()));
-    disks
-        .list()
-        .iter()
-        .filter(|d| path.starts_with(d.mount_point()))
-        .max_by_key(|d| d.mount_point().as_os_str().len())
-        .map(|d| d.available_space())
+    disks.list().iter().filter(|d| path.starts_with(d.mount_point())).max_by_key(|d| d.mount_point().as_os_str().len()).map(|d| d.available_space())
 }
 
 impl SystemMonitor {
@@ -222,10 +217,7 @@ mod tests {
 
     #[test]
     fn gpu_instance_parsing_and_aggregation() {
-        assert_eq!(
-            parse_gpu_instance("pid_1234_luid_0x00000000_0x0000C5A7_phys_0_eng_0_engtype_3D"),
-            Some((1234, "3D".into()))
-        );
+        assert_eq!(parse_gpu_instance("pid_1234_luid_0x00000000_0x0000C5A7_phys_0_eng_0_engtype_3D"), Some((1234, "3D".into())));
         let samples = vec![
             ("pid_10_luid_0x0_0x1_phys_0_eng_0_engtype_3D".to_string(), 20.0),
             ("pid_10_luid_0x0_0x1_phys_0_eng_1_engtype_3D".to_string(), 5.0),
@@ -237,10 +229,7 @@ mod tests {
         let (spread_pid, spread_total) = aggregate_gpu(&spread);
         assert_eq!((spread_pid[&7], spread_total), (8.0, 8.0));
         // A busy software adapter doesn't count towards the graphics card.
-        let two = vec![
-            ("pid_1_luid_0x0_0xAAAA_phys_0_eng_0_engtype_3D".to_string(), 69.0),
-            ("pid_2_luid_0x0_0xBBBB_phys_0_eng_0_engtype_3D".to_string(), 3.0),
-        ];
+        let two = vec![("pid_1_luid_0x0_0xAAAA_phys_0_eng_0_engtype_3D".to_string(), 69.0), ("pid_2_luid_0x0_0xBBBB_phys_0_eng_0_engtype_3D".to_string(), 3.0)];
         assert_eq!(luid_of(&two[0].0).as_deref(), Some("luid_0x0_0xAAAA"));
         assert_eq!(aggregate_gpu_on(&two, Some("luid_0x0_0xBBBB")).1, 3.0);
         let (per_pid, total) = aggregate_gpu(&samples);

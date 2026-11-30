@@ -28,10 +28,19 @@ pub type AudioChunk = Arc<Vec<f32>>;
 
 #[derive(Clone, Debug)]
 pub enum Target {
-    File { path: PathBuf, format: RecordingFormat },
-    Stream { url: String },
+    File {
+        path: PathBuf,
+        format: RecordingFormat,
+    },
+    Stream {
+        url: String,
+    },
     /// Rolling MPEG-TS segments in `dir`, `segment_secs` long, `count` kept.
-    Replay { dir: PathBuf, segment_secs: u32, count: u32 },
+    Replay {
+        dir: PathBuf,
+        segment_secs: u32,
+        count: u32,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -133,7 +142,11 @@ pub fn resolved_conversion(v: &VideoSettings) -> ConversionMode {
         ConversionMode::Auto => {
             let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
             let bgra_rate = v.base_width as u64 * v.base_height as u64 * v.fps as u64;
-            if bgra_rate > 1920 * 1080 * 60 || cores >= 8 { ConversionMode::Ferrous } else { ConversionMode::Ffmpeg }
+            if bgra_rate > 1920 * 1080 * 60 || cores >= 8 {
+                ConversionMode::Ferrous
+            } else {
+                ConversionMode::Ffmpeg
+            }
         }
         m => m,
     }
@@ -280,9 +293,7 @@ fn build_args_with(cfg: &OutputConfig, audio_ports: &[u16], encoded: Option<&str
             push(&["-max_muxing_queue_size", "4096"]);
             match format {
                 RecordingFormat::Mp4 | RecordingFormat::Mov => push(&["-movflags", "+faststart"]),
-                RecordingFormat::FragmentedMp4 => {
-                    push(&["-movflags", "+frag_keyframe+empty_moov+default_base_moof"])
-                }
+                RecordingFormat::FragmentedMp4 => push(&["-movflags", "+frag_keyframe+empty_moov+default_base_moof"]),
                 _ => {}
             }
             for (i, t) in cfg.tracks().iter().enumerate() {
@@ -431,9 +442,8 @@ impl Output {
         let owed = Arc::new(AtomicU64::new(0));
         let audio_stop = Arc::new(AtomicBool::new(false));
         let frame_bytes = (cfg.video.base_width * cfg.video.base_height * 4) as usize;
-        let converter = (effective_conversion(&cfg.video, &cfg.encoder) == ConversionMode::Ferrous).then(|| {
-            convert::Converter::new((cfg.video.base_width, cfg.video.base_height), encoder_input_size(&cfg.video), encoder_layout(&cfg.encoder))
-        });
+        let converter = (effective_conversion(&cfg.video, &cfg.encoder) == ConversionMode::Ferrous)
+            .then(|| convert::Converter::new((cfg.video.base_width, cfg.video.base_height), encoder_input_size(&cfg.video), encoder_layout(&cfg.encoder)));
         // A few frames of buffer; more just adds latency and memory.
         // (Compressed packets are small; give them more room so a muxer hiccup doesn't stall the encoder.)
         let (video_tx, video_rx) = crossbeam_channel::bounded::<VideoIn>(if encoded.is_some() { 240 } else { 8 });
@@ -539,9 +549,7 @@ impl Output {
                     }
                     match TcpStream::connect(("127.0.0.1", port)) {
                         Ok(s) => break s,
-                        Err(_) if Instant::now() < deadline && !stop.load(Ordering::Relaxed) => {
-                            thread::sleep(Duration::from_millis(20))
-                        }
+                        Err(_) if Instant::now() < deadline && !stop.load(Ordering::Relaxed) => thread::sleep(Duration::from_millis(20)),
                         Err(e) => {
                             if !stop.load(Ordering::Relaxed) {
                                 stats.fail(&format!("FFmpeg audio input never opened: {e}"));
@@ -603,13 +611,19 @@ impl Output {
         Ok(Self {
             video_tx: Some(video_tx),
             encoded: encoded.is_some(),
-            nv12_input: encoded.is_none() && effective_conversion(&cfg.video, &cfg.encoder) == ConversionMode::Ferrous && gpu_nv12_applies(&cfg.video, &cfg.encoder),
+            nv12_input: encoded.is_none()
+                && effective_conversion(&cfg.video, &cfg.encoder) == ConversionMode::Ferrous
+                && gpu_nv12_applies(&cfg.video, &cfg.encoder),
             video_closed,
             owed_frames: owed,
             stats,
             child,
             audio_stop,
-            threads: { let mut t = vec![video_thread, log_thread]; t.extend(audio_threads); t },
+            threads: {
+                let mut t = vec![video_thread, log_thread];
+                t.extend(audio_threads);
+                t
+            },
             target: cfg.target,
             started: Instant::now(),
         })
@@ -981,9 +995,11 @@ mod tests {
             }
             out.stop().unwrap();
             let o = std::process::Command::new(&ffmpeg)
-                .args(["-v", "error", "-i"]).arg(&path)
+                .args(["-v", "error", "-i"])
+                .arg(&path)
                 .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
-                .output().unwrap();
+                .output()
+                .unwrap();
             assert_eq!(o.stdout.len(), 320 * 180 * 3, "{}", String::from_utf8_lossy(&o.stderr));
             o.stdout
         };
@@ -1009,8 +1025,11 @@ mod tests {
                 c.convert(&src, &mut out);
             }
             let ms = t.elapsed().as_secs_f64() * 1000.0 / n as f64;
-            println!("{w}x{h} -> {ow}x{oh} NV12: {ms:.2} ms/frame, pipe {:.1} MB/frame (BGRA would be {:.1})",
-                out.len() as f64 / 1e6, (w * h * 4) as f64 / 1e6);
+            println!(
+                "{w}x{h} -> {ow}x{oh} NV12: {ms:.2} ms/frame, pipe {:.1} MB/frame (BGRA would be {:.1})",
+                out.len() as f64 / 1e6,
+                (w * h * 4) as f64 / 1e6
+            );
         }
     }
 

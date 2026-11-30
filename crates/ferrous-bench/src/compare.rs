@@ -75,7 +75,11 @@ impl TrialResult {
 
     /// Smallest quality gap that is worth caring about, in `quality()` units.
     pub fn noticeable(&self) -> f32 {
-        if self.vmaf.is_some() { 1.0 } else { 0.5 }
+        if self.vmaf.is_some() {
+            1.0
+        } else {
+            0.5
+        }
     }
 }
 
@@ -331,7 +335,14 @@ mod tests {
         let spec = Spec { width: 320, height: 180, fps: 30, secs: 1.0, source: Source::Synthetic };
         let mk = |q: u32, preset: &str| Trial {
             label: format!("crf{q}"),
-            encoder: EncoderSettings { encoder: "libx264".into(), rate_control: RateControl::Quality, quality: q, preset: preset.into(), b_frames: 2, ..EncoderSettings::default() },
+            encoder: EncoderSettings {
+                encoder: "libx264".into(),
+                rate_control: RateControl::Quality,
+                quality: q,
+                preset: preset.into(),
+                b_frames: 2,
+                ..EncoderSettings::default()
+            },
         };
         let trials = [mk(16, "veryfast"), mk(38, "veryfast")];
         let mut events = 0;

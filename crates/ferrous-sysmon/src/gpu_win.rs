@@ -5,8 +5,8 @@ use std::collections::HashMap;
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::System::Performance::{
-    PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW, PdhOpenQueryW, PDH_FMT_COUNTERVALUE_ITEM_W,
-    PDH_FMT_DOUBLE, PDH_FMT_LARGE, PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA,
+    PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW, PdhOpenQueryW, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE,
+    PDH_FMT_LARGE, PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA,
 };
 
 pub struct GpuSample {
@@ -28,7 +28,11 @@ pub struct GpuCounters {
 unsafe impl Send for GpuCounters {}
 
 fn check(status: u32, what: &str) -> Result<(), String> {
-    if status == 0 { Ok(()) } else { Err(format!("{what} failed (0x{status:08X})")) }
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(format!("{what} failed (0x{status:08X})"))
+    }
 }
 
 /// Reads every instance of a wildcard counter as (instance name, value).
@@ -52,7 +56,13 @@ unsafe fn read_array(counter: PDH_HCOUNTER, large: bool) -> Vec<(String, f64)> {
         .filter(|it| it.FmtValue.CStatus == 0)
         .map(|it| {
             let name = unsafe { it.szName.to_string() }.unwrap_or_default();
-            let v = unsafe { if large { it.FmtValue.Anonymous.largeValue as f64 } else { it.FmtValue.Anonymous.doubleValue } };
+            let v = unsafe {
+                if large {
+                    it.FmtValue.Anonymous.largeValue as f64
+                } else {
+                    it.FmtValue.Anonymous.doubleValue
+                }
+            };
             (name, v)
         })
         .collect()

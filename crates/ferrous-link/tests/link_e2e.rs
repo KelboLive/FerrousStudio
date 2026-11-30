@@ -11,7 +11,18 @@ use ferrous_link::{LinkReceiver, LinkSender};
 use parking_lot::Mutex;
 
 fn cfg(name: &str, codec: LinkCodec, pin: &str) -> SenderConfig {
-    SenderConfig { name: name.into(), codec, width: 320, height: 180, fps: 30, port: 0, pin: pin.into(), audio: true, ffmpeg: PathBuf::from("ffmpeg"), external_stream: false }
+    SenderConfig {
+        name: name.into(),
+        codec,
+        width: 320,
+        height: 180,
+        fps: 30,
+        port: 0,
+        pin: pin.into(),
+        audio: true,
+        ffmpeg: PathBuf::from("ffmpeg"),
+        external_stream: false,
+    }
 }
 
 fn frame(t: u8) -> VideoFrame {
@@ -40,7 +51,8 @@ fn jpeg_link_with_pin_audio_and_stats() {
     let s = LinkSender::start(cfg("Gaming PC", LinkCodec::Jpeg { quality: 90, full_chroma: false }, "4321")).unwrap();
     let heard: Arc<Mutex<Vec<f32>>> = Arc::default();
     let h2 = heard.clone();
-    let r = LinkReceiver::start(&format!("127.0.0.1:{}", s.port), "4321", PathBuf::from("ffmpeg"), Some(Arc::new(move |a: &[f32]| h2.lock().extend_from_slice(a))));
+    let r =
+        LinkReceiver::start(&format!("127.0.0.1:{}", s.port), "4321", PathBuf::from("ffmpeg"), Some(Arc::new(move |a: &[f32]| h2.lock().extend_from_slice(a))));
     let f = frame(100);
     let got = pump(&s, &r, &f, 10).expect("no frame received");
     assert_eq!((got.width, got.height), (320, 180));
@@ -59,7 +71,12 @@ fn jpeg_link_with_pin_audio_and_stats() {
     assert!(r.stats.latency_ms.load(Ordering::Relaxed) < 500, "latency {}", r.stats.latency_ms.load(Ordering::Relaxed));
     assert_eq!(s.stats.clients.load(Ordering::Relaxed), 1);
     assert!(s.stats.kbps.load(Ordering::Relaxed) > 0);
-    println!("latency {} ms, rtt {} ms, {} kbps", r.stats.latency_ms.load(Ordering::Relaxed), r.stats.rtt_ms.load(Ordering::Relaxed), r.stats.kbps.load(Ordering::Relaxed));
+    println!(
+        "latency {} ms, rtt {} ms, {} kbps",
+        r.stats.latency_ms.load(Ordering::Relaxed),
+        r.stats.rtt_ms.load(Ordering::Relaxed),
+        r.stats.kbps.load(Ordering::Relaxed)
+    );
 }
 
 #[test]
@@ -292,7 +309,13 @@ fn externally_fed_link_stops_while_its_encoder_still_runs() {
 #[test]
 fn externally_fed_hevc_stream_decodes() {
     let Ok(ts) = std::fs::read("/tmp/tsx/out.ts") else { return };
-    let c = SenderConfig { width: 1280, height: 720, fps: 60, external_stream: true, ..cfg("Ext", LinkCodec::Hardware { encoder: "hevc_nvenc".into(), bitrate_kbps: 20_000, preset: 6 }, "") };
+    let c = SenderConfig {
+        width: 1280,
+        height: 720,
+        fps: 60,
+        external_stream: true,
+        ..cfg("Ext", LinkCodec::Hardware { encoder: "hevc_nvenc".into(), bitrate_kbps: 20_000, preset: 6 }, "")
+    };
     let s = LinkSender::start(c).unwrap();
     let input = s.stream_input().unwrap();
     let r = LinkReceiver::start(&format!("127.0.0.1:{}", s.port), "", PathBuf::from("ffmpeg"), None);

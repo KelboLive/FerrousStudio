@@ -16,7 +16,6 @@ pub fn encoder_pix_fmt(encoder: &str) -> &'static str {
     }
 }
 
-
 /// Encoders that take frames already on the GPU: FFmpeg must create a
 /// device and upload to it. Returns (global args placed before the inputs,
 /// filter appended after the pixel-format conversion).
@@ -91,12 +90,8 @@ pub fn video_args(s: &EncoderSettings, fps: u32) -> Vec<String> {
                 }
                 push(&mut a, &["-tune", "hq"]);
                 match s.rate_control {
-                    RateControl::Cbr => {
-                        push(&mut a, &["-rc", "cbr", "-b:v", &br, "-maxrate", &br, "-bufsize", &br])
-                    }
-                    RateControl::Vbr => {
-                        push(&mut a, &["-rc", "vbr", "-b:v", &br, "-maxrate", &peak, "-bufsize", &buf])
-                    }
+                    RateControl::Cbr => push(&mut a, &["-rc", "cbr", "-b:v", &br, "-maxrate", &br, "-bufsize", &br]),
+                    RateControl::Vbr => push(&mut a, &["-rc", "vbr", "-b:v", &br, "-maxrate", &peak, "-bufsize", &buf]),
                     RateControl::Quality => push(&mut a, &["-rc", "vbr", "-cq", &q, "-b:v", "0"]),
                     RateControl::Cqp => push(&mut a, &["-rc", "constqp", "-qp", &q]),
                 }
@@ -131,12 +126,8 @@ pub fn video_args(s: &EncoderSettings, fps: u32) -> Vec<String> {
                 }
                 match s.rate_control {
                     // QSV selects CBR when maxrate == bitrate.
-                    RateControl::Cbr => {
-                        push(&mut a, &["-b:v", &br, "-maxrate", &br, "-bufsize", &buf])
-                    }
-                    RateControl::Vbr => {
-                        push(&mut a, &["-b:v", &br, "-maxrate", &peak, "-bufsize", &buf])
-                    }
+                    RateControl::Cbr => push(&mut a, &["-b:v", &br, "-maxrate", &br, "-bufsize", &buf]),
+                    RateControl::Vbr => push(&mut a, &["-b:v", &br, "-maxrate", &peak, "-bufsize", &buf]),
                     RateControl::Quality => push(&mut a, &["-global_quality", &q]),
                     RateControl::Cqp => push(&mut a, &["-q:v", &q]),
                 }
@@ -162,18 +153,10 @@ pub fn video_args(s: &EncoderSettings, fps: u32) -> Vec<String> {
                     _ => {}
                 }
                 match s.rate_control {
-                    RateControl::Cbr => {
-                        push(&mut a, &["-rc", "cbr", "-b:v", &br, "-maxrate", &br, "-bufsize", &br])
-                    }
-                    RateControl::Vbr => push(
-                        &mut a,
-                        &["-rc", "vbr_peak", "-b:v", &br, "-maxrate", &peak, "-bufsize", &buf],
-                    ),
+                    RateControl::Cbr => push(&mut a, &["-rc", "cbr", "-b:v", &br, "-maxrate", &br, "-bufsize", &br]),
+                    RateControl::Vbr => push(&mut a, &["-rc", "vbr_peak", "-b:v", &br, "-maxrate", &peak, "-bufsize", &buf]),
                     // AMF has no CRF; constant QP on every frame type is the closest.
-                    RateControl::Quality | RateControl::Cqp => push(
-                        &mut a,
-                        &["-rc", "cqp", "-qp_i", &q, "-qp_p", &q, "-qp_b", &q],
-                    ),
+                    RateControl::Quality | RateControl::Cqp => push(&mut a, &["-rc", "cqp", "-qp_i", &q, "-qp_p", &q, "-qp_b", &q]),
                 }
             }
             Vendor::D3d12 | Vendor::Vulkan => {
@@ -194,9 +177,7 @@ pub fn video_args(s: &EncoderSettings, fps: u32) -> Vec<String> {
                 match s.rate_control {
                     RateControl::Cbr => push(&mut a, &["-rate_control", "cbr", "-b:v", &br]),
                     RateControl::Vbr => push(&mut a, &["-rate_control", "pc_vbr", "-b:v", &br]),
-                    RateControl::Quality | RateControl::Cqp => {
-                        push(&mut a, &["-rate_control", "quality", "-quality", &q.to_string()])
-                    }
+                    RateControl::Quality | RateControl::Cqp => push(&mut a, &["-rate_control", "quality", "-quality", &q.to_string()]),
                 }
             }
             Vendor::Software => push(&mut a, &["-b:v", &br]),
@@ -314,8 +295,6 @@ mod tests {
 
     #[test]
     fn custom_args_split() {
-        assert_eq!(split_custom(r#"-tune zerolatency -x264opts "a=1 b=2""#), vec![
-            "-tune", "zerolatency", "-x264opts", "a=1 b=2"
-        ]);
+        assert_eq!(split_custom(r#"-tune zerolatency -x264opts "a=1 b=2""#), vec!["-tune", "zerolatency", "-x264opts", "a=1 b=2"]);
     }
 }

@@ -11,8 +11,7 @@ use windows_capture::frame::Frame;
 use windows_capture::graphics_capture_api::{GraphicsCaptureApi, InternalCaptureControl};
 use windows_capture::monitor::Monitor;
 use windows_capture::settings::{
-    ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
-    MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
+    ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings, MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
 };
 use windows_capture::window::Window;
 
@@ -113,11 +112,7 @@ impl GraphicsCaptureApiHandler for Handler {
         Ok(Self { shared: ctx.flags, pool: ferrous_core::FramePool::default(), ring: None, tonemap: None })
     }
 
-    fn on_frame_arrived(
-        &mut self,
-        frame: &mut Frame,
-        _control: InternalCaptureControl,
-    ) -> Result<(), Self::Error> {
+    fn on_frame_arrived(&mut self, frame: &mut Frame, _control: InternalCaptureControl) -> Result<(), Self::Error> {
         // On an HDR display the capture is scRGB: tone-map it to an ordinary BGRA picture first.
         let mapped = match self.shared.hdr_white {
             Some(white) => {
@@ -224,30 +219,21 @@ impl WgcSource {
             item,
             cursor(capture_cursor),
             // Hide the yellow capture border where Windows allows it (Win 11).
-            if GraphicsCaptureApi::is_border_settings_supported().unwrap_or(false) {
-                DrawBorderSettings::WithoutBorder
-            } else {
-                DrawBorderSettings::Default
-            },
+            if GraphicsCaptureApi::is_border_settings_supported().unwrap_or(false) { DrawBorderSettings::WithoutBorder } else { DrawBorderSettings::Default },
             SecondaryWindowSettings::Default,
             min_interval(canvas_fps),
             DirtyRegionSettings::Default,
             color,
             shared.clone(),
         );
-        let control = Handler::start_free_threaded(settings)
-            .map_err(|e| anyhow::anyhow!("failed to start capture: {e}"))?;
+        let control = Handler::start_free_threaded(settings).map_err(|e| anyhow::anyhow!("failed to start capture: {e}"))?;
         Ok(Self { shared, control: Some(control) })
     }
 
     /// `index` is zero-based, in enumeration order.
     pub fn monitor(index: usize, capture_cursor: bool, canvas_fps: u32) -> anyhow::Result<Self> {
         let monitors = Monitor::enumerate().map_err(|e| anyhow::anyhow!("{e}"))?;
-        let monitor = monitors
-            .get(index)
-            .copied()
-            .or_else(|| Monitor::primary().ok())
-            .ok_or_else(|| anyhow::anyhow!("no monitor found"))?;
+        let monitor = monitors.get(index).copied().or_else(|| Monitor::primary().ok()).ok_or_else(|| anyhow::anyhow!("no monitor found"))?;
         Self::start(monitor, capture_cursor, canvas_fps)
     }
 
@@ -255,8 +241,7 @@ impl WgcSource {
         if title_contains.trim().is_empty() {
             anyhow::bail!("no window selected");
         }
-        let window = Window::from_contains_name(title_contains)
-            .map_err(|_| anyhow::anyhow!("window \"{title_contains}\" not found"))?;
+        let window = Window::from_contains_name(title_contains).map_err(|_| anyhow::anyhow!("window \"{title_contains}\" not found"))?;
         Self::start(window, capture_cursor, canvas_fps)
     }
 }
@@ -278,8 +263,7 @@ impl Source for WgcSource {
     }
 
     fn is_alive(&self) -> bool {
-        self.shared.alive.load(Ordering::Relaxed)
-            && self.control.as_ref().is_some_and(|c| !c.is_finished())
+        self.shared.alive.load(Ordering::Relaxed) && self.control.as_ref().is_some_and(|c| !c.is_finished())
     }
 }
 
@@ -296,7 +280,8 @@ impl Drop for WgcSource {
 /// Programs that are never "the game" when detecting automatically.
 // (ApplicationFrameHost is not listed: Game Pass / Microsoft Store games run in its windows, and a window that
 // covers the whole monitor is not the Settings app anyway.)
-const NOT_GAMES: [&str; 7] = ["explorer.exe", "searchhost.exe", "startmenuexperiencehost.exe", "shellexperiencehost.exe", "textinputhost.exe", "lockapp.exe", "dwm.exe"];
+const NOT_GAMES: [&str; 7] =
+    ["explorer.exe", "searchhost.exe", "startmenuexperiencehost.exe", "shellexperiencehost.exe", "textinputhost.exe", "lockapp.exe", "dwm.exe"];
 
 /// A few pixels of slack: borderless games are often a pixel or two short of the monitor.
 const FULLSCREEN_SLACK: i32 = 4;
@@ -316,7 +301,10 @@ fn describe_big_windows() -> String {
         .filter_map(|w| {
             let area = w.width().ok()? as i64 * w.height().ok()? as i64;
             let mon = w.monitor().and_then(|m| Some((m.width().ok()?, m.height().ok()?))).unwrap_or((0, 0));
-            Some((area, format!("{} {}x{} (monitor {}x{})", process_name_of(&w).unwrap_or_default(), w.width().unwrap_or(0), w.height().unwrap_or(0), mon.0, mon.1)))
+            Some((
+                area,
+                format!("{} {}x{} (monitor {}x{})", process_name_of(&w).unwrap_or_default(), w.width().unwrap_or(0), w.height().unwrap_or(0), mon.0, mon.1),
+            ))
         })
         .collect();
     v.sort_by_key(|(a, _)| std::cmp::Reverse(*a));
@@ -370,7 +358,15 @@ enum Found {
 
 impl GameSource {
     pub fn new(program: &str, cursor: bool, fps: u32) -> Self {
-        Self { program: program.to_string(), cursor, fps, inner: None, last_check: std::time::Instant::now() - std::time::Duration::from_secs(10), last_report: None, search: None }
+        Self {
+            program: program.to_string(),
+            cursor,
+            fps,
+            inner: None,
+            last_check: std::time::Instant::now() - std::time::Duration::from_secs(10),
+            last_report: None,
+            search: None,
+        }
     }
 
     /// Looks for the game about once a second (cheap, but not every frame), without waiting for it.
@@ -411,7 +407,11 @@ impl GameSource {
                     if current.is_some_and(|c| c == ident) {
                         Found::Same
                     } else {
-                        log::info!("game capture: capturing {} \"{}\"", process_name_of(&w).unwrap_or_default(), ident.1.chars().filter(|c| !c.is_control() && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{feff}')).collect::<String>());
+                        log::info!(
+                            "game capture: capturing {} \"{}\"",
+                            process_name_of(&w).unwrap_or_default(),
+                            ident.1.chars().filter(|c| !c.is_control() && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{feff}')).collect::<String>()
+                        );
                         Found::Started(WgcSource::start(w, cursor, fps), ident.0, ident.1)
                     }
                 }
@@ -485,9 +485,7 @@ pub fn list_monitors() -> Vec<MonitorInfo> {
         .enumerate()
         .map(|(index, m)| MonitorInfo {
             index,
-            name: m
-                .name()
-                .unwrap_or_else(|_| m.device_name().unwrap_or_else(|_| format!("Display {}", index + 1))),
+            name: m.name().unwrap_or_else(|_| m.device_name().unwrap_or_else(|_| format!("Display {}", index + 1))),
             width: m.width().unwrap_or(0),
             height: m.height().unwrap_or(0),
         })

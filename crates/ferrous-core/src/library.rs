@@ -31,13 +31,13 @@ pub struct Library {
 
 /// Keeps names usable as file names on Windows.
 pub fn sanitize(name: &str) -> String {
-    let cleaned: String = name
-        .trim()
-        .chars()
-        .map(|c| if r#"<>:"/\|?*"#.contains(c) || c.is_control() { '_' } else { c })
-        .collect();
+    let cleaned: String = name.trim().chars().map(|c| if r#"<>:"/\|?*"#.contains(c) || c.is_control() { '_' } else { c }).collect();
     let cleaned = cleaned.trim_end_matches(['.', ' ']).to_string();
-    if cleaned.is_empty() { "Untitled".into() } else { cleaned }
+    if cleaned.is_empty() {
+        "Untitled".into()
+    } else {
+        cleaned
+    }
 }
 
 impl Library {
@@ -84,7 +84,11 @@ impl Library {
                 d.flatten()
                     .filter_map(|e| {
                         let p = e.path();
-                        if p.extension()? == "json" { Some(p.file_stem()?.to_string_lossy().into_owned()) } else { None }
+                        if p.extension()? == "json" {
+                            Some(p.file_stem()?.to_string_lossy().into_owned())
+                        } else {
+                            None
+                        }
                     })
                     .collect()
             })
@@ -102,10 +106,7 @@ impl Library {
     }
 
     pub fn active(&self) -> Active {
-        std::fs::read_to_string(self.root.join("active.json"))
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default()
+        std::fs::read_to_string(self.root.join("active.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
     }
 
     pub fn set_active(&self, a: &Active) -> anyhow::Result<()> {

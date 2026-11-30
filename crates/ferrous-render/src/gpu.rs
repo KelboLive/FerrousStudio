@@ -204,7 +204,8 @@ impl GpuCompositor {
                     // SAFETY: a BGRA texture of the canvas size, kept alive by the encoder (and by
                     // the extra reference given to wgpu here).
                     unsafe {
-                        let hal_tex = wgpu::hal::dx12::Device::texture_from_raw(r.clone(), wgpu::TextureFormat::Bgra8Unorm, wgpu::TextureDimension::D2, size, 1, 1);
+                        let hal_tex =
+                            wgpu::hal::dx12::Device::texture_from_raw(r.clone(), wgpu::TextureFormat::Bgra8Unorm, wgpu::TextureDimension::D2, size, 1, 1);
                         self.device.create_texture_from_hal::<wgpu::hal::api::Dx12>(hal_tex, &desc, wgpu::TextureUses::COPY_DST)
                     }
                 })
@@ -231,7 +232,12 @@ impl GpuCompositor {
             self.encoders.retain(|a| {
                 let alive = a.enc.is_alive();
                 if !alive {
-                    log::info!("GPU encoder stopped ({} frames, {} repeated, {} skipped)", a.enc.stats.frames.load(std::sync::atomic::Ordering::Relaxed), a.enc.stats.repeats.load(std::sync::atomic::Ordering::Relaxed), a.enc.stats.skipped.load(std::sync::atomic::Ordering::Relaxed));
+                    log::info!(
+                        "GPU encoder stopped ({} frames, {} repeated, {} skipped)",
+                        a.enc.stats.frames.load(std::sync::atomic::Ordering::Relaxed),
+                        a.enc.stats.repeats.load(std::sync::atomic::Ordering::Relaxed),
+                        a.enc.stats.skipped.load(std::sync::atomic::Ordering::Relaxed)
+                    );
                 }
                 alive
             });
@@ -294,7 +300,6 @@ struct CachedTexture {
 /// brings a new frame every tick, and uploading into an existing texture
 /// is much cheaper than creating (and destroying) one per frame.
 const SPARE_TEXTURES: usize = 8;
-
 
 /// Cache keys at or above this are shared GPU textures (the rest are frame buffer addresses).
 const SHARED_KEY: usize = 1 << (usize::BITS - 1);
@@ -452,21 +457,14 @@ impl GpuCompositor {
         });
 
         log::info!("GPU compositor: device ready, building pipeline");
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("composite"),
-            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
-        });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("composite"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("layer"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
                     visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: true,
-                        min_binding_size: None,
-                    },
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: true, min_binding_size: None },
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
@@ -495,12 +493,7 @@ impl GpuCompositor {
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("composite"),
             layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
+            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
             fragment: Some(wgpu::FragmentState {
                 module: &module,
                 entry_point: Some("fs"),
@@ -523,10 +516,7 @@ impl GpuCompositor {
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                ..Default::default()
-            },
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
             depth_stencil: None,
             multisample: Default::default(),
             multiview_mask: None,
@@ -947,12 +937,7 @@ impl GpuCompositor {
             let (c, s) = if rotated { t.rotation_cs() } else { (1.0, 0.0) };
             let params = Params {
                 center: [t.x + hw, t.y + hh, hw, hh],
-                uv: [
-                    cl as f32 / f.width as f32,
-                    ct as f32 / f.height as f32,
-                    (cl + src_w) as f32 / f.width as f32,
-                    (ct + src_h) as f32 / f.height as f32,
-                ],
+                uv: [cl as f32 / f.width as f32, ct as f32 / f.height as f32, (cl + src_w) as f32 / f.width as f32, (ct + src_h) as f32 / f.height as f32],
                 opacity: [t.opacity.clamp(0.0, 1.0), c, s, if rotated { 1.0 } else { 0.0 }],
                 canvas: [cw, ch, 0.0, 0.0],
             };
@@ -999,10 +984,7 @@ impl GpuCompositor {
         }
         let pass = Nv12Pass::new(&self.device, &self.target, w, h, self.nv12_jfif);
         for s in &mut self.slots {
-            s.planes = Some((
-                map_buffer(&self.device, "nv12 y", (pass.y_row * h) as u64),
-                map_buffer(&self.device, "nv12 uv", (pass.uv_row * (h / 2)) as u64),
-            ));
+            s.planes = Some((map_buffer(&self.device, "nv12 y", (pass.y_row * h) as u64), map_buffer(&self.device, "nv12 uv", (pass.uv_row * (h / 2)) as u64)));
         }
         self.nv12 = Some(pass);
         true
@@ -1217,7 +1199,11 @@ impl GpuCompositor {
             }
         }
         // Without the BGRA read-back the frame has no CPU pixels (only NV12, if that was asked for).
-        let mut frame = if s.has_bgra { VideoFrame::new(self.width, self.height, out) } else { VideoFrame { width: self.width, height: self.height, data: Arc::new(Vec::new()), nv12: None, nv12_jfif: false, gpu: None } };
+        let mut frame = if s.has_bgra {
+            VideoFrame::new(self.width, self.height, out)
+        } else {
+            VideoFrame { width: self.width, height: self.height, data: Arc::new(Vec::new()), nv12: None, nv12_jfif: false, gpu: None }
+        };
         let mut handed = None;
         if let (true, Some(n), Some((yb, uvb)), Some(mut v)) = (s.has_nv12, &self.nv12, &s.planes, nv12_buf) {
             let (w, h) = (self.width as usize, self.height as usize);
@@ -1336,20 +1322,34 @@ impl PreviewPass {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("preview"), source: wgpu::ShaderSource::Wgsl(PREVIEW_SHADER.into()) });
+        let module =
+            device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("preview"), source: wgpu::ShaderSource::Wgsl(PREVIEW_SHADER.into()) });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("preview"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
                     visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
                     count: None,
                 },
-                wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("preview"), bind_group_layouts: &[Some(&layout)], ..Default::default() });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("preview"),
+            bind_group_layouts: &[Some(&layout)],
+            ..Default::default()
+        });
         let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("preview"),
             layout: Some(&pl),
@@ -1389,7 +1389,10 @@ impl PreviewPass {
         self.draw(enc);
         enc.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo { texture: &self.tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-            wgpu::TexelCopyBufferInfo { buffer: buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(self.h) } },
+            wgpu::TexelCopyBufferInfo {
+                buffer: buf,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(self.h) },
+            },
             wgpu::Extent3d { width: self.w, height: self.h, depth_or_array_layers: 1 },
         );
     }
@@ -1507,7 +1510,8 @@ impl Nv12Pass {
         };
         let y_tex = tex("nv12 y", w, h, wgpu::TextureFormat::R8Unorm);
         let uv_tex = tex("nv12 uv", w / 2, h / 2, wgpu::TextureFormat::Rg8Unorm);
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("nv12"), source: wgpu::ShaderSource::Wgsl(nv12_shader(jfif).into()) });
+        let module =
+            device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("nv12"), source: wgpu::ShaderSource::Wgsl(nv12_shader(jfif).into()) });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("nv12"),
             entries: &[
@@ -1529,7 +1533,8 @@ impl Nv12Pass {
                 },
             ],
         });
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("nv12"), bind_group_layouts: &[Some(&layout)], ..Default::default() });
+        let pl =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("nv12"), bind_group_layouts: &[Some(&layout)], ..Default::default() });
         let pipe = |entry: &str, format| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("nv12"),
@@ -1737,7 +1742,8 @@ mod tests {
         let f = VideoFrame::new(256, 256, src);
         let tf = Transform { scale_x: 0.25, scale_y: 0.25, ..Transform::default() };
         let out = g.compose_into(&[Layer { frame: &f, transform: tf, filters: &[] }], Vec::new(), false);
-        let inner: Vec<u8> = out.data.chunks_exact(4).enumerate().filter(|(i, _)| (4..60).contains(&(i % 64)) && (4..60).contains(&(i / 64))).map(|(_, p)| p[0]).collect();
+        let inner: Vec<u8> =
+            out.data.chunks_exact(4).enumerate().filter(|(i, _)| (4..60).contains(&(i % 64)) && (4..60).contains(&(i / 64))).map(|(_, p)| p[0]).collect();
         let mean = inner.iter().map(|&v| v as f32).sum::<f32>() / inner.len() as f32;
         let worst = inner.iter().map(|&v| (v as f32 - 64.0).abs()).fold(0.0, f32::max);
         assert!((mean - 64.0).abs() < 8.0, "mean {mean}, expected ~64");
@@ -1848,8 +1854,16 @@ mod tests {
         // Same frame drawn twice, once filtered: the unfiltered copy must be untouched, and repeated
         // composition (texture reuse) must give the same result each time.
         for _ in 0..3 {
-            let mixed = g.compose_into(&[layer(&f), Layer { frame: &f, transform: Transform { x: 0.0, y: 0.0, scale_x: 0.5, scale_y: 0.5, ..Transform::default() }, filters: &plan }], Vec::new(), false);
-            assert_eq!(&mixed.data[(60 * 96 * 4)..(60 * 96 * 4 + 40)], &plain.data[(60 * 96 * 4)..(60 * 96 * 4 + 40)], "bottom rows come only from the unfiltered layer");
+            let mixed = g.compose_into(
+                &[layer(&f), Layer { frame: &f, transform: Transform { x: 0.0, y: 0.0, scale_x: 0.5, scale_y: 0.5, ..Transform::default() }, filters: &plan }],
+                Vec::new(),
+                false,
+            );
+            assert_eq!(
+                &mixed.data[(60 * 96 * 4)..(60 * 96 * 4 + 40)],
+                &plain.data[(60 * 96 * 4)..(60 * 96 * 4 + 40)],
+                "bottom rows come only from the unfiltered layer"
+            );
         }
     }
 }

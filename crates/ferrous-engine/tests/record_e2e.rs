@@ -9,8 +9,7 @@ use ferrous_core::{RecordingFormat, RendererMode, SceneCollection, Settings, Sou
 use ferrous_engine::Engine;
 
 fn have_ffmpeg() -> bool {
-    Command::new("ffprobe").arg("-version").output().is_ok()
-        && Command::new("ffmpeg").arg("-version").output().is_ok()
+    Command::new("ffprobe").arg("-version").output().is_ok() && Command::new("ffmpeg").arg("-version").output().is_ok()
 }
 
 fn probe(path: &std::path::Path) -> String {
@@ -30,7 +29,19 @@ fn record_with(format: RecordingFormat, encoder: &str, renderer: RendererMode) -
     let dir = std::env::temp_dir().join(format!("ferrous-e2e-{encoder}-{}-{renderer:?}", format.extension()));
     let _ = std::fs::remove_dir_all(&dir);
     let mut settings = Settings::default();
-    settings.video = VideoSettings { base_width: 640, base_height: 360, output_width: 320, output_height: 180, fps: 30, renderer, vertical: None, conversion: Default::default(), gpu_priority: false, zero_copy_encoding: false, gpu_preview: false };
+    settings.video = VideoSettings {
+        base_width: 640,
+        base_height: 360,
+        output_width: 320,
+        output_height: 180,
+        fps: 30,
+        renderer,
+        vertical: None,
+        conversion: Default::default(),
+        gpu_priority: false,
+        zero_copy_encoding: false,
+        gpu_preview: false,
+    };
     settings.audio.desktop_enabled = false;
     settings.audio.mic_enabled = false;
     settings.record.folder = dir.clone();
@@ -42,8 +53,7 @@ fn record_with(format: RecordingFormat, encoder: &str, renderer: RendererMode) -
     scenes.current_scene_mut().items.clear();
     scenes.add_item("Bars", SourceConfig::TestPattern { width: 640, height: 360 });
     let id = scenes.add_item("Box", SourceConfig::Color { bgra: [0, 128, 255, 200], width: 100, height: 100 });
-    scenes.current_scene_mut().items.iter_mut().find(|i| i.id == id).unwrap().transform =
-        Transform { x: 50.0, y: 50.0, ..Default::default() };
+    scenes.current_scene_mut().items.iter_mut().find(|i| i.id == id).unwrap().transform = Transform { x: 50.0, y: 50.0, ..Default::default() };
 
     let engine = Engine::start(settings, scenes);
     std::thread::sleep(Duration::from_millis(300));
@@ -127,7 +137,19 @@ fn media_source_video_and_audio_reach_recording() {
     assert!(ok);
 
     let mut settings = Settings::default();
-    settings.video = VideoSettings { base_width: 640, base_height: 360, output_width: 640, output_height: 360, fps: 30, renderer: RendererMode::Cpu, vertical: None, conversion: Default::default(), gpu_priority: false, zero_copy_encoding: false, gpu_preview: false };
+    settings.video = VideoSettings {
+        base_width: 640,
+        base_height: 360,
+        output_width: 640,
+        output_height: 360,
+        fps: 30,
+        renderer: RendererMode::Cpu,
+        vertical: None,
+        conversion: Default::default(),
+        gpu_priority: false,
+        zero_copy_encoding: false,
+        gpu_preview: false,
+    };
     settings.audio.desktop_enabled = false;
     settings.audio.mic_enabled = false;
     settings.record.folder = dir.clone();
@@ -153,18 +175,10 @@ fn media_source_video_and_audio_reach_recording() {
     std::thread::sleep(Duration::from_secs(3));
     drop(engine);
 
-    let out = Command::new("ffmpeg")
-        .args(["-hide_banner", "-i"])
-        .arg(&path)
-        .args(["-af", "volumedetect", "-f", "null", "-"])
-        .output()
-        .unwrap();
+    let out = Command::new("ffmpeg").args(["-hide_banner", "-i"]).arg(&path).args(["-af", "volumedetect", "-f", "null", "-"]).output().unwrap();
     let log = String::from_utf8_lossy(&out.stderr);
-    let mean: f32 = log
-        .lines()
-        .find_map(|l| l.split("mean_volume:").nth(1))
-        .and_then(|v| v.trim().trim_end_matches(" dB").parse().ok())
-        .expect("volumedetect output");
+    let mean: f32 =
+        log.lines().find_map(|l| l.split("mean_volume:").nth(1)).and_then(|v| v.trim().trim_end_matches(" dB").parse().ok()).expect("volumedetect output");
     println!("recorded mean volume {mean} dB");
     assert!(mean > -40.0, "recording is silent ({mean} dB)");
 
@@ -179,7 +193,19 @@ fn media_source_video_and_audio_reach_recording() {
 fn chroma_key_filter_applies_in_engine() {
     use ferrous_core::filters::{Filter, VideoFilter};
     let mut settings = Settings::default();
-    settings.video = VideoSettings { base_width: 64, base_height: 64, output_width: 64, output_height: 64, fps: 30, renderer: RendererMode::Cpu, vertical: None, conversion: Default::default(), gpu_priority: false, zero_copy_encoding: false, gpu_preview: false };
+    settings.video = VideoSettings {
+        base_width: 64,
+        base_height: 64,
+        output_width: 64,
+        output_height: 64,
+        fps: 30,
+        renderer: RendererMode::Cpu,
+        vertical: None,
+        conversion: Default::default(),
+        gpu_priority: false,
+        zero_copy_encoding: false,
+        gpu_preview: false,
+    };
     settings.audio.desktop_enabled = false;
     settings.audio.mic_enabled = false;
     let mut scenes = SceneCollection::default();
@@ -204,7 +230,19 @@ fn chroma_key_filter_applies_in_engine() {
 #[test]
 fn fade_transition_and_studio_preview() {
     let mut settings = Settings::default();
-    settings.video = VideoSettings { base_width: 32, base_height: 32, output_width: 32, output_height: 32, fps: 60, renderer: RendererMode::Cpu, vertical: None, conversion: Default::default(), gpu_priority: false, zero_copy_encoding: false, gpu_preview: false };
+    settings.video = VideoSettings {
+        base_width: 32,
+        base_height: 32,
+        output_width: 32,
+        output_height: 32,
+        fps: 60,
+        renderer: RendererMode::Cpu,
+        vertical: None,
+        conversion: Default::default(),
+        gpu_priority: false,
+        zero_copy_encoding: false,
+        gpu_preview: false,
+    };
     settings.audio.desktop_enabled = false;
     settings.audio.mic_enabled = false;
     let mut scenes = SceneCollection::default();
@@ -245,17 +283,26 @@ fn stinger_transition_overlays_video() {
         .unwrap()
         .success());
     let mut settings = Settings::default();
-    settings.video = VideoSettings { base_width: 64, base_height: 64, output_width: 64, output_height: 64, fps: 30, renderer: RendererMode::Cpu, vertical: None, conversion: Default::default(), gpu_priority: false, zero_copy_encoding: false, gpu_preview: false };
+    settings.video = VideoSettings {
+        base_width: 64,
+        base_height: 64,
+        output_width: 64,
+        output_height: 64,
+        fps: 30,
+        renderer: RendererMode::Cpu,
+        vertical: None,
+        conversion: Default::default(),
+        gpu_priority: false,
+        zero_copy_encoding: false,
+        gpu_preview: false,
+    };
     settings.audio.desktop_enabled = false;
     settings.audio.mic_enabled = false;
     let mut scenes = SceneCollection::default();
     scenes.current_scene_mut().items.clear();
     scenes.add_item("Black", SourceConfig::Color { bgra: [0, 0, 0, 255], width: 64, height: 64 });
     scenes.add_scene("Other");
-    scenes.transition = ferrous_core::Transition {
-        kind: ferrous_core::TransitionKind::Stinger { path: clip, cut_point_ms: 1000 },
-        duration_ms: 2500,
-    };
+    scenes.transition = ferrous_core::Transition { kind: ferrous_core::TransitionKind::Stinger { path: clip, cut_point_ms: 1000 }, duration_ms: 2500 };
     let engine = Engine::start(settings, scenes.clone());
     std::thread::sleep(Duration::from_millis(300));
     scenes.current = 1;
@@ -286,22 +333,26 @@ fn tone_clip(dir: &std::path::Path) -> std::path::PathBuf {
 }
 
 fn mean_volume(path: &std::path::Path, stream: &str) -> f32 {
-    let out = Command::new("ffmpeg")
-        .args(["-hide_banner", "-i"])
-        .arg(path)
-        .args(["-map", stream, "-af", "volumedetect", "-f", "null", "-"])
-        .output()
-        .unwrap();
+    let out = Command::new("ffmpeg").args(["-hide_banner", "-i"]).arg(path).args(["-map", stream, "-af", "volumedetect", "-f", "null", "-"]).output().unwrap();
     let log = String::from_utf8_lossy(&out.stderr);
-    log.lines()
-        .find_map(|l| l.split("mean_volume:").nth(1))
-        .and_then(|v| v.trim().trim_end_matches(" dB").parse().ok())
-        .unwrap_or(-200.0)
+    log.lines().find_map(|l| l.split("mean_volume:").nth(1)).and_then(|v| v.trim().trim_end_matches(" dB").parse().ok()).unwrap_or(-200.0)
 }
 
 fn small_settings(dir: &std::path::Path) -> Settings {
     let mut settings = Settings::default();
-    settings.video = VideoSettings { base_width: 64, base_height: 64, output_width: 64, output_height: 64, fps: 30, renderer: RendererMode::Cpu, vertical: None, conversion: Default::default(), gpu_priority: false, zero_copy_encoding: false, gpu_preview: false };
+    settings.video = VideoSettings {
+        base_width: 64,
+        base_height: 64,
+        output_width: 64,
+        output_height: 64,
+        fps: 30,
+        renderer: RendererMode::Cpu,
+        vertical: None,
+        conversion: Default::default(),
+        gpu_priority: false,
+        zero_copy_encoding: false,
+        gpu_preview: false,
+    };
     settings.audio.desktop_enabled = false;
     settings.audio.mic_enabled = false;
     settings.record.folder = dir.to_path_buf();
@@ -376,11 +427,7 @@ fn replay_buffer_saves_clip() {
     }
     assert!(saved);
     engine.stop_replay();
-    let out = Command::new("ffprobe")
-        .args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"])
-        .arg(&path)
-        .output()
-        .unwrap();
+    let out = Command::new("ffprobe").args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"]).arg(&path).output().unwrap();
     let dur: f32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
     println!("replay duration {dur}");
     // 4 s requested, kept in 2 s segments: expect roughly 4-8 s, never the full 9 s.
@@ -391,7 +438,19 @@ fn replay_buffer_saves_clip() {
 #[test]
 fn nested_scene_source() {
     let mut settings = Settings::default();
-    settings.video = VideoSettings { base_width: 100, base_height: 100, output_width: 100, output_height: 100, fps: 30, renderer: RendererMode::Cpu, vertical: None, conversion: Default::default(), gpu_priority: false, zero_copy_encoding: false, gpu_preview: false };
+    settings.video = VideoSettings {
+        base_width: 100,
+        base_height: 100,
+        output_width: 100,
+        output_height: 100,
+        fps: 30,
+        renderer: RendererMode::Cpu,
+        vertical: None,
+        conversion: Default::default(),
+        gpu_priority: false,
+        zero_copy_encoding: false,
+        gpu_preview: false,
+    };
     settings.audio.desktop_enabled = false;
     settings.audio.mic_enabled = false;
     let mut scenes = SceneCollection::default();
@@ -417,15 +476,37 @@ fn nested_scene_source() {
 #[test]
 fn text_source_renders() {
     let mut settings = Settings::default();
-    settings.video = VideoSettings { base_width: 320, base_height: 120, output_width: 320, output_height: 120, fps: 30, renderer: RendererMode::Cpu, vertical: None, conversion: Default::default(), gpu_priority: false, zero_copy_encoding: false, gpu_preview: false };
+    settings.video = VideoSettings {
+        base_width: 320,
+        base_height: 120,
+        output_width: 320,
+        output_height: 120,
+        fps: 30,
+        renderer: RendererMode::Cpu,
+        vertical: None,
+        conversion: Default::default(),
+        gpu_priority: false,
+        zero_copy_encoding: false,
+        gpu_preview: false,
+    };
     settings.audio.desktop_enabled = false;
     settings.audio.mic_enabled = false;
     let mut scenes = SceneCollection::default();
     scenes.scenes[0].items.clear();
-    let id = scenes.add_item("Title", SourceConfig::Text {
-        text: "LIVE".into(), from_file: None, font: String::new(), size: 64.0, bgra: [255, 255, 255, 255],
-        outline: ([0, 0, 0, 255], 2), background: [0, 0, 0, 0], align: ferrous_core::TextAlign::Left, wrap_width: 0,
-    });
+    let id = scenes.add_item(
+        "Title",
+        SourceConfig::Text {
+            text: "LIVE".into(),
+            from_file: None,
+            font: String::new(),
+            size: 64.0,
+            bgra: [255, 255, 255, 255],
+            outline: ([0, 0, 0, 255], 2),
+            background: [0, 0, 0, 0],
+            align: ferrous_core::TextAlign::Left,
+            wrap_width: 0,
+        },
+    );
     let engine = Engine::start(settings, scenes);
     std::thread::sleep(Duration::from_millis(600));
     let ((w, h), err) = engine.source_info(id).unwrap();
@@ -444,7 +525,19 @@ fn text_source_renders() {
 fn ferrous_link_between_two_engines() {
     let mk = |w: u32| {
         let mut s = Settings::default();
-        s.video = VideoSettings { base_width: w, base_height: w / 2, output_width: w, output_height: w / 2, fps: 30, renderer: RendererMode::Cpu, vertical: None, conversion: Default::default(), gpu_priority: false, zero_copy_encoding: false, gpu_preview: false };
+        s.video = VideoSettings {
+            base_width: w,
+            base_height: w / 2,
+            output_width: w,
+            output_height: w / 2,
+            fps: 30,
+            renderer: RendererMode::Cpu,
+            vertical: None,
+            conversion: Default::default(),
+            gpu_priority: false,
+            zero_copy_encoding: false,
+            gpu_preview: false,
+        };
         s.audio.desktop_enabled = false;
         s.audio.mic_enabled = false;
         s
@@ -490,7 +583,19 @@ fn jpeg_link_from_gpu_ycbcr() {
     std::env::set_var("FERROUS_FORCE_GPU", "1");
     let mk = |renderer| {
         let mut s = Settings::default();
-        s.video = VideoSettings { base_width: 128, base_height: 64, output_width: 128, output_height: 64, fps: 30, renderer, vertical: None, conversion: Default::default(), gpu_priority: false, zero_copy_encoding: false, gpu_preview: false };
+        s.video = VideoSettings {
+            base_width: 128,
+            base_height: 64,
+            output_width: 128,
+            output_height: 64,
+            fps: 30,
+            renderer,
+            vertical: None,
+            conversion: Default::default(),
+            gpu_priority: false,
+            zero_copy_encoding: false,
+            gpu_preview: false,
+        };
         s.audio.desktop_enabled = false;
         s.audio.mic_enabled = false;
         s
@@ -554,7 +659,19 @@ fn vertical_destination_with_session_key() {
     std::thread::sleep(Duration::from_millis(800));
 
     let mut settings = Settings::default();
-    settings.video = VideoSettings { base_width: 640, base_height: 360, output_width: 640, output_height: 360, fps: 30, renderer: RendererMode::Cpu, vertical: Some((360, 640)), conversion: Default::default(), gpu_priority: false, zero_copy_encoding: false, gpu_preview: false };
+    settings.video = VideoSettings {
+        base_width: 640,
+        base_height: 360,
+        output_width: 640,
+        output_height: 360,
+        fps: 30,
+        renderer: RendererMode::Cpu,
+        vertical: Some((360, 640)),
+        conversion: Default::default(),
+        gpu_priority: false,
+        zero_copy_encoding: false,
+        gpu_preview: false,
+    };
     settings.audio.desktop_enabled = false;
     settings.audio.mic_enabled = false;
     settings.stream.server = String::new(); // only the destination

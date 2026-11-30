@@ -27,10 +27,7 @@ pub fn install_panic_hook() {
         let thread = std::thread::current();
         let name = thread.name().unwrap_or("unnamed").to_string();
         let backtrace = std::backtrace::Backtrace::force_capture();
-        let report = format!(
-            "Ferrous Studio {} crashed.\nThread: {name}\n{info}\n\nBacktrace:\n{backtrace}\n",
-            env!("CARGO_PKG_VERSION")
-        );
+        let report = format!("Ferrous Studio {} crashed.\nThread: {name}\n{info}\n\nBacktrace:\n{backtrace}\n", env!("CARGO_PKG_VERSION"));
         log::error!("{report}");
         log::logger().flush();
         let stamp = chrono_like_stamp();
@@ -50,10 +47,7 @@ pub fn install_panic_hook() {
             let _ = rfd::MessageDialog::new()
                 .set_level(rfd::MessageLevel::Error)
                 .set_title("Ferrous Studio crashed")
-                .set_description(format!(
-                    "Ferrous Studio hit an internal error and has to close.\n\n{msg}{at}\n\nA report was saved to:\n{}",
-                    path.display()
-                ))
+                .set_description(format!("Ferrous Studio hit an internal error and has to close.\n\n{msg}{at}\n\nA report was saved to:\n{}", path.display()))
                 .set_buttons(rfd::MessageButtons::Ok)
                 .show();
         }
@@ -65,7 +59,9 @@ pub fn install_panic_hook() {
 #[cfg(windows)]
 pub fn install_native_crash_log() {
     use windows::Win32::System::Diagnostics::Debug::{SetUnhandledExceptionFilter, EXCEPTION_POINTERS};
-    use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT};
+    use windows::Win32::System::LibraryLoader::{
+        GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+    };
 
     unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
         // SAFETY: Windows passes a valid pointer; everything below only reads from it.
@@ -77,7 +73,13 @@ pub fn install_native_crash_log() {
             }
             let mut module = String::from("unknown");
             let mut handle = Default::default();
-            if GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, windows::core::PCWSTR(addr as *const u16), &mut handle).is_ok() {
+            if GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                windows::core::PCWSTR(addr as *const u16),
+                &mut handle,
+            )
+            .is_ok()
+            {
                 let mut buf = [0u16; 520];
                 let n = GetModuleFileNameW(Some(handle), &mut buf) as usize;
                 module = String::from_utf16_lossy(&buf[..n.min(buf.len())]);

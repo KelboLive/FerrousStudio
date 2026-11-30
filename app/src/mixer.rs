@@ -29,11 +29,19 @@ pub const FADER_TAU_S: f32 = 0.07;
 pub const MAX_GAIN: f32 = 2.0;
 
 pub fn lin_to_db(v: f32) -> f32 {
-    if v <= 1e-7 { f32::NEG_INFINITY } else { 20.0 * v.log10() }
+    if v <= 1e-7 {
+        f32::NEG_INFINITY
+    } else {
+        20.0 * v.log10()
+    }
 }
 
 pub fn db_to_lin(db: f32) -> f32 {
-    if db == f32::NEG_INFINITY { 0.0 } else { 10f32.powf(db / 20.0) }
+    if db == f32::NEG_INFINITY {
+        0.0
+    } else {
+        10f32.powf(db / 20.0)
+    }
 }
 
 /// Fader position (0..1) from gain, on OBS's cubic curve scaled to +6 dB.
@@ -213,7 +221,16 @@ fn bar(p: &egui::Painter, rect: Rect, vertical: bool, peak: f32, rms: f32, hold:
     }
     if active && hold > MIN_DB + 0.5 {
         let t = db_to_meter(hold);
-        let c = grey(zone_color(if hold >= -9.0 { 2 } else if hold >= -20.0 { 1 } else { 0 }), mute_t);
+        let c = grey(
+            zone_color(if hold >= -9.0 {
+                2
+            } else if hold >= -20.0 {
+                1
+            } else {
+                0
+            }),
+            mute_t,
+        );
         let a = along(rect, vertical, t, 0.0);
         let b = along(rect, vertical, t, 1.0);
         let w = if vertical { Vec2::new(0.0, 1.0) } else { Vec2::new(1.0, 0.0) };
@@ -261,15 +278,27 @@ pub fn meter(ui: &mut egui::Ui, rect: Rect, s: &Strip, vertical: bool, mute_t: f
         let major = db % label_step == 0;
         if vertical {
             let y = bars.bottom() - t * bars.height();
-            p.line_segment([Pos2::new(scale_rect.left(), y), Pos2::new(scale_rect.left() + if major { 3.0 } else { 2.0 }, y)], Stroke::new(1.0, theme::muted().linear_multiply(0.6)));
+            p.line_segment(
+                [Pos2::new(scale_rect.left(), y), Pos2::new(scale_rect.left() + if major { 3.0 } else { 2.0 }, y)],
+                Stroke::new(1.0, theme::muted().linear_multiply(0.6)),
+            );
             if major {
                 p.text(Pos2::new(scale_rect.right(), y), Align2::RIGHT_CENTER, db.abs().to_string(), font.clone(), theme::muted());
             }
         } else {
             let x = bars.left() + t * bars.width();
-            p.line_segment([Pos2::new(x, scale_rect.top()), Pos2::new(x, scale_rect.top() + if major { 3.0 } else { 2.0 })], Stroke::new(1.0, theme::muted().linear_multiply(0.6)));
+            p.line_segment(
+                [Pos2::new(x, scale_rect.top()), Pos2::new(x, scale_rect.top() + if major { 3.0 } else { 2.0 })],
+                Stroke::new(1.0, theme::muted().linear_multiply(0.6)),
+            );
             if major {
-                let align = if db == 0 { Align2::RIGHT_TOP } else if db == MIN_DB as i32 { Align2::LEFT_TOP } else { Align2::CENTER_TOP };
+                let align = if db == 0 {
+                    Align2::RIGHT_TOP
+                } else if db == MIN_DB as i32 {
+                    Align2::LEFT_TOP
+                } else {
+                    Align2::CENTER_TOP
+                };
                 p.text(Pos2::new(x, scale_rect.top() + 3.0), align, db.to_string(), font.clone(), theme::muted());
             }
         }
@@ -290,7 +319,11 @@ pub fn fader(ui: &mut egui::Ui, rect: Rect, id: egui::Id, s: &mut Strip, gain: f
     let handle = 14.0;
     let usable = (len - handle).max(1.0);
     let pos_at = |p: Pos2| -> f32 {
-        if vertical { (rect.bottom() - handle / 2.0 - p.y) / usable } else { (p.x - rect.left() - handle / 2.0) / usable }
+        if vertical {
+            (rect.bottom() - handle / 2.0 - p.y) / usable
+        } else {
+            (p.x - rect.left() - handle / 2.0) / usable
+        }
     };
     if resp.drag_started() {
         s.dragging = true;
@@ -349,7 +382,13 @@ pub fn fader(ui: &mut egui::Ui, rect: Rect, id: egui::Id, s: &mut Strip, gain: f
     };
     p.rect_filled(track, CornerRadius::same(3), theme::bg());
     let accent = grey(theme::accent(), mute_t);
-    let c = |t: f32| if vertical { Pos2::new(rect.center().x, rect.bottom() - handle / 2.0 - t * usable) } else { Pos2::new(rect.left() + handle / 2.0 + t * usable, rect.center().y) };
+    let c = |t: f32| {
+        if vertical {
+            Pos2::new(rect.center().x, rect.bottom() - handle / 2.0 - t * usable)
+        } else {
+            Pos2::new(rect.left() + handle / 2.0 + t * usable, rect.center().y)
+        }
+    };
     let hc = c(s.fader);
     let filled = if vertical {
         Rect::from_min_max(Pos2::new(track.left(), hc.y), Pos2::new(track.right(), track.bottom()))
@@ -370,16 +409,17 @@ pub fn fader(ui: &mut egui::Ui, rect: Rect, id: egui::Id, s: &mut Strip, gain: f
     let grip = if vertical { Vec2::new(4.0, 0.0) } else { Vec2::new(0.0, 4.0) };
     p.line_segment([hc - grip, hc + grip], Stroke::new(1.0, theme::bg()));
 
-    let resp = resp.on_hover_text_at_pointer(format!(
-        "{}  ·  drag, Ctrl-drag for fine, scroll ±0.5 dB, double-click for 0 dB",
-        fmt_db(gain)
-    ));
+    let resp = resp.on_hover_text_at_pointer(format!("{}  ·  drag, Ctrl-drag for fine, scroll ±0.5 dB, double-click for 0 dB", fmt_db(gain)));
     FaderResponse { new_gain, response: resp }
 }
 
 pub fn fmt_db(gain: f32) -> String {
     let db = lin_to_db(gain);
-    if db == f32::NEG_INFINITY || db < -95.0 { "-inf dB".into() } else { format!("{db:+.1} dB").replace("+0.0", "0.0") }
+    if db == f32::NEG_INFINITY || db < -95.0 {
+        "-inf dB".into()
+    } else {
+        format!("{db:+.1} dB").replace("+0.0", "0.0")
+    }
 }
 
 #[cfg(test)]

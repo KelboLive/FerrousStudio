@@ -581,11 +581,8 @@ impl Worker {
         // SAFETY: all objects belong to this device; the stream struct's views are released below.
         unsafe {
             self.context4.Wait(&self.ready11, ready)?;
-            let stream = D3D11_VIDEO_PROCESSOR_STREAM {
-                Enable: true.into(),
-                pInputSurface: ManuallyDrop::new(Some(self.in_views[slot].clone())),
-                ..Default::default()
-            };
+            let stream =
+                D3D11_VIDEO_PROCESSOR_STREAM { Enable: true.into(), pInputSurface: ManuallyDrop::new(Some(self.in_views[slot].clone())), ..Default::default() };
             let streams = [stream];
             let r = self.vctx.VideoProcessorBlt(&self.vp, &self.frames[i].view, 0, &streams);
             let [mut stream] = streams;
@@ -625,7 +622,8 @@ impl Worker {
 
     fn encode(&mut self, i: usize, pts: u64) -> anyhow::Result<()> {
         let f = &self.enc.api.f;
-        let (map, encode) = (f.nvEncMapInputResource.ok_or_else(|| anyhow::anyhow!("no map entry"))?, f.nvEncEncodePicture.ok_or_else(|| anyhow::anyhow!("no encode entry"))?);
+        let (map, encode) =
+            (f.nvEncMapInputResource.ok_or_else(|| anyhow::anyhow!("no map entry"))?, f.nvEncEncodePicture.ok_or_else(|| anyhow::anyhow!("no encode entry"))?);
         // SAFETY: the texture was registered with this session; the pool entry is free (collected).
         unsafe {
             let mut m: NV_ENC_MAP_INPUT_RESOURCE = std::mem::zeroed();

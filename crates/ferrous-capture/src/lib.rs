@@ -95,24 +95,13 @@ pub trait Source: Send {
 
 pub fn create_source(config: &SourceConfig, ctx: &SourceContext) -> anyhow::Result<Box<dyn Source>> {
     Ok(match config {
-        SourceConfig::Text { text, from_file, font, size, bgra, outline, background, align, wrap_width } => {
-            Box::new(text::TextSource::new(
-                text,
-                from_file.clone(),
-                font,
-                text::TextStyleConfig {
-                    size: *size,
-                    bgra: *bgra,
-                    outline: *outline,
-                    background: *background,
-                    align: *align,
-                    wrap_width: *wrap_width,
-                },
-            )?)
-        }
-        SourceConfig::Browser { url, width, height, fps, css } => {
-            Box::new(browser::BrowserSource::start(url, *width, *height, *fps, css)?)
-        }
+        SourceConfig::Text { text, from_file, font, size, bgra, outline, background, align, wrap_width } => Box::new(text::TextSource::new(
+            text,
+            from_file.clone(),
+            font,
+            text::TextStyleConfig { size: *size, bgra: *bgra, outline: *outline, background: *background, align: *align, wrap_width: *wrap_width },
+        )?),
+        SourceConfig::Browser { url, width, height, fps, css } => Box::new(browser::BrowserSource::start(url, *width, *height, *fps, css)?),
         SourceConfig::LinkReceiver { sender, pin } => {
             let sink: Option<ferrous_link::receiver::AudioSink> = ctx.audio.clone().map(|a| {
                 let f: ferrous_link::receiver::AudioSink = a;
@@ -121,22 +110,16 @@ pub fn create_source(config: &SourceConfig, ctx: &SourceContext) -> anyhow::Resu
             Box::new(LinkSource(ferrous_link::LinkReceiver::start(sender, pin, ctx.ffmpeg.clone(), sink)))
         }
         SourceConfig::ObsPlugin { type_id, settings, .. } => Box::new(obs::ObsPluginSource::start(type_id, settings, ctx.audio.clone(), ctx.item_id)?),
-        SourceConfig::Plugin { plugin, settings } => Box::new(PluginSource(ferrous_plugins::Instance::new(
-            plugin,
-            settings,
-            ferrous_plugins::Kind::VideoSource,
-        )?)),
+        SourceConfig::Plugin { plugin, settings } => {
+            Box::new(PluginSource(ferrous_plugins::Instance::new(plugin, settings, ferrous_plugins::Kind::VideoSource)?))
+        }
         // Nested scenes are composed by the engine, not created here.
         SourceConfig::Scene { .. } | SourceConfig::Clone { .. } => anyhow::bail!("scene and clone sources are rendered by the engine"),
         SourceConfig::Media { input, looping, hw_decode } => {
             if input.trim().is_empty() {
                 anyhow::bail!("no media file selected");
             }
-            Box::new(FfmpegSource::start(
-                &ctx.ffmpeg,
-                ffsource::Input::Media { input, looping: *looping, hw_decode: *hw_decode },
-                ctx.audio.clone(),
-            )?)
+            Box::new(FfmpegSource::start(&ctx.ffmpeg, ffsource::Input::Media { input, looping: *looping, hw_decode: *hw_decode }, ctx.audio.clone())?)
         }
         #[cfg(windows)]
         SourceConfig::ApplicationAudio { process } => {
@@ -151,12 +134,7 @@ pub fn create_source(config: &SourceConfig, ctx: &SourceContext) -> anyhow::Resu
             }
             Box::new(FfmpegSource::start(
                 &ctx.ffmpeg,
-                ffsource::Input::Device {
-                    device,
-                    resolution: *resolution,
-                    fps: *fps,
-                    audio_device: audio_device.as_deref(),
-                },
+                ffsource::Input::Device { device, resolution: *resolution, fps: *fps, audio_device: audio_device.as_deref() },
                 ctx.audio.clone(),
             )?)
         }
@@ -164,13 +142,9 @@ pub fn create_source(config: &SourceConfig, ctx: &SourceContext) -> anyhow::Resu
         SourceConfig::Image { path } => Box::new(ImageSource::open(path)?),
         SourceConfig::TestPattern { width, height } => Box::new(TestPatternSource::new(*width, *height)),
         #[cfg(windows)]
-        SourceConfig::DisplayCapture { monitor_index, capture_cursor } => {
-            Box::new(wgc::WgcSource::monitor(*monitor_index, *capture_cursor, ctx.fps)?)
-        }
+        SourceConfig::DisplayCapture { monitor_index, capture_cursor } => Box::new(wgc::WgcSource::monitor(*monitor_index, *capture_cursor, ctx.fps)?),
         #[cfg(windows)]
-        SourceConfig::WindowCapture { title_contains, capture_cursor } => {
-            Box::new(wgc::WgcSource::window(title_contains, *capture_cursor, ctx.fps)?)
-        }
+        SourceConfig::WindowCapture { title_contains, capture_cursor } => Box::new(wgc::WgcSource::window(title_contains, *capture_cursor, ctx.fps)?),
         #[cfg(windows)]
         SourceConfig::GameCapture { program, capture_cursor } => Box::new(wgc::GameSource::new(program, *capture_cursor, ctx.fps)),
         #[cfg(not(windows))]

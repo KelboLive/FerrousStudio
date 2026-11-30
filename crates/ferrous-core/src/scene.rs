@@ -75,12 +75,26 @@ pub enum SourceConfig {
     },
     /// Video/audio received from another Ferrous over Ferrous Link.
     /// `sender` is a discovered sender's name or a `host:port` address.
-    LinkReceiver { sender: String, #[serde(default)] pin: String },
+    LinkReceiver {
+        sender: String,
+        #[serde(default)]
+        pin: String,
+    },
     /// A source provided by a plugin DLL. `settings` is a JSON object.
-    Plugin { plugin: String, #[serde(default)] settings: String },
+    Plugin {
+        plugin: String,
+        #[serde(default)]
+        settings: String,
+    },
     /// A source from an OBS plugin, run on the real libobs in a helper
     /// process. `type_id` is OBS's source id; `settings` its JSON settings.
-    ObsPlugin { type_id: String, #[serde(default)] name: String, #[serde(default)] settings: String },
+    ObsPlugin {
+        type_id: String,
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        settings: String,
+    },
     /// Audio from one application (WASAPI process loopback, Windows 10 2004+).
     ApplicationAudio { process: String },
     /// A video/audio file or network URL (HLS, RTMP, SRT…), decoded by FFmpeg.
@@ -232,8 +246,20 @@ impl Transform {
         // Pointer movement in the box's own (unrotated) axes.
         let (dx, dy) = (delta.0 * c + delta.1 * s, -delta.0 * s + delta.1 * c);
         // How each side moves: +1 for the right/bottom side, -1 for left/top.
-        let sx = if handle.0 >= 0.99 { 1.0 } else if handle.0 <= 0.01 { -1.0 } else { 0.0 };
-        let sy = if handle.1 >= 0.99 { 1.0 } else if handle.1 <= 0.01 { -1.0 } else { 0.0 };
+        let sx = if handle.0 >= 0.99 {
+            1.0
+        } else if handle.0 <= 0.01 {
+            -1.0
+        } else {
+            0.0
+        };
+        let sy = if handle.1 >= 0.99 {
+            1.0
+        } else if handle.1 <= 0.01 {
+            -1.0
+        } else {
+            0.0
+        };
         let anchor_f = (1.0 - handle.0, 1.0 - handle.1);
         let anchor = self.point(src_w, src_h, anchor_f.0, anchor_f.1);
         match how {
@@ -254,8 +280,16 @@ impl Transform {
                 let (cw, ch) = ((dx / self.scale_x).round() as i64, (dy / self.scale_y).round() as i64);
                 let [mut l, mut tp, mut r, mut b] = self.crop.map(i64::from);
                 // Dragging a side inwards crops it; outwards gives pixels back.
-                if sx < 0.0 { l += cw } else if sx > 0.0 { r -= cw }
-                if sy < 0.0 { tp += ch } else if sy > 0.0 { b -= ch }
+                if sx < 0.0 {
+                    l += cw
+                } else if sx > 0.0 {
+                    r -= cw
+                }
+                if sy < 0.0 {
+                    tp += ch
+                } else if sy > 0.0 {
+                    b -= ch
+                }
                 let (sw, sh) = (src_w as i64, src_h as i64);
                 l = l.clamp(0, sw - 1);
                 r = r.clamp(0, sw - 1 - l);
@@ -310,13 +344,7 @@ impl Transform {
         let s = (canvas_w as f32 / src_w as f32).min(canvas_h as f32 / src_h as f32);
         let w = src_w as f32 * s;
         let h = src_h as f32 * s;
-        Self {
-            x: (canvas_w as f32 - w) / 2.0,
-            y: (canvas_h as f32 - h) / 2.0,
-            scale_x: s,
-            scale_y: s,
-            ..Self::default()
-        }
+        Self { x: (canvas_w as f32 - w) / 2.0, y: (canvas_h as f32 - h) / 2.0, scale_x: s, scale_y: s, ..Self::default() }
     }
 }
 
@@ -374,8 +402,20 @@ pub struct PendingLayout {
 }
 
 fn align_frac(align: u32) -> (f32, f32) {
-    let fx = if align & 1 != 0 { 0.0 } else if align & 2 != 0 { 1.0 } else { 0.5 };
-    let fy = if align & 4 != 0 { 0.0 } else if align & 8 != 0 { 1.0 } else { 0.5 };
+    let fx = if align & 1 != 0 {
+        0.0
+    } else if align & 2 != 0 {
+        1.0
+    } else {
+        0.5
+    };
+    let fy = if align & 4 != 0 {
+        0.0
+    } else if align & 8 != 0 {
+        1.0
+    } else {
+        0.5
+    };
     (fx, fy)
 }
 
@@ -389,12 +429,21 @@ impl PendingLayout {
         match self.bounds {
             Some((bw, bh, kind, balign)) if kind != 0 => {
                 let (sx, sy) = match kind {
-                    1 => (bw / w, bh / h),                                   // stretch
-                    2 => { let s = (bw / w).min(bh / h); (s, s) }           // scale inner
-                    3 => { let s = (bw / w).max(bh / h); (s, s) }           // scale outer
-                    4 => (bw / w, bw / w),                                   // to width
-                    5 => (bh / h, bh / h),                                   // to height
-                    _ => { let s = (bw / w).min(bh / h).min(1.0); (s, s) }  // max size only
+                    1 => (bw / w, bh / h), // stretch
+                    2 => {
+                        let s = (bw / w).min(bh / h);
+                        (s, s)
+                    } // scale inner
+                    3 => {
+                        let s = (bw / w).max(bh / h);
+                        (s, s)
+                    } // scale outer
+                    4 => (bw / w, bw / w), // to width
+                    5 => (bh / h, bh / h), // to height
+                    _ => {
+                        let s = (bw / w).min(bh / h).min(1.0);
+                        (s, s)
+                    } // max size only
                 };
                 let (bx, by) = (t.x - bw * ax, t.y - bh * ay);
                 let (cw, ch) = (w * sx, h * sy);
@@ -501,14 +550,23 @@ pub enum TransitionDirection {
 pub enum TransitionKind {
     Cut,
     Fade,
-    FadeToColor { bgra: [u8; 4] },
+    FadeToColor {
+        bgra: [u8; 4],
+    },
     /// Incoming scene slides over the outgoing one.
-    Swipe { direction: TransitionDirection },
+    Swipe {
+        direction: TransitionDirection,
+    },
     /// Incoming scene pushes the outgoing one out.
-    Slide { direction: TransitionDirection },
+    Slide {
+        direction: TransitionDirection,
+    },
     /// A video (ideally with alpha, e.g. WebM VP9) played over the switch;
     /// the scene cuts at `cut_point_ms`.
-    Stinger { path: PathBuf, cut_point_ms: u32 },
+    Stinger {
+        path: PathBuf,
+        cut_point_ms: u32,
+    },
     /// Track-matte stinger: a video's brightness decides where the incoming
     /// scene shows (white = incoming, black = outgoing) while it plays, so a
     /// shape or effect can reveal the new scene. With a layout other than
@@ -618,7 +676,7 @@ impl Default for SceneCollection {
             source: SourceConfig::DisplayCapture { monitor_index: 0, capture_cursor: true },
             visible: true,
             locked: false,
-    keep_running: false,
+            keep_running: false,
             transform: Transform::default(),
             video_filters: Vec::new(),
             audio_filters: Vec::new(),

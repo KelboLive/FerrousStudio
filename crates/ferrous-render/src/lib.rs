@@ -80,16 +80,28 @@ impl Renderer {
     /// `prefer_gpu = false` forces the CPU path.
     pub fn new(width: u32, height: u32, prefer_gpu: bool) -> (Self, Option<String>) {
         let (backend, err) = Self::backend(width, height, prefer_gpu);
-        (Self { backend, memo: Memo::default(), pool: FramePool::default(), pipelined: false, nv12: false, bgra: true, nv12_jfif: false, preview: None, in_flight: None }, err)
+        (
+            Self {
+                backend,
+                memo: Memo::default(),
+                pool: FramePool::default(),
+                pipelined: false,
+                nv12: false,
+                bgra: true,
+                nv12_jfif: false,
+                preview: None,
+                in_flight: None,
+            },
+            err,
+        )
     }
 
     fn backend(width: u32, height: u32, prefer_gpu: bool) -> (Backend, Option<String>) {
         if prefer_gpu {
             return match GpuCompositor::new(width, height) {
-                Ok(g) if g.is_software() && std::env::var_os("FERROUS_FORCE_GPU").is_none() => (
-                    Backend::Cpu(Compositor::new(width, height)),
-                    Some(format!("only a software GPU ({}) is available", g.adapter_name())),
-                ),
+                Ok(g) if g.is_software() && std::env::var_os("FERROUS_FORCE_GPU").is_none() => {
+                    (Backend::Cpu(Compositor::new(width, height)), Some(format!("only a software GPU ({}) is available", g.adapter_name())))
+                }
                 Ok(g) => (Backend::Gpu(Box::new(g)), None),
                 Err(e) => (Backend::Cpu(Compositor::new(width, height)), Some(e.to_string())),
             };
@@ -220,7 +232,12 @@ impl Renderer {
         // memoised frame (or its size): draw it fresh then.
         let window_preview = self.preview.is_some() && self.on_window_device();
         let (need_bgra, need_nv12) = (self.bgra || !gpu || self.preview.is_some(), self.nv12 && gpu);
-        if let Some(frame) = self.memo.get(false, layers).filter(|_| !window_preview).filter(|f| (!need_bgra || !f.data.is_empty()) && (!need_nv12 || (f.nv12.is_some() && f.nv12_jfif == self.nv12_jfif))) {
+        if let Some(frame) = self
+            .memo
+            .get(false, layers)
+            .filter(|_| !window_preview)
+            .filter(|f| (!need_bgra || !f.data.is_empty()) && (!need_nv12 || (f.nv12.is_some() && f.nv12_jfif == self.nv12_jfif)))
+        {
             return Composed { frame, cpu_ms: vec![0.0; layers.len()], gpu_ms: Vec::new(), gpu_total_ms: None };
         }
         let out = match &mut self.backend {
@@ -503,10 +520,7 @@ impl Compositor {
         let sw = f.width as usize;
         let src = f.data.as_slice();
         let opacity = (t.opacity.clamp(0.0, 1.0) * 256.0) as u32;
-        let identity = (t.scale_x - 1.0).abs() < 1e-6
-            && (t.scale_y - 1.0).abs() < 1e-6
-            && t.x.fract() == 0.0
-            && t.y.fract() == 0.0;
+        let identity = (t.scale_x - 1.0).abs() < 1e-6 && (t.scale_y - 1.0).abs() < 1e-6 && t.x.fract() == 0.0 && t.y.fract() == 0.0;
 
         // Per-column source coordinates in 16.8 fixed point, shared by all rows.
         let inv_sx = 1.0 / t.scale_x;
@@ -527,91 +541,86 @@ impl Compositor {
             (r > 1.25).then(|| (r.ceil() as usize).min(8))
         };
 
-        canvas
-            .par_chunks_exact_mut(cw * 4)
-            .enumerate()
-            .skip(y0 as usize)
-            .take((y1 - y0) as usize)
-            .for_each(|(y, row)| {
-                let sy = ((y as f32 + 0.5 - t.y) * inv_sy - 0.5).clamp(0.0, (src_h - 1) as f32);
-                let iy = sy.floor() as usize;
-                let fy = ((sy - iy as f32) * 256.0) as u32;
-                let r0 = (ct as usize + iy) * sw * 4;
-                let r1 = (ct as usize + (iy + 1).min(src_h as usize - 1)) * sw * 4;
-                // Unscaled, fully opaque row: a straight copy gives the same
-                // pixels as the blend below, an order of magnitude faster.
-                if identity && opacity >= 256 && !cols.is_empty() {
-                    let (a0, n) = (cols[0].0, cols.len());
-                    let s = &src[r0 + a0 * 4..r0 + (a0 + n) * 4];
-                    if s.chunks_exact(4).all(|p| p[3] == 255) {
-                        row[x0 as usize * 4..(x0 as usize + n) * 4].copy_from_slice(s);
-                        return;
-                    }
+        canvas.par_chunks_exact_mut(cw * 4).enumerate().skip(y0 as usize).take((y1 - y0) as usize).for_each(|(y, row)| {
+            let sy = ((y as f32 + 0.5 - t.y) * inv_sy - 0.5).clamp(0.0, (src_h - 1) as f32);
+            let iy = sy.floor() as usize;
+            let fy = ((sy - iy as f32) * 256.0) as u32;
+            let r0 = (ct as usize + iy) * sw * 4;
+            let r1 = (ct as usize + (iy + 1).min(src_h as usize - 1)) * sw * 4;
+            // Unscaled, fully opaque row: a straight copy gives the same
+            // pixels as the blend below, an order of magnitude faster.
+            if identity && opacity >= 256 && !cols.is_empty() {
+                let (a0, n) = (cols[0].0, cols.len());
+                let s = &src[r0 + a0 * 4..r0 + (a0 + n) * 4];
+                if s.chunks_exact(4).all(|p| p[3] == 255) {
+                    row[x0 as usize * 4..(x0 as usize + n) * 4].copy_from_slice(s);
+                    return;
                 }
-                let (s0, s1) = (&src[r0..r0 + sw * 4], &src[r1..r1 + sw * 4]);
-                let pixel = |s: &[u8], i: usize| -> [u8; 4] { s[i * 4..i * 4 + 4].try_into().unwrap() };
-                for (k, &(a, b, fx)) in cols.iter().enumerate() {
-                    let d = (x0 as usize + k) * 4;
-                    let mut px = [0u32; 4];
-                    if let Some(n) = shrink_n {
-                        let x = x0 as usize + k;
-                        let step = 1.0 / n as f32;
-                        let mut acc = [0f32; 4];
-                        for j in 0..n {
-                            let ty = (y as f32 + 0.5 - t.y) * inv_sy - 0.5 + ((j as f32 + 0.5) * step - 0.5) * inv_sy;
-                            for i in 0..n {
-                                let tx = (x as f32 + 0.5 - t.x) * inv_sx - 0.5 + ((i as f32 + 0.5) * step - 0.5) * inv_sx;
-                                let s = bilerp(src, sw, (cl as usize, ct as usize), (src_w as usize, src_h as usize), tx, ty);
-                                for c in 0..3 {
-                                    acc[c] += s[c] * s[3];
-                                }
-                                acc[3] += s[3];
-                            }
-                        }
-                        let a = acc[3] * step * step;
-                        if acc[3] > 0.0 {
+            }
+            let (s0, s1) = (&src[r0..r0 + sw * 4], &src[r1..r1 + sw * 4]);
+            let pixel = |s: &[u8], i: usize| -> [u8; 4] { s[i * 4..i * 4 + 4].try_into().unwrap() };
+            for (k, &(a, b, fx)) in cols.iter().enumerate() {
+                let d = (x0 as usize + k) * 4;
+                let mut px = [0u32; 4];
+                if let Some(n) = shrink_n {
+                    let x = x0 as usize + k;
+                    let step = 1.0 / n as f32;
+                    let mut acc = [0f32; 4];
+                    for j in 0..n {
+                        let ty = (y as f32 + 0.5 - t.y) * inv_sy - 0.5 + ((j as f32 + 0.5) * step - 0.5) * inv_sy;
+                        for i in 0..n {
+                            let tx = (x as f32 + 0.5 - t.x) * inv_sx - 0.5 + ((i as f32 + 0.5) * step - 0.5) * inv_sx;
+                            let s = bilerp(src, sw, (cl as usize, ct as usize), (src_w as usize, src_h as usize), tx, ty);
                             for c in 0..3 {
-                                px[c] = (acc[c] / acc[3]).round().clamp(0.0, 255.0) as u32;
+                                acc[c] += s[c] * s[3];
                             }
-                        }
-                        px[3] = a.round().clamp(0.0, 255.0) as u32;
-                    } else if identity {
-                        let p = pixel(s0, a);
-                        for c in 0..4 {
-                            px[c] = p[c] as u32;
-                        }
-                    } else {
-                        // One bounds check per source pixel, not per channel.
-                        let (p00, p01, p10, p11) = (pixel(s0, a), pixel(s0, b), pixel(s1, a), pixel(s1, b));
-                        for c in 0..4 {
-                            let top = p00[c] as u32 * (256 - fx) + p01[c] as u32 * fx;
-                            let bot = p10[c] as u32 * (256 - fx) + p11[c] as u32 * fx;
-                            px[c] = (top * (256 - fy) + bot * fy) >> 16;
+                            acc[3] += s[3];
                         }
                     }
-                    let alpha = (px[3] * opacity) >> 8;
-                    let out = &mut row[d..d + 4];
-                    if alpha >= 255 {
-                        out[0] = px[0] as u8;
-                        out[1] = px[1] as u8;
-                        out[2] = px[2] as u8;
-                        out[3] = 255;
-                    } else if alpha > 0 && out[3] == 255 {
-                        let inv = 255 - alpha;
+                    let a = acc[3] * step * step;
+                    if acc[3] > 0.0 {
                         for c in 0..3 {
-                            out[c] = ((px[c] * alpha + out[c] as u32 * inv) / 255) as u8;
+                            px[c] = (acc[c] / acc[3]).round().clamp(0.0, 255.0) as u32;
                         }
-                    } else if alpha > 0 {
-                        // Straight-alpha "over" onto a translucent canvas.
-                        let da = out[3] as u32;
-                        let oa = alpha * 255 + da * (255 - alpha); // scaled by 255
-                        for c in 0..3 {
-                            out[c] = ((px[c] * alpha * 255 + out[c] as u32 * da * (255 - alpha)) / oa.max(1)) as u8;
-                        }
-                        out[3] = (oa / 255) as u8;
+                    }
+                    px[3] = a.round().clamp(0.0, 255.0) as u32;
+                } else if identity {
+                    let p = pixel(s0, a);
+                    for c in 0..4 {
+                        px[c] = p[c] as u32;
+                    }
+                } else {
+                    // One bounds check per source pixel, not per channel.
+                    let (p00, p01, p10, p11) = (pixel(s0, a), pixel(s0, b), pixel(s1, a), pixel(s1, b));
+                    for c in 0..4 {
+                        let top = p00[c] as u32 * (256 - fx) + p01[c] as u32 * fx;
+                        let bot = p10[c] as u32 * (256 - fx) + p11[c] as u32 * fx;
+                        px[c] = (top * (256 - fy) + bot * fy) >> 16;
                     }
                 }
-            });
+                let alpha = (px[3] * opacity) >> 8;
+                let out = &mut row[d..d + 4];
+                if alpha >= 255 {
+                    out[0] = px[0] as u8;
+                    out[1] = px[1] as u8;
+                    out[2] = px[2] as u8;
+                    out[3] = 255;
+                } else if alpha > 0 && out[3] == 255 {
+                    let inv = 255 - alpha;
+                    for c in 0..3 {
+                        out[c] = ((px[c] * alpha + out[c] as u32 * inv) / 255) as u8;
+                    }
+                } else if alpha > 0 {
+                    // Straight-alpha "over" onto a translucent canvas.
+                    let da = out[3] as u32;
+                    let oa = alpha * 255 + da * (255 - alpha); // scaled by 255
+                    for c in 0..3 {
+                        out[c] = ((px[c] * alpha * 255 + out[c] as u32 * da * (255 - alpha)) / oa.max(1)) as u8;
+                    }
+                    out[3] = (oa / 255) as u8;
+                }
+            }
+        });
     }
 }
 
@@ -921,11 +930,8 @@ mod tests {
     fn draws_scaled_layer_with_position() {
         let red = VideoFrame::solid(10, 10, [0, 0, 255, 255]);
         let c = Compositor::new(100, 50);
-        let out = c.compose(&[Layer {
-            frame: &red,
-            transform: Transform { x: 20.0, y: 10.0, scale_x: 2.0, scale_y: 2.0, ..Default::default() },
-            filters: &[],
-        }]);
+        let out =
+            c.compose(&[Layer { frame: &red, transform: Transform { x: 20.0, y: 10.0, scale_x: 2.0, scale_y: 2.0, ..Default::default() }, filters: &[] }]);
         assert_eq!(px(&out, 25, 15), [0, 0, 255, 255]);
         assert_eq!(px(&out, 39, 29), [0, 0, 255, 255]);
         assert_eq!(px(&out, 41, 15), [0, 0, 0, 255]);
@@ -936,11 +942,7 @@ mod tests {
     fn blends_opacity_and_crops() {
         let white = VideoFrame::solid(4, 4, [255, 255, 255, 255]);
         let c = Compositor::new(4, 4);
-        let out = c.compose(&[Layer {
-            frame: &white,
-            transform: Transform { opacity: 0.5, crop: [0, 0, 2, 0], ..Default::default() },
-            filters: &[],
-        }]);
+        let out = c.compose(&[Layer { frame: &white, transform: Transform { opacity: 0.5, crop: [0, 0, 2, 0], ..Default::default() }, filters: &[] }]);
         let p = px(&out, 0, 0);
         assert!((120..=135).contains(&p[0]), "{p:?}");
         assert_eq!(px(&out, 3, 0), [0, 0, 0, 255]);
@@ -1004,7 +1006,13 @@ mod tests {
         assert_eq!(px(&out, 35, 50), [0, 0, 0, 255], "outside, old horizontal extent");
         // 45°: an edge pixel is partly covered.
         let out = c.compose(&[Layer { frame: &bar, transform: Transform { x: 30.0, y: 45.0, rotation: 45.0, ..Default::default() }, filters: &[] }]);
-        let partial = (0..100).flat_map(|y| (0..100).map(move |x| (x, y))).filter(|&(x, y)| { let v = px(&out, x, y)[0]; v > 20 && v < 235 }).count();
+        let partial = (0..100)
+            .flat_map(|y| (0..100).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let v = px(&out, x, y)[0];
+                v > 20 && v < 235
+            })
+            .count();
         assert!(partial > 20, "antialiased edge pixels: {partial}");
         assert_eq!(px(&out, 50, 50), [255, 255, 255, 255]);
     }
@@ -1020,7 +1028,8 @@ mod tests {
             p.copy_from_slice(&[(x * 8) as u8, (y * 10) as u8, 128, 255]);
         }
         let grad = VideoFrame::new(32, 24, data);
-        let layers = [Layer { frame: &grad, transform: Transform { x: 40.0, y: 30.0, scale_x: 2.0, scale_y: 2.0, rotation: 30.0, ..Default::default() }, filters: &[] }];
+        let layers =
+            [Layer { frame: &grad, transform: Transform { x: 40.0, y: 30.0, scale_x: 2.0, scale_y: 2.0, rotation: 30.0, ..Default::default() }, filters: &[] }];
         let a = Compositor::new(160, 120).compose(&layers);
         let b = gpu.compose(&layers);
         // Compare pixels well inside the box (edges differ only by AA rounding).

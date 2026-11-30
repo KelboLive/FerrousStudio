@@ -129,8 +129,7 @@ static PLUGINS: [FerrousPluginDesc; 3] = [
     },
 ];
 
-static MODULE: FerrousPluginModule =
-    FerrousPluginModule { abi_version: FERROUS_PLUGIN_ABI_VERSION, count: 3, plugins: PLUGINS.as_ptr() };
+static MODULE: FerrousPluginModule = FerrousPluginModule { abi_version: FERROUS_PLUGIN_ABI_VERSION, count: 3, plugins: PLUGINS.as_ptr() };
 
 #[no_mangle]
 pub extern "C" fn ferrous_plugin_module() -> *const FerrousPluginModule {

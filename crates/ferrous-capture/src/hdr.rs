@@ -41,8 +41,16 @@ fn query_hdr() -> Option<f32> {
         QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut np, paths.as_mut_ptr(), &mut nm, modes.as_mut_ptr(), None).ok().ok()?;
         paths.truncate(np as usize);
         for p in &paths {
-            let header = |kind, size: usize| DISPLAYCONFIG_DEVICE_INFO_HEADER { r#type: kind, size: size as u32, adapterId: p.targetInfo.adapterId, id: p.targetInfo.id };
-            let mut color = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO { header: header(DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, std::mem::size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>()), ..Default::default() };
+            let header = |kind, size: usize| DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: kind,
+                size: size as u32,
+                adapterId: p.targetInfo.adapterId,
+                id: p.targetInfo.id,
+            };
+            let mut color = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO {
+                header: header(DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, std::mem::size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>()),
+                ..Default::default()
+            };
             if DisplayConfigGetDeviceInfo(&mut color.header) != 0 {
                 continue;
             }
@@ -50,12 +58,12 @@ fn query_hdr() -> Option<f32> {
             if color.Anonymous.value & 0b10 == 0 {
                 continue;
             }
-            let mut white = DISPLAYCONFIG_SDR_WHITE_LEVEL { header: header(DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, std::mem::size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>()), SDRWhiteLevel: 0 };
-            let nits = if DisplayConfigGetDeviceInfo(&mut white.header) == 0 && white.SDRWhiteLevel > 0 {
-                white.SDRWhiteLevel as f32 / 1000.0 * 80.0
-            } else {
-                203.0
+            let mut white = DISPLAYCONFIG_SDR_WHITE_LEVEL {
+                header: header(DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, std::mem::size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>()),
+                SDRWhiteLevel: 0,
             };
+            let nits =
+                if DisplayConfigGetDeviceInfo(&mut white.header) == 0 && white.SDRWhiteLevel > 0 { white.SDRWhiteLevel as f32 / 1000.0 * 80.0 } else { 203.0 };
             return Some(nits.clamp(80.0, 1000.0));
         }
         None
@@ -115,7 +123,9 @@ fn compile(entry: PCSTR, target: PCSTR) -> Result<ID3DBlob, BoxError> {
     let r = unsafe { D3DCompile(SHADER.as_ptr() as *const c_void, SHADER.len(), PCSTR::null(), None, None, entry, target, 0, 0, &mut code, Some(&mut errors)) };
     if let Err(e) = r {
         let msg = errors
-            .map(|b: ID3DBlob| unsafe { String::from_utf8_lossy(std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize())).into_owned() })
+            .map(|b: ID3DBlob| unsafe {
+                String::from_utf8_lossy(std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize())).into_owned()
+            })
             .unwrap_or_default();
         return Err(format!("HDR shader didn't compile: {e} {msg}").into());
     }
@@ -145,7 +155,14 @@ impl ToneMapper {
             device.CreateBuffer(&desc, None, Some(&mut cbuf))?;
         }
         log::info!("HDR display: tone-mapping captures to SDR (SDR white {white_nits:.0} nits)");
-        Ok(Self { vs: vs.ok_or("no vertex shader")?, ps: ps.ok_or("no pixel shader")?, cbuf: cbuf.ok_or("no constant buffer")?, out: None, staging: None, white_nits })
+        Ok(Self {
+            vs: vs.ok_or("no vertex shader")?,
+            ps: ps.ok_or("no pixel shader")?,
+            cbuf: cbuf.ok_or("no constant buffer")?,
+            out: None,
+            staging: None,
+            white_nits,
+        })
     }
 
     /// Tone-maps `src` (scRGB, R16G16B16A16_FLOAT) into the mapper's BGRA texture and returns it.
@@ -234,4 +251,3 @@ impl ToneMapper {
         Ok(())
     }
 }
-

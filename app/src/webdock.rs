@@ -112,10 +112,8 @@ mod imp {
                     (r.width() * ppp).round().max(1.0) as i32,
                     (r.height() * ppp).round().max(1.0) as i32,
                 ];
-                let rect = Rect {
-                    position: PhysicalPosition::new(bounds[0], bounds[1]).into(),
-                    size: PhysicalSize::new(bounds[2] as u32, bounds[3] as u32).into(),
-                };
+                let rect =
+                    Rect { position: PhysicalPosition::new(bounds[0], bounds[1]).into(), size: PhysicalSize::new(bounds[2] as u32, bounds[3] as u32).into() };
                 let show = r.width() > 8.0 && r.height() > 8.0 && !covered(ctx, &f);
                 if !self.views.contains_key(&f.id) {
                     if self.errors.contains_key(&f.id) || f.url.is_empty() {
@@ -124,9 +122,7 @@ mod imp {
                     // One profile folder for all docks, beside the settings, so
                     // sign-ins (e.g. to chat) persist and nothing is written
                     // next to the exe (which may be read-only).
-                    let context = self
-                        .context
-                        .get_or_insert_with(|| WebContext::new(Some(ferrous_core::paths::config_dir().join("webview"))));
+                    let context = self.context.get_or_insert_with(|| WebContext::new(Some(ferrous_core::paths::config_dir().join("webview"))));
                     let built = WebViewBuilder::new_with_web_context(context)
                         .with_url(&f.url)
                         .with_bounds(rect)
@@ -144,10 +140,7 @@ mod imp {
                         }
                         Err(e) => {
                             log::warn!("custom dock {}: {e}", f.id);
-                            self.errors.insert(
-                                f.id,
-                                format!("Couldn't create the page: {e}. Custom docks need the Microsoft Edge WebView2 Runtime."),
-                            );
+                            self.errors.insert(f.id, format!("Couldn't create the page: {e}. Custom docks need the Microsoft Edge WebView2 Runtime."));
                         }
                     }
                     continue;
@@ -210,10 +203,7 @@ mod tests {
         let dock = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(300.0, 200.0));
         let mut result = false;
         for _ in 0..2 {
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
-                ..Default::default()
-            };
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))), ..Default::default() };
             let mut out = ctx.run_ui(input, |ui| {
                 if let Some(r) = popup {
                     egui::Area::new(egui::Id::new("popup")).order(egui::Order::Foreground).fixed_pos(r.min).show(ui.ctx(), |ui| {

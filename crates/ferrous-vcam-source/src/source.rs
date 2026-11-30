@@ -39,36 +39,136 @@ impl Activator {
 macro_rules! delegate_attributes {
     ($ty:ty, $field:ident) => {
         impl IMFAttributes_Impl for $ty {
-            fn GetItem(&self, k: *const GUID, v: *mut PROPVARIANT) -> Result<()> { unsafe { (Interface::vtable(&self.$field).GetItem)(Interface::as_raw(&self.$field), k, v).ok() } }
-            fn GetItemType(&self, k: *const GUID) -> Result<MF_ATTRIBUTE_TYPE> { unsafe { let mut t = MF_ATTRIBUTE_TYPE::default(); (Interface::vtable(&self.$field).GetItemType)(Interface::as_raw(&self.$field), k, &mut t).ok()?; Ok(t) } }
-            fn CompareItem(&self, k: *const GUID, v: *const PROPVARIANT) -> Result<BOOL> { unsafe { let mut b = BOOL(0); (Interface::vtable(&self.$field).CompareItem)(Interface::as_raw(&self.$field), k, v, &mut b).ok()?; Ok(b) } }
-            fn Compare(&self, theirs: Ref<IMFAttributes>, m: MF_ATTRIBUTES_MATCH_TYPE) -> Result<BOOL> { unsafe { let mut b = BOOL(0); (Interface::vtable(&self.$field).Compare)(Interface::as_raw(&self.$field), std::mem::transmute_copy(&theirs), m, &mut b).ok()?; Ok(b) } }
-            fn GetUINT32(&self, k: *const GUID) -> Result<u32> { unsafe { let mut x = 0; (Interface::vtable(&self.$field).GetUINT32)(Interface::as_raw(&self.$field), k, &mut x).ok()?; Ok(x) } }
-            fn GetUINT64(&self, k: *const GUID) -> Result<u64> { unsafe { let mut x = 0; (Interface::vtable(&self.$field).GetUINT64)(Interface::as_raw(&self.$field), k, &mut x).ok()?; Ok(x) } }
-            fn GetDouble(&self, k: *const GUID) -> Result<f64> { unsafe { let mut x = 0.0; (Interface::vtable(&self.$field).GetDouble)(Interface::as_raw(&self.$field), k, &mut x).ok()?; Ok(x) } }
-            fn GetGUID(&self, k: *const GUID) -> Result<GUID> { unsafe { let mut x = GUID::zeroed(); (Interface::vtable(&self.$field).GetGUID)(Interface::as_raw(&self.$field), k, &mut x).ok()?; Ok(x) } }
-            fn GetStringLength(&self, k: *const GUID) -> Result<u32> { unsafe { let mut x = 0; (Interface::vtable(&self.$field).GetStringLength)(Interface::as_raw(&self.$field), k, &mut x).ok()?; Ok(x) } }
-            fn GetString(&self, k: *const GUID, s: PWSTR, n: u32, len: *mut u32) -> Result<()> { unsafe { (Interface::vtable(&self.$field).GetString)(Interface::as_raw(&self.$field), k, s, n, len).ok() } }
-            fn GetAllocatedString(&self, k: *const GUID, s: *mut PWSTR, len: *mut u32) -> Result<()> { unsafe { (Interface::vtable(&self.$field).GetAllocatedString)(Interface::as_raw(&self.$field), k, s, len).ok() } }
-            fn GetBlobSize(&self, k: *const GUID) -> Result<u32> { unsafe { let mut x = 0; (Interface::vtable(&self.$field).GetBlobSize)(Interface::as_raw(&self.$field), k, &mut x).ok()?; Ok(x) } }
-            fn GetBlob(&self, k: *const GUID, b: *mut u8, n: u32, sz: *mut u32) -> Result<()> { unsafe { (Interface::vtable(&self.$field).GetBlob)(Interface::as_raw(&self.$field), k, b, n, sz).ok() } }
-            fn GetAllocatedBlob(&self, k: *const GUID, b: *mut *mut u8, sz: *mut u32) -> Result<()> { unsafe { (Interface::vtable(&self.$field).GetAllocatedBlob)(Interface::as_raw(&self.$field), k, b, sz).ok() } }
-            fn GetUnknown(&self, k: *const GUID, riid: *const GUID, ppv: *mut *mut c_void) -> Result<()> { unsafe { (Interface::vtable(&self.$field).GetUnknown)(Interface::as_raw(&self.$field), k, riid, ppv).ok() } }
-            fn SetItem(&self, k: *const GUID, v: *const PROPVARIANT) -> Result<()> { unsafe { (Interface::vtable(&self.$field).SetItem)(Interface::as_raw(&self.$field), k, v).ok() } }
-            fn DeleteItem(&self, k: *const GUID) -> Result<()> { unsafe { (Interface::vtable(&self.$field).DeleteItem)(Interface::as_raw(&self.$field), k).ok() } }
-            fn DeleteAllItems(&self) -> Result<()> { unsafe { (Interface::vtable(&self.$field).DeleteAllItems)(Interface::as_raw(&self.$field)).ok() } }
-            fn SetUINT32(&self, k: *const GUID, v: u32) -> Result<()> { unsafe { (Interface::vtable(&self.$field).SetUINT32)(Interface::as_raw(&self.$field), k, v).ok() } }
-            fn SetUINT64(&self, k: *const GUID, v: u64) -> Result<()> { unsafe { (Interface::vtable(&self.$field).SetUINT64)(Interface::as_raw(&self.$field), k, v).ok() } }
-            fn SetDouble(&self, k: *const GUID, v: f64) -> Result<()> { unsafe { (Interface::vtable(&self.$field).SetDouble)(Interface::as_raw(&self.$field), k, v).ok() } }
-            fn SetGUID(&self, k: *const GUID, v: *const GUID) -> Result<()> { unsafe { (Interface::vtable(&self.$field).SetGUID)(Interface::as_raw(&self.$field), k, v).ok() } }
-            fn SetString(&self, k: *const GUID, v: &PCWSTR) -> Result<()> { unsafe { (Interface::vtable(&self.$field).SetString)(Interface::as_raw(&self.$field), k, *v).ok() } }
-            fn SetBlob(&self, k: *const GUID, b: *const u8, n: u32) -> Result<()> { unsafe { (Interface::vtable(&self.$field).SetBlob)(Interface::as_raw(&self.$field), k, b, n).ok() } }
-            fn SetUnknown(&self, k: *const GUID, u: Ref<IUnknown>) -> Result<()> { unsafe { (Interface::vtable(&self.$field).SetUnknown)(Interface::as_raw(&self.$field), k, std::mem::transmute_copy(&u)).ok() } }
-            fn LockStore(&self) -> Result<()> { unsafe { (Interface::vtable(&self.$field).LockStore)(Interface::as_raw(&self.$field)).ok() } }
-            fn UnlockStore(&self) -> Result<()> { unsafe { (Interface::vtable(&self.$field).UnlockStore)(Interface::as_raw(&self.$field)).ok() } }
-            fn GetCount(&self) -> Result<u32> { unsafe { let mut x = 0; (Interface::vtable(&self.$field).GetCount)(Interface::as_raw(&self.$field), &mut x).ok()?; Ok(x) } }
-            fn GetItemByIndex(&self, i: u32, k: *mut GUID, v: *mut PROPVARIANT) -> Result<()> { unsafe { (Interface::vtable(&self.$field).GetItemByIndex)(Interface::as_raw(&self.$field), i, k, v).ok() } }
-            fn CopyAllItems(&self, d: Ref<IMFAttributes>) -> Result<()> { unsafe { (Interface::vtable(&self.$field).CopyAllItems)(Interface::as_raw(&self.$field), std::mem::transmute_copy(&d)).ok() } }
+            fn GetItem(&self, k: *const GUID, v: *mut PROPVARIANT) -> Result<()> {
+                unsafe { (Interface::vtable(&self.$field).GetItem)(Interface::as_raw(&self.$field), k, v).ok() }
+            }
+            fn GetItemType(&self, k: *const GUID) -> Result<MF_ATTRIBUTE_TYPE> {
+                unsafe {
+                    let mut t = MF_ATTRIBUTE_TYPE::default();
+                    (Interface::vtable(&self.$field).GetItemType)(Interface::as_raw(&self.$field), k, &mut t).ok()?;
+                    Ok(t)
+                }
+            }
+            fn CompareItem(&self, k: *const GUID, v: *const PROPVARIANT) -> Result<BOOL> {
+                unsafe {
+                    let mut b = BOOL(0);
+                    (Interface::vtable(&self.$field).CompareItem)(Interface::as_raw(&self.$field), k, v, &mut b).ok()?;
+                    Ok(b)
+                }
+            }
+            fn Compare(&self, theirs: Ref<IMFAttributes>, m: MF_ATTRIBUTES_MATCH_TYPE) -> Result<BOOL> {
+                unsafe {
+                    let mut b = BOOL(0);
+                    (Interface::vtable(&self.$field).Compare)(Interface::as_raw(&self.$field), std::mem::transmute_copy(&theirs), m, &mut b).ok()?;
+                    Ok(b)
+                }
+            }
+            fn GetUINT32(&self, k: *const GUID) -> Result<u32> {
+                unsafe {
+                    let mut x = 0;
+                    (Interface::vtable(&self.$field).GetUINT32)(Interface::as_raw(&self.$field), k, &mut x).ok()?;
+                    Ok(x)
+                }
+            }
+            fn GetUINT64(&self, k: *const GUID) -> Result<u64> {
+                unsafe {
+                    let mut x = 0;
+                    (Interface::vtable(&self.$field).GetUINT64)(Interface::as_raw(&self.$field), k, &mut x).ok()?;
+                    Ok(x)
+                }
+            }
+            fn GetDouble(&self, k: *const GUID) -> Result<f64> {
+                unsafe {
+                    let mut x = 0.0;
+                    (Interface::vtable(&self.$field).GetDouble)(Interface::as_raw(&self.$field), k, &mut x).ok()?;
+                    Ok(x)
+                }
+            }
+            fn GetGUID(&self, k: *const GUID) -> Result<GUID> {
+                unsafe {
+                    let mut x = GUID::zeroed();
+                    (Interface::vtable(&self.$field).GetGUID)(Interface::as_raw(&self.$field), k, &mut x).ok()?;
+                    Ok(x)
+                }
+            }
+            fn GetStringLength(&self, k: *const GUID) -> Result<u32> {
+                unsafe {
+                    let mut x = 0;
+                    (Interface::vtable(&self.$field).GetStringLength)(Interface::as_raw(&self.$field), k, &mut x).ok()?;
+                    Ok(x)
+                }
+            }
+            fn GetString(&self, k: *const GUID, s: PWSTR, n: u32, len: *mut u32) -> Result<()> {
+                unsafe { (Interface::vtable(&self.$field).GetString)(Interface::as_raw(&self.$field), k, s, n, len).ok() }
+            }
+            fn GetAllocatedString(&self, k: *const GUID, s: *mut PWSTR, len: *mut u32) -> Result<()> {
+                unsafe { (Interface::vtable(&self.$field).GetAllocatedString)(Interface::as_raw(&self.$field), k, s, len).ok() }
+            }
+            fn GetBlobSize(&self, k: *const GUID) -> Result<u32> {
+                unsafe {
+                    let mut x = 0;
+                    (Interface::vtable(&self.$field).GetBlobSize)(Interface::as_raw(&self.$field), k, &mut x).ok()?;
+                    Ok(x)
+                }
+            }
+            fn GetBlob(&self, k: *const GUID, b: *mut u8, n: u32, sz: *mut u32) -> Result<()> {
+                unsafe { (Interface::vtable(&self.$field).GetBlob)(Interface::as_raw(&self.$field), k, b, n, sz).ok() }
+            }
+            fn GetAllocatedBlob(&self, k: *const GUID, b: *mut *mut u8, sz: *mut u32) -> Result<()> {
+                unsafe { (Interface::vtable(&self.$field).GetAllocatedBlob)(Interface::as_raw(&self.$field), k, b, sz).ok() }
+            }
+            fn GetUnknown(&self, k: *const GUID, riid: *const GUID, ppv: *mut *mut c_void) -> Result<()> {
+                unsafe { (Interface::vtable(&self.$field).GetUnknown)(Interface::as_raw(&self.$field), k, riid, ppv).ok() }
+            }
+            fn SetItem(&self, k: *const GUID, v: *const PROPVARIANT) -> Result<()> {
+                unsafe { (Interface::vtable(&self.$field).SetItem)(Interface::as_raw(&self.$field), k, v).ok() }
+            }
+            fn DeleteItem(&self, k: *const GUID) -> Result<()> {
+                unsafe { (Interface::vtable(&self.$field).DeleteItem)(Interface::as_raw(&self.$field), k).ok() }
+            }
+            fn DeleteAllItems(&self) -> Result<()> {
+                unsafe { (Interface::vtable(&self.$field).DeleteAllItems)(Interface::as_raw(&self.$field)).ok() }
+            }
+            fn SetUINT32(&self, k: *const GUID, v: u32) -> Result<()> {
+                unsafe { (Interface::vtable(&self.$field).SetUINT32)(Interface::as_raw(&self.$field), k, v).ok() }
+            }
+            fn SetUINT64(&self, k: *const GUID, v: u64) -> Result<()> {
+                unsafe { (Interface::vtable(&self.$field).SetUINT64)(Interface::as_raw(&self.$field), k, v).ok() }
+            }
+            fn SetDouble(&self, k: *const GUID, v: f64) -> Result<()> {
+                unsafe { (Interface::vtable(&self.$field).SetDouble)(Interface::as_raw(&self.$field), k, v).ok() }
+            }
+            fn SetGUID(&self, k: *const GUID, v: *const GUID) -> Result<()> {
+                unsafe { (Interface::vtable(&self.$field).SetGUID)(Interface::as_raw(&self.$field), k, v).ok() }
+            }
+            fn SetString(&self, k: *const GUID, v: &PCWSTR) -> Result<()> {
+                unsafe { (Interface::vtable(&self.$field).SetString)(Interface::as_raw(&self.$field), k, *v).ok() }
+            }
+            fn SetBlob(&self, k: *const GUID, b: *const u8, n: u32) -> Result<()> {
+                unsafe { (Interface::vtable(&self.$field).SetBlob)(Interface::as_raw(&self.$field), k, b, n).ok() }
+            }
+            fn SetUnknown(&self, k: *const GUID, u: Ref<IUnknown>) -> Result<()> {
+                unsafe { (Interface::vtable(&self.$field).SetUnknown)(Interface::as_raw(&self.$field), k, std::mem::transmute_copy(&u)).ok() }
+            }
+            fn LockStore(&self) -> Result<()> {
+                unsafe { (Interface::vtable(&self.$field).LockStore)(Interface::as_raw(&self.$field)).ok() }
+            }
+            fn UnlockStore(&self) -> Result<()> {
+                unsafe { (Interface::vtable(&self.$field).UnlockStore)(Interface::as_raw(&self.$field)).ok() }
+            }
+            fn GetCount(&self) -> Result<u32> {
+                unsafe {
+                    let mut x = 0;
+                    (Interface::vtable(&self.$field).GetCount)(Interface::as_raw(&self.$field), &mut x).ok()?;
+                    Ok(x)
+                }
+            }
+            fn GetItemByIndex(&self, i: u32, k: *mut GUID, v: *mut PROPVARIANT) -> Result<()> {
+                unsafe { (Interface::vtable(&self.$field).GetItemByIndex)(Interface::as_raw(&self.$field), i, k, v).ok() }
+            }
+            fn CopyAllItems(&self, d: Ref<IMFAttributes>) -> Result<()> {
+                unsafe { (Interface::vtable(&self.$field).CopyAllItems)(Interface::as_raw(&self.$field), std::mem::transmute_copy(&d)).ok() }
+            }
         }
     };
 }
@@ -156,7 +256,11 @@ impl Source {
     }
 
     fn check(&self) -> Result<()> {
-        if *self.shut.lock().unwrap() { Err(MF_E_SHUTDOWN.into()) } else { Ok(()) }
+        if *self.shut.lock().unwrap() {
+            Err(MF_E_SHUTDOWN.into())
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -495,7 +599,13 @@ pub extern "system" fn DllRegisterServer() -> HRESULT {
         }
         let model: Vec<u16> = "Both".encode_utf16().chain(Some(0)).collect();
         let _ = RegSetValueExW(inproc, PCWSTR::null(), None, REG_SZ, Some(std::slice::from_raw_parts(path.as_ptr() as *const u8, path.len() * 2)));
-        let _ = RegSetValueExW(inproc, windows::core::w!("ThreadingModel"), None, REG_SZ, Some(std::slice::from_raw_parts(model.as_ptr() as *const u8, model.len() * 2)));
+        let _ = RegSetValueExW(
+            inproc,
+            windows::core::w!("ThreadingModel"),
+            None,
+            REG_SZ,
+            Some(std::slice::from_raw_parts(model.as_ptr() as *const u8, model.len() * 2)),
+        );
         let _ = RegCloseKey(inproc);
     }
     S_OK

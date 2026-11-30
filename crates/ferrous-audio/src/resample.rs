@@ -11,12 +11,7 @@ pub struct LinearResampler {
 
 impl LinearResampler {
     pub fn new(from_hz: u32, to_hz: u32) -> Self {
-        Self {
-            step: from_hz as f64 / to_hz as f64,
-            pos: 0.0,
-            last: [0.0; 2],
-            passthrough: from_hz == to_hz,
-        }
+        Self { step: from_hz as f64 / to_hz as f64, pos: 0.0, last: [0.0; 2], passthrough: from_hz == to_hz }
     }
 
     pub fn process(&mut self, input: &[f32], out: &mut Vec<f32>) {

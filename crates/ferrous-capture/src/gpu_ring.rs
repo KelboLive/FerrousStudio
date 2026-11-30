@@ -130,7 +130,11 @@ impl Ring {
             // Read and write access for the consumer's device (0x8000_0000 | 1).
             // SAFETY: no name and no security attributes: an anonymous handle, valid in this process.
             let handle = unsafe { resource.CreateSharedHandle(None, 0x8000_0001, windows::core::PCWSTR::null())? };
-            slots.push(Slot { id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), guard: Arc::new(SlotGuard { _texture: tex, handle, _fence: fence.as_ref().map(|(f, _)| f.clone()) }), seq: 0 });
+            slots.push(Slot {
+                id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                guard: Arc::new(SlotGuard { _texture: tex, handle, _fence: fence.as_ref().map(|(f, _)| f.clone()) }),
+                seq: 0,
+            });
         }
         let mut query = None;
         // SAFETY: valid description, receives the query.

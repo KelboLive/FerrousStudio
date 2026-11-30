@@ -44,7 +44,6 @@ pub struct EncoderSettings {
     pub custom_args: String,
 }
 
-
 impl Default for EncoderSettings {
     fn default() -> Self {
         Self::streaming_default()
@@ -66,13 +65,7 @@ impl EncoderSettings {
     }
 
     pub fn recording_default() -> Self {
-        Self {
-            rate_control: RateControl::Quality,
-            bitrate_kbps: 40000,
-            quality: 20,
-            keyframe_interval_secs: 2,
-            ..Self::streaming_default()
-        }
+        Self { rate_control: RateControl::Quality, bitrate_kbps: 40000, quality: 20, keyframe_interval_secs: 2, ..Self::streaming_default() }
     }
 }
 
@@ -107,8 +100,7 @@ pub enum RecordingFormat {
 }
 
 impl RecordingFormat {
-    pub const ALL: [RecordingFormat; 6] =
-        [Self::Mkv, Self::Mp4, Self::FragmentedMp4, Self::Mov, Self::MpegTs, Self::Flv];
+    pub const ALL: [RecordingFormat; 6] = [Self::Mkv, Self::Mp4, Self::FragmentedMp4, Self::Mov, Self::MpegTs, Self::Flv];
     pub fn label(self) -> &'static str {
         match self {
             Self::Mkv => "Matroska (.mkv), crash-safe",
@@ -210,7 +202,9 @@ impl Default for VideoSettings {
             renderer: RendererMode::Auto,
             vertical: None,
             conversion: ConversionMode::Auto,
-            gpu_priority: true, zero_copy_encoding: true, gpu_preview: false,
+            gpu_priority: true,
+            zero_copy_encoding: true,
+            gpu_preview: false,
         }
     }
 }
@@ -378,12 +372,19 @@ pub enum HotkeyAction {
     ToggleReplayBuffer,
     SaveReplay,
     /// Switch the program scene (or the preview scene in studio mode).
-    SwitchScene { scene: String },
+    SwitchScene {
+        scene: String,
+    },
     /// Studio mode: send preview to program.
     Transition,
-    ToggleSourceVisibility { scene: String, source: String },
+    ToggleSourceVisibility {
+        scene: String,
+        source: String,
+    },
     /// Mixer channel name, e.g. "Mic/Aux".
-    ToggleMute { channel: String },
+    ToggleMute {
+        channel: String,
+    },
 }
 
 impl HotkeyAction {
@@ -560,10 +561,35 @@ pub struct CustomDock {
     pub url: String,
 }
 
-
 impl Default for UiSettings {
     fn default() -> Self {
-        Self { docks: Default::default(), hidden_stats: Vec::new(), recent_sources: Vec::new(), perf_current_scene_only: false, setup_done: false, layout: None, saved_layouts: Default::default(), lock_layout: false, mixer_vertical: false, custom_docks: Vec::new(), preview_enabled: true, preview_max_fps: 0, layout_rev: 0, theme: "ember".into(), glass: 2, motion: 1, simple_mode: true, advanced_layout: None, ui_scale: 1.0, high_contrast: false, meter_patterns: false, reduce_motion: false, tour_done: false, preflight: true, max_fps: 60 }
+        Self {
+            docks: Default::default(),
+            hidden_stats: Vec::new(),
+            recent_sources: Vec::new(),
+            perf_current_scene_only: false,
+            setup_done: false,
+            layout: None,
+            saved_layouts: Default::default(),
+            lock_layout: false,
+            mixer_vertical: false,
+            custom_docks: Vec::new(),
+            preview_enabled: true,
+            preview_max_fps: 0,
+            layout_rev: 0,
+            theme: "ember".into(),
+            glass: 2,
+            motion: 1,
+            simple_mode: true,
+            advanced_layout: None,
+            ui_scale: 1.0,
+            high_contrast: false,
+            meter_patterns: false,
+            reduce_motion: false,
+            tour_done: false,
+            preflight: true,
+            max_fps: 60,
+        }
     }
 }
 
@@ -671,7 +697,10 @@ impl Settings {
                 // with defaults the next time settings are saved.
                 let bad = path.with_extension("json.bad");
                 let kept = std::fs::copy(path, &bad).is_ok();
-                log::warn!("settings file is invalid ({e}); using defaults{}", if kept { format!(", the old file is kept as {}", bad.display()) } else { String::new() });
+                log::warn!(
+                    "settings file is invalid ({e}); using defaults{}",
+                    if kept { format!(", the old file is kept as {}", bad.display()) } else { String::new() }
+                );
                 Self::default()
             }),
             Err(_) => Self::default(),

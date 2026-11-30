@@ -8,10 +8,17 @@ use serde::{Deserialize, Serialize};
 pub enum Command_ {
     List,
     /// Creates the source this host runs (once).
-    Create { id: String, settings: serde_json::Value },
+    Create {
+        id: String,
+        settings: serde_json::Value,
+    },
     Properties,
-    Update { settings: serde_json::Value },
-    Click { property: String },
+    Update {
+        settings: serde_json::Value,
+    },
+    Click {
+        property: String,
+    },
     Quit,
 }
 
@@ -110,7 +117,13 @@ mod tests {
         assert_eq!(serde_json::to_string(&Command_::List).unwrap(), r#"{"cmd":"list"}"#);
         let r: Reply = serde_json::from_str(r#"{"reply":"created","width":10,"height":20}"#).unwrap();
         assert_eq!(r, Reply::Created { width: 10, height: 20 });
-        let p = Property { name: "w".into(), description: "Width".into(), visible: true, enabled: true, kind: PropertyKind::Int { min: 0, max: 10, step: 1, suffix: String::new() } };
+        let p = Property {
+            name: "w".into(),
+            description: "Width".into(),
+            visible: true,
+            enabled: true,
+            kind: PropertyKind::Int { min: 0, max: 10, step: 1, suffix: String::new() },
+        };
         let s = serde_json::to_string(&p).unwrap();
         assert!(s.contains(r#""type":"int""#), "{s}");
         assert_eq!(serde_json::from_str::<Property>(&s).unwrap(), p);

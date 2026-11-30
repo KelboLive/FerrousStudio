@@ -190,7 +190,8 @@ fn seen() -> &'static Mutex<Seen> {
                         };
                         // Prefer a real LAN address over loopback for the same sender.
                         let mut s = seen().lock();
-                        let keep_existing = s.get(&a.id).is_some_and(|(old, t)| a.host == "127.0.0.1" && old.host != "127.0.0.1" && t.elapsed() < Duration::from_secs(3));
+                        let keep_existing =
+                            s.get(&a.id).is_some_and(|(old, t)| a.host == "127.0.0.1" && old.host != "127.0.0.1" && t.elapsed() < Duration::from_secs(3));
                         if !keep_existing {
                             {
                                 // Remembered under both names, matched without regard to case or spaces.

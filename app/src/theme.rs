@@ -43,16 +43,166 @@ pub struct Palette {
 }
 
 pub static PALETTES: &[Palette] = &[
-    Palette { id: "ember", name: "Ember", tagline: "the classic charcoal and orange", bg: rgb(0x14151a), panel: rgb(0x1b1d24), surface: rgb(0x242730), border: rgb(0x303440), text: rgb(0xe6e8ee), muted: rgb(0x8b91a1), accent: rgb(0xff7a3d), accent2: rgb(0xff7a3d), blobs: &[], detail: Detail::None, glass: false },
-    Palette { id: "amoled", name: "AMOLED Black", tagline: "true black, white accent", bg: rgb(0x000000), panel: rgb(0x08080a), surface: rgb(0x121214), border: rgb(0x26262a), text: rgb(0xf2f2f2), muted: rgb(0x8a8a90), accent: rgb(0xffffff), accent2: rgb(0xc9c9d0), blobs: &[], detail: Detail::None, glass: false },
-    Palette { id: "neon_noir", name: "Neon Noir", tagline: "black with hot pink and violet glow", bg: rgb(0x030005), panel: rgb(0x120612), surface: rgb(0x1e0c1f), border: rgb(0x4a1442), text: rgb(0xffe9f6), muted: rgb(0xb57aa6), accent: rgb(0xff2d95), accent2: rgb(0xa43bff), blobs: &[Blob(0.12, 0.15, 0.45, 0x8a0a6a, 150), Blob(0.9, 0.9, 0.5, 0x5a10b0, 150), Blob(0.5, 1.0, 0.4, 0x7a0a50, 90)], detail: Detail::None, glass: true },
-    Palette { id: "aurora", name: "Aurora Glass", tagline: "northern lights, green into violet", bg: rgb(0x010508), panel: rgb(0x07131a), surface: rgb(0x0e2028), border: rgb(0x25556a), text: rgb(0xeafff6), muted: rgb(0x7fb5a8), accent: rgb(0x3dffb0), accent2: rgb(0x8a5bff), blobs: &[Blob(0.2, 0.1, 0.5, 0x00a070, 150), Blob(0.7, 0.05, 0.5, 0x6a2cc0, 150), Blob(0.95, 0.85, 0.45, 0x0a6a9a, 120)], detail: Detail::Stars, glass: true },
-    Palette { id: "synthwave", name: "Synthwave Horizon", tagline: "retro grid, magenta and cyan", bg: rgb(0x07021a), panel: rgb(0x120a26), surface: rgb(0x1c1038), border: rgb(0x4b1a7d), text: rgb(0xfdeaff), muted: rgb(0xb08ad6), accent: rgb(0xff3df0), accent2: rgb(0x22e4ff), blobs: &[Blob(0.5, 1.05, 0.6, 0xb0108a, 170), Blob(0.1, 0.1, 0.4, 0x4a10a0, 130)], detail: Detail::Horizon, glass: true },
-    Palette { id: "sakura", name: "Sakura Night", tagline: "cherry-blossom pink to peach", bg: rgb(0x050204), panel: rgb(0x150a12), surface: rgb(0x22111c), border: rgb(0x5a2a44), text: rgb(0xfff0f6), muted: rgb(0xc795ad), accent: rgb(0xff8ac2), accent2: rgb(0xffb48a), blobs: &[Blob(0.88, 0.1, 0.45, 0x8a2a60, 150), Blob(0.1, 0.9, 0.45, 0x80402a, 130)], detail: Detail::Petals, glass: true },
-    Palette { id: "nebula", name: "Nebula", tagline: "starfield, violet and electric blue", bg: rgb(0x02000a), panel: rgb(0x0c0820), surface: rgb(0x150f33), border: rgb(0x352a7a), text: rgb(0xefeaff), muted: rgb(0x9a8fd0), accent: rgb(0x8b5cff), accent2: rgb(0x38a8ff), blobs: &[Blob(0.15, 0.15, 0.5, 0x4a14a0, 160), Blob(0.85, 0.75, 0.55, 0x0a46a8, 160), Blob(0.55, 0.05, 0.3, 0x7a1e70, 120)], detail: Detail::Stars, glass: true },
-    Palette { id: "vapor", name: "Vapor Sunset", tagline: "plum with pink-to-orange sunset", bg: rgb(0x0e0220), panel: rgb(0x1a0a30), surface: rgb(0x28123f), border: rgb(0x6a2d7a), text: rgb(0xfff0f8), muted: rgb(0xc79ad6), accent: rgb(0xff5fa8), accent2: rgb(0xffa04d), blobs: &[Blob(0.5, 1.1, 0.7, 0xc0406a, 190), Blob(0.05, 0.05, 0.4, 0x5a14a0, 150), Blob(0.95, 0.9, 0.4, 0xc06a2a, 120)], detail: Detail::None, glass: true },
-    Palette { id: "thunderhead", name: "Thunderhead", tagline: "storm slate, lightning blue", bg: rgb(0x04060a), panel: rgb(0x0c111c), surface: rgb(0x141b2c), border: rgb(0x2c3b55), text: rgb(0xeef3ff), muted: rgb(0x8493b3), accent: rgb(0x7aa8ff), accent2: rgb(0xe6f0ff), blobs: &[Blob(0.6, 0.0, 0.55, 0x2a4a9a, 150), Blob(0.05, 0.95, 0.4, 0x1a2a50, 120)], detail: Detail::Storm, glass: true },
-    Palette { id: "rainfall", name: "Rainfall", tagline: "steady rain that lands on the panels and drips down the glass", bg: rgb(0x04070b), panel: rgb(0x0b1219), surface: rgb(0x131c27), border: rgb(0x2a3d52), text: rgb(0xe6eef7), muted: rgb(0x7f93a8), accent: rgb(0x5fc8ff), accent2: rgb(0x3a7bd5), blobs: &[Blob(0.5, 0.0, 0.7, 0x1c3f66, 150), Blob(0.0, 1.0, 0.5, 0x10304a, 120), Blob(1.0, 0.9, 0.45, 0x143a58, 110)], detail: Detail::Weather, glass: true },
+    Palette {
+        id: "ember",
+        name: "Ember",
+        tagline: "the classic charcoal and orange",
+        bg: rgb(0x14151a),
+        panel: rgb(0x1b1d24),
+        surface: rgb(0x242730),
+        border: rgb(0x303440),
+        text: rgb(0xe6e8ee),
+        muted: rgb(0x8b91a1),
+        accent: rgb(0xff7a3d),
+        accent2: rgb(0xff7a3d),
+        blobs: &[],
+        detail: Detail::None,
+        glass: false,
+    },
+    Palette {
+        id: "amoled",
+        name: "AMOLED Black",
+        tagline: "true black, white accent",
+        bg: rgb(0x000000),
+        panel: rgb(0x08080a),
+        surface: rgb(0x121214),
+        border: rgb(0x26262a),
+        text: rgb(0xf2f2f2),
+        muted: rgb(0x8a8a90),
+        accent: rgb(0xffffff),
+        accent2: rgb(0xc9c9d0),
+        blobs: &[],
+        detail: Detail::None,
+        glass: false,
+    },
+    Palette {
+        id: "neon_noir",
+        name: "Neon Noir",
+        tagline: "black with hot pink and violet glow",
+        bg: rgb(0x030005),
+        panel: rgb(0x120612),
+        surface: rgb(0x1e0c1f),
+        border: rgb(0x4a1442),
+        text: rgb(0xffe9f6),
+        muted: rgb(0xb57aa6),
+        accent: rgb(0xff2d95),
+        accent2: rgb(0xa43bff),
+        blobs: &[Blob(0.12, 0.15, 0.45, 0x8a0a6a, 150), Blob(0.9, 0.9, 0.5, 0x5a10b0, 150), Blob(0.5, 1.0, 0.4, 0x7a0a50, 90)],
+        detail: Detail::None,
+        glass: true,
+    },
+    Palette {
+        id: "aurora",
+        name: "Aurora Glass",
+        tagline: "northern lights, green into violet",
+        bg: rgb(0x010508),
+        panel: rgb(0x07131a),
+        surface: rgb(0x0e2028),
+        border: rgb(0x25556a),
+        text: rgb(0xeafff6),
+        muted: rgb(0x7fb5a8),
+        accent: rgb(0x3dffb0),
+        accent2: rgb(0x8a5bff),
+        blobs: &[Blob(0.2, 0.1, 0.5, 0x00a070, 150), Blob(0.7, 0.05, 0.5, 0x6a2cc0, 150), Blob(0.95, 0.85, 0.45, 0x0a6a9a, 120)],
+        detail: Detail::Stars,
+        glass: true,
+    },
+    Palette {
+        id: "synthwave",
+        name: "Synthwave Horizon",
+        tagline: "retro grid, magenta and cyan",
+        bg: rgb(0x07021a),
+        panel: rgb(0x120a26),
+        surface: rgb(0x1c1038),
+        border: rgb(0x4b1a7d),
+        text: rgb(0xfdeaff),
+        muted: rgb(0xb08ad6),
+        accent: rgb(0xff3df0),
+        accent2: rgb(0x22e4ff),
+        blobs: &[Blob(0.5, 1.05, 0.6, 0xb0108a, 170), Blob(0.1, 0.1, 0.4, 0x4a10a0, 130)],
+        detail: Detail::Horizon,
+        glass: true,
+    },
+    Palette {
+        id: "sakura",
+        name: "Sakura Night",
+        tagline: "cherry-blossom pink to peach",
+        bg: rgb(0x050204),
+        panel: rgb(0x150a12),
+        surface: rgb(0x22111c),
+        border: rgb(0x5a2a44),
+        text: rgb(0xfff0f6),
+        muted: rgb(0xc795ad),
+        accent: rgb(0xff8ac2),
+        accent2: rgb(0xffb48a),
+        blobs: &[Blob(0.88, 0.1, 0.45, 0x8a2a60, 150), Blob(0.1, 0.9, 0.45, 0x80402a, 130)],
+        detail: Detail::Petals,
+        glass: true,
+    },
+    Palette {
+        id: "nebula",
+        name: "Nebula",
+        tagline: "starfield, violet and electric blue",
+        bg: rgb(0x02000a),
+        panel: rgb(0x0c0820),
+        surface: rgb(0x150f33),
+        border: rgb(0x352a7a),
+        text: rgb(0xefeaff),
+        muted: rgb(0x9a8fd0),
+        accent: rgb(0x8b5cff),
+        accent2: rgb(0x38a8ff),
+        blobs: &[Blob(0.15, 0.15, 0.5, 0x4a14a0, 160), Blob(0.85, 0.75, 0.55, 0x0a46a8, 160), Blob(0.55, 0.05, 0.3, 0x7a1e70, 120)],
+        detail: Detail::Stars,
+        glass: true,
+    },
+    Palette {
+        id: "vapor",
+        name: "Vapor Sunset",
+        tagline: "plum with pink-to-orange sunset",
+        bg: rgb(0x0e0220),
+        panel: rgb(0x1a0a30),
+        surface: rgb(0x28123f),
+        border: rgb(0x6a2d7a),
+        text: rgb(0xfff0f8),
+        muted: rgb(0xc79ad6),
+        accent: rgb(0xff5fa8),
+        accent2: rgb(0xffa04d),
+        blobs: &[Blob(0.5, 1.1, 0.7, 0xc0406a, 190), Blob(0.05, 0.05, 0.4, 0x5a14a0, 150), Blob(0.95, 0.9, 0.4, 0xc06a2a, 120)],
+        detail: Detail::None,
+        glass: true,
+    },
+    Palette {
+        id: "thunderhead",
+        name: "Thunderhead",
+        tagline: "storm slate, lightning blue",
+        bg: rgb(0x04060a),
+        panel: rgb(0x0c111c),
+        surface: rgb(0x141b2c),
+        border: rgb(0x2c3b55),
+        text: rgb(0xeef3ff),
+        muted: rgb(0x8493b3),
+        accent: rgb(0x7aa8ff),
+        accent2: rgb(0xe6f0ff),
+        blobs: &[Blob(0.6, 0.0, 0.55, 0x2a4a9a, 150), Blob(0.05, 0.95, 0.4, 0x1a2a50, 120)],
+        detail: Detail::Storm,
+        glass: true,
+    },
+    Palette {
+        id: "rainfall",
+        name: "Rainfall",
+        tagline: "steady rain that lands on the panels and drips down the glass",
+        bg: rgb(0x04070b),
+        panel: rgb(0x0b1219),
+        surface: rgb(0x131c27),
+        border: rgb(0x2a3d52),
+        text: rgb(0xe6eef7),
+        muted: rgb(0x7f93a8),
+        accent: rgb(0x5fc8ff),
+        accent2: rgb(0x3a7bd5),
+        blobs: &[Blob(0.5, 0.0, 0.7, 0x1c3f66, 150), Blob(0.0, 1.0, 0.5, 0x10304a, 120), Blob(1.0, 0.9, 0.45, 0x143a58, 110)],
+        detail: Detail::Weather,
+        glass: true,
+    },
 ];
 
 static CURRENT: AtomicUsize = AtomicUsize::new(0);
@@ -122,7 +272,11 @@ fn motion() -> u8 {
     if calm() {
         return 0;
     }
-    if glassy() && ACTIVE.load(Ordering::Relaxed) == 1 { MOTION.load(Ordering::Relaxed) } else { 0 }
+    if glassy() && ACTIVE.load(Ordering::Relaxed) == 1 {
+        MOTION.load(Ordering::Relaxed)
+    } else {
+        0
+    }
 }
 
 /// The panels are glass: the theme has a backdrop and the user hasn't turned it off.
@@ -195,7 +349,11 @@ pub fn warn() -> Color32 {
 /// Fill for the window chrome (top bar, status bar, dock area): solid, or
 /// clear so the backdrop shows through.
 pub fn chrome() -> Color32 {
-    if glassy() { Color32::TRANSPARENT } else { bg() }
+    if glassy() {
+        Color32::TRANSPARENT
+    } else {
+        bg()
+    }
 }
 
 /// `c` made see-through on glass themes (opaque on flat ones).
@@ -204,13 +362,21 @@ pub fn tint(c: Color32, a: f32) -> Color32 {
 }
 
 fn glass_alpha(c: Color32, a: f32) -> Color32 {
-    if glassy() { c.gamma_multiply(a) } else { c }
+    if glassy() {
+        c.gamma_multiply(a)
+    } else {
+        c
+    }
 }
 
 /// Text colour that reads on top of `c`.
 pub fn on(c: Color32) -> Color32 {
     let l = 0.299 * f32::from(c.r()) + 0.587 * f32::from(c.g()) + 0.114 * f32::from(c.b());
-    if l > 150.0 { Color32::BLACK } else { Color32::WHITE }
+    if l > 150.0 {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
+    }
 }
 
 pub fn apply(ctx: &egui::Context) {
@@ -229,13 +395,7 @@ pub fn apply(ctx: &egui::Context) {
     // The keyboard focus ring: thick enough to follow with the eye.
     v.selection.stroke = Stroke::new(if high_contrast() { 3.0 } else { 2.0 }, accent());
     v.hyperlink_color = accent();
-    for w in [
-        &mut v.widgets.noninteractive,
-        &mut v.widgets.inactive,
-        &mut v.widgets.hovered,
-        &mut v.widgets.active,
-        &mut v.widgets.open,
-    ] {
+    for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
         w.corner_radius = CornerRadius::same(r - 2);
     }
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, border());
@@ -268,7 +428,12 @@ pub fn paint_backdrop(ctx: &egui::Context) {
     let strength = if full_glass() { 1.0 } else { 0.6 };
     for b in t.blobs {
         let c = rgb(b.3);
-        let drift = if motion() > 0 { let k = time() * 0.12 + b.3 as f32; (k.sin() * 0.025, (k * 0.8).cos() * 0.02) } else { (0.0, 0.0) };
+        let drift = if motion() > 0 {
+            let k = time() * 0.12 + b.3 as f32;
+            (k.sin() * 0.025, (k * 0.8).cos() * 0.02)
+        } else {
+            (0.0, 0.0)
+        };
         let centre = egui::pos2(area.left() + (b.0 + drift.0) * area.width(), area.top() + (b.1 + drift.1) * area.height());
         let radius = b.2 * scale;
         let mut mesh = egui::Mesh::default();
@@ -302,7 +467,11 @@ pub fn paint_backdrop(ctx: &egui::Context) {
                 if motion() > 0 {
                     bright = (f32::from(bright) * (0.55 + 0.45 * (time() * (0.6 + (h % 7) as f32 * 0.25) + (h % 31) as f32).sin())).clamp(0.0, 255.0) as u8;
                 }
-                paint.circle_filled(egui::pos2(area.left() + fx * area.width(), area.top() + fy * area.height()), if h % 7 == 0 { 1.4 } else { 0.8 }, Color32::from_rgba_unmultiplied(bright, bright, 255, 200));
+                paint.circle_filled(
+                    egui::pos2(area.left() + fx * area.width(), area.top() + fy * area.height()),
+                    if h % 7 == 0 { 1.4 } else { 0.8 },
+                    Color32::from_rgba_unmultiplied(bright, bright, 255, 200),
+                );
             }
         }
         Detail::Horizon => {
@@ -430,7 +599,10 @@ pub fn sheen(paint: &egui::Painter, rect: egui::Rect, radius: f32) {
     paint.add(egui::Shape::mesh(m));
     let edge = accent().lerp_to_gamma(Color32::WHITE, 0.6).gamma_multiply(0.55);
     paint.line_segment([rect.left_top() + egui::vec2(radius, 0.5), rect.right_top() + egui::vec2(-radius * 2.0, 0.5)], Stroke::new(1.0, edge));
-    paint.line_segment([rect.left_top() + egui::vec2(0.5, radius), rect.left_bottom() + egui::vec2(0.5, -radius * 2.0)], Stroke::new(1.0, edge.gamma_multiply(0.6)));
+    paint.line_segment(
+        [rect.left_top() + egui::vec2(0.5, radius), rect.left_bottom() + egui::vec2(0.5, -radius * 2.0)],
+        Stroke::new(1.0, edge.gamma_multiply(0.6)),
+    );
 }
 
 /// A rounded rectangle filled with a left-to-right gradient.

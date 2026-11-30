@@ -115,7 +115,13 @@ pub(crate) fn open(controller: ComPtr<IEditController>, title: &str) -> anyhow::
             }
             let hinst = GetModuleHandleW(None).map_err(|e| e.to_string())?;
             let class = w!("FerrousVst3Editor");
-            let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: hinst.into(), lpszClassName: class, hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(), ..Default::default() };
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(wndproc),
+                hInstance: hinst.into(),
+                lpszClassName: class,
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                ..Default::default()
+            };
             RegisterClassW(&wc); // fails harmlessly if already registered
             let mut rect: ViewRect = std::mem::zeroed();
             view.getSize(&mut rect);

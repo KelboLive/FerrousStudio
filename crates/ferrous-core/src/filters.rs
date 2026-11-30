@@ -8,17 +8,44 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AudioFilter {
-    Gain { db: f32 },
+    Gain {
+        db: f32,
+    },
     /// RNNoise-based suppression (same model OBS uses for "RNNoise").
     NoiseSuppression,
-    NoiseGate { open_db: f32, close_db: f32, attack_ms: f32, hold_ms: f32, release_ms: f32 },
-    Compressor { ratio: f32, threshold_db: f32, attack_ms: f32, release_ms: f32, makeup_db: f32 },
-    Limiter { threshold_db: f32, release_ms: f32 },
+    NoiseGate {
+        open_db: f32,
+        close_db: f32,
+        attack_ms: f32,
+        hold_ms: f32,
+        release_ms: f32,
+    },
+    Compressor {
+        ratio: f32,
+        threshold_db: f32,
+        attack_ms: f32,
+        release_ms: f32,
+        makeup_db: f32,
+    },
+    Limiter {
+        threshold_db: f32,
+        release_ms: f32,
+    },
     /// From a plugin DLL; `settings` is a JSON object.
-    Plugin { plugin: String, #[serde(default)] settings: String },
+    Plugin {
+        plugin: String,
+        #[serde(default)]
+        settings: String,
+    },
     /// A VST3 effect: bundle path, class id (hex), display name, and the
     /// plugin's saved state (opaque, base64).
-    Vst3 { path: String, cid: String, name: String, #[serde(default)] state: String },
+    Vst3 {
+        path: String,
+        cid: String,
+        name: String,
+        #[serde(default)]
+        state: String,
+    },
 }
 
 impl AudioFilter {
@@ -71,7 +98,12 @@ fn bg_fps() -> u32 {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum VideoFilter {
     /// Removes a key color. `similarity`/`smoothness` use OBS's 1–1000 scale.
-    ChromaKey { key_rgb: [u8; 3], similarity: u32, smoothness: u32, spill: u32 },
+    ChromaKey {
+        key_rgb: [u8; 3],
+        similarity: u32,
+        smoothness: u32,
+        spill: u32,
+    },
     ColorCorrection {
         gamma: f32,
         contrast: f32,
@@ -81,9 +113,15 @@ pub enum VideoFilter {
         opacity: f32,
     },
     /// Scrolls the source, wrapping around, in pixels per second.
-    Scroll { speed_x: f32, speed_y: f32 },
+    Scroll {
+        speed_x: f32,
+        speed_y: f32,
+    },
     /// Applies a `.cube` 3D LUT.
-    Lut { path: PathBuf, amount: f32 },
+    Lut {
+        path: PathBuf,
+        amount: f32,
+    },
     /// Keeps the person, removes everything behind them (no green screen).
     /// `threshold` (0–1) is how sure the model must be, `softness` feathers
     /// the edge, `smoothing` steadies the mask over time, and `max_fps`
@@ -99,7 +137,11 @@ pub enum VideoFilter {
         max_fps: u32,
     },
     /// From a plugin DLL; `settings` is a JSON object.
-    Plugin { plugin: String, #[serde(default)] settings: String },
+    Plugin {
+        plugin: String,
+        #[serde(default)]
+        settings: String,
+    },
 }
 
 impl VideoFilter {
@@ -117,14 +159,7 @@ impl VideoFilter {
     pub fn defaults() -> Vec<VideoFilter> {
         vec![
             Self::ChromaKey { key_rgb: [0, 255, 0], similarity: 400, smoothness: 80, spill: 100 },
-            Self::ColorCorrection {
-                gamma: 0.0,
-                contrast: 0.0,
-                brightness: 0.0,
-                saturation: 0.0,
-                hue_shift: 0.0,
-                opacity: 1.0,
-            },
+            Self::ColorCorrection { gamma: 0.0, contrast: 0.0, brightness: 0.0, saturation: 0.0, hue_shift: 0.0, opacity: 1.0 },
             Self::Scroll { speed_x: 50.0, speed_y: 0.0 },
             Self::Lut { path: PathBuf::new(), amount: 1.0 },
             Self::BackgroundRemoval { threshold: bg_threshold(), softness: bg_softness(), smoothing: bg_smoothing(), max_fps: bg_fps() },

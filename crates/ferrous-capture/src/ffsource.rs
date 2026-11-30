@@ -26,12 +26,8 @@ pub enum Input<'a> {
 
 /// Whether a media input has an audio stream, via `ffmpeg -i` stream listing.
 fn media_has_audio(ffmpeg_path: &Path, input: &str) -> bool {
-    let out = ffmpeg::command(ffmpeg_path)
-        .args(["-hide_banner", "-nostdin", "-i", input])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output();
+    let out =
+        ffmpeg::command(ffmpeg_path).args(["-hide_banner", "-nostdin", "-i", input]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).output();
     match out {
         Ok(o) => String::from_utf8_lossy(&o.stderr).lines().any(|l| l.contains("Stream #") && l.contains("Audio:")),
         Err(_) => false,
@@ -115,15 +111,12 @@ impl FfmpegSource {
         let restart_on_exit = matches!(input, Input::Device { .. });
 
         let listener = if want_audio { Some(TcpListener::bind("127.0.0.1:0")?) } else { None };
-        let mut args: Vec<String> =
-            ["-hide_banner", "-loglevel", "info", "-nostdin"].iter().map(|s| s.to_string()).collect();
+        let mut args: Vec<String> = ["-hide_banner", "-loglevel", "info", "-nostdin"].iter().map(|s| s.to_string()).collect();
         args.extend(input_args(&input));
         args.extend(["-map", "0:v:0", "-f", "rawvideo", "-pix_fmt", "bgra", "pipe:1"].iter().map(|s| s.to_string()));
         if let Some(l) = &listener {
             let port = l.local_addr()?.port();
-            args.extend(
-                ["-map", "0:a:0", "-f", "f32le", "-ar", "48000", "-ac", "2"].iter().map(|s| s.to_string()),
-            );
+            args.extend(["-map", "0:a:0", "-f", "f32le", "-ar", "48000", "-ac", "2"].iter().map(|s| s.to_string()));
             args.push(format!("tcp://127.0.0.1:{port}"));
         }
         log::info!("source: ffmpeg {}", args.join(" "));
@@ -211,9 +204,7 @@ impl FfmpegSource {
                 let mut sock = loop {
                     match listener.accept() {
                         Ok((s, _)) => break s,
-                        Err(_) if Instant::now() < deadline && !stop.load(Ordering::Relaxed) => {
-                            thread::sleep(Duration::from_millis(20))
-                        }
+                        Err(_) if Instant::now() < deadline && !stop.load(Ordering::Relaxed) => thread::sleep(Duration::from_millis(20)),
                         Err(_) => return,
                     }
                 };
@@ -229,9 +220,7 @@ impl FfmpegSource {
                             pending.extend_from_slice(&bytes[..n]);
                             let whole = pending.len() / 8 * 8; // complete stereo frames
                             samples.clear();
-                            samples.extend(
-                                pending[..whole].chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
-                            );
+                            samples.extend(pending[..whole].chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])));
                             pending.drain(..whole);
                             sink(&samples);
                         }
@@ -284,10 +273,7 @@ pub fn list_audio_devices(ffmpeg_path: &Path) -> Vec<String> {
 fn list_devices(ffmpeg_path: &Path) -> (Vec<String>, Vec<String>) {
     #[cfg(windows)]
     {
-        let out = ffmpeg::command(ffmpeg_path)
-            .args(["-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"])
-            .stdin(Stdio::null())
-            .output();
+        let out = ffmpeg::command(ffmpeg_path).args(["-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"]).stdin(Stdio::null()).output();
         match out {
             Ok(o) => parse_dshow_devices(&String::from_utf8_lossy(&o.stderr)),
             Err(_) => (Vec::new(), Vec::new()),
@@ -297,12 +283,7 @@ fn list_devices(ffmpeg_path: &Path) -> (Vec<String>, Vec<String>) {
     {
         let _ = ffmpeg_path;
         let mut v: Vec<String> = std::fs::read_dir("/dev")
-            .map(|d| {
-                d.filter_map(|e| e.ok())
-                    .map(|e| e.path().display().to_string())
-                    .filter(|p| p.starts_with("/dev/video"))
-                    .collect()
-            })
+            .map(|d| d.filter_map(|e| e.ok()).map(|e| e.path().display().to_string()).filter(|p| p.starts_with("/dev/video")).collect())
             .unwrap_or_default();
         v.sort();
         (v, Vec::new())

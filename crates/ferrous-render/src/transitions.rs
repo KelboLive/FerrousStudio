@@ -298,7 +298,11 @@ pub fn wipe_value(wipe: &str, u: f32, v: f32, aspect: f32) -> f32 {
         "fan" => {
             // Sweeps out from 12 o'clock both ways.
             let a = ang;
-            if a <= 0.5 { a * 2.0 } else { (1.0 - a) * 2.0 }
+            if a <= 0.5 {
+                a * 2.0
+            } else {
+                (1.0 - a) * 2.0
+            }
         }
         "burst" => {
             // Eight rays opening.
@@ -310,7 +314,11 @@ pub fn wipe_value(wipe: &str, u: f32, v: f32, aspect: f32) -> f32 {
             let n = 8.0;
             let (ix, iy) = ((u * n * aspect) as i32, (v * n) as i32);
             let cell = ((u * n * aspect).fract() + (v * n).fract()) / 2.0;
-            if (ix + iy) % 2 == 0 { cell * 0.5 } else { 0.5 + cell * 0.5 }
+            if (ix + iy) % 2 == 0 {
+                cell * 0.5
+            } else {
+                0.5 + cell * 0.5
+            }
         }
         "zigzag-h" => {
             let tri = ((u * 10.0).fract() - 0.5).abs() * 2.0;
@@ -323,7 +331,9 @@ pub fn wipe_value(wipe: &str, u: f32, v: f32, aspect: f32) -> f32 {
         "sinus9" => (u * 0.85 + 0.15 * (0.5 + 0.5 * (v * 9.0 * TAU).sin())).clamp(0.0, 1.0),
         "cloud" => {
             let s = 4.0;
-            value_noise(u * s * aspect, v * s, 1) * 0.5 + value_noise(u * s * 2.0 * aspect, v * s * 2.0, 2) * 0.3 + value_noise(u * s * 4.0 * aspect, v * s * 4.0, 3) * 0.2
+            value_noise(u * s * aspect, v * s, 1) * 0.5
+                + value_noise(u * s * 2.0 * aspect, v * s * 2.0, 2) * 0.3
+                + value_noise(u * s * 4.0 * aspect, v * s * 4.0, 3) * 0.2
         }
         "dissolve" => value_noise(u * 400.0 * aspect, v * 400.0, 7),
         _ => u, // "linear-h" and unknown names

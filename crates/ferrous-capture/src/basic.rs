@@ -23,9 +23,7 @@ pub struct ImageSource(VideoFrame);
 
 impl ImageSource {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
-        let img = image::open(path)
-            .map_err(|e| anyhow::anyhow!("can't open image {}: {e}", path.display()))?
-            .to_rgba8();
+        let img = image::open(path).map_err(|e| anyhow::anyhow!("can't open image {}: {e}", path.display()))?.to_rgba8();
         let (w, h) = img.dimensions();
         let mut data = img.into_raw();
         for px in data.chunks_exact_mut(4) {
@@ -50,15 +48,8 @@ pub struct TestPatternSource {
     bars: Vec<u8>,
 }
 
-const BARS: [[u8; 4]; 7] = [
-    [192, 192, 192, 255],
-    [0, 192, 192, 255],
-    [192, 192, 0, 255],
-    [0, 192, 0, 255],
-    [192, 0, 192, 255],
-    [0, 0, 192, 255],
-    [192, 0, 0, 255],
-];
+const BARS: [[u8; 4]; 7] =
+    [[192, 192, 192, 255], [0, 192, 192, 255], [192, 192, 0, 255], [0, 192, 0, 255], [192, 0, 192, 255], [0, 0, 192, 255], [192, 0, 0, 255]];
 
 impl TestPatternSource {
     pub fn new(width: u32, height: u32) -> Self {

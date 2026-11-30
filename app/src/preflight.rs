@@ -107,7 +107,12 @@ pub fn run(i: &Inputs) -> Vec<Check> {
     }
     for it in &i.items {
         if let Some(n) = it.display.filter(|n| *n >= i.monitors.max(1)) {
-            out.push(problem(Error, format!("“{}” points at a monitor that isn't there", it.name), format!("It is set to display {}, but only {} found. Pick another display in its properties.", n + 1, i.monitors), Some(Fix::Source(it.id))));
+            out.push(problem(
+                Error,
+                format!("“{}” points at a monitor that isn't there", it.name),
+                format!("It is set to display {}, but only {} found. Pick another display in its properties.", n + 1, i.monitors),
+                Some(Fix::Source(it.id)),
+            ));
         } else if let Some(e) = &it.error {
             out.push(problem(Warn, format!("“{}” isn't working", it.name), friendly(e).map(|f| f.0).unwrap_or_else(|| e.clone()), Some(Fix::Source(it.id))));
         }
@@ -115,8 +120,18 @@ pub fn run(i: &Inputs) -> Vec<Check> {
 
     // ---- sound
     match (i.mic_muted, i.desktop_muted) {
-        (Some(true), Some(true)) => out.push(problem(Warn, "All your audio is muted", "Nobody will hear anything. Unmute the microphone or desktop audio in the Audio Mixer.", Some(Fix::Unmute("mic")))),
-        (Some(true), _) => out.push(problem(Warn, "Your microphone is muted", "Click the speaker in the Audio Mixer to unmute it, or ignore this if you want no voice.", Some(Fix::Unmute("mic")))),
+        (Some(true), Some(true)) => out.push(problem(
+            Warn,
+            "All your audio is muted",
+            "Nobody will hear anything. Unmute the microphone or desktop audio in the Audio Mixer.",
+            Some(Fix::Unmute("mic")),
+        )),
+        (Some(true), _) => out.push(problem(
+            Warn,
+            "Your microphone is muted",
+            "Click the speaker in the Audio Mixer to unmute it, or ignore this if you want no voice.",
+            Some(Fix::Unmute("mic")),
+        )),
         _ => {}
     }
 
@@ -128,24 +143,49 @@ pub fn run(i: &Inputs) -> Vec<Check> {
     };
     let tab = if i.kind == Kind::Stream { "stream" } else { "recording" };
     if !i.ffmpeg_found && !enc.encoder.starts_with("mf_") {
-        out.push(problem(Error, "FFmpeg wasn't found", "Ferrous Studio needs ffmpeg.exe to encode. Put it next to Ferrous Studio.exe, or point to it in Settings → Advanced.", Some(Fix::Settings("advanced"))));
+        out.push(problem(
+            Error,
+            "FFmpeg wasn't found",
+            "Ferrous Studio needs ffmpeg.exe to encode. Put it next to Ferrous Studio.exe, or point to it in Settings → Advanced.",
+            Some(Fix::Settings("advanced")),
+        ));
     } else if let Some(w) = &i.working_encoders {
         if !w.contains(&enc.encoder) {
-            out.push(problem(Error, "The chosen video encoder doesn't work on this PC", format!("“{}” failed its test (often a missing graphics driver or card). Pick another quality profile or Software (x264).", enc.encoder), Some(Fix::Settings(tab))));
+            out.push(problem(
+                Error,
+                "The chosen video encoder doesn't work on this PC",
+                format!("“{}” failed its test (often a missing graphics driver or card). Pick another quality profile or Software (x264).", enc.encoder),
+                Some(Fix::Settings(tab)),
+            ));
         }
     }
 
     match i.kind {
         Kind::Record => {
             if !i.folder_ok {
-                out.push(problem(Error, "Can't save to the recording folder", format!("Ferrous Studio can't write to {}. Choose another folder.", s.record.folder.display()), Some(Fix::Settings("recording"))));
+                out.push(problem(
+                    Error,
+                    "Can't save to the recording folder",
+                    format!("Ferrous Studio can't write to {}. Choose another folder.", s.record.folder.display()),
+                    Some(Fix::Settings("recording")),
+                ));
             } else if let Some(b) = i.free_bytes {
                 let gb = b as f64 / 1e9;
                 let rate = per_hour_gb(enc.bitrate_kbps, s.record.audio_bitrate_kbps).max(1.0);
                 if gb < 1.0 {
-                    out.push(problem(Error, "Your drive is almost full", format!("Only {gb:.1} GB is free where recordings are saved."), Some(Fix::Settings("recording"))));
+                    out.push(problem(
+                        Error,
+                        "Your drive is almost full",
+                        format!("Only {gb:.1} GB is free where recordings are saved."),
+                        Some(Fix::Settings("recording")),
+                    ));
                 } else if enc.rate_control != RateControl::Quality && gb < rate * 0.5 {
-                    out.push(problem(Warn, "Not much room left", format!("{gb:.0} GB free is under 30 minutes of recording at this quality (about {rate:.0} GB per hour)."), Some(Fix::Settings("recording"))));
+                    out.push(problem(
+                        Warn,
+                        "Not much room left",
+                        format!("{gb:.0} GB free is under 30 minutes of recording at this quality (about {rate:.0} GB per hour)."),
+                        Some(Fix::Settings("recording")),
+                    ));
                 }
             }
         }
@@ -153,21 +193,41 @@ pub fn run(i: &Inputs) -> Vec<Check> {
             let rtmp_key_missing = s.stream.key.trim().is_empty() && s.stream.server.starts_with("rtmp");
             let any_dest = s.destinations.iter().any(|d| d.enabled);
             if rtmp_key_missing && !any_dest {
-                out.push(problem(Error, "No stream key yet", "Copy your stream key from the streaming site's dashboard and paste it into Settings → Stream.", Some(Fix::Settings("stream"))));
+                out.push(problem(
+                    Error,
+                    "No stream key yet",
+                    "Copy your stream key from the streaming site's dashboard and paste it into Settings → Stream.",
+                    Some(Fix::Settings("stream")),
+                ));
             }
             if s.stream.server.trim().is_empty() && !any_dest {
                 out.push(problem(Error, "No server address", "Pick your streaming service in Settings → Stream.", Some(Fix::Settings("stream"))));
             }
             let twitch = s.stream.server.contains("twitch");
             if twitch && enc.bitrate_kbps > 8500 {
-                out.push(problem(Warn, "Bitrate is above Twitch's limit", format!("{} kbps is more than Twitch accepts reliably (about 8500). Lower it to avoid disconnects.", enc.bitrate_kbps), Some(Fix::Settings("stream"))));
+                out.push(problem(
+                    Warn,
+                    "Bitrate is above Twitch's limit",
+                    format!("{} kbps is more than Twitch accepts reliably (about 8500). Lower it to avoid disconnects.", enc.bitrate_kbps),
+                    Some(Fix::Settings("stream")),
+                ));
             }
             if twitch && enc.rate_control != RateControl::Cbr {
-                out.push(problem(Warn, "Twitch prefers a constant bitrate", "Set Rate control to CBR in the stream encoder for the smoothest stream.", Some(Fix::Settings("stream"))));
+                out.push(problem(
+                    Warn,
+                    "Twitch prefers a constant bitrate",
+                    "Set Rate control to CBR in the stream encoder for the smoothest stream.",
+                    Some(Fix::Settings("stream")),
+                ));
             }
             let need = enc.bitrate_kbps + s.stream.audio_bitrate_kbps;
             if need > 12_000 {
-                out.push(problem(Warn, "That needs a fast upload", format!("About {:.0} Mbps of upload speed, with some spare. Check your connection or lower the bitrate.", need as f32 * 1.3 / 1000.0), Some(Fix::Settings("stream"))));
+                out.push(problem(
+                    Warn,
+                    "That needs a fast upload",
+                    format!("About {:.0} Mbps of upload speed, with some spare. Check your connection or lower the bitrate.", need as f32 * 1.3 / 1000.0),
+                    Some(Fix::Settings("stream")),
+                ));
             }
         }
     }
@@ -229,12 +289,26 @@ pub fn friendly(raw: &str) -> Option<(String, Option<Fix>)> {
     let has = |words: &[&str]| words.iter().any(|w| l.contains(w));
     let r = if has(&["server returned 4", "unauthorized", "forbidden", "invalid stream key", "authentication failed", "stream key"]) {
         ("The streaming service turned down your stream key. Copy it again from your dashboard into Settings → Stream.", Some(Fix::Settings("stream")))
-    } else if has(&["connection refused", "timed out", "could not resolve", "name or service not known", "network is unreachable", "no route to host", "failed to connect", "getaddrinfo"]) {
+    } else if has(&[
+        "connection refused",
+        "timed out",
+        "could not resolve",
+        "name or service not known",
+        "network is unreachable",
+        "no route to host",
+        "failed to connect",
+        "getaddrinfo",
+    ]) {
         ("Couldn't reach the streaming server. Check your internet connection and the server address in Settings → Stream.", Some(Fix::Settings("stream")))
-    } else if l.contains("ffmpeg") && has(&["not found", "no such file", "cannot find", "program not found", "failed to start", "couldn't start", "could not start"]) {
+    } else if l.contains("ffmpeg")
+        && has(&["not found", "no such file", "cannot find", "program not found", "failed to start", "couldn't start", "could not start"])
+    {
         ("FFmpeg wasn't found. Put ffmpeg.exe next to Ferrous Studio.exe, or point to it in Settings → Advanced.", Some(Fix::Settings("advanced")))
     } else if has(&["nvenc", "openencodesession", "no capable devices", "cuda", "amf", "qsv", "mfx"]) {
-        ("Your graphics card's video encoder isn't available. Choose a different quality profile or Software (x264) in Settings → Recording.", Some(Fix::Settings("recording")))
+        (
+            "Your graphics card's video encoder isn't available. Choose a different quality profile or Software (x264) in Settings → Recording.",
+            Some(Fix::Settings("recording")),
+        )
     } else if has(&["permission denied", "access is denied", "read-only file system"]) {
         ("Ferrous Studio isn't allowed to save there. Choose another recording folder.", Some(Fix::Settings("recording")))
     } else if has(&["no space left", "disk full", "not enough space"]) {

@@ -96,12 +96,7 @@ pub struct RemoteServer {
 impl RemoteServer {
     /// Listens on `0.0.0.0:port` (port 0 picks a free one). `wake` is called
     /// whenever a request is queued, so a sleeping UI can process it.
-    pub fn start(
-        port: u16,
-        password: Option<String>,
-        calls: Sender<RemoteCall>,
-        wake: Arc<dyn Fn() + Send + Sync>,
-    ) -> anyhow::Result<Self> {
+    pub fn start(port: u16, password: Option<String>, calls: Sender<RemoteCall>, wake: Arc<dyn Fn() + Send + Sync>) -> anyhow::Result<Self> {
         let listener = TcpListener::bind(("0.0.0.0", port))?;
         let port = listener.local_addr()?.port();
         listener.set_nonblocking(true)?;
@@ -399,11 +394,15 @@ mod tests {
         ws.send(Message::text(json!({ "op": 6, "d": { "requestType": "Nope", "requestId": "b" } }).to_string())).unwrap();
         assert_eq!(read_json(&mut ws)["d"]["requestStatus"]["code"], 204);
 
-        ws.send(Message::text(json!({ "op": 8, "d": { "requestId": "batch", "requests": [
+        ws.send(Message::text(
+            json!({ "op": 8, "d": { "requestId": "batch", "requests": [
             { "requestType": "SetCurrentProgramScene", "requestData": { "sceneName": "BRB" } },
             { "requestType": "Sleep", "requestData": { "sleepMillis": 10 } },
             { "requestType": "SetCurrentProgramScene", "requestData": {} }
-        ] } }).to_string())).unwrap();
+        ] } })
+            .to_string(),
+        ))
+        .unwrap();
         let b = read_json(&mut ws);
         assert_eq!(b["op"], 9);
         let res = b["d"]["results"].as_array().unwrap();
@@ -446,10 +445,7 @@ mod tests {
         let mut ws = connect(server.port());
         let _hello = read_json(&mut ws);
         ws.send(Message::text(json!({ "op": 3, "d": {} }).to_string())).unwrap();
-        ws.send(Message::text(
-            json!({ "op": 6, "d": { "requestType": "GetCurrentProgramScene", "requestId": "x" } }).to_string(),
-        ))
-        .unwrap();
+        ws.send(Message::text(json!({ "op": 6, "d": { "requestType": "GetCurrentProgramScene", "requestId": "x" } }).to_string())).unwrap();
         loop {
             match ws.read() {
                 Ok(Message::Close(_)) | Err(_) => break, // refused: good

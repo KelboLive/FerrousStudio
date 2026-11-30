@@ -186,23 +186,45 @@ mod tests {
     #[test]
     fn streaming_fits_upload() {
         let w = enc(&["libx264", "h264_nvenc"]);
-        let fast = recommend(&Inputs { goal: Goal::Streaming, working: &w, display: (2560, 1440), prefer_fps: 60, upload_kbps: Some(20_000), platform_max_kbps: 8000 });
+        let fast = recommend(&Inputs {
+            goal: Goal::Streaming,
+            working: &w,
+            display: (2560, 1440),
+            prefer_fps: 60,
+            upload_kbps: Some(20_000),
+            platform_max_kbps: 8000,
+        });
         // 1440p60 needs more than the 8 Mbps platform cap, so it scales to 1080p60.
         assert_eq!((fast.output, fast.fps), ((1920, 1080), 60));
         assert!(fast.encoder.bitrate_kbps <= 8000);
 
-        let slow = recommend(&Inputs { goal: Goal::Streaming, working: &w, display: (1920, 1080), prefer_fps: 60, upload_kbps: Some(4000), platform_max_kbps: 8000 });
+        let slow =
+            recommend(&Inputs { goal: Goal::Streaming, working: &w, display: (1920, 1080), prefer_fps: 60, upload_kbps: Some(4000), platform_max_kbps: 8000 });
         assert!(slow.output.1 <= 720, "{:?}", slow.output);
         assert!(slow.encoder.bitrate_kbps <= 3000);
         assert_eq!(slow.encoder.rate_control, RateControl::Cbr);
 
-        let cpu = recommend(&Inputs { goal: Goal::Streaming, working: &enc(&["libx264"]), display: (3840, 2160), prefer_fps: 60, upload_kbps: Some(50_000), platform_max_kbps: 8000 });
+        let cpu = recommend(&Inputs {
+            goal: Goal::Streaming,
+            working: &enc(&["libx264"]),
+            display: (3840, 2160),
+            prefer_fps: 60,
+            upload_kbps: Some(50_000),
+            platform_max_kbps: 8000,
+        });
         assert!(cpu.output.1 <= 1080, "software stays ≤1080p live: {:?}", cpu.output);
     }
 
     #[test]
     fn recording_uses_quality_mode_at_native() {
-        let r = recommend(&Inputs { goal: Goal::Recording, working: &enc(&["hevc_nvenc"]), display: (2560, 1440), prefer_fps: 60, upload_kbps: None, platform_max_kbps: 0 });
+        let r = recommend(&Inputs {
+            goal: Goal::Recording,
+            working: &enc(&["hevc_nvenc"]),
+            display: (2560, 1440),
+            prefer_fps: 60,
+            upload_kbps: None,
+            platform_max_kbps: 0,
+        });
         assert_eq!(r.output, (2560, 1440));
         assert_eq!(r.encoder.rate_control, RateControl::Quality);
         assert_eq!(r.fps, 60);

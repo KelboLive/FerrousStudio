@@ -142,9 +142,8 @@ impl Module {
                 }
                 lib
             };
-            let get = lib
-                .get::<unsafe extern "system" fn() -> *mut IPluginFactory>(b"GetPluginFactory\0")
-                .context("not a VST3 plugin (no GetPluginFactory)")?;
+            let get =
+                lib.get::<unsafe extern "system" fn() -> *mut IPluginFactory>(b"GetPluginFactory\0").context("not a VST3 plugin (no GetPluginFactory)")?;
             let factory = ComPtr::from_raw(get()).ok_or_else(|| anyhow!("GetPluginFactory returned null"))?;
             Ok(Arc::new(Module { factory_ptr: Some(factory), lib: Some(lib), path: bundle.to_path_buf() }))
         }
@@ -342,7 +341,10 @@ impl IAttributeListTrait for AttrList {
         kResultOk
     }
     unsafe fn getInt(&self, id: IAttributeList_::AttrID, value: *mut int64) -> tresult {
-        match key(id).and_then(|k| match self.0.lock().get(&k) { Some(Attr::Int(v)) => Some(*v), _ => None }) {
+        match key(id).and_then(|k| match self.0.lock().get(&k) {
+            Some(Attr::Int(v)) => Some(*v),
+            _ => None,
+        }) {
             Some(v) => {
                 *value = v;
                 kResultOk
@@ -356,7 +358,10 @@ impl IAttributeListTrait for AttrList {
         kResultOk
     }
     unsafe fn getFloat(&self, id: IAttributeList_::AttrID, value: *mut f64) -> tresult {
-        match key(id).and_then(|k| match self.0.lock().get(&k) { Some(Attr::Float(v)) => Some(*v), _ => None }) {
+        match key(id).and_then(|k| match self.0.lock().get(&k) {
+            Some(Attr::Float(v)) => Some(*v),
+            _ => None,
+        }) {
             Some(v) => {
                 *value = v;
                 kResultOk
@@ -885,7 +890,11 @@ impl Plugin {
                     .map(|b| {
                         let mut a: SpeakerArrangement = 0;
                         unsafe { self.processor.getBusArrangement(dir, b, &mut a) };
-                        if b == 0 { first } else { channel_count(a) }
+                        if b == 0 {
+                            first
+                        } else {
+                            channel_count(a)
+                        }
                     })
                     .collect()
             };

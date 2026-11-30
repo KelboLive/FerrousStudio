@@ -1,0 +1,4 @@
+max_width = 160
+use_small_heuristics = "Max"
+reorder_modules = false
+reorder_imports = false

@@ -141,7 +141,9 @@ pub fn step(ctx: &egui::Context, level: u8, storm: bool) {
         s.docks.retain(|_, d| d.seen);
         let rects: Vec<Rect> = s.docks.values().map(|d| d.rect).collect();
         for d in s.docks.values_mut() {
-            d.exposed = !rects.iter().any(|o| o.bottom() <= d.rect.top() + 6.0 && o.bottom() > d.rect.top() - 60.0 && o.right() > d.rect.left() + 20.0 && o.left() < d.rect.right() - 20.0);
+            d.exposed = !rects.iter().any(|o| {
+                o.bottom() <= d.rect.top() + 6.0 && o.bottom() > d.rect.top() - 60.0 && o.right() > d.rect.left() + 20.0 && o.left() < d.rect.right() - 20.0
+            });
         }
 
         // Rain appears in the air just above each exposed dock.
@@ -335,7 +337,11 @@ pub fn paint(ctx: &egui::Context, tint: Color32) {
                     // A falling drop is rounder at the bottom with a short tail above it.
                     let c = Pos2::new(f.x, f.y);
                     let tail = (f.vy * 0.012).min(12.0);
-                    p.add(Shape::convex_polygon(vec![c + vec2(-r * 0.55, 0.0), c + vec2(r * 0.55, 0.0), c + vec2(0.0, -tail - r)], alpha(tint, 0.2), Stroke::NONE));
+                    p.add(Shape::convex_polygon(
+                        vec![c + vec2(-r * 0.55, 0.0), c + vec2(r * 0.55, 0.0), c + vec2(0.0, -tail - r)],
+                        alpha(tint, 0.2),
+                        Stroke::NONE,
+                    ));
                     glass_drop(&p, c, r, r * 1.08, tint, 1.0);
                 }
             }
@@ -345,7 +351,10 @@ pub fn paint(ctx: &egui::Context, tint: Color32) {
             // The film along the top edge, a bright hairline with a soft glow.
             if d.wet > 0.02 {
                 let a = (d.wet * 0.7).min(0.7);
-                p.line_segment([Pos2::new(r.left() + 6.0, r.top() + 0.5), Pos2::new(r.right() - 6.0, r.top() + 0.5)], Stroke::new(1.0, alpha(Color32::WHITE, a * 0.55)));
+                p.line_segment(
+                    [Pos2::new(r.left() + 6.0, r.top() + 0.5), Pos2::new(r.right() - 6.0, r.top() + 0.5)],
+                    Stroke::new(1.0, alpha(Color32::WHITE, a * 0.55)),
+                );
                 p.line_segment([Pos2::new(r.left() + 6.0, r.top() + 1.5), Pos2::new(r.right() - 6.0, r.top() + 1.5)], Stroke::new(1.0, alpha(tint, a * 0.35)));
             }
             for b in &d.beads {
@@ -359,7 +368,16 @@ pub fn paint(ctx: &egui::Context, tint: Color32) {
                     let rad = 1.2 + 1.3 * (m / 2.4).min(1.0).sqrt();
                     let len = 3.0 + (m / 2.4).min(1.0) * 7.0;
                     let c = Pos2::new(x, r.top() + 3.0 + len);
-                    p.add(Shape::convex_polygon(vec![Pos2::new(x - rad * 0.5, r.top() + 1.0), Pos2::new(x + rad * 0.5, r.top() + 1.0), c + vec2(rad * 0.9, 0.0), c + vec2(-rad * 0.9, 0.0)], alpha(tint, 0.2), Stroke::NONE));
+                    p.add(Shape::convex_polygon(
+                        vec![
+                            Pos2::new(x - rad * 0.5, r.top() + 1.0),
+                            Pos2::new(x + rad * 0.5, r.top() + 1.0),
+                            c + vec2(rad * 0.9, 0.0),
+                            c + vec2(-rad * 0.9, 0.0),
+                        ],
+                        alpha(tint, 0.2),
+                        Stroke::NONE,
+                    ));
                     glass_drop(&p, c, rad, rad * 1.1, tint, 1.0);
                 }
             }

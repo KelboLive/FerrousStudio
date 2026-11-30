@@ -57,8 +57,6 @@ struct obs_audio_info {
     speakers: u32,
 }
 
-
-
 #[repr(C)]
 struct audio_data {
     data: [*mut u8; MAX_AV_PLANES],
@@ -179,7 +177,11 @@ api! {
 }
 
 fn s(p: *const c_char) -> String {
-    if p.is_null() { String::new() } else { unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned() }
+    if p.is_null() {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+    }
 }
 
 fn c(s: &str) -> CString {
@@ -319,13 +321,29 @@ impl Host {
             let bin = obs_dir.join("bin").join("64bit");
             // obs.dll's dependencies live next to it.
             std::env::set_current_dir(&bin).ok();
-            (bin.join("obs.dll"), "libobs-d3d11", obs_dir.join("obs-plugins").join("64bit"), obs_dir.join("data").join("obs-plugins").join("%module%"), obs_dir.join("data").join("libobs"))
+            (
+                bin.join("obs.dll"),
+                "libobs-d3d11",
+                obs_dir.join("obs-plugins").join("64bit"),
+                obs_dir.join("data").join("obs-plugins").join("%module%"),
+                obs_dir.join("data").join("libobs"),
+            )
         };
         #[cfg(not(windows))]
         let (lib_path, graphics, modules, data, libobs_data) = {
-            let lib = ["lib/x86_64-linux-gnu/libobs.so.0", "lib/libobs.so.0", "lib64/libobs.so.0"].iter().map(|p| obs_dir.join(p)).find(|p| p.exists()).unwrap_or_else(|| "libobs.so.0".into());
+            let lib = ["lib/x86_64-linux-gnu/libobs.so.0", "lib/libobs.so.0", "lib64/libobs.so.0"]
+                .iter()
+                .map(|p| obs_dir.join(p))
+                .find(|p| p.exists())
+                .unwrap_or_else(|| "libobs.so.0".into());
             let libdir = lib.parent().map(Path::to_path_buf).unwrap_or_default();
-            (lib, "libobs-opengl", libdir.join("obs-plugins"), obs_dir.join("share").join("obs").join("obs-plugins").join("%module%"), obs_dir.join("share").join("obs").join("libobs"))
+            (
+                lib,
+                "libobs-opengl",
+                libdir.join("obs-plugins"),
+                obs_dir.join("share").join("obs").join("obs-plugins").join("%module%"),
+                obs_dir.join("share").join("obs").join("libobs"),
+            )
         };
         let lib = Library::new(&lib_path).with_context(|| format!("loading {}", lib_path.display()))?;
         #[cfg(not(windows))]
@@ -370,9 +388,8 @@ impl Host {
     /// remembered and skipped.
     unsafe fn load_modules(&mut self, dir: &Path, data_tmpl: &Path, probe_only: Option<&Path>) -> anyhow::Result<()> {
         let ext = if cfg!(windows) { "dll" } else { "so" };
-        let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
-            .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == ext)).collect())
-            .unwrap_or_default();
+        let mut files: Vec<PathBuf> =
+            std::fs::read_dir(dir).map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == ext)).collect()).unwrap_or_default();
         files.sort();
         if let Some(only) = probe_only {
             files = vec![only.to_path_buf()];
@@ -384,7 +401,12 @@ impl Host {
         let mut changed = false;
         for f in files {
             let key = f.to_string_lossy().into_owned();
-            let mtime = std::fs::metadata(&f).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+            let mtime = std::fs::metadata(&f)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
             if probe_only.is_none() {
                 let ok = match cache.get(&key) {
                     Some((t, ok)) if *t == mtime => *ok,
@@ -459,7 +481,12 @@ impl Host {
                 continue;
             }
             let name = s((self.api.obs_source_get_display_name)(id));
-            v.push(TypeInfo { id: s(id), name: if name.is_empty() { s(id) } else { name }, video: flags & OBS_SOURCE_VIDEO != 0, audio: flags & OBS_SOURCE_AUDIO != 0 });
+            v.push(TypeInfo {
+                id: s(id),
+                name: if name.is_empty() { s(id) } else { name },
+                video: flags & OBS_SOURCE_VIDEO != 0,
+                audio: flags & OBS_SOURCE_AUDIO != 0,
+            });
         }
         v
     }
@@ -538,8 +565,18 @@ impl Host {
         while !p.is_null() {
             let kind = match (a.obs_property_get_type)(p) {
                 1 => PropertyKind::Bool,
-                2 => PropertyKind::Int { min: (a.obs_property_int_min)(p) as i64, max: (a.obs_property_int_max)(p) as i64, step: (a.obs_property_int_step)(p).max(1) as i64, suffix: s((a.obs_property_int_suffix)(p)) },
-                3 => PropertyKind::Float { min: (a.obs_property_float_min)(p), max: (a.obs_property_float_max)(p), step: (a.obs_property_float_step)(p), suffix: s((a.obs_property_float_suffix)(p)) },
+                2 => PropertyKind::Int {
+                    min: (a.obs_property_int_min)(p) as i64,
+                    max: (a.obs_property_int_max)(p) as i64,
+                    step: (a.obs_property_int_step)(p).max(1) as i64,
+                    suffix: s((a.obs_property_int_suffix)(p)),
+                },
+                3 => PropertyKind::Float {
+                    min: (a.obs_property_float_min)(p),
+                    max: (a.obs_property_float_max)(p),
+                    step: (a.obs_property_float_step)(p),
+                    suffix: s((a.obs_property_float_suffix)(p)),
+                },
                 4 => {
                     let t = (a.obs_property_text_type)(p);
                     PropertyKind::Text { password: t == 1, multiline: t == 2, info: t == 3 }
@@ -573,7 +610,13 @@ impl Host {
                 }
                 t => PropertyKind::Other { obs_type: t },
             };
-            out.push(Property { name: s((a.obs_property_name)(p)), description: s((a.obs_property_description)(p)), visible: (a.obs_property_visible)(p), enabled: (a.obs_property_enabled)(p), kind });
+            out.push(Property {
+                name: s((a.obs_property_name)(p)),
+                description: s((a.obs_property_description)(p)),
+                visible: (a.obs_property_visible)(p),
+                enabled: (a.obs_property_enabled)(p),
+                kind,
+            });
             if !(a.obs_property_next)(&mut p) {
                 break;
             }
@@ -605,7 +648,11 @@ impl Host {
             }
         }
         (self.api.obs_properties_destroy)(props);
-        if found { Ok(()) } else { Err(anyhow!("no button {name}")) }
+        if found {
+            Ok(())
+        } else {
+            Err(anyhow!("no button {name}"))
+        }
     }
 
     unsafe fn shutdown(self) {
@@ -657,7 +704,9 @@ fn probe(exe: &Path, module: &Path) -> bool {
     if let Some(d) = std::env::args().skip_while(|a| a != "--obs-dir").nth(1) {
         cmd.arg("--obs-dir").arg(d);
     }
-    let Ok(mut child) = cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn() else { return false };
+    let Ok(mut child) = cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn() else {
+        return false;
+    };
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut out = child.stdout.take();
     let reader = std::thread::spawn(move || {
