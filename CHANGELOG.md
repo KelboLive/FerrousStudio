@@ -3,6 +3,13 @@
 Newest first. Each entry lists what changed for users; the detail and test evidence live in
 [`docs/PROGRESS.md`](docs/PROGRESS.md).
 
+## Unreleased
+
+### Build and release
+- `tools/release.py` now rewrites the winget installer manifest's own `PackageVersion` too; a copy
+  of the previous version's directory used to keep the old number until validation caught it.
+  Unit tests for the manifest rewriting run in CI.
+
 ## v1.0.3
 
 ### Security

@@ -67,7 +67,7 @@ Everything else in the build — Rust, FFmpeg, every GitHub Action — is pinned
 
 | Job | Purpose |
 |---|---|
-| `checks` | actionlint, a Markdown link check, `cargo fmt --check`, clippy `-D warnings`, `cargo deny check` (advisories, licences, sources) and `cargo doc` with `RUSTDOCFLAGS=-D warnings` |
+| `checks` | actionlint, a Markdown link check, the release-helper unit tests, `cargo fmt --check`, clippy `-D warnings`, `cargo deny check` (advisories, licences, sources) and `cargo doc` with `RUSTDOCFLAGS=-D warnings` |
 | `test` | `cargo nextest run --workspace --no-fail-fast` (debug, one process per test) and doctests |
 | `build` | release binaries, portable zip, Inno Setup installer, `SHA256SUMS`, provenance attestation |
 | `release` | tag only: downloads the artifact and publishes the GitHub release |

@@ -101,6 +101,22 @@ def prepare(version):
     print("next: update the release notes' wording, then commit, then tag")
 
 
+def installer_manifest_text(text, version, url, digest):
+    """Rewrite the copied installer manifest for `version` (pure, so it can be tested)."""
+    text = re.sub(r"InstallerSha256: [0-9a-fA-F]{64}", f"InstallerSha256: {digest}", text)
+    text = re.sub(r"InstallerUrl: .*", f"InstallerUrl: {url}", text)
+    text = re.sub(r"PackageVersion: \d+\.\d+\.\d+", f"PackageVersion: {version}", text)
+    text = re.sub(r"releases/tag/v\d+\.\d+\.\d+", f"releases/tag/v{version}", text)
+    return text
+
+
+def default_locale_manifest_text(text, version):
+    """Rewrite the version and release-notes link in the default-locale manifest."""
+    text = re.sub(r"PackageVersion: \d+\.\d+\.\d+", f"PackageVersion: {version}", text)
+    text = re.sub(r"releases/tag/v\d+\.\d+\.\d+", f"releases/tag/v{version}", text)
+    return text
+
+
 def winget(version):
     check_version(version)
     target = path(PACKAGE_PATH, version)
@@ -122,19 +138,12 @@ def winget(version):
         sys.exit(f"SHA256SUMS has no FerrousStudio-{version}-Setup.exe")
     digest = line.split()[0].lower()
 
-    installer = re.sub(r"InstallerSha256: [0-9a-fA-F]{64}", f"InstallerSha256: {digest}", installer)
-    installer = re.sub(r"InstallerUrl: .*", f"InstallerUrl: {url}", installer)
-    # The copied manifest still carries the previous version in its header.
-    installer = re.sub(r"PackageVersion: \d+\.\d+\.\d+", f"PackageVersion: {version}", installer)
-    installer = re.sub(r"releases/tag/v\d+\.\d+\.\d+", f"releases/tag/v{version}", installer)
+    installer = installer_manifest_text(installer, version, url, digest)
     write(os.path.join(PACKAGE_PATH, version, "KelboLive.FerrousStudio.installer.yaml"), installer)
 
     for name in ("KelboLive.FerrousStudio.yaml", "KelboLive.FerrousStudio.locale.en-US.yaml"):
         rel = os.path.join(PACKAGE_PATH, version, name)
-        text = read(rel)
-        text = re.sub(r"PackageVersion: \d+\.\d+\.\d+", f"PackageVersion: {version}", text)
-        text = re.sub(r"releases/tag/v\d+\.\d+\.\d+", f"releases/tag/v{version}", text)
-        write(rel, text)
+        write(rel, default_locale_manifest_text(read(rel), version))
 
     print(f"winget manifests updated for {version} ({digest})")
     print(f"validate: winget validate --manifest {os.path.relpath(target, ROOT)}")
