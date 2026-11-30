@@ -31,6 +31,7 @@ cargo deny check
 cargo nextest run --workspace --profile ci --locked
 cargo test --workspace --doc --locked
 $env:RUSTDOCFLAGS='-D warnings'; cargo doc --workspace --no-deps --locked; Remove-Item Env:RUSTDOCFLAGS
+python tools/check_links.py
 ```
 
 `cargo deny` reads `deny.toml` (licences, advisories, sources). If a new dependency needs a licence
