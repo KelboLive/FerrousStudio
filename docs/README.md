@@ -14,5 +14,6 @@ install or build it. The documents here go deeper.
 | [FFMPEG_SOURCE.md](FFMPEG_SOURCE.md) | The pinned FFmpeg build that ships with each release, and its exact source. |
 | [PROGRESS.md](PROGRESS.md) | The detailed work log: what was built, how it was verified and what was deferred. |
 | [RELEASE_NOTES.md](RELEASE_NOTES.md) | The notes for the latest release, and the starting point for the next one. |
+| [PRIVACY.md](../PRIVACY.md) | The few network connections the application makes, and where your files live. |
 
 Also: [CONTRIBUTING.md](../CONTRIBUTING.md), [SECURITY.md](../SECURITY.md) and [LICENSE](../LICENSE).
