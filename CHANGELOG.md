@@ -12,8 +12,9 @@ Newest first. Each entry lists what changed for users; the detail and test evide
 ### Build and release
 - CI pins Rust, FFmpeg and every GitHub Action; FFmpeg is cached and checksum-verified, and each
   release publishes `SHA256SUMS` and build provenance.
-- The pipeline runs `cargo fmt --check`, `clippy -D warnings`, `cargo deny` and nextest (one
-  process per test); the workspace is formatted with rustfmt.
+- The pipeline runs `actionlint`, a Markdown link check, `cargo fmt --check`, `clippy -D warnings`,
+  `cargo deny`, `cargo doc -D warnings` and nextest (one process per test); the workspace is
+  formatted with rustfmt.
 
 ## v1.0.0 - Ferrous Studio
 
