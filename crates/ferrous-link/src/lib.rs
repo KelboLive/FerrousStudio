@@ -15,6 +15,9 @@ pub mod codec;
 pub mod discovery;
 mod pake;
 pub mod protocol;
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzz;
 pub mod receiver;
 pub mod sender;
 pub mod ts;
