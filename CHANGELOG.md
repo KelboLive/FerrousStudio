@@ -3,7 +3,7 @@
 Newest first. Each entry lists what changed for users; the detail and test evidence live in
 [`docs/PROGRESS.md`](docs/PROGRESS.md).
 
-## Unreleased
+## v1.0.3
 
 ### Security
 - **Ferrous Link**: a receiver with a pairing PIN now refuses an unencrypted sender; handshake
