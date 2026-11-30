@@ -1,4 +1,4 @@
-# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.12.0.schema.json
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.28.0.schema.json
 PackageIdentifier: KelboLive.FerrousStudio
 PackageVersion: 1.0.1
 Platform:
@@ -21,4 +21,4 @@ Installers:
     InstallerUrl: https://github.com/KelboLive/FerrousStudio/releases/download/v1.0.1/FerrousStudio-1.0.1-Setup.exe
     InstallerSha256: 03e79690f8e469329c92689a6163743264cbc1c86e034c851b0e46d47e2874da
 ManifestType: installer
-ManifestVersion: 1.12.0
+ManifestVersion: 1.28.0
