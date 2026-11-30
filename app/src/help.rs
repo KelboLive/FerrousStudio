@@ -89,10 +89,21 @@ pub const FAQ: &[(&str, &str)] = &[
     ("How do I report a bug?", "Open Help → Save diagnostics… and attach the zip to an issue at github.com/KelboLive/FerrousStudio/issues. It has the log, your adapters and encoders, and your settings with passwords, stream keys and PINs removed."),
 ];
 
-pub fn troubleshooting(ctx: &egui::Context, open: &mut bool, filter: &mut String) {
+pub fn troubleshooting(ctx: &egui::Context, open: &mut bool, filter: &mut String) -> bool {
     let mut is_open = *open;
+    let mut save = false;
     egui::Window::new("Troubleshooting").open(&mut is_open).default_size([560.0, 460.0]).show(ctx, |ui| {
-        ui.add(egui::TextEdit::singleline(filter).hint_text("🔍 Describe the problem…").desired_width(f32::INFINITY));
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - 150.0).max(180.0);
+            ui.add(egui::TextEdit::singleline(filter).hint_text("🔍 Describe the problem…").desired_width(width));
+            if ui
+                .button("Save diagnostics…")
+                .on_hover_text("A zip with the log, settings (passwords and keys removed), monitors and encoder list, to attach to a bug report.")
+                .clicked()
+            {
+                save = true;
+            }
+        });
         ui.add_space(4.0);
         let words: Vec<String> = filter.split_whitespace().map(str::to_lowercase).collect();
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -113,6 +124,7 @@ pub fn troubleshooting(ctx: &egui::Context, open: &mut bool, filter: &mut String
         });
     });
     *open = is_open;
+    save
 }
 
 #[cfg(test)]

@@ -140,7 +140,9 @@ impl FerrousApp {
             }
         }
         self.preflight_window(ctx);
-        crate::help::troubleshooting(ctx, &mut self.troubleshooting, &mut self.troubleshooting_filter);
+        if crate::help::troubleshooting(ctx, &mut self.troubleshooting, &mut self.troubleshooting_filter) {
+            self.save_diagnostics();
+        }
 
         let first_run_over = self.settings.ui.setup_done || self.setup_dismissed;
         if !self.settings.ui.tour_done && first_run_over && self.setup.is_none() && self.wizard.is_none() {
