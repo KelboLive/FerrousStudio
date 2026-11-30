@@ -44,9 +44,10 @@ Newest first. Each entry lists what changed for users; the detail and test evide
   remain in the right-click menu.
 
 ### Accessibility
-- **Keyboard focus is visible**: every focused control, including the hand-painted Record/Stream
-  buttons, source rows, Add Source tiles, theme cards and mixer faders, draws the accent focus ring
-  (thicker in high-contrast mode). Tab and Shift+Tab move through them.
+- **Keyboard focus is visible**: focused buttons, checkboxes and drop-downs get an accent ring from
+  the theme's active style (thicker in high-contrast mode), and the hand-painted Record/Stream
+  buttons, source rows, Add Source tiles, theme cards and mixer faders draw the same ring
+  themselves. Tab and Shift+Tab move through them.
 - **Source rows** open Properties with Enter, toggle visibility with Space, and move with the arrow
   keys; a focused mixer fader changes by 0.5 dB per arrow press (Home returns to 0 dB).
 - Screen readers get a name, role and selected state for source rows, Add Source tiles, theme
