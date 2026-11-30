@@ -3,7 +3,7 @@
 Newest first. Each entry lists what changed for users; the detail and test evidence live in
 [`docs/PROGRESS.md`](docs/PROGRESS.md).
 
-## Unreleased
+## v1.0.1
 
 ### Fixed
 - **Free disk space in the Performance Monitor**: on Windows the watched path resolved to a
@@ -18,6 +18,8 @@ Newest first. Each entry lists what changed for users; the detail and test evide
 - The pipeline runs `actionlint`, a Markdown link check, `cargo fmt --check`, `clippy -D warnings`,
   `cargo deny`, `cargo doc -D warnings` and nextest (one process per test); the workspace is
   formatted with rustfmt.
+- The dependency set is current (sysinfo 0.40, sha2 0.11, base64 0.23, wry 0.58, parking_lot 0.13,
+  …); `windows-core` stays on 0.62 to match the `windows` crate.
 
 ## v1.0.0 - Ferrous Studio
 

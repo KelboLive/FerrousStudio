@@ -6,7 +6,7 @@
 
 ![Ferrous Studio](docs/screenshot.png)
 
-**[Download Ferrous Studio 1.0 for Windows](https://github.com/KelboLive/FerrousStudio/releases/latest)**: one installer with everything included (FFmpeg, virtual camera, OBS plugin host).
+**[Download Ferrous Studio 1.0.1 for Windows](https://github.com/KelboLive/FerrousStudio/releases/latest)**: one installer with everything included (FFmpeg, virtual camera, OBS plugin host).
 
 **A lean, fast recording and streaming studio for Windows, written in Rust: a modern successor to OBS Studio.**
 
