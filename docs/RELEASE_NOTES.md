@@ -13,7 +13,7 @@ Upgrading from 1.0.1: install over it; settings, profiles, scenes and plugins ar
 ## New
 
 - **Update check.** Ferrous Studio asks GitHub for the latest release shortly after it starts and
-  shows a small notice with a **Get 1.0.x** button when a newer version exists. Nothing about you
+  shows a small notice with a button that opens the new release when one exists. Nothing about you
   or this PC is sent. Turn it off with **Settings → General → Check for updates at startup**;
   **Help → Check for updates…** runs it on demand.
 
