@@ -52,6 +52,8 @@ Newest first. Each entry lists what changed for users; the detail and test evide
   keys; a focused mixer fader changes by 0.5 dB per arrow press (Home returns to 0 dB).
 - Screen readers get a name, role and selected state for source rows, Add Source tiles, theme
   cards and faders through AccessKit.
+- **Settings** focuses its search box when it opens, Enter jumps to the first match, and Esc closes
+  without applying (the footer says so).
 
 ### Build and release
 - The Link end-to-end tests run one at a time in CI; the suite went from about 11 minutes (one test

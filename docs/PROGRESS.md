@@ -1430,6 +1430,9 @@ information as native ones:
 The top-bar Simple/Advanced switch, the five settings tabs and the Focus mode entry are plain
 buttons, and every icon-only action has a tooltip and a menu entry.
 
+Settings focuses its search box when it opens; Enter jumps to the first match, and Esc closes
+without applying (the footer says so). Ctrl+, opens Settings from anywhere.
+
 **Verified.** `cargo check -p ferrous`, `cargo clippy -p ferrous --all-targets`, `cargo test -p
 ferrous --bins` (49 tests), `cargo fmt --check`. Screenshots at desktop and phone width are still
 to be taken on the Windows PC.

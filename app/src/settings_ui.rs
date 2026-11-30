@@ -146,6 +146,8 @@ pub struct SettingsWindow {
     tab: Tab,
     /// What's typed in the search box.
     search: String,
+    /// Focus the search box the next time the window is shown (opening Settings).
+    focus_search: bool,
     show_key: bool,
     outputs: Vec<String>,
     inputs: Vec<String>,
@@ -169,6 +171,7 @@ impl SettingsWindow {
             draft: Settings::default(),
             tab: Tab::General,
             search: String::new(),
+            focus_search: false,
             show_key: false,
             outputs: Vec::new(),
             inputs: Vec::new(),
@@ -184,6 +187,7 @@ impl SettingsWindow {
         self.outputs = ferrous_audio::list_output_devices();
         self.inputs = ferrous_audio::list_input_devices();
         self.open = true;
+        self.focus_search = true;
     }
 
     /// [`open_with`](Self::open_with) on a given tab ("stream", "audio"…).
@@ -200,13 +204,25 @@ impl SettingsWindow {
         }
         let mut open = self.open;
         egui::Window::new("Settings").open(&mut open).default_size([720.0, 560.0]).collapsible(false).show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("🔍 Search settings…").desired_width(220.0));
-                if !self.search.is_empty() && ui.small_button("✖").clicked() {
-                    self.search.clear();
-                }
-            });
+            let search_focused = ui
+                .horizontal(|ui| {
+                    let search = ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("🔍 Search settings…").desired_width(220.0));
+                    if self.focus_search {
+                        search.request_focus();
+                        self.focus_search = false;
+                    }
+                    if !self.search.is_empty() && ui.small_button("✖").clicked() {
+                        self.search.clear();
+                    }
+                    search.has_focus()
+                })
+                .inner;
             let hits = search_hits(&self.search);
+            // Enter in the search box goes to the first match.
+            if search_focused && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !hits.is_empty() {
+                self.tab = hits[0].1;
+                self.search.clear();
+            }
             if !self.search.trim().is_empty() {
                 if hits.is_empty() {
                     ui.label(RichText::new("Nothing matches. Try a shorter word, like \"key\" or \"fps\".").small().color(theme::muted()));
@@ -250,6 +266,11 @@ impl SettingsWindow {
                 }
             });
             ui.separator();
+            // Esc closes without applying, as Cancel does. If a drop-down or menu is open, its own
+            // Esc handling runs first.
+            if !egui::Popup::is_any_open(ctx) && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.open = false;
+            }
             ui.horizontal(|ui| {
                 if ui.button("Apply").clicked() {
                     action = SettingsAction::Apply(Box::new(self.draft.clone()));
@@ -261,6 +282,9 @@ impl SettingsWindow {
                 if ui.button("Cancel").clicked() {
                     self.open = false;
                 }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new("Esc closes without applying").small().color(theme::muted()));
+                });
             });
         });
         if !open {
