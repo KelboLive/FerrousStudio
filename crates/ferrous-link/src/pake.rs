@@ -98,4 +98,38 @@ mod tests {
         assert!(a.verify_peer(&b.confirmation).is_err());
         assert!(b.verify_peer(&a.confirmation).is_err());
     }
+
+    /// The transcript is the whole `Hello`; an on-path attacker that changes one field must not
+    /// just get a different key, but a confirmation the other side rejects. (SPAKE2 binds the aad
+    /// into the confirmation MAC, which is verified before any traffic; the raw session key itself
+    /// is not transcript-bound.)
+    #[test]
+    fn a_tampered_transcript_fails_confirmation() {
+        let (pa, a) = start_sender("1234", br#"{"name":"Gaming PC","width":1920}"#).expect("sender start");
+        let (pb, b) = start_receiver("1234", br#"{"name":"Tampered","width":1920}"#).expect("receiver start");
+        let a = finish_sender(a, &pb).expect("sender finish");
+        let b = finish_receiver(b, &pa).expect("receiver finish");
+        assert!(a.verify_peer(&b.confirmation).is_err());
+        assert!(b.verify_peer(&a.confirmation).is_err());
+    }
+
+    /// A middle party runs one PAKE with each real side and splices the shares. Without the code
+    /// its guessed confirmations fail on both sessions, so no traffic is accepted.
+    #[test]
+    fn a_relayed_mitm_cannot_confirm() {
+        let aad = b"ferrous-link/v4/hello";
+        let (pa, a_state) = start_sender("1234", aad).expect("sender start");
+        let (pb, b_state) = start_receiver("1234", aad).expect("receiver start");
+        // The attacker's two halves, both using a guessed code.
+        let (px, x_state) = start_sender("0000", aad).expect("attacker sender start");
+        let (py, y_state) = start_receiver("0000", aad).expect("attacker receiver start");
+        let a = finish_sender(a_state, &py).expect("sender finish");
+        let b = finish_receiver(b_state, &px).expect("receiver finish");
+        let x = finish_sender(x_state, &pb).expect("attacker sender finish");
+        let y = finish_receiver(y_state, &pa).expect("attacker receiver finish");
+        assert!(a.verify_peer(&y.confirmation).is_err(), "sender accepted the attacker");
+        assert!(y.verify_peer(&a.confirmation).is_err());
+        assert!(b.verify_peer(&x.confirmation).is_err(), "receiver accepted the attacker");
+        assert!(x.verify_peer(&b.confirmation).is_err());
+    }
 }

@@ -102,9 +102,13 @@ check gives the "install the same build on both PCs" message.
 4. Tests cover matching and mismatched codes, the session key and both MACs, the PIN/encryption
    matrix, wrong and missing PINs, a PIN receiver refusing an unencrypted sender, fresh PAKE shares
    per connection, and the exact-pixel lossless/JPEG links.
-5. Remaining hardening: RFC test vectors, a tampered-`Hello` test, a simulated MITM, and cargo-fuzz
-   for the PAKE messages.
-6. Protocol v4 has no v3 fallback for PIN links; falling back would reintroduce L-1.
+5. The transcript binding is tested twice: a unit test changes the `Hello` aad on one side and
+   checks both confirmations fail, and the end-to-end test connects the receiver through a proxy
+   that rewrites the sender's `Hello` (no picture, "pairing confirmation failed"). A simulated
+   MITM runs one PAKE with each real side and checks that the guessed confirmations fail on both.
+6. Remaining hardening: RFC 9382 known-answer vectors if the crate exposes them, and cargo-fuzz for
+   the PAKE messages.
+7. Protocol v4 has no v3 fallback for PIN links; falling back would reintroduce L-1.
 
 ## Open decisions
 

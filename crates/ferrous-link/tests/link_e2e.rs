@@ -291,6 +291,55 @@ fn each_connection_gets_a_fresh_pake_share() {
     assert_ne!(a, b, "two connections shared a PAKE share");
 }
 
+/// A loopback proxy that changes the sender's `Hello` before the receiver sees it, then relays
+/// everything else. Returns the port the receiver should connect to.
+fn tampering_proxy(upstream: u16) -> u16 {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let Ok((mut client, _)) = listener.accept() else { return };
+        let Ok(mut server) = std::net::TcpStream::connect(("127.0.0.1", upstream)) else { return };
+        // The first frame is the Hello. Parse it, change one field, and re-frame it.
+        let mut len = [0u8; 4];
+        if server.read_exact(&mut len).is_err() {
+            return;
+        }
+        let mut body = vec![0u8; u32::from_be_bytes(len) as usize];
+        if server.read_exact(&mut body).is_err() {
+            return;
+        }
+        let Ok(mut hello) = serde_json::from_slice::<serde_json::Value>(&body) else { return };
+        hello["name"] = serde_json::Value::String("Tampered".into());
+        let body = serde_json::to_vec(&hello).unwrap();
+        let _ = client.write_all(&(body.len() as u32).to_be_bytes());
+        let _ = client.write_all(&body);
+        // Relay the rest both ways.
+        let mut up = client.try_clone().unwrap();
+        let mut down = server.try_clone().unwrap();
+        let t = std::thread::spawn(move || {
+            let _ = std::io::copy(&mut server, &mut up);
+        });
+        let _ = std::io::copy(&mut client, &mut down);
+        let _ = t.join();
+    });
+    port
+}
+
+/// The Hello is the PAKE associated data: changing one field on the way must not produce a picture,
+/// and the receiver must say the pairing failed.
+#[test]
+fn a_tampered_hello_is_refused() {
+    let s = LinkSender::start(cfg("Honest", LinkCodec::Jpeg { quality: 80, full_chroma: false }, "1357")).unwrap();
+    let proxy = tampering_proxy(s.port);
+    let r = LinkReceiver::start(&format!("127.0.0.1:{proxy}"), "1357", PathBuf::from("ffmpeg"), None);
+    assert!(pump(&s, &r, &frame(3), 3).is_none(), "a changed Hello must not produce video");
+    std::thread::sleep(Duration::from_millis(300));
+    let e = r.stats.error.lock().clone().unwrap_or_default().to_lowercase();
+    assert!(e.contains("pairing") || e.contains("confirmation"), "unexpected error: {e:?}");
+    assert!(!r.stats.connected.load(Ordering::Relaxed));
+}
+
 /// A peer that connects and never speaks must not stop others joining.
 #[test]
 fn a_silent_connection_does_not_block_real_receivers() {

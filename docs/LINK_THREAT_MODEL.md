@@ -142,7 +142,8 @@ itself, but the PIN still does the authentication.
 ## Verification
 
 - Unit tests in `crates/ferrous-link/src/pake.rs` cover matching codes, mismatched codes, the session
-  key and both confirmation MACs.
+  key and both confirmation MACs, a tampered `Hello` aad (both confirmations fail) and a simulated
+  MITM that runs one PAKE with each real side (the guessed confirmations fail).
 - Unit tests in `crates/ferrous-link/src/protocol.rs` cover the bounded handshake read, the record-key
   split and the cipher round trip.
 - Bounded random-input tests feed malformed bytes to the length reader, the `Hello` JSON parser, the
@@ -150,7 +151,8 @@ itself, but the PIN still does the authentication.
 - Unit tests in `crates/ferrous-link/src/receiver.rs` cover the PIN/encryption matrix.
 - `crates/ferrous-link/src/sender.rs` tests the per-IP handshake limiter and its window reset.
 - `crates/ferrous-link/tests/link_e2e.rs` covers a wrong PIN, a missing PIN, a PIN receiver refusing
-  an unencrypted sender, fresh PAKE shares per connection and the exact-pixel lossless link.
+  an unencrypted sender, a proxy that rewrites the sender's `Hello` (pairing is refused), fresh PAKE
+  shares per connection and the exact-pixel lossless link.
 - Manual checks: wrong PIN on both ends, one end without a PIN, discovery on a busy LAN, and a
   firewall blocking the port.
 
