@@ -1,0 +1,101 @@
+//! SPAKE2 (RFC 9382) for the Ferrous Link pairing code.
+//!
+//! The code is a low-entropy secret shared out of band. SPAKE2 turns it into a strong session key
+//! without sending an offline-verifiable value; the per-connection ephemeral secrets give forward
+//! secrecy. The `Hello` bytes are the associated data, so changing the announced name, size or
+//! codec fails the confirmation.
+
+use pakery_core::crypto::{CpaceGroup, Hash};
+use pakery_crypto::{HkdfSha512, HmacSha512, Ristretto255Group, Sha512Hash, SPAKE2_M_COMPRESSED, SPAKE2_N_COMPRESSED};
+use pakery_spake2::{PartyA, PartyAState, PartyB, PartyBState, Spake2Ciphersuite, Spake2Output};
+
+pub const ID_A: &[u8] = b"ferrous-sender";
+pub const ID_B: &[u8] = b"ferrous-receiver";
+
+struct LinkSuite;
+
+impl Spake2Ciphersuite for LinkSuite {
+    type Group = Ristretto255Group;
+    type Hash = Sha512Hash;
+    type Kdf = HkdfSha512;
+    type Mac = HmacSha512;
+    const NH: usize = 64;
+    const M_BYTES: &'static [u8] = &SPAKE2_M_COMPRESSED;
+    const N_BYTES: &'static [u8] = &SPAKE2_N_COMPRESSED;
+}
+
+pub struct SenderState(PartyAState<LinkSuite>);
+pub struct ReceiverState(PartyBState<LinkSuite>);
+
+/// The shared result. `confirmation` is this side's MAC; `verify_peer` checks the other side's.
+pub struct Output {
+    inner: Spake2Output,
+    pub session_key: Vec<u8>,
+    pub confirmation: Vec<u8>,
+}
+
+impl Output {
+    pub fn verify_peer(&self, mac: &[u8]) -> anyhow::Result<()> {
+        self.inner.verify_peer_confirmation(mac).map_err(|e| anyhow::anyhow!("pairing confirmation failed: {e}"))
+    }
+}
+
+fn password_scalar(pin: &str) -> anyhow::Result<<Ristretto255Group as CpaceGroup>::Scalar> {
+    let hash = Sha512Hash::digest(pin.as_bytes());
+    Ristretto255Group::scalar_from_wide_bytes(&hash).map_err(|e| anyhow::anyhow!("pairing code could not be used: {e:?}"))
+}
+
+fn rng() -> rand_core::UnwrapErr<getrandom::SysRng> {
+    rand_core::UnwrapErr(getrandom::SysRng)
+}
+
+fn output(inner: Spake2Output) -> Output {
+    Output { session_key: inner.session_key.as_bytes().to_vec(), confirmation: inner.confirmation_mac.clone(), inner }
+}
+
+/// Sender side: returns the message to send and the state to finish with the receiver's message.
+pub fn start_sender(pin: &str, aad: &[u8]) -> anyhow::Result<(Vec<u8>, SenderState)> {
+    let w = password_scalar(pin)?;
+    let (packet, state) = PartyA::<LinkSuite>::start(&w, ID_A, ID_B, aad, &mut rng())?;
+    Ok((packet, SenderState(state)))
+}
+
+/// Receiver side: returns the message to send and the state to finish with the sender's message.
+pub fn start_receiver(pin: &str, aad: &[u8]) -> anyhow::Result<(Vec<u8>, ReceiverState)> {
+    let w = password_scalar(pin)?;
+    let (packet, state) = PartyB::<LinkSuite>::start(&w, ID_A, ID_B, aad, &mut rng())?;
+    Ok((packet, ReceiverState(state)))
+}
+
+pub fn finish_sender(state: SenderState, peer: &[u8]) -> anyhow::Result<Output> {
+    Ok(output(state.0.finish(peer)?))
+}
+
+pub fn finish_receiver(state: ReceiverState, peer: &[u8]) -> anyhow::Result<Output> {
+    Ok(output(state.0.finish(peer)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matching_codes_agree_and_wrong_codes_fail() {
+        let aad = b"hello-transcript";
+        let (pa, a) = start_sender("1234", aad).expect("sender start");
+        let (pb, b) = start_receiver("1234", aad).expect("receiver start");
+        let a = finish_sender(a, &pb).expect("sender finish");
+        let b = finish_receiver(b, &pa).expect("receiver finish");
+        assert_eq!(a.session_key, b.session_key);
+        a.verify_peer(&b.confirmation).expect("receiver confirms");
+        b.verify_peer(&a.confirmation).expect("sender confirms");
+
+        let (pa, a) = start_sender("1234", aad).expect("sender start");
+        let (pb, b) = start_receiver("9999", aad).expect("receiver start");
+        let a = finish_sender(a, &pb).expect("sender finish");
+        let b = finish_receiver(b, &pa).expect("receiver finish");
+        assert_ne!(a.session_key, b.session_key);
+        assert!(a.verify_peer(&b.confirmation).is_err());
+        assert!(b.verify_peer(&a.confirmation).is_err());
+    }
+}

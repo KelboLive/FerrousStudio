@@ -1,8 +1,8 @@
 # Ferrous Link protocol v4: PAKE handshake design
 
-Status: **design, not implemented.** This is the plan for removing the offline PIN-guessing weakness
-described in [`LINK_THREAT_MODEL.md`](LINK_THREAT_MODEL.md) (L-1). The current protocol (v3) stays
-until a v4 release; both PCs will need the same version.
+Status: **implemented on `main`; ships in the next release.** Protocol v4 replaces the v3
+PIN/SHA-256 handshake with SPAKE2 (RFC 9382). Both PCs must run the same build; older peers get the
+existing "different version" message. There is deliberately no v3 fallback for PIN links.
 
 ## Why change
 
@@ -38,43 +38,42 @@ candidates:
 | **CPace** (RFC 9497) | Balanced PAKE designed for low-entropy secrets; simple transcript; good fit for a LAN code. |
 | OPAQUE | Augmented PAKE; needs a registration record/server role. More machinery than a two-PC link needs. |
 
-Recommendation: **SPAKE2 or CPace**, decided after reviewing the Rust implementation. Do not
-hand-roll the group or the key schedule. Evaluate `pakery-spake2` 0.6.2 (claims RFC 9382) and
-`pake-cpace` 0.1.7, check their licences, audit status and dependency tree, pin the chosen one, and
-add it to `deny.toml` deliberately. Avoid the pre-release `spake2 0.5.0-pre.0` unless it has been
-reviewed.
+Recommendation: **SPAKE2**, implemented with `pakery-spake2` 0.6.2 (RFC 9382) and
+`pakery-crypto`'s ristretto255 group. The crate is MIT/Apache-2.0; its dependencies are covered by
+`deny.toml`. CPace was the alternative. No group or key schedule is hand-rolled.
 
-Group and hash: use the implementation's recommended group (ristretto255 or P-256) and SHA-256; the
-PAKE output goes through HKDF-SHA256, not directly into the AEAD.
+Group and hash: ristretto255 with SHA-512 for SPAKE2. The session key is split with SHA-256 domain
+labels into the two record keys; no separate HKDF is used.
 
 ## Handshake
 
 ```
 sender (listening)                                  receiver (connecting)
-  HelloV4 { proto, suite, role, sid, name, size,      |
-            codec, audio, encrypted }  ─────────────▶ |
-                                                     |  both run PAKE(code, transcript)
-  PAKE message A  ◀──────────────────────────────────▶  PAKE message B
-  derive prk = PAKE output
-  k_s2r, k_r2s, k_confirm = HKDF-SHA256(prk, transcript)
-  AUTH = AEAD(k_confirm, transcript_hash)  ◀────────▶  AUTH
-  (verify both ways, then start frames)
+  HelloV4 { proto, name, size, codec, audio,          |
+            encrypted }  ───────────────────────────▶ |  the exact bytes are the PAKE aad
+                                                     |  sender = SPAKE2 party A, receiver = B
+  PAKE_A (SPAKE2 share)  ───────────────────────────▶ |
+  PAKE_B (SPAKE2 share)  ◀─────────────────────────── |
+  CONFIRM_A (SPAKE2 MAC) ───────────────────────────▶ |
+  CONFIRM_B (SPAKE2 MAC) ◀─────────────────────────── |
+  k_s2r, k_r2s = SHA-256("ferrous-link-v4/…" | session_key)
+  (verify both MACs, then start frames)
 ```
 
 1. The receiver connects as today. The sender sends `HelloV4` in the clear; it contains no verifier
-   and no PIN.
-2. Both run the PAKE with the code and a transcript that includes `HelloV4` (canonical encoding),
-   both roles and the protocol version. The PAKE messages are length-prefixed and capped at a few
-   kilobytes.
-3. HKDF-SHA256 derives a per-direction record key and a confirmation key. The confirmation is an
-   AEAD-sealed hash of the transcript, sent by each side and verified before any video/audio.
+   and no PIN. The receiver keeps the exact bytes as the PAKE associated data.
+2. The sender is SPAKE2 party A and the receiver party B. The two shares and the two confirmation
+   MACs are length-prefixed and capped by `MAX_HANDSHAKE` (64 KB).
+3. SPAKE2 produces a session key and a mutual confirmation MAC. Each side sends its MAC and verifies
+   the other's before any video/audio. The session key is split with SHA-256 domain labels into the
+   two record keys.
 4. The record layer is unchanged: ChaCha20-Poly1305, a 12-byte nonce made of a direction byte and a
    64-bit counter, fresh keys per connection. Frames and REPEAT/PING/PONG messages keep their
    current format.
 5. No-PIN links skip the PAKE and use the plaintext path, with `encrypted: false`.
 
-The current v3 `Hello`/`AUTH`/`salt` fields are removed in v4. Bump `PROTO_VERSION` to 4; the
-receiver's existing version check gives the "install the same build on both PCs" message.
+The v3 `Hello`/`AUTH`/`salt` fields are removed in v4. `PROTO_VERSION` is 4; the receiver's version
+check gives the "install the same build on both PCs" message.
 
 ## Security properties
 
@@ -92,27 +91,23 @@ receiver's existing version check gives the "install the same build on both PCs"
   **Generate** button (12 random hex characters), and keep the rate limit. No identity beyond the
   shared code; no forward secrecy for the no-PIN mode (there is no key).
 
-## Implementation plan
+## Implementation
 
-1. Add the chosen PAKE crate (pin, licence, `deny.toml`), behind a small `pake` module that exposes
-   `start(role, code, transcript) -> (message, state)` and `finish(state, peer_message) -> keys`.
-2. Add `HelloV4` and the PAKE/confirmation messages to `protocol.rs`; cap them with
-   `MAX_HANDSHAKE`.
-3. Rewrite the sender/receiver handshakes to run PAKE when `encrypted`, derive the record keys, and
-   verify confirmation both ways. Keep the no-PIN path.
-4. Tests:
-   - PAKE test vectors from the RFC/implementation, if available.
-   - Correct code connects; wrong code fails both directions.
-   - A tampered `Hello` field fails confirmation.
-   - A simulated MITM (two PAKE runs with different peers) fails.
-   - Malformed PAKE messages and random bytes never panic.
-   - Existing exact-pixel lossless/JPEG Link tests still pass.
-5. Release as protocol v4 (minor version); 1.0.x peers get the existing "different version" message.
-   No v3 fallback for PIN links: falling back would reintroduce L-1.
+1. `crates/ferrous-link/src/pake.rs` wraps `pakery-spake2` (RFC 9382) with start/finish helpers and
+   the record-key split.
+2. `Hello` v4 carries the metadata; `PROTO_VERSION` is 4. The PAKE shares and confirmation MACs are
+   capped by `MAX_HANDSHAKE`.
+3. The sender (party A) and receiver (party B) run the PAKE when `encrypted`; the no-PIN path stays
+   plaintext. The record ciphers use the split keys.
+4. Tests cover matching and mismatched codes, the session key and both MACs, the PIN/encryption
+   matrix, wrong and missing PINs, a PIN receiver refusing an unencrypted sender, fresh PAKE shares
+   per connection, and the exact-pixel lossless/JPEG links.
+5. Remaining hardening: RFC test vectors, a tampered-`Hello` test, a simulated MITM, and cargo-fuzz
+   for the PAKE messages.
+6. Protocol v4 has no v3 fallback for PIN links; falling back would reintroduce L-1.
 
 ## Open decisions
 
-- SPAKE2 vs CPace after a crate review; group choice.
 - Whether to require a minimum code length in the UI (currently a warning plus **Generate**) or to
   generate a code by default.
 - Whether v4 keeps a plaintext no-PIN mode or requires a code for every link. Keeping it preserves

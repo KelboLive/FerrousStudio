@@ -13,6 +13,7 @@
 
 pub mod codec;
 pub mod discovery;
+mod pake;
 pub mod protocol;
 pub mod receiver;
 pub mod sender;

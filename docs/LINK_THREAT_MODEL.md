@@ -57,33 +57,28 @@ network (some VPNs) extends the same risks.
 
 | ID | Severity | Finding | Status |
 |---|---|---|---|
-| L-1 | **High** | A 4-digit PIN can be guessed offline from one captured handshake. | Open; PIN length warning and generator added; needs a PAKE or a long random code. |
+| L-1 | **High** | A 4-digit PIN can be guessed offline from one captured handshake. | **Fixed**: protocol v4 uses SPAKE2 (RFC 9382); no offline verifier is sent. A short code is still online-guessable, bounded by the rate cap. |
 | L-2 | **High** | A PIN-protected receiver accepted a sender that announced `encrypted: false`. | **Fixed**: the receiver now requires the sender's encryption to match its PIN. |
-| L-3 | **High** | If the OS random generator failed, the salt became all zeroes and every connection reused a key and nonce sequence. | **Fixed**: salt generation fails closed. |
-| L-4 | **Medium** | A stranger could make a handshake allocate up to 64 MB before authenticating. | **Fixed**: handshake messages are capped at 64 KB. No per-IP rate limit yet. |
+| L-3 | **High** | If the OS random generator failed, the salt became all zeroes and every connection reused a key and nonce sequence. | **Fixed**: randomness failures fail closed; v4 uses fresh PAKE ephemeral secrets per connection. |
+| L-4 | **Medium** | A stranger could make a handshake allocate up to 64 MB before authenticating. | **Fixed**: handshake messages are capped at 64 KB; the per-IP cap bounds attempts. |
 | L-5 | **Medium** | Discovery is unauthenticated: a beacon can claim any name, port and size, and reveal metadata. | Open; documented; the PIN still protects content once connected. |
 | L-6 | **Medium** | No rate limiting on handshakes: an attacker can repeatedly connect and disconnect. | **Fixed**: a source IP gets 12 attempts per 10 s, on top of the 8 concurrent handshake cap. |
 | L-7 | **Medium** | The PIN field accepted one character; a weak PIN is easy to guess. | Mitigated: shorter than 8 characters is flagged, and **Generate** creates a 12-character code. |
-| L-8 | Low | A captured session can be decrypted later if the PIN is learned: no forward secrecy beyond the per-connection salt. | Accepted; document it. |
+| L-8 | Low | A captured session can be decrypted later if the PIN is learned: no forward secrecy beyond the per-connection salt. | **Fixed** for PIN links: SPAKE2 ephemeral secrets give forward secrecy. The no-PIN mode has no key at all. |
 | L-9 | Low | Anyone who knows the PIN can impersonate the sender; there is no identity beyond the shared PIN. | Accepted for a two-PC LAN tool. |
 | L-10 | Low | Discovery and the `Hello` metadata are not authenticated; an attacker can change the announced name or size before the handshake. | Accepted; size and frame rate are validated, and the picture is authenticated once connected. |
 | L-11 | Low | The discovery `last_known` map grows with every new name and is never pruned. | **Fixed**: capped at 128 names; the live-sender map at 64. |
 
-### L-1: offline PIN guessing
+### L-1: offline PIN guessing (fixed in protocol v4)
 
-The `AUTH` message is a **known plaintext** sealed under a key derived only from the PIN and the
-public salt. Anyone who captures one handshake — or who can make the receiver connect to them by
-spoofing a discovery beacon — can try every PIN locally and check the tag. A 4-digit PIN is 10,000
-SHA-256 operations: effectively instant. A short PIN therefore protects against a casual observer,
-not against anyone who can capture traffic.
+v3 sent a **known-plaintext** `AUTH` sealed under a key derived only from the PIN and the public
+salt. Anyone who captured one handshake could try every PIN locally. A 4-digit PIN was 10,000
+SHA-256 operations: effectively instant.
 
-A slow KDF (Argon2id) raises the cost per guess but does not remove the offline oracle. The proper
-fix is a password-authenticated key exchange (for example SPAKE2 or OPAQUE) so that no offline
-verifier is sent, plus a longer code. Until then:
-
-- use **Generate** (12 random hex characters, 48 bits) or a passphrase of 8+ characters;
-- treat a 4-digit PIN as a speed bump, not a secret;
-- do not expose the sender's TCP port to the internet.
+v4 runs **SPAKE2 (RFC 9382)** with the code and the whole `Hello` as associated data. No
+offline-verifiable value is sent; a guess needs a live handshake, bounded by the 12-per-10-seconds
+per-IP cap. A very short code is still guessable online, so use **Generate** or 8+ characters, and
+do not expose the sender's TCP port to the internet.
 
 ### L-2: encryption downgrade
 
@@ -96,8 +91,9 @@ receiver without a PIN refuses an encrypted sender rather than silently downgrad
 
 `random_hex` ignored the result of `getrandom::fill`. On failure the salt was all zeroes, so the same
 PIN produced the same key on every connection and the counter nonces restarted at zero: a nonce
-reuse, which breaks ChaCha20-Poly1305's guarantees. It now returns an error and the connection is
-not started.
+reuse, which breaks ChaCha20-Poly1305's guarantees. It now returns an error, and the PAKE's RNG
+wrapper aborts the handshake if the OS generator fails. Protocol v4 has no salt: each connection
+uses fresh SPAKE2 ephemeral secrets.
 
 ### L-4 and L-6: denial of service
 
@@ -117,47 +113,44 @@ itself, but the PIN still does the authentication.
 
 ## What is protected
 
-- With a strong PIN: confidentiality and integrity of the video and audio between the two PCs, and
-  the knowledge that the other side knows the same PIN.
+- With a strong PIN: confidentiality, integrity and mutual authentication of the video and audio
+  between the two PCs, plus forward secrecy from the per-connection SPAKE2 ephemeral secrets.
 - With any PIN: an attacker cannot silently modify a frame; the AEAD tag fails.
-- Per-connection keys prevent one captured connection's ciphertext from being replayed as another
-  connection (the new salt changes the key), and TCP ordering plus the counter nonce reject
-  reordering within a connection.
+- Per-connection PAKE keys prevent one captured connection's ciphertext from being replayed as
+  another connection, and TCP ordering plus the counter nonce reject reordering within a connection.
 
 ## What is not protected
 
 - The fact that a Link exists, the sender's and computer's names, resolution, frame rate and codec.
 - Availability against a LAN attacker who can flood UDP or TCP.
 - Identity: the PIN is the only credential; anyone with it is treated as the peer.
-- Past traffic if the PIN is later learned (no forward secrecy).
 - The LAN itself; use a trusted network or a VPN for untrusted networks.
 
 ## Recommended next steps
 
-1. Replace the PIN/SHA-256 handshake with a PAKE (SPAKE2 or CPace) and bump the protocol version;
-   keep ChaCha20-Poly1305 for the record layer. The design is in
-   [`LINK_PROTOCOL_V4.md`](LINK_PROTOCOL_V4.md).
-2. If a PAKE is too large a change, switch to Argon2id with a memory cost that makes 10,000 guesses
-   expensive, and require a minimum of 8 characters (ideally a generated code).
-3. Bind the whole `Hello` transcript (names, size, codec, version) into the key derivation or the
-   AEAD associated data, so the plaintext metadata cannot be changed without detection.
+1. **Done:** SPAKE2 (RFC 9382) in protocol v4; see [`LINK_PROTOCOL_V4.md`](LINK_PROTOCOL_V4.md).
+2. Keep the pairing code long (8+ characters, or **Generate**); the online rate cap remains the
+   second line of defence.
+3. **Done:** the whole `Hello` is the PAKE associated data, so changing a field fails confirmation.
 4. Add a progressive delay or token bucket for repeated failed handshakes (a per-IP attempt cap is
    already in place).
 5. Keep the discovery maps capped when adding fields; ignore beacons with implausible names, sizes or
    ports.
-6. The `Hello`/length/codec/discovery parsers now have bounded random-input tests; run a real fuzzer
+6. The `Hello`/length/codec/discovery parsers have bounded random-input tests; run a real fuzzer
    (cargo-fuzz) periodically for deeper coverage.
 
 ## Verification
 
-- Unit tests in `crates/ferrous-link/src/protocol.rs` cover the bounded handshake read and the
-  non-zero random salt.
+- Unit tests in `crates/ferrous-link/src/pake.rs` cover matching codes, mismatched codes, the session
+  key and both confirmation MACs.
+- Unit tests in `crates/ferrous-link/src/protocol.rs` cover the bounded handshake read, the record-key
+  split and the cipher round trip.
 - Bounded random-input tests feed malformed bytes to the length reader, the `Hello` JSON parser, the
   AEAD open path, the codec header parser and the discovery beacon parser; none may panic.
 - Unit tests in `crates/ferrous-link/src/receiver.rs` cover the PIN/encryption matrix.
 - `crates/ferrous-link/src/sender.rs` tests the per-IP handshake limiter and its window reset.
-- `crates/ferrous-link/tests/link_e2e.rs` covers a wrong PIN, a missing PIN, and (new) a
-  PIN-protected receiver refusing an unencrypted sender.
+- `crates/ferrous-link/tests/link_e2e.rs` covers a wrong PIN, a missing PIN, a PIN receiver refusing
+  an unencrypted sender, fresh PAKE shares per connection and the exact-pixel lossless link.
 - Manual checks: wrong PIN on both ends, one end without a PIN, discovery on a busy LAN, and a
   firewall blocking the port.
 

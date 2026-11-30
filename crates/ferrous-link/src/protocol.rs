@@ -13,7 +13,8 @@ use sha2::{Digest, Sha256};
 /// 2: lossless frames are LZ4-compressed in parallel chunks; REPEAT messages.
 /// 3: whole-frame libjpeg-turbo JPEG; timestamps in microseconds; the
 ///    hardware codec carries NV12 end to end.
-pub const PROTO_VERSION: u32 = 3;
+/// 4: SPAKE2 (RFC 9382) replaces the PIN/SHA-256 handshake.
+pub const PROTO_VERSION: u32 = 4;
 /// Upper bound on one message (a lossless 4K keyframe is ~33 MB raw).
 pub const MAX_MESSAGE: usize = 64 * 1024 * 1024;
 
@@ -36,7 +37,8 @@ pub enum CodecKind {
     Stream,
 }
 
-/// First message, sent in the clear by the sender.
+/// First message, sent in the clear by the sender. The whole serialized message is the associated
+/// data for the PAKE, so changing a field breaks the key confirmation.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Hello {
     pub proto: u32,
@@ -47,12 +49,19 @@ pub struct Hello {
     pub codec: CodecKind,
     pub audio: bool,
     pub encrypted: bool,
-    /// Hex salt for key derivation.
-    pub salt: String,
 }
 
-pub fn derive_key(pin: &str, salt: &str) -> [u8; 32] {
-    Sha256::digest(format!("ferrous-link-v1|{pin}|{salt}").as_bytes()).into()
+/// Direction keys for the record layer, derived from the PAKE session key.
+pub fn record_keys(session: &[u8]) -> ([u8; 32], [u8; 32]) {
+    let derive = |label: &[u8]| -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(b"ferrous-link-v4/");
+        h.update(label);
+        h.update(b"|");
+        h.update(session);
+        h.finalize().into()
+    };
+    (derive(b"sender-to-receiver"), derive(b"receiver-to-sender"))
 }
 
 /// Per-direction AEAD with a counter nonce. `None` = plaintext link.
@@ -224,10 +233,10 @@ mod tests {
 
     #[test]
     fn seal_open_roundtrip_and_wrong_pin() {
-        let salt = random_hex(16).expect("salt");
-        let mut tx = Cipher::new(Some(derive_key("1234", &salt)), 1);
-        let mut rx = Cipher::new(Some(derive_key("1234", &salt)), 1);
-        let mut bad = Cipher::new(Some(derive_key("9999", &salt)), 1);
+        let key = [7u8; 32];
+        let mut tx = Cipher::new(Some(key), 1);
+        let mut rx = Cipher::new(Some(key), 1);
+        let mut bad = Cipher::new(Some([9u8; 32]), 1);
         let sealed = tx.seal(frame(kind::PING, b"hello")).unwrap();
         assert_ne!(&sealed[1..6], b"hello", "ciphertext isn't plaintext");
         assert!(bad.open(sealed.clone()).is_err());

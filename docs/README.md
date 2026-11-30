@@ -8,7 +8,7 @@ install or build it. The documents here go deeper.
 | [ARCHITECTURE.md](ARCHITECTURE.md) | How the crates fit together: threads, data flow and where a new source, filter or output belongs. |
 | [PERFORMANCE.md](PERFORMANCE.md) | The frame budget, measured costs, fixed hotspots and how to profile the app. |
 | [LINK_THREAT_MODEL.md](LINK_THREAT_MODEL.md) | What Ferrous Link protects, the attacks considered, the known weaknesses and the verification plan. |
-| [LINK_PROTOCOL_V4.md](LINK_PROTOCOL_V4.md) | The design for replacing the PIN/SHA-256 handshake with a PAKE (not implemented yet). |
+| [LINK_PROTOCOL_V4.md](LINK_PROTOCOL_V4.md) | Protocol v4: the SPAKE2 (RFC 9382) PIN handshake, its wire flow and migration. |
 | [PLUGINS.md](PLUGINS.md) | The native C-ABI plugin format: sources, filters, the host and the example plugin. |
 | [OBS_PLUGIN_BRIDGE.md](OBS_PLUGIN_BRIDGE.md) | Running OBS plugin sources through the real `libobs`, and what is and isn't supported yet. |
 | [HARDWARE.md](HARDWARE.md) | The validation matrix for GPU, camera, OBS and encoder paths, and what has been run on real hardware. |

@@ -227,7 +227,7 @@ fn receiver_survives_a_hostile_sender() {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
-    let hello = br#"{"proto":3,"name":"evil","width":320,"height":180,"fps":30,"codec":"Lossless","audio":true,"encrypted":false,"salt":""}"#;
+    let hello = br#"{"proto":4,"name":"evil","width":320,"height":180,"fps":30,"codec":"Lossless","audio":true,"encrypted":false}"#;
     let evil = std::thread::spawn(move || {
         let mut sessions = 0;
         listener.set_nonblocking(false).unwrap();
@@ -265,25 +265,30 @@ fn receiver_survives_a_hostile_sender() {
     drop(rx);
 }
 
-fn read_hello_salt(port: u16) -> String {
+fn read_pake_share(port: u16) -> Vec<u8> {
     use std::io::Read;
     let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     let mut len = [0u8; 4];
     c.read_exact(&mut len).unwrap();
     let mut body = vec![0u8; u32::from_be_bytes(len) as usize];
     c.read_exact(&mut body).unwrap();
     let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    v["salt"].as_str().unwrap().to_string()
+    assert_eq!(v["proto"], 4);
+    c.read_exact(&mut len).unwrap();
+    let mut share = vec![0u8; u32::from_be_bytes(len) as usize];
+    c.read_exact(&mut share).unwrap();
+    share
 }
 
-/// Every connection must be encrypted under its own key. With one salt per sender, the nonce counters
-/// (which restart at 0 on each connection) repeated under the same key.
+/// Every connection must use fresh PAKE ephemeral secrets; the derived keys (and nonce counters,
+/// which restart at 0) would otherwise repeat.
 #[test]
-fn each_connection_gets_a_fresh_salt() {
+fn each_connection_gets_a_fresh_pake_share() {
     let s = LinkSender::start(cfg("Salty", LinkCodec::Jpeg { quality: 80, full_chroma: false }, "2468")).unwrap();
-    let (a, b) = (read_hello_salt(s.port), read_hello_salt(s.port));
+    let (a, b) = (read_pake_share(s.port), read_pake_share(s.port));
     assert!(!a.is_empty() && !b.is_empty());
-    assert_ne!(a, b, "two connections shared a key");
+    assert_ne!(a, b, "two connections shared a PAKE share");
 }
 
 /// A peer that connects and never speaks must not stop others joining.

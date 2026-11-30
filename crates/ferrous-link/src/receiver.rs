@@ -383,15 +383,14 @@ impl Pacer {
     }
 }
 
-/// The key for a sender's Hello, refusing a mismatch between what it announced and the PIN this
-/// receiver was given. A PIN-protected receiver must not accept a plaintext sender: anyone on the
-/// network could then substitute its own picture.
-fn hello_key(hello: &Hello, pin: &str) -> anyhow::Result<Option<[u8; 32]>> {
+/// Refuse a mismatch between what the sender announced and the PIN this receiver was given. A
+/// PIN-protected receiver must not accept a plaintext sender: anyone on the network could then
+/// substitute its own picture.
+fn validate_encryption(hello: &Hello, pin: &str) -> anyhow::Result<()> {
     match (hello.encrypted, pin.is_empty()) {
         (true, true) => anyhow::bail!("\"{}\" needs a PIN", hello.name),
         (false, false) => anyhow::bail!("\"{}\" sent an unencrypted link; it must use the PIN too", hello.name),
-        (true, false) => Ok(Some(protocol::derive_key(pin, &hello.salt))),
-        (false, true) => Ok(None),
+        _ => Ok(()),
     }
 }
 
@@ -415,8 +414,8 @@ fn session(
     // stream: the reader and the pinger get a handle with the same socket option.
     stream.set_read_timeout(Some(Duration::from_millis(500)))?;
     let mut reader = BufReader::with_capacity(1024 * 1024, stream.try_clone()?);
-    let hello: Hello =
-        serde_json::from_slice(&protocol::read_raw_interruptible(&mut reader, protocol::MAX_HANDSHAKE, stop, Some(Instant::now() + Duration::from_secs(5)))?)?;
+    let hello_bytes = protocol::read_raw_interruptible(&mut reader, protocol::MAX_HANDSHAKE, stop, Some(Instant::now() + Duration::from_secs(5)))?;
+    let hello: Hello = serde_json::from_slice(&hello_bytes)?;
     if hello.proto != protocol::PROTO_VERSION {
         anyhow::bail!(
             "\"{}\" runs a different Ferrous Studio version (link protocol {}, this one speaks {}). Install the same build on both PCs.",
@@ -428,13 +427,27 @@ fn session(
     if codec::frame_bytes(hello.width, hello.height).is_none() || hello.fps == 0 || hello.fps > 1000 {
         anyhow::bail!("\"{}\" announced a picture size this PC can't use ({}x{} at {} fps)", hello.name, hello.width, hello.height, hello.fps);
     }
-    let key = hello_key(&hello, pin)?;
-    let mut rx = Cipher::new(key, 1);
-    let tx = Arc::new(Mutex::new(Cipher::new(key, 2)));
-    {
+    validate_encryption(&hello, pin)?;
+
+    let (mut rx, tx) = if pin.is_empty() {
+        // Open link: a plaintext AUTH is the only handshake message.
+        let rx = Cipher::new(None, 1);
+        let tx = Arc::new(Mutex::new(Cipher::new(None, 2)));
         let sealed = tx.lock().seal(protocol::frame(kind::AUTH, b"{}"))?;
         protocol::write_raw(&mut stream, &sealed)?;
-    }
+        (rx, tx)
+    } else {
+        // SPAKE2: the receiver is party B. The Hello bytes are the associated data.
+        let pa = protocol::read_raw_interruptible(&mut reader, protocol::MAX_HANDSHAKE, stop, Some(Instant::now() + Duration::from_secs(5)))?;
+        let (pb, state) = crate::pake::start_receiver(pin, &hello_bytes)?;
+        protocol::write_raw(&mut stream, &pb)?;
+        let out = crate::pake::finish_receiver(state, &pa)?;
+        let peer = protocol::read_raw_interruptible(&mut reader, protocol::MAX_HANDSHAKE, stop, Some(Instant::now() + Duration::from_secs(5)))?;
+        out.verify_peer(&peer)?;
+        protocol::write_raw(&mut stream, &out.confirmation)?;
+        let (k_s2r, k_r2s) = protocol::record_keys(&out.session_key);
+        (Cipher::new(Some(k_s2r), 1), Arc::new(Mutex::new(Cipher::new(Some(k_r2s), 2))))
+    };
     *stats.sender_name.lock() = hello.name.clone();
     *stats.codec.lock() = format!("{:?}", hello.codec);
     *stats.error.lock() = None;
@@ -666,12 +679,11 @@ mod hostile_input_tests {
             codec: CodecKind::Jpeg,
             audio: true,
             encrypted,
-            salt: "ab".into(),
         };
-        assert!(hello_key(&hello(false), "1234").is_err(), "PIN receiver must refuse a plaintext sender");
-        assert!(hello_key(&hello(true), "").is_err(), "receiver without a PIN must refuse an encrypted sender");
-        assert!(hello_key(&hello(true), "1234").unwrap().is_some());
-        assert!(hello_key(&hello(false), "").unwrap().is_none());
+        assert!(validate_encryption(&hello(false), "1234").is_err(), "PIN receiver must refuse a plaintext sender");
+        assert!(validate_encryption(&hello(true), "").is_err(), "receiver without a PIN must refuse an encrypted sender");
+        assert!(validate_encryption(&hello(true), "1234").is_ok());
+        assert!(validate_encryption(&hello(false), "").is_ok());
     }
 }
 
