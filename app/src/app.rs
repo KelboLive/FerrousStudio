@@ -10,7 +10,7 @@ use ferrous_engine::{Engine, EngineEvent};
 
 use crate::settings_ui::{self, ProbeState, SettingsAction, SettingsWindow, SharedProbe};
 use crate::{fx, theme};
-use crate::widgets::{self, fit_rotated, fmt_duration, icon_button, monitor_button, mute_button};
+use crate::widgets::{self, fit_rotated, fmt_duration, icon_button, monitor_button, mute_button, open_folder};
 
 mod dock_viewer;
 
@@ -4172,14 +4172,6 @@ impl Drop for FerrousApp {
         // Persist mixer volumes.
         let _ = self.library.save_profile(&self.active.profile, &self.settings);
     }
-}
-
-fn open_folder(path: &std::path::Path) {
-    let _ = std::fs::create_dir_all(path);
-    #[cfg(windows)]
-    let _ = std::process::Command::new("explorer").arg(path).spawn();
-    #[cfg(not(windows))]
-    let _ = std::process::Command::new("xdg-open").arg(path).spawn();
 }
 
 /// Which part of a source's properties to show.

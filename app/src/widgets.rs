@@ -213,3 +213,12 @@ pub(crate) fn fit_rotated(t: &Transform, src_w: u32, src_h: u32, cw: f32, ch: f3
     let (ow, oh) = (w * k, h * k);
     Transform { x: (cw - ow) / 2.0, y: (ch - oh) / 2.0, scale_x: k, scale_y: k, ..*t }
 }
+
+/// Opens a folder in the OS file manager.
+pub(crate) fn open_folder(path: &std::path::Path) {
+    let _ = std::fs::create_dir_all(path);
+    #[cfg(windows)]
+    let _ = std::process::Command::new("explorer").arg(path).spawn();
+    #[cfg(not(windows))]
+    let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+}
