@@ -16,6 +16,10 @@ Newest first. Each entry lists what changed for users; the detail and test evide
 - `tools/release.py` prepares a version bump, fills the winget manifests from a published release's
   checksums, and creates and pushes the release tag.
 
+### Fixed
+- **Reinstalling no longer piles up firewall rules**: the installer replaces its Ferrous Link rule
+  instead of adding another copy on every upgrade.
+
 ## v1.0.1
 
 ### Fixed
