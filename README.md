@@ -1,32 +1,49 @@
 <p align="center">
-  <img src="docs/icon.png" width="128" alt="Ferrous Studio icon">
+  <img src="docs/icon.png" width="96" alt="Ferrous Studio icon">
 </p>
 
-# Ferrous Studio
+<h1 align="center">Ferrous Studio</h1>
 
-[![CI](https://github.com/KelboLive/FerrousStudio/actions/workflows/windows.yml/badge.svg?branch=main)](https://github.com/KelboLive/FerrousStudio/actions/workflows/windows.yml)
-[![Latest release](https://img.shields.io/github/v/release/KelboLive/FerrousStudio?label=release)](https://github.com/KelboLive/FerrousStudio/releases/latest)
-[![License: GPL-2.0-or-later](https://img.shields.io/badge/license-GPL--2.0--or--later-blue)](LICENSE)
-![Windows 10 and 11](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D4)
+<p align="center"><strong>A lean, fast recording and streaming studio for Windows, written in Rust — a modern successor to OBS Studio.</strong></p>
 
-![Ferrous Studio](docs/screenshot.png)
+<p align="center">
+  <a href="https://github.com/KelboLive/FerrousStudio/releases/latest"><img src="https://img.shields.io/github/v/release/KelboLive/FerrousStudio?style=for-the-badge&amp;label=Download%20for%20Windows&amp;color=FF7A2F&amp;logo=windows" alt="Download the latest release for Windows"></a>
+</p>
 
-**[Download Ferrous Studio 1.0.1 for Windows](https://github.com/KelboLive/FerrousStudio/releases/latest)**: one installer with everything included (FFmpeg, virtual camera, OBS plugin host).
+<p align="center"><sub>One installer with FFmpeg, the virtual camera and the OBS plugin host included — or use the portable zip.</sub></p>
 
-**A lean, fast recording and streaming studio for Windows, written in Rust: a modern successor to OBS Studio.**
+<p align="center">
+  <a href="https://github.com/KelboLive/FerrousStudio/actions/workflows/windows.yml"><img src="https://github.com/KelboLive/FerrousStudio/actions/workflows/windows.yml/badge.svg?branch=main" alt="CI status"></a>
+  <a href="https://github.com/KelboLive/FerrousStudio/releases/latest"><img src="https://img.shields.io/github/v/release/KelboLive/FerrousStudio?label=release" alt="Latest release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--2.0--or--later-blue" alt="License: GPL-2.0-or-later"></a>
+  <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D4" alt="Windows 10 and 11">
+</p>
 
-## The goal
+<p align="center">
+  <a href="#highlights">Highlights</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#screenshots">Screenshots</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#install">Install</a> ·
+  <a href="#build-from-source">Build from source</a> ·
+  <a href="docs/">Docs</a>
+</p>
+
+[![Ferrous Studio in Advanced mode, receiving a game over Ferrous Link with the vertical canvas open](docs/hero.png)](docs/screenshot.png)
+
+<p align="center"><sub>Advanced mode: receiving a game over Ferrous Link, with the vertical canvas laid out for TikTok. Click for the full-size screenshot.</sub></p>
+
+## Why Ferrous Studio?
 
 OBS is the standard, but it spends more CPU, GPU and memory than it needs to, and it makes you hunt
 through plugins for things people use every day. Ferrous Studio has one aim: **capture, composite, encode,
 record and stream with as little overhead as possible, and still give you the cleanest, smoothest picture
 your hardware can produce.** In practice that means:
 
-- **Low resource use first.** A GPU compositor (filters included) with a CPU fallback; on NVIDIA, encoding
-  inside Ferrous Studio straight from the GPU (as OBS does), with FFmpeg only writing the file or sending the stream;
-  only the read-back each frame actually needs; GPU capture; a preview drawn straight from the GPU; HDR tone-mapping on the GPU; memoised static
-  scenes; a capped window redraw rate; and no work done for windows or previews you aren't looking at.
-  Every feature is judged against its cost.
+- **Low resource use first.** A GPU compositor (filters included) with a CPU fallback; in-process NVENC
+  straight from the canvas texture; GPU capture; a preview drawn from the GPU; HDR tone-mapping on the GPU;
+  memoised static scenes; a capped window redraw rate; and nothing done for windows or previews you aren't
+  looking at. Every feature is judged against its cost.
 - **Picture quality you can measure.** Every encoder is tuned (two-pass, lookahead, adaptive
   quantisation, 10-bit internals), and a built-in benchmark compares
   settings by speed *and* quality (SSIM/VMAF) so you pick settings from evidence, not guesses.
@@ -128,9 +145,7 @@ NV12 (BT.709), NVENC encodes it, and FFmpeg only muxes the compressed stream. Ev
 through FFmpeg, the same way OBS uses libavcodec for most of its outputs, which gives one stable interface
 to every hardware and software encoder.
 
-## Building
-
-### Install
+## Install
 
 Download `FerrousStudio-<version>-Setup.exe` from [Releases](https://github.com/KelboLive/FerrousStudio/releases)
 and run it. It includes FFmpeg, the virtual camera, the OBS plugin host and the example plugin, installs
@@ -141,14 +156,16 @@ Every release also publishes `SHA256SUMS`; check a download with
 `gh attestation verify <file> --repo KelboLive/FerrousStudio`. The bundled FFmpeg build and its exact
 source are listed in [`docs/FFMPEG_SOURCE.md`](docs/FFMPEG_SOURCE.md).
 
-### Option A: GitHub Actions (no local setup)
+## Build from source
+
+### With GitHub Actions (no local setup)
 
 Push this folder to a GitHub repository. The included workflow (`.github/workflows/windows.yml`)
 runs the tests, builds the release, bundles FFmpeg (a GPL build with every encoder above), builds the
 installer with Inno Setup and uploads both as the `FerrousStudio-windows-x64` artifact. Pushing a `v*` tag
 publishes them as a GitHub release.
 
-### Option B: locally on Windows 10 (1903+) or 11
+### Locally on Windows 10 (1903+) or 11
 
 1. Install Rust: <https://rustup.rs> (pick the default MSVC toolchain and install the Visual Studio
    C++ Build Tools when prompted).

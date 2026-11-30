@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""Builds docs/social-preview.png, the 1280x640 card GitHub shows when the repository is shared.
+"""Builds the repository's share card and README hero images.
 
-The card uses the application screenshot at low opacity, the icon and the same warm accent as the
-icon. Upload it under Settings -> Social preview; GitHub has no API for that image.
+- docs/social-preview.png: the 1280x640 card GitHub shows when the repository is linked. Upload it
+  under Settings -> Social preview; GitHub has no API for that image.
+- docs/hero.png: the 1600x900 framed screenshot at the top of the README.
+
+Both use the application screenshot and the icon's warm accent.
 
     python tools/social_preview.py
 """
@@ -46,7 +49,40 @@ def gradient(width, height, stops):
     return strip.resize((width, height))
 
 
+def hero():
+    """The README hero: the screenshot in a soft rounded frame over the brand backdrop."""
+    card = Image.new("RGBA", (1600, 900), BACKGROUND)
+    glow(card, (250, 120), 520, (109, 59, 232), 60)
+    glow(card, (1450, 820), 460, ACCENT, 45)
+
+    shot = Image.open(os.path.join(ROOT, "docs", "screenshot.png")).convert("RGBA")
+    width = 1440
+    height = round(shot.height * width / shot.width)
+    shot = shot.resize((width, height), Image.LANCZOS)
+    x, y = (1600 - width) // 2, (900 - height) // 2
+
+    # A soft drop shadow, then the screenshot, clipped to rounded corners, then a hairline edge.
+    shadow = Image.new("RGBA", card.size, (0, 0, 0, 0))
+    ImageDraw.Draw(shadow).rounded_rectangle((x - 6, y + 10, x + width + 6, y + height + 18), 26, fill=(0, 0, 0, 190))
+    card.alpha_composite(shadow.filter(ImageFilter.GaussianBlur(26)))
+
+    mask = Image.new("L", shot.size, 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, width - 1, height - 1), 16, fill=255)
+    shot.putalpha(mask)
+    card.alpha_composite(shot, (x, y))
+    ImageDraw.Draw(card).rounded_rectangle((x, y, x + width - 1, y + height - 1), 16, outline=(255, 255, 255, 30), width=1)
+
+    out = os.path.join(ROOT, "docs", "hero.png")
+    card.convert("RGB").save(out, optimize=True)
+    print(f"wrote {out} ({os.path.getsize(out) / 1024:.0f} KB)")
+
+
 def main():
+    social()
+    hero()
+
+
+def social():
     card = Image.open(os.path.join(ROOT, "docs", "screenshot.png")).convert("RGBA")
     # Fill the card with the screenshot, cropping a little top and bottom.
     scale = WIDTH / card.width
