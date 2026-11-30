@@ -10,7 +10,7 @@ use ferrous_engine::{Engine, EngineEvent};
 
 use crate::settings_ui::{self, ProbeState, SettingsAction, SettingsWindow, SharedProbe};
 use crate::{fx, theme};
-use crate::widgets::{self, fmt_duration};
+use crate::widgets::{self, fit_rotated, fmt_duration, icon_button, monitor_button, mute_button};
 
 mod dock_viewer;
 
@@ -4185,49 +4185,6 @@ enum PropsPart {
     All,
     Settings,
     Filters,
-}
-
-/// Size of the mixer's small icon buttons (mute, monitoring, settings), so they line up.
-const ICON_BUTTON: Vec2 = Vec2::new(22.0, 20.0);
-
-/// Speaker button that crossfades to red when muted.
-fn mute_button(ui: &mut egui::Ui, muted: bool, t: f32) -> egui::Response {
-    let fill = theme::surface().lerp_to_gamma(theme::live().linear_multiply(0.55), t);
-    ui.add_sized(ICON_BUTTON, egui::Button::new(RichText::new(if muted { "🔇" } else { "🔊" }).size(11.0)).fill(fill)).on_hover_text(if muted {
-        "Unmute"
-    } else {
-        "Mute"
-    })
-}
-
-/// A mixer icon button at the shared size; `on` fills it with the accent.
-fn icon_button(ui: &mut egui::Ui, icon: &str, on: bool) -> egui::Response {
-    let b = egui::Button::new(RichText::new(icon).size(11.0).color(if on { theme::on(theme::accent()) } else { theme::text() }));
-    let b = if on { b.fill(theme::accent()) } else { b.fill(theme::surface()) };
-    ui.add_sized(ICON_BUTTON, b)
-}
-
-/// Monitoring on/off (🎧), lit while you can hear the channel: like OBS's monitor toggle, it
-/// switches between Off and "Monitor and output" (both other modes are in the channel's settings).
-fn monitor_button(ui: &mut egui::Ui, mode: u8) -> egui::Response {
-    let tip = match mode {
-        1 => "Monitoring: monitor only (not in the output). Click to turn off.",
-        2 => "Monitoring: on (you hear it, and it's in the output). Click to turn off.",
-        _ => "Monitoring: off. Click to hear this channel through your monitoring device.",
-    };
-    icon_button(ui, "🎧", mode != 0).on_hover_text(tip)
-}
-
-/// "Fit to screen" that respects rotation: the rotated box's bounds are
-/// scaled to fit the canvas and centred.
-fn fit_rotated(t: &Transform, src_w: u32, src_h: u32, cw: f32, ch: f32) -> Transform {
-    let w = src_w.saturating_sub(t.crop[0] + t.crop[2]).max(1) as f32;
-    let h = src_h.saturating_sub(t.crop[1] + t.crop[3]).max(1) as f32;
-    let (c, s) = t.rotation_cs();
-    let (bw, bh) = (w * c.abs() + h * s.abs(), w * s.abs() + h * c.abs());
-    let k = (cw / bw).min(ch / bh);
-    let (ow, oh) = (w * k, h * k);
-    Transform { x: (cw - ow) / 2.0, y: (ch - oh) / 2.0, scale_x: k, scale_y: k, ..*t }
 }
 
 /// With *GPU preview* on, lends the window's GPU device to the compositor (before the engine starts),
