@@ -36,6 +36,9 @@ $env:RUSTDOCFLAGS='-D warnings'; cargo doc --workspace --no-deps --locked; Remov
 `cargo deny` reads `deny.toml` (licences, advisories, sources). If a new dependency needs a licence
 that is not listed, add it to the allow list with a reason, or pick another dependency.
 
+For changes to `.github/workflows/`, run [actionlint](https://github.com/rhysd/actionlint) on the
+workflow before pushing; the YAML parser alone does not catch expression or pinning mistakes.
+
 The end-to-end suites start real FFmpeg and need it on `PATH`. GPU compositor tests skip when the
 adapter is software (WARP/llvmpipe); see `docs/HARDWARE.md`. Some tests need Edge/WebView2 (browser
 source) or an OBS install (plugin bridge) and skip or fail without them.
