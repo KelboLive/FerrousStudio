@@ -8,12 +8,13 @@ pub mod es_mux;
 pub mod convert;
 mod stats;
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -168,14 +169,16 @@ pub fn encoder_input_size(v: &VideoSettings) -> (u32, u32) {
     ((v.output_width & !1).max(2), (v.output_height & !1).max(2))
 }
 
-/// 0 = not probed (assume supported), 1 = FFmpeg accepts `-thread_queue_size` on inputs, 2 = it doesn't.
-static INPUT_QUEUE_OPT: AtomicU8 = AtomicU8::new(0);
+/// Answers per configured FFmpeg to "does this build accept `-thread_queue_size` on an input?".
+static INPUT_QUEUE_OPT: OnceLock<Mutex<HashMap<PathBuf, bool>>> = OnceLock::new();
 
 /// Newer FFmpeg builds made `-thread_queue_size` a muxer (output) option and refuse it in front of an
-/// input ("Error opening input files: Invalid argument"). Asks the given FFmpeg once and remembers.
-fn probe_input_queue_option(ffmpeg: &std::path::Path) {
-    if INPUT_QUEUE_OPT.load(Ordering::Relaxed) != 0 {
-        return;
+/// input ("Error opening input files: Invalid argument"). Asks each configured FFmpeg once and
+/// remembers the answer for that path, so switching FFmpeg in Settings is respected.
+fn input_queue_supported(ffmpeg: &Path) -> bool {
+    let cache = INPUT_QUEUE_OPT.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(&ok) = cache.lock().get(ffmpeg) {
+        return ok;
     }
     let ok = ffmpeg::command(ffmpeg)
         .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-thread_queue_size", "8", "-f", "lavfi", "-i", "nullsrc=s=16x16:d=0.04", "-f", "null", "-"])
@@ -186,14 +189,11 @@ fn probe_input_queue_option(ffmpeg: &std::path::Path) {
         .map(|s| s.success())
         // If FFmpeg can't even be probed, keep the old behaviour; launching it reports the real problem.
         .unwrap_or(true);
-    INPUT_QUEUE_OPT.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
     if !ok {
-        log::info!("this FFmpeg does not accept -thread_queue_size on inputs; leaving it out");
+        log::info!("{} does not accept -thread_queue_size on inputs; leaving it out", ffmpeg.display());
     }
-}
-
-fn input_queue_supported() -> bool {
-    INPUT_QUEUE_OPT.load(Ordering::Relaxed) != 2
+    cache.lock().insert(ffmpeg.to_path_buf(), ok);
+    ok
 }
 
 fn tqs(supported: bool) -> &'static [&'static str] {
@@ -213,7 +213,9 @@ pub fn build_args(cfg: &OutputConfig, audio_ports: &[u16]) -> Vec<String> {
 /// video arrives already compressed by Ferrous's own GPU encoder and FFmpeg only muxes it
 /// (`-c:v copy`), the way OBS hands its encoder output to the muxer.
 pub fn build_args_for(cfg: &OutputConfig, audio_ports: &[u16], encoded: Option<&str>) -> Vec<String> {
-    build_args_with(cfg, audio_ports, encoded, input_queue_supported())
+    // Assume the option is supported; `Output` probes the configured FFmpeg first and calls
+    // `build_args_with` with the answer.
+    build_args_with(cfg, audio_ports, encoded, true)
 }
 
 /// [`build_args_for`] with the `-thread_queue_size` decision passed in, so tests can cover both
@@ -422,8 +424,8 @@ impl Output {
             let l = TcpListener::bind("127.0.0.1:0")?;
             ports.push(l.local_addr()?.port());
         }
-        probe_input_queue_option(&cfg.ffmpeg);
-        let argv = build_args_for(&cfg, &ports, encoded);
+        let input_queue = input_queue_supported(&cfg.ffmpeg);
+        let argv = build_args_with(&cfg, &ports, encoded, input_queue);
         log::info!("ffmpeg {}", redact(&argv).join(" "));
 
         let mut child = ffmpeg::command(&cfg.ffmpeg)
