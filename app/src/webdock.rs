@@ -52,7 +52,7 @@ pub fn open_external(url: &str) {
     }
 }
 
-/// Makes a typed address loadable: "twitch.tv/x" becomes "https://twitch.tv/x".
+/// Makes a typed address loadable: `twitch.tv/x` becomes <https://twitch.tv/x>.
 pub fn normalize_url(url: &str) -> String {
     let u = url.trim();
     if u.is_empty() || u.contains("://") || u.starts_with("about:") || u.starts_with("data:") {
