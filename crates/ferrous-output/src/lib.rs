@@ -97,7 +97,7 @@ pub fn stream_url(server: &str, key: &str) -> String {
 }
 
 pub fn recording_path(folder: &Path, filename_format: &str, format: RecordingFormat) -> PathBuf {
-    let stem = chrono::Local::now().format(filename_format).to_string();
+    let stem = jiff::ZonedDateTime::now().strftime(filename_format).to_string();
     let mut path = folder.join(format!("{stem}.{}", format.extension()));
     let mut n = 2;
     while path.exists() {
@@ -1031,6 +1031,22 @@ mod tests {
                 (w * h * 4) as f64 / 1e6
             );
         }
+    }
+
+    #[test]
+    fn recording_path_follows_the_strftime_format_and_avoids_clashes() {
+        let dir = std::env::temp_dir().join(format!("ferrous-rec-path-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = recording_path(&dir, "test-%Y", RecordingFormat::Mkv);
+        let name = p.file_name().unwrap().to_string_lossy().to_string();
+        assert!(name.starts_with("test-"), "{name}");
+        assert!(name.ends_with(".mkv"), "{name}");
+        assert_eq!(name.len(), "test-YYYY.mkv".len(), "{name}");
+        std::fs::write(&p, b"x").unwrap();
+        let p2 = recording_path(&dir, "test-%Y", RecordingFormat::Mkv);
+        assert_ne!(p2, p);
+        assert!(p2.to_string_lossy().contains(" (2).mkv"), "{p2:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

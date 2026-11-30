@@ -4,9 +4,6 @@ all-features = true
 [advisories]
 version = 2
 yanked = "warn"
-# chrono is unmaintained (RUSTSEC-2026-0543) but used for one `Local::now().format(...)` call on
-# the recording filename; replace it with a maintained crate before the next major release.
-ignore = ["RUSTSEC-2026-0543"]
 
 [licenses]
 version = 2

@@ -246,7 +246,7 @@ pub struct RecordSettings {
     pub encoder: EncoderSettings,
     pub audio_codec: AudioCodec,
     pub audio_bitrate_kbps: u32,
-    /// chrono format string for the file name.
+    /// `strftime` format string for the file name.
     pub filename_format: String,
     /// Audio tracks written to the file (bit 0 = track 1). MKV/MOV/MP4 support several.
     #[serde(default = "track1")]

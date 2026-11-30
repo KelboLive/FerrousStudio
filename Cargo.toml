@@ -58,7 +58,7 @@ serde_json = "1"
 crossbeam-channel = "0.5"
 parking_lot = "0.12"
 rayon = "1"
-chrono = "0.4"
+jiff = "1"
 dirs = "6"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif", "webp"] }
 cpal = "0.18"
