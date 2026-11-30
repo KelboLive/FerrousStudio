@@ -44,13 +44,15 @@ ristretto255 group. The crate is MIT/Apache-2.0; its dependencies are covered by
 was the alternative. No group or key schedule is hand-rolled.
 
 **Suite note.** The crate calls its ristretto255 configuration its own suite: the RFC 9382 test
-vectors cover the P-256 suite, and ristretto255's `M`/`N` constants are not derived the RFC 9380 way.
-That is a statement about cross-implementation interoperability, not about the security of the
-construction. Ferrous Link only ever pairs two copies of the same build, so both sides use the same
-suite and there is no third-party peer to interoperate with. The tests below demonstrate the
-security properties we rely on (fresh shares, no offline verifier, transcript-bound confirmation).
-If a future version needs to pair with another implementation, switch to the crate's P-256 suite —
-its wire format and `w` derivation differ, so that would be a new protocol version.
+vectors cover the P-256 suite, and ristretto255's `M`/`N` constants are derived from SHA-512 labels
+with `from_uniform_bytes`, not the RFC 9380 `hash_to_curve` method. That is a statement about
+cross-implementation interoperability, not about the security of the construction: the points are
+still nothing-up-my-sleeve group elements with unknown discrete logs. Ferrous Link only ever pairs
+two copies of the same build, so both sides use the same suite and there is no third-party peer to
+interoperate with. The tests below demonstrate the security properties we rely on (fresh shares, no
+offline verifier, transcript-bound confirmation). If a future version needs to pair with another
+implementation, switch to the crate's P-256 suite — its wire format and `w` derivation differ, so
+that would be a new protocol version.
 
 Group and hash: ristretto255 with SHA-512 for SPAKE2, as in the crate's suite. The session key is
 split with SHA-256 domain labels into the two record keys; no separate HKDF is used.
