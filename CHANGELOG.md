@@ -18,6 +18,12 @@ Newest first. Each entry lists what changed for users; the detail and test evide
 - New [`docs/GUIDE.md`](docs/GUIDE.md): first run, sources, audio, recording, streaming, the vertical
   canvas, two-PC Ferrous Link and troubleshooting. **Help → User guide** opens it.
 
+### Performance
+- An idle **Ferrous Link** no longer keeps the compositor running. A Program Link with no connected
+  receiver does not composite the canvas, and a zero-copy Hardware Link's GPU encoder is fed only
+  while an output or a Link receiver is active. With every preview hidden, the idle cost is
+  capture-only instead of a full 60 fps composite and encode.
+
 ## v1.0.3
 
 ### Security

@@ -1364,6 +1364,9 @@ fn render_loop(shared: Arc<Shared>, audio: Arc<AudioEngine>, video: ferrous_core
         let divisor = if pcfg.max_fps == 0 { 1 } else { u64::from(fps.div_ceil(pcfg.max_fps.max(1))) };
         let preview_due = pcfg.enabled && frame_no.is_multiple_of(divisor);
         let main_due = preview_due && pcfg.main;
+        // A Link that nobody is receiving does not need the program picture. `has_clients` is set
+        // when the handshake finishes, before the first frame is pushed, so this cannot deadlock.
+        let program_link_active = shared.links.lock().iter().any(|l| matches!(l.cfg.target, ferrous_core::LinkSourceTarget::Program) && l.sender.has_clients());
         if !pcfg.enabled {
             // Re-enabling must publish at once, even for a static scene.
             preview_src = None;
@@ -1470,17 +1473,32 @@ fn render_loop(shared: Arc<Shared>, audio: Arc<AudioEngine>, video: ferrous_core
         // GPU encoders copy the program picture as it is composed; during a transition the blend is
         // made on the CPU, so they get that instead (below).
         let in_transition = transition.is_some();
-        let encoding = compositor.gpu_encoder_count() > 0;
+        // A GPU encoder can outlive its consumer: a zero-copy Hardware Link creates one when the Link
+        // starts, and the compositor keeps it for its lifetime. Feed and tick it only while an output
+        // is actually running or a Program Link has a receiver; otherwise an idle Hardware Link kept
+        // compositing and encoding every frame with the preview hidden.
+        let outputs_active = {
+            let o = shared.outputs.lock();
+            o.record.is_some()
+                || o.stream.is_some()
+                || o.replay.is_some()
+                || o.replay_vertical.is_some()
+                || o.vcam.is_some()
+                || o.extras.iter().any(|e| e.output.is_some())
+        };
+        let encoding = compositor.gpu_encoder_count() > 0 && (outputs_active || program_link_active);
         if encoding && !in_transition {
             compositor.set_encode_pts(Some(frame_no));
         }
+        let main_output = {
+            let o = shared.outputs.lock();
+            o.record.is_some() || o.stream.is_some() || o.replay.is_some() || o.vcam.is_some() || o.extras.iter().any(|e| !e.vertical && e.output.is_some())
+        };
         // Nothing uses the main canvas this frame (vertical-only on screen, or the window minimised,
-        // and no output, Link, virtual camera, studio mode or transition): don't composite it.
+        // and no output, active Program Link, virtual camera, studio mode or transition): don't
+        // composite it.
         let main_idle =
-            !(pcfg.enabled && pcfg.main) && !in_transition && !encoding && shared.studio_scene.lock().is_none() && shared.links.lock().is_empty() && {
-                let o = shared.outputs.lock();
-                o.record.is_none() && o.stream.is_none() && o.replay.is_none() && o.vcam.is_none() && o.extras.iter().all(|e| e.vertical)
-            };
+            !main_canvas_needed(pcfg.enabled && pcfg.main, in_transition, encoding, shared.studio_scene.lock().is_some(), program_link_active, main_output);
         let to = if main_idle {
             VideoFrame { width: video.base_width, height: video.base_height, data: Arc::new(Vec::new()), nv12: None, nv12_jfif: false, gpu: None }
         } else {
@@ -1805,6 +1823,11 @@ fn render_loop(shared: Arc<Shared>, audio: Arc<AudioEngine>, video: ferrous_core
             fps_window = (Instant::now(), 0);
         }
     }
+}
+
+/// Whether the program canvas has any consumer this frame. A clientless Link is not one.
+fn main_canvas_needed(preview_main: bool, in_transition: bool, encoding: bool, studio: bool, program_link: bool, main_output: bool) -> bool {
+    preview_main || in_transition || encoding || studio || program_link || main_output
 }
 
 struct ActiveLink {
@@ -2465,6 +2488,18 @@ fn restart(shared: &Shared, audio: &AudioEngine, r: Restart) {
 mod idle_tests {
     use super::*;
     use ferrous_core::{SceneCollection, SourceConfig};
+
+    /// Every consumer keeps the program canvas awake; an idle app (none of them) does not.
+    #[test]
+    fn a_clientless_link_does_not_need_the_program_canvas() {
+        assert!(!main_canvas_needed(false, false, false, false, false, false));
+        assert!(main_canvas_needed(true, false, false, false, false, false), "preview");
+        assert!(main_canvas_needed(false, true, false, false, false, false), "transition");
+        assert!(main_canvas_needed(false, false, true, false, false, false), "an encoder");
+        assert!(main_canvas_needed(false, false, false, true, false, false), "studio mode");
+        assert!(main_canvas_needed(false, false, false, false, true, false), "a Link with a receiver");
+        assert!(main_canvas_needed(false, false, false, false, false, true), "an output");
+    }
 
     fn color() -> SourceConfig {
         SourceConfig::Color { bgra: [1, 2, 3, 255], width: 16, height: 16 }

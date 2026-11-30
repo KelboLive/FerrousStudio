@@ -38,6 +38,11 @@ one-off measurements so they do not slow CI.
 
 ## Fixed in this pass
 
+- **An idle Link no longer keeps the compositor awake.** A Program Link with no connected receiver
+  used to force a full 60 fps composite, and a zero-copy Hardware Link created its GPU encoder at
+  startup, which the engine counted as "encoding" even before anyone connected. The engine now treats
+  a program Link as a consumer only while `has_clients()` is true, and feeds/tick a GPU encoder only
+  while an output or a receiver is active. With the preview hidden, the idle cost drops to capture.
 - **Link: no needless queue work when the encoder is busy.** The sender's frame queue holds one
   frame. It used to build the queued value before `try_send` even when the queue was full; it now
   checks `is_full()` first. This is a micro-optimization: `VideoFrame` pixel data is `Arc`-shared,
