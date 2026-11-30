@@ -519,6 +519,9 @@ pub struct UiSettings {
     pub preview_enabled: bool,
     /// Preview frame-rate cap; 0 = the canvas frame rate.
     pub preview_max_fps: u32,
+    /// While recording or streaming, cap an uncapped preview at 30 fps: it halves the preview's
+    /// readback without touching the output picture.
+    pub preview_30_while_live: bool,
     /// One-time layout updates already applied to `layout` (1: the
     /// Properties dock closed when properties moved to the right-click menu).
     pub layout_rev: u32,
@@ -578,6 +581,7 @@ impl Default for UiSettings {
             custom_docks: Vec::new(),
             preview_enabled: true,
             preview_max_fps: 0,
+            preview_30_while_live: true,
             layout_rev: 0,
             theme: "ember".into(),
             glass: 2,

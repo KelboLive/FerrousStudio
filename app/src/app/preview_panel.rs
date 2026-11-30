@@ -1,11 +1,24 @@
 use super::*;
 
+/// The preview rate for this frame. While recording or streaming, an uncapped preview is halved to
+/// 30 fps (unless the user turned that off); a user-chosen 15/30 is kept, and 60 is capped at 30.
+fn preview_rate(ui: &ferrous_core::UiSettings, live: bool) -> u32 {
+    if !(live && ui.preview_30_while_live) {
+        return ui.preview_max_fps;
+    }
+    match ui.preview_max_fps {
+        0 => 30,
+        fps => fps.min(30),
+    }
+}
+
 impl FerrousApp {
     /// Tells the engine what preview the UI will actually show: none while
     /// disabled, minimised or with no preview dock on screen; otherwise at
     /// the size it was drawn last frame and at the chosen rate.
     pub(super) fn sync_preview_config(&mut self, ctx: &egui::Context) {
         let minimised = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        let live = self.engine.is_recording() || self.engine.is_streaming();
         let (main_px, vert_px) = std::mem::take(&mut self.preview_px);
         let (cw, _) = self.canvas_size();
         let vw = self.vertical_size().map(|(w, _)| w).unwrap_or(1080.0);
@@ -17,7 +30,7 @@ impl FerrousApp {
             // draw its preview at all.
             main: main_px > 0 || self.projector_open,
             vertical: vert_px > 0,
-            max_fps: self.settings.ui.preview_max_fps,
+            max_fps: preview_rate(&self.settings.ui, live),
             width: if main_px > 0 { fit(main_px, cw) } else { self.preview_sent.map_or(1280, |c| c.width) },
             vertical_width: if vert_px > 0 { fit(vert_px, vw) } else { self.preview_sent.map_or(720, |c| c.vertical_width) },
         };
@@ -288,5 +301,23 @@ impl FerrousApp {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_live_preview_is_capped_at_30_without_overriding_a_lower_choice() {
+        let mut ui = ferrous_core::UiSettings::default();
+        assert_eq!(preview_rate(&ui, false), 0, "idle follows the canvas rate");
+        assert_eq!(preview_rate(&ui, true), 30, "live halves an uncapped preview");
+        ui.preview_max_fps = 15;
+        assert_eq!(preview_rate(&ui, true), 15);
+        ui.preview_max_fps = 60;
+        assert_eq!(preview_rate(&ui, true), 30);
+        ui.preview_30_while_live = false;
+        assert_eq!(preview_rate(&ui, true), 60, "the user can keep a 60 fps preview while live");
     }
 }

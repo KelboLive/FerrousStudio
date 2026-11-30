@@ -28,6 +28,8 @@ pub fn preview_menu(ui: &mut egui::Ui, settings: &mut UiSettings) {
                 ui.selectable_value(&mut settings.preview_max_fps, fps, label);
             }
         });
+        ui.checkbox(&mut settings.preview_30_while_live, "30 fps preview while recording or streaming")
+            .on_hover_text("Halves the preview's readback while live. The recorded and streamed picture is unaffected.");
     });
 }
 

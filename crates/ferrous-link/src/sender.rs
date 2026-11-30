@@ -690,8 +690,7 @@ impl LinkSender {
             return;
         }
         if self.frames.is_full() {
-            // Do not clone a 4K frame just to discover the one-slot queue is full: that copy was
-            // paid on every skipped frame while the encoder was busy.
+            // The encoder is still busy with the last frame. Do not build the queued value first.
             self.stats.frames_skipped.fetch_add(1, Ordering::Relaxed);
             return;
         }

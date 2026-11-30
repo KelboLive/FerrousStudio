@@ -24,11 +24,14 @@ Newest first. Each entry lists what changed for users; the detail and test evide
   took 8) to under a minute.
 
 ### Performance
-- **Ferrous Link** no longer clones a full frame when its one-slot encoder queue is full (about
-  33 MB per skipped 4K frame), and the receiver hands the decrypted frame to the decoder without
-  copying it again. Discovery and receiver bookkeeping are capped or pruned.
+- **Ferrous Link** no longer copies the received payload a second time before decoding (a 4K
+  lossless frame is tens of megabytes), and avoids pointless queue work when its one-slot encoder
+  queue is full. Discovery and receiver bookkeeping are capped or pruned.
 - The **Performance Monitor** forgets sources that have been removed instead of keeping their
   histories and smoothing values for the rest of the session.
+- An uncapped **preview is limited to 30 fps while recording or streaming** by default, halving the
+  preview readback without touching the recorded or streamed picture. It can be turned off under
+  View → Preview.
 - Added [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) with the measured costs, the remaining
   candidates and the profiling procedure.
 

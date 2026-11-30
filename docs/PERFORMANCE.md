@@ -23,7 +23,14 @@ why the window frame-rate cap and the preview cap exist.
 |---|---|---|
 | `SceneCollection` deep compare, 400 items | 2.79 µs | Not a bottleneck; the engine can keep its change check. |
 | `SceneCollection` clone, 400 items | 18.7 µs | Only paid when the scene changes; fine. |
+| `render_bench`, GPU, 1080p60 light | 2.25 ms work/frame, 0 lagged | Plenty of headroom. |
+| `render_bench`, GPU, 1080p60 + vertical + Link | 5.07 ms work/frame, 0 lagged | Vertical canvas is 2.10 ms of it. |
+| `render_bench`, CPU, 1080p60 light | 2.01 ms work/frame | Test-pattern sources; a real capture adds more. |
 | `ferrous-link` e2e suite (13 tests, serial) | 36 s | Was 11 minutes with one test at 482 s, then hung; fixed. |
+
+The engine numbers are from `cargo run --release -p ferrous-engine --example render_bench -- 10 gpu light`
+on an RTX 4070 Ti SUPER. The sources are test patterns, so they measure the engine and preview, not a
+real game capture or encoder. Use the same example with `heavy` and `cpu` to compare a change.
 
 The measurements were taken in a release build on the development PC with a small temporary
 benchmark. The scene-compare benchmark was deleted after the number was recorded; do the same for
@@ -31,16 +38,18 @@ one-off measurements so they do not slow CI.
 
 ## Fixed in this pass
 
-- **Link: no full-frame copy when the encoder queue is full.** The sender's frame queue holds one
-  frame. It used to `clone()` the frame before `try_send`, so every skipped 4K frame copied about
-  33 MB before being dropped. It now checks `is_full()` first. The skip policy is unchanged: the
-  frame is still dropped while the encoder is behind; only the copy made before finding that out is
-  gone.
+- **Link: no needless queue work when the encoder is busy.** The sender's frame queue holds one
+  frame. It used to build the queued value before `try_send` even when the queue was full; it now
+  checks `is_full()` first. This is a micro-optimization: `VideoFrame` pixel data is `Arc`-shared,
+  so queueing a frame was already an Arc bump, not a pixel copy.
 - **Link: no second copy of the received payload.** The decrypted message body is moved to the
   decoder (the decoder skips the one-byte message type) instead of copying the payload into a new
-  `Vec`; a 4K lossless frame is tens of megabytes.
+  `Vec`; a 4K lossless frame is tens of megabytes. This one is real: the payload copy was per frame.
 - **Bounded discovery memory.** Unauthenticated beacons can no longer grow the remembered-name map
   without bound (128 names) or the live-sender map (64 senders).
+- **A live preview is capped at 30 fps.** While recording or streaming, an uncapped preview is
+  throttled to 30 fps (a user-chosen 15/30 is kept, and 60 is capped to 30). This halves the preview
+  readback while the output picture stays exactly the same. Turn it off under View → Preview.
 - **Link receiver registry is pruned** when a receiver starts, so old entries do not accumulate.
 - **Performance Monitor forgets removed sources.** Per-source histories and the smoothing values
   (`s<id>`, `c<id>`, `g<id>`) are pruned every few seconds, so adding and removing sources for hours
@@ -65,7 +74,7 @@ quality tests. The built-in benchmark and the exact-pixel Link tests are the fir
 
 | Candidate | Why it is still there | How to decide |
 |---|---|---|
-| One frame clone per accepted Link frame | `push_frame(&VideoFrame)` cannot take ownership; the engine reuses the canvas for other outputs. An `Arc<VideoFrame>` through the output interface would remove it, but that is a wider change. | Measure `memcpy`/CPU time in a 4K Link session; move only if it is visible. |
+| Link encoding on the CPU | JPEG and lossless Links encode on worker threads; JPEG uses all cores but one and can compete with a game. Hardware Links encode on NVENC. | Look at the encoding PC's CPU while a Link is live; switch that Link to a Hardware codec if it is visible. |
 | `Engine::perf()` and `Engine::status()` snapshots | They clone small maps/strings once or twice per frame for the docks. | The 400-item comparison suggests this is far below 1 ms; measure before changing the API. |
 | GPU read-back and format conversion | The compositor reads back only the form needed that frame (NV12, JPEG's YCbCr, BGRA for preview/vcam), but 4K read-back is still the dominant cost. | Performance Monitor GPU time and frame budget; WPR/WPA trace. |
 | Browser sources and the OBS host | WebView2 and `libobs` own most of their memory, and their cost depends on the page/plugin. | Watch the helper PIDs in the Performance Monitor; the diagnostics zip records their PIDs. |
