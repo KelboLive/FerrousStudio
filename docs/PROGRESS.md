@@ -1380,3 +1380,33 @@ are piped back to back into FFmpeg. Reproduced and fixed locally (gaps of 32–4
 
 **Startup "frame size mismatch".** The first frame or two after a vertical output starts come from a read-back
 requested before the output existed (preview only, no picture); they are now skipped quietly.
+
+## UI simplification pass: done
+
+**Goal.** The Advanced layout had grown a seven-row Controls panel, seven top-bar menus and eight
+Settings tabs. The defaults now carry only what a recording or stream needs; the rest is one click
+away rather than removed.
+
+**Top bar.** Profile and Scene Collection became one **Project** menu. The **Edit** menu is gone:
+Transform already lives in a source's right-click menu, and Settings moved to **File**, the ⚙ button
+and **Ctrl+,**. View gained **Focus mode: preview + controls**, which closes every other dock.
+Menus: seven to five.
+
+**Controls.** Record and Stream are the two primary buttons, in the same order as Simple mode.
+Settings and Recordings sit under them. Replay, the virtual camera and Studio Mode moved into a
+collapsed **More** row; it opens itself while any of them is active, so Stop is never hidden.
+
+**Settings.** General, Stream, Recording, Video and Audio stay on the tab row; Hotkeys, Ferrous Link
+and Advanced moved under **More**. Search still indexes every setting. The encoder's advanced
+options were already collapsed.
+
+**Scenes and Sources.** Add, Remove and Rename are words now, not lone symbols. Move and undo stay
+icons with tooltips and are grouped apart.
+
+**Accessibility.** The app already builds eframe with AccessKit; labels and tooltips carry the
+meaning of icon-only actions, and every new control keeps a keyboard-reachable button. The top-bar
+Simple/Advanced switch and the Focus mode entry are plain buttons.
+
+**Verified.** `cargo check -p ferrous`, `cargo clippy -p ferrous --all-targets`, `cargo test -p
+ferrous --bins` (49 tests), `cargo fmt --check`. Screenshots at desktop and phone width are still
+to be taken on the Windows PC.
