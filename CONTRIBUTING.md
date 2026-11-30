@@ -1,0 +1,53 @@
+# Contributing
+
+Ferrous Studio is a Windows recording and streaming studio written in Rust. The crate layout and
+the data path are described in the [README](README.md#architecture); what has and hasn't run on
+real hardware is in [`docs/HARDWARE.md`](docs/HARDWARE.md).
+
+## Setup
+
+- Windows 10 1809+ (64-bit), the Visual Studio "Desktop development with C++" workload, and the
+  Windows SDK.
+- Rust **1.100.0** (the version CI pins). `rustup toolchain install 1.100.0`.
+- FFmpeg on `PATH` or set in Settings → Advanced. The BtbN GPL build the releases use is pinned in
+  `.github/workflows/windows.yml`.
+- `cargo install cargo-nextest --locked` and `cargo install cargo-deny --locked` for the same
+  checks CI runs.
+
+```powershell
+cargo run --release -p ferrous
+```
+
+## Checks before a pull request
+
+These are exactly what the `checks` and `test` jobs run:
+
+```powershell
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo deny check
+cargo nextest run --workspace --profile ci --locked
+cargo test --workspace --doc --locked
+```
+
+`cargo deny` reads `deny.toml` (licences, advisories, sources). If a new dependency needs a licence
+that is not listed, add it to the allow list with a reason, or pick another dependency.
+
+The end-to-end suites start real FFmpeg and need it on `PATH`. GPU compositor tests skip when the
+adapter is software (WARP/llvmpipe); see `docs/HARDWARE.md`. Some tests need Edge/WebView2 (browser
+source) or an OBS install (plugin bridge) and skip or fail without them.
+
+## Pull requests
+
+- One reviewable behaviour per pull request; unrelated refactors and formatting go separately.
+- Include the exact command and the observed result, and say whether a passing result is a
+  hardware pass or a capability skip.
+- UI changes: include a screenshot. Public capability or build changes: update the README or
+  `docs/` in the same pull request.
+- Keep credentials, captures and `out/` out of the repository.
+- Contributions are accepted under GPL-2.0-or-later.
+
+## Releases
+
+Tagging is documented in [`docs/RELEASING.md`](docs/RELEASING.md). Pushing a `v*` tag publishes the
+installer, the portable zip and `SHA256SUMS` with build provenance.
