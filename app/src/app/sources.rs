@@ -105,7 +105,7 @@ impl FerrousApp {
             }
             ui.horizontal_wrapped(|ui| {
                 let mut template = None;
-                ui.menu_button("+ New", |ui| {
+                ui.menu_button("+ Scene", |ui| {
                     ui.set_min_width(260.0);
                     if ui.button("Empty scene").clicked() {
                         template = Some(Template::Blank);
@@ -124,14 +124,14 @@ impl FerrousApp {
                     self.add_scene_from_template(t);
                 }
                 let can_remove = self.scenes.scenes.len() > 1;
-                if ui.add_enabled(can_remove, egui::Button::new("−")).on_hover_text("Remove scene").clicked() {
+                if ui.add_enabled(can_remove, egui::Button::new("Remove")).on_hover_text("Remove the selected scene").clicked() {
                     let i = self.edit_index();
                     let name = self.scenes.scenes[i].name.clone();
                     self.scenes.remove_scene(i);
                     self.studio_scene = self.studio_scene.min(self.scenes.scenes.len() - 1);
                     self.toast_undo(format!("Deleted scene “{name}”"));
                 }
-                if ui.button("✏").on_hover_text("Rename (or double-click)").clicked() {
+                if ui.button("Rename").on_hover_text("Rename (or double-click a scene)").clicked() {
                     let i = self.edit_index();
                     self.rename = Some(Rename::Scene(i, self.scenes.scenes[i].name.clone()));
                 }
@@ -264,11 +264,11 @@ impl FerrousApp {
                 }
             }
             ui.horizontal_wrapped(|ui| {
-                if ui.button("+").on_hover_text("Add a source").clicked() {
+                if ui.button("+ Source").on_hover_text("Add a source to this scene").clicked() {
                     self.add_source.open();
                 }
                 let sel = self.selected;
-                if ui.add_enabled(sel.is_some(), egui::Button::new("−")).on_hover_text("Remove source").clicked() {
+                if ui.add_enabled(sel.is_some(), egui::Button::new("Remove")).on_hover_text("Remove the selected source").clicked() {
                     if let Some(id) = sel {
                         self.source_action(id, SourceAction::Remove, false);
                     }
@@ -279,6 +279,7 @@ impl FerrousApp {
                 if ui.add_enabled(sel.is_some(), egui::Button::new("⬇")).on_hover_text("Move down").clicked() {
                     self.move_selected(-1);
                 }
+                ui.separator();
                 if ui.add_enabled(self.history.can_undo(), egui::Button::new("↶")).on_hover_text("Undo (Ctrl+Z)").clicked() {
                     self.undo_edit();
                 }

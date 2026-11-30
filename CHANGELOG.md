@@ -33,6 +33,8 @@ Newest first. Each entry lists what changed for users; the detail and test evide
   and Studio Mode sit in a collapsed **More** row that opens by itself while one of them is running.
 - **Settings** shows the five everyday tabs; Hotkeys, Ferrous Link and Advanced are under **More**.
   The search box still finds every setting.
+- **Scenes and Sources** use words for Add, Remove and Rename instead of lone symbols; the move and
+  undo buttons keep their tooltips and are grouped separately.
 
 ### Build and release
 - The Link end-to-end tests run one at a time in CI; the suite went from about 11 minutes (one test
