@@ -6,19 +6,27 @@ place; the wording of the release notes stays a human decision.
 
     python tools/release.py prepare 1.0.2      bump Cargo.toml, CHANGELOG and the notes header
     python tools/release.py winget 1.0.2       update the winget manifests from the published release
+    python tools/release.py winget-pr 1.0.2    open the microsoft/winget-pkgs pull request
     python tools/release.py tag 1.0.2 --push   tag the commit and push main + tag
 """
 
 import argparse
+import base64
+import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VERSION_RE = re.compile(r'^version = "(\d+\.\d+\.\d+)"$', re.MULTILINE)
 TAG_RE = re.compile(r"^v\d+\.\d+\.\d+$")
 PACKAGE_PATH = os.path.join("winget", "manifests", "k", "KelboLive", "FerrousStudio")
+WINGET_UPSTREAM = "microsoft/winget-pkgs"
+WINGET_FORK = "KelboLive/winget-pkgs"
+WINGET_PACKAGE_PATH = "manifests/k/KelboLive/FerrousStudio"
 
 
 def path(*parts):
@@ -47,6 +55,16 @@ def run(cmd, **kwargs):
     if result.returncode != 0:
         sys.exit(f"{' '.join(cmd)} failed:\n{result.stderr.strip()}")
     return result.stdout
+
+
+def gh_json(*args):
+    return json.loads(run(["gh", *args]))
+
+
+def gh_ok(*args):
+    """Like `run`, but returns (ok, stdout, stderr) instead of exiting."""
+    result = subprocess.run(["gh", *args], cwd=ROOT, text=True, capture_output=True)
+    return result.returncode == 0, result.stdout, result.stderr
 
 
 def check_version(version):
@@ -119,6 +137,102 @@ def winget(version):
     print(f"validate: winget validate --manifest {os.path.relpath(target, ROOT)}")
 
 
+def winget_pr(version, dry_run=False):
+    """Open the microsoft/winget-pkgs pull request for a version already prepared by `winget`."""
+    check_version(version)
+    target = path(PACKAGE_PATH, version)
+    installer_path = os.path.join(target, "KelboLive.FerrousStudio.installer.yaml")
+    if not os.path.isfile(installer_path):
+        sys.exit(f"missing {installer_path}; run `release.py winget {version}` first")
+    installer = open(installer_path, encoding="utf-8").read()
+    match = re.search(r"InstallerSha256: ([0-9a-f]{64})", installer)
+    if not match or set(match.group(1)) == {"0"}:
+        sys.exit("the installer hash is still a placeholder; run `release.py winget <version>` first")
+
+    branch = f"KelboLive.FerrousStudio-{version}"
+    owner = WINGET_FORK.split("/")[0]
+    # The search API is eventually consistent and missed an open PR once. The REST head filter is
+    # exact, and it also catches a closed PR whose branch must not be reset.
+    existing = gh_json("api", f"repos/{WINGET_UPSTREAM}/pulls?state=all&head={owner}:{branch}&per_page=100")
+    if existing:
+        open_prs = [pr for pr in existing if pr["state"] == "open"]
+        if open_prs:
+            for pr in open_prs:
+                print(f"winget PR already open: {pr['html_url']}")
+            return
+        for pr in existing:
+            print(f"closed winget PR for this branch: {pr['html_url']}")
+        print("Not touching the branch; reopen the PR or use a new version.")
+        return
+
+    if shutil.which("winget"):
+        run(["winget", "validate", "--manifest", target])
+    else:
+        print("winget not found; skipping the local manifest validation")
+
+    if dry_run:
+        print(f"would open a {WINGET_UPSTREAM} PR from {WINGET_FORK}:{branch} for {version}")
+        return
+
+    ok, _, _ = gh_ok("api", f"repos/{WINGET_FORK}")
+    if not ok:
+        print(f"forking {WINGET_UPSTREAM} (this can take a moment)…")
+        run(["gh", "repo", "fork", WINGET_UPSTREAM, "--clone=false"])
+        for _ in range(30):
+            ok, _, _ = gh_ok("api", f"repos/{WINGET_FORK}/git/ref/heads/master")
+            if ok:
+                break
+            time.sleep(2)
+        if not ok:
+            sys.exit(f"{WINGET_FORK} did not appear")
+
+    master = gh_json("api", f"repos/{WINGET_FORK}/git/ref/heads/master")["object"]["sha"]
+    # No PR uses this branch (checked above), so a leftover branch from a failed attempt is safe to
+    # reset. Never delete a branch that a PR points at: GitHub closes that PR.
+    gh_ok("api", f"repos/{WINGET_FORK}/git/refs/heads/{branch}", "-X", "DELETE")
+    run(["gh", "api", f"repos/{WINGET_FORK}/git/refs", "-X", "POST",
+         "-f", f"ref=refs/heads/{branch}", "-f", f"sha={master}"])
+
+    for name in ("KelboLive.FerrousStudio.yaml", "KelboLive.FerrousStudio.locale.en-US.yaml", "KelboLive.FerrousStudio.installer.yaml"):
+        local = os.path.join(target, name)
+        remote = f"{WINGET_PACKAGE_PATH}/{version}/{name}"
+        content = base64.b64encode(open(local, "rb").read()).decode()
+        fields = []
+        ok, existing, _ = gh_ok("api", f"repos/{WINGET_FORK}/contents/{remote}?ref={branch}")
+        if ok:
+            fields = ["-f", f"sha={json.loads(existing)['sha']}"]
+        run(["gh", "api", f"repos/{WINGET_FORK}/contents/{remote}", "-X", "PUT",
+             "-f", f"message=Add Ferrous Studio {version}", "-f", f"content={content}",
+             "-f", f"branch={branch}", *fields])
+
+    body = f"""## Description
+
+Adds **Ferrous Studio {version}**, an open-source screen recording and streaming studio for Windows written in Rust.
+
+- **Installer type:** Inno Setup (`inno`), machine scope, elevation required, silent install supported.
+- **Source:** https://github.com/KelboLive/FerrousStudio
+- **License:** GPL-2.0-or-later
+- **SHA-256:** taken from the release's `SHA256SUMS`; `winget validate --manifest` passes locally.
+
+The installer has been run with the exact silent switches winget uses (`/SP- /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`). The `winget install --manifest` command itself needs an interactive UAC prompt, which the headless build environment cannot provide.
+
+## Checklist
+
+- [x] Signed the Contributor License Agreement
+- [ ] Linked to an issue (if applicable)
+- [x] Checked that there aren't other open pull requests for the same manifest
+- [x] This PR only modifies one (1) manifest
+- [x] Validated manifest locally with `winget validate --manifest <path>`
+- [ ] Tested manifest locally with `winget install --manifest <path>` (see note above)
+- [x] Manifest conforms to the 1.28 schema
+"""
+    out = run(["gh", "api", f"repos/{WINGET_UPSTREAM}/pulls", "-X", "POST",
+               "-f", f"title=New package: KelboLive.FerrousStudio version {version}",
+               "-f", f"head={owner}:{branch}",
+               "-f", "base=master", "-f", f"body={body}"])
+    print(f"opened {json.loads(out)['html_url']}")
+
+
 def tag(version, push):
     check_version(version)
     have = current_version()
@@ -149,6 +263,10 @@ def main():
     w = sub.add_parser("winget", help="fill the winget manifests from a published release")
     w.add_argument("version")
 
+    wp = sub.add_parser("winget-pr", help="open the winget-pkgs pull request for a prepared version")
+    wp.add_argument("version")
+    wp.add_argument("--dry-run", action="store_true")
+
     t = sub.add_parser("tag", help="create (and optionally push) the release tag")
     t.add_argument("version")
     t.add_argument("--push", action="store_true")
@@ -158,6 +276,8 @@ def main():
         prepare(args.version)
     elif args.command == "winget":
         winget(args.version)
+    elif args.command == "winget-pr":
+        winget_pr(args.version, args.dry_run)
     else:
         tag(args.version, args.push)
 

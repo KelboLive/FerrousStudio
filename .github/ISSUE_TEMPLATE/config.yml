@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/KelboLive/FerrousStudio/security/advisories/new
+    about: Please report security issues privately instead of opening a public issue.
+  - name: Documentation
+    url: https://github.com/KelboLive/FerrousStudio/tree/main/docs
+    about: Architecture, hardware validation, benchmarks, plugins, release notes and the Link threat model.
+  - name: Contributing and building
+    url: https://github.com/KelboLive/FerrousStudio/blob/main/CONTRIBUTING.md
+    about: Local setup, the checks CI runs and the pull-request expectations.

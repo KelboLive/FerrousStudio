@@ -1,0 +1,68 @@
+name: Bug report
+description: Something in Ferrous Studio is not working.
+title: "[Bug]: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. Before submitting, please run **Help → Save diagnostics…** and attach
+        the zip after creating the issue. It contains the log, your settings with stream keys, PINs
+        and passwords removed, your monitors and the encoder results.
+
+        For a security vulnerability, use the private advisory link instead (see the new-issue page).
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What did you do, what did you expect, and what happened instead?
+      placeholder: I clicked Start Recording and…
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The shortest sequence that shows the problem.
+      placeholder: |
+        1. Add …
+        2. Set … to …
+        3. Start …
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Ferrous Studio version
+      description: Shown in Help → Check for updates, or on the installer.
+      placeholder: 1.0.2
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version and build
+      description: For example Windows 11 24H2 (26100).
+      placeholder: Windows 11 24H2 (26100)
+    validations:
+      required: true
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU, driver and encoder
+      description: The graphics card and the encoder selected in Settings, if relevant.
+      placeholder: RTX 4070 Ti SUPER, driver 5xx.xx, NVENC HEVC
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics zip
+      description: Run Help → Save diagnostics…, then drag the zip into this issue (or paste the summary.txt).
+      placeholder: Drag the zip here after creating the issue.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: I searched the existing issues for the same problem.
+          required: true
+        - label: This is not a security vulnerability; I will use the private advisory link for that.
+          required: true

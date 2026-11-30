@@ -1,0 +1,58 @@
+name: Feature request
+description: Suggest an improvement or a new capability.
+title: "[Feature]: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Feature requests are most useful when they describe the problem, not only the proposed
+        control. Ferrous Studio is deliberately small: explain what the change would let you do
+        that you cannot do today.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Capture and sources
+        - Compositor, filters and transitions
+        - Encoding, recording and streaming
+        - Ferrous Link
+        - Audio
+        - Interface and accessibility
+        - Plugins and VST3
+        - Documentation and packaging
+        - Something else
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem would this solve?
+      description: Describe the workflow that is awkward or impossible today.
+      placeholder: When I record a vertical clip, I have to…
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What would you like to happen?
+      description: A control, a setting, a default, or a different workflow. Mockups are welcome.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives you have tried
+      description: Existing settings, plugins, scripts or another program.
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Hardware, Windows version, screenshots or a link to the relevant documentation.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: I searched the existing issues and discussions for this request.
+          required: true

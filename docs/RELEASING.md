@@ -20,8 +20,11 @@ A tag publishes the result as a GitHub release.
    `gh attestation verify FerrousStudio-X.Y.Z-Setup.exe --repo KelboLive/FerrousStudio`.
 6. Publish the winget version: copy `winget/manifests/k/KelboLive/FerrousStudio/<previous>` to
    `<version>`, run `python tools/release.py winget X.Y.Z` (it fills the installer URL and the
-   Setup.exe SHA-256 from the published `SHA256SUMS`), then `winget validate --manifest <dir>` and
-   submit one PR to `microsoft/winget-pkgs` (see `winget/README.md`).
+   Setup.exe SHA-256 from the published `SHA256SUMS`), then run
+   `python tools/release.py winget-pr X.Y.Z`. That validates the manifest, creates the fork branch,
+   uploads the three files and opens the PR (use `--dry-run` to preview). If a PR already exists for
+   that head branch it is left untouched. The first package may wait for an admin security review;
+   see `winget/README.md`.
 
 The Release step is deliberately tag-only (`startsWith(github.ref, 'refs/tags/v')`), so a branch
 push never publishes.

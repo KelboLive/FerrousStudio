@@ -24,11 +24,13 @@ installer, verifies its SHA-256 and then runs it.
 1. After the release is published, copy the previous version's directory to
    `.../FerrousStudio/<version>/`, then run `python tools/release.py winget <version>`: it takes the
    installer URL and SHA-256 from the published `SHA256SUMS` and updates the three files.
-2. Run `winget validate --manifest <dir>`.
-3. Submit to `microsoft/winget-pkgs` (one PR per version), for example with
+2. Run `python tools/release.py winget-pr <version>`: it validates the manifest, creates the fork
+   branch, uploads the three files and opens one PR. `--dry-run` previews it. It checks the exact
+   head branch, so a PR that already exists is left untouched.
+3. If you need to do it by hand, use
    [`wingetcreate`](https://github.com/microsoft/winget-create):
-   `wingetcreate submit --token <github-token> <installer-url>` or by copying the three files into a
-   fork under `manifests/k/KelboLive/FerrousStudio/<version>/` and opening a PR.
+   `wingetcreate submit --token <github-token> <installer-url>` or copy the three files into a fork
+   under `manifests/k/KelboLive/FerrousStudio/<version>/` and open a PR.
 
 The package is unsigned, so `winget` (and Windows SmartScreen) may still show a publisher warning;
 the manifest's hash is verified by winget before installation.
