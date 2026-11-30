@@ -28,11 +28,15 @@ These are exactly what the `checks` and `test` jobs run:
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo deny check
-cargo nextest run --workspace --profile ci --locked
-cargo test --workspace --doc --locked
+cargo nextest run --workspace --profile ci --cargo-profile ci-test --locked
+cargo test --workspace --doc --locked --profile ci-test
 $env:RUSTDOCFLAGS='-D warnings'; cargo doc --workspace --no-deps --locked; Remove-Item Env:RUSTDOCFLAGS
 python tools/check_links.py
 ```
+
+`ci-test` is a CI-only Cargo profile: dependencies compile unoptimised and the test bins keep line
+tables, which cuts a cold test build substantially. It does not affect release builds or the shipped
+binary.
 
 `cargo deny` reads `deny.toml` (licences, advisories, sources). If a new dependency needs a licence
 that is not listed, add it to the allow list with a reason, or pick another dependency.

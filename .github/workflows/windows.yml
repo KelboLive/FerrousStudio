@@ -45,6 +45,10 @@ jobs:
           components: clippy, rustfmt
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          # Only main writes caches. Pull requests and tags restore them; this repo is close to
+          # GitHub's 10 GB cache limit, and one-off keys would evict the set the next build needs.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
@@ -74,6 +78,10 @@ jobs:
           toolchain: ${{ env.RUST_VERSION }}
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          # Only main writes caches. Pull requests and tags restore them; this repo is close to
+          # GitHub's 10 GB cache limit, and one-off keys would evict the set the next build needs.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - uses: ./.github/actions/ffmpeg
         with:
@@ -85,11 +93,24 @@ jobs:
         with:
           tool: nextest
 
+      - name: Build tests
+        shell: pwsh
+        run: |
+          # A dependency build script (tract-linalg) has raced on Windows and panicked once while
+          # walking its generated sources; a clean retry builds. Real compile errors still fail
+          # after the second attempt.
+          for ($attempt = 1; $attempt -le 2; $attempt++) {
+            cargo test --no-run --workspace --profile ci-test --locked
+            if ($LASTEXITCODE -eq 0) { exit 0 }
+            if ($attempt -eq 2) { exit $LASTEXITCODE }
+            Write-Warning "The test build failed; retrying once."
+          }
+
       - name: Test (debug, one process per test)
-        run: cargo nextest run --workspace --profile ci --locked
+        run: cargo nextest run --workspace --profile ci --cargo-profile ci-test --locked
 
       - name: Doc tests
-        run: cargo test --workspace --doc --locked
+        run: cargo test --workspace --doc --locked --profile ci-test
 
       - name: Upload test report
         if: always()
@@ -113,6 +134,10 @@ jobs:
           toolchain: ${{ env.RUST_VERSION }}
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          # Only main writes caches. Pull requests and tags restore them; this repo is close to
+          # GitHub's 10 GB cache limit, and one-off keys would evict the set the next build needs.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - uses: ./.github/actions/ffmpeg
         with:
