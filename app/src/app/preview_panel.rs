@@ -140,7 +140,7 @@ impl FerrousApp {
         let mut menu_action = None;
         resp.context_menu(|ui| {
             if let Some((_, visible, locked, keep)) = target {
-                menu_action = source_menu(ui, visible, locked, keep);
+                menu_action = source_menu(ui, visible, locked, keep, None);
                 ui.separator();
             }
             crate::docks::preview_menu(ui, &mut self.settings.ui);

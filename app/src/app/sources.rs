@@ -196,7 +196,11 @@ impl FerrousApp {
                         let text = RichText::new(glyph).color(if on { theme::text() } else { theme::muted().linear_multiply(0.6) });
                         ui.add_sized([24.0, 22.0], egui::Button::new(text).frame(false)).on_hover_text(tip).clicked()
                     };
-                    if icon(ui, if item.locked { "🔒" } else { "🔓" }, item.locked, "Lock position") {
+                    // Only the eye is always shown: it is the source's state. The lock and the vertical
+                    // toggle appear on the selected or hovered row, or when they are switched off, so a
+                    // list of sources stays readable. The right-click menu also has Show/Hide and Lock.
+                    let row_active = selected || resp.hovered();
+                    if (row_active || item.locked) && icon(ui, if item.locked { "🔒" } else { "🔓" }, item.locked, "Lock position") {
                         item.locked = !item.locked;
                     }
                     if icon(ui, "👁", item.visible, "Show / hide") {
@@ -204,7 +208,7 @@ impl FerrousApp {
                     }
                     if vertical_on {
                         let vis = vertical_vis.iter().find(|(i, _)| *i == id).map(|(_, v)| *v).unwrap_or(item.visible);
-                        if icon(ui, "📱", vis, "Show / hide on the vertical canvas") {
+                        if (row_active || !vis) && icon(ui, "📱", vis, "Show / hide on the vertical canvas") {
                             toggle_vertical = Some(id);
                         }
                     }
@@ -233,7 +237,8 @@ impl FerrousApp {
                     });
                 });
                 let (visible, locked, keep) = (item.visible, item.locked, item.keep_running);
-                resp.context_menu(|ui| menu_action = source_menu(ui, visible, locked, keep));
+                let vertical_now = vertical_on.then(|| vertical_vis.iter().find(|(i, _)| *i == id).map(|(_, v)| *v).unwrap_or(visible));
+                resp.context_menu(|ui| menu_action = source_menu(ui, visible, locked, keep, vertical_now));
                 if let Some(id) = toggle_vertical {
                     if let Some((w, h)) = self.vertical_size() {
                         let (mw, mh) = self.canvas_size();

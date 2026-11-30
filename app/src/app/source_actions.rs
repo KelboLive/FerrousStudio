@@ -13,6 +13,7 @@ pub(crate) enum SourceAction {
     MoveTop,
     MoveBottom,
     ToggleVisible,
+    ToggleVertical,
     ToggleLock,
     ToggleKeepRunning,
     ResetTransform,
@@ -26,7 +27,7 @@ pub(crate) enum SourceAction {
 
 /// A source's right-click menu (Sources list and canvas): the everyday
 /// actions first, layout tools in submenus, and the destructive one last.
-pub(crate) fn source_menu(ui: &mut egui::Ui, visible: bool, locked: bool, keep_running: bool) -> Option<SourceAction> {
+pub(crate) fn source_menu(ui: &mut egui::Ui, visible: bool, locked: bool, keep_running: bool, vertical: Option<bool>) -> Option<SourceAction> {
     let mut pick = None;
     ui.set_min_width(210.0);
     let mut item = |ui: &mut egui::Ui, label: &str, a: SourceAction| {
@@ -39,6 +40,9 @@ pub(crate) fn source_menu(ui: &mut egui::Ui, visible: bool, locked: bool, keep_r
     item(ui, "🎚  Filters", SourceAction::Filters);
     ui.separator();
     item(ui, if visible { "🙈  Hide" } else { "👁  Show" }, SourceAction::ToggleVisible);
+    if let Some(on) = vertical {
+        item(ui, if on { "📱  Hide on vertical canvas" } else { "📱  Show on vertical canvas" }, SourceAction::ToggleVertical);
+    }
     item(ui, if locked { "🔓  Unlock" } else { "🔒  Lock" }, SourceAction::ToggleLock);
     item(ui, "⧉  Duplicate", SourceAction::Duplicate);
     item(ui, "✏  Rename   F2", SourceAction::Rename);

@@ -35,6 +35,13 @@ Newest first. Each entry lists what changed for users; the detail and test evide
   The search box still finds every setting.
 - **Scenes and Sources** use words for Add, Remove and Rename instead of lone symbols; the move and
   undo buttons keep their tooltips and are grouped separately.
+- **Settings → Video** keeps the canvas, output size, frame rate, vertical canvas and compositor on
+  screen; GPU priority, zero-copy encoding and GPU preview are under **Advanced rendering**.
+  **Recording → Replay buffer** is collapsed too. Both open themselves when one of their options is
+  changed from the default.
+- **Source rows** show the eye always, and the lock and vertical-canvas toggles only on the selected
+  or hovered row (or when they are switched off), so a long source list is easier to scan. All three
+  remain in the right-click menu.
 
 ### Build and release
 - The Link end-to-end tests run one at a time in CI; the suite went from about 11 minutes (one test

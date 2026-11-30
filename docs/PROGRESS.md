@@ -1403,6 +1403,15 @@ options were already collapsed.
 **Scenes and Sources.** Add, Remove and Rename are words now, not lone symbols. Move and undo stay
 icons with tooltips and are grouped apart.
 
+**Settings detail.** Video keeps the canvas, output size, frame rate, vertical canvas and compositor
+visible; GPU priority, zero-copy encoding and GPU preview sit under **Advanced rendering**, which
+opens itself if one of them was changed from its default. Recording's replay-buffer options are
+collapsed the same way.
+
+**Source rows.** The eye is always visible; the lock and vertical-canvas toggles appear on the
+selected or hovered row, or when they are switched off. Show/Hide, Lock and the vertical-canvas
+toggle remain in the right-click menu.
+
 **Accessibility.** The app already builds eframe with AccessKit; labels and tooltips carry the
 meaning of icon-only actions, and every new control keeps a keyboard-reachable button. The top-bar
 Simple/Advanced switch and the Focus mode entry are plain buttons.

@@ -446,19 +446,20 @@ impl SettingsWindow {
             }
         });
         ui.add_space(10.0);
-        crate::widgets::section_title(ui, "Replay buffer");
         let has_vertical = self.draft.video.vertical.is_some();
-        let rp = &mut self.draft.replay;
-        if has_vertical {
-            ui.checkbox(&mut rp.vertical_too, "Also save a vertical (9:16) clip, ready to post");
-        }
-        ui.horizontal(|ui| {
-            crate::widgets::row_label(ui, "Keep the last");
-            ui.add(DragValue::new(&mut rp.seconds).range(5..=600).suffix(" s"));
-            ComboBox::from_id_salt("rpfmt").selected_text(rp.format.label()).show_ui(ui, |ui| {
-                for f in [RecordingFormat::Mkv, RecordingFormat::Mp4, RecordingFormat::Mov] {
-                    ui.selectable_value(&mut rp.format, f, f.label());
-                }
+        egui::CollapsingHeader::new(RichText::new("Replay buffer").small().color(theme::muted())).id_salt("rec_replay").show(ui, |ui| {
+            let rp = &mut self.draft.replay;
+            if has_vertical {
+                ui.checkbox(&mut rp.vertical_too, "Also save a vertical (9:16) clip, ready to post");
+            }
+            ui.horizontal(|ui| {
+                crate::widgets::row_label(ui, "Keep the last");
+                ui.add(DragValue::new(&mut rp.seconds).range(5..=600).suffix(" s"));
+                ComboBox::from_id_salt("rpfmt").selected_text(rp.format.label()).show_ui(ui, |ui| {
+                    for f in [RecordingFormat::Mkv, RecordingFormat::Mp4, RecordingFormat::Mov] {
+                        ui.selectable_value(&mut rp.format, f, f.label());
+                    }
+                });
             });
         });
         ui.add_space(10.0);
@@ -518,22 +519,31 @@ impl SettingsWindow {
                     ui.selectable_value(&mut v.renderer, RendererMode::Cpu, "CPU only");
                 });
             ui.end_row();
-            crate::widgets::row_label(ui, "GPU priority");
-            ui.checkbox(&mut v.gpu_priority, "Schedule Ferrous Studio's GPU work ahead of other programs")
-                .on_hover_text("Helps when a game uses the whole GPU and Ferrous Studio reports rendering lag (frames missed in the Stats dock). Works best when Ferrous Studio runs as administrator, and with Windows Game Mode on. Takes effect on restart.");
-            ui.end_row();
-            crate::widgets::row_label(ui, "Zero-copy encoding");
-            ui.checkbox(&mut v.zero_copy_encoding, "Encode on the GPU without copying frames (NVIDIA)")
-                .on_hover_text("Recording, streaming and the replay buffer encode with NVENC inside Ferrous Studio, straight from the picture on the graphics card, the way OBS does; FFmpeg only writes the file or sends the stream. Much less CPU and memory traffic. Used with NVIDIA encoders on the GPU renderer; anything else, or any problem starting it, uses the FFmpeg path automatically. Turn off if a recording misbehaves. Applies to the next recording or stream.");
-            ui.end_row();
-            crate::widgets::row_label(ui, "GPU preview");
-            ui.checkbox(&mut v.gpu_preview, "Show the preview straight from the GPU (experimental)")
-                .on_hover_text("The window and the renderer share one graphics device, so the preview is drawn where the window shows it and never copied to system memory, as in OBS. Turn off if the preview looks wrong or the window misbehaves. Takes effect on restart.");
-            ui.end_row();
         });
         // Encoders want even dimensions for 4:2:0 chroma.
         v.output_width &= !1;
         v.output_height &= !1;
+        // The GPU scheduling switches are for tuning a machine that is already set up; they
+        // open themselves if any of them was changed from its default.
+        egui::CollapsingHeader::new(RichText::new("Advanced rendering").small().color(theme::muted()))
+            .id_salt("video_advanced")
+            .default_open(!v.gpu_priority || !v.zero_copy_encoding || v.gpu_preview)
+            .show(ui, |ui| {
+                egui::Grid::new("video_adv").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
+                    crate::widgets::row_label(ui, "GPU priority");
+                    ui.checkbox(&mut v.gpu_priority, "Schedule Ferrous Studio's GPU work ahead of other programs")
+                        .on_hover_text("Helps when a game uses the whole GPU and Ferrous Studio reports rendering lag (frames missed in the Stats dock). Works best when Ferrous Studio runs as administrator, and with Windows Game Mode on. Takes effect on restart.");
+                    ui.end_row();
+                    crate::widgets::row_label(ui, "Zero-copy encoding");
+                    ui.checkbox(&mut v.zero_copy_encoding, "Encode on the GPU without copying frames (NVIDIA)")
+                        .on_hover_text("Recording, streaming and the replay buffer encode with NVENC inside Ferrous Studio, straight from the picture on the graphics card, the way OBS does; FFmpeg only writes the file or sends the stream. Much less CPU and memory traffic. Used with NVIDIA encoders on the GPU renderer; anything else, or any problem starting it, uses the FFmpeg path automatically. Turn off if a recording misbehaves. Applies to the next recording or stream.");
+                    ui.end_row();
+                    crate::widgets::row_label(ui, "GPU preview");
+                    ui.checkbox(&mut v.gpu_preview, "Show the preview straight from the GPU (experimental)")
+                        .on_hover_text("The window and the renderer share one graphics device, so the preview is drawn where the window shows it and never copied to system memory, as in OBS. Turn off if the preview looks wrong or the window misbehaves. Takes effect on restart.");
+                    ui.end_row();
+                });
+            });
     }
 
     fn audio_tab(&mut self, ui: &mut egui::Ui) {

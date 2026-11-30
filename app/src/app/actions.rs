@@ -134,6 +134,14 @@ impl FerrousApp {
                     }
                 }
             }
+            SourceAction::ToggleVertical => {
+                if let Some((w, h)) = self.vertical_size() {
+                    let (mw, mh) = self.canvas_size();
+                    if let Some(p) = self.edit_scene_mut().vertical_placement_mut(id, (w as u32, h as u32), (mw as u32, mh as u32)) {
+                        p.visible = !p.visible;
+                    }
+                }
+            }
             SourceAction::ToggleVisible if vert => {
                 if let Some((w, h)) = self.vertical_size() {
                     let (mw, mh) = self.canvas_size();
