@@ -3,6 +3,19 @@
 Newest first. Each entry lists what changed for users; the detail and test evidence live in
 [`docs/PROGRESS.md`](docs/PROGRESS.md).
 
+## Unreleased
+
+### Added
+- **Update check**: at startup Ferrous Studio asks GitHub for the latest release and shows a small
+  notice with a **Get X.Y.Z** button when a newer version exists. Turn it off with *Check for
+  updates at startup* in Settings → General; *Help → Check for updates* always runs it on demand.
+
+### Build and release
+- `cargo deny check advisories` runs every Monday, so new RustSec advisories are noticed between
+  pushes.
+- `tools/release.py` prepares a version bump, fills the winget manifests from a published release's
+  checksums, and creates and pushes the release tag.
+
 ## v1.0.1
 
 ### Fixed

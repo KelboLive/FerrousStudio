@@ -546,6 +546,8 @@ pub struct UiSettings {
     pub tour_done: bool,
     /// Check for common problems when Start Recording / Start Streaming is clicked.
     pub preflight: bool,
+    /// Ask GitHub for the latest release once per launch and mention it when it is newer.
+    pub check_updates: bool,
     /// The most times a second the Ferrous window redraws itself; 0 = no limit. Doesn't change the
     /// video's frame rate, only how often the interface (and its preview) is drawn.
     pub max_fps: u32,
@@ -588,6 +590,7 @@ impl Default for UiSettings {
             reduce_motion: false,
             tour_done: false,
             preflight: true,
+            check_updates: true,
             max_fps: 60,
         }
     }

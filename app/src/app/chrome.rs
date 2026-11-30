@@ -10,6 +10,24 @@ impl FerrousApp {
         self.sync_preview_config(ctx);
         self.persist_mixer_state();
         self.poll_starts();
+        if let Some(outcome) = self.update_check.poll() {
+            match outcome.result {
+                Ok(Some(release)) => {
+                    let text = format!("Ferrous Studio {} is available. You have {}.", release.version, crate::update::CURRENT);
+                    self.toast_open(text, format!("Get {}", release.version), release.url);
+                }
+                Ok(None) if outcome.manual => {
+                    self.toast(format!("Ferrous Studio {} is the latest version.", crate::update::CURRENT), false);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    log::warn!("update check failed: {e}");
+                    if outcome.manual {
+                        self.toast("Couldn't check for updates. Check your internet connection and try again.", true);
+                    }
+                }
+            }
+        }
         for ev in self.engine.drain_events() {
             match ev {
                 EngineEvent::Info(m) => self.toast(m, false),
@@ -109,7 +127,7 @@ impl FerrousApp {
                 }
             }
         }
-        self.toasts.retain(|t| t.at.elapsed() < Duration::from_secs(if t.error || t.action.is_some() { 10 } else { 5 }));
+        self.toasts.retain(|t| t.at.elapsed() < Duration::from_secs(t.seconds()));
         // New previews, hotkeys, remote commands and input all wake the UI
         // themselves, and docks that animate schedule their own repaints;
         // this slow tick only keeps clocks and status text current.
@@ -311,6 +329,11 @@ impl FerrousApp {
                 }
                 if ui.button("Troubleshooting").clicked() {
                     self.troubleshooting = true;
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button(format!("Check for updates…   (v{})", crate::update::CURRENT)).on_hover_text("Asks GitHub for the latest release.").clicked() {
+                    self.update_check.check_now();
                     ui.close();
                 }
             });

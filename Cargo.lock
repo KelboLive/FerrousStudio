@@ -1704,6 +1704,7 @@ dependencies = [
  "ron",
  "serde",
  "serde_json",
+ "ureq",
  "windows",
  "wry",
 ]

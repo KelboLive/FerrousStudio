@@ -55,6 +55,7 @@ const INDEX: &[(&str, Tab, &str)] = &[
     ("High-contrast colours", Tab::General, "accessibility contrast low vision black white"),
     ("Colour-blind-friendly level meters", Tab::General, "accessibility colorblind red green hatch"),
     ("Check for problems before starting", Tab::General, "preflight warning helper muted problems"),
+    ("Check for updates", Tab::General, "upgrade newer version release github network startup"),
     ("Stream service and server", Tab::Stream, "twitch youtube tiktok rtmp srt whip url"),
     ("Stream key", Tab::Stream, "password secret"),
     ("Streaming encoder and bitrate", Tab::Stream, "quality cbr nvenc x264 upload"),
@@ -883,6 +884,9 @@ impl SettingsWindow {
         crate::widgets::section_title(ui, "Helpers");
         ui.checkbox(&mut self.draft.ui.preflight, "Check for problems before recording or streaming")
             .on_hover_text("Looks for a missing stream key, a muted microphone, a full drive and similar, and offers a one-click fix.");
+        ui.checkbox(&mut self.draft.ui.check_updates, "Check for updates at startup").on_hover_text(
+            "Asks GitHub for the latest release once per launch and shows a small notice when a newer version exists. Nothing about you or this PC is sent.",
+        );
         ui.add_space(10.0);
     }
 

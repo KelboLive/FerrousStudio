@@ -143,6 +143,7 @@ impl FerrousApp {
                             let label = match a {
                                 ToastAction::Undo => "↶ Undo".to_string(),
                                 ToastAction::Fix(f) => f.label().to_string(),
+                                ToastAction::Open { label, .. } => label.clone(),
                             };
                             ui.horizontal(|ui| {
                                 if ui.button(label).clicked() {
@@ -161,6 +162,7 @@ impl FerrousApp {
         match clicked {
             Some(ToastAction::Undo) => self.undo_edit(),
             Some(ToastAction::Fix(f)) => self.apply_fix(f),
+            Some(ToastAction::Open { url, .. }) => ctx.open_url(egui::OpenUrl::new_tab(url)),
             None => {}
         }
     }

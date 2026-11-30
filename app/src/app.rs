@@ -51,11 +51,29 @@ struct Toast {
     at: Instant,
 }
 
+impl Toast {
+    /// How long this message stays on screen. An update notice gets longer, because it is the only
+    /// place the newer version is mentioned.
+    fn seconds(&self) -> u64 {
+        match &self.action {
+            Some(ToastAction::Open { .. }) => 30,
+            Some(_) => 10,
+            None if self.error => 10,
+            None => 5,
+        }
+    }
+}
+
 /// A button on a toast.
 #[derive(Clone, PartialEq)]
 enum ToastAction {
     Undo,
     Fix(crate::preflight::Fix),
+    /// Open a web page, named by the button's label (the update notice's release page).
+    Open {
+        label: String,
+        url: String,
+    },
 }
 
 /// Where a template puts a source once its size is known.
@@ -178,6 +196,8 @@ pub struct FerrousApp {
     settings_win: SettingsWindow,
     probe: SharedProbe,
     toasts: Vec<Toast>,
+    /// The once-a-launch (or on-demand) update check.
+    update_check: crate::update::Checker,
     drag: Option<Drag>,
     rename: Option<Rename>,
     pending_fit: HashSet<u64>,
@@ -265,7 +285,7 @@ impl FerrousApp {
             engine.set_frame_notify(std::sync::Arc::new(move || ctx.request_repaint()));
         }
         let layout = crate::layout::Layout::load_migrated(&mut settings.ui);
-        Self {
+        let mut app = Self {
             layout,
             layout_name: String::new(),
             preview_px: (0, 0),
@@ -292,6 +312,7 @@ impl FerrousApp {
             settings_win: SettingsWindow::new(),
             probe,
             toasts: Vec::new(),
+            update_check: Default::default(),
             drag: None,
             rename: None,
             pending_fit: HashSet::new(),
@@ -335,7 +356,11 @@ impl FerrousApp {
             troubleshooting_filter: String::new(),
             scale_applied: 1.0,
             pending_place: HashMap::new(),
+        };
+        if app.settings.ui.check_updates {
+            app.update_check.start();
         }
+        app
     }
 
     fn toast(&mut self, text: impl Into<String>, error: bool) {
@@ -359,6 +384,15 @@ impl FerrousApp {
         // One Undo at a time is enough; older ones would undo the wrong thing.
         self.toasts.retain(|t| t.action != Some(ToastAction::Undo));
         self.toasts.push(Toast { text: text.into(), detail: None, error: false, action: Some(ToastAction::Undo), at: Instant::now() });
+    }
+
+    /// A message with a button that opens a web page (the update notice).
+    fn toast_open(&mut self, text: impl Into<String>, label: String, url: String) {
+        let text = text.into();
+        self.toasts.retain(|t| t.text != text || t.action.is_some());
+        self.toasts.push(Toast { text, detail: None, error: false, action: Some(ToastAction::Open { label, url }), at: Instant::now() });
+        let extra = self.toasts.len().saturating_sub(5);
+        self.toasts.drain(..extra);
     }
 
     fn canvas_size(&self) -> (f32, f32) {
