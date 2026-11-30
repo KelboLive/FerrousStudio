@@ -8,6 +8,9 @@ Newest first. Each entry lists what changed for users; the detail and test evide
 ### Fixed
 - **Free disk space in the Performance Monitor**: on Windows the watched path resolved to a
   `\\?\C:\...` verbatim form that never matched a drive, so the figure was always missing.
+- **Discovery with several instances**: the Link discovery listener is now shared by every process
+  on the PC (SO_REUSEADDR + loopback multicast), so a second instance no longer loses the sender
+  list; connecting to an explicit address no longer starts the listener at all.
 
 ### Build and release
 - CI pins Rust, FFmpeg and every GitHub Action; FFmpeg is cached and checksum-verified, and each
