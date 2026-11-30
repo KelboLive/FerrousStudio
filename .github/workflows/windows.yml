@@ -120,7 +120,7 @@ jobs:
           Copy-Item "$env:FFMPEG_BIN/ffprobe.exe" dist/
           if ($env:FFMPEG_LICENSE) { Copy-Item $env:FFMPEG_LICENSE dist/ffmpeg/LICENSE.txt }
           Copy-Item docs/FFMPEG_SOURCE.md dist/ffmpeg/SOURCE.md
-          Copy-Item README.md, LICENSE, CHANGELOG.md dist/
+          Copy-Item README.md, LICENSE, CHANGELOG.md, SECURITY.md, CONTRIBUTING.md dist/
           # The WebView2 loader, if this build links it dynamically (browser sources and docks).
           # Always shipped (harmless if the exe links the loader statically).
           $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { "$env:USERPROFILE/.cargo" }
