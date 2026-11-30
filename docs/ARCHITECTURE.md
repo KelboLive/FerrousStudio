@@ -66,10 +66,8 @@ Some crates are split by responsibility; these are the files to look in first:
 | `crates/ferrous-render/src/gpu/preview.rs` | the preview pass (texture, shader, draw/copy) |
 | `crates/ferrous-render/src/gpu/nv12.rs` | the RGB→NV12 conversion pass |
 | `crates/ferrous-render/src/gpu/tests.rs` | the GPU-vs-CPU tests |
-| `app/src/app.rs` | `FerrousApp`: state, the update loop and the main panels |
-| `app/src/app/dock_viewer.rs` | the dock tab view (titles, close buttons, canvas docks) |
-| `app/src/app/source_actions.rs` | the source right-click menu and its actions |
-| `app/src/app/window_gpu.rs` | lending the window's device to the compositor, preview texture registration |
+| `app/src/app.rs` | `FerrousApp`: state, `new()`, the `eframe::App` impl and `Drop` |
+| `app/src/app/*.rs` | the panel and behaviour modules: properties, controls, sources, mixer, preview, chrome, dock viewer/dispatch, actions, start, history, overlays, preflight, editing, commands, source actions, window GPU |
 | `app/src/transitions_ui.rs` | the transition editor and luma-wipe thumbnails |
 | `app/src/widgets.rs` | shared small widgets (mixer buttons, pills, fit-to-screen) |
 
