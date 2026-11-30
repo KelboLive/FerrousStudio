@@ -17,7 +17,7 @@ gh attestation verify FerrousStudio-<version>-Setup.exe --repo KelboLive/Ferrous
 ```
 
 The workflow pins Rust, FFmpeg, cargo-deny/nextest and every GitHub Action by commit SHA. FFmpeg's
-exact build and corresponding source are listed in [`docs/FFMPEG_SOURCE.md`](FFMPEG_SOURCE.md).
+exact build and corresponding source are listed in [`docs/FFMPEG_SOURCE.md`](docs/FFMPEG_SOURCE.md).
 
 ## Scope
 
