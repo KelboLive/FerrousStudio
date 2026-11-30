@@ -1,38 +1,38 @@
-# Ferrous Studio 1.0.1
+# Ferrous Studio 1.0.2
 
-A patch release on top of [1.0.0](https://github.com/KelboLive/FerrousStudio/releases/tag/v1.0.0),
-with two user-visible fixes and a refreshed, reproducible build.
+A small update on top of [1.0.1](https://github.com/KelboLive/FerrousStudio/releases/tag/v1.0.1):
+Ferrous Studio can now tell you when a newer release exists, and reinstalling no longer leaves
+duplicate Windows Firewall rules behind.
 
-Download **FerrousStudio-1.0.1-Setup.exe** and run it (Windows 10 1809 or later, 64-bit).
+Download **FerrousStudio-1.0.2-Setup.exe** and run it (Windows 10 1809 or later, 64-bit).
 Everything it needs is included: FFmpeg, the virtual camera, the OBS plugin host and the example
 plugin. Prefer no installer? Use the portable zip and run `Ferrous Studio.exe`.
 
-Upgrading from 1.0.0: install over it; settings, profiles, scenes and plugins are kept.
+Upgrading from 1.0.1: install over it; settings, profiles, scenes and plugins are kept.
+
+## New
+
+- **Update check.** Ferrous Studio asks GitHub for the latest release shortly after it starts and
+  shows a small notice with a **Get 1.0.x** button when a newer version exists. Nothing about you
+  or this PC is sent. Turn it off with **Settings → General → Check for updates at startup**;
+  **Help → Check for updates…** runs it on demand.
 
 ## Fixed
 
-- **Free disk space in the Performance Monitor**: on Windows the watched path resolved to a
-  `\\?\C:\...` verbatim form that never matched a drive, so the figure was always missing. It now
-  shows the space on the recorded folder's disk.
-- **Ferrous Link discovery with several instances**: the discovery listener is shared by every
-  process on the PC (SO_REUSEADDR + loopback multicast), so a second instance no longer loses the
-  sender list. Connecting to an explicit address no longer starts the listener at all.
+- **Reinstalling or upgrading no longer adds another firewall rule.** The installer replaces its
+  Ferrous Link rule instead of adding a copy each time.
 
 ## Under the hood
 
-- Dependencies updated to current releases (sysinfo 0.40, sha2 0.11, base64 0.23, wry 0.58,
-  parking_lot 0.13, getrandom 0.4, …); `windows-core` stays on 0.62 to match the `windows` crate.
-- Every release now publishes `SHA256SUMS` and GitHub build provenance; CI pins Rust, FFmpeg and
-  every action, and runs formatting, clippy, `cargo deny`, rustdoc, actionlint and a Markdown link
-  check alongside the tests.
-- Internal structure was split into focused modules (no behaviour change).
+- A weekly `cargo deny check advisories` run watches for RustSec advisories between releases.
+- `tools/release.py` automates the version bump, the winget manifest update and the release tag.
 
 ## Verifying the download
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\FerrousStudio-1.0.1-Setup.exe
+Get-FileHash -Algorithm SHA256 .\FerrousStudio-1.0.2-Setup.exe
 Get-Content .\SHA256SUMS
-gh attestation verify .\FerrousStudio-1.0.1-Setup.exe --repo KelboLive/FerrousStudio
+gh attestation verify .\FerrousStudio-1.0.2-Setup.exe --repo KelboLive/FerrousStudio
 ```
 
 ## Requirements and status
