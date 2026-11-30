@@ -1039,6 +1039,9 @@ mod tests {
     fn recording_path_follows_the_strftime_format_and_avoids_clashes() {
         let dir = std::env::temp_dir().join(format!("ferrous-rec-path-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        // The default format goes through jiff's strftime; keep it working.
+        let default = recording_path(&dir, "%Y-%m-%d %H-%M-%S", RecordingFormat::Mkv);
+        assert_eq!(default.file_name().unwrap().to_string_lossy().len(), "YYYY-MM-DD HH-MM-SS.mkv".len());
         let p = recording_path(&dir, "test-%Y", RecordingFormat::Mkv);
         let name = p.file_name().unwrap().to_string_lossy().to_string();
         assert!(name.starts_with("test-"), "{name}");
