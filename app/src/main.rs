@@ -23,6 +23,7 @@ mod settings_ui;
 mod setup;
 mod fx;
 mod theme;
+mod transitions_ui;
 mod vst3_ui;
 mod webdock;
 mod widgets;
