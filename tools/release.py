@@ -124,6 +124,9 @@ def winget(version):
 
     installer = re.sub(r"InstallerSha256: [0-9a-fA-F]{64}", f"InstallerSha256: {digest}", installer)
     installer = re.sub(r"InstallerUrl: .*", f"InstallerUrl: {url}", installer)
+    # The copied manifest still carries the previous version in its header.
+    installer = re.sub(r"PackageVersion: \d+\.\d+\.\d+", f"PackageVersion: {version}", installer)
+    installer = re.sub(r"releases/tag/v\d+\.\d+\.\d+", f"releases/tag/v{version}", installer)
     write(os.path.join(PACKAGE_PATH, version, "KelboLive.FerrousStudio.installer.yaml"), installer)
 
     for name in ("KelboLive.FerrousStudio.yaml", "KelboLive.FerrousStudio.locale.en-US.yaml"):
