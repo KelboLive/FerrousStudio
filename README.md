@@ -131,6 +131,11 @@ Download `FerrousStudio-<version>-Setup.exe` from [Releases](https://github.com/
 and run it. It includes FFmpeg, the virtual camera, the OBS plugin host and the example plugin, installs
 WebView2 if Windows lacks it, and can add a Windows Firewall rule for Ferrous Link. A portable zip is there too.
 
+Every release also publishes `SHA256SUMS`; check a download with
+`Get-FileHash -Algorithm SHA256` or `sha256sum -c SHA256SUMS`. The build provenance can be verified with
+`gh attestation verify <file> --repo KelboLive/FerrousStudio`. The bundled FFmpeg build and its exact
+source are listed in [`docs/FFMPEG_SOURCE.md`](docs/FFMPEG_SOURCE.md).
+
 ### Option A: GitHub Actions (no local setup)
 
 Push this folder to a GitHub repository. The included workflow (`.github/workflows/windows.yml`)

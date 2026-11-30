@@ -1,0 +1,39 @@
+name: Pinned FFmpeg
+description: >-
+  Restore (or download), verify and unpack the pinned FFmpeg build, put it on PATH and export
+  FFMPEG_BIN / FFMPEG_LICENSE for the following steps.
+
+inputs:
+  tag:
+    description: BtbN/FFmpeg-Builds release tag
+    required: true
+  asset:
+    description: Release asset file name
+    required: true
+  sha256:
+    description: Expected SHA-256 of the asset
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Restore cached download
+      uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        path: ffmpeg.zip
+        key: ffmpeg-${{ inputs.tag }}-${{ inputs.asset }}
+
+    - name: Verify and unpack
+      shell: pwsh
+      run: |
+        $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/${{ inputs.tag }}/${{ inputs.asset }}"
+        if (-not (Test-Path ffmpeg.zip)) {
+          Invoke-WebRequest $url -OutFile ffmpeg.zip
+        }
+        $actual = (Get-FileHash ffmpeg.zip -Algorithm SHA256).Hash.ToLower()
+        if ($actual -ne '${{ inputs.sha256 }}') { throw "FFmpeg checksum mismatch: got $actual" }
+        Expand-Archive ffmpeg.zip -DestinationPath ffmpeg-dl -Force
+        $bin = (Get-ChildItem ffmpeg-dl -Recurse -Filter ffmpeg.exe | Select-Object -First 1).DirectoryName
+        echo "$bin" >> $env:GITHUB_PATH
+        echo "FFMPEG_BIN=$bin" >> $env:GITHUB_ENV
+        echo "FFMPEG_LICENSE=$((Get-ChildItem ffmpeg-dl -Recurse -Filter LICENSE.txt | Select-Object -First 1).FullName)" >> $env:GITHUB_ENV

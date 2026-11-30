@@ -8,31 +8,79 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  # Pinned for reproducible builds: bump together with a clippy/fmt pass.
+  RUST_VERSION: 1.100.0
+  # Pinned for reproducible builds: bump the tag, asset and hash together.
+  FFMPEG_TAG: autobuild-2026-11-29-12-41
+  FFMPEG_ASSET: ffmpeg-N-129398-gbfce5ca571-win64-gpl.zip
+  FFMPEG_SHA256: 4908ee18e6ec01cc995f5aa33d105dc67522905f7a6ddd59ccf53ade35f220d4
 
 jobs:
-  build:
+  checks:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: clippy
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - name: "Fetch FFmpeg (GPL build with x264, x265, SVT-AV1, AOM, NVENC, QSV, AMF)"
-        shell: pwsh
-        run: |
-          $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
-          Invoke-WebRequest $url -OutFile ffmpeg.zip
-          Expand-Archive ffmpeg.zip -DestinationPath ffmpeg-dl
-          $bin = (Get-ChildItem ffmpeg-dl -Recurse -Filter ffmpeg.exe | Select-Object -First 1).DirectoryName
-          echo "$bin" >> $env:GITHUB_PATH
-          echo "FFMPEG_BIN=$bin" >> $env:GITHUB_ENV
-          echo "FFMPEG_LICENSE=$((Get-ChildItem ffmpeg-dl -Recurse -Filter LICENSE.txt | Select-Object -First 1).FullName)" >> $env:GITHUB_ENV
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Test
-        run: cargo test --workspace --release
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - uses: ./.github/actions/ffmpeg
+        with:
+          tag: ${{ env.FFMPEG_TAG }}
+          asset: ${{ env.FFMPEG_ASSET }}
+          sha256: ${{ env.FFMPEG_SHA256 }}
+
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: nextest
+
+      - name: Test (debug, one process per test)
+        run: cargo nextest run --workspace --no-fail-fast
+
+      - name: Doc tests
+        run: cargo test --workspace --doc
+
+  build:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - uses: ./.github/actions/ffmpeg
+        with:
+          tag: ${{ env.FFMPEG_TAG }}
+          asset: ${{ env.FFMPEG_ASSET }}
+          sha256: ${{ env.FFMPEG_SHA256 }}
 
       - name: Build
         run: cargo build --release -p ferrous -p ferrous-vcam-source -p ferrous-obs-host -p ferrous-example-plugin
@@ -48,6 +96,7 @@ jobs:
           Copy-Item "$env:FFMPEG_BIN/ffmpeg.exe" dist/
           Copy-Item "$env:FFMPEG_BIN/ffprobe.exe" dist/
           if ($env:FFMPEG_LICENSE) { Copy-Item $env:FFMPEG_LICENSE dist/ffmpeg/LICENSE.txt }
+          Copy-Item docs/FFMPEG_SOURCE.md dist/ffmpeg/SOURCE.md
           Copy-Item README.md, LICENSE, CHANGELOG.md dist/
           # The WebView2 loader, if this build links it dynamically (browser sources and docks).
           # Always shipped (harmless if the exe links the loader statically).
@@ -72,14 +121,48 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-ChildItem release
 
-      - uses: actions/upload-artifact@v7
+      - name: SHA-256 sums
+        shell: pwsh
+        run: |
+          $lines = Get-ChildItem release -File | Where-Object { $_.Name -ne 'SHA256SUMS' } | ForEach-Object {
+            "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name
+          }
+          # LF, so `sha256sum -c SHA256SUMS` works on Linux/macOS as well.
+          Set-Content -Path release/SHA256SUMS -Value (($lines -join "`n") + "`n") -NoNewline
+          Get-Content release/SHA256SUMS
+
+      - name: Attest build provenance
+        if: github.event_name != 'pull_request'
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: release/*
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: FerrousStudio-windows-x64
           path: release/
 
-      - name: Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v3
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [checks, test, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Read version
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          echo "APP_VERSION=$version" >> $env:GITHUB_ENV
+
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: FerrousStudio-windows-x64
+          path: release
+
+      - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
         with:
           name: Ferrous Studio ${{ env.APP_VERSION }}
           body_path: docs/RELEASE_NOTES.md
