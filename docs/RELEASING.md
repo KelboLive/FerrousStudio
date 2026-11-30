@@ -18,6 +18,10 @@ A tag publishes the result as a GitHub release.
    and `SHA256SUMS` with build provenance attached.
 5. Verify the release: download the assets, run `sha256sum -c SHA256SUMS`, and
    `gh attestation verify FerrousStudio-X.Y.Z-Setup.exe --repo KelboLive/FerrousStudio`.
+6. Publish the winget version: copy `winget/manifests/k/KelboLive/FerrousStudio/<previous>` to
+   `<version>`, set the version, installer URL, release-notes URL and the Setup.exe SHA-256 from
+   `SHA256SUMS`, run `winget validate --manifest <dir>`, then submit one PR to
+   `microsoft/winget-pkgs` (see `winget/README.md`).
 
 The Release step is deliberately tag-only (`startsWith(github.ref, 'refs/tags/v')`), so a branch
 push never publishes.
