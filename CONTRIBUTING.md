@@ -44,6 +44,15 @@ The end-to-end suites start real FFmpeg and need it on `PATH`. GPU compositor te
 adapter is software (WARP/llvmpipe); see `docs/HARDWARE.md`. Some tests need Edge/WebView2 (browser
 source) or an OBS install (plugin bridge) and skip or fail without them.
 
+## Performance and quality
+
+Performance changes are welcome, but **the picture comes first**. Removing a copy, an allocation, a
+lock or a redundant pass is lossless. Changing scaling, filtering, colour conversion, encoder
+settings, frame timing or the policy for dropping frames is not: measure it with the procedure in
+[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md), comparing **quality (SSIM/VMAF, or PSNR where VMAF is not
+available) as well as speed**, and explain the result in the pull request. Do not trade picture
+quality for speed without that evidence and an explicit decision.
+
 ## Pull requests
 
 - One reviewable behaviour per pull request; unrelated refactors and formatting go separately.

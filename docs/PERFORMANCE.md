@@ -33,7 +33,9 @@ one-off measurements so they do not slow CI.
 
 - **Link: no full-frame copy when the encoder queue is full.** The sender's frame queue holds one
   frame. It used to `clone()` the frame before `try_send`, so every skipped 4K frame copied about
-  33 MB before being dropped. It now checks `is_full()` first.
+  33 MB before being dropped. It now checks `is_full()` first. The skip policy is unchanged: the
+  frame is still dropped while the encoder is behind; only the copy made before finding that out is
+  gone.
 - **Link: no second copy of the received payload.** The decrypted message body is moved to the
   decoder (the decoder skips the one-byte message type) instead of copying the payload into a new
   `Vec`; a 4K lossless frame is tens of megabytes.
@@ -46,6 +48,18 @@ one-off measurements so they do not slow CI.
 - **Link receivers stop cleanly.** The read timeout is set before the stream is cloned, so a blocked
   read notices `stop`; previously a receiver could hang for minutes when dropped (and the test suite
   inherited that).
+
+## Quality guardrail
+
+Speed must not come at the cost of the picture. Removing copies, allocations, locks, redundant work
+or unbounded caches is lossless and needs no quality measurement. Changing **scaling, filtering,
+colour conversion, encoder settings, frame timing or the policy for dropping frames** does: run the
+procedure in [`BENCHMARKS.md`](BENCHMARKS.md), compare quality (SSIM/VMAF, or PSNR when VMAF is not
+available) as well as speed, and record the result before merging. A faster setting that looks worse
+is not a win.
+
+The release build is what users run; a test-only profile does not ship, but it still has to pass the
+quality tests. The built-in benchmark and the exact-pixel Link tests are the first line of defence.
 
 ## Known remaining costs
 
