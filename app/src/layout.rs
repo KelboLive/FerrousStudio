@@ -230,7 +230,7 @@ impl Layout {
     }
 
     /// Remember which dock `d` shares a panel with, so reopening puts it back.
-    pub fn remferrous_anchor(&mut self, d: Dock) {
+    pub fn remember_anchor(&mut self, d: Dock) {
         if let Some(mate) = self.mate_of(d) {
             self.anchors.insert(d, mate);
         }
@@ -267,7 +267,7 @@ impl Layout {
         if !self.can_close(d) {
             return;
         }
-        self.remferrous_anchor(d);
+        self.remember_anchor(d);
         if let Some(p) = self.find(d) {
             self.tree.remove_tab(p);
         }
@@ -313,7 +313,7 @@ impl Layout {
         if self.is_floating(d) {
             return;
         }
-        self.remferrous_anchor(d);
+        self.remember_anchor(d);
         if let Some(p) = self.find(d) {
             self.tree.remove_tab(p);
         }
