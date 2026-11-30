@@ -274,7 +274,9 @@ mod tests {
         let page = "data:text/html,<html><body style='margin:0'><div style='width:100px;height:50px;background:%23ff0000'></div></body></html>";
         let mut src = BrowserSource::start(page, 320, 180, 30, "").expect("start browser");
         let mut frame = None;
-        for _ in 0..100 {
+        // Headless Edge can take well over 10 s to paint its first frame on a loaded or debug
+        // runner; wait up to 30 s before declaring the page empty.
+        for _ in 0..300 {
             std::thread::sleep(Duration::from_millis(100));
             if let Some(f) = src.latest_frame() {
                 // Wait for the first painted frame that contains the box.
