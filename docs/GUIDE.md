@@ -2,7 +2,7 @@
 
 This is the practical guide: what to click to get a picture, sound, a recording or a stream, and
 how to set up the two-PC Ferrous Link. The [README](../README.md) lists every feature; the
-[troubleshooting page](#troubleshooting) at the end covers the common problems.
+[troubleshooting page](#12-troubleshooting) at the end covers the common problems.
 
 Ferrous Studio starts in **Simple mode**: scenes, sources, the preview, the mixer and two big
 buttons. Switch to **Advanced** at the top right when you need studio mode, transitions, filters,
@@ -151,7 +151,7 @@ receiving PC.
 3. Pick a codec:
    - **JPEG** is the low-latency default, with a quality preset and optional full colour detail.
    - **Lossless** keeps every pixel and alpha, for overlays; it needs much more bandwidth.
-   - **Hardware** uses NVENC/H.264/HEVC and needs the least bandwidth.
+   - **Hardware** uses a hardware encoder (H.264/HEVC) and needs the least bandwidth.
 4. Set the resolution and frame rate (0 = the canvas values) and which audio track to send.
 5. Set a **PIN** or press **Generate**. Traffic is encrypted whenever a PIN is set.
 
