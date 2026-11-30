@@ -82,6 +82,9 @@ jobs:
           # Only main writes caches. Pull requests and tags restore them; this repo is close to
           # GitHub's 10 GB cache limit, and one-off keys would evict the set the next build needs.
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          # The ci-test profile writes target/ci-test; without a distinct key the old dev target
+          # would occupy the key and the profile's artifacts could never be saved.
+          key: ci-test
 
       - uses: ./.github/actions/ffmpeg
         with:
@@ -195,12 +198,15 @@ jobs:
           Get-Content release/SHA256SUMS
 
       - name: Attest build provenance
-        if: github.event_name != 'pull_request'
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: release/*
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        # Only the tag release job consumes the ~290 MB package; uploading it on every main/PR
+        # push spent minutes and artifact storage for nothing.
+        if: startsWith(github.ref, 'refs/tags/v')
         with:
           name: FerrousStudio-windows-x64
           path: release/
