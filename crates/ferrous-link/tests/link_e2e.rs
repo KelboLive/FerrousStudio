@@ -123,7 +123,9 @@ fn discovered_by_name() {
     let s = LinkSender::start(cfg("Discoverable PC", LinkCodec::Jpeg { quality: 80, full_chroma: false }, "")).unwrap();
     ferrous_link::discovery::start_listening();
     let mut found = false;
-    for _ in 0..40 {
+    // Senders announce once a second; CI runs test binaries concurrently and discovery is shared
+    // by every process on the machine, so allow 10 s rather than assuming the first beacon lands.
+    for _ in 0..100 {
         if ferrous_link::discovered().iter().any(|a| a.name == "Discoverable PC" && a.port == s.port) {
             found = true;
             break;

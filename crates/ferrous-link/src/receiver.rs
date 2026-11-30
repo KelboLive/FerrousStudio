@@ -146,9 +146,21 @@ fn looks_like_host(t: &str) -> bool {
     t.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
 }
 
+/// True when `target` is not already an address (`host:port` or a bare IP); only then does the
+/// receiver need the discovery listener.
+fn needs_discovery(target: &str) -> bool {
+    let t = target.trim();
+    !t.contains(':') && t.parse::<std::net::IpAddr>().is_err()
+}
+
 impl LinkReceiver {
     pub fn start(target: &str, pin: &str, ffmpeg: PathBuf, audio: Option<AudioSink>) -> Self {
-        discovery::start_listening();
+        // Connecting to an explicit address doesn't need the process-wide listener; starting it
+        // anyway made every receiver bind UDP 47777, so two test binaries (or two instances) could
+        // not run at once and discovery failed for whichever lost the race.
+        if needs_discovery(target) {
+            discovery::start_listening();
+        }
         let stats = Arc::new(ReceiverStats::default());
         let timeline = Arc::new(Mutex::new(Timeline::new()));
         let stop = Arc::new(AtomicBool::new(false));
@@ -654,5 +666,18 @@ mod resolve_tests {
         assert_eq!(resolve("gaming-pc").as_deref(), Some("gaming-pc:47778"));
         assert_eq!(resolve("10.0.0.5:47779").as_deref(), Some("10.0.0.5:47779"));
         assert_eq!(resolve("  "), None);
+    }
+}
+
+#[cfg(test)]
+mod discovery_needs_tests {
+    use super::needs_discovery;
+
+    #[test]
+    fn explicit_addresses_skip_discovery() {
+        assert!(!needs_discovery("127.0.0.1:5000"));
+        assert!(!needs_discovery("192.168.1.5"));
+        assert!(needs_discovery("Gaming PC"));
+        assert!(needs_discovery("localhost"));
     }
 }

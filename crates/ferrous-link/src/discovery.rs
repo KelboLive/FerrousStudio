@@ -136,6 +136,11 @@ pub fn announce(a: &Announcement) {
         send(GROUP);
     }
     send(Ipv4Addr::LOCALHOST);
+    // Multicast on loopback too, so several processes (or two instances on one PC) all hear it;
+    // the listeners share the port with SO_REUSEADDR.
+    if sock.set_multicast_if_v4(&Ipv4Addr::LOCALHOST).is_ok() {
+        send(GROUP);
+    }
 }
 
 type Seen = HashMap<String, (Announcement, Instant)>;
@@ -160,7 +165,17 @@ fn seen() -> &'static Mutex<Seen> {
         std::thread::Builder::new()
             .name("link-discovery".into())
             .spawn(|| {
-                let Ok(sock) = UdpSocket::bind(("0.0.0.0", PORT)) else {
+                use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+                // Several processes may listen (two instances, or test binaries running at once):
+                // SO_REUSEADDR lets them share the port, and multicast is delivered to every socket
+                // that joined the group. Without it the second process failed to bind and never
+                // discovered anything.
+                let Some(sock) = (|| -> Option<UdpSocket> {
+                    let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).ok()?;
+                    s.set_reuse_address(true).ok()?;
+                    s.bind(&SockAddr::from(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, PORT))).ok()?;
+                    Some(s.into())
+                })() else {
                     log::warn!("Ferrous Link discovery: port {PORT} busy; connect by address instead");
                     return;
                 };
@@ -173,6 +188,8 @@ fn seen() -> &'static Mutex<Seen> {
                 loop {
                     if last_join.elapsed() >= Duration::from_secs(10) {
                         last_join = Instant::now();
+                        // Loopback multicast covers processes on this PC.
+                        let _ = sock.join_multicast_v4(&GROUP, &Ipv4Addr::LOCALHOST);
                         if joined.is_empty() {
                             let _ = sock.join_multicast_v4(&GROUP, &Ipv4Addr::UNSPECIFIED);
                         }
