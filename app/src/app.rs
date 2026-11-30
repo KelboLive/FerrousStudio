@@ -38,6 +38,7 @@ mod editing;
 mod commands;
 mod history;
 mod dock_dispatch;
+mod diagnostics;
 
 use window_gpu::{register_window_preview, share_window_device};
 use crate::transitions_ui::transition_editor;

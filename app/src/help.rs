@@ -86,6 +86,7 @@ pub const FAQ: &[(&str, &str)] = &[
     ("I clicked something and want it back", "Press Ctrl+Z. Removing a source or scene also shows an Undo button for a few seconds."),
     ("Everything is too small or hard to read", "Press Ctrl and + to zoom in, or open Settings → General for Interface size and High-contrast colours."),
     ("I want more controls", "Switch from Simple to Advanced at the top right. Everything you had is waiting there: more panels, studio mode, transitions, filters and more. You can switch back at any time."),
+    ("How do I report a bug?", "Open Help → Save diagnostics… and attach the zip to an issue at github.com/KelboLive/FerrousStudio/issues. It has the log, your adapters and encoders, and your settings with passwords, stream keys and PINs removed."),
 ];
 
 pub fn troubleshooting(ctx: &egui::Context, open: &mut bool, filter: &mut String) {

@@ -331,6 +331,14 @@ impl FerrousApp {
                     self.troubleshooting = true;
                     ui.close();
                 }
+                if ui
+                    .button("Save diagnostics…")
+                    .on_hover_text("A zip with the log, settings (passwords and keys removed), monitors and encoder list, to attach to a bug report.")
+                    .clicked()
+                {
+                    self.save_diagnostics();
+                    ui.close();
+                }
                 ui.separator();
                 if ui.button(format!("Check for updates…   (v{})", crate::update::CURRENT)).on_hover_text("Asks GitHub for the latest release.").clicked() {
                     self.update_check.check_now();

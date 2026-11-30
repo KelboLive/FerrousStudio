@@ -6,6 +6,7 @@
 mod add_source;
 mod app;
 mod crash;
+mod diagnostics;
 mod docks;
 mod filters_ui;
 mod brand;

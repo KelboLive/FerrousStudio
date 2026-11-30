@@ -3,6 +3,26 @@
 Newest first. Each entry lists what changed for users; the detail and test evidence live in
 [`docs/PROGRESS.md`](docs/PROGRESS.md).
 
+## Unreleased
+
+### Security
+- **Ferrous Link**: a receiver with a pairing PIN now refuses an unencrypted sender; handshake
+  messages are capped at 64 KB; and a failed OS random generator now stops the link instead of
+  reusing a key. The receiver also stops cleanly when the Link is removed or the app closes (a
+  blocked read could previously keep it alive).
+- The Pairing PIN field warns about short PINs and can generate a random 12-character one.
+- New [`docs/LINK_THREAT_MODEL.md`](docs/LINK_THREAT_MODEL.md), with the remaining weaknesses and the
+  plan to replace the PIN handshake with a PAKE.
+
+### Added
+- **Save diagnostics**: Help → Save diagnostics writes a zip with the log, settings (passwords,
+  stream keys and PINs removed), monitors, encoder results and recent crash reports, ready to
+  attach to a bug report.
+
+### Build and release
+- The Link end-to-end tests run one at a time in CI; the suite went from about 11 minutes (one test
+  took 8) to under a minute.
+
 ## v1.0.2
 
 ### Added

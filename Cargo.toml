@@ -61,6 +61,7 @@ rayon = "1"
 jiff = "1"
 dirs = "7"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif", "webp"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 cpal = "0.18"
 eframe = { version = "0.37", default-features = false, features = ["persistence", "wgpu", "default_fonts", "system_fonts", "clipboard", "links", "accesskit"] }
 egui_stack = { version = "0.31", features = ["serde"] }
