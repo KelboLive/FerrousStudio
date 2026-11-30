@@ -1,6 +1,6 @@
 [package]
 name = "ferrous"
-description = "Ferrous: a Windows recording and streaming studio written in Rust"
+description = "Ferrous Studio: a lean recording and streaming studio for Windows, written in Rust"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
