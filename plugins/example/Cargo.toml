@@ -11,3 +11,6 @@ crate-type = ["cdylib"]
 [dependencies]
 ferrous-plugin-api.workspace = true
 serde_json.workspace = true
+
+[lints]
+workspace = true

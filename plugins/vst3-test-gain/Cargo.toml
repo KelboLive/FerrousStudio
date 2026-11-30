@@ -11,3 +11,6 @@ crate-type = ["cdylib"]
 
 [dependencies]
 vst3 = "0.3"
+
+[lints]
+workspace = true

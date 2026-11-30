@@ -12,3 +12,6 @@ libloading.workspace = true
 anyhow.workspace = true
 log.workspace = true
 parking_lot.workspace = true
+
+[lints]
+workspace = true

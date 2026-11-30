@@ -11,3 +11,6 @@ anyhow.workspace = true
 
 [dev-dependencies]
 image.workspace = true
+
+[lints]
+workspace = true

@@ -13,3 +13,6 @@ windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Memo
 
 [target.'cfg(unix)'.dependencies]
 memmap2 = "0.9"
+
+[lints]
+workspace = true

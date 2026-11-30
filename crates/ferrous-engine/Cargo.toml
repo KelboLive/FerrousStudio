@@ -29,3 +29,6 @@ ferrous-obs.workspace = true
 [target.'cfg(windows)'.dependencies]
 # Render-thread priority (SetThreadPriority).
 windows = { version = "0.62", features = ["Win32_System_Threading"] }
+
+[lints]
+workspace = true
