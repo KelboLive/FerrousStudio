@@ -222,3 +222,27 @@ pub(crate) fn open_folder(path: &std::path::Path) {
     #[cfg(not(windows))]
     let _ = std::process::Command::new("xdg-open").arg(path).spawn();
 }
+
+#[cfg(test)]
+mod tests {
+    use super::fit_rotated;
+    use ferrous_core::Transform;
+
+    #[test]
+    fn fit_rotated_fits_the_rotated_bounds() {
+        let t = Transform { rotation: 90.0, ..Default::default() };
+        // 100x50 rotated 90 degrees is 50x100; x2 fills 100x200, centred vertically in 200x200.
+        let out = fit_rotated(&t, 100, 50, 200.0, 200.0);
+        for (got, want) in [(out.scale_x, 2.0), (out.scale_y, 2.0), (out.x, 0.0), (out.y, 50.0)] {
+            assert!((got - want).abs() < 1e-3, "got {got}, want {want} ({out:?})");
+        }
+    }
+
+    #[test]
+    fn fit_rotated_is_the_plain_fit_without_rotation() {
+        let out = fit_rotated(&Transform::default(), 100, 50, 200.0, 200.0);
+        for (got, want) in [(out.scale_x, 2.0), (out.scale_y, 2.0), (out.x, 0.0), (out.y, 50.0)] {
+            assert!((got - want).abs() < 1e-3, "got {got}, want {want} ({out:?})");
+        }
+    }
+}
