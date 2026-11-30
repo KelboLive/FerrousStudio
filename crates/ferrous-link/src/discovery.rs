@@ -277,4 +277,18 @@ mod tests {
         remember(&mut known, "  ", "192.168.0.9:47778");
         assert_eq!(known.len(), MAX_KNOWN_NAMES, "empty names are ignored");
     }
+
+    #[test]
+    fn random_beacons_are_ignored_not_fatal() {
+        let mut seed = 0x51ED_270Bu32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed
+        };
+        for _ in 0..1000 {
+            let len = (next() % 512) as usize;
+            let bytes: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+            let _ = serde_json::from_slice::<Announcement>(&bytes);
+        }
+    }
 }

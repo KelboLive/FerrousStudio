@@ -1,7 +1,7 @@
 //! Sending side: accepts receivers, encodes frames once, fans them out.
 
 use std::io::{BufReader, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{IpAddr, Shutdown, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -306,9 +306,14 @@ impl LinkSender {
             let pending = Arc::new(AtomicUsize::new(0));
             let last_warned: Arc<Mutex<std::collections::HashMap<std::net::IpAddr, Instant>>> = Arc::default();
             threads.push(thread::Builder::new().name("link-accept".into()).spawn(move || {
+                let mut limiter = HandshakeLimiter::default();
                 while !stop.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((stream, addr)) => {
+                            if !limiter.allow(addr.ip()) {
+                                log::debug!("Ferrous Link: handshake rate limit reached for {}", addr.ip());
+                                continue;
+                            }
                             let _ = stream.set_nonblocking(false);
                             let _ = stream.set_nodelay(true);
                             // Handshakes run off the accept thread: a peer that connects and goes quiet holds
@@ -739,6 +744,48 @@ impl Drop for LinkSender {
 /// Handshakes allowed at once; further connections are dropped until one finishes.
 const MAX_PENDING_HANDSHAKES: usize = 8;
 
+/// Limits handshake attempts per source IP. The pending cap stops concurrent threads; this stops
+/// one peer from recycling them thousands of times a second.
+const HANDSHAKE_WINDOW: Duration = Duration::from_secs(10);
+const MAX_HANDSHAKES_PER_IP: u32 = 12;
+
+struct HandshakeLimiter {
+    window: Duration,
+    max: u32,
+    attempts: std::collections::HashMap<IpAddr, (u32, Instant)>,
+}
+
+impl Default for HandshakeLimiter {
+    fn default() -> Self {
+        Self::new(HANDSHAKE_WINDOW, MAX_HANDSHAKES_PER_IP)
+    }
+}
+
+impl HandshakeLimiter {
+    fn new(window: Duration, max: u32) -> Self {
+        Self { window, max, attempts: Default::default() }
+    }
+
+    fn allow(&mut self, ip: IpAddr) -> bool {
+        self.allow_at(ip, Instant::now())
+    }
+
+    /// The clock is a parameter so the window can be tested without sleeping.
+    fn allow_at(&mut self, ip: IpAddr, now: Instant) -> bool {
+        self.attempts.retain(|_, (_, at)| now.saturating_duration_since(*at) < self.window);
+        let entry = self.attempts.entry(ip).or_insert((0, now));
+        if now.saturating_duration_since(entry.1) >= self.window {
+            *entry = (0, now);
+        }
+        if entry.0 >= self.max {
+            false
+        } else {
+            entry.0 += 1;
+            true
+        }
+    }
+}
+
 /// Sends the Hello (with a fresh salt, so every connection has its own key) and checks the receiver's
 /// first message. Fails after 5 s of silence.
 fn handshake(mut stream: TcpStream, hello: &Hello, pin: &str) -> anyhow::Result<(TcpStream, Cipher, Cipher)> {
@@ -830,4 +877,23 @@ fn add_client(clients: &Clients, stream: TcpStream, mut rx_cipher: Cipher, mut t
     let mut cs = clients.lock();
     cs.push(Client { tx, queued, video, wake, needs_key: false, stream_wait: true, stream });
     stats.clients.store(cs.len() as u32, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handshake_attempts_are_limited_per_ip_and_reset() {
+        let mut limiter = HandshakeLimiter::new(Duration::from_secs(10), 3);
+        let a: IpAddr = "192.168.1.20".parse().unwrap();
+        let b: IpAddr = "192.168.1.21".parse().unwrap();
+        let t = Instant::now();
+        assert!(limiter.allow_at(a, t));
+        assert!(limiter.allow_at(a, t));
+        assert!(limiter.allow_at(a, t));
+        assert!(!limiter.allow_at(a, t), "the fourth attempt in the window is refused");
+        assert!(limiter.allow_at(b, t), "another address has its own budget");
+        assert!(limiter.allow_at(a, t + Duration::from_secs(11)), "the window resets");
+    }
 }

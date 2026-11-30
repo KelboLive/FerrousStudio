@@ -289,4 +289,23 @@ mod tests {
         let stop = AtomicBool::new(true);
         assert!(read_raw_interruptible(&mut stalled, 1024, &stop, None).is_err());
     }
+
+    #[test]
+    fn malformed_handshake_and_frame_bytes_never_panic() {
+        let mut seed = 0x9E37_79B9u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed
+        };
+        for _ in 0..2000 {
+            let len = (next() % 256) as usize;
+            let bytes: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+            let mut cursor = bytes.as_slice();
+            let _ = read_raw_limited(&mut cursor, 1024);
+            let _ = serde_json::from_slice::<Hello>(&bytes);
+            let mut cipher = Cipher::new(Some([7u8; 32]), 1);
+            let _ = cipher.open(bytes.clone());
+            let _ = crate::codec::parse_header(&bytes);
+        }
+    }
 }

@@ -7,8 +7,9 @@ Newest first. Each entry lists what changed for users; the detail and test evide
 
 ### Security
 - **Ferrous Link**: a receiver with a pairing PIN now refuses an unencrypted sender; handshake
-  messages are capped at 64 KB; and a failed OS random generator now stops the link instead of
-  reusing a key. The receiver also stops cleanly when the Link is removed or the app closes (a
+  messages are capped at 64 KB; a failed OS random generator now stops the link instead of reusing a
+  key; and one source IP is limited to 12 handshake attempts per 10 seconds. Random malformed
+  handshake, frame and discovery bytes are covered by non-panicking tests. The receiver also stops cleanly when the Link is removed or the app closes (a
   blocked read could previously keep it alive).
 - The Pairing PIN field warns about short PINs and can generate a random 12-character one.
 - New [`docs/LINK_THREAT_MODEL.md`](docs/LINK_THREAT_MODEL.md), with the remaining weaknesses and the
