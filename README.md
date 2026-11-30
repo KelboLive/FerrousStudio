@@ -169,9 +169,7 @@ The previous to-do list is done (see "README to-do list" in `docs/PROGRESS.md`).
   the D3D12/Vulkan encoders and the OBS host on `obs.dll` all compile for Windows, but haven't run
   on a Windows machine yet.
 - **Measure against OBS on real hardware** (same game, same Link or recording) and close what remains.
-  The preview is now drawn at window size on the GPU and only that small copy is read back; drawing it
-  straight from the compositor's texture (one GPU device for compositor and window, as OBS does) would
-  remove the last copy.
+  The procedure and result template are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 - **Zero-copy encoding for AMD (AMF) and Intel (Quick Sync)**, the same way as NVENC; those cards use the
   FFmpeg path until then.
 - **OBS plugin filters** through the bridge (sources work today).
