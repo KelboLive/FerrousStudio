@@ -1,0 +1,52 @@
+# Releasing Ferrous Studio
+
+The Windows workflow (`.github/workflows/windows.yml`) builds, tests and packages every push.
+A tag publishes the result as a GitHub release.
+
+## Cutting a release
+
+1. Bump `version` in the root `Cargo.toml` (it is inherited by every crate) and add the matching
+   section to `CHANGELOG.md`.
+2. Update `docs/RELEASE_NOTES.md`: it becomes the text of the GitHub release.
+3. Commit (`git commit -am "release: vX.Y.Z"`), then tag the commit and push both:
+   ```
+   git tag -a vX.Y.Z -m "Ferrous Studio X.Y.Z"
+   git push origin main vX.Y.Z
+   ```
+4. The tag run executes `checks`, `test` and `build`; the `release` job then downloads the packaged
+   artifact and publishes `FerrousStudio-X.Y.Z-Setup.exe`, `FerrousStudio-X.Y.Z-portable-win64.zip`
+   and `SHA256SUMS` with build provenance attached.
+5. Verify the release: download the assets, run `sha256sum -c SHA256SUMS`, and
+   `gh attestation verify FerrousStudio-X.Y.Z-Setup.exe --repo KelboLive/FerrousStudio`.
+
+The Release step is deliberately tag-only (`startsWith(github.ref, 'refs/tags/v')`), so a branch
+push never publishes.
+
+## Bumping FFmpeg
+
+FFmpeg is pinned at the top of the workflow:
+
+```
+FFMPEG_TAG: autobuild-YYYY-MM-DD-HH-MM
+FFMPEG_ASSET: ffmpeg-N-XXXXXX-gHASH-win64-gpl.zip
+FFMPEG_SHA256: ...
+```
+
+Pick a [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds/releases) autobuild, copy the
+asset name and its line from that release's `checksums.sha256`, update the three values, and update
+the table in `docs/FFMPEG_SOURCE.md`. Run the workflow once: the composite action verifies the
+checksum on every run and fails the build on a mismatch.
+
+## Toolchain
+
+`RUST_VERSION` pins the Rust toolchain used by CI. Bump it together with a clippy/fmt pass so new
+lints do not turn the `checks` job red unexpectedly.
+
+## What each job does
+
+| Job | Purpose |
+|---|---|
+| `checks` | clippy `-D warnings`, `cargo fmt --check`, and `cargo deny check` (advisories, licences, sources) |
+| `test` | `cargo nextest run --workspace --no-fail-fast` (debug, one process per test) and doctests |
+| `build` | release binaries, portable zip, Inno Setup installer, `SHA256SUMS`, provenance attestation |
+| `release` | tag only: downloads the artifact and publishes the GitHub release |
