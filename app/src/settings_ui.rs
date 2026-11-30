@@ -675,8 +675,21 @@ impl SettingsWindow {
                         ui.end_row();
                         crate::widgets::row_label(ui, "Pairing PIN");
                         ui.horizontal(|ui| {
-                            ui.add(egui::TextEdit::singleline(&mut l.pin).desired_width(90.0).hint_text("none"));
-                            ui.label(RichText::new(if l.pin.is_empty() { "Open link (anyone on the network can watch)" } else { "Encrypted; receivers need this PIN" }).small().color(theme::muted()));
+                            ui.add(egui::TextEdit::singleline(&mut l.pin).desired_width(150.0).hint_text("none").char_limit(64));
+                            if ui.button("Generate").on_hover_text("A random 12-character PIN").clicked() {
+                                if let Ok(pin) = ferrous_link::protocol::random_hex(6) {
+                                    l.pin = pin;
+                                }
+                            }
+                            let weak = !l.pin.is_empty() && l.pin.chars().count() < 8;
+                            let (text, colour) = if l.pin.is_empty() {
+                                ("Open link (anyone on the network can watch)".to_string(), theme::muted())
+                            } else if weak {
+                                ("Encrypted, but short PINs can be guessed. Use 8 or more characters.".to_string(), theme::warn())
+                            } else {
+                                ("Encrypted; receivers need this PIN".to_string(), theme::muted())
+                            };
+                            ui.label(RichText::new(text).small().color(colour));
                         });
                         ui.end_row();
                         crate::widgets::row_label(ui, "Port");

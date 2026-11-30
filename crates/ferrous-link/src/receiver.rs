@@ -379,6 +379,18 @@ impl Pacer {
     }
 }
 
+/// The key for a sender's Hello, refusing a mismatch between what it announced and the PIN this
+/// receiver was given. A PIN-protected receiver must not accept a plaintext sender: anyone on the
+/// network could then substitute its own picture.
+fn hello_key(hello: &Hello, pin: &str) -> anyhow::Result<Option<[u8; 32]>> {
+    match (hello.encrypted, pin.is_empty()) {
+        (true, true) => anyhow::bail!("\"{}\" needs a PIN", hello.name),
+        (false, false) => anyhow::bail!("\"{}\" sent an unencrypted link; it must use the PIN too", hello.name),
+        (true, false) => Ok(Some(protocol::derive_key(pin, &hello.salt))),
+        (false, true) => Ok(None),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn session(
     addr: &str,
@@ -394,8 +406,13 @@ fn session(
     let mut stream = TcpStream::connect_timeout(&sock, Duration::from_secs(3))?;
     protocol::tune_socket(&stream);
     *stream_slot.lock() = Some(stream.try_clone()?);
+    // Stop-aware reads: a short timeout lets the loop notice `stop` even if Windows does not wake
+    // a blocked read when the socket is shut down from another thread. Set it before cloning the
+    // stream: the reader and the pinger get a handle with the same socket option.
+    stream.set_read_timeout(Some(Duration::from_millis(500)))?;
     let mut reader = BufReader::with_capacity(1024 * 1024, stream.try_clone()?);
-    let hello: Hello = serde_json::from_slice(&protocol::read_raw(&mut reader)?)?;
+    let hello: Hello =
+        serde_json::from_slice(&protocol::read_raw_interruptible(&mut reader, protocol::MAX_HANDSHAKE, stop, Some(Instant::now() + Duration::from_secs(5)))?)?;
     if hello.proto != protocol::PROTO_VERSION {
         anyhow::bail!(
             "\"{}\" runs a different Ferrous Studio version (link protocol {}, this one speaks {}). Install the same build on both PCs.",
@@ -407,10 +424,7 @@ fn session(
     if codec::frame_bytes(hello.width, hello.height).is_none() || hello.fps == 0 || hello.fps > 1000 {
         anyhow::bail!("\"{}\" announced a picture size this PC can't use ({}x{} at {} fps)", hello.name, hello.width, hello.height, hello.fps);
     }
-    if hello.encrypted && pin.is_empty() {
-        anyhow::bail!("\"{}\" needs a PIN", hello.name);
-    }
-    let key = hello.encrypted.then(|| protocol::derive_key(pin, &hello.salt));
+    let key = hello_key(&hello, pin)?;
     let mut rx = Cipher::new(key, 1);
     let tx = Arc::new(Mutex::new(Cipher::new(key, 2)));
     {
@@ -516,7 +530,7 @@ fn session(
         if stop.load(Ordering::Relaxed) {
             break Ok(());
         }
-        let raw = match protocol::read_raw(&mut reader) {
+        let raw = match protocol::read_raw_interruptible(&mut reader, protocol::MAX_MESSAGE, stop, None) {
             Ok(r) => r,
             Err(e) => break Err(e),
         };
@@ -632,6 +646,25 @@ mod hostile_input_tests {
         let alive = Arc::new(AtomicBool::new(true));
         drop(StopOnDrop(alive.clone()));
         assert!(!alive.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_pin_receiver_rejects_plaintext_and_a_no_pin_receiver_rejects_encryption() {
+        let hello = |encrypted| Hello {
+            proto: protocol::PROTO_VERSION,
+            name: "Sender".into(),
+            width: 320,
+            height: 180,
+            fps: 60,
+            codec: CodecKind::Jpeg,
+            audio: true,
+            encrypted,
+            salt: "ab".into(),
+        };
+        assert!(hello_key(&hello(false), "1234").is_err(), "PIN receiver must refuse a plaintext sender");
+        assert!(hello_key(&hello(true), "").is_err(), "receiver without a PIN must refuse an encrypted sender");
+        assert!(hello_key(&hello(true), "1234").unwrap().is_some());
+        assert!(hello_key(&hello(false), "").unwrap().is_none());
     }
 }
 

@@ -24,3 +24,6 @@ exact build and corresponding source are listed in [`docs/FFMPEG_SOURCE.md`](doc
 Ferrous Studio runs with the privileges of the user, captures the screen and microphone, loads
 plugins and VST3s, and can open network ports for Ferrous Link. Reports about the plugin ABI, the
 Link protocol, the installer, or a dependency with a known advisory are all in scope.
+
+The Ferrous Link threat model — assets, trust boundaries, known weaknesses and the verification
+plan — is in [`docs/LINK_THREAT_MODEL.md`](docs/LINK_THREAT_MODEL.md).

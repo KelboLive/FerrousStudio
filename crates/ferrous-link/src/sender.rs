@@ -366,7 +366,7 @@ impl LinkSender {
             let stop = stop.clone();
             let ann = Announcement {
                 ember_link: protocol::PROTO_VERSION,
-                id: protocol::random_hex(8),
+                id: protocol::random_hex(8)?,
                 name: cfg.name.trim().to_string(),
                 port,
                 codec: codec_kind(&cfg.codec),
@@ -740,13 +740,13 @@ fn handshake(mut stream: TcpStream, hello: &Hello, pin: &str) -> anyhow::Result<
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let mut hello = hello.clone();
-    hello.salt = protocol::random_hex(16);
+    hello.salt = protocol::random_hex(16)?;
     let key = (!pin.is_empty()).then(|| protocol::derive_key(pin, &hello.salt));
     protocol::write_raw(&mut stream, &serde_json::to_vec(&hello)?)?;
     // Direction 1 = sender→receiver, 2 = receiver→sender.
     let tx = Cipher::new(key, 1);
     let mut rx = Cipher::new(key, 2);
-    let auth = rx.open(protocol::read_raw(&mut stream)?)?;
+    let auth = rx.open(protocol::read_raw_limited(&mut stream, protocol::MAX_HANDSHAKE)?)?;
     if auth.first() != Some(&kind::AUTH) {
         anyhow::bail!("bad handshake");
     }

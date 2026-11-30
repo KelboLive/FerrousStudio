@@ -95,6 +95,15 @@ fn wrong_or_missing_pin_is_refused() {
 }
 
 #[test]
+fn a_pin_receiver_refuses_an_unencrypted_sender() {
+    let s = LinkSender::start(cfg("Open", LinkCodec::Jpeg { quality: 90, full_chroma: false }, "")).unwrap();
+    let r = LinkReceiver::start(&format!("127.0.0.1:{}", s.port), "1234", PathBuf::from("ffmpeg"), None);
+    assert!(pump(&s, &r, &frame(1), 3).is_none(), "an unencrypted sender must not be accepted");
+    let e = r.stats.error.lock().clone().unwrap_or_default();
+    assert!(e.contains("unencrypted"), "{e}");
+}
+
+#[test]
 fn lossless_link_is_exact_including_alpha() {
     let s = LinkSender::start(cfg("Overlay", LinkCodec::Lossless, "")).unwrap();
     let r = LinkReceiver::start(&format!("127.0.0.1:{}", s.port), "", PathBuf::from("ffmpeg"), None);
@@ -161,6 +170,10 @@ fn static_scene_repeats_and_late_joiners_get_the_picture() {
         }
         let per_frame = (s.stats.bytes_sent.load(Ordering::Relaxed) - before) / 30;
         assert!(per_frame < 200, "{codec:?}: static frames cost {per_frame} bytes each (should be tiny repeats)");
+        // Dropping each receiver must stop its thread, including one that joined a static scene.
+        drop(late);
+        drop(first);
+        drop(s);
     }
 }
 
