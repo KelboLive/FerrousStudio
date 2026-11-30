@@ -12,6 +12,10 @@ Newest first. Each entry lists what changed for users; the detail and test evide
 - A weekly cargo-fuzz job exercises the Link framing, `Hello`, discovery, AEAD, codec-header and
   PAKE parsers on nightly Rust.
 
+### Documentation
+- New [`docs/GUIDE.md`](docs/GUIDE.md): first run, sources, audio, recording, streaming, the vertical
+  canvas, two-PC Ferrous Link and troubleshooting. **Help → User guide** opens it.
+
 ## v1.0.3
 
 ### Security

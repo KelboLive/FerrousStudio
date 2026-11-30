@@ -291,6 +291,11 @@ impl FerrousApp {
                 }
             });
             ui.menu_button("Help", |ui| {
+                if ui.button("User guide").clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab("https://github.com/KelboLive/FerrousStudio/blob/main/docs/GUIDE.md"));
+                    ui.close();
+                }
+                ui.separator();
                 if ui.button("Search everything…   Ctrl+K").clicked() {
                     self.palette.toggle();
                     ui.close();

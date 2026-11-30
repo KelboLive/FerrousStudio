@@ -5,6 +5,7 @@ install or build it. The documents here go deeper.
 
 | Document | What it covers |
 |---|---|
+| [GUIDE.md](GUIDE.md) | The practical user guide: first run, sources, audio, recording, streaming, the vertical canvas and two-PC Ferrous Link. |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | How the crates fit together: threads, data flow and where a new source, filter or output belongs. |
 | [PERFORMANCE.md](PERFORMANCE.md) | The frame budget, measured costs, fixed hotspots and how to profile the app. |
 | [LINK_THREAT_MODEL.md](LINK_THREAT_MODEL.md) | What Ferrous Link protects, the attacks considered, the remaining weaknesses and the tests that verify the fixes. |

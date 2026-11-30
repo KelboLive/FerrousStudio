@@ -118,8 +118,9 @@ check gives the "install the same build on both PCs" message.
    checks both confirmations fail, and the end-to-end test connects the receiver through a proxy
    that rewrites the sender's `Hello` (no picture, "pairing confirmation failed"). A simulated
    MITM runs one PAKE with each real side and checks that the guessed confirmations fail on both.
-6. Remaining hardening: cargo-fuzz for the PAKE messages. A P-256 suite would add RFC 9382 known-answer
-   vectors, but it is a new wire format and `w` derivation, so it belongs to a future protocol version.
+6. The cargo-fuzz targets in `fuzz/` exercise the framing, `Hello`, discovery, AEAD, codec-header
+   and PAKE parsers every week. A P-256 suite would add RFC 9382 known-answer vectors, but it is a
+   new wire format and `w` derivation, so it belongs to a future protocol version.
 7. Protocol v4 has no v3 fallback for PIN links; falling back would reintroduce L-1.
 
 ## Open decisions

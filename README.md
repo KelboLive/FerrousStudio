@@ -30,6 +30,7 @@
   <a href="#architecture">Architecture</a> ·
   <a href="#install">Install</a> ·
   <a href="#build-from-source">Build from source</a> ·
+  <a href="docs/GUIDE.md">User guide</a> ·
   <a href="docs/">Docs</a>
 </p>
 

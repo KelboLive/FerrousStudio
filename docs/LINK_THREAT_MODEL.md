@@ -148,6 +148,9 @@ itself, but the PIN still does the authentication.
   split and the cipher round trip.
 - Bounded random-input tests feed malformed bytes to the length reader, the `Hello` JSON parser, the
   AEAD open path, the codec header parser and the discovery beacon parser; none may panic.
+- The `fuzz/` cargo-fuzz targets run the same entry points (plus the PAKE share/confirmation
+  parser) under libFuzzer in a weekly workflow, so a longer search than the unit tests is kept
+  running.
 - Unit tests in `crates/ferrous-link/src/receiver.rs` cover the PIN/encryption matrix.
 - `crates/ferrous-link/src/sender.rs` tests the per-IP handshake limiter and its window reset.
 - `crates/ferrous-link/tests/link_e2e.rs` covers a wrong PIN, a missing PIN, a PIN receiver refusing
