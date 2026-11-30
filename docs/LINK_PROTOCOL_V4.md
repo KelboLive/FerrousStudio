@@ -1,8 +1,9 @@
 # Ferrous Link protocol v4: PAKE handshake design
 
 Status: **implemented on `main`; ships in the next release.** Protocol v4 replaces the v3
-PIN/SHA-256 handshake with SPAKE2 (RFC 9382). Both PCs must run the same build; older peers get the
-existing "different version" message. There is deliberately no v3 fallback for PIN links.
+PIN/SHA-256 handshake with SPAKE2, using the ristretto255 suite of `pakery-spake2` 0.6.2. Both PCs
+must run the same build; older peers get the existing "different version" message. There is
+deliberately no v3 fallback for PIN links.
 
 ## Why change
 
@@ -38,12 +39,21 @@ candidates:
 | **CPace** (RFC 9497) | Balanced PAKE designed for low-entropy secrets; simple transcript; good fit for a LAN code. |
 | OPAQUE | Augmented PAKE; needs a registration record/server role. More machinery than a two-PC link needs. |
 
-Recommendation: **SPAKE2**, implemented with `pakery-spake2` 0.6.2 (RFC 9382) and
-`pakery-crypto`'s ristretto255 group. The crate is MIT/Apache-2.0; its dependencies are covered by
-`deny.toml`. CPace was the alternative. No group or key schedule is hand-rolled.
+Recommendation: **SPAKE2**, implemented with `pakery-spake2` 0.6.2 and `pakery-crypto`'s
+ristretto255 group. The crate is MIT/Apache-2.0; its dependencies are covered by `deny.toml`. CPace
+was the alternative. No group or key schedule is hand-rolled.
 
-Group and hash: ristretto255 with SHA-512 for SPAKE2. The session key is split with SHA-256 domain
-labels into the two record keys; no separate HKDF is used.
+**Suite note.** The crate calls its ristretto255 configuration its own suite: the RFC 9382 test
+vectors cover the P-256 suite, and ristretto255's `M`/`N` constants are not derived the RFC 9380 way.
+That is a statement about cross-implementation interoperability, not about the security of the
+construction. Ferrous Link only ever pairs two copies of the same build, so both sides use the same
+suite and there is no third-party peer to interoperate with. The tests below demonstrate the
+security properties we rely on (fresh shares, no offline verifier, transcript-bound confirmation).
+If a future version needs to pair with another implementation, switch to the crate's P-256 suite —
+its wire format and `w` derivation differ, so that would be a new protocol version.
+
+Group and hash: ristretto255 with SHA-512 for SPAKE2, as in the crate's suite. The session key is
+split with SHA-256 domain labels into the two record keys; no separate HKDF is used.
 
 ## Handshake
 
@@ -93,7 +103,7 @@ check gives the "install the same build on both PCs" message.
 
 ## Implementation
 
-1. `crates/ferrous-link/src/pake.rs` wraps `pakery-spake2` (RFC 9382) with start/finish helpers and
+1. `crates/ferrous-link/src/pake.rs` wraps `pakery-spake2` with start/finish helpers and
    the record-key split.
 2. `Hello` v4 carries the metadata; `PROTO_VERSION` is 4. The PAKE shares and confirmation MACs are
    capped by `MAX_HANDSHAKE`.
@@ -106,8 +116,8 @@ check gives the "install the same build on both PCs" message.
    checks both confirmations fail, and the end-to-end test connects the receiver through a proxy
    that rewrites the sender's `Hello` (no picture, "pairing confirmation failed"). A simulated
    MITM runs one PAKE with each real side and checks that the guessed confirmations fail on both.
-6. Remaining hardening: RFC 9382 known-answer vectors if the crate exposes them, and cargo-fuzz for
-   the PAKE messages.
+6. Remaining hardening: cargo-fuzz for the PAKE messages. A P-256 suite would add RFC 9382 known-answer
+   vectors, but it is a new wire format and `w` derivation, so it belongs to a future protocol version.
 7. Protocol v4 has no v3 fallback for PIN links; falling back would reintroduce L-1.
 
 ## Open decisions

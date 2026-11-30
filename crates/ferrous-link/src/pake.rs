@@ -1,4 +1,9 @@
-//! SPAKE2 (RFC 9382) for the Ferrous Link pairing code.
+//! SPAKE2 (RFC 9382 construction) for the Ferrous Link pairing code.
+//!
+//! This uses `pakery-spake2`'s ristretto255 suite. The crate notes that ristretto255 is its own
+//! suite (the RFC 9382 test vectors cover P-256), so it is not intended to pair with another
+//! implementation; both ends of a Link run the same build. The construction is the vetted crate's,
+//! not hand-rolled.
 //!
 //! The code is a low-entropy secret shared out of band. SPAKE2 turns it into a strong session key
 //! without sending an offline-verifiable value; the per-connection ephemeral secrets give forward
@@ -12,6 +17,8 @@ use pakery_spake2::{PartyA, PartyAState, PartyB, PartyBState, Spake2Ciphersuite,
 pub const ID_A: &[u8] = b"ferrous-sender";
 pub const ID_B: &[u8] = b"ferrous-receiver";
 
+/// Pinned suite for protocol v4. It mirrors `pakery_crypto::Spake2Ristretto255`: defining it here
+/// means a future crate release cannot silently change the group or hash under a shipped protocol.
 struct LinkSuite;
 
 impl Spake2Ciphersuite for LinkSuite {

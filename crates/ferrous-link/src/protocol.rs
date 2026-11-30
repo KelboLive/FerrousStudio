@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 /// 2: lossless frames are LZ4-compressed in parallel chunks; REPEAT messages.
 /// 3: whole-frame libjpeg-turbo JPEG; timestamps in microseconds; the
 ///    hardware codec carries NV12 end to end.
-/// 4: SPAKE2 (RFC 9382) replaces the PIN/SHA-256 handshake.
+/// 4: SPAKE2 (pakery-spake2 ristretto255) replaces the PIN/SHA-256 handshake.
 pub const PROTO_VERSION: u32 = 4;
 /// Upper bound on one message (a lossless 4K keyframe is ~33 MB raw).
 pub const MAX_MESSAGE: usize = 64 * 1024 * 1024;

@@ -57,7 +57,7 @@ network (some VPNs) extends the same risks.
 
 | ID | Severity | Finding | Status |
 |---|---|---|---|
-| L-1 | **High** | A 4-digit PIN can be guessed offline from one captured handshake. | **Fixed**: protocol v4 uses SPAKE2 (RFC 9382); no offline verifier is sent. A short code is still online-guessable, bounded by the rate cap. |
+| L-1 | **High** | A 4-digit PIN can be guessed offline from one captured handshake. | **Fixed**: protocol v4 uses SPAKE2 (ristretto255 suite); no offline verifier is sent. A short code is still online-guessable, bounded by the rate cap. |
 | L-2 | **High** | A PIN-protected receiver accepted a sender that announced `encrypted: false`. | **Fixed**: the receiver now requires the sender's encryption to match its PIN. |
 | L-3 | **High** | If the OS random generator failed, the salt became all zeroes and every connection reused a key and nonce sequence. | **Fixed**: randomness failures fail closed; v4 uses fresh PAKE ephemeral secrets per connection. |
 | L-4 | **Medium** | A stranger could make a handshake allocate up to 64 MB before authenticating. | **Fixed**: handshake messages are capped at 64 KB; the per-IP cap bounds attempts. |
@@ -75,10 +75,10 @@ v3 sent a **known-plaintext** `AUTH` sealed under a key derived only from the PI
 salt. Anyone who captured one handshake could try every PIN locally. A 4-digit PIN was 10,000
 SHA-256 operations: effectively instant.
 
-v4 runs **SPAKE2 (RFC 9382)** with the code and the whole `Hello` as associated data. No
-offline-verifiable value is sent; a guess needs a live handshake, bounded by the 12-per-10-seconds
-per-IP cap. A very short code is still guessable online, so use **Generate** or 8+ characters, and
-do not expose the sender's TCP port to the internet.
+v4 runs **SPAKE2** (the ristretto255 suite of `pakery-spake2`) with the code and the whole `Hello`
+as associated data. No offline-verifiable value is sent; a guess needs a live handshake, bounded by
+the 12-per-10-seconds per-IP cap. A very short code is still guessable online, so use **Generate** or
+8+ characters, and do not expose the sender's TCP port to the internet.
 
 ### L-2: encryption downgrade
 
@@ -128,7 +128,7 @@ itself, but the PIN still does the authentication.
 
 ## Recommended next steps
 
-1. **Done:** SPAKE2 (RFC 9382) in protocol v4; see [`LINK_PROTOCOL_V4.md`](LINK_PROTOCOL_V4.md).
+1. **Done:** SPAKE2 (ristretto255 suite) in protocol v4; see [`LINK_PROTOCOL_V4.md`](LINK_PROTOCOL_V4.md).
 2. Keep the pairing code long (8+ characters, or **Generate**); the online rate cap remains the
    second line of defence.
 3. **Done:** the whole `Hello` is the PAKE associated data, so changing a field fails confirmation.
