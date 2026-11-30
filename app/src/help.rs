@@ -85,6 +85,7 @@ pub const FAQ: &[(&str, &str)] = &[
     ("Where did my recording go?", "Click Recordings in the Controls panel, or File → Open recordings folder. You can change the folder in Settings → Recording."),
     ("I clicked something and want it back", "Press Ctrl+Z. Removing a source or scene also shows an Undo button for a few seconds."),
     ("Everything is too small or hard to read", "Press Ctrl and + to zoom in, or open Settings → General for Interface size and High-contrast colours."),
+    ("Can I use Ferrous Studio without a mouse?", "Yes. Tab and Shift+Tab move between controls, and Enter or Space presses the focused one; a thick accent outline shows where you are. In Sources, the arrow keys move between sources, Enter opens Properties and Space shows or hides one. On a mixer fader the arrow keys change the volume by 0.5 dB and Home returns it to 0 dB. Ctrl+K searches every command."),
     ("I want more controls", "Switch from Simple to Advanced at the top right. Everything you had is waiting there: more panels, studio mode, transitions, filters and more. You can switch back at any time."),
     ("How do I report a bug?", "Open Help → Save diagnostics… and attach the zip to an issue at github.com/KelboLive/FerrousStudio/issues. It has the log, your adapters and encoders, and your settings with passwords, stream keys and PINs removed."),
 ];
