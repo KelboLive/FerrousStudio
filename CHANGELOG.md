@@ -22,6 +22,17 @@ Newest first. Each entry lists what changed for users; the detail and test evide
 - **Save diagnostics**: Help → Save diagnostics writes a zip with the log, settings (passwords,
   stream keys and PINs removed), monitors, encoder results and recent crash reports, ready to
   attach to a bug report.
+- **Focus mode** (View → Focus mode: preview + controls) closes every other panel so the picture and
+  the record/stream buttons have the window; reopen panels from the same menu.
+
+### Changed
+- **A calmer Advanced layout**: the top bar has one **Project** menu for profiles and scene
+  collections instead of two, and the **Edit** menu is gone (Transform lives in a source's
+  right-click menu; Settings is in File, the ⚙ button and **Ctrl+,**).
+- **Controls** shows Record and Stream first, then Settings/Recordings; replay, the virtual camera
+  and Studio Mode sit in a collapsed **More** row that opens by itself while one of them is running.
+- **Settings** shows the five everyday tabs; Hotkeys, Ferrous Link and Advanced are under **More**.
+  The search box still finds every setting.
 
 ### Build and release
 - The Link end-to-end tests run one at a time in CI; the suite went from about 11 minutes (one test
