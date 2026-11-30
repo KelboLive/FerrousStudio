@@ -11,6 +11,8 @@ Newest first. Each entry lists what changed for users; the detail and test evide
   Unit tests for the manifest rewriting run in CI.
 - A weekly cargo-fuzz job exercises the Link framing, `Hello`, discovery, AEAD, codec-header and
   PAKE parsers on nightly Rust.
+- The headless-browser test gets the whole CI runner and a 120 s first-paint budget; it missed a
+  90 s deadline once while sharing a two-core runner with the encoding tests.
 
 ### Documentation
 - New [`docs/GUIDE.md`](docs/GUIDE.md): first run, sources, audio, recording, streaming, the vertical

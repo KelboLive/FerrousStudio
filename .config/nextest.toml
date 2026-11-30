@@ -14,5 +14,11 @@ link-e2e = { max-threads = 1 }
 filter = 'binary(link_e2e)'
 test-group = 'link-e2e'
 
+# The headless browser has to paint its first frame; sharing a two-core runner with the encoding
+# tests made it miss a 90 s deadline once. Give it the whole runner.
+[[profile.ci.overrides]]
+filter = 'test(browser::tests)'
+threads-required = "num-cpus"
+
 [profile.ci.junit]
 path = "junit.xml"
