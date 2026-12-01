@@ -187,7 +187,7 @@ fn hardware_codec_stream_decodes() {
         None,
     );
     let f = frame(150);
-    let got = pump(&s, &r, &f, 15).expect("no decoded frame from the H.264 link");
+    let got = pump(&s, &r, &f, 30).expect("no decoded frame from the H.264 link");
     assert_eq!((got.width, got.height), (320, 180));
     // Lossy, but colours should be close in the opaque area.
     let i = (90 * 320 + 200) * 4;

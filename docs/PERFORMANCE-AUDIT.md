@@ -301,10 +301,44 @@ required for a 60 fps stream. NVENC runs on its own engine.
 
 ## 9. Cross-cutting Windows/runtime
 
-Audited separately in the final pass; see the follow-up section in `docs/PROGRESS.md` for the
-consolidated results. The main items to check are process/thread priority (GPU scheduling currently
-tries **realtime** before high), MMCSS on capture/monitor threads, timer resolution, power throttling,
-allocator settings, COM/D3D device counts, HTTP/DNS timeouts, and shutdown joins.
+- **GPU scheduling priority now asks for High first.** `raise_gpu_priority` previously requested class 5
+  (“realtime”) and only fell back to high (4); it now requests high first. Realtime is still a
+  fallback if high is refused, but the default no longer outranks the game/DWM system-wide. A
+  separate realtime opt-in remains a possible product setting.
+- **No timer-resolution request.** The render loop sleeps to a 60 fps deadline and the audio and
+  soundboard loops sleep 10 ms, but Windows defaults to ~15.6 ms sleep granularity, so frames/ticks
+  can bunch and the render loop counts missed deadlines. Call `timeBeginPeriod(1)` while
+  streaming/recording (and end it on stop) or use high-resolution waitable timers. **Open.**
+- **WGC is delivered at every display refresh, then dropped to the canvas cap.** This is deliberate
+  for correct 60 fps sampling on 75/90/144/165 Hz displays (the API interval quantises and
+  undersamples); the handler drops early frames before the tone-map and copies. The capture API
+  itself still runs at refresh rate. A per-monitor refresh query could reduce deliveries without
+  losing frames; otherwise this is the cost of correctness. **Noted.**
+- **Link start/stop blocks the UI thread** for up to 500 ms of sender drain plus up to 3 s waiting
+  for a GPU encoder; do it on a worker and publish readiness. **Open.**
+- **FFmpeg and obs-host children are not in a kill-on-close job object** (the browser is). Exit can
+  freeze on a 15 s output stop, and a fast exit can orphan FFmpeg/obs-host. Add job objects and a
+  short exit grace. **Open.**
+- **Saves fsync on the UI thread** every 2 s while editing (scene) and every 10 s (settings); move to
+  a background writer and skip `sync_all` for autosaves. **Open.**
+- **Idle 100 Hz threads:** the soundboard ticks every 10 ms with no voices and the mixer runs with no
+  outputs; park them. **Open.**
+- **Game capture spawns a search thread every second while no game is running** (now every 5 s while
+  a game is captured and in front); use one long-lived search worker. **Partly fixed.**
+- **System monitor initialises NVML/PDH after 5 s even when paused**; initialise on first
+  activation. **Open.**
+- **Encoder probe runs ~20 FFmpeg test encodes every launch**; cache by FFmpeg path/GPU. **Open.**
+- **Hidden WebView2 docks keep their Chromium processes**; suspend/drop after a hidden timeout.
+  **Open.**
+- **Virtual camera `MFStartup` is not balanced by `MFShutdown`** on stop. **Open.**
+- **Link has no keepalive/read timeout after the handshake** and DNS is unbounded; a vanished peer
+  can block a reader until TCP gives up. **Open.**
+- **Replay directories from crashed sessions are never swept** at startup. **Open.**
+- **Link discovery starts at launch and sender beacons run continuously**; start lazily. **Open.**
+- **Log has no size cap during a session.** **Open.**
+- **TikTok gift-image HTTP client has no timeout.** **Open.**
+- **Compose workers are all above-normal priority**; raise only the render thread. **Open.**
+
 
 ---
 

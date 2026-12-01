@@ -630,7 +630,9 @@ impl LinkSender {
                     if want != "nv12" {
                         args.extend(["-vf".into(), format!("format={want}")]);
                     }
-                    args.extend(ferrous_encode::args::video_args(&es, fps, true));
+                    // The Link sender applies its own low-latency tuning below; don't add the
+                    // output path's live args on top of it.
+                    args.extend(ferrous_encode::args::video_args(&es, fps, false));
                     // Low-latency tuning per encoder family (later options win).
                     if encoder == "libx264" || encoder == "libx265" {
                         args.extend(["-tune".into(), "zerolatency".into()]);

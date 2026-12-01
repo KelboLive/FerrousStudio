@@ -1909,7 +1909,7 @@ fn raise_gpu_priority() {
             fn D3DKMTSetProcessSchedulingPriorityClass(process: isize, class: i32) -> i32;
         }
         let me = windows::Win32::System::Threading::GetCurrentProcess().0 as isize;
-        for (class, name) in [(5, "realtime"), (4, "high")] {
+        for (class, name) in [(4, "high"), (5, "realtime")] {
             if D3DKMTSetProcessSchedulingPriorityClass(me, class) >= 0 {
                 log::info!("GPU scheduling priority: {name}");
                 return;

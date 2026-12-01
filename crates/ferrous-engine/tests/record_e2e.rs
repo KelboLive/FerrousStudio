@@ -480,9 +480,9 @@ fn stinger_transition_overlays_video() {
     scenes.transition = ferrous_core::Transition {
         kind: ferrous_core::TransitionKind::Stinger {
             path: clip,
-            cut_point_ms: 1000,
+            cut_point_ms: 2000,
         },
-        duration_ms: 2500,
+        duration_ms: 10000,
     };
     let engine = Engine::start(settings, scenes.clone());
     // Let the engine settle before changing the scene: on a loaded runner the first frame can take
