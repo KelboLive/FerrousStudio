@@ -647,9 +647,13 @@ struct EncoderKey {
     rate: (u8, u32),
     preset: u8,
     keyframe_interval_frames: u32,
-    /// 0 or 20 (`Config::lookahead_depth`), not the boolean.
+    /// Effective look-ahead depth (`Config::effective_lookahead_depth`), not the boolean.
     lookahead_depth: u32,
-    multipass: bool,
+    multipass: ferrous_render::ferrous_nvenc::Multipass,
+    /// Spatial AQ and its effective strength (0 when disabled).
+    aq: (bool, u8),
+    /// NVENC tuning profile.
+    tuning: u8,
     /// Effective B-frames (`Config::effective_bframes`: AV1 has none, others cap at 4).
     bframes: u32,
     /// Whether B-frames are used as references; only HEVC with two or more B-frames.
@@ -658,7 +662,7 @@ struct EncoderKey {
 
 impl EncoderKey {
     fn new(c: &ferrous_render::ferrous_nvenc::Config) -> Self {
-        use ferrous_render::ferrous_nvenc::{Codec, Rate};
+        use ferrous_render::ferrous_nvenc::{Codec, Rate, Tuning};
         let codec = match c.codec {
             Codec::H264 => 0,
             Codec::Hevc => 1,
@@ -670,6 +674,11 @@ impl EncoderKey {
             Rate::Quality(q) => (2, u32::from(q.clamp(1, 51))),
             Rate::Cqp(q) => (3, u32::from(q.min(51))),
         };
+        let tuning = match c.tuning {
+            Tuning::Hq => 0,
+            Tuning::Ll => 1,
+            Tuning::Ull => 2,
+        };
         let even = |v: u32| (v & !1).max(2);
         let bframes = c.effective_bframes();
         Self {
@@ -680,8 +689,14 @@ impl EncoderKey {
             rate,
             preset: c.preset.clamp(1, 7),
             keyframe_interval_frames: c.keyframe_interval_frames.max(1),
-            lookahead_depth: c.lookahead_depth(),
+            lookahead_depth: c.effective_lookahead_depth(),
             multipass: c.multipass,
+            aq: if c.aq {
+                (true, c.aq_strength.clamp(1, 15))
+            } else {
+                (false, 0)
+            },
+            tuning,
             bframes,
             b_ref: c.b_ref && c.codec == Codec::Hevc && bframes >= 2,
         }
@@ -740,7 +755,7 @@ enum SinkState {
 fn zero_copy_config(
     cfg: &OutputConfig,
 ) -> Option<(ferrous_render::ferrous_nvenc::Config, &'static str)> {
-    use ferrous_render::ferrous_nvenc::{Codec, Config, Rate};
+    use ferrous_render::ferrous_nvenc::{Codec, Config, Multipass, Rate, Tuning};
     let v = &cfg.video;
     let e = &cfg.encoder;
     if !v.zero_copy_encoding
@@ -786,11 +801,28 @@ fn zero_copy_config(
         rate,
         preset,
         keyframe_interval_frames: keyint * fps,
-        lookahead: !live && matches!(rate, Rate::Quality(_) | Rate::Vbr(_)),
-        multipass: !live,
+        lookahead_depth: if !live && matches!(rate, Rate::Quality(_) | Rate::Vbr(_)) {
+            20
+        } else {
+            0
+        },
+        // Preserve the historical effective mode: recordings asked for "multipass on", which meant
+        // a full-resolution first pass at P6/P7 and a quarter-resolution one below.
+        multipass: if !live {
+            if preset >= 6 {
+                Multipass::Full
+            } else {
+                Multipass::Qres
+            }
+        } else {
+            Multipass::Off
+        },
+        aq: true,
+        aq_strength: 8,
         bframes: e.b_frames.min(4),
         // Recordings only for now (see the note in ferrous-nvenc on the TikTok freeze).
         b_ref: matches!(cfg.target, Target::File { .. }),
+        tuning: Tuning::Hq,
     };
     Some((config, format))
 }
@@ -3800,7 +3832,7 @@ fn start_link_sender(
     cfg: &ferrous_core::LinkOutputSettings,
     settings: &Settings,
 ) -> anyhow::Result<(ferrous_link::LinkSender, Option<LinkGpuPlan>)> {
-    use ferrous_render::ferrous_nvenc::{Codec, Config, Rate};
+    use ferrous_render::ferrous_nvenc::{Codec, Config, Multipass, Rate, Tuning};
     let v = &settings.video;
     let gpu = match &cfg.codec {
         ferrous_core::LinkCodec::Hardware {
@@ -3830,10 +3862,13 @@ fn start_link_sender(
                 preset: (*preset).clamp(1, 7),
                 // A keyframe every 2 s: fewer bitrate pulses; a new receiver waits at most 2 s to join.
                 keyframe_interval_frames: sc.fps.max(1) * 2,
-                lookahead: false,
-                multipass: false,
+                lookahead_depth: 0,
+                aq: true,
+                aq_strength: 8,
+                multipass: Multipass::Off,
                 bframes: 0,
                 b_ref: false,
+                tuning: Tuning::Hq,
             })
         }
         _ => None,
@@ -5632,7 +5667,10 @@ mod zero_copy_tests {
             config.rate,
             ferrous_render::ferrous_nvenc::Rate::Cbr(10000)
         ));
-        assert!(!config.lookahead, "a live stream doesn't look ahead");
+        assert_eq!(
+            config.lookahead_depth, 0,
+            "a live stream doesn't look ahead"
+        );
     }
 
     #[test]
@@ -5646,11 +5684,14 @@ mod zero_copy_tests {
         // Quality would otherwise turn look-ahead on.
         cfg.encoder.rate_control = ferrous_core::RateControl::Quality;
         let (config, _) = zero_copy_config(&cfg).expect("zero copy applies");
-        assert!(
-            !config.lookahead,
+        assert_eq!(
+            config.lookahead_depth, 0,
             "the replay buffer must not wait for future frames"
         );
-        assert!(!config.multipass);
+        assert_eq!(
+            config.multipass,
+            ferrous_render::ferrous_nvenc::Multipass::Off
+        );
         assert_eq!(
             config.keyframe_interval_frames, 120,
             "a keyframe at every segment boundary"
@@ -5670,7 +5711,7 @@ mod zero_copy_tests {
     // ---- shared encoder keys -------------------------------------------------------------
 
     fn base_config() -> ferrous_render::ferrous_nvenc::Config {
-        use ferrous_render::ferrous_nvenc::{Codec, Config, Rate};
+        use ferrous_render::ferrous_nvenc::{Codec, Config, Multipass, Rate, Tuning};
         Config {
             codec: Codec::H264,
             input: (1920, 1080),
@@ -5679,10 +5720,13 @@ mod zero_copy_tests {
             rate: Rate::Cbr(6000),
             preset: 5,
             keyframe_interval_frames: 120,
-            lookahead: false,
-            multipass: false,
+            lookahead_depth: 0,
+            aq: true,
+            aq_strength: 8,
+            multipass: Multipass::Off,
             bframes: 2,
             b_ref: false,
+            tuning: Tuning::Hq,
         }
     }
 
@@ -5735,6 +5779,24 @@ mod zero_copy_tests {
         let mut av1b = av1.clone();
         av1b.bframes = 0;
         assert_eq!(EncoderKey::new(&av1), EncoderKey::new(&av1b));
+
+        // AQ strength only matters while AQ is on.
+        let mut off1 = base.clone();
+        off1.aq = false;
+        off1.aq_strength = 1;
+        let mut off2 = base.clone();
+        off2.aq = false;
+        off2.aq_strength = 15;
+        assert_eq!(EncoderKey::new(&off1), EncoderKey::new(&off2));
+        // Look-ahead is capped to 31 - B-frames, exactly like `effective_lookahead_depth`.
+        let mut deep = base.clone();
+        deep.bframes = 4;
+        deep.lookahead_depth = 31;
+        let mut capped = base.clone();
+        capped.bframes = 4;
+        capped.lookahead_depth = 27;
+        assert_eq!(EncoderKey::new(&deep), EncoderKey::new(&capped));
+        assert_ne!(EncoderKey::new(&deep), EncoderKey::new(&base));
     }
 
     #[test]
@@ -5755,8 +5817,22 @@ mod zero_copy_tests {
             ("quality", Box::new(|c| c.rate = Rate::Quality(20))),
             ("preset", Box::new(|c| c.preset = 6)),
             ("gop", Box::new(|c| c.keyframe_interval_frames = 240)),
-            ("look-ahead", Box::new(|c| c.lookahead = true)),
-            ("multipass", Box::new(|c| c.multipass = true)),
+            ("look-ahead", Box::new(|c| c.lookahead_depth = 20)),
+            ("look-ahead depth", Box::new(|c| c.lookahead_depth = 8)),
+            (
+                "multipass",
+                Box::new(|c| c.multipass = ferrous_render::ferrous_nvenc::Multipass::Qres),
+            ),
+            (
+                "multipass resolution",
+                Box::new(|c| c.multipass = ferrous_render::ferrous_nvenc::Multipass::Full),
+            ),
+            ("AQ off", Box::new(|c| c.aq = false)),
+            ("AQ strength", Box::new(|c| c.aq_strength = 12)),
+            (
+                "tuning",
+                Box::new(|c| c.tuning = ferrous_render::ferrous_nvenc::Tuning::Ll),
+            ),
             ("b-frames", Box::new(|c| c.bframes = 3)),
         ];
         for (what, change) in changes {

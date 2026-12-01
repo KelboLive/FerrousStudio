@@ -1,8 +1,11 @@
 # The stream path: where frames are copied, and what NVENC settings cost
 
-**Status:** measurement snapshot of branch `perf/obs-render` at `b0479be` (the benchmark itself was
-run on `600adcc`; the only later change is in render/engine/output, not the encoder). The benchmark
-lives in `crates/ferrous-nvenc/tests/stream_settings.rs` and is hardware-gated (`--ignored`).
+**Status:** measurement snapshot of branch `perf/obs-render`. The FFmpeg sweep and the in-process
+matrix in §5 were measured at `600adcc`/`df02d01`. Since then `Config` has gained `tuning`,
+`aq`/`aq_strength`, `lookahead_depth` and a `Multipass` mode (in flight when this was written), so
+the knobs that §5 could only sweep through FFmpeg are now expressible in-process too; re-running the
+in-process half with them is the obvious next step. The benchmark lives in
+`crates/ferrous-nvenc/tests/stream_settings.rs` and is hardware-gated (`--ignored`).
 
 **Machine:** RTX 4070 Ti SUPER (16 GB, driver 621.01), 32 GB RAM, Windows. Source: `testsrc2` with
 animated noise, 300 frames at 60 fps, CBR 12 Mbps at 1080p60 and 25 Mbps at 1440p60.
@@ -238,9 +241,9 @@ source at the same bitrate.
 ### 5.1 1080p60, CBR 12 Mbps
 
 FFmpeg `h264_nvenc`, 900 frames in one process; the in-process rows use `GpuEncoder` (tuning
-HQ, AQ always on). `×` is throughput relative to the FFmpeg P5 default row. VMAF (libvmaf, default
-model) was run on the decision-relevant rows only; a dash means it was not measured, not that it
-failed.
+HQ, AQ always on, look-ahead 0/20 — what `Config` exposed when these were measured). `×` is
+throughput relative to the FFmpeg P5 default row. VMAF (libvmaf, default model) was run on the
+decision-relevant rows only; a dash means it was not measured, not that it failed.
 
 | path | preset / knobs | fps | ms/f | 3d% | enc% | SSIM | PSNR | VMAF | ×P5 |
 |---|---|---|---|---|---|---|---|---|---|
@@ -383,7 +386,7 @@ VMAF 95.87**; the current Ferrous live default (multipass disabled) is 275.7 fps
 - If it is CPU-bound (x264 fallback): use the NVENC path whenever possible; x264 pays a full BGRA
   readback plus a full-frame CPU conversion per frame at 60 fps.
 - Recording: **P7 + fullres + 2 B-frames**, look-ahead only with a quality (CQ) target, AQ on. Do not
-  use 4 B-frames, and see §11 before relying on P6/P7 recordings through the in-process encoder.
+  use 4 B-frames. P6/P7 full-res multipass now has a hardware regression test.
 
 "No substantial quality loss" holds for everything recommended: the deltas against the best measured
 combination are under 0.1% SSIM and under 1 VMAF point.
@@ -446,18 +449,23 @@ No Link wire changes are proposed; every item above stays inside the sender/rece
 
 ## 11. Gaps in the benchmark harness
 
-- **`Config` cannot express four of the requested knobs.** `tuning` is hard-coded to
-  `NV_ENC_TUNING_INFO_HIGH_QUALITY`; spatial AQ is always on; look-ahead is a bool (0 or 20 frames);
-  multipass is a bool whose mode is chosen by preset (`qres` below P6, `fullres` at P6/P7). Those
-  rows in §5 are FFmpeg-only. The in-process rows are the production code path, so the gap matters:
-  a future `Config` field for each would let the app expose them and let this benchmark cover them
-  without FFmpeg.
-- **P7 + multipass fails in the in-process encoder.** `Config { preset: 7, multipass: true }` (which
-  maps to `TWO_PASS_FULL_RESOLUTION`) fails deterministically with `NVENC lock bitstream failed
-  (status 8)` at both 1080p and 1440p, while FFmpeg with `-preset p7 -multipass fullres` encodes
-  fine (237 fps at 1080p, 138 at 1440p). Production sets `multipass: !live` for every recording, so
-  **a P7 recording through the in-process encoder is expected to fail**; P6 was not tested. This was
-  not changed here (measurement-only task) and needs a hardware regression test.
+- **`Config` did not expose the knobs when §5 was measured.** Tuning was hard-coded to
+  `NV_ENC_TUNING_INFO_HIGH_QUALITY`; spatial AQ was always on; look-ahead was a bool (0 or 20
+  frames); multipass was a bool whose mode was chosen by preset (`qres` below P6, `fullres` at
+  P6/P7). Those rows in §5 are therefore FFmpeg-only. `Config` now exposes `Tuning`,
+  `aq`/`aq_strength`, `lookahead_depth` and `Multipass`, and the harness's `config()` helper has
+  been adapted; re-running the in-process half with the new fields replaces the FFmpeg proxy with
+  the production path. The one knob still missing is the B-frame hierarchy: `b_ref` is HEVC-only
+  and there is no way to ask for a specific reference mode.
+- **P7 + multipass used to fail in the in-process encoder; fixed.** The surface/bitstream pool was
+  too small for full-resolution multipass (`4 + look-ahead + B-frames` versus FFmpeg/OBS's
+  `max(4, frameIntervalP·2·2)`), and the worker locked a bitstream before `N−1` pictures were in
+  flight, which the SDK rejects as status 8 (`NV_ENC_ERR_INVALID_PARAM`). The pool now uses the
+  FFmpeg/OBS surface count and primes to `N−1` like FFmpeg's `async_depth` / OBS's
+  `output_delay`. A reversed `reconfigure_plan` argument was also fixed. Hardware regression tests
+  cover P6/P7 × Qres/Full at 1080p/1440p and a recording-shaped P7+Full+look-ahead-20 session;
+  measured 264.9 fps at 1080p and 143 fps at 1440p. Priming to `N−1` raises output delay (11 frames
+  at 2 B-frames versus 5 before); look-ahead configurations were already at that depth.
 - **Utilisation is whole-GPU.** Per-process Windows GPU Engine counters cost ~1 s per query on this
   machine, too slow for a 1-5 s encode, so `nvidia-smi` is sampled instead. The final run checked
   that no other GPU client was busy, but the numbers still include the desktop compositor.

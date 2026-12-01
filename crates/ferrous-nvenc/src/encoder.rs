@@ -36,8 +36,8 @@ use windows::Win32::System::Threading::{
 
 use crate::sys::*;
 use crate::{
-    check, struct_ver, Api, Codec, Config, EncoderOptions, Priority, Rate, ReconfigurePlan,
-    Reconfigured, Sink, SplitEncode, SplitMode, Stats,
+    check, struct_ver, Api, Codec, Config, EncoderOptions, Multipass, Priority, Rate,
+    ReconfigurePlan, Reconfigured, Sink, SplitEncode, SplitMode, Stats, Tuning,
 };
 
 /// How long the render thread waits for the encoder thread to acknowledge a reconfigure. The call
@@ -261,10 +261,10 @@ impl GpuEncoder {
 
         // NVENC session on the D3D11 device, and its pool of NV12 inputs and bitstream buffers.
         let session = Session::open(api.clone(), device.as_raw())?;
-        let lookahead = config.lookahead_depth();
+        let lookahead = config.effective_lookahead_depth();
         let bframes = config.effective_bframes();
-        let pool = 4 + lookahead as usize + bframes as usize;
-        let enc = session.initialize(&config, lookahead, bframes, &options)?;
+        let pool = surface_count(lookahead, bframes);
+        let enc = session.initialize(&config, &options)?;
         let split = enc.split;
         let engines = enc.engines;
         let nv12_desc = D3D11_TEXTURE2D_DESC {
@@ -326,8 +326,7 @@ impl GpuEncoder {
             input_refs: vec![0; pool],
             outs,
             pending: Vec::new(),
-            submitted: 0,
-            collected: 0,
+            progress: Progress::default(),
             last_input: None,
             first: true,
             first_pts: None,
@@ -352,7 +351,8 @@ impl GpuEncoder {
                 w.run(rx);
             })?;
         log::info!(
-            "GPU encoder: {:?} {}x{} -> {}x{} at {} fps, {:?}, p{}, {} canvas slots",
+            "GPU encoder: {:?} {}x{} -> {}x{} at {} fps, {:?}, p{}, {:?} tuning, \
+             look-ahead {}, AQ {}/{}, multipass {:?}, {} B-frames, {} canvas slots, {} surfaces",
             config.codec,
             iw,
             ih,
@@ -361,7 +361,18 @@ impl GpuEncoder {
             config.fps,
             config.rate,
             config.preset,
-            slot_count
+            config.tuning,
+            lookahead,
+            if config.aq {
+                config.aq_strength.clamp(1, 15)
+            } else {
+                0
+            },
+            config.aq,
+            config.multipass,
+            bframes,
+            slot_count,
+            pool
         );
         Ok(Self {
             slots: slots12,
@@ -398,7 +409,7 @@ impl GpuEncoder {
         new: Config,
         timeout: Duration,
     ) -> anyhow::Result<Reconfigured> {
-        if new.reconfigure_plan(&self.config) == ReconfigurePlan::NeedsReinit {
+        if self.config.reconfigure_plan(&new) == ReconfigurePlan::NeedsReinit {
             return Ok(Reconfigured::NeedsReinit);
         }
         if !self.is_alive() {
@@ -599,17 +610,12 @@ impl Session {
             .collect())
     }
 
-    unsafe fn initialize(
-        mut self,
-        cfg: &Config,
-        lookahead: u32,
-        bframes: u32,
-        options: &EncoderOptions,
-    ) -> anyhow::Result<Self> {
+    unsafe fn initialize(mut self, cfg: &Config, options: &EncoderOptions) -> anyhow::Result<Self> {
         let f = &self.api.f;
         let codec = cfg.codec.guid();
         let preset = preset_guid(cfg.preset);
-        let tuning = NV_ENC_TUNING_INFO_NV_ENC_TUNING_INFO_HIGH_QUALITY;
+        let bframes = cfg.effective_bframes();
+        let tuning = tuning_info(cfg.tuning);
         let mut pc: NV_ENC_PRESET_CONFIG = std::mem::zeroed();
         pc.version = struct_ver(5) | (1 << 31);
         pc.presetCfg.version = struct_ver(9) | (1 << 31);
@@ -625,7 +631,7 @@ impl Session {
         c.gopLength = gop;
         // B-frames: frames come out in decode order, so each packet carries its own pts/dts.
         c.frameIntervalP = bframes as i32 + 1;
-        apply_rate_control(&mut c, cfg, lookahead);
+        apply_rate_control(&mut c, cfg);
         // B-frames as references (FFmpeg's `-b_ref_mode middle`, which Ferrous asks for with HEVC and two or
         // more B-frames), when this GPU supports it: bit 1 of the capability is "middle".
         // Only where the caller asks (recordings): on a real TikTok stream (HEVC, 3 B-frames) the picture froze
@@ -745,10 +751,10 @@ impl Session {
     unsafe fn reconfigure(&mut self, cfg: &Config) -> anyhow::Result<Reconfigured> {
         let f = &self.api.f;
         let codec = cfg.codec.guid();
-        let lookahead = cfg.lookahead_depth();
+        let lookahead = cfg.effective_lookahead_depth();
         let bframes = cfg.effective_bframes();
         let mut c = self.config;
-        apply_rate_control(&mut c, cfg, lookahead);
+        apply_rate_control(&mut c, cfg);
         c.frameIntervalP = bframes as i32 + 1;
         if self.cap(codec, _NV_ENC_CAPS_NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE) == 0 {
             log::info!("GPU encoder: this driver has no in-place bitrate change; reinitialising");
@@ -851,9 +857,19 @@ impl Drop for Session {
     }
 }
 
+/// NVIDIA tuning enum for a [`Config`].
+fn tuning_info(tuning: Tuning) -> NV_ENC_TUNING_INFO {
+    match tuning {
+        Tuning::Hq => NV_ENC_TUNING_INFO_NV_ENC_TUNING_INFO_HIGH_QUALITY,
+        Tuning::Ll => NV_ENC_TUNING_INFO_NV_ENC_TUNING_INFO_LOW_LATENCY,
+        Tuning::Ull => NV_ENC_TUNING_INFO_NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
+    }
+}
+
 /// Writes the rate-control part of `cfg` into a full NVENC config. Used both for a fresh session
 /// and for a live reconfigure, so the two can never drift apart.
-fn apply_rate_control(c: &mut NV_ENC_CONFIG, cfg: &Config, lookahead: u32) {
+fn apply_rate_control(c: &mut NV_ENC_CONFIG, cfg: &Config) {
+    let lookahead = cfg.effective_lookahead_depth();
     let rc = &mut c.rcParams;
     // Clear the fields a different rate-control mode may leave behind, so a reconfigure produces
     // the same config a fresh session would.
@@ -893,22 +909,45 @@ fn apply_rate_control(c: &mut NV_ENC_CONFIG, cfg: &Config, lookahead: u32) {
             };
         }
     }
-    rc.set_enableAQ(1);
+    // Spatial AQ: on by default, strength 8 (NVIDIA's own default) unless asked otherwise.
+    rc.set_enableAQ(u32::from(cfg.aq));
+    if cfg.aq {
+        rc.set_aqStrength(u32::from(cfg.aq_strength.clamp(1, 15)));
+    }
     if lookahead > 0 {
         rc.set_enableLookahead(1);
         rc.lookaheadDepth = lookahead as u16;
         rc.set_enableTemporalAQ(1);
     }
-    // The same first pass FFmpeg's NVENC options pick: full resolution on the slowest presets (p6, p7),
-    // quarter resolution on the others.
-    rc.multiPass = if !cfg.multipass {
-        _NV_ENC_MULTI_PASS_NV_ENC_MULTI_PASS_DISABLED
-    } else if cfg.preset >= 6 {
-        _NV_ENC_MULTI_PASS_NV_ENC_TWO_PASS_FULL_RESOLUTION
-    } else {
-        _NV_ENC_MULTI_PASS_NV_ENC_TWO_PASS_QUARTER_RESOLUTION
+    // Two-pass analysis, explicitly chosen now instead of implied by the preset.
+    rc.multiPass = match cfg.multipass {
+        Multipass::Off => _NV_ENC_MULTI_PASS_NV_ENC_MULTI_PASS_DISABLED,
+        Multipass::Qres => _NV_ENC_MULTI_PASS_NV_ENC_TWO_PASS_QUARTER_RESOLUTION,
+        Multipass::Full => _NV_ENC_MULTI_PASS_NV_ENC_TWO_PASS_FULL_RESOLUTION,
     };
 }
+
+/// How many NVENC surfaces (registered inputs + bitstream buffers) the session needs.
+///
+/// This follows FFmpeg's `nvenc.c`: at least four, `frameIntervalP * 2 * 2` for PBB groups and the
+/// GPU's NVENC engines, and with look-ahead `look-ahead + frameIntervalP + 1 + 4` so the encoder
+/// can fill its pipeline without the client running out of output buffers. Running out matters:
+/// after `nvEncEncodePicture` returns `NV_ENC_ERR_NEED_MORE_INPUT`, locking that picture's bitstream
+/// buffer is not allowed (the SDK says the client must keep feeding input; the driver returns
+/// `NV_ENC_ERR_INVALID_PARAM`, status 8, if it is locked anyway). The old `4 + look-ahead +
+/// B-frames` pool was too small for P6/P7 full-resolution multipass and produced exactly that.
+fn surface_count(lookahead: u32, bframes: u32) -> usize {
+    let interval = bframes as usize + 1;
+    let mut surfaces = 4.max(interval * 2 * 2);
+    if lookahead > 0 {
+        surfaces = surfaces.max(lookahead as usize + interval + 1 + 4);
+    }
+    surfaces.min(MAX_SURFACES)
+}
+
+/// Upper bound for the surface pool (memory): FFmpeg's own ceiling for registered frames is 64, but
+/// 32 already covers the deepest legal look-ahead (20) with 4 B-frames at 4:2:0 10-bit.
+const MAX_SURFACES: usize = 32;
 
 /// Chooses the `splitEncodeMode` value for the requested policy and the GPU's engine count.
 ///
@@ -1085,6 +1124,37 @@ fn test_jitter(pts: u64) {
     std::thread::sleep(Duration::from_millis(ms));
 }
 
+/// Submission/output bookkeeping.
+///
+/// NVENC must not be asked to lock a bitstream buffer before the pipeline that owns it is primed:
+/// after `nvEncEncodePicture` returns `NV_ENC_ERR_NEED_MORE_INPUT` the picture is still queued and
+/// `nvEncLockBitstream` on it fails with `NV_ENC_ERR_INVALID_PARAM` (status 8) - the failure the
+/// stream audit saw with P7 + full-resolution multipass. Neither the SDK nor FFmpeg/OBS key
+/// readiness off the encode status (a SUCCESS can emit one or several queued pictures), so both
+/// reference implementations prime the whole surface pool first: with `N` surfaces, no output is
+/// locked until `N - 1` pictures are in flight ("output in the worst case will only start when the
+/// surface buffer is completely full"). Locking then blocks in the driver until that picture is
+/// ready. [`Worker::encode`] follows the same rule.
+#[derive(Clone, Copy, Debug, Default)]
+struct Progress {
+    /// Pictures handed to `nvEncEncodePicture` so far.
+    submitted: u64,
+    /// Pictures whose output has been handed to the sink.
+    collected: u64,
+}
+
+impl Progress {
+    /// Pictures submitted but not yet collected.
+    fn in_flight(&self) -> u64 {
+        self.submitted - self.collected
+    }
+
+    /// True once enough pictures are queued for the driver to have finished the oldest one.
+    fn primed(&self, surfaces: usize) -> bool {
+        self.in_flight() + 1 >= surfaces as u64
+    }
+}
+
 /// The encoder thread's half.
 struct Worker {
     enc: Session,
@@ -1105,10 +1175,9 @@ struct Worker {
     /// NVENC may emit a picture on a later encode call (B-frames), so collection matches the
     /// output's own timestamp instead of assuming call order.
     pending: Vec<(u64, usize)>,
-    /// Pictures handed to NVENC, and pictures whose output has been collected (the output slot is
-    /// these counts modulo the pool size).
-    submitted: u64,
-    collected: u64,
+    /// How many pictures have been submitted/collected, and which outputs may be locked (the
+    /// output slot is the collected count modulo the pool size).
+    progress: Progress,
     /// Input pool entry holding the latest picture, for repeats.
     last_input: Option<usize>,
     first: bool,
@@ -1214,7 +1283,7 @@ impl Worker {
         // A new picture needs an input entry no submitted picture is still reading. The natural
         // choice is the one this submission count would land on; if that is in flight (because
         // repeats kept using it) take the next free one.
-        let start = (self.submitted % self.frames.len() as u64) as usize;
+        let start = (self.progress.submitted % self.frames.len() as u64) as usize;
         let i = free_input(&self.input_refs, start)
             .ok_or_else(|| anyhow::anyhow!("no free input picture"))?;
         // Normally already unmapped (its references reached zero), but never convert into a
@@ -1259,8 +1328,11 @@ impl Worker {
     }
 
     /// Every bitstream slot may be waiting for output; collect the oldest before reusing it.
+    ///
+    /// Locking blocks until the driver has the picture, so this cannot fail just because the
+    /// encoder is momentarily behind (only a real NVENC error is returned).
     fn make_room(&mut self) -> anyhow::Result<()> {
-        while self.submitted - self.collected >= self.outs.len() as u64 {
+        while self.progress.in_flight() >= self.outs.len() as u64 {
             self.collect_one()?;
         }
         Ok(())
@@ -1311,7 +1383,7 @@ impl Worker {
     fn encode(&mut self, i: usize, pts: u64) -> anyhow::Result<()> {
         #[cfg(test)]
         test_jitter(pts);
-        let out = output_slot(self.submitted, self.outs.len());
+        let out = output_slot(self.progress.submitted, self.outs.len());
         self.map_input(i)?;
         let encode = self
             .enc
@@ -1345,21 +1417,22 @@ impl Worker {
         self.outs[out].input = i;
         self.pending.push((pts, i));
         self.input_refs[i] += 1;
-        self.submitted += 1;
-        // With look-ahead NVENC holds pictures back; collect only what can no longer be pending
-        // (the pool keeps one entry free for the next picture).
-        while self.submitted - self.collected > (self.outs.len() as u64).saturating_sub(1) {
+        self.progress.submitted += 1;
+        // Keep one surface free. The first lock waits until N-1 pictures are queued (the encoder's
+        // output delay, see [`Progress`]); `collect_one` then blocks until the driver has the
+        // picture, so it never locks a picture the API has not finished.
+        if self.progress.primed(self.outs.len()) {
             self.collect_one()?;
         }
         Ok(())
     }
 
     /// Waits for the oldest submitted picture's output, hands it to the sink and releases its input.
+    ///
+    /// The caller must have primed the pipeline ([`Progress::primed`]), otherwise the driver may
+    /// reject the lock with `NV_ENC_ERR_INVALID_PARAM`.
     fn collect_one(&mut self) -> anyhow::Result<()> {
-        if self.collected >= self.submitted {
-            return Ok(());
-        }
-        let out = output_slot(self.collected, self.outs.len());
+        let out = output_slot(self.progress.collected, self.outs.len());
         let bitstream = self.outs[out].bitstream;
         let f = &self.enc.api.f;
         let (lock, unlock) = (
@@ -1368,12 +1441,25 @@ impl Worker {
             f.nvEncUnlockBitstream
                 .ok_or_else(|| anyhow::anyhow!("no unlock entry"))?,
         );
-        // SAFETY: the buffer belongs to a picture submitted to this session; locking waits for it.
+        // SAFETY: the pipeline is primed to N-1 pictures, so locking waits for (and returns) the
+        // oldest output; a buffer whose picture has not been produced is never touched here.
         let (keep_going, output_pts) = unsafe {
             let mut l: NV_ENC_LOCK_BITSTREAM = std::mem::zeroed();
             l.version = struct_ver(2) | (1 << 31);
             l.outputBitstream = bitstream;
-            check("lock bitstream", lock(self.enc.enc, &mut l))?;
+            let status = lock(self.enc.enc, &mut l);
+            if status != _NVENCSTATUS_NV_ENC_SUCCESS {
+                anyhow::bail!(
+                    "NVENC lock bitstream failed (status {status}) for collected {}/{}, \
+                     slot {}/{}, fill {}: {}",
+                    self.progress.collected,
+                    self.progress.submitted,
+                    out,
+                    self.outs.len(),
+                    self.progress.submitted - self.progress.collected,
+                    self.enc.last_error()
+                );
+            }
             let output_pts = l.outputTimeStamp;
             let data = std::slice::from_raw_parts(
                 l.bitstreamBufferPtr as *const u8,
@@ -1385,7 +1471,7 @@ impl Worker {
             let base = *self.first_pts.get_or_insert(l.outputTimeStamp);
             let pts = l.outputTimeStamp.saturating_sub(base);
             // Decode order count, held back by the reordering delay so dts never passes pts.
-            let dts = self.collected as i64 - i64::from(self.bframes);
+            let dts = self.progress.collected as i64 - i64::from(self.bframes);
             let keyframe = l.pictureType == _NV_ENC_PIC_TYPE_NV_ENC_PIC_TYPE_IDR
                 || l.pictureType == _NV_ENC_PIC_TYPE_NV_ENC_PIC_TYPE_I;
             let ok = data.is_empty()
@@ -1398,7 +1484,7 @@ impl Worker {
             check("unlock bitstream", unlock(self.enc.enc, bitstream))?;
             (ok, output_pts)
         };
-        self.collected += 1;
+        self.progress.collected += 1;
         // Release the input the *output picture* used, which is not necessarily the input handed
         // to NVENC on this call: with B-frames the encoder emits pictures in a different order.
         let input = match self
@@ -1430,17 +1516,27 @@ impl Worker {
         let f = &self.enc.api.f;
         if let Some(encode) = f.nvEncEncodePicture {
             // SAFETY: an end-of-stream picture with no input tells NVENC to finish everything pending.
-            unsafe {
+            let status = unsafe {
                 let mut p: NV_ENC_PIC_PARAMS = std::mem::zeroed();
                 p.version = struct_ver(7) | (1 << 31);
                 p.encodePicFlags = _NV_ENC_PIC_FLAGS_NV_ENC_PIC_FLAG_EOS;
-                let _ = encode(self.enc.enc, &mut p);
+                encode(self.enc.enc, &mut p)
+            };
+            // EOS drains the encoder's pipeline, so every queued picture can now be locked. As in
+            // FFmpeg's flush, a NEED_MORE_INPUT here would mean the driver wants more input that
+            // will never come; warn instead of locking buffers it has not finished.
+            if status != _NVENCSTATUS_NV_ENC_SUCCESS
+                && status != _NVENCSTATUS_NV_ENC_ERR_NEED_MORE_INPUT
+            {
+                log::warn!(
+                    "GPU encoder: end-of-stream picture failed (status {status}): {}",
+                    self.enc.last_error()
+                );
             }
         }
-        // Drain every picture still pending (look-ahead and B-frames included). Bounded: each
-        // iteration advances `collected`, and there are only `submitted - collected` left, so this
-        // also runs when the sink already asked us to stop.
-        while self.collected < self.submitted {
+        // Drain every picture the driver finished (look-ahead and B-frames included). Bounded: each
+        // iteration advances `collected`, so this also runs when the sink already asked us to stop.
+        while self.progress.collected < self.progress.submitted {
             self.collect_one()?;
         }
         Ok(())
@@ -1473,7 +1569,7 @@ impl Drop for Worker {
 
 #[cfg(test)]
 mod tests {
-    use super::{free_input, free_slot, output_slot};
+    use super::{free_input, free_slot, output_slot, surface_count, Progress, MAX_SURFACES};
 
     #[test]
     fn free_slot_scans_past_the_busy_rotation_start() {
@@ -1488,7 +1584,7 @@ mod tests {
     }
 
     #[test]
-    fn free_slot_is_none_only_when_all_three_are_busy() {
+    fn free_slot_is_none_only_when_all_slots_are_busy() {
         assert_eq!(free_slot(&[4, 4, 4], 3, 0), None);
         assert_eq!(free_slot(&[4, 3, 4], 3, 0), Some(1));
         assert_eq!(free_slot(&[], 0, 0), None);
@@ -1514,6 +1610,41 @@ mod tests {
         // Repeats and frames share the same counter, so output order is preserved.
         let slots: Vec<usize> = (0..7).map(|s| output_slot(s, 4)).collect();
         assert_eq!(slots, [0, 1, 2, 3, 0, 1, 2]);
+    }
+
+    #[test]
+    fn output_stays_queued_until_the_pipeline_is_primed() {
+        // With eight surfaces (BF=2, no look-ahead), locking before seven pictures are in flight
+        // is what returns NV_ENC_ERR_INVALID_PARAM: the driver is still building its first PBB
+        // group. This is OBS's `output_delay = buf_count - 1` / FFmpeg's `async_depth`.
+        let mut p = Progress::default();
+        for _ in 0..6 {
+            p.submitted += 1;
+        }
+        assert_eq!(p.in_flight(), 6);
+        assert!(!p.primed(8));
+        p.submitted += 1;
+        assert!(p.primed(8), "seven in flight primes an eight-surface pool");
+        p.collected += 1;
+        assert!(!p.primed(8));
+        // Once primed, every new submission opens exactly one output.
+        p.submitted += 1;
+        assert!(p.primed(8));
+        // A bigger pool waits longer (look-ahead and multi-pass hold more pictures).
+        assert!(!p.primed(28));
+    }
+
+    #[test]
+    fn surface_pool_matches_ffmpeg_and_covers_the_worst_case() {
+        // FFmpeg: max(4, frameIntervalP * 2 * 2) without look-ahead.
+        assert_eq!(surface_count(0, 0), 4);
+        assert_eq!(surface_count(0, 2), 12);
+        assert_eq!(surface_count(0, 4), 20);
+        // With look-ahead: look-ahead + frameIntervalP + 1 + 4.
+        assert_eq!(surface_count(20, 2), 28);
+        assert_eq!(surface_count(8, 0), 14);
+        // Never beyond the memory cap.
+        assert_eq!(surface_count(31, 4), MAX_SURFACES);
     }
 }
 
@@ -1542,8 +1673,8 @@ mod hardware {
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory4};
 
     use super::{
-        Api, Codec, Config, EncoderOptions, GpuEncoder, Priority, Rate, Reconfigured, SplitEncode,
-        SplitMode, TEST_ENCODE_JITTER_MS,
+        Api, Codec, Config, EncoderOptions, GpuEncoder, Multipass, Priority, Rate, Reconfigured,
+        SplitEncode, SplitMode, Tuning, TEST_ENCODE_JITTER_MS,
     };
 
     const W: u32 = 320;
@@ -1626,6 +1757,8 @@ mod hardware {
         ready: ID3D12Fence,
         slots: Vec<ID3D12Resource>,
         rows: Vec<SlotUpload>,
+        width: u32,
+        height: u32,
         row_pitch: u32,
         size: u64,
     }
@@ -1637,8 +1770,14 @@ mod hardware {
                     Type: D3D12_COMMAND_LIST_TYPE_COPY,
                     ..Default::default()
                 })?;
-            let row_pitch = (W * 4 + 255) & !255;
-            let size = row_pitch as u64 * H as u64;
+            // The canvas slots are created at the encoder's input size; take the size from them so
+            // the same harness can drive 320x240 or a full HD frame.
+            let (width, height) = {
+                let desc = unsafe { enc.slot_resources()[0].GetDesc() };
+                (desc.Width as u32, desc.Height)
+            };
+            let row_pitch = (width * 4 + 255) & !255;
+            let size = row_pitch as u64 * height as u64;
             let mut rows = Vec::new();
             for _ in 0..enc.slot_resources().len() {
                 let allocator: ID3D12CommandAllocator =
@@ -1688,6 +1827,8 @@ mod hardware {
                 ready: enc.ready_fence().clone(),
                 slots: enc.slot_resources().to_vec(),
                 rows,
+                width,
+                height,
                 row_pitch,
                 size,
             })
@@ -1700,8 +1841,9 @@ mod hardware {
                 let mut ptr = std::ptr::null_mut();
                 row.upload.Map(0, None, Some(&mut ptr))?;
                 let bytes = std::slice::from_raw_parts_mut(ptr.cast::<u8>(), self.size as usize);
-                for y in 0..H as usize {
-                    let line = &mut bytes[y * self.row_pitch as usize..][..(W * 4) as usize];
+                for y in 0..self.height as usize {
+                    let line =
+                        &mut bytes[y * self.row_pitch as usize..][..(self.width * 4) as usize];
                     for px in line.as_chunks_mut::<4>().0 {
                         px[0] = grey;
                         px[1] = grey;
@@ -1741,8 +1883,8 @@ mod hardware {
                             Offset: 0,
                             Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
                                 Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                                Width: W,
-                                Height: H,
+                                Width: self.width,
+                                Height: self.height,
                                 Depth: 1,
                                 RowPitch: self.row_pitch,
                             },
@@ -1880,10 +2022,13 @@ mod hardware {
             rate: Rate::Cqp(18),
             preset: 5,
             keyframe_interval_frames: 15,
-            lookahead,
-            multipass: false,
+            lookahead_depth: if lookahead { 20 } else { 0 },
+            aq: true,
+            aq_strength: 8,
+            multipass: Multipass::Off,
             bframes,
             b_ref: false,
+            tuning: Tuning::Hq,
         }
     }
 
@@ -2272,7 +2417,6 @@ mod hardware {
 
     /// Serialises the hardware tests: one NVENC session at a time keeps the run deterministic.
     static HARDWARE: Mutex<()> = Mutex::new(());
-
     /// Captures the crate's `log` output so the hardware tests can show (and assert) the startup
     /// log even though the test harness has no logger installed.
     static CAPTURED: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -2388,6 +2532,58 @@ mod hardware {
         check_pictures(&run);
     }
 
+    /// Requests every newly-exposed recipe knob through the real encoder: tuning HQ/LL/ULL,
+    /// spatial AQ on/off and strengths, look-ahead 8/16/20 and multipass qres/full. Each must open a
+    /// session and encode a full picture run (small size, so this stays a smoke test; the HD cost
+    /// and quality of these modes live in the stream-settings benchmark).
+    #[test]
+    #[ignore = "needs an NVIDIA GPU with NVENC"]
+    fn encoding_modes_are_accepted() {
+        let _guard = HARDWARE.lock().unwrap_or_else(|poison| poison.into_inner());
+        assert!(
+            Api::load().is_ok(),
+            "this test needs the NVIDIA NVENC driver"
+        );
+        let device = open_device().expect("D3D12 device on an NVIDIA adapter");
+        let modes: Vec<(&str, Box<dyn Fn(&mut Config)>)> = vec![
+            ("tuning ll", Box::new(|c| c.tuning = Tuning::Ll)),
+            ("tuning ull", Box::new(|c| c.tuning = Tuning::Ull)),
+            ("aq off", Box::new(|c| c.aq = false)),
+            ("aq strength 1", Box::new(|c| c.aq_strength = 1)),
+            ("aq strength 15", Box::new(|c| c.aq_strength = 15)),
+            ("look-ahead 8", Box::new(|c| c.lookahead_depth = 8)),
+            ("look-ahead 16", Box::new(|c| c.lookahead_depth = 16)),
+            ("look-ahead 20", Box::new(|c| c.lookahead_depth = 20)),
+            (
+                "multipass qres",
+                Box::new(|c| c.multipass = Multipass::Qres),
+            ),
+            (
+                "multipass full",
+                Box::new(|c| c.multipass = Multipass::Full),
+            ),
+            (
+                "ll + full + la20 + aq15",
+                Box::new(|c| {
+                    c.tuning = Tuning::Ll;
+                    c.multipass = Multipass::Full;
+                    c.lookahead_depth = 20;
+                    c.aq_strength = 15;
+                }),
+            ),
+        ];
+        for (label, patch) in modes {
+            let mut cfg = config(false, 1);
+            patch(&mut cfg);
+            encode_flood(&device, cfg, 40, label);
+        }
+        // Fewer pictures than the look-ahead pipeline depth: EOS must still flush them all even
+        // though the output pipeline never primed.
+        let mut short = config(false, 1);
+        short.lookahead_depth = 20;
+        encode_flood(&device, short, 6, "short look-ahead 20");
+    }
+
     /// Reconfigures the bitrate of a live session mid-stream: the packets must continue with the
     /// same PTS numbering (a reinit would restart at 0), the encoder thread must stay alive, and
     /// the stream must still produce one packet per frame. Run both without and with B-frames and
@@ -2450,8 +2646,15 @@ mod hardware {
             let mut reconfigure_time = Duration::ZERO;
             for pts in 0..FRAMES {
                 if pts == CHANGE_AT {
+                    // Exercise every new in-place knob at once: bitrate, AQ strength, multipass
+                    // mode and (for the look-ahead run) a shallower depth.
+                    let strength = if lookahead { 5 } else { 12 };
+                    let depth = if lookahead { 8 } else { 0 };
                     let new = Config {
                         rate: Rate::Cbr(1500),
+                        aq_strength: strength,
+                        multipass: Multipass::Qres,
+                        lookahead_depth: depth,
                         ..cfg.clone()
                     };
                     let start = Instant::now();
@@ -2460,10 +2663,13 @@ mod hardware {
                     assert_eq!(
                         outcome,
                         Reconfigured::Reconfigured,
-                        "a bitrate-only change must not create a new session"
+                        "rate-control-only changes must not create a new session"
                     );
                     cfg = new;
                     assert_eq!(enc.config.rate, Rate::Cbr(1500));
+                    assert_eq!(enc.config.aq_strength, strength);
+                    assert_eq!(enc.config.multipass, Multipass::Qres);
+                    assert_eq!(enc.config.lookahead_depth, depth);
                     assert_eq!(stats.reconfigures.load(Ordering::Relaxed), 1);
                     assert!(
                         enc.is_alive(),
@@ -2689,5 +2895,123 @@ mod hardware {
             crate::DEFAULT_SLOTS,
             six.mean_latency_ms - three.mean_latency_ms
         );
+    }
+
+    /// Drives an encoder as fast as its canvas slots allow (the way the stream benchmark does) and
+    /// checks that every submitted picture produced exactly one packet and nothing failed.
+    fn encode_flood(device: &ID3D12Device, cfg: Config, frames: u64, label: &str) {
+        let surfaces =
+            super::surface_count(cfg.effective_lookahead_depth(), cfg.effective_bframes());
+        let packets = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let sink_packets = packets.clone();
+        let sink_label = label.to_string();
+        let sink: crate::Sink = Box::new(move |p| {
+            assert!(
+                !p.data.is_empty(),
+                "{}: empty packet at pts {}",
+                sink_label,
+                p.pts
+            );
+            sink_packets.fetch_add(1, Ordering::Relaxed);
+            true
+        });
+        // SAFETY: `device` outlives the encoder.
+        let mut enc = unsafe { GpuEncoder::new(device, cfg, sink) }
+            .unwrap_or_else(|e| panic!("{label}: NVENC session: {e}"));
+        let stats = enc.stats.clone();
+        let mut uploader = unsafe { Uploader::new(device, &enc) }
+            .unwrap_or_else(|e| panic!("{label}: canvas uploader: {e}"));
+        let start = Instant::now();
+        for pts in 0..frames {
+            let pending = acquire(&mut enc);
+            uploader
+                .submit(pending.slot, grey(pts as usize), pending.value)
+                .unwrap_or_else(|e| panic!("{label}: upload: {e}"));
+            enc.submitted(pending, pts);
+        }
+        drop(enc);
+        let secs = start.elapsed().as_secs_f64();
+        assert!(
+            !stats.failed.load(Ordering::Relaxed),
+            "{label}: {}",
+            stats.error.lock()
+        );
+        assert_eq!(
+            stats.frames.load(Ordering::Relaxed),
+            frames,
+            "{label}: every submitted picture must be encoded"
+        );
+        let packets = packets.load(Ordering::Relaxed);
+        assert_eq!(packets, frames, "{label}: one packet per picture");
+        eprintln!(
+            "hardware: {label} {frames} frames, {:.1} fps ({surfaces} surfaces)",
+            packets as f64 / secs
+        );
+    }
+
+    /// Regression for the stream audit's P6/P7 + full-resolution multipass failure: the in-process
+    /// encoder used to lock a bitstream buffer after `NV_ENC_ERR_NEED_MORE_INPUT` and fail with
+    /// `NVENC lock bitstream failed (status 8)`. Covers both presets and both multipass modes at
+    /// 1080p and 1440p, plus a recording-shaped P7 session with look-ahead.
+    #[test]
+    #[ignore = "needs an NVIDIA GPU with NVENC"]
+    fn p6_p7_multipass_encodes_hd() {
+        let _guard = HARDWARE.lock().unwrap_or_else(|poison| poison.into_inner());
+        assert!(
+            Api::load().is_ok(),
+            "this test needs the NVIDIA NVENC driver"
+        );
+        let device = open_device().expect("D3D12 device on an NVIDIA adapter");
+        for (w, h, kbps) in [(1920u32, 1080u32, 12000u32), (2560, 1440, 25000)] {
+            for preset in [6u8, 7] {
+                for multipass in [Multipass::Qres, Multipass::Full] {
+                    let cfg = Config {
+                        codec: Codec::H264,
+                        input: (w, h),
+                        output: (w, h),
+                        fps: 60,
+                        rate: Rate::Cbr(kbps),
+                        preset,
+                        keyframe_interval_frames: 120,
+                        lookahead_depth: 0,
+                        aq: true,
+                        aq_strength: 8,
+                        multipass,
+                        bframes: 2,
+                        b_ref: false,
+                        tuning: Tuning::Hq,
+                    };
+                    encode_flood(
+                        &device,
+                        cfg,
+                        300,
+                        &format!("p{preset} {multipass:?} {w}x{h}"),
+                    );
+                }
+            }
+            // The recording shape: quality target, look-ahead and full-resolution multipass.
+            let cfg = Config {
+                codec: Codec::H264,
+                input: (w, h),
+                output: (w, h),
+                fps: 60,
+                rate: Rate::Quality(20),
+                preset: 7,
+                keyframe_interval_frames: 120,
+                lookahead_depth: 20,
+                aq: true,
+                aq_strength: 8,
+                multipass: Multipass::Full,
+                bframes: 2,
+                b_ref: false,
+                tuning: Tuning::Hq,
+            };
+            encode_flood(
+                &device,
+                cfg,
+                240,
+                &format!("recording p7 Full la20 {w}x{h}"),
+            );
+        }
     }
 }

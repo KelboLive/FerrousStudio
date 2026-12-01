@@ -86,6 +86,31 @@ pub enum Rate {
     Cqp(u8),
 }
 
+/// NVENC tuning profile. `Hq` is what Ferrous has always used; `Ll`/`Ull` trade a little quality
+/// for frame pacing and latency.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Tuning {
+    /// High quality (the historical default).
+    #[default]
+    Hq,
+    /// Low latency.
+    Ll,
+    /// Ultra-low latency.
+    Ull,
+}
+
+/// Two-pass analysis. The first pass can run at quarter or full resolution.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Multipass {
+    /// Single pass (the historical live-stream default).
+    #[default]
+    Off,
+    /// Quarter-resolution first pass: cheap and the best throughput on this GPU.
+    Qres,
+    /// Full-resolution first pass: more quality for recordings, noticeably slower.
+    Full,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     pub codec: Codec,
@@ -95,19 +120,27 @@ pub struct Config {
     pub output: (u32, u32),
     pub fps: u32,
     pub rate: Rate,
-    /// NVENC preset 1–7 (p1 fastest, p7 best).
+    /// NVENC preset 1-7 (p1 fastest, p7 best).
     pub preset: u8,
     pub keyframe_interval_frames: u32,
-    /// Look ahead (better bit distribution, more latency): recordings yes, live links no.
-    pub lookahead: bool,
-    /// Quarter-resolution first pass.
-    pub multipass: bool,
+    /// Look-ahead depth in frames (0 = off; 8/16/20 are the useful values). NVENC allows
+    /// 0..=(31 - B-frames). Look-ahead spends latency and GPU time for a better bit distribution:
+    /// recordings yes, live streams no.
+    pub lookahead_depth: u32,
+    /// Spatial adaptive quantisation (historically always on).
+    pub aq: bool,
+    /// Spatial AQ strength, 1 (low) - 15 (aggressive); NVIDIA's own default is 8.
+    pub aq_strength: u8,
+    /// Two-pass analysis mode (historically chosen from the preset when enabled).
+    pub multipass: Multipass,
     /// B-frames between reference frames (H.264/HEVC; AV1 ignores it). More efficient, one frame
     /// more latency each.
     pub bframes: u32,
     /// B-frames used as references (HEVC with two or more B-frames, on GPUs that support it): better
     /// quality for the same size. Only recordings ask for it; live streams keep it off for now.
     pub b_ref: bool,
+    /// NVENC tuning profile.
+    pub tuning: Tuning,
 }
 
 /// What to do with a new [`Config`].
@@ -123,13 +156,11 @@ pub enum Reconfigured {
 }
 
 impl Config {
-    /// Look-ahead depth the encoder is configured with (NVENC's usual 20, or 0).
-    pub fn lookahead_depth(&self) -> u32 {
-        if self.lookahead {
-            20
-        } else {
-            0
-        }
+    /// Look-ahead depth the session may use: the configured depth, capped at what NVENC accepts
+    /// with the effective B-frame count (`0..=(31 - B-frames)`).
+    pub fn effective_lookahead_depth(&self) -> u32 {
+        let max = 31u32.saturating_sub(self.effective_bframes());
+        self.lookahead_depth.min(max)
     }
 
     /// B-frames the encoder actually uses (AV1 has none; H.264/HEVC cap at 4).
@@ -145,12 +176,12 @@ impl Config {
     /// `nvEncReconfigureEncoder`, or needs a new session.
     ///
     /// In-place changes are the ones that only touch rate control: bitrate, rate-control mode/VBV,
-    /// look-ahead, adaptive quantisation, multipass and B-frame depth (shrinking, within the buffers
-    /// already allocated). Everything that changes the session's structure — codec, canvas/encoded
-    /// size, frame rate, preset, keyframe interval, B-frames-as-references — needs a reinit. A deeper
-    /// look-ahead/B-frame pipeline also needs a reinit, because the pool of NVENC input surfaces and
-    /// bitstream buffers is sized from the depth at session creation and cannot be resized while
-    /// pictures are in flight.
+    /// look-ahead depth (shrinking), adaptive quantisation (on/off or strength), multipass and
+    /// B-frame depth (shrinking, within the buffers already allocated). Everything that changes the
+    /// session's structure - codec, canvas/encoded size, frame rate, preset, tuning, keyframe
+    /// interval, B-frames-as-references - needs a reinit. A deeper look-ahead/B-frame pipeline also
+    /// needs a reinit, because the pool of NVENC surfaces and bitstream buffers is sized from the
+    /// depth at session creation and cannot be resized while pictures are in flight.
     pub fn reconfigure_plan(&self, new: &Config) -> ReconfigurePlan {
         // Things that describe the session itself rather than its bitrate.
         if self.codec != new.codec
@@ -158,15 +189,16 @@ impl Config {
             || self.output != new.output
             || self.fps != new.fps
             || self.preset != new.preset
+            || self.tuning != new.tuning
             || self.keyframe_interval_frames != new.keyframe_interval_frames
             || self.b_ref != new.b_ref
         {
             return ReconfigurePlan::NeedsReinit;
         }
-        // The input/bitstream pool was allocated for this depth; growing it mid-stream would move
+        // The surface/bitstream pool was allocated for this depth; growing it mid-stream would move
         // buffers that submitted pictures still reference.
-        if new.lookahead_depth() + new.effective_bframes()
-            > self.lookahead_depth() + self.effective_bframes()
+        if new.effective_lookahead_depth() + new.effective_bframes()
+            > self.effective_lookahead_depth() + self.effective_bframes()
         {
             return ReconfigurePlan::NeedsReinit;
         }
@@ -501,10 +533,13 @@ mod tests {
             rate: Rate::Cbr(6000),
             preset: 5,
             keyframe_interval_frames: 120,
-            lookahead: false,
-            multipass: false,
+            lookahead_depth: 0,
+            aq: true,
+            aq_strength: 8,
+            multipass: Multipass::Off,
             bframes: 0,
             b_ref: false,
+            tuning: Tuning::Hq,
         }
     }
 
@@ -525,12 +560,31 @@ mod tests {
                 new.rate
             );
         }
-        // VBV is part of the same rate-control block, and multipass/AQ are RC knobs too.
-        let new = Config {
-            multipass: true,
-            ..base()
-        };
-        assert_eq!(old.reconfigure_plan(&new), ReconfigurePlan::InPlace);
+        // VBV, AQ (on/off or strength) and multipass are all rate-control knobs.
+        for new in [
+            Config {
+                multipass: Multipass::Qres,
+                ..base()
+            },
+            Config {
+                multipass: Multipass::Full,
+                ..base()
+            },
+            Config {
+                aq: false,
+                ..base()
+            },
+            Config {
+                aq_strength: 12,
+                ..base()
+            },
+        ] {
+            assert_eq!(
+                old.reconfigure_plan(&new),
+                ReconfigurePlan::InPlace,
+                "an RC-only change needs no new session"
+            );
+        }
     }
 
     #[test]
@@ -556,6 +610,10 @@ mod tests {
             },
             Config {
                 preset: 7,
+                ..base()
+            },
+            Config {
+                tuning: Tuning::Ll,
                 ..base()
             },
             Config { fps: 30, ..base() },
@@ -589,24 +647,24 @@ mod tests {
     #[test]
     fn lookahead_and_bframe_depth_can_shrink_in_place_but_not_grow() {
         let deep = Config {
-            lookahead: true,
+            lookahead_depth: 20,
             bframes: 2,
             ..base()
         };
         // 20 + 2 = 22 buffers are allocated; anything that fits is fine.
         for new in [
             Config {
-                lookahead: false,
+                lookahead_depth: 0,
                 bframes: 0,
                 ..base()
             },
             Config {
-                lookahead: false,
+                lookahead_depth: 0,
                 bframes: 2,
                 ..base()
             },
             Config {
-                lookahead: true,
+                lookahead_depth: 20,
                 bframes: 0,
                 ..base()
             },
@@ -614,12 +672,12 @@ mod tests {
             assert_eq!(deep.reconfigure_plan(&new), ReconfigurePlan::InPlace);
         }
         let shallow = Config {
-            lookahead: false,
+            lookahead_depth: 0,
             bframes: 0,
             ..base()
         };
         let deeper = Config {
-            lookahead: true,
+            lookahead_depth: 20,
             bframes: 0,
             ..base()
         };
@@ -630,19 +688,19 @@ mod tests {
         );
         // Two B-frames on top of the look-ahead is still 22, which fits the pre-allocated pool.
         let same_total = Config {
-            lookahead: true,
+            lookahead_depth: 20,
             bframes: 2,
             ..base()
         };
         assert_eq!(deep.reconfigure_plan(&same_total), ReconfigurePlan::InPlace);
         // Deeper reordering would need a bigger DTS offset than the worker uses for the session.
         let shallow_lookahead = Config {
-            lookahead: true,
+            lookahead_depth: 20,
             bframes: 0,
             ..base()
         };
         let deeper_bframes = Config {
-            lookahead: false,
+            lookahead_depth: 0,
             bframes: 2,
             ..base()
         };
@@ -651,6 +709,49 @@ mod tests {
             ReconfigurePlan::NeedsReinit,
             "a deeper B-frame reorder needs a reinit for the DTS offset"
         );
+    }
+
+    #[test]
+    fn a_deeper_lookahead_at_the_same_depth_budget_fits() {
+        // 0 -> 8 while B-frames shrink 2 -> 0: the total depth (8) is still within the 20 allocated
+        // for the old look-ahead, so the buffers are there.
+        let old = Config {
+            lookahead_depth: 20,
+            bframes: 2,
+            ..base()
+        };
+        let new = Config {
+            lookahead_depth: 8,
+            bframes: 0,
+            ..base()
+        };
+        assert_eq!(old.reconfigure_plan(&new), ReconfigurePlan::InPlace);
+    }
+
+    #[test]
+    fn lookahead_depth_is_capped_to_what_nvenc_accepts() {
+        // NVENC allows 0..=(31 - B-frames).
+        let cfg = Config {
+            lookahead_depth: 31,
+            bframes: 4,
+            ..base()
+        };
+        assert_eq!(cfg.effective_lookahead_depth(), 27);
+        let cfg = Config {
+            lookahead_depth: 20,
+            bframes: 0,
+            ..base()
+        };
+        assert_eq!(cfg.effective_lookahead_depth(), 20);
+        // AV1 has no B-frames, so the cap is 31 there even if a B-frame count is set.
+        let cfg = Config {
+            codec: Codec::Av1,
+            lookahead_depth: 31,
+            bframes: 4,
+            ..base()
+        };
+        assert_eq!(cfg.effective_bframes(), 0);
+        assert_eq!(cfg.effective_lookahead_depth(), 31);
     }
 
     #[test]

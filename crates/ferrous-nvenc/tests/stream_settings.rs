@@ -1571,9 +1571,20 @@ fn config(
         rate: ferrous_nvenc::Rate::Cbr(kbps),
         preset,
         keyframe_interval_frames: FPS * 2,
-        lookahead,
-        multipass,
+        lookahead_depth: if lookahead { 20 } else { 0 },
+        aq: true,
+        aq_strength: 8,
+        multipass: if multipass {
+            if preset >= 6 {
+                ferrous_nvenc::Multipass::Full
+            } else {
+                ferrous_nvenc::Multipass::Qres
+            }
+        } else {
+            ferrous_nvenc::Multipass::Off
+        },
         bframes,
         b_ref: false,
+        tuning: ferrous_nvenc::Tuning::Hq,
     }
 }
