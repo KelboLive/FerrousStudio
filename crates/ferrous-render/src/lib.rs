@@ -51,6 +51,9 @@ pub struct Renderer {
     preview: Option<u32>,
     /// Whether the last composition was served from the memo (nothing was drawn).
     memoized: bool,
+    /// Draw the next composition even if the memo has a matching frame (a scene change or the end
+    /// of a transition must reach the preview).
+    force_draw: bool,
     /// Inputs of the frame in flight on the GPU, so its result can be
     /// memoised under the right key when it arrives.
     in_flight: Option<Inputs>,
@@ -121,6 +124,7 @@ impl Renderer {
                 nv12_jfif: false,
                 preview: None,
                 memoized: false,
+                force_draw: false,
                 in_flight: None,
             },
             err,
@@ -274,6 +278,12 @@ impl Renderer {
         self.memoized
     }
 
+    /// Draw the next composition even if the memo matches (a scene change or the end of a
+    /// transition must reach the preview texture).
+    pub fn force_next_draw(&mut self) {
+        self.force_draw = true;
+    }
+
     /// The GPU-made preview of the frame last returned, if one was drawn: (width, height, RGBA).
     pub fn take_preview(&mut self) -> Option<(u32, u32, Vec<u8>)> {
         match &mut self.backend {
@@ -297,23 +307,26 @@ impl Renderer {
         let need_nv12 = self.nv12 && gpu;
         let preview_ready = self.preview.is_none()
             || !gpu
-            || matches!(&self.backend, Backend::Gpu(g) if g.has_preview());
-        if let Some(frame) = self
-            .memo
-            .get(false, layers)
-            .filter(|_| preview_ready)
-            .filter(|f| {
-                (!need_bgra || !f.data.is_empty())
-                    && (!need_nv12 || (f.nv12.is_some() && f.nv12_jfif == self.nv12_jfif))
-            })
-        {
-            self.memoized = true;
-            return Composed {
-                frame,
-                cpu_ms: vec![0.0; layers.len()],
-                gpu_ms: Vec::new(),
-                gpu_total_ms: None,
-            };
+            || matches!(&self.backend, Backend::Gpu(g) if g.has_preview_width(self.preview.unwrap_or(0)));
+        let forced = std::mem::take(&mut self.force_draw);
+        if !forced {
+            if let Some(frame) = self
+                .memo
+                .get(false, layers)
+                .filter(|_| preview_ready)
+                .filter(|f| {
+                    (!need_bgra || !f.data.is_empty())
+                        && (!need_nv12 || (f.nv12.is_some() && f.nv12_jfif == self.nv12_jfif))
+                })
+            {
+                self.memoized = true;
+                return Composed {
+                    frame,
+                    cpu_ms: vec![0.0; layers.len()],
+                    gpu_ms: Vec::new(),
+                    gpu_total_ms: None,
+                };
+            }
         }
         let out = match &mut self.backend {
             Backend::Cpu(c) => {

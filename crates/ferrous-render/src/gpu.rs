@@ -293,10 +293,10 @@ impl GpuCompositor {
             .map(|p| (p.tex.clone(), self.preview_generation))
     }
 
-    /// Whether a preview texture exists from an earlier composition: an unchanged scene can reuse it
-    /// instead of composing again.
-    pub fn has_preview(&self) -> bool {
-        self.preview_pass.is_some()
+    /// Whether a preview texture of `width` exists from an earlier composition: an unchanged scene
+    /// can reuse it instead of composing again.
+    pub fn has_preview_width(&self, width: u32) -> bool {
+        self.preview_pass.as_ref().is_some_and(|p| p.w == width)
     }
 
     /// Whether this compositor runs on the window's own device.
