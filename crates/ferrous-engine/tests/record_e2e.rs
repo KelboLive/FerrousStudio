@@ -1077,9 +1077,24 @@ fn per_source_performance_is_measured() {
             hw_decode: false,
         },
     );
+    // This test is about helper-process accounting, so play the clip through FFmpeg even where
+    // Windows would otherwise decode it in-process (which has no pid to report).
+    std::env::set_var("FERROUS_FFMPEG_MEDIA", "1");
     let engine = Engine::start(settings, scenes);
-    std::thread::sleep(Duration::from_secs(4));
-    let perf = engine.perf();
+    // FFmpeg and the first performance sample can take longer than a fixed sleep on a loaded CI
+    // runner; wait for the media source's helper process and both measured sources.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let perf = loop {
+        std::thread::sleep(Duration::from_millis(250));
+        let perf = engine.perf();
+        let bars_ready = perf
+            .get(&bars)
+            .is_some_and(|b| b.source_ms > 0.01 && b.composite_ms > 0.01);
+        let media_ready = perf.get(&media).is_some_and(|m| !m.pids.is_empty());
+        if (bars_ready && media_ready) || std::time::Instant::now() > deadline {
+            break perf;
+        }
+    };
     let b = &perf[&bars];
     println!(
         "bars: source {:.3} ms, composite {:.3} ms",

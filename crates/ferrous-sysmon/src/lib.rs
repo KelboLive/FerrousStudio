@@ -61,6 +61,10 @@ pub struct SystemMonitor {
 
 fn disk_free(disks: &Disks, path: &Path) -> Option<u64> {
     let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    // `canonicalize` returns a verbatim `\\?\D:\...` path on Windows, which never starts with the
+    // disk's `D:\` mount point. Strip the prefix before matching.
+    let path = path.to_string_lossy();
+    let path = Path::new(path.strip_prefix(r"\\?\").unwrap_or(&path));
     disks
         .list()
         .iter()
