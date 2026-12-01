@@ -24,6 +24,8 @@ use ferrous_core::{SourceConfig, VideoFrame};
 
 pub use basic::{ColorSource, ImageSource, TestPatternSource};
 #[cfg(windows)]
+mod gpu_convert;
+#[cfg(windows)]
 mod mfcam;
 #[cfg(windows)]
 mod mfmedia;
@@ -137,6 +139,7 @@ pub fn create_source(
             height,
             fps,
             css,
+            auto_size: _,
         } => Box::new(browser::BrowserSource::start(
             url,
             *width,
