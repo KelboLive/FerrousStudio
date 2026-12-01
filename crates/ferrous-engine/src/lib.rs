@@ -13,7 +13,7 @@ use crossbeam_channel::{Receiver, Sender};
 use ferrous_audio::soundboard::SoundboardEngine;
 use ferrous_audio::{AudioEngine, Mixer};
 use ferrous_capture::Source;
-use ferrous_core::{SceneCollection, Settings, SourceConfig, VideoFrame};
+use ferrous_core::{PerformanceMode, SceneCollection, Settings, SourceConfig, VideoFrame};
 use ferrous_output::{Output, OutputConfig, Target};
 use ferrous_render::{Layer, Renderer};
 use parking_lot::Mutex;
@@ -61,6 +61,173 @@ impl Default for PreviewConfig {
             width: 1280,
             vertical_width: 720,
         }
+    }
+}
+
+impl PreviewConfig {
+    /// Applies a performance mode's caps. A `0` in `caps` means "no automatic cap"; a lower user cap
+    /// always wins. Widths are only ever reduced (a small dock stays small).
+    fn capped(mut self, caps: PerformanceCaps) -> Self {
+        if caps.preview_max_fps > 0 {
+            self.max_fps = if self.max_fps == 0 {
+                caps.preview_max_fps
+            } else {
+                self.max_fps.min(caps.preview_max_fps)
+            };
+        }
+        if caps.preview_width > 0 {
+            self.width = self.width.min(caps.preview_width);
+        }
+        if caps.vertical_preview_width > 0 {
+            self.vertical_width = self.vertical_width.min(caps.vertical_preview_width);
+        }
+        self
+    }
+}
+
+/// What a [`PerformanceMode`] allows Ferrous to cut from its preview and monitoring work.
+///
+/// There is deliberately no field for canvas/output size, frame rate, encoder recipe, HDR or
+/// filters: the mode cannot express an output change, so it cannot make one by accident.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PerformanceCaps {
+    /// Preview rate cap; 0 = the app's own cap (or every frame).
+    pub preview_max_fps: u32,
+    /// Program/studio preview width cap; 0 = the dock's width.
+    pub preview_width: u32,
+    /// Vertical preview width cap; 0 = the dock's width.
+    pub vertical_preview_width: u32,
+    /// Milliseconds between multiview thumbnails.
+    pub multiview_ms: u64,
+    /// Multiview thumbnail width.
+    pub multiview_width: u32,
+    /// Milliseconds between source-projector pictures.
+    pub projector_ms: u64,
+    /// How long a source nobody can see keeps running.
+    pub idle_grace: Duration,
+    /// Whether multiview keeps the sources of scenes that are not live running.
+    pub warm_offscreen_scenes: bool,
+}
+
+impl PerformanceCaps {
+    pub fn for_mode(mode: PerformanceMode) -> Self {
+        match mode {
+            // Today's behaviour: the app already caps the preview and sizes it to the dock. Only Low
+            // adds a further automatic cap; Quality and Off mean "do not reduce".
+            PerformanceMode::Off | PerformanceMode::Balanced | PerformanceMode::Quality => Self {
+                preview_max_fps: 0,
+                preview_width: 0,
+                vertical_preview_width: 0,
+                multiview_ms: 100,
+                multiview_width: MULTIVIEW_PREVIEW_WIDTH,
+                projector_ms: 33,
+                idle_grace: IDLE_GRACE,
+                warm_offscreen_scenes: true,
+            },
+            PerformanceMode::Low => Self {
+                preview_max_fps: 30,
+                preview_width: 640,
+                vertical_preview_width: 360,
+                multiview_ms: 500,
+                multiview_width: 240,
+                projector_ms: 100,
+                idle_grace: Duration::from_secs(3),
+                warm_offscreen_scenes: false,
+            },
+        }
+    }
+
+    /// One adaptive step down. Only preview and monitor work is reduced; the preview is never
+    /// turned off and never goes below 15 fps / 480 px.
+    pub fn reduced(self, level: u8) -> Self {
+        if level == 0 {
+            return self;
+        }
+        let mut c = self;
+        if c.preview_max_fps > 0 {
+            c.preview_max_fps = (c.preview_max_fps / 2).max(15);
+        }
+        if c.preview_width > 0 {
+            c.preview_width = (c.preview_width * 3 / 4).max(480).min(c.preview_width);
+        }
+        if c.vertical_preview_width > 0 {
+            c.vertical_preview_width = (c.vertical_preview_width * 3 / 4)
+                .max(360)
+                .min(c.vertical_preview_width);
+        }
+        // Half the monitor rates at level 1; multiview bottoms out at 1/s and the projector at 2/s.
+        c.multiview_ms = c.multiview_ms.saturating_mul(2).max(1000);
+        c.projector_ms = c.projector_ms.saturating_mul(2);
+        if level >= 2 {
+            c.projector_ms = c.projector_ms.saturating_mul(2).min(500);
+        }
+        c
+    }
+}
+
+/// Low mode's automatic step-down for preview/monitor work.
+///
+/// One decision per second: two over-budget seconds step down, 30 under-budget seconds step back up,
+/// and at most one recovery step happens per 30 s. It only ever feeds [`PerformanceCaps::reduced`],
+/// so it cannot reach an encoder, canvas or output setting.
+#[derive(Debug)]
+struct AdaptivePreview {
+    level: u8,
+    over: u8,
+    under_since: Option<Instant>,
+    last_step: Instant,
+}
+
+impl AdaptivePreview {
+    fn new(now: Instant) -> Self {
+        Self {
+            level: 0,
+            over: 0,
+            under_since: None,
+            last_step: now,
+        }
+    }
+
+    fn reset(&mut self, now: Instant) {
+        *self = Self::new(now);
+    }
+
+    fn level(&self) -> u8 {
+        self.level
+    }
+
+    /// `over` = this second missed the frame budget, `under` = it had plenty of room.
+    fn observe(&mut self, over: bool, under: bool, now: Instant) -> u8 {
+        if over {
+            self.under_since = None;
+            self.over = self.over.saturating_add(1);
+            let needed = if self.level == 0 { 2 } else { 3 };
+            if self.level < 2
+                && self.over >= needed
+                && now.duration_since(self.last_step) >= Duration::from_secs(1)
+            {
+                self.level += 1;
+                self.over = 0;
+                self.last_step = now;
+            }
+            return self.level;
+        }
+        self.over = 0;
+        if under {
+            let since = *self.under_since.get_or_insert(now);
+            if self.level > 0
+                && now.duration_since(since) >= Duration::from_secs(30)
+                && now.duration_since(self.last_step) >= Duration::from_secs(30)
+            {
+                self.level -= 1;
+                // The next step, if the room lasts, needs another full 30 s from now.
+                self.under_since = Some(now);
+                self.last_step = now;
+            }
+        } else {
+            self.under_since = None;
+        }
+        self.level
     }
 }
 
@@ -584,6 +751,8 @@ struct Shared {
     studio_scene: Mutex<Option<usize>>,
     studio_preview: Mutex<Option<Arc<PreviewFrame>>>,
     preview_cfg: Mutex<PreviewConfig>,
+    /// The preview/monitor policy (see [`PerformanceMode`]); applied live, without a restart.
+    performance: Mutex<PerformanceMode>,
     /// The last few seconds of frame timings.
     frame_times: Mutex<std::collections::VecDeque<FrameSample>>,
     /// Called after a new preview is published (the UI wakes on it rather
@@ -1240,6 +1409,7 @@ impl Engine {
             studio_scene: Mutex::new(None),
             studio_preview: Mutex::new(None),
             preview_cfg: Mutex::new(PreviewConfig::default()),
+            performance: Mutex::new(settings.performance),
             frame_times: Mutex::new(std::collections::VecDeque::with_capacity(FRAME_HISTORY)),
             frame_notify: Mutex::new(None),
             vertical_preview: Mutex::new(None),
@@ -1427,6 +1597,8 @@ impl Engine {
         if !pipeline_changed {
             self.apply_live_encoder_settings(&settings);
         }
+        // Preview policy only: applies live even while a stream or recording runs.
+        *self.shared.performance.lock() = settings.performance;
         self.settings = settings;
         Ok(())
     }
@@ -2747,6 +2919,9 @@ fn render_loop(
     let mut last_sync = Instant::now();
     let (mut last_multiview, mut multiview_next) = (Instant::now(), 0usize);
     let mut last_source_view = Instant::now();
+    // Low mode's automatic preview step-down, and the mode it was last reset for.
+    let mut adaptive = AdaptivePreview::new(Instant::now());
+    let mut adaptive_mode = *shared.performance.lock();
     // The stable one-per-widget keys the deferred auxiliary previews (multiview, projector) use.
     let mut aux_keys = AuxPreviewKeys::new();
     // Buffers the previews were last made from: an unchanged canvas (a
@@ -2937,7 +3112,17 @@ fn render_loop(
         for (tag, cfg, sc, interval) in failed_links {
             restart_link_with_ffmpeg(shared.clone(), audio.clone(), tag, cfg, sc, interval);
         }
-        let pcfg = *shared.preview_cfg.lock();
+        let mode = *shared.performance.lock();
+        if mode != adaptive_mode {
+            adaptive.reset(Instant::now());
+            adaptive_mode = mode;
+        }
+        let caps = PerformanceCaps::for_mode(mode).reduced(if mode == PerformanceMode::Low {
+            adaptive.level()
+        } else {
+            0
+        });
+        let pcfg = shared.preview_cfg.lock().capped(caps);
         let preview_due = preview_is_due(&pcfg, frame_no, fps);
         let next_preview_due = preview_is_due(&pcfg, frame_no + 1, fps);
         let main_due = preview_due && pcfg.main;
@@ -2966,7 +3151,7 @@ fn render_loop(
                 .filter(|l| l.sender.has_clients())
                 .map(|l| l.cfg.target.clone())
                 .collect();
-            if shared.multiview.load(Ordering::Relaxed) {
+            if shared.multiview.load(Ordering::Relaxed) && caps.warm_offscreen_scenes {
                 link_targets.extend(scenes.scenes.iter().map(|s| {
                     ferrous_core::LinkSourceTarget::Scene {
                         name: s.name.clone(),
@@ -2981,7 +3166,7 @@ fn render_loop(
                 &link_targets,
                 canvas_use,
             );
-            sync_sources(&mut cache, &scenes, &env, &shown);
+            sync_sources(&mut cache, &scenes, &env, &shown, caps.idle_grace);
             last_synced = Some(scenes.clone());
             last_sync = Instant::now();
         }
@@ -3800,15 +3985,18 @@ fn render_loop(
         // Multiview: one scene at a time, so the cost stays at a few small renders a second. Only
         // the thumbnail is read back (not the whole canvas), so the program preview never sees it.
         if shared.multiview.load(Ordering::Relaxed) {
-            if last_multiview.elapsed() >= Duration::from_millis(100) && !scenes.scenes.is_empty() {
+            if last_multiview.elapsed() >= Duration::from_millis(caps.multiview_ms)
+                && !scenes.scenes.is_empty()
+            {
                 last_multiview = Instant::now();
                 let (n, idx) = (scenes.scenes.len(), multiview_next % scenes.scenes.len());
                 multiview_next += 1;
                 // Keep the thumb list the right shape while each thumb's first deferred picture is
                 // still in flight: a thumbs-only UI zips it with the scenes.
                 shared.multiview_thumbs.lock().resize(n, None);
-                // The size `preview_rgba(canvas, 360)` used to make (360x203 on a 1440p canvas).
-                let out = multiview_size(compositor.size());
+                // The size `preview_rgba(canvas, 360)` used to make (360x203 on a 1440p canvas),
+                // narrowed further by a performance mode.
+                let out = multiview_size(compositor.size(), caps.multiview_width);
                 // One key per scene, kept while it is in the live set: never a key per frame.
                 let key = aux_keys.key(AuxPreviewId::Multiview(scenes.scenes[idx].name.clone()));
                 // One call late: `None` keeps the thumb's previous picture until the next one lands.
@@ -3843,7 +4031,7 @@ fn render_loop(
         // A source projector or screenshot: the one item alone, placed at the top-left at its own
         // size (shrunk to fit if it's bigger than the canvas), then read back at exactly that size.
         if let Some(id) = *shared.source_watch.lock() {
-            if last_source_view.elapsed() >= Duration::from_millis(33) {
+            if last_source_view.elapsed() >= Duration::from_millis(caps.projector_ms) {
                 last_source_view = Instant::now();
                 let item = scenes
                     .scenes
@@ -4023,6 +4211,14 @@ fn render_loop(
         }
         fps_window.1 += 1;
         if fps_window.0.elapsed() >= Duration::from_secs(1) {
+            // Adaptive preview reduction is a Low-mode policy only: balanced and quality modes keep
+            // the preview the user asked for. The signals are the ones the Stats dock already shows.
+            let budget_ms = period.as_secs_f32() * 1000.0;
+            let over = render_ms_avg > 0.80 * budget_ms || max_frame_ms > 1.50 * budget_ms;
+            let under = render_ms_avg < 0.50 * budget_ms;
+            if mode == PerformanceMode::Low {
+                adaptive.observe(over, under, Instant::now());
+            }
             let mut st = shared.status.lock();
             st.fps = fps_window.1 as f32 / fps_window.0.elapsed().as_secs_f32();
             st.render_ms = render_ms_avg;
@@ -4746,8 +4942,8 @@ const MULTIVIEW_PREVIEW_WIDTH: u32 = 360;
 
 /// The multiview thumbnail size for `canvas`: exactly what `preview_rgba(&canvas, 360)` made
 /// (a 1440p canvas gives 360x203, not 360x202).
-fn multiview_size(canvas: (u32, u32)) -> (u32, u32) {
-    ferrous_render::preview_size(canvas.0, canvas.1, MULTIVIEW_PREVIEW_WIDTH)
+fn multiview_size(canvas: (u32, u32), width: u32) -> (u32, u32) {
+    ferrous_render::preview_size(canvas.0, canvas.1, width)
 }
 
 /// The source projector's picture size on `canvas`: the source scaled by `fit`, in whole pixels,
@@ -4954,6 +5150,7 @@ fn sync_sources(
     scenes: &SceneCollection,
     env: &SourceEnv,
     shown: &HashSet<u64>,
+    idle_grace: Duration,
 ) {
     let mut wanted: HashMap<u64, &ferrous_core::SceneItem> = HashMap::new();
     for scene in &scenes.scenes {
@@ -5004,7 +5201,7 @@ fn sync_sources(
             false
         } else {
             let since = *entry.idle_since.get_or_insert_with(Instant::now);
-            since.elapsed() >= IDLE_GRACE
+            since.elapsed() >= idle_grace
         };
         if sleeping {
             entry.starting = None;
@@ -5554,7 +5751,13 @@ mod idle_tests {
             mixer: Arc::new(Mixer::default()),
         };
         let mut cache = HashMap::new();
-        sync_sources(&mut cache, &c, &env, &shown_items(&c, 0, None, None, &[]));
+        sync_sources(
+            &mut cache,
+            &c,
+            &env,
+            &shown_items(&c, 0, None, None, &[]),
+            IDLE_GRACE,
+        );
         for it in c.scenes[0].items.clone() {
             for _ in 0..100 {
                 if item_frame(&mut cache, &it).is_some() {
@@ -5607,7 +5810,7 @@ mod idle_tests {
             mixer: Arc::new(Mixer::default()),
         };
         let mut cache = HashMap::new();
-        sync_sources(&mut cache, &c, &env, &on_screen);
+        sync_sources(&mut cache, &c, &env, &on_screen, IDLE_GRACE);
         assert!(cache[&orig].source.is_some());
         assert!(cache[&copy].source.is_none(), "a clone never captures");
 
@@ -5658,7 +5861,7 @@ mod idle_tests {
         };
         let mut cache = HashMap::new();
         let shown = shown_items(&c, 0, None, None, &[]);
-        sync_sources(&mut cache, &c, &env, &shown);
+        sync_sources(&mut cache, &c, &env, &shown, IDLE_GRACE);
         assert!(cache[&id].starting.is_some(), "started on a helper thread");
         assert!(
             cache[&id].error.is_none(),
@@ -5667,7 +5870,7 @@ mod idle_tests {
         let mut done = false;
         for _ in 0..200 {
             std::thread::sleep(Duration::from_millis(10));
-            sync_sources(&mut cache, &c, &env, &shown);
+            sync_sources(&mut cache, &c, &env, &shown, IDLE_GRACE);
             if cache[&id].error.is_some() {
                 done = true;
                 break;
@@ -5679,7 +5882,7 @@ mod idle_tests {
         // New settings while a start runs: that start is dropped and the new one goes ahead at once.
         let mut c2 = c.clone();
         cache.get_mut(&id).unwrap().last_attempt = Instant::now() - Duration::from_secs(60);
-        sync_sources(&mut cache, &c2, &env, &shown);
+        sync_sources(&mut cache, &c2, &env, &shown, IDLE_GRACE);
         assert!(cache[&id].starting.is_some());
         c2.scenes[0]
             .items
@@ -5689,7 +5892,7 @@ mod idle_tests {
             .source = SourceConfig::Image {
             path: "/another/missing.png".into(),
         };
-        sync_sources(&mut cache, &c2, &env, &shown);
+        sync_sources(&mut cache, &c2, &env, &shown, IDLE_GRACE);
         let p = cache[&id]
             .starting
             .as_ref()
@@ -5709,23 +5912,23 @@ mod idle_tests {
         };
         let mut cache = HashMap::new();
         let on_screen = shown_items(&c, 0, None, None, &[]);
-        sync_sources(&mut cache, &c, &env, &on_screen);
+        sync_sources(&mut cache, &c, &env, &on_screen, IDLE_GRACE);
         assert!(cache[&shown].source.is_some(), "a shown source starts");
         assert!(cache[&hidden].source.is_none(), "a hidden one doesn't");
 
         // Showing it starts it; hiding it again keeps it through the grace
         // period, then stops it.
         let all: HashSet<u64> = cache.keys().copied().collect();
-        sync_sources(&mut cache, &c, &env, &all);
+        sync_sources(&mut cache, &c, &env, &all, IDLE_GRACE);
         assert!(cache[&hidden].source.is_some());
-        sync_sources(&mut cache, &c, &env, &on_screen);
+        sync_sources(&mut cache, &c, &env, &on_screen, IDLE_GRACE);
         assert!(
             cache[&hidden].source.is_some(),
             "kept during the grace period"
         );
         cache.get_mut(&hidden).unwrap().idle_since =
             Some(Instant::now() - IDLE_GRACE - Duration::from_secs(1));
-        sync_sources(&mut cache, &c, &env, &on_screen);
+        sync_sources(&mut cache, &c, &env, &on_screen, IDLE_GRACE);
         assert!(
             cache[&hidden].source.is_none(),
             "stopped once idle for long enough"
@@ -5740,7 +5943,7 @@ mod idle_tests {
             .unwrap()
             .keep_running = true;
         cache.get_mut(&hidden).unwrap().last_attempt = Instant::now() - Duration::from_secs(60); // past the retry throttle
-        sync_sources(&mut cache, &c, &env, &on_screen);
+        sync_sources(&mut cache, &c, &env, &on_screen, IDLE_GRACE);
         assert!(cache[&hidden].source.is_some());
     }
 }
@@ -6558,11 +6761,13 @@ mod auxiliary_preview_tests {
     /// 1440p canvas (1440 * 360/2560 = 202.5, rounded up), never 360x202.
     #[test]
     fn multiview_thumbs_keep_preview_rgba_s_size() {
-        assert_eq!(multiview_size((2560, 1440)), (360, 203));
-        assert_eq!(multiview_size((1920, 1080)), (360, 203));
-        assert_eq!(multiview_size((854, 480)), (360, 202));
+        assert_eq!(multiview_size((2560, 1440), 360), (360, 203));
+        assert_eq!(multiview_size((1920, 1080), 360), (360, 203));
+        assert_eq!(multiview_size((854, 480), 360), (360, 202));
         // A canvas narrower than the thumbnail width is not upscaled.
-        assert_eq!(multiview_size((320, 180)), (320, 180));
+        assert_eq!(multiview_size((320, 180), 360), (320, 180));
+        // Low mode's narrower thumbnails.
+        assert_eq!(multiview_size((2560, 1440), 240), (240, 135));
     }
 
     /// The projector reads back its item's whole rectangle at the top-left, at the size the old
@@ -6641,7 +6846,7 @@ mod auxiliary_preview_tests {
         };
         let mut cache = HashMap::new();
         let shown = shown_items(&scenes, 0, None, None, &[]);
-        sync_sources(&mut cache, &scenes, &env, &shown);
+        sync_sources(&mut cache, &scenes, &env, &shown, IDLE_GRACE);
         for item in scenes.scenes[0].items.clone() {
             for _ in 0..100 {
                 if item_frame(&mut cache, &item).is_some() {
@@ -6650,7 +6855,7 @@ mod auxiliary_preview_tests {
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
-        let out = multiview_size(compositor.size());
+        let out = multiview_size(compositor.size(), MULTIVIEW_PREVIEW_WIDTH);
         let frame = |c: &mut HashMap<u64, CachedSource>, r: &mut Renderer| {
             compose_scene_auxiliary_preview_deferred(
                 1,
@@ -6670,6 +6875,179 @@ mod auxiliary_preview_tests {
             .expect("the second call returns the first call's picture");
         assert_eq!((w, h), out);
         assert_eq!(rgba.len(), (out.0 * out.1 * 4) as usize);
+    }
+}
+
+#[cfg(test)]
+mod performance_mode_tests {
+    use super::*;
+
+    fn capped(mode: PerformanceMode, cfg: PreviewConfig) -> PreviewConfig {
+        cfg.capped(PerformanceCaps::for_mode(mode))
+    }
+
+    /// Low is the only mode that adds automatic preview/monitor caps. Balanced is today's behaviour,
+    /// all the way down to the hidden-source grace and multiview warming.
+    #[test]
+    fn low_caps_preview_and_monitors_while_balanced_keeps_today() {
+        let low = PerformanceCaps::for_mode(PerformanceMode::Low);
+        assert_eq!((low.preview_max_fps, low.preview_width), (30, 640));
+        assert_eq!(low.vertical_preview_width, 360);
+        assert_eq!(low.multiview_ms, 500);
+        assert_eq!(low.multiview_width, 240);
+        assert_eq!(low.projector_ms, 100);
+        assert_eq!(low.idle_grace, Duration::from_secs(3));
+        assert!(!low.warm_offscreen_scenes);
+
+        let today = PerformanceCaps::for_mode(PerformanceMode::Balanced);
+        assert_eq!(today.preview_max_fps, 0, "no automatic preview cap");
+        assert_eq!(today.preview_width, 0);
+        assert_eq!(today.multiview_ms, 100);
+        assert_eq!(today.multiview_width, MULTIVIEW_PREVIEW_WIDTH);
+        assert_eq!(today.projector_ms, 33);
+        assert_eq!(today.idle_grace, IDLE_GRACE);
+        assert!(today.warm_offscreen_scenes);
+        assert_eq!(today, PerformanceCaps::for_mode(PerformanceMode::Off));
+        assert_eq!(today, PerformanceCaps::for_mode(PerformanceMode::Quality));
+    }
+
+    /// The mode narrows the preview the app asked for, never widens it, and leaves every other
+    /// field of `PreviewConfig` (enabled, main, vertical) alone.
+    #[test]
+    fn the_mode_caps_the_preview_config_without_touching_its_flags() {
+        let user = PreviewConfig {
+            enabled: true,
+            main: true,
+            vertical: true,
+            max_fps: 0,
+            width: 1920,
+            vertical_width: 1080,
+        };
+        let low = capped(PerformanceMode::Low, user);
+        assert_eq!((low.max_fps, low.width, low.vertical_width), (30, 640, 360));
+        assert!(low.enabled && low.main && low.vertical);
+
+        // A lower user cap still wins, and a small dock is not upscaled.
+        let smaller = PreviewConfig {
+            max_fps: 15,
+            width: 320,
+            vertical_width: 180,
+            ..user
+        };
+        let low = capped(PerformanceMode::Low, smaller);
+        assert_eq!((low.max_fps, low.width, low.vertical_width), (15, 320, 180));
+
+        // Off, Balanced and Quality hand back exactly what the app asked for.
+        for mode in [
+            PerformanceMode::Off,
+            PerformanceMode::Balanced,
+            PerformanceMode::Quality,
+        ] {
+            assert_eq!(capped(mode, user), user);
+        }
+    }
+
+    /// The adaptive step only reduces preview/monitor work, and bottoms out at a visible preview.
+    #[test]
+    fn adaptive_steps_reduce_preview_and_monitors_only() {
+        let low = PerformanceCaps::for_mode(PerformanceMode::Low);
+        let one = low.reduced(1);
+        assert_eq!((one.preview_max_fps, one.preview_width), (15, 480));
+        assert_eq!(one.multiview_ms, 1000);
+        assert_eq!(one.projector_ms, 200);
+        assert_eq!(one.idle_grace, low.idle_grace);
+        assert!(!one.warm_offscreen_scenes);
+
+        let two = low.reduced(2);
+        assert_eq!((two.preview_max_fps, two.preview_width), (15, 480));
+        assert_eq!(two.multiview_ms, 1000, "1/s, and never slower");
+        assert_eq!(two.projector_ms, 400, "2.5/s, at least 2/s");
+        assert_eq!(low.reduced(0), low);
+    }
+
+    #[test]
+    fn adaptive_needs_two_seconds_to_step_down_and_thirty_to_recover() {
+        let t = Instant::now();
+        let secs = Duration::from_secs;
+        let mut a = AdaptivePreview::new(t);
+        assert_eq!(
+            a.observe(true, false, t),
+            0,
+            "one late second is not a trend"
+        );
+        assert_eq!(a.observe(true, false, t + secs(1)), 1);
+        assert_eq!(a.observe(true, false, t + secs(2)), 1);
+        assert_eq!(a.observe(true, false, t + secs(3)), 1);
+        assert_eq!(a.observe(true, false, t + secs(4)), 2);
+
+        // Recovery is slower and one step at a time.
+        let start = t + secs(10);
+        assert_eq!(a.observe(false, true, start), 2);
+        assert_eq!(a.observe(false, true, start + secs(29)), 2);
+        assert_eq!(a.observe(false, true, start + secs(30)), 1);
+        assert_eq!(
+            a.observe(false, true, start + secs(59)),
+            1,
+            "another full 30 s is needed"
+        );
+        assert_eq!(a.observe(false, true, start + secs(60)), 0);
+
+        // A late second in the middle of recovery restarts the wait.
+        let mut a = AdaptivePreview::new(t);
+        assert_eq!(a.observe(true, false, t), 0);
+        assert_eq!(a.observe(true, false, t + secs(1)), 1);
+        let start = t + secs(2);
+        assert_eq!(a.observe(false, true, start), 1);
+        assert_eq!(a.observe(true, false, start + secs(20)), 1);
+        assert_eq!(a.observe(false, true, start + secs(40)), 1);
+    }
+
+    /// The whole point of the PR: changing the mode must not change a single encoder or output
+    /// setting. Low and Balanced produce the same NVENC recipe and the same stream/record configs.
+    #[test]
+    fn the_mode_never_changes_an_output_recipe() {
+        let mut base = Settings::default();
+        base.video.base_width = 2560;
+        base.video.base_height = 1440;
+        base.video.output_width = 1920;
+        base.video.output_height = 1080;
+        base.video.fps = 60;
+        base.stream.encoder.encoder = "h264_nvenc".into();
+        base.stream.encoder.preset = "p5".into();
+        base.record.encoder.encoder = "h264_nvenc".into();
+        base.record.encoder.preset = "p5".into();
+
+        let stream = settings_encoder_config(&base, LiveTarget::Stream).expect("stream recipe");
+        let record = settings_encoder_config(&base, LiveTarget::Record).expect("record recipe");
+        let stream_out = stream_output_config(&base, PathBuf::new());
+        let record_out = record_output_config(&base, PathBuf::new(), PathBuf::new());
+
+        for mode in PerformanceMode::ALL {
+            let mut s = base.clone();
+            s.performance = mode;
+            assert_eq!(s.video, base.video, "{mode:?} changed the video settings");
+            assert_eq!(s.stream.encoder, base.stream.encoder);
+            assert_eq!(s.record.encoder, base.record.encoder);
+            assert_eq!(
+                settings_encoder_config(&s, LiveTarget::Stream).as_ref(),
+                Some(&stream),
+                "{mode:?} changed the stream's NVENC recipe"
+            );
+            assert_eq!(
+                settings_encoder_config(&s, LiveTarget::Record).as_ref(),
+                Some(&record),
+                "{mode:?} changed the recording's NVENC recipe"
+            );
+            let so = stream_output_config(&s, PathBuf::new());
+            assert_eq!(so.video, stream_out.video);
+            assert_eq!(so.encoder, stream_out.encoder);
+            assert_eq!(so.audio_codec, stream_out.audio_codec);
+            assert_eq!(so.audio_bitrate_kbps, stream_out.audio_bitrate_kbps);
+            let ro = record_output_config(&s, PathBuf::new(), PathBuf::new());
+            assert_eq!(ro.video, record_out.video);
+            assert_eq!(ro.encoder, record_out.encoder);
+            assert_eq!(ro.audio_codec, record_out.audio_codec);
+        }
     }
 }
 

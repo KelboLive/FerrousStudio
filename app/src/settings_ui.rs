@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use eframe::egui::{self, ComboBox, DragValue, RichText};
 use ferrous_core::{
-    AudioCodec, EncoderSettings, RateControl, RecordingFormat, RendererMode, Settings,
-    STREAM_SERVICES,
+    AudioCodec, EncoderSettings, PerformanceMode, RateControl, RecordingFormat, RendererMode,
+    Settings, STREAM_SERVICES,
 };
 use ferrous_encode::{catalog, ProbeResult};
 use parking_lot::Mutex;
@@ -159,6 +159,11 @@ const INDEX: &[(&str, Tab, &str)] = &[
         "base size 1080p 1440p 4k scale",
     ),
     ("Frame rate", Tab::Video, "fps 30 60 120 144"),
+    (
+        "Performance mode",
+        Tab::Video,
+        "low gpu preview balanced quality monitor lag",
+    ),
     (
         "Renderer (GPU or CPU)",
         Tab::Video,
@@ -748,6 +753,7 @@ impl SettingsWindow {
     }
 
     fn video_tab(&mut self, ui: &mut egui::Ui) {
+        let perf = &mut self.draft.performance;
         let v = &mut self.draft.video;
         const PRESETS: &[(u32, u32)] = &[
             (3840, 2160),
@@ -761,6 +767,29 @@ impl SettingsWindow {
             .num_columns(2)
             .spacing([16.0, 8.0])
             .show(ui, |ui| {
+                crate::widgets::row_label(ui, "Performance mode");
+                ui.vertical(|ui| {
+                    ComboBox::from_id_salt("performance_mode")
+                        .selected_text(perf.label())
+                        .width(320.0)
+                        .show_ui(ui, |ui| {
+                            for mode in PerformanceMode::ALL {
+                                ui.selectable_value(perf, mode, mode.label())
+                                    .on_hover_text(mode.summary());
+                            }
+                        })
+                        .response
+                        .on_hover_text(
+                            "Caps how often and how large Ferrous Studio redraws its own preview, \
+                             multiview and projectors. It does not change your stream or recording.",
+                        );
+                    ui.label(
+                        RichText::new(perf.summary())
+                            .small()
+                            .color(theme::muted()),
+                    );
+                });
+                ui.end_row();
                 crate::widgets::row_label(ui, "Base (canvas) resolution");
                 res_picker(ui, "base", &mut v.base_width, &mut v.base_height, PRESETS);
                 ui.end_row();
@@ -820,6 +849,14 @@ impl SettingsWindow {
                     });
                 ui.end_row();
             });
+        ui.label(
+            RichText::new(
+                "Performance mode affects the preview, multiview and projectors only: the stream \
+                 and recording keep their own resolution, frame rate and quality.",
+            )
+            .small()
+            .color(theme::muted()),
+        );
         // Encoders want even dimensions for 4:2:0 chroma.
         v.output_width &= !1;
         v.output_height &= !1;
