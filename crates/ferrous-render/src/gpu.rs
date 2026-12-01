@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 
 use ferrous_core::VideoFrame;
 
@@ -333,6 +333,58 @@ impl GpuCompositor {
             Some((w, h)) => ((w & !1).max(2), (h & !1).max(2)),
             None => (self.width, self.height),
         }
+    }
+
+    /// The NV12 of the picture just composed, at `size`, for every consumer that wants that
+    /// geometry this frame.
+    ///
+    /// The composed canvas stays on the GPU, so a conversion can be made after composing. The first
+    /// call for a geometry records one conversion from that canvas and reads it back; later calls
+    /// in the same frame with the same `size` (after even rounding) and `jfif` return the same
+    /// bytes, with no second pass. That lets two outputs (say 1080p and 720p off one 1440p canvas)
+    /// each get their own geometry from a single composition, and two consumers of one geometry
+    /// share one conversion.
+    ///
+    /// Sides are rounded down to even (4:2:0 needs them); the canvas size keeps the direct
+    /// conversion bit for bit, any other size uses the triangle scaler of
+    /// [`Self::set_nv12_size`]. `jfif` selects JPEG's YCbCr (BT.601 full range) instead of video's,
+    /// and is part of the geometry: the same size in both is two conversions, because the bytes
+    /// differ.
+    ///
+    /// The result belongs to the canvas as it is now. With the pipelined read-back that is the
+    /// picture just submitted, one frame newer than the BGRA the last composition returned, so
+    /// call this right after composing the program picture (before any auxiliary composition draws
+    /// over the canvas) and pair it with that picture's timestamp, not the returned BGRA's.
+    ///
+    /// Returns `None` before anything has been composed, or when a side can't be converted (below
+    /// 2). An odd canvas is never the rounded size, so it always takes the scaler.
+    pub fn convert_nv12_for(&mut self, size: (u32, u32), jfif: bool) -> Option<Nv12View> {
+        if self.frames == 0 {
+            return None;
+        }
+        let (cw, ch) = (self.width, self.height);
+        let out = ((size.0 & !1).max(2), (size.1 & !1).max(2));
+        if cw < 2 || ch < 2 || out.0 < 2 || out.1 < 2 {
+            return None;
+        }
+        let key = Nv12Key {
+            canvas: (cw, ch),
+            out,
+            jfif,
+        };
+        if key.direct() && (!cw.is_multiple_of(2) || !ch.is_multiple_of(2)) {
+            return None;
+        }
+        if let Some(view) = self.nv12_view(key) {
+            return Some(view);
+        }
+        self.nv12_convert_now(key)
+    }
+
+    /// How many NV12 conversions (output conversions, not NV12-source uploads) were recorded since
+    /// the compositor was made. The pool should turn repeated consumers of one geometry into one.
+    pub fn nv12_conversion_count(&self) -> u64 {
+        self.nv12_conversions
     }
 
     /// Draw a preview-sized RGBA copy at most this wide (keeping the aspect) with the next
@@ -989,7 +1041,11 @@ pub struct GpuCompositor {
     /// Slot holding a submitted frame that hasn't been read yet.
     pending: Option<usize>,
     padded_row: u32,
-    nv12: Option<Nv12Pass>,
+    /// NV12 output conversions by geometry, one conversion per geometry per frame shared by every
+    /// consumer that wants it (see [`GpuCompositor::convert_nv12_for`]).
+    nv12_pool: Nv12Pool,
+    /// NV12 output conversions recorded so far (diagnostics; see `nv12_conversion_count`).
+    nv12_conversions: u64,
     width: u32,
     height: u32,
     cache: HashMap<usize, CachedTexture>,
@@ -1063,7 +1119,7 @@ pub struct GpuCompositor {
     preview_drawn: bool,
     /// NV12 buffers handed out recently, reused once their frames are dropped (a 1440p frame is
     /// 5.5 MB: a fresh one every frame meant hundreds of MB/s of new memory for the OS to zero).
-    nv12_pool: Vec<Arc<Vec<u8>>>,
+    nv12_buffers: Vec<Arc<Vec<u8>>>,
     /// The canvas target's view (made once, not every frame).
     target_view: wgpu::TextureView,
 }
@@ -1233,12 +1289,9 @@ impl GpuCompositor {
                 bgra: map_buffer(&device, "readback", (padded_row * height) as u64),
                 ts: timings.then(|| timing_readback(&device)),
                 yuv_timed: 0,
-                planes: None,
-                planes_mapped: false,
+                nv12: None,
                 done: Arc::new(AtomicUsize::new(0)),
                 expect: 0,
-                has_nv12: false,
-                nv12_jfif: false,
                 has_bgra: false,
                 preview: None,
                 has_preview: false,
@@ -1268,7 +1321,8 @@ impl GpuCompositor {
             slots,
             pending: None,
             padded_row,
-            nv12: None,
+            nv12_pool: Nv12Pool::default(),
+            nv12_conversions: 0,
             width,
             height,
             cache: HashMap::new(),
@@ -1306,7 +1360,7 @@ impl GpuCompositor {
             on_window,
             preview_generation: 0,
             preview_drawn: false,
-            nv12_pool: Vec::new(),
+            nv12_buffers: Vec::new(),
             target_view,
         })
     }
@@ -2004,6 +2058,10 @@ impl GpuCompositor {
         self.shared.retain(|_, t| frames - t.last_used < 240);
         #[cfg(windows)]
         self.fences.retain(|_, (_, used)| frames - *used < 240);
+        // NV12 geometries nothing has asked for in a while go (a run of resizes must not keep one
+        // conversion's textures per size), except those a frame still in flight reads back.
+        let protected = self.nv12_protected();
+        self.nv12_pool.age(frames, &protected);
         // Layers that would draw nothing (invisible, or entirely outside the canvas) are left out
         // altogether: no upload, no NV12 conversion, no filter passes, no bind group.
         let (cw, ch) = (self.width as f32, self.height as f32);
@@ -2245,84 +2303,172 @@ impl GpuCompositor {
         bind_groups
     }
 
-    /// Whether the NV12 passes are ready (the canvas needs even sides).
-    fn ensure_nv12(&mut self) -> bool {
-        let (ow, oh) = self.nv12_target_size();
+    /// Starts the NV12 conversion for `set_nv12_size`'s geometry (the single-size convenience path)
+    /// in `readback`'s pool slot. The pool slot has the same index as the read-back slot, so the two
+    /// pipelined frames never share conversion textures: the one recorded last frame and the one
+    /// recorded now use different slots.
+    fn nv12_begin(&mut self, readback: usize) -> Option<Nv12Pending> {
         let (cw, ch) = (self.width, self.height);
-        if ow < 2 || oh < 2 {
-            return false;
+        let out = self.nv12_target_size();
+        let jfif = self.nv12_jfif;
+        if cw < 2 || ch < 2 || out.0 < 2 || out.1 < 2 {
+            return None;
         }
+        let key = Nv12Key {
+            canvas: (cw, ch),
+            out,
+            jfif,
+        };
         // Direct conversion reads the canvas 1:1; a scaled one can start from any canvas size.
-        let direct = ow == cw && oh == ch;
-        if direct && (!cw.is_multiple_of(2) || !ch.is_multiple_of(2)) {
-            return false;
+        if key.direct() && (!cw.is_multiple_of(2) || !ch.is_multiple_of(2)) {
+            return None;
         }
-        if let Some(p) = &self.nv12 {
-            if p.out == (ow, oh) && p.jfif == self.nv12_jfif {
-                return true;
-            }
-        }
-        self.nv12 = Some(if direct {
-            Nv12Pass::new(&self.device, &self.target, cw, ch, self.nv12_jfif)
-        } else {
-            Nv12Pass::new_scaled(
-                &self.device,
-                &self.target,
-                (cw, ch),
-                (ow, oh),
-                self.nv12_jfif,
-            )
-        });
-        true
+        let protected = self.nv12_protected();
+        let slot = readback.min(NV12_POOL_SLOTS - 1);
+        let frames = self.frames;
+        let seq = self.nv12_pool.next_seq();
+        let s = self.nv12_slot_mut(key, slot, &protected)?;
+        s.frame = frames;
+        s.seq = seq;
+        s.bytes = None;
+        s.mapped = true;
+        self.nv12_conversions += 1;
+        Some(Nv12Pending { key, slot, seq })
     }
 
-    /// Makes sure `slot`'s plane read-back buffers match the conversion's output size.
-    fn ensure_planes(&mut self, slot: usize, size: (u32, u32), y_row: u32, uv_row: u32) {
-        if self.slots[slot]
-            .planes
-            .as_ref()
-            .is_some_and(|p| p.size == size)
-        {
-            return;
+    /// The geometries read-back slots still hold a conversion for (a pipelined frame in flight):
+    /// the pool must not reuse their textures or read-back buffers.
+    fn nv12_protected(&self) -> Vec<Nv12Key> {
+        self.slots
+            .iter()
+            .filter_map(|s| s.nv12.map(|p| p.key))
+            .collect()
+    }
+
+    /// Whether `key`'s pool slot `slot` is held by a frame still being read back.
+    fn nv12_slot_busy(&self, key: Nv12Key, slot: usize) -> bool {
+        self.slots
+            .iter()
+            .any(|s| s.nv12.is_some_and(|p| p.key == key && p.slot == slot))
+            || self.nv12_pool.slot(key, slot).is_some_and(|s| s.mapped)
+    }
+
+    /// The pool slot `slot` of `key`, made on first use, with its textures, pipelines and read-back
+    /// buffers already sized for the geometry.
+    fn nv12_slot_mut(
+        &mut self,
+        key: Nv12Key,
+        slot: usize,
+        protected: &[Nv12Key],
+    ) -> Option<&mut Nv12Slot> {
+        let frames = self.frames;
+        let i = self.nv12_pool.ensure_index(key, frames, protected);
+        if self.nv12_pool.entries[i].slots[slot].is_none() {
+            let made = Nv12Slot::new(&self.device, &self.target, key);
+            self.nv12_pool.entries[i].slots[slot] = Some(made);
         }
-        {
-            let s = &mut self.slots[slot];
-            if s.planes_mapped {
-                if let Some(p) = &s.planes {
-                    p.y.unmap();
-                    p.uv.unmap();
-                }
-                s.planes_mapped = false;
+        self.nv12_pool.entries[i].slots[slot].as_mut()
+    }
+
+    /// The bytes already converted for `key` this frame, shared with every consumer of it.
+    fn nv12_view(&self, key: Nv12Key) -> Option<Nv12View> {
+        let entry = self.nv12_pool.entry(key)?;
+        entry.slots.iter().flatten().find_map(|s| {
+            if s.frame != self.frames {
+                return None;
             }
-            s.has_nv12 = false;
+            Some(Nv12View {
+                data: s.bytes.as_ref()?.upgrade()?,
+                width: key.out.0,
+                height: key.out.1,
+                jfif: key.jfif,
+                frame: s.frame,
+                direct: key.direct(),
+            })
+        })
+    }
+
+    /// Converts `key` from the retained canvas now (no second composition) and reads it back,
+    /// synchronously: the caller gets bytes before the next composition can draw over the canvas.
+    /// Never called while a geometry's bytes for this frame already exist.
+    fn nv12_convert_now(&mut self, key: Nv12Key) -> Option<Nv12View> {
+        let frames = self.frames;
+        let protected = self.nv12_protected();
+        let slot = (0..NV12_POOL_SLOTS).find(|s| !self.nv12_slot_busy(key, *s))?;
+        let seq = self.nv12_pool.next_seq();
+        let len = key.out.0 as usize * key.out.1 as usize * 3 / 2;
+        let (yb, ub, y_row, uv_row) = {
+            let s = self.nv12_slot_mut(key, slot, &protected)?;
+            s.frame = frames;
+            s.seq = seq;
+            s.bytes = None;
+            s.mapped = true;
+            (
+                s.planes.y.clone(),
+                s.planes.uv.clone(),
+                s.planes.y_row,
+                s.planes.uv_row,
+            )
+        };
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        {
+            let s = self.nv12_pool.slot(key, slot)?;
+            s.pass.encode(&mut enc, &yb, &ub);
         }
-        let y = map_buffer(&self.device, "nv12 y", u64::from(y_row) * u64::from(size.1));
-        let uv = map_buffer(
-            &self.device,
-            "nv12 uv",
-            u64::from(uv_row) * u64::from(size.1 / 2),
-        );
-        self.slots[slot].planes = Some(Nv12Planes {
-            y,
-            uv,
-            size,
-            y_row,
-            uv_row,
-        });
+        let sub = self.queue.submit([enc.finish()]);
+        self.nv12_conversions += 1;
+        let done = Arc::new(AtomicUsize::new(0));
+        map_read(&yb, &done);
+        map_read(&ub, &done);
+        let mapped = wait_mapped(&self.device, sub, &done, 2);
+        let (w, h) = (key.out.0 as usize, key.out.1 as usize);
+        let mut v = self.nv12_buffer(len);
+        let read = mapped
+            && match (
+                yb.slice(..).get_mapped_range(),
+                ub.slice(..).get_mapped_range(),
+            ) {
+                (Ok(y), Ok(uv)) => {
+                    copy_nv12_planes(&mut v, &y, y_row as usize, &uv, uv_row as usize, w, h);
+                    true
+                }
+                _ => false,
+            };
+        yb.unmap();
+        ub.unmap();
+        if let Some(s) = self.nv12_pool.slot_mut(key, slot) {
+            if s.seq == seq {
+                s.mapped = false;
+            }
+        }
+        if !read {
+            return None;
+        }
+        let data = Arc::new(v);
+        if self.nv12_buffers.len() >= 6 {
+            self.nv12_buffers.remove(0);
+        }
+        self.nv12_buffers.push(data.clone());
+        if let Some(s) = self.nv12_pool.slot_mut(key, slot) {
+            if s.seq == seq {
+                // A weak reference: the handed-out view keeps the bytes alive, and once it lets go
+                // the buffer pool reuses the allocation instead of the pool pinning it.
+                s.bytes = Some(Arc::downgrade(&data));
+            }
+        }
+        Some(Nv12View {
+            data,
+            width: key.out.0,
+            height: key.out.1,
+            jfif: key.jfif,
+            frame: frames,
+            direct: key.direct(),
+        })
     }
 
     /// Draws the layers into the canvas and queues the copies into `slot`.
     fn record(&mut self, groups: &[(wgpu::BindGroup, usize)], slot: usize, want_nv12: bool) {
-        let nv12 = want_nv12 && self.ensure_nv12();
-        if nv12 {
-            let (size, y_row, uv_row) = match &self.nv12 {
-                Some(p) => (p.out, p.y_row, p.uv_row),
-                None => ((0, 0), 0, 0),
-            };
-            if size.0 >= 2 && size.1 >= 2 {
-                self.ensure_planes(slot, size, y_row, uv_row);
-            }
-        }
+        let nv12 = want_nv12.then(|| self.nv12_begin(slot)).flatten();
         let view = self.target_view.clone();
         let mut enc = self.device.create_command_encoder(&Default::default());
         {
@@ -2382,9 +2528,9 @@ impl GpuCompositor {
                 },
             );
         }
-        if nv12 {
-            if let (Some(n), Some(p)) = (&self.nv12, &s.planes) {
-                n.encode(&mut enc, &p.y, &p.uv);
+        if let Some(p) = nv12 {
+            if let Some(slot) = self.nv12_pool.slot(p.key, p.slot) {
+                slot.pass.encode(&mut enc, &slot.planes.y, &slot.planes.uv);
             }
         }
         let preview = self.preview_size();
@@ -2453,39 +2599,35 @@ impl GpuCompositor {
             self.encoders[k].enc.submitted(p, pts);
         }
 
-        let s = &mut self.slots[slot];
-        s.done.store(0, Ordering::SeqCst);
+        let done = self.slots[slot].done.clone();
+        done.store(0, Ordering::SeqCst);
         let mut expect = 0;
-        let mut map = |b: &wgpu::Buffer| {
-            let done = s.done.clone();
-            b.slice(..).map_async(wgpu::MapMode::Read, move |_| {
-                done.fetch_add(1, Ordering::SeqCst);
-            });
-            expect += 1;
-        };
         if bgra {
-            map(&s.bgra);
+            map_read(&self.slots[slot].bgra, &done);
+            expect += 1;
         }
         if preview.is_some() {
-            if let Some((b, ..)) = &s.preview {
-                map(b);
+            if let Some((b, ..)) = &self.slots[slot].preview {
+                map_read(b, &done);
+                expect += 1;
             }
         }
         if self.timing.is_some() {
-            if let Some(ts) = &s.ts {
-                map(ts);
+            if let Some(ts) = &self.slots[slot].ts {
+                map_read(ts, &done);
+                expect += 1;
             }
         }
-        if nv12 {
-            if let Some(p) = &s.planes {
-                map(&p.y);
-                map(&p.uv);
+        if let Some(p) = nv12 {
+            if let Some(slot) = self.nv12_pool.slot(p.key, p.slot) {
+                map_read(&slot.planes.y, &done);
+                map_read(&slot.planes.uv, &done);
+                expect += 2;
             }
         }
+        let s = &mut self.slots[slot];
         s.expect = expect;
-        s.has_nv12 = nv12;
-        s.planes_mapped = nv12;
-        s.nv12_jfif = nv12 && self.nv12.as_ref().is_some_and(|p| p.jfif);
+        s.nv12 = nv12;
         s.has_bgra = bgra;
         s.has_preview = preview.is_some();
         s.has_ts = self.timing.is_some() && s.ts.is_some();
@@ -2524,6 +2666,7 @@ impl GpuCompositor {
     }
 
     fn unmap_slot(&mut self, slot: usize) {
+        let pending = self.slots[slot].nv12.take();
         let s = &mut self.slots[slot];
         if s.has_bgra {
             s.bgra.unmap();
@@ -2534,22 +2677,26 @@ impl GpuCompositor {
         if let (true, Some(t)) = (s.has_ts, &s.ts) {
             t.unmap();
         }
-        if let (true, Some(p)) = (s.planes_mapped, &s.planes) {
-            p.y.unmap();
-            p.uv.unmap();
-            s.planes_mapped = false;
+        if let Some(p) = pending {
+            if let Some(pool) = self.nv12_pool.slot_mut(p.key, p.slot) {
+                if pool.mapped {
+                    pool.planes.y.unmap();
+                    pool.planes.uv.unmap();
+                    pool.mapped = false;
+                }
+            }
         }
     }
 
     /// Reads a finished slot back into frames.
     /// An NV12 buffer of `len` bytes' capacity: one from a frame no longer held, else a new one.
+    /// A buffer a pool slot still points at (even weakly) is never recycled under it: it may be
+    /// what this frame's second consumer of another geometry upgrades to.
     fn nv12_buffer(&mut self, len: usize) -> Vec<u8> {
-        if let Some(i) = self
-            .nv12_pool
-            .iter()
-            .position(|a| Arc::strong_count(a) == 1 && a.capacity() >= len)
-        {
-            if let Ok(mut v) = Arc::try_unwrap(self.nv12_pool.swap_remove(i)) {
+        if let Some(i) = self.nv12_buffers.iter().position(|a| {
+            Arc::strong_count(a) == 1 && Arc::weak_count(a) == 0 && a.capacity() >= len
+        }) {
+            if let Ok(mut v) = Arc::try_unwrap(self.nv12_buffers.swap_remove(i)) {
                 v.clear();
                 return v;
             }
@@ -2571,13 +2718,14 @@ impl GpuCompositor {
         }
         self.last_wait_ms = waited.elapsed().as_secs_f32() * 1000.0;
         self.stalls = 0;
-        let nv12_size = self.slots[slot].planes.as_ref().map_or((0, 0), |p| p.size);
-        let nv12_buf = self.slots[slot]
-            .has_nv12
-            .then(|| self.nv12_buffer(nv12_size.0 as usize * nv12_size.1 as usize * 3 / 2));
+        let pending = self.slots[slot].nv12;
+        let nv12_buf = pending.and_then(|p| {
+            let len = p.key.out.0 as usize * p.key.out.1 as usize * 3 / 2;
+            Some(self.nv12_buffer(len))
+        });
         if nv12_buf.is_none() {
             // Nothing wants NV12 any more (the Link stopped, its receiver left): let the spare buffers go.
-            self.nv12_pool.clear();
+            self.nv12_buffers.clear();
         }
         let s = &self.slots[slot];
         let row = (self.width * 4) as usize;
@@ -2629,34 +2777,49 @@ impl GpuCompositor {
             }
         };
         let mut handed = None;
-        if let (true, Some(p), Some(mut v)) = (s.has_nv12, &s.planes, nv12_buf) {
-            let (w, h) = (p.size.0 as usize, p.size.1 as usize);
-            if let (Ok(y), Ok(uv)) = (
-                p.y.slice(..).get_mapped_range(),
-                p.uv.slice(..).get_mapped_range(),
-            ) {
-                let copy = |v: &mut Vec<u8>, src: &[u8], stride: usize, rows: usize| {
-                    if stride == w {
-                        v.extend_from_slice(&src[..w * rows]);
-                    } else {
-                        for r in 0..rows {
-                            v.extend_from_slice(&src[r * stride..][..w]);
-                        }
-                    }
+        if let (Some(pend), Some(mut v)) = (pending, nv12_buf) {
+            let read = self.nv12_pool.slot(pend.key, pend.slot).is_some_and(|p| {
+                if p.seq != pend.seq {
+                    return false;
+                }
+                let (w, h) = (p.planes.size.0 as usize, p.planes.size.1 as usize);
+                let (Ok(y), Ok(uv)) = (
+                    p.planes.y.slice(..).get_mapped_range(),
+                    p.planes.uv.slice(..).get_mapped_range(),
+                ) else {
+                    return false;
                 };
-                copy(&mut v, &y, p.y_row as usize, h);
-                copy(&mut v, &uv, p.uv_row as usize, h / 2);
+                copy_nv12_planes(
+                    &mut v,
+                    &y,
+                    p.planes.y_row as usize,
+                    &uv,
+                    p.planes.uv_row as usize,
+                    w,
+                    h,
+                );
+                true
+            });
+            if read {
                 let arc = Arc::new(v);
                 handed = Some(arc.clone());
                 frame.nv12 = Some(arc);
-                frame.nv12_jfif = s.nv12_jfif;
+                frame.nv12_jfif = pend.key.jfif;
             }
         }
         if let Some(a) = handed {
-            if self.nv12_pool.len() >= 6 {
-                self.nv12_pool.remove(0);
+            if self.nv12_buffers.len() >= 6 {
+                self.nv12_buffers.remove(0);
             }
-            self.nv12_pool.push(a);
+            self.nv12_buffers.push(a.clone());
+            if let Some(pend) = pending {
+                if let Some(p) = self.nv12_pool.slot_mut(pend.key, pend.slot) {
+                    if p.seq == pend.seq {
+                        // Share it with `convert_nv12_for` for the same geometry this frame.
+                        p.bytes = Some(Arc::downgrade(&a));
+                    }
+                }
+            }
         }
         if let Some(ts) = &s.ts {
             if let (Some((_, _, period)), Ok(data)) =
@@ -2691,23 +2854,18 @@ impl GpuCompositor {
     }
 }
 
-/// A readback target: the canvas as BGRA, optionally as NV12 planes, and
-/// the pass's timestamps.
+/// A readback target: the canvas as BGRA, and the pass's timestamps.
 struct Slot {
     bgra: wgpu::Buffer,
     ts: Option<wgpu::Buffer>,
-    /// How many NV12 conversion passes were timed for the frame in this slot (their results follow
-    /// the composite pass's in `ts`).
+    /// How many NV12 source-conversion passes were timed for the frame in this slot (their results
+    /// follow the composite pass's in `ts`).
     yuv_timed: u32,
-    planes: Option<Nv12Planes>,
-    /// The plane buffers are mapped right now (they are mapped at record and unmapped by collect).
-    planes_mapped: bool,
+    /// The output NV12 conversion this submission reads back, if any (see `Nv12Pending`).
+    nv12: Option<Nv12Pending>,
     /// Mappings finished since the last submit, against how many were asked.
     done: Arc<AtomicUsize>,
     expect: usize,
-    has_nv12: bool,
-    /// The NV12 in this slot is JPEG's YCbCr.
-    nv12_jfif: bool,
     /// The BGRA picture was copied back for this slot (see `GpuCompositor::want_bgra`).
     has_bgra: bool,
     /// Read-back buffer for the preview-sized copy (width, height, padded row), and whether this
@@ -2717,6 +2875,186 @@ struct Slot {
     /// The timestamp buffer was mapped for this submission (timings may have been turned off since).
     has_ts: bool,
     sub: Option<wgpu::SubmissionIndex>,
+}
+
+/// The output NV12 conversion a read-back slot's submission filled: which pooled geometry and
+/// which of its slots. The sequence tells a finished conversion from a slot reused since.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Nv12Pending {
+    key: Nv12Key,
+    slot: usize,
+    seq: u64,
+}
+
+/// One geometry's NV12 conversion: the pass (its own textures and pipelines) and the read-back
+/// buffers, plus the frame it last converted and the bytes, if a consumer still holds them.
+struct Nv12Slot {
+    pass: Nv12Pass,
+    planes: Nv12Planes,
+    /// The frame whose canvas content this slot last converted (0 before the first).
+    frame: u64,
+    /// Conversion identity; a read-back only accepts the slot when it still holds its own.
+    seq: u64,
+    /// Bytes handed out for `frame` this frame, shared with every consumer of the geometry. Weak:
+    /// the frames hold them, so the buffer pool can reuse the allocation once they are dropped.
+    bytes: Option<Weak<Vec<u8>>>,
+    /// The plane buffers are mapped for a conversion that is being read back.
+    mapped: bool,
+}
+
+/// NV12 output conversions by geometry `(canvas, output, jfif)`, a small bounded cache with
+/// [`NV12_POOL_SLOTS`] independent slots per geometry (the two pipelined read-backs never share
+/// textures) and aging for geometries a run of resizes left behind.
+#[derive(Default)]
+struct Nv12Pool {
+    entries: Vec<Nv12Entry>,
+    seq: u64,
+}
+
+struct Nv12Entry {
+    key: Nv12Key,
+    slots: [Option<Nv12Slot>; NV12_POOL_SLOTS],
+    last_used: u64,
+}
+
+/// A conversion geometry. `jfif` is part of it: the same size in JPEG's YCbCr and video's YCbCr is
+/// two conversions with different bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Nv12Key {
+    canvas: (u32, u32),
+    out: (u32, u32),
+    jfif: bool,
+}
+
+impl Nv12Key {
+    /// The 1:1 conversion (bit for bit): the output is the canvas.
+    fn direct(self) -> bool {
+        self.out == self.canvas
+    }
+}
+
+impl Nv12Pool {
+    fn entry(&self, key: Nv12Key) -> Option<&Nv12Entry> {
+        self.entries.iter().find(|e| e.key == key)
+    }
+
+    fn slot(&self, key: Nv12Key, slot: usize) -> Option<&Nv12Slot> {
+        self.entry(key)?.slots.get(slot)?.as_ref()
+    }
+
+    fn slot_mut(&mut self, key: Nv12Key, slot: usize) -> Option<&mut Nv12Slot> {
+        self.entries
+            .iter_mut()
+            .find(|e| e.key == key)?
+            .slots
+            .get_mut(slot)?
+            .as_mut()
+    }
+
+    fn next_seq(&mut self) -> u64 {
+        self.seq += 1;
+        self.seq
+    }
+
+    /// The entry for `key`, made if it is new, evicting the least recently used geometry when the
+    /// cache is full. Geometries a pipelined frame still reads back are never evicted first.
+    fn ensure_index(&mut self, key: Nv12Key, frames: u64, protected: &[Nv12Key]) -> usize {
+        if let Some(i) = self.entries.iter().position(|e| e.key == key) {
+            self.entries[i].last_used = frames;
+            return i;
+        }
+        if self.entries.len() >= NV12_POOL_KEYS {
+            let victim = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| !protected.contains(&e.key))
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(i, _)| i)
+                // Cannot happen with more keys than in-flight frames, but keep the cap hard.
+                .or_else(|| {
+                    self.entries
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, e)| e.last_used)
+                        .map(|(i, _)| i)
+                });
+            if let Some(i) = victim {
+                self.entries.remove(i);
+            }
+        }
+        self.entries.push(Nv12Entry {
+            key,
+            slots: std::array::from_fn(|_| None),
+            last_used: frames,
+        });
+        self.entries.len() - 1
+    }
+
+    /// Drops geometries nothing has asked for in [`NV12_POOL_LIFETIME`] frames, except while a
+    /// pipelined frame is still reading one back.
+    fn age(&mut self, frames: u64, protected: &[Nv12Key]) {
+        self.entries.retain(|e| {
+            protected.contains(&e.key) || frames.saturating_sub(e.last_used) < NV12_POOL_LIFETIME
+        });
+    }
+}
+
+/// How many distinct NV12 geometries the pool keeps (4 keys x 2 slots is bounded even at 4K).
+const NV12_POOL_KEYS: usize = 4;
+/// Slots per geometry: one per pipelined read-back, so recording this frame never overwrites the
+/// conversions the frame before is still reading.
+const NV12_POOL_SLOTS: usize = 2;
+/// Frames a geometry may go unused before it is dropped (a user dragging a size slider makes a new
+/// one each step; they must not pile up).
+const NV12_POOL_LIFETIME: u64 = 8;
+
+/// The NV12 picture [`GpuCompositor::convert_nv12_for`] made (or found already made) for a
+/// geometry this frame. Every consumer of the same geometry gets the same bytes.
+#[derive(Clone)]
+pub struct Nv12View {
+    data: Arc<Vec<u8>>,
+    width: u32,
+    height: u32,
+    jfif: bool,
+    frame: u64,
+    direct: bool,
+}
+
+impl Nv12View {
+    /// The tight NV12 bytes: `height` luma rows then `height / 2` interleaved chroma rows, each
+    /// `width` bytes (no padding).
+    pub fn bytes(&self) -> &[u8] {
+        &self.data
+    }
+
+    /// The shared buffer behind [`Self::bytes`]: clone it to hand the picture to another consumer
+    /// without copying.
+    pub fn data(&self) -> &Arc<Vec<u8>> {
+        &self.data
+    }
+
+    pub fn into_data(self) -> Arc<Vec<u8>> {
+        self.data
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    pub fn is_jfif(&self) -> bool {
+        self.jfif
+    }
+
+    /// The composition this was converted from (its [`GpuCompositor`] frame counter).
+    pub fn frame(&self) -> u64 {
+        self.frame
+    }
+
+    /// Whether it took the direct 1:1 conversion (the canvas size) rather than the scaler.
+    pub fn is_direct(&self) -> bool {
+        self.direct
+    }
 }
 
 /// The NV12 planes read back from one slot, with the size and strides they were converted at.
@@ -2729,6 +3067,37 @@ struct Nv12Planes {
     size: (u32, u32),
     y_row: u32,
     uv_row: u32,
+}
+
+impl Nv12Slot {
+    /// A conversion for `key` and its read-back buffers, built on first use of the slot. The pass
+    /// binds the compositor's canvas, which lives as long as the compositor.
+    fn new(device: &wgpu::Device, target: &wgpu::Texture, key: Nv12Key) -> Self {
+        let (cw, ch) = key.canvas;
+        let (ow, oh) = key.out;
+        let pass = if key.direct() && cw.is_multiple_of(2) && ch.is_multiple_of(2) {
+            Nv12Pass::new(device, target, cw, ch, key.jfif)
+        } else {
+            Nv12Pass::new_scaled(device, target, key.canvas, key.out, key.jfif)
+        };
+        let y_row = pass.y_row;
+        let uv_row = pass.uv_row;
+        let planes = Nv12Planes {
+            y: map_buffer(device, "nv12 y", u64::from(y_row) * u64::from(oh)),
+            uv: map_buffer(device, "nv12 uv", u64::from(uv_row) * u64::from(oh / 2)),
+            size: (ow, oh),
+            y_row,
+            uv_row,
+        };
+        Self {
+            pass,
+            planes,
+            frame: 0,
+            seq: 0,
+            bytes: None,
+            mapped: false,
+        }
+    }
 }
 
 /// How long a read-back may wait for the GPU before the frame is given up. A healthy GPU finishes a
@@ -2761,6 +3130,69 @@ fn wait_slot(device: &wgpu::Device, s: &mut Slot) -> bool {
         }
     }
     true
+}
+
+/// Asks for `buffer`'s contents to be mapped, counting the completed mapping in `done`.
+fn map_read(buffer: &wgpu::Buffer, done: &Arc<AtomicUsize>) {
+    let done = done.clone();
+    buffer.slice(..).map_async(wgpu::MapMode::Read, move |_| {
+        done.fetch_add(1, Ordering::SeqCst);
+    });
+}
+
+/// Waits until `sub` and its `expect` mappings have finished (keeping the mappings), giving up
+/// after [`GPU_WAIT_LIMIT`] like a read-back slot does.
+fn wait_mapped(
+    device: &wgpu::Device,
+    sub: wgpu::SubmissionIndex,
+    done: &Arc<AtomicUsize>,
+    expect: usize,
+) -> bool {
+    let deadline = std::time::Instant::now() + GPU_WAIT_LIMIT;
+    if let Err(wgpu::PollError::Timeout) = device.poll(wgpu::PollType::Wait {
+        submission_index: Some(sub),
+        timeout: Some(GPU_WAIT_LIMIT),
+    }) {
+        return false;
+    }
+    while done.load(Ordering::SeqCst) < expect {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero()
+            || device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: Some(left),
+                })
+                .is_err()
+        {
+            return done.load(Ordering::SeqCst) >= expect;
+        }
+    }
+    true
+}
+
+/// Appends NV12 planes copied with a (possibly padded) row stride. Both planes have `w` bytes per
+/// row (chroma is `w / 2` interleaved pairs).
+fn copy_nv12_planes(
+    out: &mut Vec<u8>,
+    y: &[u8],
+    y_row: usize,
+    uv: &[u8],
+    uv_row: usize,
+    w: usize,
+    h: usize,
+) {
+    let copy = |out: &mut Vec<u8>, src: &[u8], stride: usize, rows: usize| {
+        if stride == w {
+            out.extend_from_slice(&src[..w * rows]);
+        } else {
+            for r in 0..rows {
+                out.extend_from_slice(&src[r * stride..][..w]);
+            }
+        }
+    };
+    copy(out, y, y_row, h);
+    copy(out, uv, uv_row, h / 2);
 }
 
 /// Draws a downscaled RGBA copy of the canvas for the UI preview: each output pixel averages up to
@@ -3333,8 +3765,6 @@ struct Nv12Pass {
     scaled: Option<ScaledNv12>,
     y_row: u32,
     uv_row: u32,
-    /// JPEG's YCbCr instead of video's.
-    jfif: bool,
     /// The converted size (both sides even).
     out: (u32, u32),
 }
@@ -3754,7 +4184,6 @@ impl Nv12Pass {
             scaled: None,
             y_row: w.div_ceil(align) * align,
             uv_row: w.div_ceil(align) * align,
-            jfif,
             out: (w, h),
             y_tex,
             uv_tex,
@@ -3909,7 +4338,6 @@ impl Nv12Pass {
             }),
             y_row: ow.div_ceil(align) * align,
             uv_row: ow.div_ceil(align) * align,
-            jfif,
             out,
             y_tex,
             uv_tex,
@@ -4477,10 +4905,30 @@ mod tests {
         let a = without.nv12.as_deref().expect("nv12 requested");
         let b = with.nv12.as_deref().expect("nv12 requested");
         assert_eq!(a, b, "the same-size NV12 conversion changed");
-        let pass = sized.nv12.as_ref().expect("nv12 pass");
+        let key = Nv12Key {
+            canvas: (w, h),
+            out: (w, h),
+            jfif: false,
+        };
+        let frame_no = sized.frames;
+        let slot = sized
+            .nv12_pool
+            .entry(key)
+            .and_then(|e| e.slots.iter().flatten().find(|s| s.frame == frame_no))
+            .expect("the canvas geometry is in the pool");
         assert!(
-            pass.direct.is_some() && pass.scaled.is_none(),
+            slot.pass.direct.is_some() && slot.pass.scaled.is_none(),
             "the canvas size went through the scaler instead of the direct conversion"
+        );
+        // The same geometry through the multi-output API shares the bytes just made: no conversion.
+        let before = sized.nv12_conversion_count();
+        let direct = sized.convert_nv12_for((w, h), false).expect("canvas NV12");
+        assert!(direct.is_direct(), "the canvas went through the scaler");
+        assert_eq!(direct.bytes(), a);
+        assert_eq!(
+            sized.nv12_conversion_count(),
+            before,
+            "convert_nv12_for converted a geometry that was already current"
         );
 
         // Clearing the request goes back to the canvas path.
@@ -4488,6 +4936,199 @@ mod tests {
         assert_eq!(sized.nv12_output_size(), (w, h));
         let cleared = sized.compose_into(&layers, Vec::new(), true);
         assert_eq!(cleared.nv12.as_deref(), Some(a));
+    }
+
+    /// One composition, two output geometries: each gets one conversion, each matches the CPU
+    /// converter, and a second consumer of either geometry shares the bytes with no new pass.
+    #[test]
+    fn convert_nv12_for_serves_each_geometry_once() {
+        let (cw, ch) = (2560, 1440);
+        let Some(mut g) = gpu(cw, ch) else { return };
+        let frame = detailed(cw, ch);
+        let layers = [layer(&frame)];
+        // One composition; its BGRA is the CPU reference for both geometries.
+        let out = g.compose_into(&layers, Vec::new(), false);
+        let before = g.nv12_conversion_count();
+        for (ow, oh) in [(1920u32, 1080u32), (1280, 720)] {
+            let view = g.convert_nv12_for((ow, oh), false).expect("NV12 geometry");
+            assert_eq!(view.size(), (ow, oh), "wrong NV12 size");
+            assert!(!view.is_direct());
+            assert_eq!(view.bytes().len(), (ow * oh * 3 / 2) as usize);
+            let conv = Converter::new((cw, ch), (ow, oh), YuvLayout::Nv12);
+            let mut cpu = Vec::new();
+            conv.convert(&out.data, &mut cpu);
+            assert_scaled_matches_cpu(view.bytes(), &cpu, ow, oh, 45.0);
+        }
+        assert_eq!(
+            g.nv12_conversion_count() - before,
+            2,
+            "one conversion per geometry"
+        );
+
+        // Two consumers of one geometry: the same bytes, and no second conversion.
+        let a = g
+            .convert_nv12_for((1920, 1080), false)
+            .expect("1080p again");
+        let b = g
+            .convert_nv12_for((1920, 1080), false)
+            .expect("1080p third");
+        assert!(
+            Arc::ptr_eq(a.data(), b.data()),
+            "the same geometry handed out different buffers"
+        );
+        assert_eq!(a.bytes(), b.bytes());
+        assert_eq!(
+            g.nv12_conversion_count() - before,
+            2,
+            "a shared geometry converted twice"
+        );
+
+        // A third geometry is one more conversion.
+        let c = g.convert_nv12_for((640, 360), false).expect("a third size");
+        assert_eq!(c.size(), (640, 360));
+        assert_eq!(g.nv12_conversion_count() - before, 3);
+    }
+
+    /// Odd requests round down like `set_nv12_size`, and the JFIF flag is part of the geometry: the
+    /// same size in JPEG's YCbCr and video's is two conversions with different bytes.
+    #[test]
+    fn nv12_pool_rounds_odd_sizes_and_keys_jfif() {
+        let (w, h) = (640, 360);
+        let Some(mut g) = gpu(w, h) else { return };
+        let frame = smooth(w, h);
+        let layers = [layer(&frame)];
+        let out = g.compose_into(&layers, Vec::new(), false);
+
+        let odd = g.convert_nv12_for((321, 181), false).expect("odd geometry");
+        assert_eq!(odd.size(), (320, 180), "odd sides were not rounded down");
+        let conv = Converter::new((w, h), (321, 181), YuvLayout::Nv12);
+        assert_eq!(conv.output_size(), (320, 180), "the CPU rounds differently");
+        let mut cpu = Vec::new();
+        conv.convert(&out.data, &mut cpu);
+        assert_scaled_matches_cpu(odd.bytes(), &cpu, 320, 180, 45.0);
+        // The rounded geometry is the same key: a plain request of (320, 180) shares it.
+        let plain = g
+            .convert_nv12_for((320, 180), false)
+            .expect("rounded geometry");
+        assert!(
+            Arc::ptr_eq(plain.data(), odd.data()),
+            "the rounded and exact requests made different conversions"
+        );
+
+        let before = g.nv12_conversion_count();
+        let jfif = g.convert_nv12_for((320, 180), true).expect("JFIF geometry");
+        assert!(jfif.is_jfif());
+        assert_ne!(jfif.bytes(), odd.bytes(), "JFIF and video bytes agree");
+        assert_eq!(
+            g.nv12_conversion_count() - before,
+            1,
+            "the JFIF flag did not make its own geometry"
+        );
+        let jfif2 = g.convert_nv12_for((320, 180), true).expect("JFIF again");
+        assert!(Arc::ptr_eq(jfif.data(), jfif2.data()));
+        assert_eq!(
+            g.nv12_conversion_count() - before,
+            1,
+            "a repeated JFIF geometry converted again"
+        );
+    }
+
+    /// Resizing repeatedly must not accumulate geometries: the pool is capped and unused ones age
+    /// out after a few frames.
+    #[test]
+    fn nv12_pool_is_bounded_and_ages_out() {
+        let (w, h) = (320, 180);
+        let Some(mut g) = gpu(w, h) else { return };
+        let frame = smooth(w, h);
+        let layers = [layer(&frame)];
+        for i in 0..10u32 {
+            g.compose_into(&layers, Vec::new(), false);
+            let _ = g.convert_nv12_for((160 + i * 8, 90), false);
+        }
+        let kept = g.nv12_pool.entries.len();
+        assert!(kept <= NV12_POOL_KEYS, "the pool grew to {kept} geometries");
+        assert!(kept >= 2, "every geometry was dropped at once");
+        for _ in 0..(NV12_POOL_LIFETIME + 2) {
+            g.compose_into(&layers, Vec::new(), false);
+        }
+        assert!(
+            g.nv12_pool.entries.is_empty(),
+            "unused geometries stayed in the pool"
+        );
+    }
+
+    /// 1440p -> 1080p + 720p together off one composition, against two independent BGRA
+    /// read-back + CPU conversions, plus the repeat-consumer case (median of 50 after 10 warm-up).
+    #[test]
+    #[ignore]
+    fn bench_multi_geometry_nv12_1440p() {
+        let (cw, ch) = (2560, 1440);
+        let Some(mut g) = gpu(cw, ch) else { return };
+        let frame = detailed(cw, ch);
+        let layers = [layer(&frame)];
+        let sizes = [(1920u32, 1080u32), (1280, 720)];
+
+        // Warm up both paths.
+        for _ in 0..10 {
+            g.set_want_bgra(false);
+            g.compose_into(&layers, Vec::new(), false);
+            for (ow, oh) in sizes {
+                let _ = g.convert_nv12_for((ow, oh), false);
+            }
+            g.set_want_bgra(true);
+            for (ow, oh) in sizes {
+                let f = g.compose_into(&layers, Vec::new(), false);
+                let conv = Converter::new((cw, ch), (ow, oh), YuvLayout::Nv12);
+                let mut cpu = Vec::new();
+                conv.convert(&f.data, &mut cpu);
+            }
+        }
+
+        let mut multi = Vec::with_capacity(50);
+        for _ in 0..50 {
+            let t = std::time::Instant::now();
+            g.set_want_bgra(false);
+            g.compose_into(&layers, Vec::new(), false);
+            for (ow, oh) in sizes {
+                assert!(g.convert_nv12_for((ow, oh), false).is_some());
+            }
+            multi.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        let mut reuse = Vec::with_capacity(50);
+        for _ in 0..50 {
+            let t = std::time::Instant::now();
+            g.set_want_bgra(false);
+            g.compose_into(&layers, Vec::new(), false);
+            // Two outputs at 1080p share one conversion.
+            assert!(g.convert_nv12_for(sizes[0], false).is_some());
+            assert!(g.convert_nv12_for(sizes[0], false).is_some());
+            reuse.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        let mut cpu = Vec::with_capacity(50);
+        for _ in 0..50 {
+            let t = std::time::Instant::now();
+            g.set_want_bgra(true);
+            for (ow, oh) in sizes {
+                let f = g.compose_into(&layers, Vec::new(), false);
+                let conv = Converter::new((cw, ch), (ow, oh), YuvLayout::Nv12);
+                let mut out = Vec::new();
+                conv.convert(&f.data, &mut out);
+            }
+            cpu.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        g.set_want_bgra(true);
+        println!(
+            "perf\t1440p -> 1080p + 720p\tGPU one compose + 2 conversions {:.3} ms\t2 x BGRA read-back + CPU convert {:.3} ms\t{:.2}x",
+            median_ms(&mut multi),
+            median_ms(&mut cpu),
+            median_ms(&mut cpu) / median_ms(&mut multi)
+        );
+        println!(
+            "perf\t1440p -> 1080p reused \tGPU one compose + 1 conversion {:.3} ms",
+            median_ms(&mut reuse)
+        );
     }
 
     /// 1440p -> 1080p/720p: the scaled GPU NV12 against the CPU `Converter` on the same composed
