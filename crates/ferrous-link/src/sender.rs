@@ -203,6 +203,143 @@ impl std::io::Read for ChanReader {
     }
 }
 
+/// One MPEG-TS packet (188 bytes).
+const TS_PACKET: usize = crate::ts::PACKET;
+
+/// Turns the encoder's MPEG-TS byte stream into the two messages a receiver can be sent: the whole
+/// chunk, and (when a keyframe starts in it) the stream's tables followed by that keyframe onward.
+///
+/// The muxer emits whole packets, so the common case classifies each packet and copies it straight
+/// from the reader's buffer into the outgoing message, which is framed (`kind` + timestamp) as it is
+/// built: no per-packet arrays, no second pass over the bytes and no separate framing copy. A chunk
+/// that splits a packet (FFmpeg's pipe reads, or a frame larger than the read buffer) keeps the
+/// partial packet in `carry` and joins it to the next chunk first, exactly as
+/// [`crate::ts::Scanner`] did.
+#[derive(Default)]
+struct StreamPump {
+    /// Bytes of a packet the previous chunk did not complete.
+    carry: Vec<u8>,
+    pmt_pid: Option<u16>,
+    /// The most recent PAT and PMT packets, sent first to a receiver that joins.
+    pat: Option<[u8; TS_PACKET]>,
+    pmt: Option<[u8; TS_PACKET]>,
+}
+
+impl StreamPump {
+    /// Feeds one chunk; returns the framed stream message and, when a keyframe starts in it, the
+    /// join message (same header, then PAT + PMT + keyframe onward). `None` when the chunk completes
+    /// no whole packet.
+    ///
+    /// `join_ts` is only called when a keyframe is found, so the join message keeps its own (later)
+    /// timestamp, as it always did.
+    fn feed(
+        &mut self,
+        chunk: &[u8],
+        ts: u64,
+        join_ts: impl FnOnce() -> u64,
+    ) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+        // Scan the chunk in place unless the previous one left a partial packet: then join the two
+        // in `carry` (whose allocation is reused) and scan that.
+        let mut carry = std::mem::take(&mut self.carry);
+        let joined = !carry.is_empty();
+        let work: &[u8] = if joined {
+            carry.extend_from_slice(chunk);
+            &carry
+        } else {
+            chunk
+        };
+
+        let mut all = Vec::with_capacity(work.len() + 16);
+        all.push(kind::STREAM);
+        all.extend_from_slice(&ts.to_be_bytes());
+        // The offset of the first keyframe packet in `all` (its join point).
+        let mut keyframe_at: Option<usize> = None;
+        let mut at = 0;
+        loop {
+            // Resynchronise on 0x47 repeated at the packet interval (the tail of a split packet).
+            while at + TS_PACKET < work.len() && !(work[at] == 0x47 && work[at + TS_PACKET] == 0x47)
+            {
+                at += 1;
+            }
+            if at + TS_PACKET > work.len() {
+                break;
+            }
+            // The last packet in the buffer can't be cross-checked yet.
+            if at + TS_PACKET == work.len() && work[at] != 0x47 {
+                at += 1;
+                continue;
+            }
+            let packet = &work[at..at + TS_PACKET];
+            if keyframe_at.is_none() && self.classify(packet) == crate::ts::Packet::Keyframe {
+                keyframe_at = Some(all.len());
+            }
+            all.extend_from_slice(packet);
+            at += TS_PACKET;
+        }
+        if joined {
+            // `work` is `carry`: keep the tail of the joined buffer in place.
+            carry.drain(..at);
+        } else {
+            carry.clear();
+            carry.extend_from_slice(&chunk[at..]);
+        }
+        self.carry = carry;
+
+        if all.len() == 9 {
+            return None; // no whole packet in this chunk
+        }
+        let join = keyframe_at.and_then(|keyframe_at| {
+            let (pat, pmt) = (self.pat?, self.pmt?);
+            let mut join = Vec::with_capacity(9 + 2 * TS_PACKET + all.len() - keyframe_at);
+            join.push(kind::STREAM);
+            join.extend_from_slice(&join_ts().to_be_bytes());
+            join.extend_from_slice(&pat);
+            join.extend_from_slice(&pmt);
+            join.extend_from_slice(&all[keyframe_at..]);
+            Some(join)
+        });
+        Some((all, join))
+    }
+
+    /// What one 188-byte packet is (mirrors [`crate::ts::Scanner`], which the receiver side and the
+    /// old sender path used; the bytes on the wire are the same).
+    fn classify(&mut self, p: &[u8]) -> crate::ts::Packet {
+        let id = ts_pid(p);
+        let start = p[1] & 0x40 != 0;
+        let afc = (p[3] >> 4) & 3;
+        if id == 0 {
+            if start && afc & 1 == 1 {
+                // pointer_field, then table 0: program_number -> PMT PID.
+                let ptr = p[4] as usize;
+                let t = 5 + ptr;
+                if t + 12 <= TS_PACKET && p[t] == 0 {
+                    let (prog, pm) = (
+                        u16::from_be_bytes([p[t + 8], p[t + 9]]),
+                        ts_pid(&[0, p[t + 10], p[t + 11]]),
+                    );
+                    if prog != 0 {
+                        self.pmt_pid = Some(pm);
+                    }
+                }
+            }
+            self.pat = Some(p.try_into().expect("one packet"));
+            return crate::ts::Packet::Pat;
+        }
+        if Some(id) == self.pmt_pid {
+            self.pmt = Some(p.try_into().expect("one packet"));
+            return crate::ts::Packet::Pmt;
+        }
+        if start && afc & 2 != 0 && p[4] > 0 && p[5] & 0x40 != 0 {
+            return crate::ts::Packet::Keyframe;
+        }
+        crate::ts::Packet::Other
+    }
+}
+
+fn ts_pid(p: &[u8]) -> u16 {
+    (u16::from(p[1] & 0x1f) << 8) | u16::from(p[2])
+}
+
 fn codec_kind(c: &LinkCodec) -> CodecKind {
     match c {
         LinkCodec::Jpeg { .. } => CodecKind::Jpeg,
@@ -242,9 +379,20 @@ fn broadcast_audio(clients: &Clients, stats: &SenderStats, body: Vec<u8>) {
 
 /// Sends a chunk of the hardware stream. Receivers that have just joined get
 /// it only from a keyframe on, preceded by the stream's tables (`join`).
+/// `all` and `join` are complete messages (kind byte and timestamp included, see
+/// [`StreamPump::feed`]), so every receiver shares the same allocation.
 fn broadcast_stream(clients: &Clients, stats: &SenderStats, all: Vec<u8>, join: Option<Vec<u8>>) {
-    let all = Arc::new(protocol::frame(kind::STREAM, &all));
-    let join = join.map(|j| Arc::new(protocol::frame(kind::STREAM, &j)));
+    broadcast_stream_shared(clients, stats, Arc::new(all), join.map(Arc::new));
+}
+
+/// [`broadcast_stream`] for messages that are already shared ([`StreamPump`] builds each one once;
+/// every receiver, including late joiners using `join`, gets the same allocation).
+fn broadcast_stream_shared(
+    clients: &Clients,
+    stats: &SenderStats,
+    all: Arc<Vec<u8>>,
+    join: Option<Arc<Vec<u8>>>,
+) {
     let mut cs = clients.lock();
     cs.retain_mut(|c| {
         if stalled(c, c.queued.load(Ordering::Relaxed)) {
@@ -294,7 +442,17 @@ fn next_ordered(
 /// Queues a video frame for every receiver (see [`VIDEO_QUEUE`]).
 /// Returns true if any receiver needs a keyframe (lossless only).
 fn broadcast_video(clients: &Clients, stats: &SenderStats, body: Vec<u8>, kind: Video) -> bool {
-    let body = Arc::new(body);
+    broadcast_video_shared(clients, stats, Arc::new(body), kind)
+}
+
+/// [`broadcast_video`] for a body that is already shared (the encoders return the whole message as
+/// one `Vec`, so the queues hand every receiver the same allocation).
+fn broadcast_video_shared(
+    clients: &Clients,
+    stats: &SenderStats,
+    body: Arc<Vec<u8>>,
+    kind: Video,
+) -> bool {
     let len = body.len() as u64;
     let mut want_key = false;
     let mut cs = clients.lock();
@@ -879,44 +1037,18 @@ impl LinkSender {
                 threads.push(thread::Builder::new().name("link-stream".into()).spawn(
                     move || {
                         let mut buf = vec![0u8; 64 * 1024];
-                        let mut scan = crate::ts::Scanner::default();
+                        let mut pump = StreamPump::default();
                         loop {
                             match stdout.read(&mut buf) {
                                 Ok(0) | Err(_) => break,
+                                // Where a keyframe starts in this chunk, a new
+                                // receiver can join: tables first, then from there.
                                 Ok(n) => {
-                                    let packets = scan.feed(&buf[..n]);
-                                    if packets.is_empty() {
-                                        continue;
+                                    if let Some((all, join)) =
+                                        pump.feed(&buf[..n], protocol::now_us(), protocol::now_us)
+                                    {
+                                        broadcast_stream(&clients, &stats, all, join);
                                     }
-                                    // Where a keyframe starts in this chunk, a new
-                                    // receiver can join: tables first, then from there.
-                                    let join = packets
-                                        .iter()
-                                        .position(|p| p.1 == crate::ts::Packet::Keyframe)
-                                        .and_then(|at| {
-                                            let (pat, pmt) = (scan.pat?, scan.pmt?);
-                                            let mut j = Vec::with_capacity(
-                                                crate::ts::PACKET * (packets.len() - at + 2),
-                                            );
-                                            j.extend_from_slice(&pat);
-                                            j.extend_from_slice(&pmt);
-                                            for p in &packets[at..] {
-                                                j.extend_from_slice(&p.0);
-                                            }
-                                            Some(j)
-                                        });
-                                    let mut all =
-                                        Vec::with_capacity(packets.len() * crate::ts::PACKET + 8);
-                                    all.extend_from_slice(&protocol::now_us().to_be_bytes());
-                                    for p in &packets {
-                                        all.extend_from_slice(&p.0);
-                                    }
-                                    let join = join.map(|mut j| {
-                                        let mut v = protocol::now_us().to_be_bytes().to_vec();
-                                        v.append(&mut j);
-                                        v
-                                    });
-                                    broadcast_stream(&clients, &stats, all, join);
                                 }
                             }
                         }
@@ -1187,6 +1319,442 @@ fn add_client(
         stream,
     });
     stats.clients.store(cs.len() as u32, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod fixtures {
+    use super::*;
+
+    /// The sender's pre-optimisation stream path, frozen as a reference: `crate::ts::Scanner` plus
+    /// the old assembly and framing (`protocol::frame` over `timestamp + packets`).
+    #[derive(Default)]
+    pub(super) struct Legacy {
+        scan: crate::ts::Scanner,
+    }
+
+    impl Legacy {
+        pub(super) fn feed(
+            &mut self,
+            chunk: &[u8],
+            ts: u64,
+            join_ts: u64,
+        ) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+            let packets = self.scan.feed(chunk);
+            if packets.is_empty() {
+                return None;
+            }
+            let join = packets
+                .iter()
+                .position(|p| p.1 == crate::ts::Packet::Keyframe)
+                .and_then(|at| {
+                    let (pat, pmt) = (self.scan.pat?, self.scan.pmt?);
+                    let mut j = Vec::with_capacity(crate::ts::PACKET * (packets.len() - at + 2));
+                    j.extend_from_slice(&pat);
+                    j.extend_from_slice(&pmt);
+                    for p in &packets[at..] {
+                        j.extend_from_slice(&p.0);
+                    }
+                    Some(j)
+                });
+            let mut all = Vec::with_capacity(packets.len() * crate::ts::PACKET + 8);
+            all.extend_from_slice(&ts.to_be_bytes());
+            for p in &packets {
+                all.extend_from_slice(&p.0);
+            }
+            let all = protocol::frame(kind::STREAM, &all);
+            let join = join.map(|j| {
+                let mut v = join_ts.to_be_bytes().to_vec();
+                v.extend_from_slice(&j);
+                protocol::frame(kind::STREAM, &v)
+            });
+            Some((all, join))
+        }
+    }
+
+    /// Deterministic, incompressible-looking frame data of a given size, with an H.264-looking start.
+    pub(super) fn frame_payload(n: usize, seed: u32) -> Vec<u8> {
+        let mut f = vec![0u8; n];
+        let mut s = seed.wrapping_mul(2_654_435_761) | 1;
+        for b in f.iter_mut() {
+            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *b = (s >> 24) as u8;
+        }
+        if n >= 5 {
+            f[..4].copy_from_slice(&[0, 0, 0, 1]);
+            f[4] = 0x41;
+        }
+        f
+    }
+
+    /// A few seconds of 1440p60 H.264 as the in-process encoder wraps it: keyframe every 2 s.
+    pub(super) fn es_stream(frames: usize) -> Vec<u8> {
+        let mut mux = ferrous_output::es_mux::EsMux::new(
+            ferrous_output::es_mux::EsKind::H264,
+            60,
+            (2560, 1440),
+        );
+        let mut out = Vec::new();
+        for i in 0..frames {
+            let key = i % 120 == 0;
+            let mut f = frame_payload(if key { 180_000 } else { 52_000 }, i as u32);
+            if key {
+                f[4] = 0x65;
+            }
+            mux.next(&f, key, &mut out);
+        }
+        out
+    }
+
+    pub(super) fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::fixtures::{es_stream, hex, Legacy};
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    /// The optimised pump must put exactly the same bytes on the wire as the old
+    /// `crate::ts::Scanner` path, whatever the chunking.
+    #[test]
+    fn the_pump_matches_the_old_scanner_byte_for_byte() {
+        let stream = es_stream(6);
+        let mut joins = 0;
+        for size in [
+            3usize,
+            7,
+            100,
+            185,
+            187,
+            188,
+            189,
+            375,
+            376,
+            377,
+            1000,
+            4096,
+            65_536,
+            262_144,
+            stream.len(),
+        ] {
+            let mut pump = StreamPump::default();
+            let mut legacy = Legacy::default();
+            for (i, chunk) in stream.chunks(size).enumerate() {
+                let ts = 1_700_000_000_000_000 + i as u64;
+                let got = pump.feed(chunk, ts, || ts);
+                let want = legacy.feed(chunk, ts, ts);
+                assert_eq!(got, want, "chunk size {size}, chunk {i}");
+                if got.is_some_and(|(_, j)| j.is_some()) {
+                    joins += 1;
+                }
+            }
+        }
+        assert!(joins > 0, "the test must exercise keyframe joins");
+    }
+
+    /// Random chunk sizes, a junk prefix and a truncated tail: the resynchronisation must be the
+    /// same too.
+    #[test]
+    fn random_chunkings_and_junk_match_too() {
+        let mut stream = vec![0x12, 0x47, 0x00, 0xff, 0x47, 0x47];
+        stream.extend_from_slice(&es_stream(2));
+        stream.extend_from_slice(&[0x47, 0x47, 0x00, 0x01]);
+        let mut rng = 0x1234_5678u32;
+        for run in 0..24 {
+            let mut pump = StreamPump::default();
+            let mut legacy = Legacy::default();
+            let mut at = 0;
+            while at < stream.len() {
+                rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let end = (at + (rng as usize % 700) + 1).min(stream.len());
+                let ts = run * 1_000 + at as u64;
+                assert_eq!(
+                    pump.feed(&stream[at..end], ts, || ts),
+                    legacy.feed(&stream[at..end], ts, ts),
+                    "run {run}, offset {at}"
+                );
+                at = end;
+            }
+        }
+    }
+
+    /// Pins the exact stream messages for a known input (the current output, verified against the
+    /// frozen old path below). Handcrafted packets, so the pin doesn't depend on the muxer. If this
+    /// fails, the bytes on the wire changed.
+    #[test]
+    fn the_stream_for_a_known_input_is_pinned() {
+        // SHA-256 over every message body in order, with a 0xEE separator before each join message.
+        const PINNED: &str = "f5cb8d611b6370a98442b42dd4c70b7025c70a1d0eab9258e3bbc6ac1b1c5d98";
+
+        fn packet(pid: u16, start: bool, keyframe: bool, fill: u8) -> [u8; 188] {
+            let mut p = [fill; 188];
+            p[0] = 0x47;
+            p[1] = (u8::from(start) << 6) | (pid >> 8) as u8;
+            p[2] = pid as u8;
+            if keyframe {
+                p[3] = 0x30;
+                p[4] = 7;
+                p[5] = 0x40;
+            } else {
+                p[3] = 0x10;
+            }
+            p
+        }
+        fn tables(pmt: u16) -> [[u8; 188]; 2] {
+            let mut pat = packet(0, true, false, 0x00);
+            pat[4] = 0; // pointer field
+            pat[13] = 0;
+            pat[14] = 1; // program 1
+            pat[15] = 0xe0 | (pmt >> 8) as u8;
+            pat[16] = pmt as u8;
+            [pat, packet(pmt, true, false, 0x22)]
+        }
+        let mut stream = Vec::new();
+        for i in 0..3u8 {
+            for p in tables(0x1000) {
+                stream.extend_from_slice(&p);
+            }
+            stream.extend_from_slice(&packet(0x100, true, true, 0x65 + i));
+            for j in 0..4u8 {
+                stream.extend_from_slice(&packet(0x100, false, false, 0x40 + i + j));
+            }
+        }
+
+        let mut pump = StreamPump::default();
+        let mut legacy = Legacy::default();
+        let mut hash = Sha256::new();
+        for (i, chunk) in stream.chunks(64 * 1024).enumerate() {
+            let ts = 1_000 + i as u64;
+            let got = pump.feed(chunk, ts, || ts);
+            assert_eq!(got, legacy.feed(chunk, ts, ts));
+            let (all, join) = got.expect("a 64 KiB chunk completes whole packets");
+            hash.update(&all);
+            hash.update([0xEE]);
+            if let Some(join) = join {
+                hash.update(join);
+            }
+        }
+        assert_eq!(
+            hex(&hash.finalize()),
+            PINNED,
+            "the Link stream bytes changed"
+        );
+    }
+}
+
+#[cfg(test)]
+mod perf_tests {
+    use super::fixtures::{frame_payload, Legacy};
+    use super::*;
+    use std::time::Instant;
+
+    /// 4 s at 60 fps: long enough for a stable per-frame number.
+    const FRAMES: usize = 240;
+    /// 1440p60 H.264 around 25 Mbit/s.
+    const FRAME_BYTES: usize = 52_000;
+
+    fn ms_per_frame(elapsed: Duration, frames: usize) -> f64 {
+        elapsed.as_secs_f64() * 1000.0 / frames as f64
+    }
+
+    /// A receiver for load tests: a loopback socket (for `shutdown`) and a thread that drains its
+    /// queues the way a writer does, so the benchmarks measure a keeping-up receiver.
+    fn dummy_clients(n: usize) -> (Clients, Vec<JoinHandle<()>>) {
+        let mut cs = Vec::new();
+        let mut threads = Vec::new();
+        for _ in 0..n {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut peer, _) = listener.accept().unwrap();
+            threads.push(thread::spawn(move || {
+                let mut buf = [0u8; 16 * 1024];
+                while peer.read(&mut buf).is_ok_and(|n| n > 0) {}
+            }));
+            let (ctrl, ctrl_rx) = crossbeam_channel::unbounded::<Arc<Vec<u8>>>();
+            drop(ctrl_rx);
+            let (wake, woken) = crossbeam_channel::bounded::<()>(1);
+            let queued = Arc::new(AtomicU64::new(0));
+            let video: Arc<Mutex<std::collections::VecDeque<Arc<Vec<u8>>>>> = Arc::default();
+            let stream_q = Arc::new(Mutex::new(ClassQueue::default()));
+            let audio_q = Arc::new(Mutex::new(ClassQueue::default()));
+            let progress = Arc::new(AtomicU64::new(clock_us()));
+            {
+                let (queued, video, stream_q, audio_q) = (
+                    queued.clone(),
+                    video.clone(),
+                    stream_q.clone(),
+                    audio_q.clone(),
+                );
+                threads.push(thread::spawn(move || {
+                    while woken.recv().is_ok() {
+                        while let Some(body) = next_ordered(&stream_q, &audio_q, &video, &queued) {
+                            drop(body);
+                        }
+                    }
+                }));
+            }
+            cs.push(Client {
+                _ctrl: ctrl,
+                stream_q,
+                audio_q,
+                queued,
+                video,
+                wake,
+                progress,
+                needs_key: false,
+                stream_wait: false,
+                stream,
+            });
+        }
+        (Arc::new(Mutex::new(cs)), threads)
+    }
+
+    /// Where a frame's CPU goes on the Link sender: TS mux (render thread), the sender's scan and
+    /// packet copies (before/after), and per-receiver fan-out.
+    #[test]
+    #[ignore = "perf measurement; run with --ignored --nocapture"]
+    fn sender_cost_per_frame_at_1440p60() {
+        use ferrous_output::es_mux::{EsKind, EsMux};
+        let frames: Vec<Vec<u8>> = (0..FRAMES)
+            .map(|i| frame_payload(if i % 120 == 0 { 180_000 } else { FRAME_BYTES }, i as u32))
+            .collect();
+
+        // TS mux, as the in-process encoder runs it on the render thread.
+        let mut mux = EsMux::new(EsKind::H264, 60, (2560, 1440));
+        let t = Instant::now();
+        let mut chunks = Vec::with_capacity(FRAMES);
+        for (i, f) in frames.iter().enumerate() {
+            let mut out = Vec::with_capacity(f.len() + f.len() / 184 * 8 + 1024);
+            mux.next(f, i % 120 == 0, &mut out);
+            chunks.push(out);
+        }
+        let mux_ms = ms_per_frame(t.elapsed(), FRAMES);
+
+        // Before: scan into per-packet arrays, assemble, then copy again to add the kind byte.
+        let t = Instant::now();
+        let mut legacy = Legacy::default();
+        for (i, chunk) in chunks.iter().enumerate() {
+            for piece in chunk.chunks(64 * 1024) {
+                if let Some((all, join)) = legacy.feed(piece, i as u64, i as u64) {
+                    std::hint::black_box(&all);
+                    std::hint::black_box(join.as_ref());
+                }
+            }
+        }
+        let before_ms = ms_per_frame(t.elapsed(), FRAMES);
+
+        // After: scan in place, copy each packet once into the framed message.
+        let t = Instant::now();
+        let mut pump = StreamPump::default();
+        for (i, chunk) in chunks.iter().enumerate() {
+            for piece in chunk.chunks(64 * 1024) {
+                if let Some((all, join)) = pump.feed(piece, i as u64, || i as u64) {
+                    std::hint::black_box(&all);
+                    std::hint::black_box(join.as_ref());
+                }
+            }
+        }
+        let after_ms = ms_per_frame(t.elapsed(), FRAMES);
+
+        // A plain copy of the same bytes, as the floor for "packet copies".
+        let t = Instant::now();
+        for chunk in &chunks {
+            for piece in chunk.chunks(64 * 1024) {
+                let mut v = Vec::with_capacity(piece.len());
+                v.extend_from_slice(piece);
+                std::hint::black_box(&v);
+            }
+        }
+        let copy_ms = ms_per_frame(t.elapsed(), FRAMES);
+
+        // Fan-out: the same shared message handed to every receiver's queue.
+        let mut pump = StreamPump::default();
+        let shared: Vec<(Arc<Vec<u8>>, Option<Arc<Vec<u8>>>)> = chunks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, chunk)| pump.feed(chunk, i as u64, || i as u64))
+            .map(|(all, join)| (Arc::new(all), join.map(Arc::new)))
+            .collect();
+        let stats = SenderStats::default();
+        let mut fan = Vec::new();
+        for n in [1usize, 3, 5] {
+            let (clients, threads) = dummy_clients(n);
+            let t = Instant::now();
+            for _ in 0..3 {
+                for (all, join) in &shared {
+                    broadcast_stream_shared(&clients, &stats, all.clone(), join.clone());
+                }
+            }
+            fan.push((n, ms_per_frame(t.elapsed(), FRAMES * 3)));
+            drop(clients);
+            for t in threads {
+                let _ = t.join();
+            }
+        }
+
+        // JPEG: the encoder is the sender's dominant cost; fan-out is the same picture shared.
+        let nv12: Vec<u8> = {
+            let (w, h) = (2560usize, 1440usize);
+            let mut v = vec![128u8; w * h * 3 / 2];
+            for y in 0..h {
+                for x in 0..w {
+                    v[y * w + x] = (((x / 8 + y / 8) * 3 + ((x ^ y) & 7)) % 256) as u8;
+                }
+            }
+            v
+        };
+        let jpeg_frames = 30usize;
+        let mut enc = codec::JpegEncoder::with_chroma(false).expect("JPEG encoder");
+        let t = Instant::now();
+        let mut jpeg_bytes = 0usize;
+        for i in 0..jpeg_frames {
+            let body = enc
+                .encode_jfif_nv12_link(2560, 1440, &nv12, 80, i as u64)
+                .expect("JPEG encode");
+            jpeg_bytes += body.len();
+        }
+        let jpeg_enc_ms = ms_per_frame(t.elapsed(), jpeg_frames);
+        let jpeg_bytes = jpeg_bytes / jpeg_frames;
+
+        let jpeg = Arc::new(frame_payload(jpeg_bytes, 7));
+        let mut jpeg_fan = Vec::new();
+        for n in [1usize, 3, 5] {
+            let (clients, threads) = dummy_clients(n);
+            let t = Instant::now();
+            for _ in 0..3 {
+                for _ in 0..FRAMES {
+                    broadcast_video_shared(&clients, &stats, jpeg.clone(), Video::Independent);
+                }
+            }
+            jpeg_fan.push((n, ms_per_frame(t.elapsed(), FRAMES * 3)));
+            drop(clients);
+            for t in threads {
+                let _ = t.join();
+            }
+        }
+
+        let saved = before_ms - after_ms;
+        println!(
+            "\nLink sender, 1440p60 ({} frames, {FRAME_BYTES} B/frame):",
+            FRAMES
+        );
+        println!("  TS mux (EsMux, render thread)      {mux_ms:8.4} ms/frame");
+        println!("  scan + copies, before              {before_ms:8.4} ms/frame");
+        println!("  scan + copies, after               {after_ms:8.4} ms/frame");
+        println!("  (one plain copy of the bytes       {copy_ms:8.4} ms/frame)");
+        println!("  fan-out                            {fan:?} ms/frame");
+        println!(
+            "  JPEG encode (2560x1440 q80)        {jpeg_enc_ms:8.4} ms/frame ({jpeg_bytes} B)"
+        );
+        println!("  JPEG fan-out                       {jpeg_fan:?} ms/frame");
+        println!(
+            "  saving                             {saved:8.4} ms/frame = {:.2} ms/s at 60 fps ({:.3}% of a core)",
+            saved * 60.0,
+            saved * 60.0 / 10.0
+        );
+    }
 }
 
 #[cfg(test)]
