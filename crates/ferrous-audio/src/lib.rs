@@ -521,11 +521,9 @@ fn mix_loop(
             // samples even while the channel is muted or unmuting would replay stale audio.
             ch.delay.lock().process(&mut scratch, delay);
             let muted = ch.muted();
-            if !muted {
-                // Muted channels are scaled to zero below, so running a VST3 or RNNoise on their
-                // samples only burns CPU (RNNoise alone is a few percent of a core per mic).
-                ch.filters.lock().process(&mut scratch);
-            }
+            // Keep the filter chain running while muted: stateful filters (limiters, look-ahead,
+            // RNNoise) would otherwise freeze and resume with stale state, which can be audible.
+            ch.filters.lock().process(&mut scratch);
             let gain = if muted { 0.0 } else { ch.volume() * ch.duck() };
             let mut pk = 0f32;
             for s in scratch.iter_mut() {

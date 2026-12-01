@@ -494,7 +494,8 @@ impl FerrousApp {
             goxlr,
             goxlr_checked: std::time::Instant::now(),
             goxlr_misses,
-            sysmon_active: false,
+            // The engine starts the monitor active; the first UI frame pauses it when no dock needs it.
+            sysmon_active: true,
             pad_editor: None,
             pads_holding: HashSet::new(),
         };
@@ -2590,6 +2591,8 @@ impl FerrousApp {
                         self.settings = s;
                         self.layout = crate::layout::Layout::load_migrated(&mut self.settings.ui);
                         self.active.profile = name;
+                        // The dedup cache belongs to the profile we just left.
+                        self.saved_settings = None;
                     }
                     Err(e) => {
                         self.toast(format!("Can't switch profile now: {e}"), true);
@@ -4969,6 +4972,8 @@ impl FerrousApp {
         let vertical_was_off = self.settings.video.vertical.is_none();
         let old = std::mem::replace(&mut self.settings, new);
         crate::layout::keep_layout(&old.ui, &mut self.settings.ui);
+        // Settings came from outside the editor: write them even if they match the last save.
+        self.saved_settings = None;
 
         if vertical_was_off && self.settings.video.vertical.is_some() {
             self.layout.open(crate::layout::Dock::Vertical);
