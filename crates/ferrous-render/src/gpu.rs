@@ -269,6 +269,9 @@ struct AttachedEncoder {
     tag: Option<u64>,
     enc: ferrous_nvenc::encoder::GpuEncoder,
     slots: Vec<wgpu::Texture>,
+    /// The recipe the live session runs, kept in step by [`GpuCompositor::reconfigure_encoder`]
+    /// so a later structural change can be told apart from a rate-control one.
+    config: ferrous_nvenc::Config,
 }
 
 // SAFETY: an encoder is owned by one thread at a time: the render thread while it is attached, then
@@ -470,7 +473,7 @@ impl GpuCompositor {
                     .device
                     .as_hal::<wgpu::hal::api::Dx12>()
                     .ok_or_else(|| anyhow::anyhow!("not a D3D12 device"))?;
-                ferrous_nvenc::encoder::GpuEncoder::new(hal.raw_device(), config, sink)?
+                ferrous_nvenc::encoder::GpuEncoder::new(hal.raw_device(), config.clone(), sink)?
             };
             let size = wgpu::Extent3d {
                 width: self.width,
@@ -511,13 +514,67 @@ impl GpuCompositor {
                 })
                 .collect();
             let stats = enc.stats.clone();
-            self.encoders.push(AttachedEncoder { tag, enc, slots });
+            self.encoders.push(AttachedEncoder {
+                tag,
+                enc,
+                slots,
+                config,
+            });
             Ok(stats)
         }
         #[cfg(not(windows))]
         {
             let _ = (tag, config, sink);
             anyhow::bail!("in-process hardware encoding is only available on Windows")
+        }
+    }
+
+    /// Applies `config` to the attached encoder for `tag` (`None` for an output) in place.
+    ///
+    /// Forwarded to [`ferrous_nvenc::encoder::GpuEncoder::reconfigure`]: a bitrate, rate-control,
+    /// AQ, multipass or shallower look-ahead/B-frame change updates the live NVENC session (one
+    /// forced IDR, PTS continues), while a structural change answers
+    /// [`ferrous_nvenc::Reconfigured::NeedsReinit`] with the session untouched and the caller has to
+    /// start a new one.
+    ///
+    /// `None` when no encoder with that tag is attached (already stopped, or never started). Outputs
+    /// all carry the `None` tag, so call this for an output only when exactly one is attached: the
+    /// first one is reconfigured.
+    pub fn reconfigure_encoder(
+        &mut self,
+        tag: Option<u64>,
+        config: ferrous_nvenc::Config,
+    ) -> Option<anyhow::Result<ferrous_nvenc::Reconfigured>> {
+        #[cfg(windows)]
+        {
+            let a = self.encoders.iter_mut().find(|a| a.tag == tag)?;
+            let result = a.enc.reconfigure(config.clone());
+            if matches!(&result, Ok(ferrous_nvenc::Reconfigured::Reconfigured)) {
+                a.config = config;
+            }
+            Some(result)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (tag, config);
+            None
+        }
+    }
+
+    /// The encoder configs attached to outputs (`tag` `None`), for deciding whether a live change
+    /// is unambiguous and in place.
+    pub fn output_encoder_configs(&self) -> Vec<ferrous_nvenc::Config> {
+        #[cfg(windows)]
+        {
+            self.encoders
+                .iter()
+                .filter(|a| a.tag.is_none())
+                .map(|a| a.config.clone())
+                .collect()
+        }
+        #[cfg(not(windows))]
+        {
+            Vec::new()
         }
     }
 
@@ -4404,6 +4461,35 @@ mod tests {
         }
     }
 
+    fn tiny_encoder_config() -> ferrous_nvenc::Config {
+        use ferrous_nvenc::{Codec, Multipass, Rate, Tuning};
+        ferrous_nvenc::Config {
+            codec: Codec::H264,
+            input: (64, 64),
+            output: (64, 64),
+            fps: 30,
+            rate: Rate::Cbr(2000),
+            preset: 5,
+            keyframe_interval_frames: 60,
+            lookahead_depth: 0,
+            aq: true,
+            aq_strength: 8,
+            multipass: Multipass::Off,
+            bframes: 0,
+            b_ref: false,
+            tuning: Tuning::Hq,
+        }
+    }
+
+    /// Without an attached session (no NVENC here, or nothing started) a live reconfiguration is
+    /// simply not applied: no encoder is guessed at, and the output-config list stays empty.
+    #[test]
+    fn reconfigure_encoder_without_an_attached_session_is_none() {
+        let Some(mut g) = gpu(64, 64) else { return };
+        assert!(g.output_encoder_configs().is_empty());
+        assert!(g.reconfigure_encoder(None, tiny_encoder_config()).is_none());
+    }
+
     fn scene() -> Vec<VideoFrame> {
         let mut a = vec![0u8; 64 * 48 * 4];
         for (i, px) in a.as_chunks_mut::<4>().0.iter_mut().enumerate() {
@@ -4987,6 +5073,64 @@ mod tests {
         let c = g.convert_nv12_for((640, 360), false).expect("a third size");
         assert_eq!(c.size(), (640, 360));
         assert_eq!(g.nv12_conversion_count() - before, 3);
+    }
+
+    /// Two output sizes off one composition, neither of them the canvas, need no full BGRA
+    /// read-back: each geometry is a GPU conversion of the retained canvas, read back at its own
+    /// size. At 1440p they match the CPU converter at 52+ dB and 0.999 SSIM.
+    #[test]
+    fn multi_geometry_nv12_needs_no_bgra_readback() {
+        let (cw, ch) = (640, 360);
+        let Some(mut g) = gpu(cw, ch) else { return };
+        let frame = detailed(cw, ch);
+        let layers = [layer(&frame)];
+        g.set_want_bgra(false);
+        let out = g.compose_into(&layers, Vec::new(), false);
+        assert!(out.data.is_empty(), "a full BGRA read-back happened");
+        let before = g.nv12_conversion_count();
+        let a = g
+            .convert_nv12_for((320, 180), false)
+            .expect("the 320x180 geometry");
+        let b = g
+            .convert_nv12_for((160, 90), false)
+            .expect("the 160x90 geometry");
+        assert_eq!(a.size(), (320, 180));
+        assert_eq!(b.size(), (160, 90));
+        assert_eq!(
+            g.nv12_conversion_count() - before,
+            2,
+            "one conversion per geometry"
+        );
+        assert_eq!(a.bytes().len(), (320 * 180 * 3 / 2) as usize);
+        assert_eq!(b.bytes().len(), (160 * 90 * 3 / 2) as usize);
+        assert!(!a.is_direct() && !b.is_direct(), "neither is the canvas");
+    }
+
+    /// The same two-output case at 1440p against the CPU converter: the quality target is 52 dB and
+    /// 0.999 SSIM on both planes, for both output sizes.
+    #[test]
+    fn multi_geometry_nv12_quality_matches_the_cpu_converter() {
+        let (cw, ch) = (2560, 1440);
+        let Some(mut g) = gpu(cw, ch) else { return };
+        let frame = detailed(cw, ch);
+        let layers = [layer(&frame)];
+        // One composition whose BGRA is the CPU reference for both geometries.
+        let out = g.compose_into(&layers, Vec::new(), false);
+        for (ow, oh) in [(1920u32, 1080u32), (1280, 720)] {
+            let view = g.convert_nv12_for((ow, oh), false).expect("NV12 geometry");
+            let conv = Converter::new((cw, ch), (ow, oh), YuvLayout::Nv12);
+            let mut cpu = Vec::new();
+            conv.convert(&out.data, &mut cpu);
+            assert_scaled_matches_cpu(view.bytes(), &cpu, ow, oh, 52.0);
+            let y_len = (ow * oh) as usize;
+            let (g_y, g_uv) = view.bytes().split_at(y_len);
+            let (c_y, c_uv) = cpu.split_at(y_len);
+            let (w, h) = (ow as usize, (oh / 2) as usize);
+            assert!(
+                ssim(g_y, c_y, w, h) >= 0.999 && ssim(g_uv, c_uv, w, h) >= 0.999,
+                "{ow}x{oh}: SSIM below 0.999"
+            );
+        }
     }
 
     /// Odd requests round down like `set_nv12_size`, and the JFIF flag is part of the geometry: the

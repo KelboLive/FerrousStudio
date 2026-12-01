@@ -546,13 +546,14 @@ struct Outputs {
 /// A source's (size, last error) for the UI.
 type SourceInfo = ((u32, u32), Option<String>);
 
-/// Counters for the GPU NV12 output path (see [`Engine::nv12_stats`]).
+/// Counters for the GPU NV12 output path (see [`Engine::nv12_stats`]). A frame with more than one
+/// NV12 geometry (two outputs at different sizes) counts one conversion per geometry.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Nv12Stats {
-    /// Program frames whose GPU NV12 was converted to a size other than the canvas (a scaled
-    /// conversion for an output smaller than the canvas).
+    /// Program conversions made to a size other than the canvas (a scaled conversion for an output
+    /// smaller than the canvas).
     pub scaled_frames: u64,
-    /// Program frames whose GPU NV12 was converted at the canvas size.
+    /// Program conversions made at the canvas size.
     pub canvas_frames: u64,
     /// Program frames read back as full-canvas BGRA for a CPU consumer.
     pub bgra_readbacks: u64,
@@ -599,6 +600,8 @@ struct Shared {
     stop: AtomicBool,
     /// Outputs waiting for the render thread to start their GPU encoder (it owns the compositor).
     encoder_requests: Mutex<Vec<EncoderRequest>>,
+    /// Live encoder reconfigurations waiting for the render thread (it owns the encoder).
+    reconfigure_requests: Mutex<Vec<ReconfigureRequest>>,
     /// Live shared encoders, keyed by canvas and exact encoded recipe (see [`EncoderKey`]).
     encoder_hubs: Mutex<Vec<EncoderHubEntry>>,
     /// See [`Engine::nv12_stats`].
@@ -742,6 +745,15 @@ struct EncoderRequest {
     reply: Sender<Result<(), String>>,
 }
 
+/// A live encoder change for the render thread to apply in place (it owns the encoder).
+struct ReconfigureRequest {
+    vertical: bool,
+    /// The Ferrous Link, or `None` for an output.
+    tag: Option<u64>,
+    config: ferrous_render::ferrous_nvenc::Config,
+    reply: Sender<anyhow::Result<ferrous_render::ferrous_nvenc::Reconfigured>>,
+}
+
 /// Where the GPU encoder's packets go before and after the FFmpeg muxer is up.
 enum SinkState {
     /// Muxer not started yet: keep packets (the first is the keyframe everything depends on).
@@ -825,6 +837,87 @@ fn zero_copy_config(
         tuning: Tuning::Hq,
     };
     Some((config, format))
+}
+
+/// The output config for a recording of `settings` into `path`.
+fn record_output_config(settings: &Settings, ffmpeg: PathBuf, path: PathBuf) -> OutputConfig {
+    let s = settings;
+    OutputConfig {
+        ffmpeg,
+        target: Target::File {
+            path,
+            format: s.record.format,
+        },
+        video: match s.record.output_size {
+            Some((w, h)) => ferrous_core::VideoSettings {
+                output_width: w & !1,
+                output_height: h & !1,
+                ..s.video.clone()
+            },
+            None => s.video.clone(),
+        },
+        encoder: s.effective_record_encoder().clone(),
+        audio_codec: s.record.audio_codec,
+        audio_bitrate_kbps: s.record.audio_bitrate_kbps,
+        audio_tracks: ferrous_output::tracks_from_mask(s.record.audio_tracks),
+    }
+}
+
+/// The output config for the main live stream of `settings`.
+fn stream_output_config(settings: &Settings, ffmpeg: PathBuf) -> OutputConfig {
+    let s = settings;
+    OutputConfig {
+        ffmpeg,
+        target: Target::Stream {
+            url: ferrous_output::stream_url(&s.stream.server, &s.stream.key),
+        },
+        video: s.video.clone(),
+        encoder: s.stream.encoder.clone(),
+        audio_codec: ferrous_core::AudioCodec::Aac,
+        audio_bitrate_kbps: s.stream.audio_bitrate_kbps,
+        audio_tracks: vec![s.stream.audio_track],
+    }
+}
+
+/// The zero-copy NVENC config an output would start with under `settings`, if it uses the GPU path.
+fn settings_encoder_config(
+    settings: &Settings,
+    target: LiveTarget,
+) -> Option<ferrous_render::ferrous_nvenc::Config> {
+    let ffmpeg = ferrous_encode::ffmpeg::locate(&settings.ffmpeg_path);
+    let cfg = match target {
+        LiveTarget::Record => record_output_config(settings, ffmpeg, PathBuf::new()),
+        LiveTarget::Stream => stream_output_config(settings, ffmpeg),
+    };
+    zero_copy_config(&cfg).map(|(c, _)| c)
+}
+
+/// Which single live output a settings change applies to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LiveTarget {
+    Record,
+    Stream,
+}
+
+/// Whether only rate-control-level encoder settings changed for the single live `target`: `Some`
+/// with the old and new config when the live NVENC session can be reconfigured in place. `None`
+/// when the recipes are equal, either side isn't on the GPU path, or the change is structural (the
+/// caller has to start a new encoder).
+fn live_encoder_plan(
+    old: &Settings,
+    new: &Settings,
+    target: LiveTarget,
+) -> Option<(
+    ferrous_render::ferrous_nvenc::Config,
+    ferrous_render::ferrous_nvenc::Config,
+)> {
+    use ferrous_render::ferrous_nvenc::ReconfigurePlan;
+    let old_cfg = settings_encoder_config(old, target)?;
+    let new_cfg = settings_encoder_config(new, target)?;
+    if EncoderKey::new(&old_cfg) == EncoderKey::new(&new_cfg) {
+        return None;
+    }
+    (old_cfg.reconfigure_plan(&new_cfg) == ReconfigurePlan::InPlace).then_some((old_cfg, new_cfg))
 }
 
 /// Starts an output, encoding on the GPU inside Ferrous when it can (see [`zero_copy_config`]) and
@@ -1156,6 +1249,7 @@ impl Engine {
             source_view: Mutex::new(None),
             stop: AtomicBool::new(false),
             encoder_requests: Mutex::new(Vec::new()),
+            reconfigure_requests: Mutex::new(Vec::new()),
             encoder_hubs: Mutex::new(Vec::new()),
             nv12_stats: Nv12Counters::default(),
             events: tx,
@@ -1195,8 +1289,98 @@ impl Engine {
         &self.settings
     }
 
-    /// Applies new settings. Video/audio pipeline changes restart the render
-    /// thread and audio devices, so they're refused while outputs are live.
+    /// Applies `config` to the live GPU encoder for `tag` (`None` for an output) in place, through
+    /// the render thread that owns it. A rate-control change keeps the NVENC session (one forced
+    /// IDR); a structural one answers [`ferrous_render::ferrous_nvenc::Reconfigured::NeedsReinit`]
+    /// without touching it. Bounded: the caller waits at most a couple of seconds.
+    pub fn reconfigure_encoder(
+        &self,
+        tag: Option<u64>,
+        config: &ferrous_render::ferrous_nvenc::Config,
+    ) -> anyhow::Result<ferrous_render::ferrous_nvenc::Reconfigured> {
+        let (reply, answer) = crossbeam_channel::bounded(1);
+        self.shared
+            .reconfigure_requests
+            .lock()
+            .push(ReconfigureRequest {
+                vertical: false,
+                tag,
+                config: config.clone(),
+                reply,
+            });
+        match answer.recv_timeout(Duration::from_secs(2)) {
+            Ok(result) => result,
+            Err(_) => anyhow::bail!("the render thread didn't answer the encoder reconfiguration"),
+        }
+    }
+
+    /// When the live stream or recording is the only output and only its encoder's rate control
+    /// changed, applies the change in place and keeps the hub and its subscribers.
+    ///
+    /// A structural change (codec, size, preset, fps, GOP, a deeper look-ahead/B-frame pipeline)
+    /// cannot be applied live: the running session is left encoding its old recipe and the caller
+    /// has to stop and start the output, since replacing a live `GpuEncoder` behind a shared hub is
+    /// a separate teardown path (reported, not guessed at here).
+    fn apply_live_encoder_settings(&self, new: &Settings) {
+        use ferrous_render::ferrous_nvenc::Reconfigured;
+        let target = {
+            let o = self.shared.outputs.lock();
+            let live = usize::from(o.record.is_some()) + usize::from(o.stream.is_some());
+            if live != 1
+                || o.stream_retry.is_some()
+                || o.replay.is_some()
+                || o.replay_vertical.is_some()
+                || o.vcam.is_some()
+                || !o.extras.is_empty()
+            {
+                return;
+            }
+            match (&o.record, &o.stream) {
+                (Some(r), _) if r.encoded() => Some(LiveTarget::Record),
+                (_, Some(s)) if s.encoded() => Some(LiveTarget::Stream),
+                _ => None,
+            }
+        };
+        let Some(target) = target else { return };
+        let Some((old_cfg, new_cfg)) = live_encoder_plan(&self.settings, new, target) else {
+            // Either nothing the encoder sees changed, or it needs a new session. Say which when it
+            // is the latter, so a live preset/size change isn't silently ignored.
+            let structural = settings_encoder_config(&self.settings, target).is_some_and(|old| {
+                settings_encoder_config(new, target).is_some_and(|new| {
+                    old.reconfigure_plan(&new)
+                        == ferrous_render::ferrous_nvenc::ReconfigurePlan::NeedsReinit
+                })
+            });
+            if structural {
+                log::info!(
+                    "GPU encoder: the {target:?} change needs a new session; it applies on the next start"
+                );
+            }
+            return;
+        };
+        match self.reconfigure_encoder(None, &new_cfg) {
+            Ok(Reconfigured::Reconfigured) => {
+                // The hub now runs the new recipe: a later output asking for it must share this
+                // encoder instead of starting another one.
+                let old_key = EncoderKey::new(&old_cfg);
+                let new_key = EncoderKey::new(&new_cfg);
+                for e in self.shared.encoder_hubs.lock().iter_mut() {
+                    if !e.vertical && e.key == old_key {
+                        e.key = new_key.clone();
+                    }
+                }
+                log::info!(
+                    "GPU encoder: {target:?} reconfigured in place (one forced IDR, no reconnect)"
+                );
+            }
+            Ok(Reconfigured::NeedsReinit) => log::info!(
+                "GPU encoder: the {target:?} change needs a new session; it applies on the next start"
+            ),
+            Err(e) => log::warn!("GPU encoder: live {target:?} reconfigure failed: {e:#}"),
+        }
+    }
+
+    /// Applies new settings. Video/audio pipeline changes restart the render thread and audio devices, so they're refused while outputs are live.
     pub fn apply_settings(&mut self, settings: Settings) -> anyhow::Result<()> {
         let pipeline_changed = settings.video != self.settings.video
             || audio_devices_changed(&settings, &self.settings);
@@ -1237,6 +1421,11 @@ impl Engine {
         }
         if settings.links != self.settings.links || pipeline_changed {
             sync_links(&self.shared, &self.audio, &settings);
+        }
+        // Encoder-only changes to the live stream or recording apply without a reconnect when the
+        // NVENC session can take them in place.
+        if !pipeline_changed {
+            self.apply_live_encoder_settings(&settings);
         }
         self.settings = settings;
         Ok(())
@@ -1558,25 +1747,7 @@ impl Control {
             &s.record.filename_format,
             s.record.format,
         );
-        let cfg = OutputConfig {
-            ffmpeg: self.ffmpeg(),
-            target: Target::File {
-                path: path.clone(),
-                format: s.record.format,
-            },
-            video: match s.record.output_size {
-                Some((w, h)) => ferrous_core::VideoSettings {
-                    output_width: w & !1,
-                    output_height: h & !1,
-                    ..s.video.clone()
-                },
-                None => s.video.clone(),
-            },
-            encoder: s.effective_record_encoder().clone(),
-            audio_codec: s.record.audio_codec,
-            audio_bitrate_kbps: s.record.audio_bitrate_kbps,
-            audio_tracks: ferrous_output::tracks_from_mask(s.record.audio_tracks),
-        };
+        let cfg = record_output_config(s, self.ffmpeg(), path.clone());
         let out = start_output(&self.shared, &self.audio, cfg)?;
         let mut o = self.shared.outputs.lock();
         o.record = Some(out);
@@ -1718,17 +1889,7 @@ impl Control {
                 Err(anyhow::anyhow!(errors.join("; ")))
             };
         }
-        let cfg = OutputConfig {
-            ffmpeg: self.ffmpeg(),
-            target: Target::Stream {
-                url: ferrous_output::stream_url(&s.stream.server, &s.stream.key),
-            },
-            video: s.video.clone(),
-            encoder: s.stream.encoder.clone(),
-            audio_codec: ferrous_core::AudioCodec::Aac,
-            audio_bitrate_kbps: s.stream.audio_bitrate_kbps,
-            audio_tracks: vec![s.stream.audio_track],
-        };
+        let cfg = stream_output_config(s, self.ffmpeg());
         let out = start_output(&self.shared, &self.audio, cfg.clone())?;
         let mut o = self.shared.outputs.lock();
         o.stream = Some(out);
@@ -2209,19 +2370,88 @@ fn studio_preview_on(studio: Option<usize>, preview_due: bool) -> bool {
     studio.is_some() && preview_due
 }
 
-/// The size a compositor should convert NV12 to for the consumers that take it, from their encoder
-/// input sizes. All one size: that size (even when it differs from the canvas; the GPU scales the
-/// conversion, so a 1440p canvas feeds a 1080p output without a BGRA read-back). Consumers that
-/// disagree: the canvas size, and only if one of them wants it; the others fall back to BGRA and the
-/// CPU converter scales them, as before. `None` when nothing takes NV12.
-fn nv12_target(sizes: &[(u32, u32)], canvas: (u32, u32)) -> Option<(u32, u32)> {
-    let first = *sizes.first()?;
-    let target = if sizes.iter().all(|s| *s == first) {
-        first
-    } else {
-        canvas
+/// One NV12 geometry a compositor must make this frame: the even-rounded output size and whether it
+/// is JPEG's YCbCr (BT.601 full range) instead of video's (BT.709 limited). The two differ in the
+/// bytes, so the same size in both is two geometries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Nv12Request {
+    size: (u32, u32),
+    jfif: bool,
+}
+
+impl Nv12Request {
+    fn video(size: (u32, u32)) -> Self {
+        Self {
+            size: even_size(size),
+            jfif: false,
+        }
+    }
+
+    fn jfif(size: (u32, u32)) -> Self {
+        Self {
+            size: even_size(size),
+            jfif: true,
+        }
+    }
+}
+
+/// 4:2:0 needs even sides; the GPU conversion rounds down the same way.
+fn even_size(size: (u32, u32)) -> (u32, u32) {
+    ((size.0 & !1).max(2), (size.1 & !1).max(2))
+}
+
+/// The distinct geometries in first-use order. Each gets one GPU conversion per frame, shared by
+/// every consumer that asks for it ([`GpuCompositor::convert_nv12_for`]).
+fn distinct_nv12(requests: impl IntoIterator<Item = Nv12Request>) -> Vec<Nv12Request> {
+    let mut out: Vec<Nv12Request> = Vec::new();
+    for r in requests {
+        if !out.contains(&r) {
+            out.push(r);
+        }
+    }
+    out
+}
+
+/// The program picture carrying the shared NV12 bytes for `request`, when this frame made them.
+/// Without a request or a view the frame is handed over as composed: that is the single-geometry
+/// path (whose frame already carries its NV12) or a consumer that truly needs BGRA.
+fn frame_with_nv12(
+    frame: &VideoFrame,
+    request: Option<Nv12Request>,
+    views: &[(Nv12Request, ferrous_render::Nv12View)],
+) -> VideoFrame {
+    let Some(req) = request else {
+        return frame.clone();
     };
-    sizes.contains(&target).then_some(target)
+    let Some((_, view)) = views.iter().find(|(r, _)| *r == req) else {
+        return frame.clone();
+    };
+    let mut out = frame.clone();
+    out.nv12 = Some(view.data().clone());
+    out.nv12_jfif = req.jfif;
+    out
+}
+
+/// The NV12 a Program Link gets from the program picture: video NV12 at the canvas for a Hardware
+/// Link fed the canvas (not an external stream input), or JPEG's YCbCr at the canvas for a 4:2:0
+/// JPEG Link. Every other Link keeps its own conversion from BGRA (its size differs, it needs full
+/// chroma, or it is lossless).
+fn program_link_nv12(
+    cfg: &ferrous_core::LinkOutputSettings,
+    external_input: bool,
+    canvas: (u32, u32),
+) -> Option<Nv12Request> {
+    let canvas_size =
+        cfg.width == 0 || cfg.height == 0 || ((cfg.width & !1), (cfg.height & !1)) == canvas;
+    match cfg.codec {
+        ferrous_core::LinkCodec::Hardware { .. } if !external_input && canvas_size => {
+            Some(Nv12Request::video(canvas))
+        }
+        ferrous_core::LinkCodec::Jpeg {
+            full_chroma: false, ..
+        } if canvas_size => Some(Nv12Request::jfif(canvas)),
+        _ => None,
+    }
 }
 
 /// Which preview a frame is for.
@@ -2523,6 +2753,25 @@ fn render_loop(
             };
             let _ = r.reply.send(res);
         }
+        // Live encoder changes: applied in place, before this frame's picture reaches the encoder.
+        let reconfigures = std::mem::take(&mut *shared.reconfigure_requests.lock());
+        for r in reconfigures {
+            let target = if r.vertical {
+                vertical.as_mut().map(|(_, vr)| vr)
+            } else {
+                Some(&mut compositor)
+            };
+            let res = match target {
+                Some(t) => match t.reconfigure_encoder(r.tag, r.config) {
+                    Some(res) => res,
+                    None => Err(anyhow::anyhow!(
+                        "no GPU encoder is attached for this output any more"
+                    )),
+                },
+                None => Err(anyhow::anyhow!("the vertical canvas is off")),
+            };
+            let _ = r.reply.send(res);
+        }
         // An encoder that stopped (its output or Link went away) must leave even on a frame where
         // nothing is being encoded any more; before, it was only pruned while an output was active.
         compositor.encoders_prune();
@@ -2718,70 +2967,94 @@ fn render_loop(
         // Studio mode only breaks the program's pipelined read-back when its preview is made this
         // frame; on the frames in between the program keeps reading back a frame late.
         let studio_on = studio_preview_on(studio_idx, preview_due);
-        let program_pipelined = pipelined_readback
+        let mut program_pipelined = pipelined_readback
             && transition.is_none()
             && !studio_on
             && !shared.links.lock().iter().any(|l| {
                 l.sender.has_clients()
                     && matches!(l.cfg.target, ferrous_core::LinkSourceTarget::Scene { .. })
             });
-        // The NV12 size the program compositor converts to this frame (see `nv12_target`), and
-        // whether the picture is read back as BGRA; the counters after composing use both.
+        // The NV12 geometries this frame must make, and whether the picture is also read back as
+        // BGRA; the counters after composing use both. A frame with more than one geometry composes
+        // synchronously so the NV12 of the picture just submitted can be paired with the frame that
+        // carries it (the pipelined read-back returns the previous frame's BGRA).
+        let mut program_nv12: Vec<Nv12Request> = Vec::new();
+        let mut program_nv12_views: Vec<(Nv12Request, ferrous_render::Nv12View)> = Vec::new();
+        let mut program_multi_nv12 = false;
         let mut program_nv12_size: Option<(u32, u32)> = None;
         let mut program_bgra = false;
         if on_gpu {
             // What the program picture has to come back as, this frame:
             // - video NV12 (BT.709) for outputs that take the GPU's NV12, and Hardware links fed
-            //   frames at canvas size, at the one size every such consumer wants (a scaled GPU
-            //   conversion when that is the output size, e.g. 1440p -> 1080p);
-            // - JPEG's YCbCr for JPEG links at canvas size, when nothing needs video NV12 (the GPU
-            //   converts once, as OBS does for obs-teleport; with both wanted, the JPEG link uses BGRA);
+            //   frames at canvas size: each consumer at its own size (a scaled GPU conversion when
+            //   that is the output size, e.g. 1440p -> 1080p), shared per geometry;
+            // - JPEG's YCbCr for JPEG links at canvas size (as OBS does for obs-teleport); this is a
+            //   second geometry even at the same size, because the bytes differ;
             // - BGRA (4 bytes a pixel, the GPU path's biggest per-frame cost) only when something on
-            //   the CPU looks at the picture itself (a CPU encoder, or the virtual camera on a frame
-            //   it takes a picture), or when NV12 consumers disagree on the size: then the odd ones
-            //   get the canvas read back and the CPU converter scales it, as before.
+            //   the CPU looks at the picture itself (a CPU encoder, the virtual camera on a frame it
+            //   takes a picture), or for a Link that cannot take the canvas as it is (its size
+            //   differs, it needs full chroma, or it is lossless).
             let canvas = (video.base_width, video.base_height);
             let canvas_size = |l: &ActiveLink| {
                 l.cfg.width == 0
                     || l.cfg.height == 0
                     || ((l.cfg.width & !1), (l.cfg.height & !1)) == canvas
             };
-            let (links_nv12, jpeg_yuv_links, links_bgra) = {
+            let (link_requests, links_bgra) = {
                 let ls = shared.links.lock();
+                let mut requests = Vec::new();
+                let mut bgra = false;
                 // A Link nobody is connected to encodes nothing, so it needs no read-back either.
-                let program = |l: &&ActiveLink| {
+                for l in ls.iter().filter(|l| {
                     matches!(l.cfg.target, ferrous_core::LinkSourceTarget::Program)
                         && l.sender.has_clients()
-                };
-                let hw_frames = |l: &&ActiveLink| {
-                    matches!(l.cfg.codec, ferrous_core::LinkCodec::Hardware { .. })
-                        && l.sender.stream_input().is_none()
-                };
-                let jpeg_420 = |l: &&ActiveLink| {
-                    matches!(
-                        l.cfg.codec,
-                        ferrous_core::LinkCodec::Jpeg {
-                            full_chroma: false,
-                            ..
+                }) {
+                    match l.cfg.codec {
+                        // An externally fed Hardware Link gets its stream elsewhere; it asks for no
+                        // picture from this canvas at all (the historical behaviour).
+                        ferrous_core::LinkCodec::Hardware { .. }
+                            if l.sender.stream_input().is_some() => {}
+                        ferrous_core::LinkCodec::Hardware { .. } if canvas_size(l) => {
+                            requests.push(Nv12Request::video(canvas));
                         }
-                    ) && canvas_size(l)
-                };
-                (
-                    ls.iter()
-                        .filter(program)
-                        .any(|l| hw_frames(&l) && canvas_size(l)),
-                    ls.iter().filter(program).any(|l| jpeg_420(&l)),
-                    ls.iter().filter(program).any(|l| {
-                        !(matches!(l.cfg.codec, ferrous_core::LinkCodec::Hardware { .. })
-                            && (l.sender.stream_input().is_some() || canvas_size(l)))
-                            && !jpeg_420(&l)
-                    }) || ls
-                        .iter()
-                        .filter(program)
-                        .any(|l| hw_frames(&l) && !canvas_size(l)),
-                )
+                        ferrous_core::LinkCodec::Hardware { .. } => bgra = true,
+                        ferrous_core::LinkCodec::Jpeg {
+                            full_chroma: false, ..
+                        } if canvas_size(l) => {
+                            requests.push(Nv12Request::jfif(canvas));
+                        }
+                        _ => bgra = true,
+                    }
+                }
+                (requests, bgra)
             };
-            let (nv12_size, outputs_bgra) = {
+            let output_requests: Vec<Nv12Request> = {
+                let o = shared.outputs.lock();
+                o.record
+                    .iter()
+                    .chain(o.stream.iter())
+                    .chain(o.replay.iter().map(|(x, _)| x))
+                    .chain(
+                        o.extras
+                            .iter()
+                            .filter(|e| !e.vertical)
+                            .filter_map(|e| e.output.as_ref()),
+                    )
+                    .filter(|x| x.takes_nv12())
+                    .map(|x| Nv12Request::video(x.nv12_size()))
+                    .collect()
+            };
+            program_nv12 = distinct_nv12(link_requests.into_iter().chain(output_requests));
+            program_multi_nv12 = program_nv12.len() > 1;
+            if program_multi_nv12 {
+                // One synchronous composition, then one conversion per geometry from the retained
+                // canvas before any auxiliary composition can draw over it.
+                program_pipelined = false;
+            }
+            // The virtual camera is handed whole frames at 30 fps, so its BGRA read-back (the GPU
+            // path's biggest per-frame cost) is only needed around its send deadline; other frames
+            // reuse the last picture.
+            let outputs_bgra = {
                 let o = shared.outputs.lock();
                 let all: Vec<&Output> = o
                     .record
@@ -2795,9 +3068,6 @@ fn render_loop(
                             .filter_map(|e| e.output.as_ref()),
                     )
                     .collect();
-                // The virtual camera is handed whole frames at 30 fps, so its BGRA read-back (the
-                // GPU path's biggest per-frame cost) is only needed around its send deadline;
-                // other frames reuse the last picture.
                 let vcam_bgra = o.vcam.as_ref().is_some_and(|v| {
                     vcam_wants_bgra(
                         v.last_sent.elapsed(),
@@ -2807,41 +3077,36 @@ fn render_loop(
                         last_program_bgra,
                     )
                 });
-                let mut sizes: Vec<(u32, u32)> = all
-                    .iter()
-                    .filter(|x| x.takes_nv12())
-                    .map(|x| x.nv12_size())
-                    .collect();
-                // A Hardware link at canvas size takes the NV12 too.
-                if links_nv12 {
-                    sizes.push(canvas);
-                }
-                let target = nv12_target(&sizes, canvas);
-                // A consumer that wants NV12 but not at the size the compositor will make it at
-                // needs the BGRA read-back: the CPU converter scales that one for it.
-                let bgra = vcam_bgra
-                    || all.iter().any(|x| {
-                        x.needs_bgra() || (x.takes_nv12() && Some(x.nv12_size()) != target)
-                    });
-                (target, bgra)
+                // Every NV12 consumer now gets its own geometry, so only a consumer that truly needs
+                // pixels on the CPU adds the full BGRA read-back.
+                vcam_bgra || all.iter().any(|x| x.needs_bgra())
             };
-            program_nv12_size = nv12_size;
-            let video_nv12 = program_nv12_size.is_some();
-            let jfif = jpeg_yuv_links && !video_nv12;
-            compositor.set_nv12(video_nv12 || jfif);
-            compositor.set_nv12_jfif(jfif);
-            compositor.set_nv12_size(program_nv12_size);
+            program_nv12_size = program_nv12.first().map(|r| r.size);
+            match program_nv12.as_slice() {
+                [] => {
+                    compositor.set_nv12(false);
+                    compositor.set_nv12_jfif(false);
+                    compositor.set_nv12_size(None);
+                }
+                [one] => {
+                    compositor.set_nv12(true);
+                    compositor.set_nv12_jfif(one.jfif);
+                    compositor.set_nv12_size(Some(one.size));
+                }
+                _ => {
+                    compositor.set_nv12(false);
+                    compositor.set_nv12_jfif(false);
+                    compositor.set_nv12_size(None);
+                }
+            }
             // With pipelined read-back the frame returned now was drawn last time, so a preview due
             // next frame counts too.
             let preview_soon =
-                canvas_preview_soon(preview_due, next_preview_due, pipelined_readback, pcfg.main);
-            let jpeg_needs_bgra = jpeg_yuv_links && !jfif;
+                canvas_preview_soon(preview_due, next_preview_due, program_pipelined, pcfg.main);
             // The preview is drawn at its own size on the GPU and read back on its own (a quarter of
             // the bytes or less, no CPU downscale), so it doesn't need the full picture.
             compositor.set_preview_width(preview_soon.then_some(pcfg.width));
-            let links_bgra = links_bgra || (links_nv12 && program_nv12_size != Some(canvas));
-            program_bgra =
-                outputs_bgra || links_bgra || jpeg_needs_bgra || transition.is_some() || studio_on;
+            program_bgra = outputs_bgra || links_bgra || transition.is_some() || studio_on;
             compositor.set_bgra(program_bgra);
             last_program_bgra = program_bgra;
         }
@@ -2901,6 +3166,11 @@ fn render_loop(
                 src_nv12: None,
             }
         } else {
+            // The multi-geometry path converts from the canvas just submitted, so the memo must not
+            // stand in for it (that would be an older picture).
+            if program_multi_nv12 {
+                compositor.force_next_draw();
+            }
             compose_nested(
                 &scenes.scenes[program],
                 Some(&scenes),
@@ -2911,6 +3181,16 @@ fn render_loop(
             )
             .0
         };
+        // One conversion per NV12 geometry from the picture just composed, shared by its consumers.
+        // This is before any auxiliary/preview composition draws over the canvas, and the frame is
+        // current (the multi path composes synchronously), so its timestamp is this frame's.
+        if on_gpu && program_multi_nv12 && !in_transition {
+            for req in &program_nv12 {
+                if let Some(view) = compositor.convert_nv12_for(req.size, req.jfif) {
+                    program_nv12_views.push((*req, view));
+                }
+            }
+        }
         compositor.set_encode_pts(None);
         // Everything composed after the program picture (studio preview, multiview, scenes for links)
         // is read back as plain BGRA.
@@ -3042,6 +3322,17 @@ fn render_loop(
         // output size (scaled), at the canvas size, or a full BGRA read-back for the CPU.
         {
             let counters = &shared.nv12_stats;
+            // Each geometry this frame made counts as one conversion: a scaled one, or the direct
+            // canvas conversion.
+            for (req, _) in &program_nv12_views {
+                if req.size == (canvas.width, canvas.height) {
+                    counters.canvas_frames.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    counters.scaled_frames.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            // The single-geometry path hands the NV12 back with the frame instead (see
+            // `set_nv12_size`); count that conversion the same way.
             if canvas.nv12.as_ref().is_some_and(|n| !n.is_empty()) {
                 if program_nv12_size == Some((canvas.width, canvas.height)) {
                     counters.canvas_frames.fetch_add(1, Ordering::Relaxed);
@@ -3077,7 +3368,7 @@ fn render_loop(
         // Vertical canvas: same program scene, its own layout.
         // Like the program picture: the full vertical picture is read back only when an output (or a
         // transition) needs it, and its preview is drawn at preview size on the GPU.
-        let (v_outputs, v_nv12_size, v_bgra) = {
+        let (v_outputs, v_nv12, v_bgra, v_multi) = {
             let o = shared.outputs.lock();
             let consumers: Vec<&Output> = o
                 .replay_vertical
@@ -3090,32 +3381,30 @@ fn render_loop(
                         .filter_map(|e| e.output.as_ref()),
                 )
                 .collect();
-            let canvas = vertical.as_ref().map(|(size, _)| *size).unwrap_or_default();
-            let sizes: Vec<(u32, u32)> = consumers
-                .iter()
-                .filter(|x| x.takes_nv12())
-                .map(|x| x.nv12_size())
-                .collect();
-            let target = nv12_target(&sizes, canvas);
-            let bgra = consumers
-                .iter()
-                .any(|x| x.needs_bgra() || (x.takes_nv12() && Some(x.nv12_size()) != target));
+            let nv12 = distinct_nv12(
+                consumers
+                    .iter()
+                    .filter(|x| x.takes_nv12())
+                    .map(|x| Nv12Request::video(x.nv12_size())),
+            );
+            let bgra = consumers.iter().any(|x| x.needs_bgra());
+            let multi = nv12.len() > 1;
             (
                 o.replay_vertical.is_some()
                     || o.extras.iter().any(|e| e.vertical && e.output.is_some()),
-                target,
+                nv12,
                 bgra,
+                multi,
             )
         };
+        let mut v_nv12_views: Vec<(Nv12Request, ferrous_render::Nv12View)> = Vec::new();
+        // A frame with more than one vertical NV12 geometry composes synchronously, like the program
+        // picture, so each conversion belongs to the frame that is handed out.
+        let v_pipelined = pipelined_readback && transition.is_none() && !v_multi;
         let v_preview_due = vertical_preview_due(preview_due, &pcfg);
         let v_preview_soon = on_gpu
             && transition.is_none()
-            && canvas_preview_soon(
-                preview_due,
-                next_preview_due,
-                pipelined_readback,
-                pcfg.vertical,
-            );
+            && canvas_preview_soon(preview_due, next_preview_due, v_pipelined, pcfg.vertical);
         let mut v_gpu_preview = None;
         let mut v_window_preview = None;
         // Composited when a vertical output or transition uses it, or its preview is due. The preview's
@@ -3124,14 +3413,28 @@ fn render_loop(
         let vcanvas = vertical.as_mut().filter(|_| v_needed).map(|(size, vr)| {
             // Like the program picture: read the vertical canvas back a frame late instead of waiting for the
             // GPU on every changed frame (a transition needs both pictures current, so it waits).
-            vr.set_pipelined(pipelined_readback && transition.is_none());
+            vr.set_pipelined(v_pipelined);
             if on_gpu {
-                // NV12 for FFmpeg outputs that take the GPU's conversion (the vertical renderer used to
-                // never be asked, so those outputs got no picture at all), at their size when they
-                // agree (a scaled GPU conversion); BGRA only for CPU consumers and odd sizes.
-                vr.set_nv12(v_nv12_size.is_some());
-                vr.set_nv12_size(v_nv12_size);
-                vr.set_nv12_jfif(false);
+                // NV12 for FFmpeg outputs that take the GPU's conversion, each at its own size (a
+                // scaled GPU conversion); a frame with two geometries composes synchronously and
+                // converts after composing (see below). BGRA only for CPU consumers.
+                match v_nv12.as_slice() {
+                    [] => {
+                        vr.set_nv12(false);
+                        vr.set_nv12_size(None);
+                        vr.set_nv12_jfif(false);
+                    }
+                    [one] => {
+                        vr.set_nv12(true);
+                        vr.set_nv12_size(Some(one.size));
+                        vr.set_nv12_jfif(one.jfif);
+                    }
+                    _ => {
+                        vr.set_nv12(false);
+                        vr.set_nv12_size(None);
+                        vr.set_nv12_jfif(false);
+                    }
+                }
                 vr.set_bgra(v_bgra || transition.is_some());
                 vr.set_preview_width(v_preview_soon.then_some(pcfg.vertical_width));
             }
@@ -3141,6 +3444,10 @@ fn render_loop(
             if v_encoding && transition.is_none() {
                 vr.set_encode_pts(Some(frame_no));
             }
+            // The multi-geometry path converts from the canvas just submitted: draw it for real.
+            if v_multi && transition.is_none() {
+                vr.force_next_draw();
+            }
             let to = compose_vertical(
                 &scenes.scenes[program],
                 &scenes,
@@ -3149,6 +3456,13 @@ fn render_loop(
                 *size,
                 (video.base_width, video.base_height),
             );
+            if v_multi && transition.is_none() {
+                for req in &v_nv12 {
+                    if let Some(view) = vr.convert_nv12_for(req.size, req.jfif) {
+                        v_nv12_views.push((*req, view));
+                    }
+                }
+            }
             vr.set_encode_pts(None);
             if on_gpu {
                 vr.set_preview_width(None);
@@ -3256,17 +3570,29 @@ fn render_loop(
             for e in &o.extras {
                 if let Some(out) = &e.output {
                     match (&vcanvas, e.vertical) {
-                        (Some(v), true) => out.push_frame(v),
-                        (_, false) => out.push_frame(&canvas),
+                        (Some(v), true) => {
+                            let req = out
+                                .takes_nv12()
+                                .then(|| Nv12Request::video(out.nv12_size()));
+                            out.push_frame(&frame_with_nv12(v, req, &v_nv12_views));
+                        }
+                        (_, false) => {
+                            let req = out
+                                .takes_nv12()
+                                .then(|| Nv12Request::video(out.nv12_size()));
+                            out.push_frame(&frame_with_nv12(&canvas, req, &program_nv12_views));
+                        }
                         _ => {}
                     }
                 }
             }
             if let (Some((r, _)), Some(v)) = (&o.replay_vertical, &vcanvas) {
-                r.push_frame(v);
+                let req = r.takes_nv12().then(|| Nv12Request::video(r.nv12_size()));
+                r.push_frame(&frame_with_nv12(v, req, &v_nv12_views));
             }
             if let Some(r) = &o.record {
-                r.push_frame(&canvas);
+                let req = r.takes_nv12().then(|| Nv12Request::video(r.nv12_size()));
+                r.push_frame(&frame_with_nv12(&canvas, req, &program_nv12_views));
             }
             if let Some(v) = &mut o.vcam {
                 if v.last_sent.elapsed() >= vcam_interval {
@@ -3287,10 +3613,12 @@ fn render_loop(
                 vcam_last = None;
             }
             if let Some(s) = &o.stream {
-                s.push_frame(&canvas);
+                let req = s.takes_nv12().then(|| Nv12Request::video(s.nv12_size()));
+                s.push_frame(&frame_with_nv12(&canvas, req, &program_nv12_views));
             }
             if let Some((r, _)) = &o.replay {
-                r.push_frame(&canvas);
+                let req = r.takes_nv12().then(|| Nv12Request::video(r.nv12_size()));
+                r.push_frame(&frame_with_nv12(&canvas, req, &program_nv12_views));
             }
         }
 
@@ -3302,10 +3630,21 @@ fn render_loop(
         // change (which replaces the whole Link list) must not wait for one. A Link removed in
         // between drops its clone; the send on the Arc is harmless.
         {
-            let due = take_due_link_pushes(&mut shared.links.lock(), Instant::now());
-            for LinkPush { sender, target } in due {
+            let due = take_due_link_pushes(
+                &mut shared.links.lock(),
+                Instant::now(),
+                (video.base_width, video.base_height),
+            );
+            for LinkPush {
+                sender,
+                target,
+                nv12,
+            } in due
+            {
                 match target {
-                    ferrous_core::LinkSourceTarget::Program => sender.push_frame(&canvas),
+                    ferrous_core::LinkSourceTarget::Program => {
+                        sender.push_frame(&frame_with_nv12(&canvas, nv12, &program_nv12_views));
+                    }
                     ferrous_core::LinkSourceTarget::Scene { name } => {
                         if let Some(sc) = scenes.scenes.iter().find(|s| s.name == name) {
                             let f = compose_nested(
@@ -3687,6 +4026,9 @@ impl Drop for ActiveLink {
 struct LinkPush {
     sender: Arc<ferrous_link::LinkSender>,
     target: ferrous_core::LinkSourceTarget,
+    /// The NV12 the program picture must carry for this Link when the target is the program (see
+    /// [`program_link_nv12`]); `None` for a Link that converts from BGRA itself.
+    nv12: Option<Nv12Request>,
 }
 
 /// Whether a watched Link is due for a frame now. The 2 ms slack keeps a Link at the canvas rate
@@ -3697,16 +4039,24 @@ fn link_push_due(has_clients: bool, last_push: Instant, interval: Duration, now:
 
 /// Marks the due Links as pushed and returns what each needs. The caller holds the Link lock; the
 /// composition and send happen after it is dropped.
-fn take_due_link_pushes(links: &mut [ActiveLink], now: Instant) -> Vec<LinkPush> {
+fn take_due_link_pushes(
+    links: &mut [ActiveLink],
+    now: Instant,
+    canvas: (u32, u32),
+) -> Vec<LinkPush> {
     let mut due = Vec::new();
     for l in links {
         if !link_push_due(l.sender.has_clients(), l.last_push, l.interval, now) {
             continue;
         }
         l.last_push = now;
+        let nv12 = matches!(l.cfg.target, ferrous_core::LinkSourceTarget::Program)
+            .then(|| program_link_nv12(&l.cfg, l.sender.stream_input().is_some(), canvas))
+            .flatten();
         due.push(LinkPush {
             sender: l.sender.clone(),
             target: l.cfg.target.clone(),
+            nv12,
         });
     }
     due
@@ -5334,37 +5684,89 @@ mod preview_and_vertical_tests {
         }
     }
 
-    /// The NV12 size a compositor converts to: one shared size (scaled when it is not the canvas),
-    /// the canvas when consumers disagree (only the canvas-size ones then take it), none when
-    /// nothing wants NV12.
+    /// Each NV12 consumer gets its own geometry: sizes are distinct keys, the JFIF flag is part of
+    /// the key, odd sizes round like the GPU, and Links only ask for canvas-sized NV12 (video or
+    /// JFIF) and otherwise keep their own BGRA conversion.
     #[test]
-    fn nv12_target_is_the_one_size_every_nv12_consumer_wants() {
+    fn nv12_geometries_are_distinct_per_size_and_jfif() {
         let canvas = (2560, 1440);
-        assert_eq!(nv12_target(&[], canvas), None, "nothing wants NV12");
+        assert!(distinct_nv12([]).is_empty(), "nothing wants NV12");
+        let same = distinct_nv12([Nv12Request::video((1920, 1080)); 2]);
         assert_eq!(
-            nv12_target(&[(1920, 1080)], canvas),
-            Some((1920, 1080)),
-            "a 1080p output scales the GPU conversion"
+            same,
+            vec![Nv12Request::video((1920, 1080))],
+            "two 1080p outputs share one geometry"
+        );
+        let two = distinct_nv12([
+            Nv12Request::video((1920, 1080)),
+            Nv12Request::video((1280, 720)),
+        ]);
+        assert_eq!(
+            two,
+            vec![
+                Nv12Request::video((1920, 1080)),
+                Nv12Request::video((1280, 720))
+            ],
+            "1080p and 720p are each their own conversion"
+        );
+        // The same size in JPEG's YCbCr is a second geometry: the bytes differ.
+        assert_eq!(
+            distinct_nv12([
+                Nv12Request::video(canvas),
+                Nv12Request::jfif(canvas),
+                Nv12Request::video(canvas),
+            ]),
+            vec![Nv12Request::video(canvas), Nv12Request::jfif(canvas)]
+        );
+        // 4:2:0 rounds down like `convert_nv12_for`.
+        assert_eq!(Nv12Request::video((321, 181)).size, (320, 180));
+        assert_eq!(Nv12Request::video((0, 0)).size, (2, 2));
+
+        let hw = ferrous_core::LinkOutputSettings {
+            codec: ferrous_core::LinkCodec::Hardware {
+                encoder: "h264_nvenc".into(),
+                bitrate_kbps: 6000,
+                preset: 5,
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            program_link_nv12(&hw, false, canvas),
+            Some(Nv12Request::video(canvas)),
+            "a canvas Hardware Link takes the GPU's video NV12"
         );
         assert_eq!(
-            nv12_target(&[(1920, 1080), (1920, 1080)], canvas),
-            Some((1920, 1080)),
-            "two consumers agreeing still get the scaled size"
-        );
-        assert_eq!(
-            nv12_target(&[canvas], canvas),
-            Some(canvas),
-            "same size: the direct conversion, as before"
-        );
-        assert_eq!(
-            nv12_target(&[(1920, 1080), canvas], canvas),
-            Some(canvas),
-            "disagreeing: the canvas, and the 1080p output falls back to BGRA"
-        );
-        assert_eq!(
-            nv12_target(&[(1920, 1080), (1280, 720)], canvas),
+            program_link_nv12(&hw, true, canvas),
             None,
-            "disagreeing without a canvas consumer: nobody takes NV12"
+            "an externally fed Hardware Link needs no picture from the canvas"
+        );
+        let scaled = ferrous_core::LinkOutputSettings {
+            width: 1280,
+            height: 720,
+            ..hw
+        };
+        assert_eq!(
+            program_link_nv12(&scaled, false, canvas),
+            None,
+            "a scaled Link converts from BGRA itself"
+        );
+        let jpeg = ferrous_core::LinkOutputSettings::default();
+        assert_eq!(
+            program_link_nv12(&jpeg, false, canvas),
+            Some(Nv12Request::jfif(canvas)),
+            "a 4:2:0 JPEG Link takes the GPU's JFIF YCbCr"
+        );
+        let full = ferrous_core::LinkOutputSettings {
+            codec: ferrous_core::LinkCodec::Jpeg {
+                quality: 92,
+                full_chroma: true,
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            program_link_nv12(&full, false, canvas),
+            None,
+            "full chroma needs its own conversion"
         );
     }
 
@@ -5797,6 +6199,53 @@ mod zero_copy_tests {
         capped.lookahead_depth = 27;
         assert_eq!(EncoderKey::new(&deep), EncoderKey::new(&capped));
         assert_ne!(EncoderKey::new(&deep), EncoderKey::new(&base));
+    }
+
+    /// A live rate-control change reconfigures the running NVENC session; a structural one must
+    /// start a new encoder instead. The same decision the engine makes from `apply_settings`.
+    #[test]
+    fn a_live_rate_control_change_is_in_place_but_a_preset_change_is_structural() {
+        use ferrous_render::ferrous_nvenc::{Rate, ReconfigurePlan};
+        let mut old = Settings::default();
+        old.video.zero_copy_encoding = true;
+        old.video.renderer = ferrous_core::RendererMode::Auto;
+        old.stream.encoder.encoder = "h264_nvenc".into();
+        old.stream.encoder.preset = "p5".into();
+
+        let mut bitrate = old.clone();
+        bitrate.stream.encoder.bitrate_kbps += 2000;
+        let (before, after) =
+            live_encoder_plan(&old, &bitrate, LiveTarget::Stream).expect("an in-place change");
+        assert_eq!(before.rate, Rate::Cbr(6000));
+        assert_eq!(after.rate, Rate::Cbr(8000));
+
+        let mut preset = old.clone();
+        preset.stream.encoder.preset = "p6".into();
+        assert!(
+            live_encoder_plan(&old, &preset, LiveTarget::Stream).is_none(),
+            "a preset change was accepted as a live reconfigure"
+        );
+        assert_eq!(
+            settings_encoder_config(&old, LiveTarget::Stream)
+                .unwrap()
+                .reconfigure_plan(&settings_encoder_config(&preset, LiveTarget::Stream).unwrap()),
+            ReconfigurePlan::NeedsReinit
+        );
+
+        // No change at all, or a CPU/FFmpeg output, is not a reconfigure either.
+        assert!(live_encoder_plan(&old, &old, LiveTarget::Stream).is_none());
+        let mut cpu = old.clone();
+        cpu.video.renderer = ferrous_core::RendererMode::Cpu;
+        assert!(live_encoder_plan(&old, &cpu, LiveTarget::Stream).is_none());
+
+        // A recording resolution change is structural even though only rate control differs.
+        let mut rec = old.clone();
+        rec.record.encoder.encoder = "h264_nvenc".into();
+        rec.record.encoder.preset = "p5".into();
+        rec.record.output_size = None;
+        let mut smaller = rec.clone();
+        smaller.record.output_size = Some((1280, 720));
+        assert!(live_encoder_plan(&rec, &smaller, LiveTarget::Record).is_none());
     }
 
     #[test]

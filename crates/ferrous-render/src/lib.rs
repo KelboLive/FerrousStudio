@@ -16,7 +16,7 @@ use rayon::prelude::*;
 
 pub use ferrous_core::frame::FramePool;
 pub use ferrous_nvenc;
-pub use gpu::{share_window_device, GpuCompositor};
+pub use gpu::{share_window_device, GpuCompositor, Nv12View};
 pub use wgpu;
 
 pub struct Composed {
@@ -495,6 +495,29 @@ impl Renderer {
         r
     }
 
+    /// Applies `config` to the attached GPU encoder for `tag` (`None` for an output) in place (see
+    /// [`GpuCompositor::reconfigure_encoder`]). `None` on the CPU path or when no such encoder is
+    /// attached.
+    pub fn reconfigure_encoder(
+        &mut self,
+        tag: Option<u64>,
+        config: ferrous_nvenc::Config,
+    ) -> Option<anyhow::Result<ferrous_nvenc::Reconfigured>> {
+        match &mut self.backend {
+            Backend::Gpu(g) => g.reconfigure_encoder(tag, config),
+            Backend::Cpu(_) => None,
+        }
+    }
+
+    /// The configs of the GPU encoders attached to outputs (see
+    /// [`GpuCompositor::output_encoder_configs`]).
+    pub fn output_encoder_configs(&self) -> Vec<ferrous_nvenc::Config> {
+        match &self.backend {
+            Backend::Gpu(g) => g.output_encoder_configs(),
+            Backend::Cpu(_) => Vec::new(),
+        }
+    }
+
     /// Once per output frame, after the program picture (see [`GpuCompositor::encoders_tick`]).
     pub fn encoders_tick(&mut self, pts: u64) {
         if let Backend::Gpu(g) = &mut self.backend {
@@ -582,6 +605,23 @@ impl Renderer {
                 Some((w, h)) => g.set_nv12_size(w, h),
                 None => g.clear_nv12_size(),
             }
+        }
+    }
+
+    /// GPU path: the NV12 picture of the composition just submitted at `size` (a scaled conversion
+    /// when it is not the canvas), shared by every consumer of that geometry this frame (see
+    /// [`GpuCompositor::convert_nv12_for`]). `None` on the CPU path, before anything was composed,
+    /// or for an impossible size.
+    ///
+    /// It belongs to the canvas as it is now. With the pipelined read-back that is one frame newer
+    /// than the BGRA the last composition returned, so call it right after composing the program
+    /// picture (before any auxiliary composition draws over the canvas) and pair it with that
+    /// picture's timestamp. Callers that need both pictures of one frame should compose without
+    /// [`Renderer::set_pipelined`] for that frame.
+    pub fn convert_nv12_for(&mut self, size: (u32, u32), jfif: bool) -> Option<Nv12View> {
+        match &mut self.backend {
+            Backend::Gpu(g) => g.convert_nv12_for(size, jfif),
+            Backend::Cpu(_) => None,
         }
     }
 

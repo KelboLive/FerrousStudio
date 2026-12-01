@@ -1523,3 +1523,109 @@ fn scaled_gpu_nv12_records_1440p_canvas_to_1080p() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Two NV12 outputs in one frame, each at its own size (720p recording + 1080p replay buffer off a
+/// 1440p canvas): the program picture is converted once per geometry, with no full BGRA read-back,
+/// and the recording still comes out at its own size.
+#[test]
+fn two_gpu_nv12_outputs_get_their_own_size_in_one_frame() {
+    if !have_ffmpeg() {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    }
+    if !have_encoder("h264_mf") {
+        eprintln!("no NV12-capable software-accessible encoder (h264_mf); skipping");
+        return;
+    }
+    std::env::set_var("FERROUS_FORCE_GPU", "1");
+    let root = std::env::temp_dir().join("ferrous-e2e-multi-nv12");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let source = static_pattern_bmp(&root);
+
+    let mut settings = Settings::default();
+    settings.video = VideoSettings {
+        base_width: 2560,
+        base_height: 1440,
+        output_width: 1920,
+        output_height: 1080,
+        fps: 30,
+        renderer: RendererMode::Auto,
+        vertical: None,
+        conversion: ConversionMode::Ferrous,
+        ..VideoSettings::default()
+    };
+    settings.audio.desktop_enabled = false;
+    settings.audio.mic_enabled = false;
+    settings.record.folder = root.join("rec");
+    settings.record.encoder.encoder = "h264_mf".into();
+    settings.record.encoder.preset = String::new();
+    // The recording asks for 720p while the replay buffer keeps the canvas's 1080p: two geometries.
+    settings.record.output_size = Some((1280, 720));
+    let mut scenes = SceneCollection::default();
+    scenes.current_scene_mut().items.clear();
+    let id = scenes.add_item(
+        "Still",
+        SourceConfig::Image {
+            path: source.to_path_buf(),
+        },
+    );
+    let engine = Engine::start(settings, scenes);
+    engine.set_preview_config(ferrous_engine::PreviewConfig {
+        enabled: false,
+        ..Default::default()
+    });
+    wait_for("the still image", || engine.source_info(id));
+    std::thread::sleep(Duration::from_millis(500));
+
+    engine.reset_nv12_stats();
+    let recording = engine.start_recording().expect("start recording");
+    engine.start_replay().expect("start replay");
+    let frames = wait_for("recording frames", || {
+        let f = engine.status().recording.frames_written;
+        (f >= 10).then_some(f)
+    });
+    let stats = engine.nv12_stats();
+    let st = engine.status();
+    println!(
+        "multi-NV12: {frames} recording frames, {:.1} render ms, nv12 {stats:?}",
+        st.render_ms
+    );
+    engine.stop_replay();
+    engine.stop_recording();
+    let mut saved = false;
+    for _ in 0..150 {
+        for ev in engine.drain_events() {
+            match ev {
+                ferrous_engine::EngineEvent::Info(m) if m.contains("saved") => saved = true,
+                ferrous_engine::EngineEvent::Error(e) => panic!("{e}"),
+                _ => {}
+            }
+        }
+        if saved {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(saved, "recording never finalised");
+
+    // Both geometries were converted: two scaled conversions per program frame (720p and 1080p).
+    assert!(
+        stats.scaled_frames >= frames + frames / 2,
+        "only one NV12 geometry ran: {stats:?} for {frames} frames"
+    );
+    assert_eq!(
+        stats.canvas_frames, 0,
+        "neither output is the canvas size: {stats:?}"
+    );
+    assert_eq!(
+        stats.bgra_readbacks, 0,
+        "a full BGRA read-back happened with only NV12 consumers: {stats:?}"
+    );
+    let info = probe(&recording);
+    assert!(
+        info.contains("width=1280") && info.contains("height=720"),
+        "recording is not its own geometry: {info}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
