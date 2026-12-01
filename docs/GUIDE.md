@@ -95,6 +95,15 @@ sound.
 - **Settings → Recording → Audio tracks** chooses which tracks a recording contains. Each source's
   gear menu chooses which of those tracks it feeds, so game, voice and music can be separate.
 
+### Soundboard and GoXLR
+
+- Open the **Soundboard** dock (View → Docks). Pads can use your own files, play OneShot, Loop or Hold,
+  have their own volume/colour and global hotkey, and can duck the microphone while they play.
+  Ferrous Studio adds a few synthesized starter sounds the first time the dock opens.
+- A **GoXLR / GoXLR Mini** is detected by its Windows device names. **Settings → Audio → Set up my
+  GoXLR** adds System/Game/Chat/Music/Sample and the Chat Mic as permanent mixer channels; unplugging
+  it greys them out instead of losing their settings.
+
 ## 6. Recording
 
 **Settings → Recording** is the main page:
@@ -137,6 +146,13 @@ layout, alongside the main canvas.
 - Stream or record it alongside the main canvas; the vertical replay option saves a ready-to-post
   clip.
 - The TikTok preset in **Settings → Stream** prompts for the session key when you go live.
+
+### TikTok LIVE dock
+
+Open the **TikTok LIVE** dock from View → Docks. It signs in to Streamlabs, creates the room for
+this session (title, category, mature flag), hands its server and key to Start Streaming, and ends
+the room when the stream stops. The **TikTok LIVE Chat** dock shows chat, gifts, follows and the live
+numbers. The stream key is per session, so let the dock fill it rather than pasting an old one.
 
 ## 9. Ferrous Link: two PCs
 
