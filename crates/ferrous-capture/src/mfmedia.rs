@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context};
 use ferrous_core::VideoFrame;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use windows::core::{Interface, GUID, HSTRING};
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
@@ -29,6 +29,8 @@ pub struct MfMediaSource {
     latest: Arc<Mutex<Option<VideoFrame>>>,
     alive: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+    /// Wakes the playback thread when `stop` is set (it waits on this once a file has ended).
+    wake: Arc<(Mutex<()>, Condvar)>,
     thread: Option<JoinHandle<()>>,
     bgra: Option<(Arc<Vec<u8>>, VideoFrame)>,
 }
@@ -45,9 +47,11 @@ impl MfMediaSource {
         let latest: Arc<Mutex<Option<VideoFrame>>> = Arc::default();
         let alive = Arc::new(AtomicBool::new(true));
         let stop = Arc::new(AtomicBool::new(false));
+        let wake: Arc<(Mutex<()>, Condvar)> = Arc::default();
         let (ready_tx, ready_rx) = crossbeam_channel::bounded::<anyhow::Result<()>>(1);
         let thread = {
-            let (latest, alive, stop) = (latest.clone(), alive.clone(), stop.clone());
+            let (latest, alive, stop, wake) =
+                (latest.clone(), alive.clone(), stop.clone(), wake.clone());
             let input = input.to_string();
             thread::Builder::new().name("media".into()).spawn(move || {
                 let _mf = match crate::mfcam::MfSession::start() {
@@ -67,7 +71,7 @@ impl MfMediaSource {
                     }
                 };
                 let _ = ready_tx.send(Ok(()));
-                if let Err(e) = player.run(looping, &latest, audio.as_ref(), &stop) {
+                if let Err(e) = player.run(looping, &latest, audio.as_ref(), &stop, &wake) {
                     log::warn!("media '{input}': playback stopped: {e:#}");
                     alive.store(false, Ordering::Relaxed);
                 }
@@ -88,6 +92,7 @@ impl MfMediaSource {
             latest,
             alive,
             stop,
+            wake,
             thread: Some(thread),
             bgra: None,
         })
@@ -121,7 +126,12 @@ impl Source for MfMediaSource {
 
 impl Drop for MfMediaSource {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        // Under the wake lock: a playback thread waiting on it either sees the stop or is notified.
+        {
+            let _held = self.wake.0.lock();
+            self.stop.store(true, Ordering::Relaxed);
+            self.wake.1.notify_all();
+        }
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -280,6 +290,7 @@ impl Player {
         latest: &Mutex<Option<VideoFrame>>,
         audio: Option<&AudioSink>,
         stop: &AtomicBool,
+        wake: &(Mutex<()>, Condvar),
     ) -> anyhow::Result<()> {
         let started = Instant::now();
         // Frames the canvas can't use are decoded and dropped rather than published at the file's rate.
@@ -333,10 +344,9 @@ impl Player {
                 }
                 if video_done && audio_done {
                     if !looping {
-                        // Finished: keep the last picture on screen.
-                        while !stop.load(Ordering::Relaxed) {
-                            thread::sleep(Duration::from_millis(50));
-                        }
+                        // Finished: keep the last picture on screen, and sleep until the source is dropped
+                        // (woken at once, not every 50 ms for the rest of the program's run).
+                        wait_for_stop(stop, wake);
                         return Ok(());
                     }
                     unsafe {
@@ -532,6 +542,16 @@ impl Player {
         }
         let _ = buffer.Unlock();
         Ok(ok.then_some(out))
+    }
+}
+
+/// Waits until `stop` is set, without polling. `Drop` sets it and notifies `wake` while holding the lock,
+/// so a thread already waiting is woken and one about to wait sees the flag.
+fn wait_for_stop(stop: &AtomicBool, wake: &(Mutex<()>, Condvar)) {
+    let mut guard = wake.0.lock();
+    while !stop.load(Ordering::Relaxed) {
+        // The timeout only guards against a missed notification.
+        let _ = wake.1.wait_for(&mut guard, Duration::from_secs(1));
     }
 }
 

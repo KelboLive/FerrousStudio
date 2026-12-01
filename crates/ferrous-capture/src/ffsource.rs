@@ -4,7 +4,7 @@
 //! FFmpeg writes BGRA frames to stdout and, when the input has audio,
 //! 48 kHz stereo f32 to a loopback TCP socket we listen on.
 
-use std::io::{BufReader, Read};
+use std::io::{BufRead, BufReader, Read};
 use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Child, Stdio};
@@ -286,18 +286,23 @@ impl FfmpegSource {
         let log_thread = {
             let errors = errors.clone();
             thread::spawn(move || {
+                // One call per line instead of one per byte: FFmpeg's progress output is a lot of bytes.
                 let mut r = BufReader::new(stderr);
                 let mut line = Vec::new();
                 let mut in_output = false;
                 let mut sent = false;
-                let mut byte = [0u8; 1];
-                while let Ok(1) = r.read(&mut byte) {
-                    if byte[0] != b'\n' && byte[0] != b'\r' {
-                        line.push(byte[0]);
+                loop {
+                    line.clear();
+                    match r.read_until(b'\n', &mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                    let l = String::from_utf8_lossy(&line)
+                        .trim_end_matches(&['\r', '\n'][..])
+                        .to_string();
+                    if l.is_empty() {
                         continue;
                     }
-                    let l = String::from_utf8_lossy(&line).to_string();
-                    line.clear();
                     if l.starts_with("Output #0") {
                         in_output = true;
                     }
