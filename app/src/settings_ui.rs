@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use eframe::egui::{self, ComboBox, DragValue, RichText};
@@ -19,13 +20,19 @@ pub enum ProbeState {
 
 pub type SharedProbe = Arc<Mutex<ProbeState>>;
 
+/// Set by the Advanced tab's Re-scan button. The next probe ignores the cached
+/// result (the cache is otherwise keyed on FFmpeg and the GPU); startup and an
+/// FFmpeg path change leave it clear and get the cache hit.
+static FORCE_REPROBE: AtomicBool = AtomicBool::new(false);
+
 /// Runs the encoder probe on a background thread.
 pub fn start_probe(ffmpeg_setting: &str, ctx: egui::Context) -> SharedProbe {
     let state = Arc::new(Mutex::new(ProbeState::Running));
     let path = ferrous_encode::ffmpeg::locate(ffmpeg_setting);
+    let force = FORCE_REPROBE.swap(false, Ordering::Relaxed);
     let out = state.clone();
     std::thread::spawn(move || {
-        let result = match ferrous_encode::probe(&path) {
+        let result = match ferrous_encode::probe::probe_cached(&path, force) {
             Ok(r) => ProbeState::Done(Arc::new(r)),
             Err(e) => ProbeState::Failed(format!(
                 "FFmpeg not found or not runnable ({}): {e}",
@@ -1429,6 +1436,8 @@ impl SettingsWindow {
         ui.horizontal(|ui| {
             crate::widgets::section_title(ui, "Encoders on this PC");
             if ui.small_button("Re-scan").clicked() {
+                // The user asked explicitly: skip the cached probe even if its key still matches.
+                FORCE_REPROBE.store(true, Ordering::Relaxed);
                 reprobe = true;
             }
         });
