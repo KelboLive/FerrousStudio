@@ -7,7 +7,7 @@ const fn rgb(v: u32) -> Color32 {
 }
 
 /// Background texture drawn behind the panels.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Detail {
     None,
     Stars,
@@ -488,6 +488,117 @@ pub fn apply(ctx: &egui::Context) {
     });
 }
 
+// ------------------------------------------------------------ Petals dots
+//
+// The Petals backdrop is a dot every 18 px across the whole content rect. That
+// is thousands of circles per frame; instead the dots are baked once into a
+// tiny repeating tile texture (the pattern is periodic), and a single image
+// quad covers the backdrop. The cache lives in egui's per-context memory and
+// is rebuilt only when the theme, content size, scale or dot colour changes.
+
+/// The spacing between Petals dots, in points.
+const PETAL_DOT_SPACING: f32 = 18.0;
+
+fn petal_dot_color() -> Color32 {
+    Color32::from_rgba_unmultiplied(255, 190, 220, 22)
+}
+
+/// Everything the Petals dot layer depends on. Two equal keys may reuse the
+/// same texture; any difference means the cached image is stale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PetalDotKey {
+    theme: usize,
+    detail: Detail,
+    size: [u32; 2],
+    /// Pixels per point, in hundredths, so tiny DPI jitter doesn't rebuild.
+    scale: u32,
+    color: [u8; 4],
+}
+
+fn petal_dot_key(theme: usize, area: egui::Rect, scale: f32, color: Color32) -> PetalDotKey {
+    PetalDotKey {
+        theme,
+        detail: Detail::Petals,
+        size: [
+            area.width().max(0.0).round() as u32,
+            area.height().max(0.0).round() as u32,
+        ],
+        scale: (scale * 100.0).round().max(1.0) as u32,
+        color: color.to_array(),
+    }
+}
+
+/// Raises the coverage of a soft dot of `radius` centred at the origin, given
+/// the distance to its centre. The 0.5-point fringe matches egui's own
+/// anti-aliased circles closely enough to be invisible at this alpha.
+fn dot_coverage(distance: f32, radius: f32) -> f32 {
+    (radius + 0.5 - distance).clamp(0.0, 1.0)
+}
+
+/// One 18-point tile of the dot grid: a dot centred on each corner, so the
+/// image can repeat seamlessly in both directions.
+fn petal_dot_tile(scale: f32, color: Color32) -> egui::ColorImage {
+    let scale = scale.max(0.5);
+    let n = (PETAL_DOT_SPACING * scale).round().max(2.0) as usize;
+    let radius = scale;
+    let [r, g, b, a] = color.to_array();
+    let mut rgba = vec![0u8; n * n * 4];
+    let f = n as f32;
+    for y in 0..n {
+        for x in 0..n {
+            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+            // Distance to the nearest corner dot; the lattice wraps around,
+            // so the four corners are really the same dot.
+            let (dx, dy) = (fx.min(f - fx), fy.min(f - fy));
+            let cover = dot_coverage((dx * dx + dy * dy).sqrt(), radius);
+            if cover > 0.0 {
+                let i = (y * n + x) * 4;
+                rgba[i] = r;
+                rgba[i + 1] = g;
+                rgba[i + 2] = b;
+                rgba[i + 3] = (f32::from(a) * cover).round() as u8;
+            }
+        }
+    }
+    egui::ColorImage::from_rgba_unmultiplied([n, n], &rgba)
+}
+
+#[derive(Clone)]
+struct PetalDotCache {
+    key: PetalDotKey,
+    texture: egui::TextureHandle,
+}
+
+/// The dot tile, rebuilt only when `key` changes.
+fn petal_dot_texture(
+    ctx: &egui::Context,
+    key: PetalDotKey,
+    scale: f32,
+    color: Color32,
+) -> egui::TextureHandle {
+    let id = egui::Id::new("ferrous-petal-dots");
+    if let Some(cache) = ctx.data(|d| d.get_temp::<PetalDotCache>(id)) {
+        if cache.key == key {
+            return cache.texture;
+        }
+    }
+    let texture = ctx.load_texture(
+        "ferrous-petal-dots",
+        petal_dot_tile(scale, color),
+        egui::TextureOptions::LINEAR_REPEAT,
+    );
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            id,
+            PetalDotCache {
+                key,
+                texture: texture.clone(),
+            },
+        )
+    });
+    texture
+}
+
 /// Paints the theme's backdrop (glows, stars, grid…) behind everything.
 /// Call first each frame; a no-op for flat themes.
 pub fn paint_backdrop(ctx: &egui::Context) {
@@ -637,16 +748,22 @@ pub fn paint_backdrop(ctx: &egui::Context) {
                     paint.add(egui::Shape::convex_polygon(petal, col, Stroke::NONE));
                 }
             }
-            let c = Color32::from_rgba_unmultiplied(255, 190, 220, 22);
-            let mut y = area.top();
-            while y < area.bottom() {
-                let mut x = area.left();
-                while x < area.right() {
-                    paint.circle_filled(egui::pos2(x, y), 1.0, c);
-                    x += 18.0;
-                }
-                y += 18.0;
-            }
+            let color = petal_dot_color();
+            let scale = ctx.pixels_per_point();
+            let key = petal_dot_key(CURRENT.load(Ordering::Relaxed), area, scale, color);
+            let texture = petal_dot_texture(ctx, key, scale, color);
+            // One tile per 18 points; the texture repeats across the content
+            // rect in a single image draw.
+            let tiles = egui::vec2(
+                area.width() / PETAL_DOT_SPACING,
+                area.height() / PETAL_DOT_SPACING,
+            );
+            paint.image(
+                texture.id(),
+                area,
+                egui::Rect::from_min_size(egui::Pos2::ZERO, tiles),
+                Color32::WHITE,
+            );
         }
     }
 }
@@ -824,4 +941,69 @@ pub fn animated() -> bool {
 /// Animation is currently running (on, and the window is in use).
 pub fn is_moving() -> bool {
     motion() > 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn area(w: f32, h: f32) -> egui::Rect {
+        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h))
+    }
+
+    #[test]
+    fn petal_dot_key_tracks_every_dependency() {
+        let c = petal_dot_color();
+        let base = petal_dot_key(0, area(800.0, 600.0), 1.0, c);
+        assert_eq!(base, petal_dot_key(0, area(800.0, 600.0), 1.0, c));
+        assert_eq!(base.detail, Detail::Petals);
+        assert_ne!(base, petal_dot_key(1, area(800.0, 600.0), 1.0, c), "theme");
+        assert_ne!(base, petal_dot_key(0, area(801.0, 600.0), 1.0, c), "width");
+        assert_ne!(base, petal_dot_key(0, area(800.0, 601.0), 1.0, c), "height");
+        assert_ne!(base, petal_dot_key(0, area(800.0, 600.0), 1.25, c), "scale");
+        assert_ne!(
+            base,
+            petal_dot_key(0, area(800.0, 600.0), 1.0, Color32::WHITE),
+            "colour"
+        );
+    }
+
+    #[test]
+    fn petal_dot_tile_is_a_soft_round_dot() {
+        let scale = 2.0;
+        let color = petal_dot_color();
+        let img = petal_dot_tile(scale, color);
+        let n = (PETAL_DOT_SPACING * scale) as usize;
+        assert_eq!(img.size, [n, n]);
+        // The centre of the tile is empty: the nearest dots are on the corners.
+        assert_eq!(img.pixels[n / 2 * n + n / 2].a(), 0);
+        // The corner dot is split across the four corners, so the tile's total
+        // alpha is one dot's worth (area × alpha).
+        let total: u32 = img.pixels.iter().map(|p| u32::from(p.a())).sum();
+        let expected = std::f32::consts::PI * scale * scale * f32::from(color.a());
+        assert!(
+            (total as f32 - expected).abs() < expected * 0.1,
+            "coverage {total} vs {expected}"
+        );
+        // No pixel is stronger than the requested dot.
+        assert!(img.pixels.iter().all(|p| p.a() <= color.a()));
+    }
+
+    #[test]
+    fn petal_dot_texture_is_reused_until_the_key_changes() {
+        let ctx = egui::Context::default();
+        let c = petal_dot_color();
+        let key = petal_dot_key(0, area(800.0, 600.0), 1.0, c);
+        let first = petal_dot_texture(&ctx, key, 1.0, c);
+        let again = petal_dot_texture(&ctx, key, 1.0, c);
+        assert_eq!(first.id(), again.id(), "same key reuses the texture");
+
+        let resized = petal_dot_key(0, area(1024.0, 768.0), 1.0, c);
+        let other = petal_dot_texture(&ctx, resized, 1.0, c);
+        assert_ne!(first.id(), other.id(), "a resize rebuilds the texture");
+
+        let themed = petal_dot_key(5, area(1024.0, 768.0), 1.0, c);
+        let other = petal_dot_texture(&ctx, themed, 1.0, c);
+        assert_ne!(first.id(), other.id(), "a theme change rebuilds it");
+    }
 }
