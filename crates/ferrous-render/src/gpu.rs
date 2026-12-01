@@ -1882,9 +1882,10 @@ impl GpuCompositor {
     /// The canvas is drawn into the compositor's target, then the auxiliary preview pass draws
     /// `out_size` from it. `crop`, when given, is `(x, y, width, height)` in canvas pixels and is
     /// sampled into the whole output: the caller asks for the aspect it wants, and no letterbox is
-    /// added here. Without a crop the whole canvas is scaled. The returned bytes are RGBA8 and
-    /// exactly `out_size`; the frame carries the canvas size but no CPU pixels (only the preview is
-    /// read back).
+    /// added here. Without a crop the whole canvas is scaled. The downscale is the same exact
+    /// `taps x taps` texel box as [`crate::preview_rgba`], so the two paths agree to rounding. The
+    /// returned bytes are RGBA8 and exactly `out_size`; the frame carries the canvas size but no CPU
+    /// pixels (only the preview is read back).
     pub fn compose_auxiliary_preview(
         &mut self,
         layers: &[Layer<'_>],
@@ -1928,7 +1929,7 @@ impl GpuCompositor {
         {
             self.aux_preview = Some(AuxPreviewPass::new(&self.device, &self.target, ow, oh));
         }
-        let params = preview_crop_uv(self.width, self.height, crop);
+        let params = aux_preview_params(self.width, self.height, ow, oh, crop);
         let pass = self.aux_preview.as_ref().expect("made above");
         self.queue
             .write_buffer(&pass.params, 0, bytemuck::bytes_of(&params));
@@ -2965,29 +2966,71 @@ impl PreviewPass {
     }
 }
 
-/// A `(x, y, width, height)` crop in canvas pixels as normalized (u0, v0, u1, v1) for the
-/// auxiliary preview shader. An empty or invalid crop falls back to the whole canvas.
-fn preview_crop_uv(w: u32, h: u32, crop: Option<(u32, u32, u32, u32)>) -> [f32; 4] {
-    let (w, h) = (w.max(1), h.max(1));
-    let (x, y, cw, ch) = crop.unwrap_or((0, 0, w, h));
-    let x0 = x.min(w);
-    let y0 = y.min(h);
-    let x1 = x0.saturating_add(cw).min(w);
-    let y1 = y0.saturating_add(ch).min(h);
-    if x1 <= x0 || y1 <= y0 {
-        return [0.0, 0.0, 1.0, 1.0];
+/// The exact texel box the CPU [`crate::preview_rgba`] / `preview_rgba_region` average for one
+/// output pixel: source origin, source texels per output pixel (x and y), the box size (taps), and
+/// the last valid source texel. The shader mirrors the CPU's `(o + (t + 0.5) / taps) * ratio`
+/// positions and its truncation, so the two paths agree to rounding.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct AuxPreviewParams {
+    origin: [f32; 4],
+    ratio: [f32; 4],
+    taps: [u32; 4],
+    limit: [u32; 4],
+}
+
+/// How the auxiliary preview samples `src_w` x `src_h` into `out_w` x `out_h`.
+///
+/// With no crop this is `preview_rgba`: one scale from the width (`min(out_w/src_w, 1)`), the same
+/// ratio on both axes (the height is rounded afterwards), and `taps = ceil(ratio).clamp(1, 4)`.
+/// With a crop it mirrors `preview_rgba_region` / `scale_rgba_region`: the crop is clipped to the
+/// canvas, each axis gets its own `crop_span / out_span` ratio and tap count, and a crop already at
+/// the output size is the exact one-texel case.
+fn aux_preview_params(
+    src_w: u32,
+    src_h: u32,
+    out_w: u32,
+    out_h: u32,
+    crop: Option<(u32, u32, u32, u32)>,
+) -> AuxPreviewParams {
+    let (sw, sh) = (src_w.max(1), src_h.max(1));
+    let (ow, oh) = (out_w.max(1), out_h.max(1));
+    match crop {
+        None => {
+            let scale = (ow as f32 / sw as f32).min(1.0);
+            let ratio = if scale > 0.0 { 1.0 / scale } else { 1.0 };
+            let taps = (ratio.ceil() as u32).clamp(1, 4);
+            AuxPreviewParams {
+                origin: [0.0; 4],
+                ratio: [ratio, ratio, 0.0, 0.0],
+                taps: [taps, taps, 0, 0],
+                limit: [sw - 1, sh - 1, 0, 0],
+            }
+        }
+        Some((x, y, w, h)) => {
+            let x0 = (x as usize).min(sw as usize - 1) as u32;
+            let y0 = (y as usize).min(sh as usize - 1) as u32;
+            let cw = (w as usize).min(sw as usize - x0 as usize).max(1) as u32;
+            let ch = (h as usize).min(sh as usize - y0 as usize).max(1) as u32;
+            let (rx, ry) = (cw as f32 / ow as f32, ch as f32 / oh as f32);
+            AuxPreviewParams {
+                origin: [x0 as f32, y0 as f32, 0.0, 0.0],
+                ratio: [rx, ry, 0.0, 0.0],
+                taps: [
+                    (rx.ceil() as u32).clamp(1, 4),
+                    (ry.ceil() as u32).clamp(1, 4),
+                    0,
+                    0,
+                ],
+                limit: [x0 + cw - 1, y0 + ch - 1, 0, 0],
+            }
+        }
     }
-    [
-        x0 as f32 / w as f32,
-        y0 as f32 / h as f32,
-        x1 as f32 / w as f32,
-        y1 as f32 / h as f32,
-    ]
 }
 
 /// Draws a cropped, downscaled RGBA copy of the canvas into its own texture and read-back buffer.
 /// It is separate from [`PreviewPass`] so an auxiliary picture never changes the program preview's
-/// texture, size or generation; the params buffer holds the normalized source crop.
+/// texture, size or generation; the params buffer holds the exact box filter to apply.
 struct AuxPreviewPass {
     w: u32,
     h: u32,
@@ -2995,7 +3038,7 @@ struct AuxPreviewPass {
     view: wgpu::TextureView,
     pipe: wgpu::RenderPipeline,
     bind: wgpu::BindGroup,
-    /// (u0, v0, u1, v1) of the source to sample, rewritten before each composition.
+    /// Source origin, texels per output pixel, taps and last texel, rewritten per composition.
     params: wgpu::Buffer,
     /// Padded RGBA read-back for this output size, reused between compositions.
     buf: wgpu::Buffer,
@@ -3003,40 +3046,42 @@ struct AuxPreviewPass {
 }
 
 const AUX_PREVIEW_SHADER: &str = r#"
-struct Params { crop: vec4<f32> };
+struct Params {
+    origin: vec4<f32>,  // first source texel (x, y)
+    ratio: vec4<f32>,   // source texels per output pixel (x, y)
+    taps: vec4<u32>,    // box size in source texels (x, y)
+    limit: vec4<u32>,   // last valid source texel (x, y)
+};
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var src: texture_2d<f32>;
-@group(0) @binding(2) var samp: sampler;
-struct V { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+struct V { @builtin(position) pos: vec4<f32> };
 @vertex
 fn vs(@builtin(vertex_index) i: u32) -> V {
     let x = f32(i & 1u);
     let y = f32((i >> 1u) & 1u);
     var o: V;
     o.pos = vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
-    o.uv = vec2<f32>(x, y);
     return o;
 }
+// The CPU preview averages an exact taps x taps texel box (nearest texels, no sampler), at
+// (o + (t + 0.5) / taps) * ratio, rounded half up. Do the same in integers so the two agree.
 @fragment
-fn fs(v: V) -> @location(0) vec4<f32> {
-    let src_size = vec2<f32>(textureDimensions(src));
-    // The requested crop mapped onto the whole output (the caller chose the aspect it wants).
-    let uv = vec2<f32>(
-        mix(p.crop.x, p.crop.z, v.uv.x),
-        mix(p.crop.y, p.crop.w, v.uv.y),
-    );
-    // Output pixel size in source texels, from the screen-space derivative of uv.
-    let step = vec2<f32>(dpdx(uv.x), dpdy(uv.y)) * src_size;
-    let n = vec2<i32>(clamp(ceil(abs(step)), vec2<f32>(1.0), vec2<f32>(4.0)));
-    var acc = vec4<f32>(0.0);
-    for (var j = 0; j < n.y; j++) {
-        for (var i = 0; i < n.x; i++) {
-            let off = (vec2<f32>(f32(i), f32(j)) + 0.5) / vec2<f32>(n) - 0.5;
-            acc += textureSampleLevel(src, samp, uv + off * abs(step) / src_size, 0.0);
+fn fs(@builtin(position) vp: vec4<f32>) -> @location(0) vec4<f32> {
+    let o = floor(vp.xy);
+    let taps = p.taps.xy;
+    let n = taps.x * taps.y;
+    var acc = vec3<u32>(0u);
+    for (var j: u32 = 0u; j < taps.y; j = j + 1u) {
+        for (var i: u32 = 0u; i < taps.x; i = i + 1u) {
+            let f = p.origin.xy
+                + (o + (vec2<f32>(f32(i), f32(j)) + 0.5) / vec2<f32>(taps)) * p.ratio.xy;
+            let at = min(vec2<u32>(f), p.limit.xy);
+            let c = textureLoad(src, vec2<i32>(at), 0);
+            acc = acc + vec3<u32>(round(c.rgb * 255.0));
         }
     }
-    let c = acc / f32(n.x * n.y);
-    return vec4<f32>(c.rgb, 1.0);
+    let c = (acc + vec3<u32>(n / 2u)) / n;
+    return vec4<f32>(vec3<f32>(c) / 255.0, 1.0);
 }
 "#;
 
@@ -3069,7 +3114,9 @@ impl AuxPreviewPass {
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(16),
+                        min_binding_size: wgpu::BufferSize::new(
+                            std::mem::size_of::<AuxPreviewParams>() as u64,
+                        ),
                     },
                     count: None,
                 },
@@ -3077,16 +3124,11 @@ impl AuxPreviewPass {
                     binding: 1,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
+                        // Read with textureLoad (the CPU's exact texel box), never sampled.
                         sample_type: wgpu::TextureSampleType::Float { filterable: true },
                         view_dimension: wgpu::TextureViewDimension::D2,
                         multisampled: false,
                     },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
             ],
@@ -3124,16 +3166,9 @@ impl AuxPreviewPass {
             multiview_mask: None,
             cache: None,
         });
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("auxiliary preview params"),
-            size: 16,
+            size: std::mem::size_of::<AuxPreviewParams>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -3150,10 +3185,6 @@ impl AuxPreviewPass {
                     resource: wgpu::BindingResource::TextureView(
                         &target.create_view(&Default::default()),
                     ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
                 },
             ],
         });
@@ -4109,29 +4140,62 @@ mod tests {
         }
     }
 
+    fn rgba_luma(rgba: &[u8]) -> Vec<u8> {
+        rgba.chunks_exact(4)
+            .map(|p| ((p[0] as u32 * 77 + p[1] as u32 * 150 + p[2] as u32 * 29) >> 8) as u8)
+            .collect()
+    }
+
     /// The auxiliary preview at 360 wide must be the same picture as the CPU's `preview_rgba` of
-    /// the composed 1440p frame, within the usual preview sampling tolerance.
+    /// the composed frame: the exact `taps x taps` texel box, not a bilinear footprint. This is
+    /// exactly the scene of the integration test (detailed background plus a semi-transparent
+    /// scaled overlay), so it also covers alpha-blended detail. At 1280x720 a 360 wide preview has
+    /// the same four taps as the 1440p case (measured separately by the ignored 1440p benchmark).
     #[test]
     fn auxiliary_preview_matches_the_cpu_preview() {
-        let (w, h) = (2560, 1440);
+        let (w, h) = (1280, 720);
         let Some(mut g) = gpu(w, h) else { return };
-        let frame = smooth(w, h);
-        let layers = [layer(&frame)];
+        let back = detailed(w, h);
+        let mut overlay_data = detailed(320, 180).data.as_ref().clone();
+        for p in overlay_data.as_chunks_mut::<4>().0.iter_mut() {
+            p[3] = 160;
+        }
+        let overlay = VideoFrame::new(320, 180, overlay_data);
+        let layers = [
+            layer(&back),
+            Layer {
+                frame: &overlay,
+                transform: Transform {
+                    x: 400.0,
+                    y: 210.0,
+                    scale_x: 1.5,
+                    scale_y: 1.5,
+                    ..Default::default()
+                },
+                filters: &[],
+            },
+        ];
         let composed = g.compose_into(&layers, Vec::new(), false);
         let (pw, ph, want) = crate::preview_rgba(&composed, 360);
         let (_frame, got, (gw, gh)) = g.compose_auxiliary_preview(&layers, (pw, ph), None);
         assert_eq!((gw, gh), (pw, ph), "wrong output dimensions");
         assert_eq!(got.len(), want.len(), "wrong RGBA length");
-        let worst = got
-            .iter()
-            .zip(&want)
-            .map(|(a, b)| (*a as i32 - *b as i32).abs())
-            .max()
-            .unwrap_or(0);
-        assert!(
-            worst <= 4,
-            "auxiliary preview differs from preview_rgba by {worst}"
+        let (mean, worst) = deltas(&got, &want);
+        let db = psnr(&got, &want);
+        let s = ssim(
+            &rgba_luma(&got),
+            &rgba_luma(&want),
+            pw as usize,
+            ph as usize,
         );
+        println!(
+            "aux-preview\t{w}x{h} -> {pw}x{ph}\tpsnr={db:.2} dB\tssim={s:.5}\tmean={mean:.4}\tmax={worst}"
+        );
+        assert!(
+            db >= 45.0 && s >= 0.99,
+            "auxiliary preview {db:.2} dB / SSIM {s:.4} is below 45 dB / 0.99"
+        );
+        assert!(worst <= 1, "auxiliary preview differs by {worst} LSB");
     }
 
     /// Cropping must sample the requested region, not the whole canvas: an 800x600 region of a
@@ -4184,6 +4248,56 @@ mod tests {
             &got[..4],
             &[composed.data[2], composed.data[1], composed.data[0], 255]
         );
+    }
+
+    /// A 1:1 crop is the straight one-texel case, including the semi-transparent layer's blended
+    /// hard edges: it must be the canvas region exactly, not a bilinear sample of it.
+    #[test]
+    fn auxiliary_preview_crop_of_semi_transparent_edges_is_exact() {
+        let (w, h) = (1920, 1080);
+        let Some(mut g) = gpu(w, h) else { return };
+        let back = detailed(w, h);
+        let mut overlay_data = smooth(640, 360).data.as_ref().clone();
+        for p in overlay_data.as_chunks_mut::<4>().0.iter_mut() {
+            p[3] = 160;
+        }
+        let overlay = VideoFrame::new(640, 360, overlay_data);
+        let layers = [
+            layer(&back),
+            Layer {
+                frame: &overlay,
+                transform: Transform {
+                    x: 100.0,
+                    y: 50.0,
+                    ..Default::default()
+                },
+                filters: &[],
+            },
+        ];
+        let composed = g.compose_into(&layers, Vec::new(), false);
+        let (cx, cy, cw, ch) = (50, 20, 700, 450);
+        let (_frame, got, dims) =
+            g.compose_auxiliary_preview(&layers, (cw, ch), Some((cx, cy, cw, ch)));
+        assert_eq!(dims, (cw, ch));
+
+        let mut worst = 0i32;
+        for y in 0..ch as usize {
+            for x in 0..cw as usize {
+                let src = ((cy as usize + y) * w as usize + cx as usize + x) * 4;
+                let dst = (y * cw as usize + x) * 4;
+                let want = [
+                    composed.data[src + 2],
+                    composed.data[src + 1],
+                    composed.data[src],
+                    255,
+                ];
+                for c in 0..4 {
+                    worst = worst.max((got[dst + c] as i32 - want[c] as i32).abs());
+                }
+            }
+        }
+        println!("aux-preview\t1:1 semi-transparent crop\tmax={worst}");
+        assert!(worst <= 1, "semi-transparent 1:1 crop differs by {worst}");
     }
 
     /// An auxiliary preview must leave both the program frame in flight and the program preview
