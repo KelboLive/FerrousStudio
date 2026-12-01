@@ -266,13 +266,19 @@ impl FilterChain {
         &self.config
     }
 
-    pub fn set(&mut self, config: &AudioFilters) {
-        if *config == self.config {
-            return;
-        }
-        // Keep running instances whose filter is unchanged (a VST3 whose only
-        // change is its saved state counts as unchanged), so editing one
-        // filter doesn't restart, or reload, the others.
+    /// Builds the states `config` needs, reusing the running filters in
+    /// `self` that are unchanged (a VST3 whose only change is its saved state
+    /// still counts as unchanged) so editing one filter doesn't reload the
+    /// others.
+    ///
+    /// Creating a state can load a plugin DLL and restore its whole state, so
+    /// this is the expensive half. Callers that can should call it *before*
+    /// taking the chain lock (the mixer takes the same lock every 10 ms) and
+    /// then [`FilterChain::install`] the result.
+    ///
+    /// The reusable states are moved out of `self`; until the result is
+    /// installed, `self` runs with no filters.
+    pub fn prepare(&mut self, config: &AudioFilters) -> FilterChain {
         let mut old: Vec<(ferrous_core::filters::AudioFilter, Option<State>)> = self
             .config
             .iter()
@@ -291,8 +297,35 @@ impl FilterChain {
                 reuse.unwrap_or_else(|| State::new(&f.filter))
             })
             .collect();
-        self.config = config.clone();
-        self.states = states;
+        FilterChain {
+            config: config.clone(),
+            states,
+        }
+    }
+
+    /// Swaps a chain prepared by [`FilterChain::prepare`] in; this is just a
+    /// move, so it's cheap enough to do under the lock.
+    ///
+    /// Returns the chain it replaced. Drop that *after* releasing the lock:
+    /// its VST3 states are unloaded when they drop, which shouldn't happen on
+    /// the mixer's path.
+    pub fn install(&mut self, prepared: FilterChain) -> FilterChain {
+        std::mem::replace(self, prepared)
+    }
+
+    /// Rebuilds the chain from `config`.
+    ///
+    /// Note that building the new filters (plugin loads) and dropping the old
+    /// ones happen while the caller holds the chain lock. Prefer
+    /// [`FilterChain::prepare`] + [`FilterChain::install`] where the caller
+    /// can release the lock in between.
+    pub fn set(&mut self, config: &AudioFilters) {
+        if *config == self.config {
+            return;
+        }
+        let prepared = self.prepare(config);
+        let old = self.install(prepared);
+        drop(old);
     }
 
     /// The live VST3 instance behind config entry `index`, if it loaded.
@@ -408,6 +441,39 @@ mod tests {
             c.process(&mut b);
             assert!(peak(&b) <= db_to_lin(-6.0) + 1e-4);
         }
+    }
+
+    #[test]
+    fn prepare_builds_off_the_live_chain_and_install_swaps_it() {
+        let mut c = FilterChain::default();
+        let cfg = vec![Filter::new(AudioFilter::Gain { db: -6.0 })];
+        c.set(&cfg);
+        let mut b = vec![1.0f32; 8];
+        c.process(&mut b);
+        assert!((b[0] - 0.501).abs() < 0.01);
+
+        // Preparing leaves the running chain alone (it does move the reusable
+        // states out, so process() has nothing to run until the install).
+        let prepared = c.prepare(&cfg);
+        assert_eq!(c.config(), &cfg);
+        assert!(c.states.is_empty(), "states are handed to the new chain");
+        let old = c.install(prepared);
+        assert_eq!(old.config(), &cfg, "the replaced chain is returned");
+        drop(old);
+
+        let mut b = vec![1.0f32; 8];
+        c.process(&mut b);
+        assert!((b[0] - 0.501).abs() < 0.01);
+    }
+
+    #[test]
+    fn set_is_a_no_op_when_the_config_is_unchanged() {
+        let mut c = FilterChain::default();
+        let cfg = vec![Filter::new(AudioFilter::Gain { db: 0.0 })];
+        c.set(&cfg);
+        let states = c.states.len();
+        c.set(&cfg);
+        assert_eq!(c.states.len(), states);
     }
 
     #[test]

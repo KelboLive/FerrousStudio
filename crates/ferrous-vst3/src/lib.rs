@@ -30,7 +30,7 @@ use base64::Engine as _;
 use parking_lot::Mutex;
 use vst3::Steinberg::Vst::*;
 use vst3::Steinberg::*;
-use vst3::{Class, ComPtr, ComRef, ComWrapper, Interface};
+use vst3::{Class, ComPtr, ComWrapper, Interface};
 
 #[cfg(windows)]
 mod editor;
@@ -585,6 +585,13 @@ struct ParamQueue {
     points: Mutex<Vec<(i32, f64)>>,
 }
 
+impl ParamQueue {
+    /// Forgets this block's points, keeping the vector's capacity.
+    fn clear_points(&self) {
+        self.points.lock().clear();
+    }
+}
+
 impl Class for ParamQueue {
     type Interfaces = (IParamValueQueue,);
 }
@@ -616,8 +623,56 @@ impl IParamValueQueueTrait for ParamQueue {
     }
 }
 
+/// A parameter's queue plus a reference to it, kept between blocks so the
+/// 10 ms audio path neither allocates a COM object nor frees one per block.
+struct QueueSlot {
+    queue: ComWrapper<ParamQueue>,
+    iface: ComPtr<IParamValueQueue>,
+}
+
 #[derive(Default)]
-struct ParamChanges(Mutex<Vec<ComPtr<IParamValueQueue>>>, Mutex<Vec<ParamID>>);
+struct Changes {
+    /// Every queue created so far, reused by parameter id.
+    slots: Vec<QueueSlot>,
+    /// Slots with points in this block (the order `getParameterData` sees).
+    active: Vec<usize>,
+}
+
+impl Changes {
+    fn slot(&self, id: ParamID) -> Option<usize> {
+        self.slots.iter().position(|s| s.queue.id == id)
+    }
+
+    /// The slot for `id`, creating its queue the first time it's seen.
+    fn slot_for(&mut self, id: ParamID) -> usize {
+        match self.slot(id) {
+            Some(i) => i,
+            None => {
+                let queue = ComWrapper::new(ParamQueue {
+                    id,
+                    points: Mutex::new(Vec::new()),
+                });
+                let Some(iface) = queue.to_com_ptr::<IParamValueQueue>() else {
+                    debug_assert!(false, "ParamQueue implements IParamValueQueue");
+                    return usize::MAX;
+                };
+                self.slots.push(QueueSlot { queue, iface });
+                self.slots.len() - 1
+            }
+        }
+    }
+
+    fn activate(&mut self, i: usize) {
+        if !self.active.contains(&i) {
+            self.active.push(i);
+        }
+    }
+}
+
+/// One block's parameter changes. Queues are recycled: clearing drops their
+/// points, not the queues themselves.
+#[derive(Default)]
+struct ParamChanges(Mutex<Changes>);
 
 impl Class for ParamChanges {
     type Interfaces = (IParameterChanges,);
@@ -625,58 +680,50 @@ impl Class for ParamChanges {
 
 impl ParamChanges {
     fn add(&self, id: ParamID, value: f64) {
-        let mut ids = self.1.lock();
-        let mut qs = self.0.lock();
-        match ids.iter().position(|i| *i == id) {
-            Some(i) => unsafe {
-                if let Some(q) = ComRef::from_raw(qs[i].as_ptr()) {
-                    let mut idx = 0;
-                    q.addPoint(0, value, &mut idx);
-                }
-            },
-            None => {
-                if let Some(q) = ComWrapper::new(ParamQueue {
-                    id,
-                    points: Mutex::new(vec![(0, value)]),
-                })
-                .to_com_ptr::<IParamValueQueue>()
-                {
-                    ids.push(id);
-                    qs.push(q);
-                }
-            }
+        let mut c = self.0.lock();
+        let i = c.slot_for(id);
+        if i == usize::MAX {
+            return;
         }
+        c.activate(i);
+        c.slots[i].queue.points.lock().push((0, value));
     }
+
     fn clear(&self) {
-        self.0.lock().clear();
-        self.1.lock().clear();
+        let mut c = self.0.lock();
+        for &i in &c.active {
+            c.slots[i].queue.clear_points();
+        }
+        c.active.clear();
     }
 
     /// Changes the plugin wrote (output parameter changes): last value per id.
-    fn take_last(&self) -> Vec<(ParamID, f64)> {
-        let qs = std::mem::take(&mut *self.0.lock());
-        self.1.lock().clear();
-        qs.iter()
-            .filter_map(|q| unsafe {
-                let q = ComRef::from_raw(q.as_ptr())?;
-                let n = q.getPointCount();
-                let (mut o, mut v) = (0, 0.0);
-                (n > 0 && q.getPoint(n - 1, &mut o, &mut v) == kResultOk)
-                    .then(|| (q.getParameterId(), v))
-            })
-            .collect()
+    /// Fills `out` instead of returning a fresh vector.
+    fn take_last_into(&self, out: &mut Vec<(ParamID, f64)>) {
+        out.clear();
+        let mut c = self.0.lock();
+        for &i in &c.active {
+            let q = &c.slots[i].queue;
+            if let Some(&(_, v)) = q.points.lock().last() {
+                out.push((q.id, v));
+            }
+        }
+        for &i in &c.active {
+            c.slots[i].queue.clear_points();
+        }
+        c.active.clear();
     }
 }
 
 impl IParameterChangesTrait for ParamChanges {
     unsafe fn getParameterCount(&self) -> int32 {
-        self.0.lock().len() as int32
+        self.0.lock().active.len() as int32
     }
     unsafe fn getParameterData(&self, index: int32) -> *mut IParamValueQueue {
-        self.0
-            .lock()
+        let c = self.0.lock();
+        c.active
             .get(index as usize)
-            .map(|q| q.as_ptr())
+            .map(|&i| c.slots[i].iface.as_ptr())
             .unwrap_or(std::ptr::null_mut())
     }
     unsafe fn addParameterData(
@@ -685,27 +732,16 @@ impl IParameterChangesTrait for ParamChanges {
         index: *mut int32,
     ) -> *mut IParamValueQueue {
         let id = *id;
-        let mut ids = self.1.lock();
-        let mut qs = self.0.lock();
-        let i = match ids.iter().position(|x| *x == id) {
-            Some(i) => i,
-            None => {
-                let Some(q) = ComWrapper::new(ParamQueue {
-                    id,
-                    points: Mutex::new(Vec::new()),
-                })
-                .to_com_ptr::<IParamValueQueue>() else {
-                    return std::ptr::null_mut();
-                };
-                ids.push(id);
-                qs.push(q);
-                qs.len() - 1
-            }
-        };
-        if !index.is_null() {
-            *index = i as int32;
+        let mut c = self.0.lock();
+        let i = c.slot_for(id);
+        if i == usize::MAX {
+            return std::ptr::null_mut();
         }
-        qs[i].as_ptr()
+        c.activate(i);
+        if !index.is_null() {
+            *index = c.active.iter().position(|&a| a == i).unwrap_or(0) as int32;
+        }
+        c.slots[i].iface.as_ptr()
     }
 }
 
@@ -753,6 +789,65 @@ impl IComponentHandlerTrait for Handler {
     }
 }
 
+// ---------------------------------------------------------------- editor
+
+/// How long an editor-open request may stay in flight before it's treated as
+/// failed. The plugin's `createView` runs on its own thread, so this deadline
+/// never blocks the caller (UI or mixer); it only bounds how long the request
+/// keeps a hung plugin's window from being retried.
+#[cfg(windows)]
+const EDITOR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The plugin's own editor window, shared with the thread that opens it.
+#[cfg(windows)]
+#[derive(Default)]
+struct EditorSlot {
+    handle: Option<editor::EditorHandle>,
+    /// When the last open request was handed to the editor thread.
+    opening: Option<std::time::Instant>,
+    /// Why the editor couldn't open; requests aren't retried after a failure.
+    error: Option<String>,
+    /// Set on drop so a thread that finishes late closes its window.
+    closed: bool,
+}
+
+/// What an editor-open request should do.
+#[cfg(windows)]
+#[derive(Debug, PartialEq, Eq)]
+enum EditorAction {
+    /// The window is open: bring it to the front.
+    Focus,
+    /// A request is still in flight.
+    Opening,
+    /// The editor failed (or timed out); the message is for the user.
+    Failed(String),
+    /// Nothing is open: hand the request to a worker thread.
+    Start,
+}
+
+#[cfg(windows)]
+fn editor_action(
+    open: bool,
+    opening_since: Option<std::time::Instant>,
+    error: Option<&str>,
+    now: std::time::Instant,
+) -> EditorAction {
+    if let Some(e) = error {
+        return EditorAction::Failed(e.to_string());
+    }
+    if let Some(since) = opening_since {
+        if now.saturating_duration_since(since) >= EDITOR_TIMEOUT {
+            return EditorAction::Failed("the plugin's editor didn't open in time".into());
+        }
+        return EditorAction::Opening;
+    }
+    if open {
+        EditorAction::Focus
+    } else {
+        EditorAction::Start
+    }
+}
+
 // ---------------------------------------------------------------- plugin
 
 /// One parameter as shown in Ferrous's generic editor.
@@ -780,8 +875,6 @@ pub struct Plugin {
     shared: Arc<Shared>,
     in_channels: i32,
     out_channels: i32,
-    n_in_buses: i32,
-    n_out_buses: i32,
     planar: Vec<Vec<f32>>,
     scratch: Vec<Vec<f32>>,
     block: usize,
@@ -789,12 +882,26 @@ pub struct Plugin {
     /// Reused every block (cleared, then filled with pending edits) rather
     /// than allocating a COM object per block on the audio thread.
     in_changes: ComWrapper<ParamChanges>,
-    /// Channels per (input, output) bus; arrangements are fixed once
-    /// processing starts, so they're queried on the first block only.
-    bus_channels: Option<(Vec<i32>, Vec<i32>)>,
+    /// Interfaces for `in_changes`/`out_changes`, made once: `to_com_ptr`
+    /// allocates, so doing it per block was a COM allocation per 10 ms.
+    in_changes_ptr: Option<ComPtr<IParameterChanges>>,
+    out_changes_ptr: Option<ComPtr<IParameterChanges>>,
+    /// Channels per (input, output) bus, fixed once processing starts.
+    in_bus_channels: Vec<i32>,
+    out_bus_channels: Vec<i32>,
+    /// Pointers to `planar`/`scratch`'s channel buffers; the buffers never
+    /// move after `load`, so these are computed once and only read per block.
+    in_ptrs: Vec<*mut f32>,
+    out_ptrs: Vec<*mut f32>,
+    /// The bus structures handed to the plugin, reused (only their channel
+    /// pointers are refreshed each block).
+    ins: Vec<AudioBusBuffers>,
+    outs: Vec<AudioBusBuffers>,
+    /// Values the plugin wrote to its output parameter queues last block.
+    back: Vec<(ParamID, f64)>,
     pub name: String,
     #[cfg(windows)]
-    editor: Mutex<Option<editor::EditorHandle>>,
+    editor: Arc<Mutex<EditorSlot>>,
     // Last: unload the library only after everything above is released.
     _module: Arc<Module>,
 }
@@ -999,6 +1106,34 @@ impl Plugin {
                 }
             }
             let _ = &arr_of;
+            // Everything the audio thread needs, built here so `process_block`
+            // only writes into existing allocations.
+            let bus_channels = |arrs: &[SpeakerArrangement], first: i32| -> Vec<i32> {
+                arrs.iter()
+                    .enumerate()
+                    .map(|(b, a)| if b == 0 { first } else { channel_count(*a) })
+                    .collect()
+            };
+            let in_bus_channels = bus_channels(&ins_now, in_channels);
+            let out_bus_channels = bus_channels(&outs_now, out_channels);
+            let in_ptrs = planar.iter_mut().map(|v| v.as_mut_ptr()).collect();
+            let out_ptrs = scratch.iter_mut().map(|v| v.as_mut_ptr()).collect();
+            let zero_buses = |chans: &[i32]| -> Vec<AudioBusBuffers> {
+                chans
+                    .iter()
+                    .map(|&ch| {
+                        let mut bb: AudioBusBuffers = std::mem::zeroed();
+                        bb.numChannels = ch;
+                        bb
+                    })
+                    .collect()
+            };
+            let ins = zero_buses(&in_bus_channels);
+            let outs = zero_buses(&out_bus_channels);
+            let in_changes = ComWrapper::new(ParamChanges::default());
+            let out_changes = ComWrapper::new(ParamChanges::default());
+            let in_changes_ptr = in_changes.to_com_ptr::<IParameterChanges>();
+            let out_changes_ptr = out_changes.to_com_ptr::<IParameterChanges>();
             Ok(Plugin {
                 processor,
                 component,
@@ -1008,17 +1143,23 @@ impl Plugin {
                 shared,
                 in_channels,
                 out_channels,
-                n_in_buses: n_in,
-                n_out_buses: n_out,
                 planar,
                 scratch,
                 block: max_block,
-                out_changes: ComWrapper::new(ParamChanges::default()),
-                in_changes: ComWrapper::new(ParamChanges::default()),
-                bus_channels: None,
+                out_changes,
+                in_changes,
+                in_changes_ptr,
+                out_changes_ptr,
+                in_bus_channels,
+                out_bus_channels,
+                in_ptrs,
+                out_ptrs,
+                ins,
+                outs,
+                back: Vec::new(),
                 name,
                 #[cfg(windows)]
-                editor: Mutex::new(None),
+                editor: Arc::new(Mutex::new(EditorSlot::default())),
                 _module: module,
             })
         }
@@ -1053,79 +1194,49 @@ impl Plugin {
             }
             pending.clear();
         }
-        if self.bus_channels.is_none() {
-            let counts = |dir: BusDirection, nbus: i32, first: i32| -> Vec<i32> {
-                (0..nbus)
-                    .map(|b| {
-                        let mut a: SpeakerArrangement = 0;
-                        unsafe { self.processor.getBusArrangement(dir, b, &mut a) };
-                        if b == 0 {
-                            first
-                        } else {
-                            channel_count(a)
-                        }
-                    })
-                    .collect()
-            };
-            self.bus_channels = Some((
-                counts(
-                    BusDirections_::kInput as BusDirection,
-                    self.n_in_buses,
-                    self.in_channels,
-                ),
-                counts(
-                    BusDirections_::kOutput as BusDirection,
-                    self.n_out_buses,
-                    self.out_channels,
-                ),
-            ));
+        // Re-point the reused bus structures at the channel buffers. The
+        // buffers don't move after `load`, so these are the same values every
+        // block; writing them back costs a handful of stores and no allocation.
+        let in_ptr = self.in_ptrs.as_mut_ptr();
+        let in_len = self.in_ptrs.len();
+        let mut off = 0usize;
+        for (bb, &ch) in self.ins.iter_mut().zip(self.in_bus_channels.iter()) {
+            bb.numChannels = ch;
+            bb.__field0.channelBuffers32 = unsafe { in_ptr.add(off.min(in_len)) };
+            off += ch as usize;
         }
-        let (in_ch, out_ch) = self.bus_channels.as_ref().unwrap();
-        unsafe {
-            let mut in_ptrs: Vec<*mut f32> =
-                self.planar.iter_mut().map(|v| v.as_mut_ptr()).collect();
-            let mut out_ptrs: Vec<*mut f32> =
-                self.scratch.iter_mut().map(|v| v.as_mut_ptr()).collect();
-            let bus_bufs = |counts: &[i32], ptrs: &mut Vec<*mut f32>| -> Vec<AudioBusBuffers> {
-                let mut off = 0usize;
-                counts
-                    .iter()
-                    .map(|&ch| {
-                        let mut bb: AudioBusBuffers = std::mem::zeroed();
-                        bb.numChannels = ch;
-                        bb.__field0.channelBuffers32 = ptrs.as_mut_ptr().add(off.min(ptrs.len()));
-                        off += ch as usize;
-                        bb
-                    })
-                    .collect()
-            };
-            let mut ins = bus_bufs(in_ch, &mut in_ptrs);
-            let mut outs = bus_bufs(out_ch, &mut out_ptrs);
-            let in_changes = changes.to_com_ptr::<IParameterChanges>();
-            let out_changes = self.out_changes.to_com_ptr::<IParameterChanges>();
-            let mut data = ProcessData {
-                processMode: ProcessModes_::kRealtime as int32,
-                symbolicSampleSize: SymbolicSampleSizes_::kSample32 as int32,
-                numSamples: n as int32,
-                numInputs: ins.len() as int32,
-                numOutputs: outs.len() as int32,
-                inputs: ins.as_mut_ptr(),
-                outputs: outs.as_mut_ptr(),
-                inputParameterChanges: in_changes
-                    .as_ref()
-                    .map(|p| p.as_ptr())
-                    .unwrap_or(std::ptr::null_mut()),
-                outputParameterChanges: out_changes
-                    .as_ref()
-                    .map(|p| p.as_ptr())
-                    .unwrap_or(std::ptr::null_mut()),
-                inputEvents: std::ptr::null_mut(),
-                outputEvents: std::ptr::null_mut(),
-                processContext: std::ptr::null_mut(),
-            };
-            if self.processor.process(&mut data) != kResultOk {
-                return; // leave the audio untouched
-            }
+        let out_ptr = self.out_ptrs.as_mut_ptr();
+        let out_len = self.out_ptrs.len();
+        let mut off = 0usize;
+        for (bb, &ch) in self.outs.iter_mut().zip(self.out_bus_channels.iter()) {
+            bb.numChannels = ch;
+            bb.__field0.channelBuffers32 = unsafe { out_ptr.add(off.min(out_len)) };
+            off += ch as usize;
+        }
+        let mut data = ProcessData {
+            processMode: ProcessModes_::kRealtime as int32,
+            symbolicSampleSize: SymbolicSampleSizes_::kSample32 as int32,
+            numSamples: n as int32,
+            numInputs: self.ins.len() as int32,
+            numOutputs: self.outs.len() as int32,
+            inputs: self.ins.as_mut_ptr(),
+            outputs: self.outs.as_mut_ptr(),
+            inputParameterChanges: self
+                .in_changes_ptr
+                .as_ref()
+                .map(|p| p.as_ptr())
+                .unwrap_or(std::ptr::null_mut()),
+            outputParameterChanges: self
+                .out_changes_ptr
+                .as_ref()
+                .map(|p| p.as_ptr())
+                .unwrap_or(std::ptr::null_mut()),
+            inputEvents: std::ptr::null_mut(),
+            outputEvents: std::ptr::null_mut(),
+            processContext: std::ptr::null_mut(),
+        };
+        if unsafe { self.processor.process(&mut data) } != kResultOk {
+            return; // leave the audio untouched
         }
         // Interleave the main output bus back.
         for (i, fr) in buf.as_chunks_mut::<2>().0.iter_mut().enumerate() {
@@ -1138,9 +1249,9 @@ impl Plugin {
             }
         }
         // Values the plugin reported back go to its controller (meters, etc.).
-        let back = self.out_changes.take_last();
+        self.out_changes.take_last_into(&mut self.back);
         if let Some(c) = &self.controller {
-            for (id, v) in back {
+            for &(id, v) in &self.back {
                 unsafe {
                     c.setParamNormalized(id, v);
                 }
@@ -1215,20 +1326,24 @@ impl Plugin {
     /// Hands queued parameter changes to the processor now (a zero-sample
     /// "parameter flush" block, which the VST3 API provides for this).
     pub fn flush_params(&mut self) {
-        if self.shared.pending.lock().is_empty() {
-            return;
-        }
-        let pending = std::mem::take(&mut *self.shared.pending.lock());
-        let changes = ComWrapper::new(ParamChanges::default());
-        for (id, v) in &pending {
-            changes.add(*id, *v);
+        {
+            let mut pending = self.shared.pending.lock();
+            if pending.is_empty() {
+                return;
+            }
+            // The same recycled queues `process_block` uses.
+            self.in_changes.clear();
+            for &(id, v) in pending.iter() {
+                self.in_changes.add(id, v);
+            }
+            pending.clear();
         }
         unsafe {
-            let in_changes = changes.to_com_ptr::<IParameterChanges>();
             let mut data: ProcessData = std::mem::zeroed();
             data.processMode = ProcessModes_::kRealtime as int32;
             data.symbolicSampleSize = SymbolicSampleSizes_::kSample32 as int32;
-            data.inputParameterChanges = in_changes
+            data.inputParameterChanges = self
+                .in_changes_ptr
                 .as_ref()
                 .map(|p| p.as_ptr())
                 .unwrap_or(std::ptr::null_mut());
@@ -1276,6 +1391,11 @@ impl Plugin {
     }
 
     /// Opens (or focuses) the plugin's own editor window. Windows only.
+    ///
+    /// Creating the view and its window happens on a worker thread, so this
+    /// returns (nearly) immediately: a plugin whose `createView` hangs can't
+    /// stall the UI or the mixer. Use [`Plugin::editor_error`] to show a
+    /// failure; requests stop being retried after one.
     pub fn open_editor(&self, title: &str) -> anyhow::Result<()> {
         #[cfg(windows)]
         {
@@ -1283,14 +1403,54 @@ impl Plugin {
                 bail!("{} has no editor", self.name)
             };
             let mut ed = self.editor.lock();
-            if let Some(h) = ed.as_ref() {
-                if h.is_open() {
-                    h.focus();
-                    return Ok(());
+            let open = ed.handle.as_ref().is_some_and(|h| h.is_open());
+            let action = editor_action(
+                open,
+                ed.opening,
+                ed.error.as_deref(),
+                std::time::Instant::now(),
+            );
+            match action {
+                EditorAction::Focus => {
+                    if let Some(h) = ed.handle.as_ref() {
+                        h.focus();
+                    }
+                    Ok(())
+                }
+                EditorAction::Opening => Ok(()),
+                EditorAction::Failed(e) => {
+                    ed.opening = None;
+                    ed.error = Some(e.clone());
+                    bail!(e)
+                }
+                EditorAction::Start => {
+                    ed.opening = Some(std::time::Instant::now());
+                    ed.handle = None; // the old handle's window closed or died
+                    let slot = self.editor.clone();
+                    let controller = c.clone();
+                    let title = title.to_string();
+                    let name = self.name.clone();
+                    drop(ed);
+                    let spawned = std::thread::Builder::new()
+                        .name("vst3-editor-open".into())
+                        .spawn(move || {
+                            let result = editor::open(controller, &title);
+                            let mut ed = slot.lock();
+                            ed.opening = None;
+                            match result {
+                                Ok(h) if ed.closed => h.close(),
+                                Ok(h) => ed.handle = Some(h),
+                                Err(e) => ed.error = Some(format!("{name}: {e:#}")),
+                            }
+                        });
+                    if let Err(e) = spawned {
+                        // Nothing is in flight; let a later click try again.
+                        self.editor.lock().opening = None;
+                        return Err(anyhow!("starting the editor thread: {e}"));
+                    }
+                    Ok(())
                 }
             }
-            *ed = Some(editor::open(c.clone(), title)?);
-            Ok(())
         }
         #[cfg(not(windows))]
         {
@@ -1298,13 +1458,33 @@ impl Plugin {
             bail!("plugin editors open on Windows only")
         }
     }
+
+    /// Why the plugin's editor didn't open, if it failed (Windows).
+    pub fn editor_error(&self) -> Option<String> {
+        #[cfg(windows)]
+        {
+            self.editor.lock().error.clone()
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
 }
 
 impl Drop for Plugin {
     fn drop(&mut self) {
         #[cfg(windows)]
-        if let Some(h) = self.editor.lock().take() {
-            h.close();
+        {
+            let h = {
+                let mut ed = self.editor.lock();
+                ed.closed = true;
+                ed.opening = None;
+                ed.handle.take()
+            };
+            if let Some(h) = h {
+                h.close();
+            }
         }
         unsafe {
             self.processor.setProcessing(0);
@@ -1362,6 +1542,75 @@ mod tests {
         assert_eq!(c, Some(vec![0, 1, 2]));
         assert_eq!(e, Some(vec![3, 4]));
         assert_eq!(decode_state(""), (None, None));
+    }
+
+    #[test]
+    fn param_changes_recycle_queues_and_report_the_last_value() {
+        let c = ParamChanges::default();
+        c.add(1, 0.25);
+        c.add(1, 0.5);
+        c.add(2, 0.75);
+        assert_eq!(unsafe { c.getParameterCount() }, 2);
+        // Queue 1 was created first: it must be the same object every block.
+        let first = unsafe { c.getParameterData(0) };
+        assert!(!first.is_null());
+
+        let mut out = Vec::new();
+        c.take_last_into(&mut out);
+        out.sort_by_key(|(id, _)| *id);
+        assert_eq!(out, vec![(1, 0.5), (2, 0.75)]);
+        // Cleared for the next block, but the queues themselves are kept.
+        assert_eq!(unsafe { c.getParameterCount() }, 0);
+
+        c.add(1, 0.9);
+        assert_eq!(unsafe { c.getParameterData(0) }, first);
+        c.take_last_into(&mut out);
+        assert_eq!(out, vec![(1, 0.9)]);
+    }
+
+    #[test]
+    fn plugin_queues_added_by_the_plugin_are_reused() {
+        let c = ParamChanges::default();
+        let mut out = Vec::new();
+        let mut index = -1;
+        let q = unsafe { c.addParameterData(&7, &mut index) };
+        assert!(!q.is_null());
+        assert_eq!(index, 0);
+        let add = |value: f64| unsafe {
+            let mut point = -1;
+            vst3::ComRef::from_raw(q)
+                .expect("queue")
+                .addPoint(0, value, &mut point);
+        };
+        add(0.4);
+        c.take_last_into(&mut out);
+        assert_eq!(out, vec![(7, 0.4)]);
+
+        let again = unsafe { c.addParameterData(&7, &mut index) };
+        assert_eq!(again, q, "the queue object is reused");
+        add(0.6);
+        c.take_last_into(&mut out);
+        assert_eq!(out, vec![(7, 0.6)]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn editor_open_times_out_and_failures_are_not_retried() {
+        let now = std::time::Instant::now();
+        assert_eq!(editor_action(false, None, None, now), EditorAction::Start);
+        assert_eq!(
+            editor_action(false, Some(now), None, now + EDITOR_TIMEOUT / 2),
+            EditorAction::Opening
+        );
+        assert_eq!(
+            editor_action(false, Some(now), None, now + EDITOR_TIMEOUT),
+            EditorAction::Failed("the plugin's editor didn't open in time".into())
+        );
+        assert_eq!(editor_action(true, None, None, now), EditorAction::Focus);
+        assert_eq!(
+            editor_action(false, None, Some("no editor"), now),
+            EditorAction::Failed("no editor".into())
+        );
     }
 
     #[test]
