@@ -14,16 +14,31 @@ fn lerp_u8(a: u8, b: u8, t: u32) -> u8 {
     ((a as u32 * (256 - t) + b as u32 * t) >> 8) as u8
 }
 
-fn blend(a: &VideoFrame, b: &VideoFrame, t: f32) -> VideoFrame {
+fn blend_into(a: &VideoFrame, b: &VideoFrame, t: f32, out: &mut [u8]) {
     let t = (t.clamp(0.0, 1.0) * 256.0) as u32;
-    let mut out = vec![0u8; a.data.len()];
     out.par_chunks_mut(4096).enumerate().for_each(|(i, chunk)| {
         let off = i * 4096;
         for (j, o) in chunk.iter_mut().enumerate() {
             *o = lerp_u8(a.data[off + j], b.data[off + j], t);
         }
     });
-    VideoFrame::new(a.width, a.height, out)
+}
+
+/// Blends a picture towards (or from, with `color_first`) a solid colour without building a whole
+/// solid frame first (`Fade to Colour` used to allocate one every transition frame).
+fn blend_color_into(a: &VideoFrame, bgra: [u8; 4], t: f32, out: &mut [u8], color_first: bool) {
+    let t = (t.clamp(0.0, 1.0) * 256.0) as u32;
+    out.par_chunks_mut(4096).enumerate().for_each(|(i, chunk)| {
+        let off = i * 4096;
+        for (j, o) in chunk.iter_mut().enumerate() {
+            let c = bgra[(off + j) & 3];
+            *o = if color_first {
+                lerp_u8(c, a.data[off + j], t)
+            } else {
+                lerp_u8(a.data[off + j], c, t)
+            };
+        }
+    });
 }
 
 /// Offset of the incoming (and for Slide, outgoing) canvas in pixels.
@@ -38,16 +53,16 @@ fn offsets(dir: TransitionDirection, w: i64, h: i64, p: f32) -> (i64, i64) {
 }
 
 /// Draws `b` shifted by (dx,dy) over `a` (and `a` shifted by `a_shift` if given).
-fn shifted(
+fn shifted_into(
     a: &VideoFrame,
     b: &VideoFrame,
     dx: i64,
     dy: i64,
     a_shift: Option<(i64, i64)>,
-) -> VideoFrame {
+    out: &mut [u8],
+) {
     let (w, h) = (a.width as i64, a.height as i64);
     let row = (w * 4) as usize;
-    let mut out = vec![0u8; a.data.len()];
     out.par_chunks_exact_mut(row)
         .enumerate()
         .for_each(|(y, dst)| {
@@ -72,29 +87,83 @@ fn shifted(
                 }
             }
         });
-    VideoFrame::new(a.width, a.height, out)
 }
 
-/// Mixes `from` → `to` at linear progress `p` (0..1).
+/// Reusable transition output. A returned frame keeps its pixels alive, so the next frame reuses the
+/// buffer only once no consumer holds it; otherwise it allocates as before (never blocks).
+pub type Scratch = Option<std::sync::Arc<Vec<u8>>>;
+
+/// A frame built around an existing buffer (the transition kernels fill every byte).
+fn frame_of(from: &VideoFrame, data: std::sync::Arc<Vec<u8>>) -> VideoFrame {
+    VideoFrame {
+        width: from.width,
+        height: from.height,
+        data,
+        nv12: None,
+        nv12_jfif: false,
+        gpu: None,
+        src_nv12: None,
+    }
+}
+
+/// Runs `fill` into the scratch buffer (reused when free) and returns it as a frame.
+fn frame_into(
+    from: &VideoFrame,
+    scratch: &mut Scratch,
+    fill: impl FnOnce(&mut [u8]),
+) -> VideoFrame {
+    let len = from.data.len();
+    let mut v = scratch
+        .take()
+        .and_then(|a| std::sync::Arc::try_unwrap(a).ok())
+        .filter(|v| v.len() == len)
+        .unwrap_or_else(|| vec![0u8; len]);
+    v.resize(len, 0);
+    fill(&mut v);
+    let arc = std::sync::Arc::new(v);
+    *scratch = Some(arc.clone());
+    frame_of(from, arc)
+}
+
+/// Mixes `from` → `to` at linear progress `p` (0..1), allocating a frame.
 pub fn apply(kind: &TransitionKind, from: &VideoFrame, to: &VideoFrame, p: f32) -> VideoFrame {
+    apply_reusing(kind, from, to, p, None, &mut None)
+}
+
+/// [`apply`], writing into `scratch` when it is free and using `luma` (a pre-resolved wipe map, see
+/// [`luma_map`]) instead of looking it up. Transitions run every frame for their whole duration, so
+/// this keeps a 1080p frame and two ARC lookups per frame out of the hot path.
+pub fn apply_reusing(
+    kind: &TransitionKind,
+    from: &VideoFrame,
+    to: &VideoFrame,
+    p: f32,
+    luma: Option<&[u8]>,
+    scratch: &mut Scratch,
+) -> VideoFrame {
     if from.width != to.width || from.height != to.height {
         return to.clone();
     }
     let e = ease(p);
     match kind {
         TransitionKind::Cut => to.clone(),
-        TransitionKind::Fade => blend(from, to, e),
+        TransitionKind::Fade => frame_into(from, scratch, |out| blend_into(from, to, e, out)),
         TransitionKind::FadeToColor { bgra } => {
-            let c = VideoFrame::solid(from.width, from.height, *bgra);
             if e < 0.5 {
-                blend(from, &c, e * 2.0)
+                frame_into(from, scratch, |out| {
+                    blend_color_into(from, *bgra, e * 2.0, out, false);
+                })
             } else {
-                blend(&c, to, (e - 0.5) * 2.0)
+                frame_into(from, scratch, |out| {
+                    blend_color_into(to, *bgra, (e - 0.5) * 2.0, out, true);
+                })
             }
         }
         TransitionKind::Swipe { direction } => {
             let (dx, dy) = offsets(*direction, from.width as i64, from.height as i64, e);
-            shifted(from, to, dx, dy, None)
+            frame_into(from, scratch, |out| {
+                shifted_into(from, to, dx, dy, None, out);
+            })
         }
         TransitionKind::Slide { direction } => {
             let (w, h) = (from.width as i64, from.height as i64);
@@ -104,7 +173,9 @@ pub fn apply(kind: &TransitionKind, from: &VideoFrame, to: &VideoFrame, p: f32) 
                 dx - dx.signum() * w * (dx != 0) as i64,
                 dy - dy.signum() * h * (dy != 0) as i64,
             );
-            shifted(from, to, dx, dy, Some(a_shift))
+            frame_into(from, scratch, |out| {
+                shifted_into(from, to, dx, dy, Some(a_shift), out);
+            })
         }
         // Stingers are overlaid by the engine; underneath it's a cut.
         TransitionKind::Stinger { .. } | TransitionKind::Matte { .. } => to.clone(),
@@ -114,8 +185,17 @@ pub fn apply(kind: &TransitionKind, from: &VideoFrame, to: &VideoFrame, p: f32) 
             softness,
             invert,
         } => {
-            let map = luma_map(wipe, image.as_deref(), from.width, from.height);
-            luma_mix(from, to, &map, p, *softness, *invert)
+            let owned;
+            let map: &[u8] = match luma {
+                Some(m) => m,
+                None => {
+                    owned = luma_map(wipe, image.as_deref(), from.width, from.height);
+                    owned.as_slice()
+                }
+            };
+            frame_into(from, scratch, |out| {
+                luma_mix_into(from, to, map, p, *softness, *invert, out);
+            })
         }
     }
 }
@@ -179,13 +259,27 @@ pub fn split_matte(f: &VideoFrame, layout: MatteLayout) -> (Option<VideoFrame>, 
 /// Shows `b` (incoming) where the matte is bright and `a` (outgoing) where
 /// it is dark, scaling the matte to the canvas with bilinear sampling.
 pub fn matte_mix(a: &VideoFrame, b: &VideoFrame, matte: &Matte, invert: bool) -> VideoFrame {
+    matte_mix_reusing(a, b, matte, invert, &mut None)
+}
+
+/// [`matte_mix`], writing into `scratch` when it is free.
+pub fn matte_mix_reusing(
+    a: &VideoFrame,
+    b: &VideoFrame,
+    matte: &Matte,
+    invert: bool,
+    scratch: &mut Scratch,
+) -> VideoFrame {
     if a.width != b.width || a.height != b.height || matte.width == 0 || matte.height == 0 {
         return b.clone();
     }
+    frame_into(a, scratch, |out| matte_mix_into(a, b, matte, invert, out))
+}
+
+fn matte_mix_into(a: &VideoFrame, b: &VideoFrame, matte: &Matte, invert: bool, out: &mut [u8]) {
     let (w, h) = (a.width as usize, a.height as usize);
     let (mw, mh) = (matte.width as usize, matte.height as usize);
     let row = w * 4;
-    let mut out = vec![0u8; a.data.len()];
     out.par_chunks_exact_mut(row)
         .enumerate()
         .for_each(|(y, dst)| {
@@ -211,7 +305,6 @@ pub fn matte_mix(a: &VideoFrame, b: &VideoFrame, matte: &Matte, invert: bool) ->
                 }
             }
         });
-    VideoFrame::new(a.width, a.height, out)
 }
 
 // ------------------------------------------------------------- luma wipes
@@ -226,10 +319,36 @@ pub fn luma_mix(
     softness: f32,
     invert: bool,
 ) -> VideoFrame {
+    luma_mix_reusing(a, b, map, p, softness, invert, &mut None)
+}
+
+/// [`luma_mix`], writing into `scratch` when it is free.
+pub fn luma_mix_reusing(
+    a: &VideoFrame,
+    b: &VideoFrame,
+    map: &[u8],
+    p: f32,
+    softness: f32,
+    invert: bool,
+    scratch: &mut Scratch,
+) -> VideoFrame {
+    frame_into(a, scratch, |out| {
+        luma_mix_into(a, b, map, p, softness, invert, out);
+    })
+}
+
+fn luma_mix_into(
+    a: &VideoFrame,
+    b: &VideoFrame,
+    map: &[u8],
+    p: f32,
+    softness: f32,
+    invert: bool,
+    out: &mut [u8],
+) {
     let soft = softness.clamp(0.0, 1.0);
     let time = p.clamp(0.0, 1.0) * (1.0 + soft);
     let row = a.width as usize * 4;
-    let mut out = vec![0u8; a.data.len()];
     out.par_chunks_exact_mut(row)
         .enumerate()
         .for_each(|(y, dst)| {
@@ -252,7 +371,6 @@ pub fn luma_mix(
                 }
             }
         });
-    VideoFrame::new(a.width, a.height, out)
 }
 
 type MapKey = (String, Option<std::path::PathBuf>, u32, u32);
@@ -623,6 +741,46 @@ mod tests {
         let g = matte_mix(&a, &b, &m, true);
         assert_eq!(px(&g, 0, 0)[0], 200);
         assert_eq!(px(&g, 3, 1)[0], 0);
+    }
+
+    /// Scratching a frame changes neither the picture nor the order of reuse: a free buffer is
+    /// recycled, and a held one stays correct (a new buffer is made instead).
+    #[test]
+    fn reusing_a_scratch_matches_a_fresh_frame_and_recycles() {
+        let a = VideoFrame::solid(64, 36, [0, 0, 0, 255]);
+        let b = VideoFrame::solid(64, 36, [200, 100, 40, 255]);
+        let mut scratch = None;
+        let fresh = apply(&TransitionKind::Fade, &a, &b, 0.25);
+        let reused = apply_reusing(&TransitionKind::Fade, &a, &b, 0.25, None, &mut scratch);
+        assert_eq!(reused.data, fresh.data);
+        // The returned frame is tracked by the scratch while it is alive (the same pixel buffer)...
+        let first = scratch.as_ref().unwrap().as_ptr() as usize;
+        assert_eq!(reused.data.as_ptr() as usize, first);
+        drop(reused);
+        // ...so the next frame reuses that very buffer.
+        let again = apply_reusing(&TransitionKind::Fade, &a, &b, 0.75, None, &mut scratch);
+        assert_eq!(
+            again.data.as_ptr() as usize,
+            first,
+            "a free scratch buffer is recycled"
+        );
+        // A held frame does not block or corrupt the next one.
+        let held = apply_reusing(&TransitionKind::Fade, &a, &b, 0.5, None, &mut scratch);
+        let next = apply_reusing(&TransitionKind::Fade, &a, &b, 1.0, None, &mut scratch);
+        assert_eq!(next.data, b.data);
+        let _ = (held, again);
+    }
+
+    /// A pre-resolved luma map gives exactly what looking the wipe up again would.
+    #[test]
+    fn a_resolved_luma_map_matches_the_cached_lookup() {
+        let a = VideoFrame::solid(64, 36, [0, 0, 0, 255]);
+        let b = VideoFrame::solid(64, 36, [255, 255, 255, 255]);
+        let kind = luma("iris");
+        let map = luma_map("iris", None, 64, 36);
+        let with = apply_reusing(&kind, &a, &b, 0.4, Some(&map), &mut None);
+        let without = apply(&kind, &a, &b, 0.4);
+        assert_eq!(with.data, without.data);
     }
 
     #[test]

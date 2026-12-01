@@ -41,6 +41,9 @@ pub struct Renderer {
     pool: FramePool,
     /// Read the GPU result a frame late instead of waiting for it.
     pipelined: bool,
+    /// Compose on the slot the pipelined program frame isn't in (an auxiliary picture: multiview,
+    /// a source projector, studio or a Link's scene), so the program frame stays in flight.
+    auxiliary: bool,
     /// Have the GPU also produce the NV12 picture for encoders.
     nv12: bool,
     /// See [`Renderer::set_bgra`].
@@ -134,6 +137,7 @@ impl Renderer {
                 memo: Memo::default(),
                 pool: FramePool::default(),
                 pipelined: false,
+                auxiliary: false,
                 nv12: false,
                 bgra: true,
                 nv12_jfif: false,
@@ -251,6 +255,14 @@ impl Renderer {
         self.pipelined = on;
     }
 
+    /// Compose pictures that are not the program (a multiview thumb, a source projector, a studio
+    /// preview, a Link's scene) without draining the program frame the pipelined read-back holds: they
+    /// use the other read-back slot, so the next program call returns its frame a frame late as usual
+    /// instead of re-priming. Turn it off before composing the program again. No effect on the CPU path.
+    pub fn set_auxiliary(&mut self, on: bool) {
+        self.auxiliary = on;
+    }
+
     /// Whether the GPU path should also produce NV12 for the encoders.
     pub fn set_nv12(&mut self, on: bool) {
         self.nv12 = on;
@@ -315,6 +327,7 @@ impl Renderer {
     pub fn compose_timed(&mut self, layers: &[Layer<'_>]) -> Composed {
         // A memoised frame only counts if it has what this frame needs.
         let gpu = matches!(self.backend, Backend::Gpu(_));
+        let pipelined = self.pipelined && !self.auxiliary;
         self.memoized = false;
         // A preview on the window's own device is the texture drawn by the last real composition:
         // an unchanged scene can reuse it as-is, so a memo hit is allowed once one exists. A
@@ -375,7 +388,7 @@ impl Renderer {
                 } else {
                     (Vec::new(), false)
                 };
-                let frame = if self.pipelined {
+                let frame = if pipelined {
                     let (frame, is_current) = g.compose_pipelined(layers, buf, self.nv12);
                     // The frame that came back belongs to the inputs it was
                     // submitted with; remember it under those.
@@ -389,6 +402,9 @@ impl Renderer {
                     }
                     self.in_flight = Some(inputs_of(layers));
                     frame
+                } else if self.auxiliary {
+                    // Leave the program frame in flight untouched (see `set_auxiliary`).
+                    g.compose_auxiliary(layers, buf, self.nv12)
                 } else {
                     g.discard_pending();
                     self.in_flight = None;
@@ -416,7 +432,7 @@ impl Renderer {
                 }
             }
         };
-        if !self.pipelined || matches!(self.backend, Backend::Cpu(_)) {
+        if !pipelined || matches!(self.backend, Backend::Cpu(_)) {
             self.memo.put(false, layers, &out.frame);
         }
         // A passed-through source frame isn't ours to recycle.
@@ -434,6 +450,14 @@ impl Renderer {
 
     /// Composes onto a transparent canvas (for nested scenes, which must
     /// let what's beneath show through). Always on the CPU path.
+    ///
+    /// Design note (the remaining large item from the audit): a GPU transparent pass on its own
+    /// target would still have to come back as BGRA to be drawn as one layer of the parent, so it
+    /// only moves the compositing work from the CPU to the GPU and adds a full-canvas read-back. The
+    /// real fix is to let a composed tree keep a nested scene as a GPU texture (`VideoFrame` with a
+    /// private texture once per nested scene, drawn as an ordinary layer, freed with the memo entry).
+    /// That needs a frame representation for an intermediate texture plus lifetime tracking in
+    /// `GpuCompositor`; it is deliberately not done here to avoid risking the nested-scene picture.
     pub fn compose_transparent(&mut self, layers: &[Layer<'_>]) -> VideoFrame {
         if let Some(frame) = self.memo.get(true, layers) {
             return frame;
@@ -1093,6 +1117,46 @@ mod tests {
         // Back to synchronous: exact and immediate.
         r.set_pipelined(false);
         assert_eq!(&r.compose(&l(&a)).data[..4], &[255, 0, 0, 255]);
+    }
+
+    /// An auxiliary composition (set with `set_auxiliary`) returns its own picture but leaves the
+    /// program frame in flight alone: the next program call still gets the frame submitted before the
+    /// auxiliary one, instead of re-priming and composing the program twice.
+    #[test]
+    fn an_auxiliary_compose_does_not_drain_the_program_pipeline() {
+        std::env::set_var("FERROUS_FORCE_GPU", "1");
+        let (mut r, err) = Renderer::new(32, 32, true);
+        if err.is_some() || !matches!(r.backend, Backend::Gpu(_)) {
+            eprintln!("no GPU; skipping");
+            return;
+        }
+        fn l(f: &VideoFrame) -> [Layer<'_>; 1] {
+            [Layer {
+                frame: f,
+                transform: Transform::default(),
+                filters: &[],
+            }]
+        }
+        let (red, blue, green) = (
+            VideoFrame::solid(32, 32, [255, 0, 0, 255]),
+            VideoFrame::solid(32, 32, [0, 0, 255, 255]),
+            VideoFrame::solid(32, 32, [0, 255, 0, 255]),
+        );
+        r.set_pipelined(true);
+        // Prime with red.
+        assert_eq!(&r.compose(&l(&red)).data[..4], &[255, 0, 0, 255]);
+        // An auxiliary picture (a multiview thumb) comes back current...
+        r.set_auxiliary(true);
+        assert_eq!(&r.compose(&l(&blue)).data[..4], &[0, 0, 255, 255]);
+        r.set_auxiliary(false);
+        // ...and the program picture is still the red frame submitted before it, not a re-primed
+        // green one (the drained path would return green here).
+        r.force_next_draw();
+        assert_eq!(
+            &r.compose(&l(&green)).data[..4],
+            &[255, 0, 0, 255],
+            "the program frame in flight survived the auxiliary composition"
+        );
     }
 
     /// Only the visible part of an NV12 picture is uploaded and converted, and the result is the same picture

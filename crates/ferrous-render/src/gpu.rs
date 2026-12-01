@@ -1276,7 +1276,7 @@ impl GpuCompositor {
         }
     }
 
-    fn texture_for(&mut self, frame: &VideoFrame) -> usize {
+    fn texture_for(&mut self, frame: &VideoFrame, hold: bool) -> usize {
         if let Some(shared) = frame.gpu.as_ref() {
             if !self.accepts_shared(frame) && !self.shared.contains_key(&shared.id) {
                 // Can't happen when the engine asked first; draw nothing rather than fail.
@@ -1319,7 +1319,9 @@ impl GpuCompositor {
             if let Some(f) = shared.fence {
                 self.wait_for_capture(f);
             }
-            self.held[0].push(shared.clone());
+            if hold {
+                self.held[0].push(shared.clone());
+            }
             return SHARED_KEY + shared.id as usize;
         }
         if let Some(nv12) = frame.src_nv12.as_ref() {
@@ -1573,9 +1575,26 @@ impl GpuCompositor {
     /// `nv12`, the frame also carries the GPU-converted NV12 picture.
     pub fn compose_into(&mut self, layers: &[Layer<'_>], buf: Vec<u8>, nv12: bool) -> VideoFrame {
         self.discard_pending();
-        let groups = self.prepare(layers);
+        let groups = self.prepare(layers, true);
         self.record(&groups, 0, nv12);
         self.collect(0, buf)
+    }
+
+    /// A composition that must not disturb a program frame the pipelined path has in flight (a
+    /// multiview thumb, a source projector, a studio preview, a Link's scene): it records into the
+    /// read-back slot the program frame isn't waiting in, never drains that frame, and leaves
+    /// `pending`/`in_flight` alone. Its own result is waited for as usual, so shared capture textures
+    /// don't need to be held past the call.
+    pub fn compose_auxiliary(
+        &mut self,
+        layers: &[Layer<'_>],
+        buf: Vec<u8>,
+        nv12: bool,
+    ) -> VideoFrame {
+        let slot = self.pending.map_or(0, |p| 1 - p);
+        let groups = self.prepare(layers, false);
+        self.record(&groups, slot, nv12);
+        self.collect(slot, buf)
     }
 
     /// Pipelined: submits this frame and returns the one submitted last
@@ -1589,7 +1608,7 @@ impl GpuCompositor {
         buf: Vec<u8>,
         nv12: bool,
     ) -> (VideoFrame, bool) {
-        let groups = self.prepare(layers);
+        let groups = self.prepare(layers, true);
         match self.pending.take() {
             Some(prev) => {
                 let cur = 1 - prev;
@@ -1616,12 +1635,20 @@ impl GpuCompositor {
         }
     }
 
-    /// Uploads sources and builds one bind group per drawn layer.
-    fn prepare(&mut self, layers: &[Layer<'_>]) -> Vec<(wgpu::BindGroup, usize)> {
+    /// Uploads sources and builds one bind group per drawn layer. `hold_frames` keeps the shared
+    /// capture textures of this composition alive for another frame (the program picture is read
+    /// back a frame late); an auxiliary composition waits for its own result, so it needs no hold.
+    fn prepare(
+        &mut self,
+        layers: &[Layer<'_>],
+        hold_frames: bool,
+    ) -> Vec<(wgpu::BindGroup, usize)> {
         self.frames += 1;
         self.yuv_timed_now = 0;
-        self.held.swap(0, 1);
-        self.held[0].clear();
+        if hold_frames {
+            self.held.swap(0, 1);
+            self.held[0].clear();
+        }
         let frames = self.frames;
         self.shared.retain(|_, t| frames - t.last_used < 240);
         #[cfg(windows)]
@@ -1658,7 +1685,7 @@ impl GpuCompositor {
                     (Some(nv12), Some(r)) if l.frame.gpu.is_none() => {
                         self.texture_for_nv12(l.frame, nv12, Some(*r))
                     }
-                    _ => self.texture_for(l.frame),
+                    _ => self.texture_for(l.frame, hold_frames),
                 })
             })
             .collect();
@@ -2879,6 +2906,32 @@ mod tests {
         // Leaving the pipeline gives a synchronous, current result again.
         let f3 = g.compose_into(&[layer(&frames[0])], Vec::new(), false);
         assert_eq!(&f3.data[..4], &frames[0].data[..4]);
+    }
+
+    /// A multiview/projector composition must not throw away the program frame in flight: it uses the
+    /// other slot, so the program's next call still returns last frame's picture (no re-prime).
+    #[test]
+    fn an_auxiliary_compose_leaves_the_pipelined_frame_alone() {
+        let Some(mut g) = gpu(64, 48) else { return };
+        let frames = scene();
+        let (f0, current) = g.compose_pipelined(&[layer(&frames[0])], Vec::new(), false);
+        assert!(current);
+        assert_eq!(&f0.data[..4], &frames[0].data[..4]);
+        // An auxiliary picture in between (a different scene) comes back current...
+        let aux_frame = VideoFrame::solid(64, 48, [7, 8, 9, 255]);
+        let aux = g.compose_auxiliary(&[layer(&aux_frame)], Vec::new(), false);
+        assert_eq!(&aux.data[..4], &[7, 8, 9, 255]);
+        // ...and the program picture is still the one submitted before it, one call late.
+        let (f1, current) = g.compose_pipelined(&[layer(&frames[0])], Vec::new(), false);
+        assert!(!current, "the program pipeline was not re-primed");
+        assert_eq!(
+            &f1.data[..4],
+            &frames[0].data[..4],
+            "the program frame in flight survived the auxiliary compose"
+        );
+        // And the program keeps its one-call-late order for the next picture too.
+        let (f2, _) = g.compose_pipelined(&[layer(&frames[0])], Vec::new(), false);
+        assert_eq!(&f2.data[..4], &frames[0].data[..4]);
     }
 
     #[test]

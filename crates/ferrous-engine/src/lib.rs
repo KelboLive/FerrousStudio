@@ -1792,6 +1792,60 @@ fn vcam_wants_bgra(
     }
 }
 
+/// Frames between previews: every frame when uncapped, else the cap rounded down as a divisor of the
+/// render rate (a 30 fps cap on a 60 fps canvas is every second frame).
+fn preview_divisor(max_fps: u32, fps: u32) -> u64 {
+    if max_fps == 0 {
+        1
+    } else {
+        u64::from(fps.div_ceil(max_fps.max(1)))
+    }
+}
+
+/// Whether a preview is made on this rendered frame.
+fn preview_is_due(pcfg: &PreviewConfig, frame_no: u64, fps: u32) -> bool {
+    pcfg.enabled && frame_no.is_multiple_of(preview_divisor(pcfg.max_fps, fps))
+}
+
+/// Whether this canvas must draw its GPU preview now, including the frame before a due one: with
+/// pipelined read-back the frame returned now was drawn last time, so its preview must have been.
+fn canvas_preview_soon(due: bool, next_due: bool, pipelined: bool, shown: bool) -> bool {
+    shown && (due || (pipelined && next_due))
+}
+
+/// Whether the vertical canvas's own preview is due (it is drawn only when the UI shows it).
+fn vertical_preview_due(preview_due: bool, pcfg: &PreviewConfig) -> bool {
+    preview_due && pcfg.vertical
+}
+
+/// Whether the vertical canvas has anything to make this frame: an output or transition needs it,
+/// or its preview is due. (Its preview's cap used to be ignored, so it composed every frame.)
+fn vertical_needed(
+    preview_due: bool,
+    pcfg: &PreviewConfig,
+    outputs: bool,
+    transition: bool,
+) -> bool {
+    outputs || transition || vertical_preview_due(preview_due, pcfg)
+}
+
+/// Whether studio mode needs the studio canvas composed this frame (only when its preview is due).
+fn studio_preview_on(studio: Option<usize>, preview_due: bool) -> bool {
+    studio.is_some() && preview_due
+}
+
+/// The vertical canvas's pixel needs, from each vertical consumer's `(takes_nv12, needs_bgra)`:
+/// GPU video NV12 when any FFmpeg output takes the compositor's NV12, BGRA when any CPU consumer
+/// (an FFmpeg encoder, a replay buffer) looks at the picture. NV12-only outputs used to get no
+/// picture at all, because the vertical renderer was never asked for it.
+fn vertical_pixels(consumers: impl IntoIterator<Item = (bool, bool)>) -> (bool, bool) {
+    consumers
+        .into_iter()
+        .fold((false, false), |(nv12, bgra), (takes_nv12, needs_bgra)| {
+            (nv12 || takes_nv12, bgra || needs_bgra)
+        })
+}
+
 /// Which preview a frame is for.
 #[derive(Clone, Copy)]
 enum PreviewKind {
@@ -1995,6 +2049,8 @@ fn render_loop(
     // copy), so a transition can start from the scene as it was.
     let mut last_program: Option<(usize, Arc<SceneCollection>)> = None;
     let mut transition: Option<ActiveTransition> = None;
+    // Reused by the vertical canvas's blend (the program one lives in `ActiveTransition`).
+    let mut v_transition_scratch: Option<Arc<Vec<u8>>> = None;
     let mut last_synced: Option<Arc<SceneCollection>> = None;
     // Which canvases the last frame drew; decides which of the program scene's items need to run.
     let mut canvas_use = CanvasUse::BOTH;
@@ -2006,6 +2062,9 @@ fn render_loop(
     let mut preview_src: Option<Arc<Vec<u8>>> = None;
     let mut vpreview_src: Option<Arc<Vec<u8>>> = None;
     let mut studio_src: Option<Arc<Vec<u8>>> = None;
+    // The source projector's last converted picture: (item id, frame buffer, frame size, crop size).
+    // The same buffer and crop need no conversion or publish (a static source recomposes to it).
+    let mut source_view_src: Option<(u64, Arc<Vec<u8>>, u32, u32, u32, u32)> = None;
     // The last composed picture with CPU pixels: the virtual camera re-publishes it on frames where
     // no BGRA read-back was made (it takes whole frames at 30 fps, not every composed frame).
     let mut vcam_last: Option<VideoFrame> = None;
@@ -2065,12 +2124,8 @@ fn render_loop(
             let _ = r.reply.send(res);
         }
         let pcfg = *shared.preview_cfg.lock();
-        let divisor = if pcfg.max_fps == 0 {
-            1
-        } else {
-            u64::from(fps.div_ceil(pcfg.max_fps.max(1)))
-        };
-        let preview_due = pcfg.enabled && frame_no.is_multiple_of(divisor);
+        let preview_due = preview_is_due(&pcfg, frame_no, fps);
+        let next_preview_due = preview_is_due(&pcfg, frame_no + 1, fps);
         let main_due = preview_due && pcfg.main;
         if !pcfg.enabled {
             // Re-enabling must publish at once, even for a static scene.
@@ -2079,6 +2134,9 @@ fn render_loop(
         }
 
         let scenes = shared.scenes.lock().clone();
+        // The studio scene, read once for this frame: it decides what sources run, whether the program
+        // can keep its pipelined read-back, and whether a studio preview is made (only when due).
+        let studio_idx = *shared.studio_scene.lock();
         // Diff sources against the scenes only when they changed, plus a
         // periodic pass to restart dead sources and retry failed ones.
         if !last_synced
@@ -2101,7 +2159,6 @@ fn render_loop(
                     }
                 }));
             }
-            let studio_idx = *shared.studio_scene.lock();
             let shown = shown_items_for(
                 &scenes,
                 program_idx,
@@ -2134,32 +2191,23 @@ fn render_loop(
                 .clone()
                 .unwrap_or_else(|| scenes.transition.clone());
             if cfg.kind != ferrous_core::TransitionKind::Cut && cfg.duration_ms > 0 {
-                let stinger = match &cfg.kind {
-                    ferrous_core::TransitionKind::Stinger { path, .. }
-                    | ferrous_core::TransitionKind::Matte { path, .. } => {
-                        ferrous_capture::create_source(
-                            &SourceConfig::Media {
-                                input: path.display().to_string(),
-                                looping: false,
-                                hw_decode: true,
-                            },
-                            &ferrous_capture::SourceContext {
-                                ffmpeg: env.ffmpeg.clone(),
-                                audio: None,
-                                item_id: 0,
-                                fps: video.fps,
-                            },
-                        )
-                        .map_err(|e| log::warn!("stinger: {e}"))
-                        .ok()
-                    }
-                    _ => None,
-                };
+                // The stinger's decoder/FFmpeg starts on a helper thread, and the luma wipe's map
+                // (a full-canvas allocation and image load the first time) is resolved once here
+                // instead of looking it up on every transition frame.
+                let (stinger, stinger_rx) = start_stinger(&cfg.kind, &env, video.fps);
+                let luma = transition_luma(&cfg.kind, video.base_width, video.base_height);
+                let v_luma = vertical
+                    .as_ref()
+                    .and_then(|((w, h), _)| transition_luma(&cfg.kind, *w, *h));
                 transition = Some(ActiveTransition {
                     from,
                     cfg,
                     start: Instant::now(),
                     stinger,
+                    stinger_rx,
+                    scratch: None,
+                    luma,
+                    v_luma,
                 });
             }
         }
@@ -2170,9 +2218,12 @@ fn render_loop(
         // anything else composed meanwhile goes through the waiting path.
         // The GPU's NV12 conversion (and its extra readback) only pays off when
         // something will encode this picture: skip it for a plain preview.
+        // Studio mode only breaks the program's pipelined read-back when its preview is made this
+        // frame; on the frames in between the program keeps reading back a frame late.
+        let studio_on = studio_preview_on(studio_idx, preview_due);
         let program_pipelined = pipelined_readback
             && transition.is_none()
-            && shared.studio_scene.lock().is_none()
+            && !studio_on
             && !shared.links.lock().iter().any(|l| {
                 l.sender.has_clients()
                     && matches!(l.cfg.target, ferrous_core::LinkSourceTarget::Scene { .. })
@@ -2264,18 +2315,14 @@ fn render_loop(
             compositor.set_nv12_jfif(jfif);
             // With pipelined read-back the frame returned now was drawn last time, so a preview due
             // next frame counts too.
-            let preview_soon = pcfg.enabled
-                && pcfg.main
-                && (preview_due || (pipelined_readback && (frame_no + 1).is_multiple_of(divisor)));
+            let preview_soon =
+                canvas_preview_soon(preview_due, next_preview_due, pipelined_readback, pcfg.main);
             let jpeg_needs_bgra = jpeg_yuv_links && !jfif;
             // The preview is drawn at its own size on the GPU and read back on its own (a quarter of
             // the bytes or less, no CPU downscale), so it doesn't need the full picture.
             compositor.set_preview_width(preview_soon.then_some(pcfg.width));
-            let program_bgra = outputs_bgra
-                || links_bgra
-                || jpeg_needs_bgra
-                || transition.is_some()
-                || shared.studio_scene.lock().is_some();
+            let program_bgra =
+                outputs_bgra || links_bgra || jpeg_needs_bgra || transition.is_some() || studio_on;
             compositor.set_bgra(program_bgra);
             last_program_bgra = program_bgra;
         }
@@ -2306,7 +2353,6 @@ fn render_loop(
         // Nothing uses the main canvas this frame (vertical-only on screen, or the window minimised,
         // and no output, active Program Link, virtual camera, studio mode or transition): don't
         // composite it.
-        let studio_on = shared.studio_scene.lock().is_some();
         let main_reasons = {
             let o = shared.outputs.lock();
             [
@@ -2352,7 +2398,10 @@ fn render_loop(
         compositor.set_nv12_jfif(false);
         compositor.set_preview_width(None);
         let gpu_preview = compositor.take_preview();
-        compositor.set_pipelined(false);
+        // Everything below is an auxiliary picture. It uses the read-back slot the program frame is
+        // not in, so the next program frame keeps its one-frame-late read-back instead of re-priming
+        // (and composing twice) after a drain.
+        compositor.set_auxiliary(true);
         // Capture the program's preview now: Link Scene compositions below reuse the same compositor
         // and would clear its "preview drawn" state before it is published.
         let program_fresh = !compositor.last_was_memoized();
@@ -2363,6 +2412,7 @@ fn render_loop(
         };
         let canvas = match &mut transition {
             Some(t) => {
+                poll_stinger(t);
                 let elapsed = t.start.elapsed().as_secs_f32() * 1000.0;
                 let p = elapsed / t.cfg.duration_ms as f32;
                 if p >= 1.0 {
@@ -2412,8 +2462,12 @@ fn render_loop(
                                 Some(sf) => {
                                     let (picture, matte) =
                                         ferrous_render::transitions::split_matte(&sf, *layout);
-                                    let mixed = ferrous_render::transitions::matte_mix(
-                                        &from, &to, &matte, *invert,
+                                    let mixed = ferrous_render::transitions::matte_mix_reusing(
+                                        &from,
+                                        &to,
+                                        &matte,
+                                        *invert,
+                                        &mut t.scratch,
                                     );
                                     match picture {
                                         Some(pic) => {
@@ -2443,7 +2497,14 @@ fn render_loop(
                                 None => from,
                             }
                         }
-                        kind => ferrous_render::transitions::apply(kind, &from, &to, p),
+                        kind => ferrous_render::transitions::apply_reusing(
+                            kind,
+                            &from,
+                            &to,
+                            p,
+                            t.luma.as_deref().map(Vec::as_slice),
+                            &mut t.scratch,
+                        ),
                     }
                 }
             }
@@ -2471,34 +2532,50 @@ fn render_loop(
         // Vertical canvas: same program scene, its own layout.
         // Like the program picture: the full vertical picture is read back only when an output (or a
         // transition) needs it, and its preview is drawn at preview size on the GPU.
-        let (v_outputs, v_bgra) = {
+        let (v_outputs, v_takes_nv12, v_bgra) = {
             let o = shared.outputs.lock();
+            let consumers = o
+                .replay_vertical
+                .iter()
+                .map(|(r, _)| (r.takes_nv12(), r.needs_bgra()))
+                .chain(
+                    o.extras
+                        .iter()
+                        .filter(|e| e.vertical)
+                        .filter_map(|e| e.output.as_ref())
+                        .map(|x| (x.takes_nv12(), x.needs_bgra())),
+                );
+            let (takes_nv12, needs_bgra) = vertical_pixels(consumers);
             (
                 o.replay_vertical.is_some()
                     || o.extras.iter().any(|e| e.vertical && e.output.is_some()),
-                // An output encoded on the GPU (zero copy) never looks at the picture on the CPU, so the
-                // BGRA read-back is only for the ones FFmpeg encodes.
-                o.replay_vertical
-                    .as_ref()
-                    .is_some_and(|(r, _)| r.needs_bgra())
-                    || o.extras
-                        .iter()
-                        .any(|e| e.vertical && e.output.as_ref().is_some_and(|x| x.needs_bgra())),
+                takes_nv12,
+                needs_bgra,
             )
         };
+        let v_preview_due = vertical_preview_due(preview_due, &pcfg);
         let v_preview_soon = on_gpu
             && transition.is_none()
-            && pcfg.enabled
-            && (preview_due || (pipelined_readback && (frame_no + 1).is_multiple_of(divisor)));
+            && canvas_preview_soon(
+                preview_due,
+                next_preview_due,
+                pipelined_readback,
+                pcfg.vertical,
+            );
         let mut v_gpu_preview = None;
         let mut v_window_preview = None;
-        // Composited only when a vertical output, its preview on screen or a transition uses it.
-        let v_needed = v_outputs || in_transition || (pcfg.enabled && pcfg.vertical);
+        // Composited when a vertical output or transition uses it, or its preview is due. The preview's
+        // cap used to be ignored here, so the canvas was composed every frame it was visible.
+        let v_needed = vertical_needed(preview_due, &pcfg, v_outputs, in_transition);
         let vcanvas = vertical.as_mut().filter(|_| v_needed).map(|(size, vr)| {
             // Like the program picture: read the vertical canvas back a frame late instead of waiting for the
             // GPU on every changed frame (a transition needs both pictures current, so it waits).
             vr.set_pipelined(pipelined_readback && transition.is_none());
             if on_gpu {
+                // NV12 for FFmpeg outputs that take the GPU's conversion (the vertical renderer used to
+                // never be asked, so those outputs got no picture at all); BGRA only for CPU consumers.
+                vr.set_nv12(v_takes_nv12);
+                vr.set_nv12_jfif(false);
                 vr.set_bgra(v_bgra || transition.is_some());
                 vr.set_preview_width(v_preview_soon.then_some(pcfg.vertical_width));
             }
@@ -2520,8 +2597,15 @@ fn render_loop(
             if on_gpu {
                 vr.set_preview_width(None);
                 vr.set_bgra(true);
+                let fresh = !vr.last_was_memoized();
                 v_gpu_preview = vr.take_preview();
-                v_window_preview = vr.window_preview();
+                // A memo hit drew nothing: the texture still holds what the UI already shows, so
+                // publishing it again only wakes the window for the same picture.
+                v_window_preview = if transition.is_none() && fresh {
+                    vr.window_preview()
+                } else {
+                    None
+                };
             }
             let out = match &transition {
                 Some(t)
@@ -2541,7 +2625,14 @@ fn render_loop(
                         *size,
                         (video.base_width, video.base_height),
                     );
-                    ferrous_render::transitions::apply(&t.cfg.kind, &from, &to, p.min(1.0))
+                    ferrous_render::transitions::apply_reusing(
+                        &t.cfg.kind,
+                        &from,
+                        &to,
+                        p.min(1.0),
+                        t.v_luma.as_deref().map(Vec::as_slice),
+                        &mut v_transition_scratch,
+                    )
                 }
                 _ => to,
             };
@@ -2567,7 +2658,8 @@ fn render_loop(
             last_sync = Instant::now() - Duration::from_secs(1);
         }
         laps.lap(1);
-        if let (true, Some((texture, generation))) = (preview_due, v_window_preview) {
+        let v_gpu_preview_publish = v_preview_due && transition.is_none();
+        if let (true, Some((texture, generation))) = (v_gpu_preview_publish, v_window_preview) {
             serial += 1;
             *shared.window_vertical_preview.lock() = Some(WindowPreview {
                 texture,
@@ -2578,7 +2670,7 @@ fn render_loop(
             if let Some(f) = shared.frame_notify.lock().clone() {
                 f();
             }
-        } else if let (true, Some((w, h, rgba))) = (preview_due, v_gpu_preview) {
+        } else if let (true, Some((w, h, rgba))) = (v_gpu_preview_publish, v_gpu_preview) {
             serial += 1;
             *shared.vertical_preview.lock() = Some(Arc::new(PreviewFrame {
                 width: w,
@@ -2591,7 +2683,7 @@ fn render_loop(
                 f();
             }
         } else if let Some(v) = vcanvas.as_ref().filter(|v| !v.data.is_empty()) {
-            if preview_due && !same_buffer(&vpreview_src, v) {
+            if v_preview_due && !same_buffer(&vpreview_src, v) {
                 vpreview_src = Some(v.data.clone());
                 serial += 1;
                 previews.submit(PreviewKind::Vertical, v, pcfg.vertical_width, serial);
@@ -2716,10 +2808,9 @@ fn render_loop(
             previews.submit(PreviewKind::Program, &canvas, pcfg.width, serial);
         }
 
-        // Studio mode: also render the preview scene for the UI.
-        let studio = *shared.studio_scene.lock();
-        match studio {
-            Some(idx) if idx < scenes.scenes.len() && preview_due => {
+        // Studio mode: also render the preview scene for the UI, only when its preview is due.
+        match studio_idx {
+            Some(idx) if idx < scenes.scenes.len() && studio_on => {
                 let f = compose_nested(
                     &scenes.scenes[idx],
                     Some(&scenes),
@@ -2776,6 +2867,9 @@ fn render_loop(
         // A source projector or screenshot: the one item alone, placed at the top-left at its own
         // size (shrunk to fit if it's bigger than the canvas), then cut out of the canvas.
         let watch = *shared.source_watch.lock();
+        if watch.is_none() {
+            source_view_src = None;
+        }
         if let Some(id) = watch {
             if last_source_view.elapsed() >= Duration::from_millis(33) {
                 last_source_view = Instant::now();
@@ -2810,12 +2904,35 @@ fn render_loop(
                         ((sw as f32 * fit).round() as u32).min(f.width),
                         ((sh as f32 * fit).round() as u32).min(f.height),
                     );
-                    if !f.data.is_empty() && w > 0 && h > 0 {
-                        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
-                        for y in 0..h as usize {
-                            let row = &f.data[y * f.width as usize * 4..][..w as usize * 4];
-                            for px in row.as_chunks::<4>().0.iter() {
-                                rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
+                    let unchanged =
+                        source_view_src
+                            .as_ref()
+                            .is_some_and(|(last_id, buf, fw, fh, lw, lh)| {
+                                *last_id == id
+                                    && *fw == f.width
+                                    && *fh == f.height
+                                    && *lw == w
+                                    && *lh == h
+                                    && Arc::ptr_eq(buf, &f.data)
+                            });
+                    if !unchanged && !f.data.is_empty() && w > 0 && h > 0 {
+                        source_view_src = Some((id, f.data.clone(), f.width, f.height, w, h));
+                        // BGRA → RGBA in whole rows, into a right-sized buffer (the old loop built a
+                        // 4-byte slice per pixel); a static projector skips this entirely.
+                        let mut rgba = vec![0u8; (w * h * 4) as usize];
+                        let row = (w * 4) as usize;
+                        for (y, dst) in rgba.chunks_exact_mut(row).enumerate() {
+                            let src = &f.data[y * f.width as usize * 4..][..row];
+                            for (px, out) in src
+                                .as_chunks::<4>()
+                                .0
+                                .iter()
+                                .zip(dst.as_chunks_mut::<4>().0)
+                            {
+                                out[0] = px[2];
+                                out[1] = px[1];
+                                out[2] = px[0];
+                                out[3] = 255;
                             }
                         }
                         serial += 1;
@@ -2832,6 +2949,8 @@ fn render_loop(
                 }
             }
         }
+        // The next frame's program picture must use the pipelined path again.
+        compositor.set_auxiliary(false);
 
         laps.lap(4);
 
@@ -3150,6 +3269,97 @@ struct ActiveTransition {
     cfg: ferrous_core::Transition,
     start: Instant,
     stinger: Option<Box<dyn Source>>,
+    /// The stinger source still starting on a helper thread (the transition holds the outgoing
+    /// scene until its first frame arrives).
+    stinger_rx: Option<Receiver<anyhow::Result<Box<dyn Source>>>>,
+    /// Reused BGRA output buffer for the blended frame (see `transitions::apply_reusing`).
+    scratch: Option<Arc<Vec<u8>>>,
+    /// The luma wipe's map at the program size, resolved when the transition starts.
+    luma: Option<Arc<Vec<u8>>>,
+    /// The same at the vertical canvas's size.
+    v_luma: Option<Arc<Vec<u8>>>,
+}
+
+impl Drop for ActiveTransition {
+    fn drop(&mut self) {
+        // A source (a hardware decoder and its FFmpeg) can take hundreds of milliseconds to drop;
+        // the render thread has a frame to draw. The pending start, if any, is dropped by its helper
+        // thread when the receiver goes away.
+        if let Some(s) = self.stinger.take() {
+            let _ = thread::Builder::new()
+                .name("stinger-drop".into())
+                .spawn(move || drop(s));
+        }
+    }
+}
+
+/// Resolves a transition's luma wipe map once (the render crate caches it; this saves a lock and a
+/// key allocation per frame).
+fn transition_luma(kind: &ferrous_core::TransitionKind, w: u32, h: u32) -> Option<Arc<Vec<u8>>> {
+    match kind {
+        ferrous_core::TransitionKind::Luma { wipe, image, .. } => Some(
+            ferrous_render::transitions::luma_map(wipe, image.as_deref(), w, h),
+        ),
+        _ => None,
+    }
+}
+
+/// Starts a stinger/matte video's source on a helper thread, so creating its decoder doesn't hold
+/// up the frame where the scene changes.
+fn start_stinger(
+    kind: &ferrous_core::TransitionKind,
+    env: &SourceEnv,
+    fps: u32,
+) -> (
+    Option<Box<dyn Source>>,
+    Option<Receiver<anyhow::Result<Box<dyn Source>>>>,
+) {
+    let path = match kind {
+        ferrous_core::TransitionKind::Stinger { path, .. }
+        | ferrous_core::TransitionKind::Matte { path, .. } => path,
+        _ => return (None, None),
+    };
+    let config = SourceConfig::Media {
+        input: path.display().to_string(),
+        looping: false,
+        hw_decode: true,
+    };
+    let ctx = ferrous_capture::SourceContext {
+        ffmpeg: env.ffmpeg.clone(),
+        audio: None,
+        item_id: 0,
+        fps,
+    };
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    let spawned = thread::Builder::new()
+        .name("stinger-start".into())
+        .spawn(move || {
+            let _ = tx.send(ferrous_capture::create_source(&config, &ctx));
+        });
+    match spawned {
+        Ok(_) => (None, Some(rx)),
+        Err(e) => {
+            log::warn!("stinger: couldn't start its source thread: {e}");
+            (None, None)
+        }
+    }
+}
+
+/// Takes a stinger source's result once its helper thread finishes.
+fn poll_stinger(t: &mut ActiveTransition) {
+    let Some(rx) = &t.stinger_rx else { return };
+    match rx.try_recv() {
+        Ok(Ok(s)) => {
+            t.stinger = Some(s);
+            t.stinger_rx = None;
+        }
+        Ok(Err(e)) => {
+            log::warn!("stinger: {e}");
+            t.stinger_rx = None;
+        }
+        Err(crossbeam_channel::TryRecvError::Empty) => {}
+        Err(crossbeam_channel::TryRecvError::Disconnected) => t.stinger_rx = None,
+    }
 }
 
 /// A frame waiting for its source's video filters.
@@ -4290,6 +4500,106 @@ mod idle_tests {
         cache.get_mut(&hidden).unwrap().last_attempt = Instant::now() - Duration::from_secs(60); // past the retry throttle
         sync_sources(&mut cache, &c, &env, &on_screen);
         assert!(cache[&hidden].source.is_some());
+    }
+}
+
+#[cfg(test)]
+mod preview_and_vertical_tests {
+    use super::*;
+
+    fn config(max_fps: u32) -> PreviewConfig {
+        PreviewConfig {
+            max_fps,
+            ..PreviewConfig::default()
+        }
+    }
+
+    /// A vertical FFmpeg output that takes the GPU's NV12 must make the vertical renderer produce it;
+    /// BGRA is only wanted when a CPU consumer looks at the picture. This is the audit's correctness
+    /// bug: NV12-only vertical outputs used to get a frame with neither pixels nor planes.
+    #[test]
+    fn vertical_nv12_is_produced_for_nv12_only_outputs() {
+        assert_eq!(vertical_pixels([]), (false, false), "nothing wants pixels");
+        assert_eq!(
+            vertical_pixels([(true, false)]),
+            (true, false),
+            "an NV12-only FFmpeg output needs planes but no BGRA"
+        );
+        assert_eq!(
+            vertical_pixels([(false, true)]),
+            (false, true),
+            "an FFmpeg output on BGRA needs pixels but no planes"
+        );
+        assert_eq!(
+            vertical_pixels([(true, false), (false, true)]),
+            (true, true),
+            "both consumers: the frame carries both"
+        );
+        // A zero-copy GPU encoder takes neither the CPU picture nor the NV12 planes.
+        assert_eq!(vertical_pixels([(false, false)]), (false, false));
+    }
+
+    /// The vertical canvas composes on a due preview (its cap honoured) or when an output/transition
+    /// needs it; a preview the UI doesn't show doesn't keep it composing.
+    #[test]
+    fn the_vertical_canvas_composes_only_when_it_is_used() {
+        let mut p = config(30);
+        assert!(!preview_is_due(&p, 1, 60), "capped: odd frame is off");
+        assert!(preview_is_due(&p, 2, 60), "capped: due on the even frame");
+        assert!(!vertical_needed(false, &p, false, false));
+        assert!(
+            vertical_needed(true, &p, false, false),
+            "a due vertical preview is enough"
+        );
+        assert!(vertical_preview_due(true, &p));
+        p.vertical = false;
+        assert!(!vertical_preview_due(true, &p));
+        assert!(
+            !vertical_needed(true, &p, false, false),
+            "hidden vertical preview composes nothing"
+        );
+        assert!(
+            vertical_needed(false, &p, true, false),
+            "an output needs it"
+        );
+        assert!(
+            vertical_needed(false, &p, false, true),
+            "a transition needs it"
+        );
+        p.vertical = true;
+        assert!(vertical_needed(true, &p, false, false));
+        assert_eq!(preview_divisor(0, 60), 1, "uncapped: every frame");
+    }
+
+    /// Preview composition is gated on the cap, on which canvas the UI shows, and (with pipelining)
+    /// on the frame before a due one; the studio canvas only composes when its preview is due.
+    #[test]
+    fn previews_are_gated_on_being_due_and_shown() {
+        assert!(!canvas_preview_soon(false, false, true, true));
+        assert!(canvas_preview_soon(true, false, false, true));
+        assert!(
+            canvas_preview_soon(false, true, true, true),
+            "pipelined: the frame before a due one draws with the preview"
+        );
+        assert!(
+            !canvas_preview_soon(false, true, false, true),
+            "synchronous read-back needs no look-ahead"
+        );
+        assert!(
+            !canvas_preview_soon(true, true, true, false),
+            "a hidden preview draws none"
+        );
+        let mut off = config(30);
+        off.enabled = false;
+        assert!(!preview_is_due(&off, 2, 60), "no preview at all");
+        assert!(preview_is_due(&config(0), 7, 60), "uncapped: every frame");
+
+        assert!(!studio_preview_on(None, true), "studio mode is off");
+        assert!(
+            !studio_preview_on(Some(2), false),
+            "no studio preview on an off frame (the program keeps pipelining)"
+        );
+        assert!(studio_preview_on(Some(2), true));
     }
 }
 
