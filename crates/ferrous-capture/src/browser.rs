@@ -102,7 +102,13 @@ fn decode_frame(bytes: &[u8]) -> Option<VideoFrame> {
         image::DynamicImage::ImageRgb8(img) => {
             let (w, h) = img.dimensions();
             let mut data = vec![0u8; w as usize * h as usize * 4];
-            for (rgb, bgra) in img.into_raw().chunks_exact(3).zip(data.chunks_exact_mut(4)) {
+            for (rgb, bgra) in img
+                .into_raw()
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .zip(data.as_chunks_mut::<4>().0.iter_mut())
+            {
                 bgra[0] = rgb[2];
                 bgra[1] = rgb[1];
                 bgra[2] = rgb[0];

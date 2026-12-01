@@ -2776,9 +2776,9 @@ impl GpuCompositor {
         self.last_wait_ms = waited.elapsed().as_secs_f32() * 1000.0;
         self.stalls = 0;
         let pending = self.slots[slot].nv12;
-        let nv12_buf = pending.and_then(|p| {
+        let nv12_buf = pending.map(|p| {
             let len = p.key.out.0 as usize * p.key.out.1 as usize * 3 / 2;
-            Some(self.nv12_buffer(len))
+            self.nv12_buffer(len)
         });
         if nv12_buf.is_none() {
             // Nothing wants NV12 any more (the Link stopped, its receiver left): let the spare buffers go.
@@ -4513,9 +4513,9 @@ mod tests {
     /// A smooth, deterministic full-canvas picture: downsample differences are differences of
     /// sampling position, not of content that falls between samples.
     fn smooth(w: u32, h: u32) -> VideoFrame {
-        let mut data = vec![0u8; (w as usize * h as usize * 4) as usize];
+        let mut data = vec![0u8; w as usize * h as usize * 4];
         for (y, row) in data.chunks_exact_mut(w as usize * 4).enumerate() {
-            for (x, px) in row.chunks_exact_mut(4).enumerate() {
+            for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 px[0] = (x * 255 / w.max(1) as usize) as u8;
                 px[1] = (y * 255 / h.max(1) as usize) as u8;
                 px[2] = ((x + y) * 255 / (w + h) as usize) as u8;
@@ -4528,7 +4528,7 @@ mod tests {
     fn median_ms(samples: &mut [f64]) -> f64 {
         samples.sort_by(f64::total_cmp);
         let n = samples.len();
-        if n % 2 == 0 {
+        if n.is_multiple_of(2) {
             (samples[n / 2 - 1] + samples[n / 2]) / 2.0
         } else {
             samples[n / 2]
@@ -4538,9 +4538,9 @@ mod tests {
     /// A busy, deterministic picture with thin "text" strokes, a 2px checkerboard and smooth ramps:
     /// a downscale that skips source pixels (plain bilinear) visibly loses the strokes from it.
     fn detailed(w: u32, h: u32) -> VideoFrame {
-        let mut data = vec![0u8; (w as usize * h as usize * 4) as usize];
+        let mut data = vec![0u8; w as usize * h as usize * 4];
         for (y, row) in data.chunks_exact_mut(w as usize * 4).enumerate() {
-            for (x, px) in row.chunks_exact_mut(4).enumerate() {
+            for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 let (x, y) = (x as u32, y as u32);
                 let stroke = x % 17 < 2 || y % 23 < 2;
                 let checker = ((x / 2) ^ (y / 2)) & 1;
@@ -4638,6 +4638,7 @@ mod tests {
         let y_len = w * h;
         let (g_y, g_uv) = got.split_at(y_len);
         let (c_y, c_uv) = cpu.split_at(y_len);
+        #[allow(clippy::type_complexity)] // a literal table of two planes
         let cases: [(&[u8], &[u8], &str, usize, usize); 2] =
             [(g_y, c_y, "Y", w, h), (g_uv, c_uv, "UV", w, h / 2)];
         for (g, c, name, pw, ph) in cases {
@@ -4655,7 +4656,9 @@ mod tests {
     }
 
     fn rgba_luma(rgba: &[u8]) -> Vec<u8> {
-        rgba.chunks_exact(4)
+        rgba.as_chunks::<4>()
+            .0
+            .iter()
             .map(|p| ((p[0] as u32 * 77 + p[1] as u32 * 150 + p[2] as u32 * 29) >> 8) as u8)
             .collect()
     }

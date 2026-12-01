@@ -2545,6 +2545,7 @@ mod hardware {
             "this test needs the NVIDIA NVENC driver"
         );
         let device = open_device().expect("D3D12 device on an NVIDIA adapter");
+        #[allow(clippy::type_complexity)] // a literal table of named mode edits
         let modes: Vec<(&str, Box<dyn Fn(&mut Config)>)> = vec![
             ("tuning ll", Box::new(|c| c.tuning = Tuning::Ll)),
             ("tuning ull", Box::new(|c| c.tuning = Tuning::Ull)),
@@ -2630,7 +2631,7 @@ mod hardware {
 
             // A structural change is refused up front, leaving the live session alone.
             let structural = Config {
-                output: (W / 2 & !1, H / 2 & !1),
+                output: ((W / 2) & !1, (H / 2) & !1),
                 ..cfg.clone()
             };
             assert_eq!(

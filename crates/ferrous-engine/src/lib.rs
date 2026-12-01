@@ -6253,6 +6253,7 @@ mod zero_copy_tests {
         use ferrous_render::ferrous_nvenc::{Codec, Rate};
         let base = base_config();
         let key = EncoderKey::new(&base);
+        #[allow(clippy::type_complexity)] // a literal table of config edits
         let changes: Vec<(
             &str,
             Box<dyn Fn(&mut ferrous_render::ferrous_nvenc::Config)>,
@@ -6334,7 +6335,7 @@ mod zero_copy_tests {
         assert_ne!(keys[0], keys[2]);
         let mut unique: Vec<&EncoderKey> = Vec::new();
         for k in &keys {
-            if !unique.iter().any(|u| *u == k) {
+            if !unique.contains(&k) {
                 unique.push(k);
             }
         }

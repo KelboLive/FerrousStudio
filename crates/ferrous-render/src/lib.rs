@@ -2695,7 +2695,7 @@ mod tests {
             }]
         }
         let mut px = vec![0u8; 8 * 4];
-        for (i, p) in px.chunks_exact_mut(4).enumerate() {
+        for (i, p) in px.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             p[0] = (i as u8).wrapping_mul(31).wrapping_add(7);
             p[1] = (i as u8).wrapping_mul(17).wrapping_add(3);
             p[2] = (i as u8).wrapping_mul(11).wrapping_add(5);
@@ -3511,9 +3511,9 @@ mod tests {
     /// A deterministic picture with detail at several scales (band-limited, so the GPU's bilinear
     /// taps and `preview_rgba`'s box filter see the same content).
     fn detailed(w: u32, h: u32) -> VideoFrame {
-        let mut data = vec![0u8; (w as usize * h as usize * 4) as usize];
+        let mut data = vec![0u8; w as usize * h as usize * 4];
         for (y, row) in data.chunks_exact_mut(w as usize * 4).enumerate() {
-            for (x, px) in row.chunks_exact_mut(4).enumerate() {
+            for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 let (fx, fy) = (x as f32 / w as f32, y as f32 / h as f32);
                 let tau = std::f32::consts::TAU;
                 let r = 0.5 + 0.25 * (fx * 31.0 * tau).sin() + 0.25 * (fy * 17.0 * tau).cos();

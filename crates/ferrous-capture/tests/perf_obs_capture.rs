@@ -20,7 +20,7 @@ use ferrous_capture::{Source, TestPatternSource};
 fn stats(samples: &mut [f64]) -> (f64, f64) {
     samples.sort_by(f64::total_cmp);
     let n = samples.len();
-    let median = if n % 2 == 0 {
+    let median = if n.is_multiple_of(2) {
         (samples[n / 2 - 1] + samples[n / 2]) / 2.0
     } else {
         samples[n / 2]
@@ -92,5 +92,3 @@ fn test_pattern_reuses_one_frame_per_sample_group() {
         .count();
     println!("perf\ttest pattern 1440p, 4 samples\tregenerated={distinct}/4");
 }
-
-

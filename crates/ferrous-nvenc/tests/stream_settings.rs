@@ -140,9 +140,7 @@ impl Source {
 /// and quality respond to the encoder settings instead of compressing to nothing.
 fn make_source(dir: &Path, w: u32, h: u32, frames: usize) -> Result<Source, String> {
     let yuv = dir.join(format!("src-{w}x{h}-{frames}.yuv"));
-    let graph = format!(
-        "testsrc2=size={w}x{h}:rate={FPS},noise=alls=14:allf=t+u,format=yuv420p"
-    );
+    let graph = format!("testsrc2=size={w}x{h}:rate={FPS},noise=alls=14:allf=t+u,format=yuv420p");
     let mut cmd = Command::new(ffmpeg());
     cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error"])
         .args(["-f", "lavfi", "-i", &graph])
@@ -283,12 +281,7 @@ impl Sampler {
         }
         let n = per_time.len() as f64;
         let avg = |i: usize| per_time.iter().map(|(_, v)| v[i]).sum::<f64>() / n;
-        let max = |i: usize| {
-            per_time
-                .iter()
-                .map(|(_, v)| v[i])
-                .fold(f64::MIN, f64::max)
-        };
+        let max = |i: usize| per_time.iter().map(|(_, v)| v[i]).fold(f64::MIN, f64::max);
         Window {
             gpu3d_avg: avg(0),
             gpu3d_max: max(0),
@@ -542,6 +535,7 @@ fn cases(full: bool) -> Vec<Case> {
     v
 }
 
+#[allow(dead_code)] // the report writer reads a subset of the columns
 struct Row {
     path: &'static str,
     params: String,
@@ -675,10 +669,7 @@ mod inproc {
             let desc = unsafe { adapter.GetDesc1() }?;
             if desc.VendorId == 0x10DE {
                 let name = String::from_utf16_lossy(&desc.Description);
-                eprintln!(
-                    "hardware: using {}",
-                    name.trim_end_matches('\0')
-                );
+                eprintln!("hardware: using {}", name.trim_end_matches('\0'));
                 let adapter: IUnknown = adapter.cast()?;
                 let mut device = None;
                 unsafe {
@@ -772,8 +763,10 @@ mod inproc {
         /// GPU has finished the copy that used it (the encoder's free fence gates `acquire`).
         pub fn prepare_feed(&mut self, n: usize) -> anyhow::Result<()> {
             while self.feed_rows.len() < n {
-                let allocator: ID3D12CommandAllocator =
-                    unsafe { self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)? };
+                let allocator: ID3D12CommandAllocator = unsafe {
+                    self.device
+                        .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?
+                };
                 let list: ID3D12GraphicsCommandList = unsafe {
                     self.device.CreateCommandList(
                         0,
@@ -807,10 +800,7 @@ mod inproc {
             self.wait()
         }
 
-        pub unsafe fn texture_array(
-            &self,
-            n: u32,
-        ) -> anyhow::Result<ID3D12Resource> {
+        pub unsafe fn texture_array(&self, n: u32) -> anyhow::Result<ID3D12Resource> {
             let mut tex = None;
             self.device.CreateCommittedResource(
                 &D3D12_HEAP_PROPERTIES {
@@ -881,10 +871,7 @@ mod inproc {
             let mut ptr = std::ptr::null_mut();
             upload.Map(0, None, Some(&mut ptr))?;
             {
-                let dst = std::slice::from_raw_parts_mut(
-                    ptr.cast::<u8>(),
-                    self.size as usize,
-                );
+                let dst = std::slice::from_raw_parts_mut(ptr.cast::<u8>(), self.size as usize);
                 let src_row = (self.w * 4) as usize;
                 for y in 0..self.h as usize {
                     dst[y * self.row_pitch as usize..][..src_row]
@@ -892,10 +879,21 @@ mod inproc {
                 }
             }
             upload.Unmap(0, None);
-            self.list.Reset(&self.allocator, None::<&ID3D12PipelineState>)?;
+            self.list
+                .Reset(&self.allocator, None::<&ID3D12PipelineState>)?;
             let mut b = [
-                barrier(tex, slice, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
-                barrier(tex, slice, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON),
+                barrier(
+                    tex,
+                    slice,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                ),
+                barrier(
+                    tex,
+                    slice,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_COMMON,
+                ),
             ];
             self.list.ResourceBarrier(&b[..1]);
             let mut src = D3D12_TEXTURE_COPY_LOCATION {
@@ -946,10 +944,30 @@ mod inproc {
             let (allocator, list) = &self.feed_rows[slot_index];
             list.Reset(allocator, None::<&ID3D12PipelineState>)?;
             let mut b = [
-                barrier(tex, slice, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                barrier(slot, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
-                barrier(slot, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON),
-                barrier(tex, slice, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON),
+                barrier(
+                    tex,
+                    slice,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                ),
+                barrier(
+                    slot,
+                    D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                ),
+                barrier(
+                    slot,
+                    D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_COMMON,
+                ),
+                barrier(
+                    tex,
+                    slice,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_COMMON,
+                ),
             ];
             list.ResourceBarrier(&b[..2]);
             let mut src = D3D12_TEXTURE_COPY_LOCATION {
@@ -962,7 +980,9 @@ mod inproc {
             let mut dst = D3D12_TEXTURE_COPY_LOCATION {
                 pResource: std::mem::ManuallyDrop::new(Some(slot.clone())),
                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    SubresourceIndex: 0,
+                },
             };
             list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
             std::mem::ManuallyDrop::drop(&mut src.pResource);
@@ -1014,10 +1034,21 @@ mod inproc {
             let mut sink = vec![0u8; self.w as usize * self.h as usize * 4];
             let start = Instant::now();
             for _ in 0..iters {
-                self.list.Reset(&self.allocator, None::<&ID3D12PipelineState>)?;
+                self.list
+                    .Reset(&self.allocator, None::<&ID3D12PipelineState>)?;
                 let mut b = [
-                    barrier(&tex, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                    barrier(&tex, 0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON),
+                    barrier(
+                        &tex,
+                        0,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    ),
+                    barrier(
+                        &tex,
+                        0,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_COMMON,
+                    ),
                 ];
                 self.list.ResourceBarrier(&b[..1]);
                 let mut dst = D3D12_TEXTURE_COPY_LOCATION {
@@ -1039,7 +1070,9 @@ mod inproc {
                 let mut src = D3D12_TEXTURE_COPY_LOCATION {
                     pResource: std::mem::ManuallyDrop::new(Some(tex.clone())),
                     Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        SubresourceIndex: 0,
+                    },
                 };
                 self.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
                 std::mem::ManuallyDrop::drop(&mut dst.pResource);
@@ -1053,10 +1086,7 @@ mod inproc {
                 let mut ptr = std::ptr::null_mut();
                 buf.Map(0, None, Some(&mut ptr))?;
                 {
-                    let src = std::slice::from_raw_parts(
-                        ptr.cast::<u8>(),
-                        self.size as usize,
-                    );
+                    let src = std::slice::from_raw_parts(ptr.cast::<u8>(), self.size as usize);
                     let row = (self.w * 4) as usize;
                     for y in 0..self.h as usize {
                         let line = &src[y * self.row_pitch as usize..][..row];
@@ -1074,6 +1104,7 @@ mod inproc {
         pub packets: usize,
     }
 
+    #[allow(dead_code)] // counters kept for the benchmark report
     pub struct Run {
         pub seconds: f64,
         pub encoded: Encoded,
@@ -1090,11 +1121,7 @@ mod inproc {
     }
 
     impl Canvas {
-        pub unsafe fn build(
-            gpu: &mut Gpu,
-            bgra: &[u8],
-            frames: usize,
-        ) -> anyhow::Result<Self> {
+        pub unsafe fn build(gpu: &mut Gpu, bgra: &[u8], frames: usize) -> anyhow::Result<Self> {
             let frame_bytes = gpu.w as usize * gpu.h as usize * 4;
             let per_chunk = frames.min(128);
             let upload = gpu.upload_buffer()?;
@@ -1245,7 +1272,10 @@ fn write_reports(dir: &Path, rows: &[Row], readbacks: &[(u32, u32, f64)], notes:
             r.q.vmaf.map(|v| format!("{v:.2}")).unwrap_or_default(),
         );
     }
-    let _ = writeln!(md, "\n## Readback micro-benchmark (BGRA, GPU->CPU, map + row copy)\n");
+    let _ = writeln!(
+        md,
+        "\n## Readback micro-benchmark (BGRA, GPU->CPU, map + row copy)\n"
+    );
     let _ = writeln!(md, "| size | ms/frame | MB/frame | effective GB/s |");
     let _ = writeln!(md, "|---|---|---|---|");
     for (w, h, ms) in readbacks {
@@ -1287,7 +1317,10 @@ fn stream_settings() {
         eprintln!("warning: nvidia-smi not available; GPU utilisation will be blank");
     }
     if let Ok(out) = Command::new("nvidia-smi")
-        .args(["--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"])
+        .args([
+            "--query-gpu=utilization.gpu",
+            "--format=csv,noheader,nounits",
+        ])
         .output()
     {
         let busy: f64 = String::from_utf8_lossy(&out.stdout)
@@ -1322,110 +1355,109 @@ fn stream_settings() {
 
         // --- FFmpeg NVENC subprocess sweep -----------------------------------------------------
         if std::env::var_os("FERROUS_BENCH_SKIP_FFMPEG").is_none() {
-        println!("-- ffmpeg nvenc sweep --");
-        for case in cases(short == 1080) {
-            let p = case.params;
-            if let Ok(only) = std::env::var("FERROUS_BENCH_ONLY") {
-                if !only.is_empty() && !p.label().contains(&only) {
+            println!("-- ffmpeg nvenc sweep --");
+            for case in cases(short == 1080) {
+                let p = case.params;
+                if let Ok(only) = std::env::var("FERROUS_BENCH_ONLY") {
+                    if !only.is_empty() && !p.label().contains(&only) {
+                        continue;
+                    }
+                }
+                let out = dir.join(format!("ff-{w}-{}-{}.h264", rows.len(), p.preset));
+                // Repeat runs: the spread tells how noisy this machine was. Quality is deterministic.
+                let mut wall_min = f64::MAX;
+                let mut wall_slow: f64 = 0.0;
+                let mut failed = None;
+                let repeats: usize = std::env::var("FERROUS_BENCH_REPEATS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(2);
+                for _ in 0..repeats {
+                    match encode_ffmpeg(&src, &out, kbps, p) {
+                        Ok((s, _)) => {
+                            wall_min = wall_min.min(s);
+                            wall_slow = wall_slow.max(s);
+                        }
+                        Err(e) => {
+                            failed = Some(e);
+                            break;
+                        }
+                    }
+                }
+                if let Some(e) = failed {
+                    eprintln!("skip {}: {e}", p.label());
                     continue;
                 }
-            }
-            let out = dir.join(format!("ff-{w}-{}-{}.h264", rows.len(), p.preset));
-            // Repeat runs: the spread tells how noisy this machine was. Quality is deterministic.
-            let mut wall_min = f64::MAX;
-            let mut wall_slow: f64 = 0.0;
-            let mut failed = None;
-            let repeats: usize = std::env::var("FERROUS_BENCH_REPEATS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(2);
-            for _ in 0..repeats {
-                match encode_ffmpeg(&src, &out, kbps, p) {
-                    Ok((s, _)) => {
-                        wall_min = wall_min.min(s);
-                        wall_slow = wall_slow.max(s);
-                    }
+                let bytes = fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+                let q = quality(&src, &out, case.vmaf);
+                // Throughput and utilisation come from one long encode (three loops of the source):
+                // 900 frames amortise FFmpeg's ~0.3-0.5 s start-up, which otherwise dominates a fast
+                // preset's 300-frame run, and give the 250 ms nvidia-smi samples a steady state.
+                let probe_start = now_ms();
+                let me = std::process::id();
+                let probe = match encode_ffmpeg_loops(
+                    &src,
+                    &out,
+                    kbps,
+                    p,
+                    3,
+                    Some(&|pid| {
+                        if let Some(s) = &sampler {
+                            s.set_pids(&[me, pid]);
+                        }
+                    }),
+                ) {
+                    Ok((seconds, pid)) => Some((seconds, pid)),
                     Err(e) => {
-                        failed = Some(e);
-                        break;
+                        eprintln!("probe {}: {e}", p.label());
+                        None
                     }
+                };
+                let probe_end = now_ms();
+                if let Some(s) = &sampler {
+                    s.set_pids(&[me]);
                 }
+                let Some((seconds, pid)) = probe else {
+                    continue;
+                };
+                let q2 = sample_window(&sampler, probe_start, probe_end, &[me, pid]);
+                let timed = frames * 3;
+                let secs_content = frames as f64 / FPS as f64;
+                rows.push(Row {
+                    path: "ffmpeg",
+                    params: p.label(),
+                    frames: timed,
+                    seconds,
+                    ms_per_frame: seconds * 1000.0 / timed as f64,
+                    fps: timed as f64 / seconds,
+                    spread: if wall_min > 0.0 && wall_min.is_finite() {
+                        wall_slow / wall_min
+                    } else {
+                        f64::NAN
+                    },
+                    kbps: bytes as f64 * 8.0 / 1000.0 / secs_content,
+                    window: q2,
+                    q,
+                });
+                println!(
+                    "{:38} {:7.1} fps  {:6.2} ms/f  3d {:3.0}% enc {:3.0}%  n={} ssim {:?}",
+                    p.label(),
+                    rows.last().unwrap().fps,
+                    rows.last().unwrap().ms_per_frame,
+                    rows.last().unwrap().window.gpu3d_avg,
+                    rows.last().unwrap().window.enc_avg,
+                    rows.last().unwrap().window.samples,
+                    q.ssim
+                );
+                let _ = fs::remove_file(&out);
             }
-            if let Some(e) = failed {
-                eprintln!("skip {}: {e}", p.label());
-                continue;
-            }
-            let bytes = fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
-            let q = quality(&src, &out, case.vmaf);
-            // Throughput and utilisation come from one long encode (three loops of the source):
-            // 900 frames amortise FFmpeg's ~0.3-0.5 s start-up, which otherwise dominates a fast
-            // preset's 300-frame run, and give the 250 ms nvidia-smi samples a steady state.
-            let probe_start = now_ms();
-            let me = std::process::id();
-            let probe = match encode_ffmpeg_loops(
-                &src,
-                &out,
-                kbps,
-                p,
-                3,
-                Some(&|pid| {
-                    if let Some(s) = &sampler {
-                        s.set_pids(&[me, pid]);
-                    }
-                }),
-            ) {
-                Ok((seconds, pid)) => Some((seconds, pid)),
-                Err(e) => {
-                    eprintln!("probe {}: {e}", p.label());
-                    None
-                }
-            };
-            let probe_end = now_ms();
-            if let Some(s) = &sampler {
-                s.set_pids(&[me]);
-            }
-            let Some((seconds, pid)) = probe else {
-                continue;
-            };
-            let q2 = sample_window(&sampler, probe_start, probe_end, &[me, pid]);
-            let timed = frames * 3;
-            let secs_content = frames as f64 / FPS as f64;
-            rows.push(Row {
-                path: "ffmpeg",
-                params: p.label(),
-                frames: timed,
-                seconds,
-                ms_per_frame: seconds * 1000.0 / timed as f64,
-                fps: timed as f64 / seconds,
-                spread: if wall_min > 0.0 && wall_min.is_finite() {
-                    wall_slow / wall_min
-                } else {
-                    f64::NAN
-                },
-                kbps: bytes as f64 * 8.0 / 1000.0 / secs_content,
-                window: q2,
-                q,
-            });
-            println!(
-                "{:38} {:7.1} fps  {:6.2} ms/f  3d {:3.0}% enc {:3.0}%  n={} ssim {:?}",
-                p.label(),
-                rows.last().unwrap().fps,
-                rows.last().unwrap().ms_per_frame,
-                rows.last().unwrap().window.gpu3d_avg,
-                rows.last().unwrap().window.enc_avg,
-                rows.last().unwrap().window.samples,
-                q.ssim
-            );
-            let _ = fs::remove_file(&out);
-        }
         } // end unless FERROUS_BENCH_SKIP_FFMPEG
 
         // --- Readback cost --------------------------------------------------------------------
         // SAFETY: the device is created below and lives for the call.
         let device = inproc::open_device().expect("NVIDIA D3D12 device");
-        let mut readback_gpu = unsafe {
-            inproc::Gpu::new(device.clone(), w, h).expect("copy queue")
-        };
+        let mut readback_gpu =
+            unsafe { inproc::Gpu::new(device.clone(), w, h).expect("copy queue") };
         let ms = unsafe { readback_gpu.readback_cost(60).expect("readback benchmark") };
         readbacks.push((w, h, ms));
         println!("BGRA readback {w}x{h}: {ms:.2} ms/frame");
@@ -1440,10 +1472,7 @@ fn stream_settings() {
             inproc::Canvas::build(&mut gpu, &bgra, frames).expect("canvas")
         };
         let mut setups: Vec<(&str, ferrous_nvenc::Config)> = vec![
-            (
-                "p5 la0 mp0 bf2",
-                config(w, h, kbps, 5, false, false, 2),
-            ),
+            ("p5 la0 mp0 bf2", config(w, h, kbps, 5, false, false, 2)),
             ("p5 la20 mp0 bf2", config(w, h, kbps, 5, true, false, 2)),
             ("p5 la0 mp1 bf2", config(w, h, kbps, 5, false, true, 2)),
             ("p7 la0 mp1 bf2", config(w, h, kbps, 7, false, true, 2)),
@@ -1523,11 +1552,12 @@ fn stream_settings() {
         let _ = fs::remove_file(&src.yuv);
     }
 
-    notes.push(format!(
-        "in-process rows use the production `ferrous_nvenc::Config`: tuning is always \
-         HQ, AQ is always on, look-ahead is 0 or 20, multipass off or qres/fullres by preset \
-         (>= p6 => fullres), B-frames 0-4. Tune/AQ/depth/multipass-mode sweeps are FFmpeg-only."
-    ));
+    notes.push(
+        "in-process rows use the production `ferrous_nvenc::Config`: tuning, AQ strength, \
+         look-ahead depth and multipass mode are configurable; defaults are HQ, AQ 8, look-ahead \
+         0 or 20, and qres/fullres by preset (>= p6 => fullres), B-frames 0-4."
+            .to_string(),
+    );
     notes.push(
         "ffmpeg rows include process start/stop and reading the raw source from disk \
          (~0.3-0.6 GB); at 300 frames that is under 5% of a 2-5 s run."
@@ -1536,12 +1566,7 @@ fn stream_settings() {
     write_reports(&dir, &rows, &readbacks, &notes);
 }
 
-fn sample_window(
-    sampler: &Option<Sampler>,
-    start_ms: u64,
-    end_ms: u64,
-    pids: &[u32],
-) -> Window {
+fn sample_window(sampler: &Option<Sampler>, start_ms: u64, end_ms: u64, pids: &[u32]) -> Window {
     match sampler {
         Some(s) => s.window(start_ms, end_ms, pids),
         None => Window {

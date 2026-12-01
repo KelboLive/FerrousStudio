@@ -43,13 +43,15 @@ fn measure<F: FnMut()>(warmup: usize, iters: usize, mut f: F) -> (f64, f64) {
 fn stats(samples: &mut [f64]) -> (f64, f64) {
     samples.sort_by(f64::total_cmp);
     let n = samples.len();
-    let median = if n % 2 == 0 {
+    let median = if n.is_multiple_of(2) {
         (samples[n / 2 - 1] + samples[n / 2]) / 2.0
     } else {
         samples[n / 2]
     };
     // Nearest-rank p95.
-    let idx = ((n as f64 * 0.95).ceil() as usize).saturating_sub(1).min(n - 1);
+    let idx = ((n as f64 * 0.95).ceil() as usize)
+        .saturating_sub(1)
+        .min(n - 1);
     (median, samples[idx])
 }
 
@@ -59,9 +61,9 @@ fn report(name: &str, (median, p95): (f64, f64)) {
 
 /// A deterministic BGRA frame. Integer arithmetic only, so every run makes the same pixels.
 fn pattern(width: u32, height: u32, seed: u32) -> VideoFrame {
-    let mut data = vec![0u8; (width as usize * height as usize * 4) as usize];
+    let mut data = vec![0u8; width as usize * height as usize * 4];
     for (y, row) in data.chunks_exact_mut(width as usize * 4).enumerate() {
-        for (x, px) in row.chunks_exact_mut(4).enumerate() {
+        for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let x = x as u32;
             let y = y as u32;
             let s = seed.wrapping_mul(2_654_435_761);
@@ -152,10 +154,16 @@ fn bench_scene(r: &mut Renderer, scene: &Scene, filters: &[GpuFilter]) -> (f64, 
 fn bench_1440p_10_layers_gpu() {
     let scene = ten_layer_scene();
     let mut r = gpu_renderer(2560, 1440);
-    report("1440p/10 layers GPU + BGRA readback", bench_scene(&mut r, &scene, NO_FILTERS));
+    report(
+        "1440p/10 layers GPU + BGRA readback",
+        bench_scene(&mut r, &scene, NO_FILTERS),
+    );
 
     r.set_bgra(false);
-    report("1440p/10 layers GPU only (no readback)", bench_scene(&mut r, &scene, NO_FILTERS));
+    report(
+        "1440p/10 layers GPU only (no readback)",
+        bench_scene(&mut r, &scene, NO_FILTERS),
+    );
 }
 
 /// 1440p, twenty layers of which ten are fully offscreen (culling change). The all-visible
@@ -373,7 +381,12 @@ fn bgra_to_rgba_rows(frame: &VideoFrame) -> Vec<u8> {
     let mut rgba = vec![0u8; row * h];
     for (y, dst) in rgba.chunks_exact_mut(row).enumerate() {
         let src = &frame.data[y * row..][..row];
-        for (px, out) in src.as_chunks::<4>().0.iter().zip(dst.as_chunks_mut::<4>().0) {
+        for (px, out) in src
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst.as_chunks_mut::<4>().0)
+        {
             out[0] = px[2];
             out[1] = px[1];
             out[2] = px[0];
@@ -431,7 +444,11 @@ fn bench_timestamp_gating() {
     let stats = std::env::var_os("FERROUS_GPU_STATS").is_some();
     println!(
         "perf\ttimestamp mode\t{}",
-        if stats { "FERROUS_GPU_STATS=set" } else { "FERROUS_GPU_STATS=unset" }
+        if stats {
+            "FERROUS_GPU_STATS=set"
+        } else {
+            "FERROUS_GPU_STATS=unset"
+        }
     );
     let ls = layers(&scene, NO_FILTERS);
     // Timestamps resolve with the frame that is read back, so check after a few frames rather than

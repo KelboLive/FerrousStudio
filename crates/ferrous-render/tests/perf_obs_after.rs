@@ -41,7 +41,7 @@ fn measure<F: FnMut()>(warmup: usize, iters: usize, mut f: F) -> (f64, f64) {
 fn stats(samples: &mut [f64]) -> (f64, f64) {
     samples.sort_by(f64::total_cmp);
     let n = samples.len();
-    let median = if n % 2 == 0 {
+    let median = if n.is_multiple_of(2) {
         (samples[n / 2 - 1] + samples[n / 2]) / 2.0
     } else {
         samples[n / 2]
@@ -64,9 +64,9 @@ fn report_speedup(name: &str, old: f64, new: f64) {
 }
 
 fn pattern(width: u32, height: u32, seed: u32) -> VideoFrame {
-    let mut data = vec![0u8; (width as usize * height as usize * 4) as usize];
+    let mut data = vec![0u8; width as usize * height as usize * 4];
     for (y, row) in data.chunks_exact_mut(width as usize * 4).enumerate() {
-        for (x, px) in row.chunks_exact_mut(4).enumerate() {
+        for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let x = x as u32;
             let y = y as u32;
             let s = seed.wrapping_mul(2_654_435_761);
@@ -133,7 +133,12 @@ fn crop_bgra_to_rgba(frame: &VideoFrame, crop: (u32, u32, u32, u32)) -> Vec<u8> 
     for (y, dst) in rgba.chunks_exact_mut(row).enumerate() {
         let start = ((cy as usize + y) * w + cx as usize) * 4;
         let src = &frame.data[start..start + row];
-        for (px, out) in src.as_chunks::<4>().0.iter().zip(dst.as_chunks_mut::<4>().0) {
+        for (px, out) in src
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst.as_chunks_mut::<4>().0)
+        {
             out[0] = px[2];
             out[1] = px[1];
             out[2] = px[0];
@@ -218,7 +223,10 @@ fn after_projector_auxiliary_preview() {
             .compose_auxiliary_preview(&ls, (800, 600), Some(crop))
             .expect("an auxiliary projector preview");
     });
-    report("projector new: compose_auxiliary_preview(800x600 crop)", new);
+    report(
+        "projector new: compose_auxiliary_preview(800x600 crop)",
+        new,
+    );
     report_speedup("projector", old.0, new.0);
 
     // Quality: the crop path should be the same pixels as the full-canvas crop.
@@ -260,7 +268,10 @@ fn after_scaled_nv12() {
             let composed = r.compose_timed(&ls);
             conv.convert(&composed.frame.data, &mut cpu_out);
         });
-        report(&format!("scaled NV12 {name} old: BGRA + CPU Converter"), old);
+        report(
+            &format!("scaled NV12 {name} old: BGRA + CPU Converter"),
+            old,
+        );
 
         // New: GPU composes, scales and converts to NV12; no BGRA read-back.
         r.set_bgra(false);
@@ -274,7 +285,10 @@ fn after_scaled_nv12() {
                 .expect("the GPU's scaled NV12");
             assert_eq!(nv.len(), conv.output_bytes());
         });
-        report(&format!("scaled NV12 {name} new: GPU convert + no read-back"), new);
+        report(
+            &format!("scaled NV12 {name} new: GPU convert + no read-back"),
+            new,
+        );
         report_speedup(&format!("scaled NV12 {name}"), old.0, new.0);
         r.set_nv12_size(None);
     }
@@ -316,7 +330,10 @@ fn after_multi_geometry_nv12_pool() {
         assert_eq!(a.size(), (1920, 1080));
         assert_eq!(b.size(), (1280, 720));
     });
-    report("multi-geometry new: 1 compose + 2 pooled NV12 conversions", new);
+    report(
+        "multi-geometry new: 1 compose + 2 pooled NV12 conversions",
+        new,
+    );
     report_speedup("multi-geometry", old.0, new.0);
 }
 

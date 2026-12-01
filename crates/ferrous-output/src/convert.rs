@@ -555,9 +555,9 @@ mod tests {
 
     /// A deterministic picture with detail at several scales, so a scaler error would show.
     fn detailed(w: u32, h: u32) -> Vec<u8> {
-        let mut data = vec![0u8; (w as usize * h as usize * 4) as usize];
+        let mut data = vec![0u8; w as usize * h as usize * 4];
         for (y, row) in data.chunks_exact_mut(w as usize * 4).enumerate() {
-            for (x, px) in row.chunks_exact_mut(4).enumerate() {
+            for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 let (fx, fy) = (x as f32 / w as f32, y as f32 / h as f32);
                 let tau = std::f32::consts::TAU;
                 px[0] = ((0.5 + 0.25 * ((fx * 7.0 - fy * 11.0) * tau).cos()) * 255.0) as u8;

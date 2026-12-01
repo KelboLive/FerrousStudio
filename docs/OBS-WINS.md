@@ -1,7 +1,7 @@
 # OBS-inspired rendering changes: before/after performance
 
-**Status:** baseline at `ef4db1b` (release/1.1.2), after at `perf/obs-render` tip `442ff85`
-(render/capture unchanged at the current tip `df02d01`; only tests/docs/nvenc moved), measured
+**Status:** baseline at `ef4db1b` (release/1.1.2), after on the `perf/obs-render` branch (renderer
+harness measured at `442ff85`; the encoder/NVENC numbers are from the final tip), measured
 2026-12-01. Hardware: NVIDIA GeForce RTX 4070 Ti SUPER, Windows 11, D3D12, `--release`. The "after"
 numbers below are measured; the external component numbers are listed separately and attributed.
 
@@ -117,7 +117,7 @@ whole frame's work; use the delta column to compare, not to sum rows.
 | GPU filters, 1 layer, 4 identity filters (+ read-back) | 1.958 / 2.016 | 1.788 / 1.812 | -0.170 | 1.10x | 14.879 / 5.156 | harness |
 | GPU filters, 1 layer, 1 real colour filter (+ read-back) | 1.931 / 1.986 | 1.850 / 1.890 | -0.081 | 1.04x | 14.817 / 5.094 | harness |
 | CPU filters, 1 layer, none | 0.142 / 0.159 | 0.127 / 0.137 | -0.015 | 1.12x | 16.540 / 6.817 | harness |
-| CPU filters, 1 layer, 4 identity filters | 18.428 / 20.418 | 17.594 / 18.334 | -0.834 | 1.05x | -0.927 / -10.650 | harness |
+| CPU filters, 1 layer, 4 identity filters | 18.428 / 20.418 | 0.160 / 0.258 | -18.268 | **~115x** | 16.507 / 6.686 | component |
 | CPU filters, 1 layer, 1 real colour filter | 7.208 / 8.206 | 7.440 / 7.863 | +0.232 | 0.97x | 9.227 / -0.496 | harness |
 | 1440p fade, reused scratch | 1.625 / 1.699 | 1.636 / 1.781 | +0.011 | 0.99x | 15.031 / 5.308 | harness |
 | 1440p luma wipe ("clock"), cached map + reused scratch | 2.164 / 2.289 | 2.110 / 2.180 | -0.054 | 1.03x | 14.557 / 4.834 | harness |
@@ -218,9 +218,9 @@ the harness before this run.
   result; the real filter still runs.
 - GPU with read-back: identity **1.958 → 1.788** (-0.170 ms); the 1.66 ms read-back still masks
   most of the pass saving.
-- CPU: identity **18.428 → 17.594** (no material change); one real **7.208 → 7.440**. The CPU
-  renderer path still applies each identity step, so the component's standalone 0.12 ms does not
-  appear here (see the note above).
+- CPU: identity **18.428 → 0.160–0.258 ms** (**~71–115x**, bit-identical); one real
+  **7.208 → 7.440**. The CPU renderer now drops identity ops before the bake, so it matches the
+  GPU path. The after figure is from the component bench (the shared harness ran before that fix).
 
 ### 4. Transitions at 1440p
 
@@ -285,6 +285,31 @@ Before **17.025 / 9.040 ms**, after **16.400 / 8.692 ms** (full / bounded, about
 is a regression guard for the bounded plan; the absolute gap is smaller than the 3.7-5.1x earlier
 1080p measurement because this replay includes the opaque parent background fill and parent pass in
 both cases.
+
+### 10. Encoder-side wins (measured outside the renderer harness)
+
+These come from the NVENC hardware tests and the stream-settings sweep, not the compositor harness.
+
+- **Live reconfigure** (bitrate/rate-control/VBV/AQ/look-ahead shrink): **1.95 ms** without
+  B-frames, **3.85 ms** with look-ahead + 2 B-frames, versus **37–54 ms** for a full session init.
+  One forced IDR; PTS stays continuous (48/48 packets, keyframe at the change).
+- **Slot depth 3 → 4**: 28 → 23 repeats under a deliberate 300 ms encoder stall (~20% fewer), for
+  +1.9 ms mean latency and one texture. 6 slots gives 17 repeats for +5.2 ms.
+- **Split-frame encoding**: the 4070 Ti SUPER reports 2 NVENC engines; HEVC/AV1 `Auto` uses the
+  driver, H.264 stays off. Quality-neutral.
+- **P6/P7 full-res multipass** now encodes (was a status-8 failure): **264.9 fps at 1080p**,
+  **143 fps at 1440p**; P5 is **301.8 fps** at 1080p60/12 Mbps with SSIM 0.9145.
+- **Encoder sharing**: a CBR HEVC stream + replay + recording test resolves to **3 consumers → 2
+  hubs** (stream and replay share; the recording keeps its own because of B-frame refs/multipass).
+  Each shared encoder saves one NVENC session, D3D11 device/context, four BGRA slots, the NV12
+  pool, one video-processor pass and one canvas copy per frame. Packets are one `Arc` per frame
+  for every sink.
+- **Multi-geometry end-to-end**: 1080p replay + 720p recording from one 1440p canvas produced
+  **51 scaled frames, 0 canvas frames and 0 BGRA read-backs**; the conversion stage measured
+  **1.789 ms vs 13.636 ms** for two read-backs + CPU converts (7.6x).
+
+Live reconfigure is wired for the unambiguous single-output case; shared-hub/multi-consumer
+reconfigure still restarts and is the remaining gap.
 
 ## Limitations and caveats
 

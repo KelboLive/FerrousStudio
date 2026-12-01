@@ -1671,6 +1671,7 @@ mod perf_tests {
 
         // Fan-out: the same shared message handed to every receiver's queue.
         let mut pump = StreamPump::default();
+        #[allow(clippy::type_complexity)] // (message, optional join) pairs from the pump
         let shared: Vec<(Arc<Vec<u8>>, Option<Arc<Vec<u8>>>)> = chunks
             .iter()
             .enumerate()
