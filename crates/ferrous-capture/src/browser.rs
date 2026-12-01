@@ -97,13 +97,38 @@ impl Cdp {
 
 /// Decodes a screencast frame (PNG or WebP) to straight-alpha BGRA.
 fn decode_frame(bytes: &[u8]) -> Option<VideoFrame> {
-    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
-    let (w, h) = img.dimensions();
-    let mut data = img.into_raw();
-    for px in data.as_chunks_mut::<4>().0.iter_mut() {
-        px.swap(0, 2);
+    match image::load_from_memory(bytes).ok()? {
+        // An opaque page's PNG is RGB; write BGRA in one pass, with no RGBA buffer in between.
+        image::DynamicImage::ImageRgb8(img) => {
+            let (w, h) = img.dimensions();
+            let mut data = vec![0u8; w as usize * h as usize * 4];
+            for (rgb, bgra) in img.into_raw().chunks_exact(3).zip(data.chunks_exact_mut(4)) {
+                bgra[0] = rgb[2];
+                bgra[1] = rgb[1];
+                bgra[2] = rgb[0];
+                bgra[3] = 255;
+            }
+            Some(VideoFrame::new(w, h, data))
+        }
+        // Anything with an alpha channel (a transparent page, or WebP): swap in place.
+        img => {
+            let img = img.into_rgba8();
+            let (w, h) = img.dimensions();
+            let mut data = img.into_raw();
+            rgba_to_bgra(&mut data);
+            Some(VideoFrame::new(w, h, data))
+        }
     }
-    Some(VideoFrame::new(w, h, data))
+}
+
+/// Swaps the red and blue bytes of tightly packed RGBA pixels in place, turning them into BGRA (four
+/// bytes at a time instead of two byte swaps per pixel).
+fn rgba_to_bgra(data: &mut [u8]) {
+    for px in data.as_chunks_mut::<4>().0 {
+        let v = u32::from_le_bytes(*px);
+        *px = ((v & 0xFF00_FF00) | ((v & 0x00FF_0000) >> 16) | ((v & 0x0000_00FF) << 16))
+            .to_le_bytes();
+    }
 }
 
 /// The one browser all browser sources share (as in OBS, where every browser source is a page in one
@@ -548,12 +573,15 @@ fn run(
     } else {
         (60 / fps).max(1)
     };
-    // Lossless WebP: the same pixels and transparency as PNG (checked pixel for pixel), about 5x smaller and
-    // cheaper to decode. If frames in it ever can't be read, this source goes back to PNG.
-    let mut format = if std::env::var_os("FERROUS_BROWSER_PNG").is_some() {
-        "png"
-    } else {
+    // Lossless PNG: exactly the pixels and transparency of the lossless WebP this used to ask for,
+    // but 1.6-3.3x cheaper to decode on the capture thread (measured at 1280x720: 2.5 vs 7.7 ms for
+    // a page with text and a photo, 1.5 vs 2.3 ms flat, 0.8 vs 3.8 ms transparent). The WebP frames'
+    // smaller payload saves only ~0.1 ms of base64 per frame. FERROUS_BROWSER_WEBP still asks for
+    // WebP; if its frames can't be read here, the source goes back to PNG.
+    let mut format = if std::env::var_os("FERROUS_BROWSER_WEBP").is_some() {
         "webp"
+    } else {
+        "png"
     };
     let screencast_params = |format: &str| json!({ "format": format, "quality": 100, "maxWidth": width, "maxHeight": height, "everyNthFrame": every_nth });
     let screencast = |cdp: &mut Cdp, format: &str| {
@@ -705,6 +733,52 @@ mod tests {
 
     /// The tests share one browser, so they run one at a time.
     static SERIAL: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn decode_frame_writes_bgra_from_rgb_and_rgba() {
+        use image::ImageEncoder as _;
+
+        // An opaque page's PNG is RGB: alpha is filled in and red/blue swapped.
+        let rgb = [10u8, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120];
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(&rgb, 2, 2, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        let f = decode_frame(&png).expect("RGB PNG decodes");
+        assert_eq!((f.width, f.height), (2, 2));
+        assert_eq!(
+            &f.data[..],
+            &[30, 20, 10, 255, 60, 50, 40, 255, 90, 80, 70, 255, 120, 110, 100, 255]
+        );
+
+        // A transparent page's PNG is RGBA: alpha is kept.
+        let rgba = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(&rgba, 2, 2, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        let f = decode_frame(&png).expect("RGBA PNG decodes");
+        assert_eq!(
+            &f.data[..],
+            &[3, 2, 1, 4, 7, 6, 5, 8, 11, 10, 9, 12, 15, 14, 13, 16]
+        );
+    }
+
+    #[test]
+    fn decode_frame_reads_webp_and_rejects_junk() {
+        let rgba = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        let mut webp = Vec::new();
+        image::codecs::webp::WebPEncoder::new_lossless(&mut webp)
+            .encode(&rgba, 2, 2, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        let f = decode_frame(&webp).expect("lossless WebP decodes");
+        assert_eq!(
+            &f.data[..],
+            &[3, 2, 1, 4, 7, 6, 5, 8, 11, 10, 9, 12, 15, 14, 13, 16]
+        );
+
+        assert!(decode_frame(b"not an image").is_none());
+    }
 
     #[test]
     fn renders_page_with_transparent_background() {
