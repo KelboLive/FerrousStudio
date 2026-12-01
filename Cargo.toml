@@ -59,17 +59,17 @@ env_logger = { version = "0.11", default-features = false, features = ["auto-col
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 crossbeam-channel = "0.5"
-parking_lot = "0.12"
+parking_lot = "0.13"
 rayon = "1"
 chrono = "0.4"
-dirs = "6"
+dirs = "7"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif", "webp"] }
 cpal = "0.18"
 eframe = { version = "0.37", default-features = false, features = ["persistence", "wgpu", "default_fonts", "system_fonts", "clipboard", "links", "accesskit"] }
-egui_stack = { version = "0.25", features = ["serde"] }
+egui_stack = { version = "0.31", features = ["serde"] }
 ron = "0.12"
 zip = { version = "9", default-features = false, features = ["deflate"] }
-rfd = "0.15"
+rfd = "0.18"
 windows-capture = "2.0"
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security", "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_System_Threading"] }
 wgpu = "30"
@@ -77,20 +77,20 @@ wasapi = "0.27"
 fontdue = "0.9"
 global-hotkey = "0.10"
 tungstenite = "0.30"
-sha2 = "0.10"
-base64 = "0.22"
-libloading = "0.8"
-lz4_flex = "0.11"
-chacha20poly1305 = "0.10"
+sha2 = "0.11"
+base64 = "0.23"
+libloading = "0.9"
+lz4_flex = "0.14"
+chacha20poly1305 = "0.11"
 pakery-core = "0.6"
 pakery-crypto = { version = "0.6", features = ["ristretto255"] }
 pakery-spake2 = "0.6"
 rand_core = "0.10"
-getrandom = "0.3"
-sysinfo = "0.37"
+getrandom = "0.4"
+sysinfo = "0.40"
 ureq = { version = "3", features = ["json"] }
 nnnoiseless = { version = "0.5", default-features = false }
-pollster = "0.4"
+pollster = "1.0"
 bytemuck = { version = "1", features = ["derive"] }
 
 [profile.release]
