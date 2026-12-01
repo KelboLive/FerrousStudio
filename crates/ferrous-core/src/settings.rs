@@ -1183,8 +1183,10 @@ mod tests {
             assert_eq!(back.performance, mode);
         }
         // Sanitising a hand-edited file never changes the mode.
-        let mut s = Settings::default();
-        s.performance = PerformanceMode::Low;
+        let mut s = Settings {
+            performance: PerformanceMode::Low,
+            ..Settings::default()
+        };
         s.sanitize();
         assert_eq!(s.performance, PerformanceMode::Low);
     }

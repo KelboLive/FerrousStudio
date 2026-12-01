@@ -848,7 +848,7 @@ mod tests {
             let mut p = std::ptr::null_mut();
             let mut got = 0u32;
             buffer.Lock(&mut p, None, Some(&mut got)).expect("lock");
-            std::ptr::copy_nonoverlapping(nv12.as_ptr(), p as *mut u8, nv12.len());
+            std::ptr::copy_nonoverlapping(nv12.as_ptr(), p, nv12.len());
             buffer.Unlock().expect("unlock");
             buffer
                 .SetCurrentLength(nv12.len() as u32)

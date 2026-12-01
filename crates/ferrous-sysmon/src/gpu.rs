@@ -683,7 +683,7 @@ mod tests {
     #[test]
     fn umd_versions_decode_the_way_dxgi_packs_them() {
         // 31.0.15.4680 as four 16-bit halves.
-        let packed = (31i64 << 48) | (0 << 32) | (15 << 16) | 4680;
+        let packed = (31i64 << 48) | (15 << 16) | 4680;
         assert_eq!(decode_umd_version(packed), [31, 0, 15, 4680]);
         assert_eq!(format_umd_version(packed), "31.0.15.4680");
     }
