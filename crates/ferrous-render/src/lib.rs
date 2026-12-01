@@ -54,6 +54,9 @@ pub struct Renderer {
     /// Draw the next composition even if the memo has a matching frame (a scene change or the end
     /// of a transition must reach the preview).
     force_draw: bool,
+    /// Inputs of the composition the window preview texture was last drawn from. A memo hit for a
+    /// different layer set would leave the texture showing the old picture.
+    preview_inputs: Option<Inputs>,
     /// Inputs of the frame in flight on the GPU, so its result can be
     /// memoised under the right key when it arrives.
     in_flight: Option<Inputs>,
@@ -80,6 +83,18 @@ fn inputs_of(layers: &[Layer<'_>]) -> Inputs {
             )
         })
         .collect()
+}
+
+/// Whether `inputs` describes exactly these layers (the same comparison the memo uses).
+fn same_inputs(inputs: &Inputs, layers: &[Layer<'_>]) -> bool {
+    inputs.len() == layers.len()
+        && inputs.iter().zip(layers).all(|((d, w, h, t, f), l)| {
+            std::sync::Arc::ptr_eq(d, l.frame.identity())
+                && *w == l.frame.width
+                && *h == l.frame.height
+                && *t == l.transform
+                && f.as_slice() == l.filters
+        })
 }
 
 /// Each filtered layer's frame with its filters run on the CPU (`None` for an unfiltered layer), for
@@ -125,6 +140,7 @@ impl Renderer {
                 preview: None,
                 memoized: false,
                 force_draw: false,
+                preview_inputs: None,
                 in_flight: None,
             },
             err,
@@ -308,12 +324,20 @@ impl Renderer {
         let preview_ready = self.preview.is_none()
             || !gpu
             || matches!(&self.backend, Backend::Gpu(g) if g.has_preview_width(self.preview.unwrap_or(0)));
+        let window_preview = self.preview.is_some() && self.on_window_device();
+        // A memo hit may only skip drawing if the window preview texture already holds this exact
+        // layer set. Otherwise the preview would keep an older scene/layout.
+        let preview_matches = !window_preview
+            || self
+                .preview_inputs
+                .as_ref()
+                .is_some_and(|p| same_inputs(p, layers));
         let forced = std::mem::take(&mut self.force_draw);
         if !forced {
             if let Some(frame) = self
                 .memo
                 .get(false, layers)
-                .filter(|_| preview_ready)
+                .filter(|_| preview_ready && preview_matches)
                 .filter(|f| {
                     (!need_bgra || !f.data.is_empty())
                         && (!need_nv12 || (f.nv12.is_some() && f.nv12_jfif == self.nv12_jfif))
@@ -401,6 +425,9 @@ impl Renderer {
             .any(|l| std::sync::Arc::ptr_eq(&l.frame.data, &out.frame.data))
         {
             self.pool.track(&out.frame);
+        }
+        if window_preview {
+            self.preview_inputs = Some(inputs_of(layers));
         }
         out
     }
