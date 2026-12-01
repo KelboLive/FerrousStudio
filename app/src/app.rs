@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -16,6 +17,70 @@ use ferrous_engine::{Engine, EngineEvent};
 use crate::settings_ui::{self, ProbeState, SettingsAction, SettingsWindow, SharedProbe};
 use crate::widgets::{self, fmt_duration};
 use crate::{fx, theme};
+
+/// GoXLR detection backs off to a slow probe after this many misses in a row (a minute).
+const GOXLR_MISSES_BEFORE_BACKOFF: u32 = 20;
+
+/// The window's frame cap, shared with the threads that wake the UI (the engine's preview
+/// frames).
+///
+/// The cap used to be a `std::thread::sleep` on the UI thread at the start of every frame, which
+/// held input, window resizes and shutdown back by up to a frame. It is now a deadline: a frame
+/// that starts too soon asks egui to wake it again when the cap has elapsed instead of sleeping,
+/// and the preview notifier asks for that delayed repaint rather than an immediate one, so
+/// background frames can't redraw the window faster than `max_fps`.
+struct FramePace {
+    /// Nanoseconds from `base` to the last frame that started (0 until the first).
+    last: AtomicU64,
+    /// `ui.max_fps`; 0 = uncapped.
+    max_fps: AtomicU32,
+    base: Instant,
+}
+
+impl FramePace {
+    fn new() -> Self {
+        Self {
+            last: AtomicU64::new(0),
+            max_fps: AtomicU32::new(0),
+            base: Instant::now(),
+        }
+    }
+
+    fn set_max_fps(&self, max_fps: u32) {
+        self.max_fps.store(max_fps, Ordering::Relaxed);
+    }
+
+    fn now_nanos(&self) -> u64 {
+        self.base.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
+    }
+
+    /// Records the frame that is starting.
+    fn present(&self) {
+        self.last.store(self.now_nanos(), Ordering::Relaxed);
+    }
+
+    /// How long the next frame must still wait to stay within the cap.
+    fn remaining(&self) -> Duration {
+        let max_fps = self.max_fps.load(Ordering::Relaxed);
+        let last = self.last.load(Ordering::Relaxed);
+        if max_fps == 0 || last == 0 {
+            return Duration::ZERO;
+        }
+        let frame = Duration::from_secs_f64(1.0 / f64::from(max_fps));
+        let elapsed = Duration::from_nanos(self.now_nanos().saturating_sub(last));
+        frame.saturating_sub(elapsed)
+    }
+
+    /// Wakes the UI as soon as the cap allows (immediately if it has already elapsed).
+    fn wake(&self, ctx: &egui::Context) {
+        let wait = self.remaining();
+        if wait.is_zero() {
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(wait);
+        }
+    }
+}
 
 struct Toast {
     text: String,
@@ -156,7 +221,8 @@ pub struct FerrousApp {
     history: crate::history::History,
     last_scene_save: Instant,
     ui_rate: Option<(Instant, u64)>,
-    last_ui_frame: Option<Instant>,
+    /// The window's FPS cap, shared with the engine's preview frames (see [`FramePace`]).
+    pace: Arc<FramePace>,
     /// The restored window size has been checked (a tiny saved size is replaced, once).
     window_checked: bool,
     selected: Option<u64>,
@@ -242,8 +308,11 @@ pub struct FerrousApp {
     vertical_serial: u64,
     /// Go-live prompt for destinations needing this session's server/key.
     session_prompt: Option<Vec<(String, String, String)>>,
-    /// The TikTok LIVE dock (None if its background runtime couldn't start).
+    /// The TikTok LIVE dock (None until something needs it, or if its background runtime
+    /// couldn't start).
     tiktok: Option<crate::tiktok::TikTok>,
+    /// TikTok's stack has been built (or its build failed): build it once, not every frame.
+    tiktok_built: bool,
     /// Starts running on a helper thread (FFmpeg and the GPU encoder can take a few seconds to come
     /// up, and the window shouldn't freeze meanwhile): what is starting and where its message arrives.
     starting: Vec<(StartKind, std::sync::mpsc::Receiver<(String, bool)>)>,
@@ -263,6 +332,8 @@ pub struct FerrousApp {
     /// Last GoXLR detection (device names only; cheap to re-check periodically) and when it ran.
     goxlr: Option<ferrous_audio::goxlr::GoxlrDevice>,
     goxlr_checked: std::time::Instant,
+    /// Misses in a row: after a minute of them detection slows down (see `GOXLR_MISSES_BEFORE_BACKOFF`).
+    goxlr_misses: u32,
     /// The Soundboard pad being edited (its id), and a staged color-picker string.
     pad_editor: Option<String>,
     /// "While held" pads whose mouse button is down right now, to notice when it's released.
@@ -322,10 +393,18 @@ impl FerrousApp {
         let probe = settings_ui::start_probe(&settings.ffmpeg_path, cc.egui_ctx.clone());
         ferrous_link::discovery::start_listening();
         share_window_device(cc, &settings);
+        // A saved "use TikTok for the next stream" has to work without opening the dock first.
+        let tiktok_enabled = crate::tiktok::saved_enabled();
+        let goxlr = ferrous_audio::goxlr::detect();
+        let goxlr_misses = u32::from(goxlr.is_none());
+        let pace = Arc::new(FramePace::new());
+        pace.set_max_fps(settings.ui.max_fps);
         let engine = Engine::start(settings.clone(), scenes.clone());
         {
+            // Preview frames wake the UI through the cap instead of immediately (see `FramePace`).
             let ctx = cc.egui_ctx.clone();
-            engine.set_frame_notify(std::sync::Arc::new(move || ctx.request_repaint()));
+            let pace = pace.clone();
+            engine.set_frame_notify(Arc::new(move || pace.wake(&ctx)));
         }
         let layout = crate::layout::Layout::load_migrated(&mut settings.ui);
         let mut app = Self {
@@ -345,7 +424,7 @@ impl FerrousApp {
             saved_settings: None,
             last_scene_save: Instant::now(),
             ui_rate: None,
-            last_ui_frame: None,
+            pace,
             window_checked: false,
             selected: None,
             preview_tex: None,
@@ -399,7 +478,8 @@ impl FerrousApp {
             vertical_tex: None,
             vertical_serial: 0,
             session_prompt: None,
-            tiktok: crate::tiktok::TikTok::new(&cc.egui_ctx),
+            tiktok: None,
+            tiktok_built: false,
             starting: Vec::new(),
             controls_compact: false,
             palette: Default::default(),
@@ -409,15 +489,33 @@ impl FerrousApp {
             troubleshooting_filter: String::new(),
             scale_applied: 1.0,
             pending_place: HashMap::new(),
-            goxlr: ferrous_audio::goxlr::detect(),
+            goxlr,
             goxlr_checked: std::time::Instant::now(),
+            goxlr_misses,
             pad_editor: None,
             pads_holding: HashSet::new(),
         };
+        // TikTok's runtime, HTTP client and keyring handle are only built when something needs
+        // them (its dock shown, or a saved "use TikTok"); a saved setting is one such need, so the
+        // next stream still creates a room without opening the dock first.
+        if tiktok_enabled {
+            app.ensure_tiktok(&cc.egui_ctx);
+        }
         if app.settings.ui.check_updates {
             app.update_check.start();
         }
         app
+    }
+
+    /// Builds the TikTok stack the first time something needs it: its dock shown, or a saved "use
+    /// TikTok for the next stream". Most launches never need it, and building a Tokio runtime, an
+    /// HTTP client and a Windows Credential Manager handle at startup was pure cost for them.
+    fn ensure_tiktok(&mut self, ctx: &egui::Context) {
+        if self.tiktok_built {
+            return;
+        }
+        self.tiktok_built = true;
+        self.tiktok = crate::tiktok::TikTok::new(ctx);
     }
 
     fn toast(&mut self, text: impl Into<String>, error: bool) {
@@ -678,11 +776,27 @@ impl FerrousApp {
             }
         }
         self.place_pending();
-        // Cheap (device names only, no stream opened): fine to poll every few seconds. Used both
-        // to offer "Set up my GoXLR" and to grey out its mixer group if it's unplugged.
-        if self.goxlr_checked.elapsed() >= std::time::Duration::from_secs(3) {
-            self.goxlr_checked = std::time::Instant::now();
+        // Cheap (device names only, no stream opened), but it still enumerates every audio device:
+        // on a machine that has never had a GoXLR (most of them) there's no reason to do that every
+        // 3 s forever. After a minute of misses, probe once every 30 s instead — still enough to
+        // notice one being plugged in later. A GoXLR that is there, or the Settings window being
+        // open (where plugging it in shows up), keeps the fast probe.
+        let probe_every = if self.goxlr.is_some()
+            || self.settings_win.open
+            || self.goxlr_misses < GOXLR_MISSES_BEFORE_BACKOFF
+        {
+            Duration::from_secs(3)
+        } else {
+            Duration::from_secs(30)
+        };
+        if self.goxlr_checked.elapsed() >= probe_every {
+            self.goxlr_checked = Instant::now();
             self.goxlr = ferrous_audio::goxlr::detect();
+            if self.goxlr.is_some() {
+                self.goxlr_misses = 0;
+            } else {
+                self.goxlr_misses = self.goxlr_misses.saturating_add(1);
+            }
         }
         // Pad hotkeys are bound from the pad itself (Soundboard dock), not the general hotkeys
         // list, but registered the same way, so a pad's key combo gets the same conflict checking.
@@ -2682,55 +2796,66 @@ impl FerrousApp {
             Dock::Soundboard => self.soundboard_dock(ui),
             Dock::Preview | Dock::Vertical => self.canvas_dock(ui, d),
             Dock::Custom(id) => self.custom_dock(ui, id),
-            Dock::TikTok => match &mut self.tiktok {
-                Some(t) => {
-                    let streaming = self.engine.is_streaming();
-                    let host = ferrous_tiktok::PanelHost {
-                        streaming: streaming
-                            || self.starting.iter().any(|(k, _)| *k == StartKind::Stream)
-                            || self.session_prompt.is_some(),
-                        stream_connected: streaming,
-                        chat_connected: t.chat.is_live(),
-                        live_since: t.live_since(streaming),
-                    };
-                    let mut action = ferrous_tiktok::PanelAction::None;
-                    theme::card().show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        widgets::dock_title(ui, "TikTok LIVE");
-                        egui::ScrollArea::vertical()
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| {
-                                action = t.dock.ui(ui, &host);
-                            });
-                    });
-                    match action {
-                        ferrous_tiktok::PanelAction::GoLive => {
-                            self.request_start(crate::preflight::Kind::Stream)
+            Dock::TikTok => {
+                // Built on first use: see `FerrousApp::ensure_tiktok`.
+                if !self.tiktok_built {
+                    self.ensure_tiktok(ui.ctx());
+                }
+                match &mut self.tiktok {
+                    Some(t) => {
+                        let streaming = self.engine.is_streaming();
+                        let host = ferrous_tiktok::PanelHost {
+                            streaming: streaming
+                                || self.starting.iter().any(|(k, _)| *k == StartKind::Stream)
+                                || self.session_prompt.is_some(),
+                            stream_connected: streaming,
+                            chat_connected: t.chat.is_live(),
+                            live_since: t.live_since(streaming),
+                        };
+                        let mut action = ferrous_tiktok::PanelAction::None;
+                        theme::card().show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            widgets::dock_title(ui, "TikTok LIVE");
+                            egui::ScrollArea::vertical()
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    action = t.dock.ui(ui, &host);
+                                });
+                        });
+                        match action {
+                            ferrous_tiktok::PanelAction::GoLive => {
+                                self.request_start(crate::preflight::Kind::Stream)
+                            }
+                            ferrous_tiktok::PanelAction::EndLive if streaming => {
+                                self.perform(HotkeyAction::ToggleStreaming)
+                            }
+                            _ => {}
                         }
-                        ferrous_tiktok::PanelAction::EndLive if streaming => {
-                            self.perform(HotkeyAction::ToggleStreaming)
-                        }
-                        _ => {}
+                    }
+                    None => {
+                        ui.label(RichText::new("TikTok LIVE isn't available: its network helper couldn't start (see the log).").small().color(theme::muted()));
                     }
                 }
-                None => {
-                    ui.label(RichText::new("TikTok LIVE isn't available: its network helper couldn't start (see the log).").small().color(theme::muted()));
+            }
+            Dock::TikTokChat => {
+                if !self.tiktok_built {
+                    self.ensure_tiktok(ui.ctx());
                 }
-            },
-            Dock::TikTokChat => match &mut self.tiktok {
-                Some(t) => {
-                    let account = t.dock.username();
-                    theme::card().show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.set_min_height(ui.available_height());
-                        widgets::dock_title(ui, "TikTok LIVE Chat");
-                        t.chat.ui(ui, account.as_deref());
-                    });
+                match &mut self.tiktok {
+                    Some(t) => {
+                        let account = t.dock.username();
+                        theme::card().show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.set_min_height(ui.available_height());
+                            widgets::dock_title(ui, "TikTok LIVE Chat");
+                            t.chat.ui(ui, account.as_deref());
+                        });
+                    }
+                    None => {
+                        ui.label(RichText::new("TikTok LIVE Chat isn't available: its network helper couldn't start (see the log).").small().color(theme::muted()));
+                    }
                 }
-                None => {
-                    ui.label(RichText::new("TikTok LIVE Chat isn't available: its network helper couldn't start (see the log).").small().color(theme::muted()));
-                }
-            },
+            }
             Dock::Properties => {
                 if self.selected.is_none() {
                     theme::card().show(ui, |ui| {
@@ -4899,6 +5024,13 @@ impl FerrousApp {
             self.layout.close(d);
         }
         self.layout.ensure_preview();
+        // `DockArea` changes the tree in place (tab drags and drops, splits, tab switches,
+        // floating-window moves), outside the `Layout` helpers. Rather than diff the whole tree,
+        // any input event this frame may have done so: mark it, so the layout is re-serialised
+        // only on frames the user actually interacted with.
+        if ui.input(|i| !i.events.is_empty()) {
+            self.layout.mark_dirty();
+        }
         self.layout.store(&mut self.settings.ui);
     }
 
@@ -6716,17 +6848,18 @@ impl eframe::App for FerrousApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.fix_tiny_window(ui.ctx());
-        // The window redraws at most `max_fps` times a second, however many things ask for a repaint
-        // (preview frames, meters, input): on a 240 Hz display it otherwise drew ~190 frames a second.
-        if self.settings.ui.max_fps > 0 {
-            if let Some(last) = self.last_ui_frame {
-                let min_frame = Duration::from_secs_f64(1.0 / f64::from(self.settings.ui.max_fps));
-                if let Some(wait) = min_frame.checked_sub(last.elapsed()) {
-                    std::thread::sleep(wait);
-                }
-            }
+        // The window redraws at most `max_fps` times a second, however many things ask for a
+        // repaint (preview frames, meters, input): on a 240 Hz display it otherwise drew ~190
+        // frames a second. Pace it with a deadline rather than sleeping here: a sleep held up
+        // input, window resizes and shutdown by up to a frame. A frame that starts too soon is
+        // drawn anyway (eframe has no way to skip a pass), but asks egui not to wake it again
+        // before the cap has elapsed; preview frames ask through the same cap (`FramePace`).
+        self.pace.set_max_fps(self.settings.ui.max_fps);
+        let early = self.pace.remaining();
+        if !early.is_zero() {
+            ui.ctx().request_repaint_after(early);
         }
-        self.last_ui_frame = Some(Instant::now());
+        self.pace.present();
         let ctx = ui.ctx().clone();
         // Ctrl+Shift+F12: save a PNG of this window (for bug reports and docs) under the settings folder.
         if ctx.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::F12)) {

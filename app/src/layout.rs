@@ -183,6 +183,11 @@ pub struct Layout {
     anchors: HashMap<Dock, Dock>,
     /// Last serialized form, to avoid rewriting settings every frame.
     saved: Option<String>,
+    /// Bumped by every change made through this type (see [`Layout::mark_dirty`]); `store` only
+    /// serialises the tree when it differs from the revision last written.
+    revision: u64,
+    /// The revision `saved` was serialised from (`u64::MAX`: never).
+    stored_revision: u64,
 }
 
 impl Layout {
@@ -194,6 +199,8 @@ impl Layout {
                 tree,
                 anchors: HashMap::new(),
                 saved: ui.layout.clone(),
+                revision: 0,
+                stored_revision: u64::MAX,
             };
         }
         let mut l = Self::from_preset(if ui.simple_mode {
@@ -255,12 +262,28 @@ impl Layout {
             tree: p.build(),
             anchors: HashMap::new(),
             saved: None,
+            revision: 0,
+            stored_revision: u64::MAX,
         }
+    }
+
+    /// Marks the tree as changed, so the next [`Layout::store`] re-serialises it. The `Layout`
+    /// helpers call this themselves; it is public for changes made to [`Layout::tree`] directly
+    /// (the dock area hands the tree to `egui_stack`, which mutates it in place).
+    pub fn mark_dirty(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Write the layout into settings if it changed.
     pub fn store(&mut self, ui: &mut UiSettings) {
+        // Cheap check first: the expensive part is serialising the whole tree, which used to
+        // happen every frame. `ui.layout` can differ from `saved` when another window handed the
+        // whole settings back; that is caught here too.
+        if self.revision == self.stored_revision && ui.layout.as_deref() == self.saved.as_deref() {
+            return;
+        }
         let s = serialize(&self.tree);
+        self.stored_revision = self.revision;
         if self.saved.as_deref() != Some(&s) || ui.layout.as_deref() != Some(&s) {
             ui.layout = Some(s.clone());
             self.saved = Some(s);
@@ -308,7 +331,9 @@ impl Layout {
     }
 
     pub fn set_anchor(&mut self, d: Dock, mate: Dock) {
-        self.anchors.insert(d, mate);
+        if self.anchors.insert(d, mate) != Some(mate) {
+            self.mark_dirty();
+        }
     }
 
     /// Whether `d` may be closed now: any dock but a canvas, and either canvas while the other one is
@@ -328,6 +353,7 @@ impl Layout {
         self.remferrous_anchor(d);
         if let Some(p) = self.find(d) {
             self.tree.remove_tab(p);
+            self.mark_dirty();
         }
     }
 
@@ -336,6 +362,7 @@ impl Layout {
     pub fn open(&mut self, d: Dock) {
         if let Some(p) = self.find(d) {
             let _ = self.tree.set_active_tab(p);
+            self.mark_dirty();
             return;
         }
         if let Some(anchor) = self.anchors.get(&d).copied() {
@@ -348,6 +375,7 @@ impl Layout {
                     if let Some(p) = self.find(d) {
                         let _ = self.tree.set_active_tab(p);
                     }
+                    self.mark_dirty();
                     return;
                 }
             }
@@ -360,6 +388,7 @@ impl Layout {
                 // Next to the preview, so both canvases are visible together.
                 if let Some((node, _)) = t.find_tab(&Dock::Preview) {
                     t.split_right(node, 0.66, vec![d]);
+                    self.mark_dirty();
                     return;
                 }
             }
@@ -367,6 +396,7 @@ impl Layout {
         } else {
             t.split_right(NodeIndex::root(), 0.80, vec![d]);
         }
+        self.mark_dirty();
     }
 
     /// Pull a dock out into its own floating window.
@@ -387,6 +417,7 @@ impl Layout {
         if let Some(w) = self.tree.get_window_state_mut(s) {
             w.set_position(at).set_size(size);
         }
+        self.mark_dirty();
     }
 
     /// Put a floating dock back into the main window.
@@ -398,6 +429,7 @@ impl Layout {
             self.tree.remove_tab(p);
         }
         self.open(d);
+        self.mark_dirty();
     }
 
     /// A canvas must always exist somewhere; a layout that lost both (an old or hand-edited file)
@@ -410,6 +442,7 @@ impl Layout {
             } else {
                 t.split_left(NodeIndex::root(), 0.6, vec![Dock::Preview]);
             }
+            self.mark_dirty();
         }
     }
 
@@ -572,6 +605,7 @@ impl Layout {
             self.tree = back.unwrap_or_else(|| Preset::Ferrous.build());
             self.ensure_preview();
         }
+        self.mark_dirty();
     }
 }
 
@@ -615,6 +649,32 @@ mod tests {
         assert_eq!(docks(&back), docks(&l));
         assert!(back.is_floating(Dock::Mixer));
         assert!(!back.is_floating(Dock::Scenes));
+    }
+
+    #[test]
+    fn store_serialises_only_when_the_layout_changed() {
+        let mut ui = UiSettings::default();
+        let mut l = Layout::from_preset(Preset::Ferrous);
+        l.store(&mut ui);
+        let saved = ui.layout.clone().unwrap();
+        assert_eq!(l.revision, l.stored_revision);
+        // Nothing changed: no new serialisation, and the settings are untouched.
+        l.store(&mut ui);
+        assert_eq!(l.stored_revision, l.revision);
+        assert_eq!(ui.layout.as_deref(), Some(saved.as_str()));
+        // Closing an already closed dock isn't a change either.
+        let revision = l.revision;
+        l.close(Dock::Stats);
+        assert_eq!(l.revision, revision);
+        // Opening one is, and `store` picks it up.
+        l.open(Dock::Stats);
+        assert_ne!(l.revision, revision);
+        l.store(&mut ui);
+        assert_ne!(ui.layout.as_deref(), Some(saved.as_str()));
+        // Settings handed back by another window are noticed even with no layout change.
+        ui.layout = Some(String::new());
+        l.store(&mut ui);
+        assert_ne!(ui.layout.as_deref(), Some(""));
     }
 
     #[test]

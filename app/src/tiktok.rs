@@ -38,6 +38,15 @@ fn chat_settings_path() -> std::path::PathBuf {
     ferrous_core::paths::config_dir().join("tiktok-chat.json")
 }
 
+/// Whether the saved TikTok dock settings have "Use TikTok for the next stream" on, without
+/// building the dock (its runtime, HTTP client and keyring handle are only built when needed).
+pub fn saved_enabled() -> bool {
+    std::fs::read_to_string(settings_path())
+        .ok()
+        .and_then(|s| serde_json::from_str::<DockSettings>(&s).ok())
+        .is_some_and(|s| s.enabled)
+}
+
 impl TikTok {
     pub fn new(ctx: &egui::Context) -> Option<Self> {
         // The dock's network work runs on a small runtime of its own, off the UI thread.
@@ -162,11 +171,14 @@ impl TikTok {
         }
     }
 
-    /// App exit: end a room that is still open (waits up to 10 s) and save the settings.
+    /// App exit: end a room that is still open and save the settings.
+    ///
+    /// The end is fire-and-forget: `end_blocking` waits up to 10 s for the network, which used to
+    /// hold the window open on exit. The dock's session file lets an interrupted end be recovered.
     pub fn shutdown(&mut self) {
         self.persist(true);
         if self.live_stream || self.dock.is_live() {
-            self.dock.end_blocking();
+            self.dock.stream_stopped();
         }
     }
 }
