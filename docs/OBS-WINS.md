@@ -1,36 +1,44 @@
 # OBS-inspired rendering changes: before/after performance
 
-Status: **baseline measured on `ef4db1b` (release/1.1.2). The "after" numbers are not measured
-yet**; the branch changes were still in flight. Fill the after table when the branch tip is final.
+**Status:** baseline at `ef4db1b` (release/1.1.2), after at `perf/obs-render` tip `442ff85`
+(render/capture unchanged at the current tip `df02d01`; only tests/docs/nvenc moved), measured
+2026-12-01. Hardware: NVIDIA GeForce RTX 4070 Ti SUPER, Windows 11, D3D12, `--release`. The "after"
+numbers below are measured; the external component numbers are listed separately and attributed.
 
 This is a harness for the rendering-side OBS-inspired work, not a full-engine benchmark. It measures
-the compositor, transitions, preview paths and the test-pattern source in isolation, with fixed
-inputs and no display, capture device, encoder or network.
+the compositor, transitions, preview paths, scaled NV12 conversion and the test-pattern source in
+isolation, with fixed inputs and no display, capture device, encoder or network.
 
 ## Method
 
-- **Base commit:** `ef4db1b` (`docs: add the OBS rendering deep dive`), on a clean worktree at
+- **Base commit:** `ef4db1b` (`docs: add the OBS rendering deep dive`), clean worktree at
   `C:\Users\Administrator\AppData\Local\Temp\opencode\ferrous-obs-base` (branch `perf/obs-base`).
-  Only the two new test files are untracked there; no tracked file differs from `ef4db1b`.
+  Only the new test files are untracked there; no tracked file differs from `ef4db1b`.
+- **After:** the `perf/obs-render` tip `442ff85` in
+  `C:\Users\Administrator\AppData\Local\Temp\opencode\ferrous-obs`.
 - **Harness:** ignored Rust integration tests, public APIs only:
-  - `crates/ferrous-render/tests/perf_obs.rs` — composition, filters, transitions, multiview,
-    source projector, timestamp path, nested plan.
+  - `crates/ferrous-render/tests/perf_obs.rs` — compiles at both commits; composition, filters,
+    transitions, multiview, source projector, timestamp path, nested plan.
+  - `crates/ferrous-render/tests/perf_obs_after.rs` — after-only APIs
+    (`compose_auxiliary_preview`, `set_nv12_size`, `convert_nv12_for`).
   - `crates/ferrous-capture/tests/perf_obs_capture.rs` — repeated `latest_frame()` on the test
-    pattern.
-- **Timing:** `std::time::Instant` around each operation; **50 warmup + 100 measured** iterations,
-  except the second-stage probes marked below (20 + 50). Reported values are the median and the
+    pattern and cached-frame identity.
+- **Timing:** `std::time::Instant` around each operation; **50 warmup + 100 measured** iterations
+  (20 + 50 for the three second-stage probes marked in the tables). Values are the median and the
   nearest-rank p95 of the measured samples.
 - **Build profile:** `--release` (`opt-level = 3`, no debug assertions), wgpu D3D12 backend.
-- **Measured:** 2026-12-01.
-- **Determinism:** frames are generated with integer-only formulas (seeded gradients), the frame
-  count and layer layout are fixed, and the scene clock advance is the only wall-clock input in
-  the capture test. Every visible source frame is a distinct `Arc<Vec<u8>>`, so the GPU texture
-  cache is exercised as it would be with ten different live sources.
-- **Memoisation:** `Renderer::compose*` memoises static scenes. Every measured composition calls
-  `force_next_draw()` first, so the numbers are drawing cost, not a memo hit. A static scene in
-  the real engine would hit the memo and cost approximately 0 ms; that is a separate optimisation
-  and is not what these tests compare.
-- **1440p** here means **2560x1440** BGRA.
+- **Determinism:** frames are generated with integer-only formulas (seeded gradients), the layer
+  layout is fixed, and the scene clock is the only wall-clock input in the capture test. Every
+  visible source frame is a distinct `Arc<Vec<u8>>`, so the GPU texture cache sees ten different
+  live sources.
+- **Memoisation:** every measured composition calls `force_next_draw()` first, so the numbers are
+  drawing cost, not a memo hit. A static real scene would hit the memo and cost approximately 0 ms.
+- **Target directory:** the after runs used `D:\Kelbo AI Dashboard Projects\FerrousStudio\target`.
+  The baseline was re-run in a dedicated `target\obs-base-clean` because a shared `CARGO_TARGET_DIR`
+  can hand a same-name `ferrous-render` artifact from another worktree to the base test binary
+  (observed: the base build then behaved like the gated after build). The clean baseline reports
+  `gpu_total_ms` in both timestamp runs, as `ef4db1b` should.
+- **1440p** means **2560x1440** BGRA.
 
 ### Hardware / OS
 
@@ -45,282 +53,283 @@ inputs and no display, capture device, encoder or network.
 ```powershell
 $env:CARGO_TARGET_DIR = 'D:\Kelbo AI Dashboard Projects\FerrousStudio\target'
 
-# render paths (timings off)
+# base harness (clean target for the base worktree):
+#   $env:CARGO_TARGET_DIR = '...\target\obs-base-clean'
 cargo test -p ferrous-render --release --test perf_obs -- `
   --ignored --nocapture --test-threads=1
 
-# timestamp path, second run (the env var is read once per process)
+# timestamp second run (the env var is read once per process)
 $env:FERROUS_GPU_STATS = '1'
 cargo test -p ferrous-render --release --test perf_obs -- `
   --ignored --nocapture --test-threads=1 --exact bench_timestamp_gating
 Remove-Item Env:FERROUS_GPU_STATS
 
+# after-only probes
+cargo test -p ferrous-render --release --test perf_obs_after -- `
+  --ignored --nocapture --test-threads=1
+
 # test pattern source
-cargo test -p ferrous-capture --release --test perf_obs_capture -- --ignored --nocapture
+cargo test -p ferrous-capture --release --test perf_obs_capture -- `
+  --ignored --nocapture --test-threads=1
 ```
 
-Each measurement also prints a machine-readable line:
+Every measurement prints a machine-readable line:
 
 ```text
 perf<TAB>name<TAB>median_ms=<ms><TAB>p95_ms=<ms>
 ```
 
-## Baseline (`ef4db1b`)
+## Results
+
+Headroom at 60 fps = 16.667 ms - median; at 144 fps = 6.944 ms - median. A negative headroom means
+that isolated operation alone would miss the frame budget. Speed-up is `before / after`; values
+within a few percent of 1.00x are run-to-run noise on this machine (see limitations).
 
 ### Frame-level GPU paths
 
-Budget at 60 fps = 16.667 ms; at 144 fps = 6.944 ms. Headroom is `budget - median`.
+| Path | before med/p95 | after med/p95 | delta | speed-up | headroom @60 / @144 (after) | source |
+|---|---:|---:|---:|---:|---:|---|
+| 1440p, 10 layers, GPU + BGRA read-back | 1.860 / 1.922 | 1.834 / 1.875 | -0.026 | 1.01x | 14.833 / 5.110 | harness |
+| 1440p, 10 layers, GPU only (no read-back) | 0.183 / 0.195 | 0.168 / 0.177 | -0.015 | 1.09x | 16.499 / 6.776 | harness |
+| 1440p, 20 layers (10 fully offscreen), GPU + BGRA read-back | 1.843 / 1.906 | 1.825 / 1.863 | -0.018 | 1.01x | 14.842 / 5.119 | harness |
+| 1440p, 20 layers (10 fully offscreen), GPU only | 0.194 / 0.218 | 0.169 / 0.183 | -0.025 | 1.15x | 16.498 / 6.775 | harness |
+| 1440p, 20 layers (all visible), GPU only — reference | 0.302 / 0.317 | 0.275 / 0.286 | -0.027 | 1.10x | 16.392 / 6.669 | harness |
+| Multiview: full 1440p compose + `preview_rgba(360)` | 2.170 / 2.291 | 2.181 / 2.270 | +0.011 | 0.99x | 14.486 / 4.763 | harness |
+| Source projector: full 1440p compose + BGRA→RGBA rows | 6.336 / 7.820 | 6.148 / 6.598 | -0.188 | 1.03x | 10.519 / 0.796 | harness |
+| Nested single item, full 1440p canvas + parent draw (CPU) | 17.025 / 18.669 | 16.400 / 17.858 | -0.625 | 1.04x | 0.267 / -9.456 | harness |
+| Nested single item, bounded 1280x720 + parent draw (CPU) | 9.040 / 9.472 | 8.692 / 9.196 | -0.348 | 1.04x | 7.975 / -1.748 | harness |
 
-| Path | median ms | p95 ms | headroom @60 | headroom @144 |
-|---|---:|---:|---:|---:|
-| 1440p, 10 layers, GPU + BGRA read-back | 1.832 | 1.903 | 14.835 | 5.112 |
-| 1440p, 10 layers, GPU only (no read-back) | 0.179 | 0.199 | 16.488 | 6.765 |
-| 1440p, 20 layers (10 fully offscreen), GPU + BGRA read-back | 1.815 | 1.857 | 14.852 | 5.129 |
-| 1440p, 20 layers (10 fully offscreen), GPU only | 0.172 | 0.193 | 16.495 | 6.772 |
-| 1440p, 20 layers (all visible), GPU only — reference | 0.281 | 0.302 | 16.386 | 6.663 |
-| Multiview: full 1440p compose + `preview_rgba(..., 360)` | 2.093 | 2.137 | 14.574 | 4.851 |
-| Source projector: full 1440p compose + BGRA→RGBA rows | 5.388 | 6.679 | 11.279 | 1.556 |
-| Nested single item, full 1440p canvas + parent draw (CPU) | 15.756 | 17.570 | 0.911 | -8.812 |
-| Nested single item, bounded 1280x720 + parent draw (CPU) | 8.964 | 9.544 | 7.703 | -2.020 |
-
-The 14.7 MB BGRA read-back costs about **1.65 ms** by itself (`1.832 - 0.179`). It dominates every
-GPU row that has it, which is why the per-change probes below also report a no-read-back mode. In
-the engine, read-back is only requested when a CPU consumer (preview, virtual camera, transition,
-JPEG Link) needs pixels; NV12-only output avoids it.
+The 14.7 MB BGRA read-back costs about **1.66 ms** by itself (`1.834 - 0.168` after). It dominates
+every GPU row that has it. In the engine, read-back is only requested when a CPU consumer (preview,
+virtual camera, transition, JPEG Link) needs pixels; NV12-only output avoids it.
 
 ### Per-change probes
 
 These are isolated operations, not additive frame costs. Headroom assumes the operation is the
-whole frame's work; use the columns to compare before/after, not to add rows together.
+whole frame's work; use the delta column to compare, not to sum rows.
 
-| Probe | median ms | p95 ms | headroom @60 | headroom @144 |
-|---|---:|---:|---:|---:|
-| GPU filters, 1 layer, none (no read-back) | 0.176 | 0.201 | 16.491 | 6.768 |
-| GPU filters, 1 layer, 4 identity filters (no read-back) | 0.261 | 0.277 | 16.406 | 6.683 |
-| GPU filters, 1 layer, 1 real colour filter (no read-back) | 0.216 | 0.231 | 16.451 | 6.728 |
-| GPU filters, 1 layer, none (+ read-back) | 1.823 | 2.026 | 14.844 | 5.121 |
-| GPU filters, 1 layer, 4 identity filters (+ read-back) | 1.942 | 2.029 | 14.725 | 5.002 |
-| GPU filters, 1 layer, 1 real colour filter (+ read-back) | 1.890 | 1.945 | 14.777 | 5.054 |
-| CPU filters, 1 layer, none | 0.119 | 0.130 | 16.548 | 6.825 |
-| CPU filters, 1 layer, 4 identity filters | 17.313 | 18.593 | -0.646 | -10.369 |
-| CPU filters, 1 layer, 1 real colour filter | 4.136 | 5.728 | 12.531 | 2.808 |
-| 1440p fade, reused scratch | 1.570 | 1.638 | 15.097 | 5.374 |
-| 1440p luma wipe ("clock"), cached map + reused scratch | 2.116 | 2.154 | 14.551 | 4.828 |
-| 1440p luma wipe, cold `apply` per frame | 2.868 | 3.037 | 13.799 | 4.076 |
-| `preview_rgba(360)` from one 1440p frame alone | 0.138 | 0.151 | 16.529 | 6.806 |
-| BGRA→RGBA row conversion from one 1440p frame alone | 3.370 | 4.932 | 13.297 | 3.574 |
-| Timestamp path, `FERROUS_GPU_STATS` unset | 0.186 | 0.217 | 16.481 | 6.758 |
-| Timestamp path, `FERROUS_GPU_STATS=1` | 0.204 | 0.223 | 16.463 | 6.740 |
-| Test pattern, 4 `latest_frame()` calls (one engine frame) | 7.037 | 8.460 | 9.630 | -0.093 |
-| Test pattern, per `latest_frame()` call | 1.759 | 2.115 | 14.908 | 5.185 |
+| Probe | before med/p95 | after med/p95 | delta | speed-up | headroom @60 / @144 (after) | source |
+|---|---:|---:|---:|---:|---:|---|
+| GPU filters, 1 layer, none (no read-back) | 0.172 / 0.189 | 0.139 / 0.152 | -0.033 | 1.24x | 16.528 / 6.805 | harness |
+| GPU filters, 1 layer, 4 identity filters (no read-back) | 0.303 / 0.320 | 0.148 / 0.162 | -0.155 | **2.05x** | 16.519 / 6.796 | harness |
+| GPU filters, 1 layer, 1 real colour filter (no read-back) | 0.226 / 0.257 | 0.191 / 0.210 | -0.035 | 1.18x | 16.476 / 6.753 | harness |
+| GPU filters, 1 layer, none (+ read-back) | 1.834 / 1.895 | 1.784 / 1.801 | -0.050 | 1.03x | 14.883 / 5.160 | harness |
+| GPU filters, 1 layer, 4 identity filters (+ read-back) | 1.958 / 2.016 | 1.788 / 1.812 | -0.170 | 1.10x | 14.879 / 5.156 | harness |
+| GPU filters, 1 layer, 1 real colour filter (+ read-back) | 1.931 / 1.986 | 1.850 / 1.890 | -0.081 | 1.04x | 14.817 / 5.094 | harness |
+| CPU filters, 1 layer, none | 0.142 / 0.159 | 0.127 / 0.137 | -0.015 | 1.12x | 16.540 / 6.817 | harness |
+| CPU filters, 1 layer, 4 identity filters | 18.428 / 20.418 | 17.594 / 18.334 | -0.834 | 1.05x | -0.927 / -10.650 | harness |
+| CPU filters, 1 layer, 1 real colour filter | 7.208 / 8.206 | 7.440 / 7.863 | +0.232 | 0.97x | 9.227 / -0.496 | harness |
+| 1440p fade, reused scratch | 1.625 / 1.699 | 1.636 / 1.781 | +0.011 | 0.99x | 15.031 / 5.308 | harness |
+| 1440p luma wipe ("clock"), cached map + reused scratch | 2.164 / 2.289 | 2.110 / 2.180 | -0.054 | 1.03x | 14.557 / 4.834 | harness |
+| 1440p luma wipe, cold `apply` per frame | 3.470 / 3.774 | 3.150 / 3.445 | -0.320 | 1.10x | 13.517 / 3.794 | harness |
+| `preview_rgba(360)` from one 1440p frame alone | 0.181 / 0.344 | 0.146 / 0.159 | -0.035 | 1.24x | 16.521 / 6.798 | harness |
+| BGRA→RGBA row conversion from one 1440p frame alone | 4.258 / 5.923 | 3.712 / 5.222 | -0.546 | 1.15x | 12.955 / 3.232 | harness |
+| Timestamp path, `FERROUS_GPU_STATS` unset | 0.220 / 0.236 | 0.178 / 0.196 | -0.042 | 1.24x | 16.489 / 6.766 | harness |
+| Timestamp path, `FERROUS_GPU_STATS=1` | 0.182 / 0.192 | 0.198 / 0.213 | +0.016 | 0.92x | 16.469 / 6.746 | harness |
+| Test pattern, 4 `latest_frame()` calls (one engine frame) | 7.037 / 8.460 | 6.972 / 7.819 | -0.065 | 1.01x | 9.695 / -0.028 | harness |
+| Test pattern, per `latest_frame()` call | 1.759 / 2.115 | 1.743 / 1.955 | -0.016 | 1.01x | 14.924 / 5.201 | harness |
 
-Rows measured with **20 warmup + 50 iterations** (the rest use 50 + 100): `preview_rgba(360)` alone,
-BGRA→RGBA conversion alone, and the cold luma `apply`. All other rows use the standard counts.
+Rows measured with **20 warmup + 50 iterations**: `preview_rgba(360)` alone, BGRA→RGBA conversion
+alone, and the cold luma `apply`. All other rows use 50 + 100.
 
-At `ef4db1b` the timestamp queries are **always** collected; `FERROUS_GPU_STATS` only enables the
-periodic stats log. Both timestamp runs therefore do the same GPU work, and the 0.186 vs 0.204 ms
-difference is run-to-run noise (see limitations).
+### After-only paths (new APIs, no baseline equivalent)
 
-## After (branch tip): to be filled
+The "old path control" is the same operation measured in the after run for a like-for-like ratio;
+it is not the `ef4db1b` column.
 
-Same harness, same worktree layout, branch tip on `perf/obs-render`. Do not fill this table from a
-different machine, a debug build, or a scene with a different layer layout.
+| Path | old path control med/p95 | new path med/p95 | speed-up | headroom @60 / @144 (new) | source |
+|---|---:|---:|---:|---:|---|
+| Multiview 360x203: full compose + `preview_rgba` vs `compose_auxiliary_preview` | 2.271 / 2.473 | 0.330 / 0.365 | **6.89x** | 16.337 / 6.614 | after harness |
+| Projector 800x600 crop: full compose + BGRA→RGBA crop vs aux preview | 3.037 / 3.630 | 0.851 / 1.167 | **3.57x** | 15.816 / 6.093 | after harness |
+| Scaled NV12 1440p→1080p: BGRA + CPU `Converter` vs GPU convert, no read-back | 4.278 / 6.149 | 0.730 / 0.788 | **5.86x** | 15.937 / 6.214 | after harness |
+| Scaled NV12 1440p→720p: BGRA + CPU `Converter` vs GPU convert, no read-back | 4.334 / 4.699 | 0.555 / 0.801 | **7.80x** | 16.112 / 6.389 | after harness |
+| Multi-geometry NV12: 2x BGRA read-back + CPU convert vs 1 compose + 2 pooled conversions | 13.259 / 25.136 | 2.430 / 2.723 | **5.46x** | 14.237 / 4.514 | after harness |
 
-| Path | before median | after median | after p95 | delta |
-|---|---:|---:|---:|---:|
-| 1440p, 10 layers, GPU + BGRA read-back | 1.832 | TBD | TBD | TBD |
-| 1440p, 10 layers, GPU only | 0.179 | TBD | TBD | TBD |
-| 1440p, 20 layers (10 offscreen), GPU only | 0.172 | TBD | TBD | TBD |
-| 1440p, 20 layers (all visible), GPU only | 0.281 | TBD | TBD | TBD |
-| GPU identity filter chain (no read-back) | 0.261 | TBD | TBD | TBD |
-| GPU real colour filter (no read-back) | 0.216 | TBD | TBD | TBD |
-| CPU identity filter chain | 17.313 | TBD | TBD | TBD |
-| CPU real colour filter | 4.136 | TBD | TBD | TBD |
-| 1440p fade | 1.570 | TBD | TBD | TBD |
-| 1440p luma wipe (steady state) | 2.116 | TBD | TBD | TBD |
-| Multiview full compose + preview 360 | 2.093 | TBD | TBD | TBD |
-| Source projector full compose + conversion | 5.388 | TBD | TBD | TBD |
-| Test pattern, 4 calls per frame | 7.037 | TBD | TBD | TBD |
-| Timestamp path, stats unset | 0.186 | TBD | TBD | TBD |
-| Timestamp path, stats set | 0.204 | TBD | TBD | TBD |
-| Nested single item, full canvas | 15.756 | TBD | TBD | TBD |
-| Nested single item, bounded | 8.964 | TBD | TBD | TBD |
+## Wins measured outside this harness
 
-After-only tests: if a branch change introduces a preview-width compose
-(`Renderer`/engine API that renders the multiview/projector path at the preview size rather than
-full canvas + downsample), it cannot compile at `ef4db1b`. Put that measurement in a separate
-`perf_obs_after.rs` (or an after-only test in the same file, clearly guarded), run it on the tip,
-and add rows labelled "preview-width compose" rather than reusing the baseline row names.
+These are component reports, verified on the branch but not re-measured by this harness (shown for
+context; do not mix them into the tables above):
 
-## Per-change: what is measured and what is expected
+- **CPU BGRA→NV12 conversion:** 1440p→1080p 2.73 → 2.00 ms (-27%); 1080p→720p 1.23 → 1.02 ms (-17%).
+- **Browser UI frame decode (PNG vs old WebP):** 7.91 → 2.59 ms; flat 3.11 → 1.71 ms; alpha
+  2.26 → 1.13 ms; pixel-identical.
+- **Link TS scan/framing:** 0.010 → 0.0035 ms per 1440p60 frame; TS mux 0.0057 → 0.0035 ms;
+  byte-identical.
+- **Scaled GPU NV12 end-to-end (1440p→1080p recording):** 4.975 → 0.574 ms CPU (8.67x);
+  read-back 14.7 → 3.1 MB; 60 scaled frames / 0 BGRA read-backs; 54.8 dB / 0.9999 SSIM;
+  max 1 LSB.
+- **Multi-geometry NV12:** 16.400 → 1.846 ms (8.88x).
+- **Identity filters (standalone):** four identity filters at 1440p 0.55 → 0.10 ms; CPU
+  17.3 → 0.12 ms.
+- **Hidden live source memo:** 0.68 ms → ~0.
+- **Auxiliary preview direct:** 3.27 → 0.42 ms; multiview 2.246 → 0.534 ms; projector
+  2.429 → 0.781 ms; bit-identical.
+
+The standalone CPU identity figure (0.12 ms) is a component-level result. In this harness the
+`Renderer` CPU path still bakes identity steps (`apply_plan_cpu`), so it measures ~17.6 ms for the
+four-filter chain; the GPU path is where this harness sees identity elision (2.05x, see below).
+Treat the 0.12 ms as the component opportunity, not as an engine CPU-path number.
+
+## Quality evidence
+
+- **Auxiliary preview:** component report gives PSNR inf / SSIM 1.0 for the direct path; this
+  harness's 800x600 projector crop is bit-identical to the full-canvas crop (max delta 0, PSNR inf).
+  The 360x203 multiview thumbnail uses the GPU preview pass's sampling filter and is compared by
+  PSNR, not bit-identity, against `preview_rgba`'s CPU box filter.
+- **Scaled NV12:** component report 54.8 dB / 0.9999 SSIM, max 1 LSB against the CPU converter;
+  same-size conversion byte-identical.
+- **CPU converter:** byte-identical to the frozen scalar formula (independent reference test).
+- **Link TS scan/framing and mux:** byte-identical to the frozen implementation (SHA comparison).
+- **Browser UI frame decode:** pixel-identical PNG output for all three cases.
+- **Identity filters:** bit-identical to no filters in this harness on GPU and CPU (max delta 0),
+  and in the component's bit-identity test.
+- **Culling:** ten fully offscreen layers leave the visible pixels untouched in this harness
+  (bit-identical, max delta 0); the component test reports the same.
+
+## Per-change: what was measured and what to take from it
 
 ### 1. 1440p composition, 10 layers, GPU
 
-Ten distinct layers: one opaque 2560x1440 background plus nine 640x360 overlays on a 3x3 grid.
-Measured with the default BGRA read-back and again with `set_bgra(false)` to separate GPU drawing
-from the 14.7 MB device-to-host copy.
+One opaque 2560x1440 background plus nine 640x360 overlays on a 3x3 grid, measured with the default
+BGRA read-back and with `set_bgra(false)`.
 
-Baseline: **1.832 ms** with read-back, **0.179 ms** GPU-only. The read-back is ~90% of the
-end-to-end number. Expect general scene-composition changes to move the GPU-only number; a change
-that only removes a read-back or a per-frame allocation will show mainly in the read-back row.
+Before **1.860 / 0.183 ms**, after **1.834 / 0.168 ms** (with / without read-back). Within noise on
+the read-back row; the GPU-only row is 1.09x. The read-back is ~90% of the end-to-end number, so
+draw-path changes only show clearly in the GPU-only rows.
 
 ### 2. Layer culling: 20 layers, 10 fully offscreen
 
-Ten visible layers as above plus ten 1280x720 layers placed entirely left of/above the canvas, and
-a reference run with those ten on-canvas. The offscreen transforms are fixed; no layer is partially
-visible, so a cull is unambiguous.
+Ten visible layers plus ten 1280x720 layers placed entirely left of/above the canvas, and a
+reference with those ten on-canvas. Before **0.194 ms** (culled) vs **0.302 ms** (all visible);
+after **0.169 ms** vs **0.275 ms**. `ef4db1b` already culls fully offscreen GPU layers, so the
+culled row was already at the ten-layer cost; the change did not regress it. The harness confirms
+culling leaves the picture bit-identical (quality section). The ~0.11 ms gap to all-visible is what
+the ten hidden layers would cost if a path stopped culling them.
 
-Baseline: offscreen **0.172 ms** GPU-only versus the ten-layer **0.179 ms** (within noise), while
-the all-visible reference is **0.281 ms**. `ef4db1b` already culls fully offscreen GPU layers in
-`GpuCompositor::prepare` (no upload, no filter pass, no bind group), so the baseline culling delta
-is already zero for this GPU scene. The harness keeps the row to detect a regression, and to show
-the potential **~0.11 ms** cost of the ten large layers if any future path stops culling them. If
-the branch change extends culling to a path not covered here (CPU composition, nested/engine item
-selection), add a probe for that path; this GPU row is not evidence of a change by itself.
+### 3. Identity filter elision
 
-### 3. Identity filter elision: four identity filters vs one real filter
+One full-canvas 1440p layer with none, four exactly neutral `ColorCorrection` filters, or one real
+colour filter. Neutral in this model is gamma/contrast/saturation **0.0** (deltas), brightness 0.0,
+hue 0.0, opacity 1.0; using 1.0 for the first three is a real colour change and was corrected in
+the harness before this run.
 
-One full-canvas 1440p layer with either no filters, four `ColorCorrection` filters whose parameters
-are all identity (gamma/contrast/saturation 1, brightness/hue 0, opacity 1), or one real colour
-correction (contrast 1.08, brightness 0.04, saturation 1.35). The GPU runs each step as a
-full-resolution pass over the source texture; the CPU bakes each step with `apply_plan_cpu`.
-
-Baseline:
-- GPU no-read-back: none **0.176 ms**, four identity **0.261 ms** (+0.085 ms, ~0.021 ms/pass),
-  one real **0.216 ms** (+0.040 ms). With read-back the difference shrinks to ~0.07 ms because
-  1.65 ms of copy dominates.
-- CPU: none **0.119 ms**, four identity **17.313 ms** (about **145x** the unfiltered path), one real
-  **4.136 ms**. Each CPU filter step is a full 1440p pass, so four identity filters cost four full
-  passes.
-
-Expected after identity elision: the identity chain should equal the no-filter case on both paths
-(GPU: no extra passes; CPU: no bake/copy), while the one-real-filter case is unchanged. The CPU row
-is the one with a large absolute win (up to ~17 ms per filtered layer per frame); the GPU-only row
-shows the pass-count win without read-back masking it. A cheap, high-value check is that the
-identity row lands within noise of "none" after the change.
+- GPU no-read-back: none **0.172 → 0.139**, four identity **0.303 → 0.148** (**2.05x**), one real
+  **0.226 → 0.191**. After the change identity is within noise of unfiltered, which is the intended
+  result; the real filter still runs.
+- GPU with read-back: identity **1.958 → 1.788** (-0.170 ms); the 1.66 ms read-back still masks
+  most of the pass saving.
+- CPU: identity **18.428 → 17.594** (no material change); one real **7.208 → 7.440**. The CPU
+  renderer path still applies each identity step, so the component's standalone 0.12 ms does not
+  appear here (see the note above).
 
 ### 4. Transitions at 1440p
 
-Two 1440p frames, fixed progress 0.37, measured through `transitions::apply_reusing` the way the
-engine runs a transition: a reused scratch buffer and, for the luma wipe, the map resolved once at
-transition start rather than looked up per frame. A cold `apply` run (allocation + map lookup every
-frame) is included as the pessimistic control.
+Two 1440p frames at progress 0.37, `apply_reusing` with a reused scratch buffer and a luma map
+resolved once (the engine's steady-state path), plus a cold `apply` control.
 
-Baseline: fade **1.570 ms**, luma wipe **2.116 ms**, cold luma **2.868 ms**. The luma wipe costs
-~0.55 ms more than a plain blend; the cold path adds another ~0.75 ms. Expected after a transition
-path change: steady-state fade/luma should not regress, and the steady-state luma number should
-approach fade as per-frame allocation/lookup work is removed. The cold row is context for a
-transition that starts on every scene change; it is not the engine's steady-state path.
+Fade **1.625 → 1.636 ms**, luma **2.164 → 2.110 ms**, cold luma **3.470 → 3.150 ms**. All within
+noise or slightly better; no transition regression. The cold row is the pessimistic
+per-frame-allocation control, not the engine path.
 
-### 5. Multiview: full 1440p compose + `preview_rgba(..., 360)`
+### 5. Multiview and source projector auxiliary previews
 
-The base engine path for a multiview thumb is a full scene composition followed by a CPU downsample
-to 360 px wide. Measured as one operation and with the downsample alone.
+The base engine path composed the full canvas and then made the thumbnail/crop on the CPU. The new
+`compose_auxiliary_preview` draws an auxiliary preview pass and reads back only the small output.
 
-Baseline: combined **2.093 ms**; the full compose with read-back is **1.832 ms** and
-`preview_rgba(360)` alone is **0.138 ms** (the remainder is run-to-run variation). The dominant
-cost is the full-canvas BGRA read-back, not the downsample. If the branch adds a preview-width
-compose, the expected win is avoiding the full read-back and the full-canvas draw, so the after
-number should be a fraction of 2.093 ms; the exact API does not exist at the base commit, hence the
-after-only test rule above.
+- Multiview 360x203: **2.271 → 0.330 ms (6.89x)** in the after-only probe.
+- Projector 800x600 crop: **3.037 → 0.851 ms (3.57x)**, bit-identical to the full-canvas crop
+  (max delta 0, PSNR inf).
+- The main multiview row in the table (**2.181 ms**) is the old full-compose path measured by the
+  shared harness, included to show the baseline stays where it was.
 
-### 6. Source projector: full canvas compose + BGRA→RGBA row conversion
+### 6. Scaled NV12 and the geometry pool
 
-The base projector composes the watched item into a frame and converts BGRA to RGBA in whole rows,
-allocating a right-sized buffer each time the picture changes. Measured as full 1440p compose plus
-a full-frame conversion, and the conversion alone.
+Old path: full BGRA read-back then CPU `Converter` scale/convert. New path: the GPU converts
+straight to the output geometry and only NV12 is read back.
 
-Baseline: combined **5.388 ms**; conversion alone **3.370 ms** (p95 4.932 ms — the row-wise byte
-loop is CPU-bound and the noisiest probe). The conversion is larger than the GPU composition it
-follows. Expected after a preview-width/smaller-region path: the conversion shrinks with the
-output size (roughly quadratically for a preview width), and the full compose can be bounded or
-skipped. Re-run both halves separately after the change so the win can be attributed to the
-conversion versus the compose.
+- 1440p→1080p: **4.278 → 0.730 ms (5.86x)**; 1440p→720p: **4.334 → 0.555 ms (7.80x)**.
+- Multi-geometry (1080p + 720p off one canvas): two BGRA read-backs + CPU converts
+  **13.259 ms → one compose + two pooled NV12 conversions 2.430 ms (5.46x)**.
+- Read-back falls from 14.7 MB BGRA per output to 3.1 MB NV12 at 1080p (1.99 MB at 720p); quality
+  is covered by the 54.8 dB / max 1 LSB component report.
 
 ### 7. Test pattern: repeated `latest_frame()`
 
-The engine samples a source several times per rendered frame (program, vertical, multiview,
-studio). One sample here is **four consecutive `latest_frame()` calls**, i.e. one engine frame's
-worth; the per-call figure is the group divided by four.
+One sample is four consecutive `latest_frame()` calls (one engine frame's worth of program,
+vertical, multiview and studio sampling). Before **7.037 ms/group, 1.759 ms/call**; after
+**6.972 ms/group, 1.743 ms/call** — no material win at 1440p.
 
-Baseline: **7.037 ms** per group, **1.759 ms** per call. At `ef4db1b` every call clones and rewrites
-the whole 2560x1440 buffer. With the branch's key-based cache, the expected shape is one
-regeneration per changed sweep position plus three cheap `VideoFrame` clones per frame; the
-per-frame group should approach one call's cost (theoretical upper bound ~4x improvement for this
-group), and the compositor also avoids re-uploading the same frame identity for the second and
-later consumers. The cache only hits while the sweep position is unchanged; at 1440p the sweep
-moves about one pixel per 1.6 ms, so the four calls in a group must stay within that window (they
-do in this harness; do not add sleeps between the calls).
+The cache keys on the sweep position, but a 1440p generation takes ~1.9 ms while the sweep moves
+one pixel every ~1.56 ms. Four sequential calls therefore cross a new key each time; the identity
+probe measured **3/4 regenerated**. The cache does return one frame for repeated calls at small
+sizes / slow sweeps (verified at 16x16), but the expected "one generation per four samples" does
+not hold at 1440p and should not be claimed as one.
 
-### 8. Timestamp path: GPU stats/timing on vs off
+### 8. Timestamp gating
 
-Same ten-layer GPU-only composition, run twice in separate processes because the environment is
-read once: `FERROUS_GPU_STATS` unset and set. At the base commit the timestamp query set, resolve,
-buffer copy and map run on every composition regardless of the variable.
+Same ten-layer GPU-only composition, two separate processes (the environment is read once). At
+`ef4db1b` both runs report `gpu_total_ms` (timing always on); after the change the unset run
+reports **no** `gpu_total_ms` and the `FERROUS_GPU_STATS=1` run reports **yes**.
 
-Baseline: **0.186 ms** unset, **0.204 ms** set; `gpu_total_ms` is reported in both runs, confirming
-timing is always on at the base. Expected after the gating change: with stats/perf logging unset,
-timings are off and the composition should drop the query resolve/copy/map (~0.02 ms in this
-no-read-back probe, more visible relative to a small scene); with `FERROUS_GPU_STATS=1` the numbers
-should match the baseline and `gpu_total_ms` should be `Some`. The harness prints whether
-`gpu_total_ms` was reported, which is the behavioural check independent of the timing noise.
+Before **0.220 → 0.182 ms** (unset / set); after **0.178 → 0.198 ms**. The timing difference is
+within run-to-run noise in both directions; the behavioural marker (whether timings are collected)
+is the reliable evidence, not the ~0.02-0.04 ms delta.
 
 ### 9. Nested single item: bounded vs full canvas (context)
 
-`ef4db1b` already passes a lone full-canvas item through and bounds a single unrotated item to the
-area the parent shows. This row is included for context, not as a new change. The harness replays
-both stages on the CPU: compose the nested scene, then draw the nested result in the parent at
-(640, 360) with the plan's transforms. "Full" composes on 2560x1440 and hands the parent a
-2560x1440 frame to shrink; "bounded" composes on 1280x720 and hands the parent the same picture
-unscaled.
+CPU replay of both stages: compose the nested scene, then draw the result in the parent at
+(640, 360) with the plan's transforms. Full composes on 2560x1440 and shrinks; bounded composes on
+1280x720 and draws the same picture unscaled.
 
-Baseline: full **15.756 ms**, bounded **8.964 ms** (about **1.76x**). This is smaller than the
-3.7-5.1x previously measured at 1080p because this replay includes an opaque parent background
-fill and the parent's full-canvas pass in both cases, and because both paths produce the same
-1280x720 picture. Treat it as a regression guard for the bounded plan, not as a claim about the
-nested path's total engine cost.
+Before **17.025 / 9.040 ms**, after **16.400 / 8.692 ms** (full / bounded, about 1.04x each). This
+is a regression guard for the bounded plan; the absolute gap is smaller than the 3.7-5.1x earlier
+1080p measurement because this replay includes the opaque parent background fill and parent pass in
+both cases.
 
 ## Limitations and caveats
 
 - **Not end-to-end.** No encoder, muxer, capture device, audio, UI or network. A full engine frame
   also samples sources, runs transitions, serves previews and may read back; these numbers isolate
   renderer/capture functions.
-- **Read-back dominates GPU rows.** The default BGRA path copies ~14.7 MB per frame (~1.65 ms on
-  this machine). Changes that only touch draw calls are visible in the "GPU only" rows; do not
-  quote the read-back rows as evidence that a draw-path change is small or large without both.
+- **Read-back dominates GPU rows.** The default BGRA path copies ~14.7 MB per frame (~1.66 ms on
+  this machine). Draw-path changes are visible in the "GPU only" rows; do not quote the read-back
+  rows alone for or against a draw-path change.
 - **Static source textures.** Visible layers use fixed `Arc` buffers, so their GPU textures are
   uploaded on the first frame and cached afterwards. A live video source uploads a new frame every
-  tick; upload cost is not represented (the read-back and draw costs are). The test-pattern probe
-  isolates the source-side copy.
+  tick; upload cost is not represented. The test-pattern probe isolates the source-side copy.
 - **Synthetic content.** Seeded gradients avoid solid-colour fast paths but are not camera/video
-  content. Fill rate and pass count are representative; texture-cache/compression behaviour of
-  real capture textures is not.
-- **Single machine, single run.** RTX 4070 Ti SUPER, Windows 11, D3D12, release build. GPU clocks
-  are not pinned and other builds shared the target directory during the run; this shows up most
-  in the source-projector conversion p95 and the nested bounded p95. Re-run on a quiet machine
-  before publishing exact after/before ratios.
+  content. Fill rate and pass count are representative; real capture texture behaviour is not.
+- **One machine, single run, clocks not pinned.** The RTX 4070 Ti SUPER / Windows 11 / D3D12
+  machine was shared with other builds; sub-5% deltas (and a few p95s) are noise. The source
+  projector conversion p95 and the multi-geometry old-path p95 (25 ms) are the noisiest probes.
+  Re-run on a quiet machine before publishing exact ratios.
 - **p95 over 100 samples** is the 95th of 100 (nearest rank); it is a tail indicator, not a
   guaranteed worst case.
-- **Memoisation is deliberately defeated** with `force_next_draw()`. A static real scene would be a
-  memo hit (near 0 ms) and is not comparable to these numbers.
+- **Memoisation is deliberately defeated** with `force_next_draw()`; a static real scene would be a
+  memo hit (near 0 ms) and is not comparable.
 - **Transitions are steady-state** (`apply_reusing`, cached luma map). The cold `apply` row is the
-  pessimistic per-frame-allocation control and is not the engine's normal path.
-- **Timestamp environment is process-wide and read once.** The two timestamp rows come from two
-  separate test-process invocations. At the base commit there is no public disable knob, so the
-  unset/set difference is noise; after the gating change the unset run is the one that checks the
-  new default.
-- **After-only APIs.** A preview-width compose for multiview/source projector does not exist at
-  `ef4db1b`. Do not force it into the baseline file; add a separate after-only test once the branch
-  API is known, and label its rows distinctly.
-- **Culling baseline is already zero-delta** on the GPU scene (see section 2). The row is a
-  regression guard; any claimed culling win must name the path that was not culled before.
+  pessimistic allocation control.
+- **Timestamp rows** come from separate processes; the difference in milliseconds is noise, the
+  `gpu_total_ms` present/absent marker is the gating evidence.
+- **CPU identity elision does not appear in this harness.** `apply_plan_cpu` still runs each step;
+  the 17.6 ms CPU row is the renderer path, while the 0.12 ms component figure is the standalone
+  component result.
+- **Test-pattern cache is key-dependent.** At 1440p a generation outruns the sweep's pixel step, so
+  four calls regenerate 3/4 times and the group cost is unchanged; do not claim a 1440p win for
+  this cache.
+- **Some in-flight changes are not measured:** engine/output/nvenc were still being edited while
+  these runs were taken. Only `ferrous-render` and `ferrous-capture` behaviour is covered.
+- **Shared target directory:** baseline numbers come from a dedicated target subdirectory because a
+  shared `CARGO_TARGET_DIR` can serve a same-name artifact from another worktree; the base run was
+  verified by its `gpu_total_ms` behaviour.
 
 ## Files
 
 | File | Role |
 |---|---|
-| `crates/ferrous-render/tests/perf_obs.rs` | Ignored harness for composition, filters, transitions, multiview, projector, timestamps, nested plan |
-| `crates/ferrous-capture/tests/perf_obs_capture.rs` | Ignored harness for repeated test-pattern `latest_frame()` |
-| `docs/OBS-WINS.md` | This report; fill the after table on the branch tip |
+| `crates/ferrous-render/tests/perf_obs.rs` | Shared harness (compiles at base and after) |
+| `crates/ferrous-render/tests/perf_obs_after.rs` | After-only auxiliary-preview, scaled-NV12, multi-geometry and quality probes |
+| `crates/ferrous-capture/tests/perf_obs_capture.rs` | Repeated test-pattern sampling and cache-identity probe |
+| `docs/OBS-WINS.md` | This report |
 
-No tracked source file was modified for this baseline.
+No tracked production source was modified for this baseline/after report.

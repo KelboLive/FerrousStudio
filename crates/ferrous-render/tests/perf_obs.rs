@@ -198,11 +198,13 @@ fn bench_1440p_20_layers_10_offscreen() {
 // ------------------------------------------------------------------- filters
 
 fn contract_filter() -> GpuFilter {
+    // gamma/contrast/saturation are deltas in this model: 0.0 is neutral (see
+    // `GpuFilter::is_identity`). 1.0 here would be a real brighten/contrast/saturation change.
     GpuFilter::ColorCorrection {
-        gamma: 1.0,
-        contrast: 1.0,
+        gamma: 0.0,
+        contrast: 0.0,
         brightness: 0.0,
-        saturation: 1.0,
+        saturation: 0.0,
         hue_shift: 0.0,
         opacity: 1.0,
     }
@@ -210,12 +212,12 @@ fn contract_filter() -> GpuFilter {
 
 fn real_color_filter() -> GpuFilter {
     GpuFilter::ColorCorrection {
-        gamma: 1.0,
-        contrast: 1.08,
-        brightness: 0.04,
-        saturation: 1.35,
-        hue_shift: 0.0,
-        opacity: 1.0,
+        gamma: 0.2,
+        contrast: 0.1,
+        brightness: 0.05,
+        saturation: 0.3,
+        hue_shift: 25.0,
+        opacity: 0.9,
     }
 }
 
@@ -432,6 +434,12 @@ fn bench_timestamp_gating() {
         if stats { "FERROUS_GPU_STATS=set" } else { "FERROUS_GPU_STATS=unset" }
     );
     let ls = layers(&scene, NO_FILTERS);
+    // Timestamps resolve with the frame that is read back, so check after a few frames rather than
+    // on the very first composition (where the result may still be pending).
+    for _ in 0..3 {
+        r.force_next_draw();
+        let _ = r.compose_timed(&ls);
+    }
     let reports_gpu_ms = {
         r.force_next_draw();
         r.compose_timed(&ls).gpu_total_ms.is_some()
