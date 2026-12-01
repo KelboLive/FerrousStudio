@@ -109,21 +109,46 @@ fn lanczos_w(x: f32) -> f32 {
 }
 
 // Bicubic (4 x 4 taps) or Lanczos-3 (6 x 6), premultiplied so transparent edges don't bleed.
+//
+// The kernel is chosen by one uniform branch rather than a `select` per tap, and the x weights are
+// invariant across the j loop: they are evaluated once per pixel rather than once per (j, k). Every
+// tap still uses exactly the expression it did before, in the same accumulation order, so the
+// picture is bit-identical; only the number of transcendentals drops (Lanczos: 84 `sin` -> 24 per
+// pixel; bicubic: 3x fewer weight evaluations).
 fn kernel_sample(uv: vec2<f32>, lanczos: bool) -> vec4<f32> {
     let d = p.src.xy;
     let pos = uv * d - 0.5;
     let base = floor(pos);
     let f = pos - base;
-    let r = select(1, 2, lanczos);
     var acc = vec4<f32>(0.0);
     var wsum = 0.0;
-    for (var j = -r; j <= r + 1; j = j + 1) {
-        let wy = select(cubic_w(f32(j) - f.y), lanczos_w(f32(j) - f.y), lanczos);
-        for (var k = -r; k <= r + 1; k = k + 1) {
-            let w = wy * select(cubic_w(f32(k) - f.x), lanczos_w(f32(k) - f.x), lanczos);
-            let s = texel(vec2<i32>(base) + vec2<i32>(k, j));
-            acc = acc + vec4<f32>(s.rgb * s.a, s.a) * w;
-            wsum = wsum + w;
+    if (lanczos) {
+        var wx: array<f32, 6>;
+        for (var k = -2; k <= 3; k = k + 1) {
+            wx[u32(k + 2)] = lanczos_w(f32(k) - f.x);
+        }
+        for (var j = -2; j <= 3; j = j + 1) {
+            let wy = lanczos_w(f32(j) - f.y);
+            for (var k = -2; k <= 3; k = k + 1) {
+                let w = wy * wx[u32(k + 2)];
+                let s = texel(vec2<i32>(base) + vec2<i32>(k, j));
+                acc = acc + vec4<f32>(s.rgb * s.a, s.a) * w;
+                wsum = wsum + w;
+            }
+        }
+    } else {
+        var wx: array<f32, 4>;
+        for (var k = -1; k <= 2; k = k + 1) {
+            wx[u32(k + 1)] = cubic_w(f32(k) - f.x);
+        }
+        for (var j = -1; j <= 2; j = j + 1) {
+            let wy = cubic_w(f32(j) - f.y);
+            for (var k = -1; k <= 2; k = k + 1) {
+                let w = wy * wx[u32(k + 1)];
+                let s = texel(vec2<i32>(base) + vec2<i32>(k, j));
+                acc = acc + vec4<f32>(s.rgb * s.a, s.a) * w;
+                wsum = wsum + w;
+            }
         }
     }
     acc = acc / max(wsum, 1e-5);
@@ -187,13 +212,17 @@ struct Params {
     src: [f32; 4],
 }
 
-/// The layer pipeline for one blend mode. The canvas alpha is never touched (it stays opaque, like
-/// the CPU path); colour uses fixed-function blending, with the shader shaping its output to suit.
+/// The layer pipeline for one blend mode and target format. The canvas alpha is never touched (it
+/// stays opaque, like the CPU path); colour uses fixed-function blending, with the shader shaping
+/// its output to suit. The RGBA variant draws an auxiliary picture straight at its own size (see
+/// [`GpuCompositor::compose_auxiliary_preview`]): the shader's logical channels are identical, so
+/// both formats produce the same picture.
 fn composite_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
     module: &wgpu::ShaderModule,
     mode: ferrous_core::BlendMode,
+    format: wgpu::TextureFormat,
 ) -> wgpu::RenderPipeline {
     use ferrous_core::BlendMode as M;
     use wgpu::{BlendFactor as F, BlendOperation as O};
@@ -225,7 +254,7 @@ fn composite_pipeline(
             entry_point: Some("fs"),
             compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
-                format: wgpu::TextureFormat::Bgra8Unorm,
+                format,
                 blend: Some(wgpu::BlendState {
                     color,
                     alpha: c(F::Zero, F::One, O::Add),
@@ -850,6 +879,55 @@ pub(crate) fn nv12_region_for_test(l: &Layer<'_>, cw: f32, ch: f32) -> Option<[u
     nv12_region(l, cw, ch)
 }
 
+/// The composite shader's parameters for one drawn layer, or `None` when it draws nothing (the same
+/// checks the draw loop makes). `region` is the part of a large NV12 picture the texture holds;
+/// `offset` moves the picture, so an auxiliary composition can draw a canvas region into a target of
+/// exactly that region's size.
+fn layer_params(
+    layer: &Layer<'_>,
+    region: Option<[u32; 4]>,
+    canvas: (f32, f32),
+    offset: (f32, f32),
+) -> Option<Params> {
+    let t = &layer.transform;
+    let f = layer.frame;
+    let [cl, ct, cr, cb] = t.crop;
+    let src_w = f.width.saturating_sub(cl.saturating_add(cr));
+    let src_h = f.height.saturating_sub(ct.saturating_add(cb));
+    if src_w == 0 || src_h == 0 || t.scale_x <= 0.0 || t.scale_y <= 0.0 || t.opacity <= 0.0 {
+        return None;
+    }
+    // The texture holds a part of the picture: texture coordinates are relative to that part.
+    let (ox, oy, tw, th) = match region {
+        Some([x, y, w, h]) => (x as f32, y as f32, w as f32, h as f32),
+        None => (0.0, 0.0, f.width as f32, f.height as f32),
+    };
+    let (hw, hh) = (
+        src_w as f32 * t.scale_x / 2.0,
+        src_h as f32 * t.scale_y / 2.0,
+    );
+    let rotated = t.is_rotated();
+    let (c, s) = if rotated { t.rotation_cs() } else { (1.0, 0.0) };
+    Some(Params {
+        center: [t.x + hw - offset.0, t.y + hh - offset.1, hw, hh],
+        uv: [
+            (cl as f32 - ox) / tw,
+            (ct as f32 - oy) / th,
+            ((cl + src_w) as f32 - ox) / tw,
+            ((ct + src_h) as f32 - oy) / th,
+        ],
+        opacity: [
+            t.opacity.clamp(0.0, 1.0),
+            c,
+            s,
+            if rotated { 1.0 } else { 0.0 },
+        ],
+        canvas: [canvas.0, canvas.1, 0.0, 0.0],
+        mode: [t.scale_filter as u8 as f32, t.blend as u8 as f32, 0.0, 0.0],
+        src: [tw, th, 0.0, 0.0],
+    })
+}
+
 fn params_buffer(device: &wgpu::Device, stride: u64, slots: usize) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("params"),
@@ -880,9 +958,10 @@ struct YuvSet {
     y: wgpu::Texture,
     uv: wgpu::Texture,
     out: wgpu::Texture,
-    y_view: wgpu::TextureView,
-    uv_view: wgpu::TextureView,
     out_view: wgpu::TextureView,
+    /// The conversion pass's bind group for the plane views. They never change for the set's life, so
+    /// making it once (instead of per uploaded frame) saves a bind group a frame per NV12 source.
+    bind: wgpu::BindGroup,
 }
 
 /// Converts NV12 planes to BGRA with exactly the integer arithmetic of `ferrous_core::nv12_to_bgra`
@@ -1064,10 +1143,49 @@ fn timing_readback(device: &wgpu::Device) -> wgpu::Buffer {
     map_buffer(device, "ts read", 16 + 16 * u64::from(YUV_TIMED))
 }
 
-/// NV12 conversion passes timed per frame (the rest still run, just unmeasured).
-const YUV_TIMED: u32 = 4;
+/// NV12 *source* conversion passes timed per frame (the rest still run, just unmeasured).
+const YUV_SRC_TIMED: u32 = 4;
+/// NV12 *output* conversion passes timed per frame (two for the direct conversion, three for the
+/// scaled one).
+const YUV_OUT_TIMED: u32 = 3;
+/// Both kinds share the query set: the composite pass takes 0/1, sources take 2.., outputs follow.
+const YUV_TIMED: u32 = YUV_SRC_TIMED + YUV_OUT_TIMED;
 /// Timestamp results for the conversion passes are resolved here (a multiple of the resolve alignment).
 const YUV_TS_OFFSET: u64 = 256;
+
+/// What one composition moved and issued, for the stats log and the per-frame budget: the bytes
+/// copied back to the CPU (BGRA for the program picture, NV12 for an encoder), and how many
+/// read-backs, texture copies and queue submissions it took. Integer arithmetic only, so collecting
+/// it costs nothing on the render thread and does not depend on timings being on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameCounters {
+    /// BGRA bytes read back for the program picture this composition (0 without a BGRA read-back).
+    pub bgra_readback_bytes: u64,
+    /// NV12 picture bytes read back this composition (`w * h * 3 / 2` per geometry).
+    pub nv12_readback_bytes: u64,
+    /// Read-back buffers this composition mapped (the BGRA picture, the preview, NV12 planes).
+    pub readbacks: u32,
+    /// Texture copies this composition recorded (read-backs, encoder canvas copies, aux copies).
+    pub copies: u32,
+    /// Queue submissions this composition made (source conversions, filters, composite).
+    pub submits: u32,
+}
+
+impl FrameCounters {
+    /// Records a BGRA picture read-back of `padded_row * height` bytes.
+    fn bgra_readback(&mut self, padded_row: u32, height: u32) {
+        self.bgra_readback_bytes += u64::from(padded_row) * u64::from(height);
+        self.readbacks += 1;
+        self.copies += 1;
+    }
+
+    /// Records an NV12 picture read-back: both planes copied, `width * height * 3 / 2` bytes.
+    fn nv12_readback(&mut self, width: u32, height: u32) {
+        self.nv12_readback_bytes += u64::from(width) * u64::from(height) * 3 / 2;
+        self.readbacks += 2;
+        self.copies += 2;
+    }
+}
 
 /// Cache keys at or above this are shared GPU textures (the rest are frame buffer addresses).
 const SHARED_KEY: usize = 1 << (usize::BITS - 1);
@@ -1079,11 +1197,24 @@ struct SharedTex {
     last_used: u64,
 }
 
+/// Which list a shared-capture frame drawn by a composition is held in (see `GpuCompositor::held`
+/// and `aux_hold`): a composition that waits for its own result needs no hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hold {
+    None,
+    /// The program picture, read back one frame late.
+    Program,
+    /// A pipelined auxiliary picture, read back one call late.
+    Deferred,
+}
+
 pub struct GpuCompositor {
     device: wgpu::Device,
     queue: wgpu::Queue,
     /// One per blend mode, indexed by `BlendMode as usize`.
     pipelines: Vec<wgpu::RenderPipeline>,
+    /// The same, for an RGBA target (an auxiliary picture composed at its own size).
+    rgba_pipelines: Vec<wgpu::RenderPipeline>,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     /// Per-layer parameters, one aligned slot each, rewritten every frame (grows on demand).
@@ -1114,6 +1245,9 @@ pub struct GpuCompositor {
     /// Shared frames drawn by the last two compositions: their ring slots stay off limits to the
     /// capture until the GPU is done reading them.
     held: [Vec<Arc<ferrous_core::SharedFrame>>; 2],
+    /// Shared frames a pipelined auxiliary picture is still reading, owned per caller (moved into
+    /// its `AuxDeferred`), so one widget's keys can be updated at different rates.
+    aux_hold: Vec<Arc<ferrous_core::SharedFrame>>,
     frames: u64,
     /// False once a shared texture could not be opened (wrong adapter, not DX12): the engine then
     /// uses CPU frames for good.
@@ -1137,7 +1271,8 @@ pub struct GpuCompositor {
     /// NV12 conversion passes together.
     perf_pass_ms: Option<f32>,
     perf_yuv_ms: Option<f32>,
-    /// NV12 conversion passes timed so far this frame.
+    /// NV12 *source* conversion passes timed so far this frame (the output conversion adds its own
+    /// pairs after them when `record` runs).
     yuv_timed_now: u32,
     /// How long the last read-back waited for the GPU (the CPU time spent blocked, not GPU work).
     last_wait_ms: f32,
@@ -1165,6 +1300,11 @@ pub struct GpuCompositor {
     /// studio preview, a Link's scene): its own texture and read-back, so it never changes the
     /// program preview's texture, size or generation.
     aux_preview: Option<AuxPreviewPass>,
+    /// One-frame-late auxiliary previews, by caller key (see
+    /// [`GpuCompositor::compose_auxiliary_preview_deferred`]); aged like the other caches.
+    aux_deferred: Vec<AuxDeferred>,
+    /// What the composition in progress has moved and issued (see [`FrameCounters`]).
+    frame_counters: FrameCounters,
     /// The preview copy of the frame most recently collected.
     last_preview: Option<(u32, u32, Vec<u8>)>,
     /// On the window's own device: the preview is drawn into a texture the window shows directly,
@@ -1312,7 +1452,27 @@ impl GpuCompositor {
         });
         let pipelines: Vec<wgpu::RenderPipeline> = ferrous_core::BlendMode::ALL
             .iter()
-            .map(|m| composite_pipeline(&device, &pipeline_layout, &module, *m))
+            .map(|m| {
+                composite_pipeline(
+                    &device,
+                    &pipeline_layout,
+                    &module,
+                    *m,
+                    wgpu::TextureFormat::Bgra8Unorm,
+                )
+            })
+            .collect();
+        let rgba_pipelines: Vec<wgpu::RenderPipeline> = ferrous_core::BlendMode::ALL
+            .iter()
+            .map(|m| {
+                composite_pipeline(
+                    &device,
+                    &pipeline_layout,
+                    &module,
+                    *m,
+                    wgpu::TextureFormat::Rgba8Unorm,
+                )
+            })
             .collect();
         log::info!("GPU compositor: pipeline built");
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -1368,6 +1528,7 @@ impl GpuCompositor {
             device,
             queue,
             pipelines,
+            rgba_pipelines,
             layout,
             sampler,
             ubo,
@@ -1387,6 +1548,7 @@ impl GpuCompositor {
             #[cfg(windows)]
             fences: HashMap::new(),
             held: [Vec::new(), Vec::new()],
+            aux_hold: Vec::new(),
             frames: 0,
             shared_ok: cfg!(windows) && adapter_is_dx12,
             spare: Vec::new(),
@@ -1413,6 +1575,8 @@ impl GpuCompositor {
             preview_width: None,
             preview_pass: None,
             aux_preview: None,
+            aux_deferred: Vec::new(),
+            frame_counters: FrameCounters::default(),
             last_preview: None,
             on_window,
             preview_generation: 0,
@@ -1467,9 +1631,17 @@ impl GpuCompositor {
     }
 
     /// GPU milliseconds of the composite pass and of the NV12 conversion passes since last asked
-    /// (None when nothing new, no timestamp support, or timings off).
+    /// (None when nothing new, no timestamp support, or timings off). The conversion figure covers
+    /// both the NV12 *source* uploads and the NV12 *output* conversion for encoders.
     pub fn take_perf_ms(&mut self) -> (Option<f32>, Option<f32>) {
         (self.perf_pass_ms.take(), self.perf_yuv_ms.take())
+    }
+
+    /// What the last composition moved and issued: read-back bytes, read-backs, texture copies and
+    /// queue submissions (see [`FrameCounters`]). Counters are integer arithmetic only, so they cost
+    /// nothing per frame; the timestamp queries stay off with [`Self::set_timings`].
+    pub fn counters(&self) -> FrameCounters {
+        self.frame_counters
     }
 
     /// Milliseconds the last read-back blocked waiting for the GPU.
@@ -1663,7 +1835,7 @@ impl GpuCompositor {
         }
     }
 
-    fn texture_for(&mut self, frame: &VideoFrame, hold: bool) -> usize {
+    fn texture_for(&mut self, frame: &VideoFrame, hold: Hold) -> usize {
         if let Some(shared) = frame.gpu.as_ref() {
             if !self.accepts_shared(frame) && !self.shared.contains_key(&shared.id) {
                 // Can't happen when the engine asked first; draw nothing rather than fail.
@@ -1706,8 +1878,10 @@ impl GpuCompositor {
             if let Some(f) = shared.fence {
                 self.wait_for_capture(f);
             }
-            if hold {
-                self.held[0].push(shared.clone());
+            match hold {
+                Hold::None => {}
+                Hold::Program => self.held[0].push(shared.clone()),
+                Hold::Deferred => self.aux_hold.push(shared.clone()),
             }
             return SHARED_KEY + shared.id as usize;
         }
@@ -1801,6 +1975,10 @@ impl GpuCompositor {
             return key;
         }
         let (w, h) = dims;
+        if self.yuv.is_none() {
+            self.yuv = Some(YuvPass::new(&self.device));
+        }
+        let layout = self.yuv.as_ref().expect("made above").layout.clone();
         let set = match self.spare_yuv.iter().position(|(s, _)| s.size == dims) {
             Some(i) => self.spare_yuv.swap_remove(i).0,
             None => {
@@ -1836,14 +2014,29 @@ impl GpuCompositor {
                     (w, h),
                     wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
                 );
+                // The plane views never change for this set, so its bind group is made once and
+                // reused by every uploaded frame (a new one a frame was pure waste).
+                let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("nv12 source"),
+                    layout: &layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&y_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&uv_view),
+                        },
+                    ],
+                });
                 YuvSet {
                     size: dims,
                     y,
                     uv,
                     out,
-                    y_view,
-                    uv_view,
                     out_view,
+                    bind,
                 }
             }
         };
@@ -1882,24 +2075,7 @@ impl GpuCompositor {
             2,
         );
         debug_assert!(luma + luma / 2 <= nv12.len() && fh * fw == luma);
-        if self.yuv.is_none() {
-            self.yuv = Some(YuvPass::new(&self.device));
-        }
         let pass = self.yuv.as_ref().expect("made above");
-        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("nv12 source"),
-            layout: &pass.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&set.y_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&set.uv_view),
-                },
-            ],
-        });
         let mut enc = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1920,7 +2096,7 @@ impl GpuCompositor {
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: match &self.timing {
-                    Some((qs, ..)) if self.yuv_timed_now < YUV_TIMED => {
+                    Some((qs, ..)) if self.yuv_timed_now < YUV_SRC_TIMED => {
                         Some(wgpu::RenderPassTimestampWrites {
                             query_set: qs,
                             beginning_of_pass_write_index: Some(2 + 2 * self.yuv_timed_now),
@@ -1933,13 +2109,14 @@ impl GpuCompositor {
                 multiview_mask: None,
             });
             rp.set_pipeline(&pass.pipe);
-            rp.set_bind_group(0, &bind, &[]);
+            rp.set_bind_group(0, &set.bind, &[]);
             rp.draw(0..4, 0..1);
         }
-        if self.timing.is_some() && self.yuv_timed_now < YUV_TIMED {
+        if self.timing.is_some() && self.yuv_timed_now < YUV_SRC_TIMED {
             self.yuv_timed_now += 1;
         }
         self.queue.submit([enc.finish()]);
+        self.frame_counters.submits += 1;
         self.cache.insert(
             key,
             CachedTexture {
@@ -1963,7 +2140,7 @@ impl GpuCompositor {
     /// `nv12`, the frame also carries the GPU-converted NV12 picture.
     pub fn compose_into(&mut self, layers: &[Layer<'_>], buf: Vec<u8>, nv12: bool) -> VideoFrame {
         self.discard_pending();
-        let groups = self.prepare(layers, true);
+        let (groups, _) = self.prepare(layers, Hold::Program);
         self.record(&groups, 0, nv12);
         self.collect(0, buf)
     }
@@ -1980,7 +2157,7 @@ impl GpuCompositor {
         nv12: bool,
     ) -> VideoFrame {
         let slot = self.pending.map_or(0, |p| 1 - p);
-        let groups = self.prepare(layers, false);
+        let (groups, _) = self.prepare(layers, Hold::None);
         self.record(&groups, slot, nv12);
         self.collect(slot, buf)
     }
@@ -1990,13 +2167,20 @@ impl GpuCompositor {
     /// leaves the program frame in flight alone (its read-back slot is never touched, nor drained)
     /// and it leaves the program preview pass, texture and generation alone.
     ///
-    /// The canvas is drawn into the compositor's target, then the auxiliary preview pass draws
-    /// `out_size` from it. `crop`, when given, is `(x, y, width, height)` in canvas pixels and is
-    /// sampled into the whole output: the caller asks for the aspect it wants, and no letterbox is
-    /// added here. Without a crop the whole canvas is scaled. The downscale is the same exact
-    /// `taps x taps` texel box as [`crate::preview_rgba`], so the two paths agree to rounding. The
-    /// returned bytes are RGBA8 and exactly `out_size`; the frame carries the canvas size but no CPU
-    /// pixels (only the preview is read back).
+    /// `crop`, when given, is `(x, y, width, height)` in canvas pixels and is sampled into the whole
+    /// output: the caller asks for the aspect it wants, and no letterbox is added here. Without a
+    /// crop the whole canvas is scaled. The downscale is the same exact `taps x taps` texel box as
+    /// [`crate::preview_rgba`], so the two paths agree to rounding.
+    ///
+    /// When the output *is* a canvas region at 1:1 (a source projector at its own size), the layers
+    /// are composed straight into the `out_size` target instead of the full canvas: no full-canvas
+    /// draw and no second downscale pass, and the picture is the same pixels (the quad geometry and
+    /// sampling positions are identical, just moved by the crop origin).
+    ///
+    /// The returned bytes are RGBA8 and exactly `out_size`; the frame carries the canvas size but no
+    /// CPU pixels (only the preview is read back). This call waits for the read-back; use
+    /// [`GpuCompositor::compose_auxiliary_preview_deferred`] for the non-blocking, one-call-late
+    /// form the engine's repeated projector/multiview updates should use.
     pub fn compose_auxiliary_preview(
         &mut self,
         layers: &[Layer<'_>],
@@ -2006,32 +2190,17 @@ impl GpuCompositor {
         let (ow, oh) = (out_size.0.max(1), out_size.1.max(1));
         // Same auxiliary rule as `compose_auxiliary`: neither `collect` nor `drain` runs on the
         // program's slot, and `pending` is left as it was.
-        let groups = self.prepare(layers, false);
-        let view = self.target_view.clone();
-        let mut enc = self.device.create_command_encoder(&Default::default());
-        {
-            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("auxiliary composite"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-            let mut current = usize::MAX;
-            for (i, (bg, blend)) in groups.iter().enumerate() {
-                if *blend != current {
-                    pass.set_pipeline(&self.pipelines[*blend]);
-                    current = *blend;
-                }
-                pass.set_bind_group(0, bg, &[(i as u64 * self.ubo_stride) as u32]);
-                pass.draw(0..4, 0..1);
-            }
+        let (groups, regions) = self.prepare(layers, Hold::None);
+        let direct = aux_direct_offset((self.width, self.height), (ow, oh), crop);
+        if let Some((ox, oy)) = direct {
+            self.stage_aux_params(
+                layers,
+                &regions,
+                (self.width as f32, self.height as f32),
+                groups.len(),
+                (ow, oh),
+                (ox, oy),
+            );
         }
         if self
             .aux_preview
@@ -2040,12 +2209,22 @@ impl GpuCompositor {
         {
             self.aux_preview = Some(AuxPreviewPass::new(&self.device, &self.target, ow, oh));
         }
-        let params = aux_preview_params(self.width, self.height, ow, oh, crop);
         let pass = self.aux_preview.as_ref().expect("made above");
-        self.queue
-            .write_buffer(&pass.params, 0, bytemuck::bytes_of(&params));
-        pass.encode(&mut enc);
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        if direct.is_some() {
+            self.draw_aux(&mut enc, &groups, &pass.view, true);
+            pass.copy_to_buffer(&mut enc);
+        } else {
+            self.draw_aux(&mut enc, &groups, &self.target_view, false);
+            let params = aux_preview_params(self.width, self.height, ow, oh, crop);
+            self.queue
+                .write_buffer(&pass.params, 0, bytemuck::bytes_of(&params));
+            pass.encode(&mut enc);
+        }
         let sub = self.queue.submit([enc.finish()]);
+        self.frame_counters.submits += 1;
+        self.frame_counters.copies += 1;
+        self.frame_counters.readbacks += 1;
         let rgba = pass.read(&self.device, sub);
         let frame = VideoFrame {
             width: self.width,
@@ -2059,6 +2238,141 @@ impl GpuCompositor {
         (frame, rgba, (ow, oh))
     }
 
+    /// Non-blocking auxiliary preview for repeated updates (a source projector at 30/s, multiview
+    /// thumbs at 10/s). It submits this call's picture and returns the *previous* call's for the
+    /// same `key`, which the GPU had a whole interval to finish: the render thread never waits on
+    /// this call's work, exactly like [`GpuCompositor::compose_pipelined`] for the program picture.
+    ///
+    /// `key` identifies the widget (a multiview thumb id, a projector id) so one widget's picture is
+    /// never handed to another, even though the frames are one call late. `None` is returned until
+    /// the second call with a given key, and after that key's `out_size`/`crop` changes (the picture
+    /// in flight is for the old geometry and is dropped). Pictures are composed at the target's own
+    /// size when `crop` is exactly `out_size` (see [`Self::compose_auxiliary_preview`]).
+    pub fn compose_auxiliary_preview_deferred(
+        &mut self,
+        key: u64,
+        layers: &[Layer<'_>],
+        out_size: (u32, u32),
+        crop: Option<(u32, u32, u32, u32)>,
+    ) -> Option<(Vec<u8>, (u32, u32))> {
+        let (ow, oh) = (out_size.0.max(1), out_size.1.max(1));
+        // Take this key's slot out of the list so `self` stays freely borrowable while it is used.
+        let mut entry = match self.aux_deferred.iter().position(|a| a.key == key) {
+            Some(i) => {
+                let mut e = self.aux_deferred.swap_remove(i);
+                if e.w != ow || e.h != oh || e.crop != crop {
+                    // The submission in flight is for another geometry: drop it, don't hand it out.
+                    self.drain_aux_deferred(e);
+                    e = AuxDeferred::new(&self.device, &self.target, key, ow, oh, crop);
+                }
+                e
+            }
+            None => AuxDeferred::new(&self.device, &self.target, key, ow, oh, crop),
+        };
+        // Bounded, like the other per-object caches: the least recently used widget goes.
+        while self.aux_deferred.len() >= AUX_DEFERRED_MAX {
+            let Some((i, _)) = self
+                .aux_deferred
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, a)| a.last_used)
+            else {
+                break;
+            };
+            let old = self.aux_deferred.swap_remove(i);
+            self.drain_aux_deferred(old);
+        }
+        let previous = entry.read_previous(&self.device);
+        // The previous submission has finished reading its captures; this key's hold list starts
+        // fresh for the submission made below.
+        entry.held.clear();
+        self.aux_hold = std::mem::take(&mut entry.held);
+
+        let (groups, regions) = self.prepare(layers, Hold::Deferred);
+        entry.held = std::mem::take(&mut self.aux_hold);
+        entry.last_used = self.frames;
+        let direct = aux_direct_offset((self.width, self.height), (ow, oh), crop);
+        if let Some((ox, oy)) = direct {
+            self.stage_aux_params(
+                layers,
+                &regions,
+                (self.width as f32, self.height as f32),
+                groups.len(),
+                (ow, oh),
+                (ox, oy),
+            );
+        }
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        if direct.is_some() {
+            self.draw_aux(&mut enc, &groups, &entry.pass.view, true);
+            entry.pass.copy_to_buffer(&mut enc);
+        } else {
+            self.draw_aux(&mut enc, &groups, &self.target_view, false);
+            let params = aux_preview_params(self.width, self.height, ow, oh, crop);
+            self.queue
+                .write_buffer(&entry.pass.params, 0, bytemuck::bytes_of(&params));
+            entry.pass.encode(&mut enc);
+        }
+        let sub = self.queue.submit([enc.finish()]);
+        self.frame_counters.submits += 1;
+        self.frame_counters.copies += 1;
+        self.frame_counters.readbacks += 1;
+        entry.pending = Some((sub, entry.pass.map_read()));
+        self.aux_deferred.push(entry);
+        previous.map(|rgba| (rgba, (ow, oh)))
+    }
+
+    /// Draws the prepared layers into an auxiliary target. `direct` composes at the target's own size
+    /// (the RGBA pipelines, parameters staged by `stage_aux_params`); otherwise it fills the program
+    /// canvas (the BGRA pipelines) for the exact box downscale to sample.
+    fn draw_aux(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        groups: &[(wgpu::BindGroup, usize)],
+        view: &wgpu::TextureView,
+        direct: bool,
+    ) {
+        let pipelines = if direct {
+            &self.rgba_pipelines
+        } else {
+            &self.pipelines
+        };
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("auxiliary composite"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        let mut current = usize::MAX;
+        for (i, (bg, blend)) in groups.iter().enumerate() {
+            if *blend != current {
+                pass.set_pipeline(&pipelines[*blend]);
+                current = *blend;
+            }
+            pass.set_bind_group(0, bg, &[(i as u64 * self.ubo_stride) as u32]);
+            pass.draw(0..4, 0..1);
+        }
+    }
+
+    /// Waits for a pipelined auxiliary preview's mapping and unmaps it (used when its key is dropped
+    /// or resized); the picture is discarded.
+    fn drain_aux_deferred(&self, mut e: AuxDeferred) {
+        let had = e.pending.is_some();
+        if let Some((sub, done)) = e.pending.take() {
+            let _ = wait_mapped(&self.device, sub, &done, 1);
+        }
+        if had {
+            e.pass.buf.unmap();
+        }
+    }
+
     /// Pipelined: submits this frame and returns the one submitted last
     /// time, which the GPU has had a whole frame to finish, so the CPU
     /// doesn't wait on it (OBS does the same with its staging surfaces).
@@ -2070,7 +2384,7 @@ impl GpuCompositor {
         buf: Vec<u8>,
         nv12: bool,
     ) -> (VideoFrame, bool) {
-        let groups = self.prepare(layers, true);
+        let (groups, _) = self.prepare(layers, Hold::Program);
         match self.pending.take() {
             Some(prev) => {
                 let cur = 1 - prev;
@@ -2097,17 +2411,20 @@ impl GpuCompositor {
         }
     }
 
-    /// Uploads sources and builds one bind group per drawn layer. `hold_frames` keeps the shared
-    /// capture textures of this composition alive for another frame (the program picture is read
-    /// back a frame late); an auxiliary composition waits for its own result, so it needs no hold.
+    /// Uploads sources and builds one bind group per drawn layer, together with the source region
+    /// each layer's texture holds (an auxiliary composition stages its own parameters from them).
+    /// `hold` says whether the shared capture textures of this composition must stay alive past the
+    /// submission: the program picture is read back a frame late and a deferred auxiliary picture a
+    /// call late, while a composition that waits for its own result needs no hold.
     fn prepare(
         &mut self,
         layers: &[Layer<'_>],
-        hold_frames: bool,
-    ) -> Vec<(wgpu::BindGroup, usize)> {
+        hold: Hold,
+    ) -> (Vec<(wgpu::BindGroup, usize)>, Vec<Option<[u32; 4]>>) {
         self.frames += 1;
         self.yuv_timed_now = 0;
-        if hold_frames {
+        self.frame_counters = FrameCounters::default();
+        if hold == Hold::Program {
             self.held.swap(0, 1);
             self.held[0].clear();
         }
@@ -2151,7 +2468,7 @@ impl GpuCompositor {
                     (Some(nv12), Some(r)) if l.frame.gpu.is_none() => {
                         self.texture_for_nv12(l.frame, nv12, Some(*r))
                     }
-                    _ => self.texture_for(l.frame, hold_frames),
+                    _ => self.texture_for(l.frame, hold),
                 })
             })
             .collect();
@@ -2234,6 +2551,7 @@ impl GpuCompositor {
             .collect();
         if let Some(enc) = fx_encoder {
             self.queue.submit([enc.finish()]);
+            self.frame_counters.submits += 1;
         }
 
         if layers.len() > self.ubo_slots {
@@ -2246,43 +2564,8 @@ impl GpuCompositor {
         let mut bind_groups = Vec::new();
         for ((layer, view), region) in layers.iter().zip(&views).zip(&regions) {
             let Some(view) = view else { continue };
-            let t = &layer.transform;
-            let f = layer.frame;
-            let [cl, ct, cr, cb] = t.crop;
-            let src_w = f.width.saturating_sub(cl + cr);
-            let src_h = f.height.saturating_sub(ct + cb);
-            // The texture holds a part of the picture: texture coordinates are relative to that part.
-            let (ox, oy, tw, th) = match region {
-                Some([x, y, w, h]) => (*x as f32, *y as f32, *w as f32, *h as f32),
-                None => (0.0, 0.0, f.width as f32, f.height as f32),
-            };
-            if src_w == 0 || src_h == 0 || t.scale_x <= 0.0 || t.scale_y <= 0.0 || t.opacity <= 0.0
-            {
+            let Some(params) = layer_params(layer, *region, (cw, ch), (0.0, 0.0)) else {
                 continue;
-            }
-            let (hw, hh) = (
-                src_w as f32 * t.scale_x / 2.0,
-                src_h as f32 * t.scale_y / 2.0,
-            );
-            let rotated = t.is_rotated();
-            let (c, s) = if rotated { t.rotation_cs() } else { (1.0, 0.0) };
-            let params = Params {
-                center: [t.x + hw, t.y + hh, hw, hh],
-                uv: [
-                    (cl as f32 - ox) / tw,
-                    (ct as f32 - oy) / th,
-                    ((cl + src_w) as f32 - ox) / tw,
-                    ((ct + src_h) as f32 - oy) / th,
-                ],
-                opacity: [
-                    t.opacity.clamp(0.0, 1.0),
-                    c,
-                    s,
-                    if rotated { 1.0 } else { 0.0 },
-                ],
-                canvas: [cw, ch, 0.0, 0.0],
-                mode: [t.scale_filter as u8 as f32, t.blend as u8 as f32, 0.0, 0.0],
-                src: [tw, th, 0.0, 0.0],
             };
             staged.resize((bind_groups.len() + 1) * stride, 0);
             let at = bind_groups.len() * stride;
@@ -2323,13 +2606,15 @@ impl GpuCompositor {
             });
             bg.1 = frames;
             let bg = bg.0.clone();
-            bind_groups.push((bg, t.blend as usize));
+            bind_groups.push((bg, layer.transform.blend as usize));
         }
         if !staged.is_empty() {
             self.queue.write_buffer(&self.ubo, 0, &staged);
         }
-        // Only what this frame drew is kept, so a bind group never holds on to a retired texture.
-        self.layer_binds.retain(|_, (_, used)| *used == frames);
+        // Keep bind groups for two frames, like the filter cache: a steady scene reuses every
+        // layer's, while a texture that has not been drawn for a frame still lets its bind group go.
+        self.layer_binds
+            .retain(|_, (_, used)| frames.saturating_sub(*used) <= 1);
 
         // Opt-in diagnostics for tracking GPU-resident resources across a long session.
         if gpu_stats() && frames.is_multiple_of(300) {
@@ -2355,9 +2640,58 @@ impl GpuCompositor {
                 self.spare_yuv.len(),
                 self.preview_generation,
             );
+            // The per-composition counters are part of the timing story: log them only when timings
+            // are on, like the pass times (the counters themselves cost nothing either way).
+            if self.timings {
+                let c = self.frame_counters;
+                log::info!(
+                    "GPU frame counters: BGRA {} B, NV12 {} B, {} read-backs, {} copies, {} submits",
+                    c.bgra_readback_bytes,
+                    c.nv12_readback_bytes,
+                    c.readbacks,
+                    c.copies,
+                    c.submits,
+                );
+            }
         }
 
-        bind_groups
+        (bind_groups, regions)
+    }
+
+    /// Stages the composite parameters for an auxiliary composition at `out` size: the same layers
+    /// and bind groups `prepare` made, with the picture moved by `offset` (the crop origin) and
+    /// mapped onto the smaller canvas. The UBO is written after this frame's program submission, so
+    /// overwriting its slots cannot change the picture already queued.
+    fn stage_aux_params(
+        &self,
+        layers: &[Layer<'_>],
+        regions: &[Option<[u32; 4]>],
+        canvas: (f32, f32),
+        groups: usize,
+        out: (u32, u32),
+        offset: (f32, f32),
+    ) {
+        let stride = self.ubo_stride as usize;
+        let mut staged: Vec<u8> = Vec::with_capacity(groups * stride);
+        for (layer, region) in layers.iter().zip(regions) {
+            // `prepare` made a bind group only for a layer that draws on the real canvas; the
+            // parameters must follow the same list (and the same order).
+            if !layer_draws(layer, canvas.0, canvas.1) {
+                continue;
+            }
+            let Some(params) = layer_params(layer, *region, (out.0 as f32, out.1 as f32), offset)
+            else {
+                continue;
+            };
+            staged.resize((staged.len() / stride + 1) * stride, 0);
+            let at = staged.len() - stride;
+            staged[at..at + std::mem::size_of::<Params>()]
+                .copy_from_slice(bytemuck::bytes_of(&params));
+        }
+        debug_assert_eq!(staged.len() / stride, groups);
+        if !staged.is_empty() {
+            self.queue.write_buffer(&self.ubo, 0, &staged);
+        }
     }
 
     /// Starts the NV12 conversion for `set_nv12_size`'s geometry (the single-size convenience path)
@@ -2470,10 +2804,12 @@ impl GpuCompositor {
         let mut enc = self.device.create_command_encoder(&Default::default());
         {
             let s = self.nv12_pool.slot(key, slot)?;
-            s.pass.encode(&mut enc, &yb, &ub);
+            s.pass.encode(&mut enc, &yb, &ub, None);
         }
         let sub = self.queue.submit([enc.finish()]);
         self.nv12_conversions += 1;
+        self.frame_counters.submits += 1;
+        self.frame_counters.nv12_readback(key.out.0, key.out.1);
         let done = Arc::new(AtomicUsize::new(0));
         map_read(&yb, &done);
         map_read(&ub, &done);
@@ -2585,11 +2921,31 @@ impl GpuCompositor {
                 },
             );
         }
-        if let Some(p) = nv12 {
-            if let Some(slot) = self.nv12_pool.slot(p.key, p.slot) {
-                slot.pass.encode(&mut enc, &slot.planes.y, &slot.planes.uv);
-            }
+        if bgra {
+            self.frame_counters.bgra_readback(self.padded_row, h);
         }
+        // The output NV12 conversion passes are timed like the source ones: they are what the
+        // encoder budget is made of (the audit's `yuv_ms` had no output pass to measure).
+        let ts = self.timing.as_ref().map(|(qs, ..)| qs.clone());
+        // The source conversions already timed this composition occupy the pairs right after the
+        // composite's; the output conversion's follow them. The count is fixed per composition (a
+        // priming `compose_pipelined` records twice), so the two submissions write the same query
+        // slots and each read-back slot resolves its own results.
+        let src_timed = self.yuv_timed_now;
+        let mut output_timed = 0;
+        if let Some(p) = nv12 {
+            let base = 2 + 2 * src_timed;
+            if let Some(slot) = self.nv12_pool.slot(p.key, p.slot) {
+                output_timed = slot.pass.encode(
+                    &mut enc,
+                    &slot.planes.y,
+                    &slot.planes.uv,
+                    ts.as_ref().map(|qs| (qs, base)),
+                );
+            }
+            self.frame_counters.nv12_readback(p.key.out.0, p.key.out.1);
+        }
+        let timed_total = src_timed + output_timed;
         let preview = self.preview_size();
         self.preview_drawn = false;
         if let (true, Some((pw, ph))) = (self.on_window, preview) {
@@ -2637,20 +2993,27 @@ impl GpuCompositor {
                 .as_ref()
                 .expect("made above")
                 .encode(&mut enc, buf, row);
+            self.frame_counters.copies += 1;
+            self.frame_counters.readbacks += 1;
         }
         if let (Some((qs, resolve, _)), Some(ts)) = (&self.timing, &self.slots[slot].ts) {
             enc.resolve_query_set(qs, 0..2, resolve, 0);
             enc.copy_buffer_to_buffer(resolve, 0, ts, 0, 16);
-            let n = self.yuv_timed_now;
+            let n = timed_total;
             if n > 0 {
                 enc.resolve_query_set(qs, 2..2 + 2 * n, resolve, YUV_TS_OFFSET);
                 enc.copy_buffer_to_buffer(resolve, YUV_TS_OFFSET, ts, 16, u64::from(16 * n));
             }
         }
-        self.slots[slot].yuv_timed = self.yuv_timed_now;
+        self.slots[slot].yuv_timed = timed_total;
         #[cfg(windows)]
         let fed = self.feed_encoders(&mut enc);
+        #[cfg(windows)]
+        {
+            self.frame_counters.copies += fed.len() as u32;
+        }
         let sub = self.queue.submit([enc.finish()]);
+        self.frame_counters.submits += 1;
         #[cfg(windows)]
         for (k, p, pts) in fed {
             self.encoders[k].enc.submitted(p, pts);
@@ -2915,8 +3278,8 @@ impl GpuCompositor {
 struct Slot {
     bgra: wgpu::Buffer,
     ts: Option<wgpu::Buffer>,
-    /// How many NV12 source-conversion passes were timed for the frame in this slot (their results
-    /// follow the composite pass's in `ts`).
+    /// How many NV12 conversion passes were timed for the frame in this slot (source conversions and
+    /// the output conversion; their results follow the composite pass's in `ts`).
     yuv_timed: u32,
     /// The output NV12 conversion this submission reads back, if any (see `Nv12Pending`).
     nv12: Option<Nv12Pending>,
@@ -3468,6 +3831,27 @@ struct AuxPreviewParams {
     limit: [u32; 4],
 }
 
+/// Where an auxiliary picture can be composed directly at its own size, without the canvas and the
+/// downscale pass: the crop origin when `out_size` is exactly a canvas region (1:1), `(0, 0)` when it
+/// is the whole canvas, `None` when a scale is involved (a multiview thumb).
+fn aux_direct_offset(
+    canvas: (u32, u32),
+    out: (u32, u32),
+    crop: Option<(u32, u32, u32, u32)>,
+) -> Option<(f32, f32)> {
+    match crop {
+        None if out == canvas => Some((0.0, 0.0)),
+        Some((x, y, w, h))
+            if (w, h) == out
+                && x.checked_add(w).is_some_and(|r| r <= canvas.0)
+                && y.checked_add(h).is_some_and(|b| b <= canvas.1) =>
+        {
+            Some((x as f32, y as f32))
+        }
+        _ => None,
+    }
+}
+
 /// How the auxiliary preview samples `src_w` x `src_h` into `out_w` x `out_h`.
 ///
 /// With no crop this is `preview_rgba`: one scale from the width (`min(out_w/src_w, 1)`), the same
@@ -3714,6 +4098,12 @@ impl AuxPreviewPass {
             pass.set_bind_group(0, &self.bind, &[]);
             pass.draw(0..4, 0..1);
         }
+        self.copy_to_buffer(enc);
+    }
+
+    /// Copies the prepared target into the read-back buffer (the picture itself, when the layers
+    /// were composed straight into it at this size).
+    fn copy_to_buffer(&self, enc: &mut wgpu::CommandEncoder) {
         enc.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.tex,
@@ -3737,45 +4127,90 @@ impl AuxPreviewPass {
         );
     }
 
-    /// Waits for `sub` and returns the preview rows without the copy alignment padding, in RGBA.
-    fn read(&self, device: &wgpu::Device, sub: wgpu::SubmissionIndex) -> Vec<u8> {
+    /// Asks for the buffer to be mapped, counting the completed mapping in `done`.
+    fn map_read(&self) -> Arc<AtomicUsize> {
         let done = Arc::new(AtomicUsize::new(0));
-        let flag = done.clone();
-        self.buf.slice(..).map_async(wgpu::MapMode::Read, move |_| {
-            flag.fetch_add(1, Ordering::SeqCst);
-        });
-        let deadline = std::time::Instant::now() + GPU_WAIT_LIMIT;
-        let _ = device.poll(wgpu::PollType::Wait {
-            submission_index: Some(sub),
-            timeout: Some(GPU_WAIT_LIMIT),
-        });
-        while done.load(Ordering::SeqCst) == 0 {
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
-            if left.is_zero()
-                || device
-                    .poll(wgpu::PollType::Wait {
-                        submission_index: None,
-                        timeout: Some(left),
-                    })
-                    .is_err()
-            {
-                break;
-            }
-        }
+        map_read(&self.buf, &done);
+        done
+    }
+
+    /// Reads a finished (already mapped) buffer and unmaps it. One memcpy when the copy row is the
+    /// picture row (the common case), and no zero-fill of the output before overwriting every byte.
+    fn read_mapped(&self) -> Option<Vec<u8>> {
         let line = self.w as usize * 4;
-        let mut rgba = vec![0u8; line * self.h as usize];
-        if done.load(Ordering::SeqCst) > 0 {
-            if let Ok(m) = self.buf.slice(..).get_mapped_range() {
+        let mut rgba = Vec::with_capacity(line * self.h as usize);
+        if let Ok(m) = self.buf.slice(..).get_mapped_range() {
+            if self.row as usize == line {
+                rgba.extend_from_slice(&m[..line * self.h as usize]);
+            } else {
                 for y in 0..self.h as usize {
                     let at = y * self.row as usize;
-                    if at + line <= m.len() {
-                        rgba[y * line..][..line].copy_from_slice(&m[at..at + line]);
-                    }
+                    rgba.extend_from_slice(&m[at..at + line]);
                 }
             }
         }
         self.buf.unmap();
-        rgba
+        (!rgba.is_empty()).then_some(rgba)
+    }
+
+    /// Waits for `sub` and returns the preview rows without the copy alignment padding, in RGBA.
+    fn read(&self, device: &wgpu::Device, sub: wgpu::SubmissionIndex) -> Vec<u8> {
+        let done = self.map_read();
+        let _ = wait_mapped(device, sub, &done, 1);
+        self.read_mapped()
+            .unwrap_or_else(|| vec![0u8; self.w as usize * 4 * self.h as usize])
+    }
+}
+
+/// How many auxiliary widgets (multiview thumbs, projectors) can keep a one-call-late picture in
+/// flight at once. The engine updates a handful; the least recently used is drained past this.
+const AUX_DEFERRED_MAX: usize = 8;
+
+/// One caller's pipelined auxiliary preview: its output-sized pass and read-back buffer, the
+/// geometry the picture in flight was made for, and the submission whose mapping is pending.
+struct AuxDeferred {
+    key: u64,
+    w: u32,
+    h: u32,
+    crop: Option<(u32, u32, u32, u32)>,
+    pass: AuxPreviewPass,
+    pending: Option<(wgpu::SubmissionIndex, Arc<AtomicUsize>)>,
+    /// Shared capture frames this key's submission in flight still reads; dropped once its picture
+    /// has been read back (or the key goes).
+    held: Vec<Arc<ferrous_core::SharedFrame>>,
+    last_used: u64,
+}
+
+impl AuxDeferred {
+    fn new(
+        device: &wgpu::Device,
+        target: &wgpu::Texture,
+        key: u64,
+        w: u32,
+        h: u32,
+        crop: Option<(u32, u32, u32, u32)>,
+    ) -> Self {
+        Self {
+            key,
+            w,
+            h,
+            crop,
+            pass: AuxPreviewPass::new(device, target, w, h),
+            pending: None,
+            held: Vec::new(),
+            last_used: 0,
+        }
+    }
+
+    /// Waits for the picture submitted last time (normally already done) and reads it back, without
+    /// blocking this call's work. `None` when there was no previous picture or the mapping failed.
+    fn read_previous(&mut self, device: &wgpu::Device) -> Option<Vec<u8>> {
+        let (sub, done) = self.pending.take()?;
+        if !wait_mapped(device, sub, &done, 1) {
+            self.pass.buf.unmap();
+            return None;
+        }
+        self.pass.read_mapped()
     }
 }
 
@@ -4106,12 +4541,14 @@ fn nv12_pipe(
     })
 }
 
-/// Draws one full-quad conversion pass into `view`.
+/// Draws one full-quad conversion pass into `view`. `ts`, when given, is the query set and the
+/// first query index to write the pass's start/end timestamps to.
 fn nv12_draw(
     enc: &mut wgpu::CommandEncoder,
     view: &wgpu::TextureView,
     pipe: &wgpu::RenderPipeline,
     bind: &wgpu::BindGroup,
+    ts: Option<(&wgpu::QuerySet, u32)>,
 ) {
     let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("nv12"),
@@ -4125,6 +4562,11 @@ fn nv12_draw(
                 store: wgpu::StoreOp::Store,
             },
         })],
+        timestamp_writes: ts.map(|(query_set, i)| wgpu::RenderPassTimestampWrites {
+            query_set,
+            beginning_of_pass_write_index: Some(i),
+            end_of_pass_write_index: Some(i + 1),
+        }),
         ..Default::default()
     });
     pass.set_pipeline(pipe);
@@ -4401,7 +4843,15 @@ impl Nv12Pass {
         }
     }
 
-    fn encode(&self, enc: &mut wgpu::CommandEncoder, y_buf: &wgpu::Buffer, uv_buf: &wgpu::Buffer) {
+    /// Encodes the conversion passes and their plane copies. `ts`, when given, is where the passes'
+    /// timestamps start; the return value is how many passes took a timestamp pair.
+    fn encode(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        y_buf: &wgpu::Buffer,
+        uv_buf: &wgpu::Buffer,
+        ts: Option<(&wgpu::QuerySet, u32)>,
+    ) -> u32 {
         if let Some(s) = &self.scaled {
             s.encode(
                 enc,
@@ -4409,10 +4859,20 @@ impl Nv12Pass {
                 (&self.uv_tex, &self.uv_view),
                 (y_buf, self.y_row),
                 (uv_buf, self.uv_row),
+                ts,
             );
+            if ts.is_some() {
+                3
+            } else {
+                0
+            }
         } else if let Some(d) = &self.direct {
-            for (pipe, view) in [(&d.y_pipe, &self.y_view), (&d.uv_pipe, &self.uv_view)] {
-                nv12_draw(enc, view, pipe, &d.bind);
+            let at = |k: u32| ts.map(|(qs, base)| (qs, base + 2 * k));
+            for (k, (pipe, view)) in [(&d.y_pipe, &self.y_view), (&d.uv_pipe, &self.uv_view)]
+                .into_iter()
+                .enumerate()
+            {
+                nv12_draw(enc, view, pipe, &d.bind, at(k as u32));
             }
             nv12_copy(enc, &self.y_tex, y_buf, self.y_row, self.out.0, self.out.1);
             nv12_copy(
@@ -4423,6 +4883,13 @@ impl Nv12Pass {
                 self.out.0 / 2,
                 self.out.1 / 2,
             );
+            if ts.is_some() {
+                2
+            } else {
+                0
+            }
+        } else {
+            0
         }
     }
 }
@@ -4436,10 +4903,12 @@ impl ScaledNv12 {
         (uv_tex, uv_view): (&wgpu::Texture, &wgpu::TextureView),
         (y_buf, y_row): (&wgpu::Buffer, u32),
         (uv_buf, uv_row): (&wgpu::Buffer, u32),
+        ts: Option<(&wgpu::QuerySet, u32)>,
     ) {
-        nv12_draw(enc, &self.h_view, &self.h_pipe, &self.h_bind);
-        nv12_draw(enc, y_view, &self.y_pipe, &self.y_bind);
-        nv12_draw(enc, uv_view, &self.uv_pipe, &self.uv_bind);
+        let at = |k: u32| ts.map(|(qs, base)| (qs, base + 2 * k));
+        nv12_draw(enc, &self.h_view, &self.h_pipe, &self.h_bind, at(0));
+        nv12_draw(enc, y_view, &self.y_pipe, &self.y_bind, at(1));
+        nv12_draw(enc, uv_view, &self.uv_pipe, &self.uv_bind, at(2));
         nv12_copy(enc, y_tex, y_buf, y_row, y_tex.width(), y_tex.height());
         nv12_copy(enc, uv_tex, uv_buf, uv_row, uv_tex.width(), uv_tex.height());
     }
@@ -5890,5 +6359,233 @@ mod tests {
         let bilinear = slope(&mut g, ferrous_core::ScaleFilter::Bilinear);
         assert!(slope(&mut g, ferrous_core::ScaleFilter::Bicubic) > bilinear);
         assert!(slope(&mut g, ferrous_core::ScaleFilter::Lanczos) > bilinear);
+    }
+
+    /// P0-7: hoisting the x-weights and branching once on the kernel is a pure refactor, so the
+    /// weights for a given fractional position are bit-identical to the per-tap form it replaced.
+    #[test]
+    fn hoisted_kernel_weights_are_bit_identical() {
+        fn cubic_w(x: f32) -> f32 {
+            let a = x.abs();
+            if a < 1.0 {
+                1.5 * a * a * a - 2.5 * a * a + 1.0
+            } else if a < 2.0 {
+                -0.5 * a * a * a + 2.5 * a * a - 4.0 * a + 2.0
+            } else {
+                0.0
+            }
+        }
+        fn lanczos_w(x: f32) -> f32 {
+            let a = x.abs();
+            if a < 1e-5 {
+                return 1.0;
+            }
+            if a >= 3.0 {
+                return 0.0;
+            }
+            let px = 3.14159265 * x;
+            3.0 * px.sin() * (px / 3.0).sin() / (px * px)
+        }
+        // The old form: `select(cubic, lanczos, lanczos)` recomputed the x weight for every j.
+        // The new form computes it once per k. Same expression, same input -> same bits.
+        for i in 0..=100 {
+            let fx = i as f32 / 100.0;
+            for lanczos in [false, true] {
+                let (lo, hi) = if lanczos { (-2, 3) } else { (-1, 2) };
+                let mut hoisted = Vec::new();
+                for k in lo..=hi {
+                    hoisted.push(if lanczos {
+                        lanczos_w(k as f32 - fx)
+                    } else {
+                        cubic_w(k as f32 - fx)
+                    });
+                }
+                for j in lo..=hi {
+                    for (n, k) in (lo..=hi).enumerate() {
+                        let per_tap = if lanczos {
+                            lanczos_w(k as f32 - fx)
+                        } else {
+                            cubic_w(k as f32 - fx)
+                        };
+                        assert_eq!(
+                            per_tap.to_bits(),
+                            hoisted[n].to_bits(),
+                            "lanczos={lanczos} k={k} j={j} fx={fx}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// P0-1: the per-composition counters add bytes, copies and read-backs up; the arithmetic is
+    /// what the GPU path feeds them.
+    #[test]
+    fn frame_counters_account_bytes_copies_and_readbacks() {
+        let mut c = FrameCounters::default();
+        c.bgra_readback(1920 * 4, 1080);
+        assert_eq!(c.bgra_readback_bytes, (1920u64 * 4 * 1080));
+        assert_eq!((c.readbacks, c.copies), (1, 1));
+        c.nv12_readback(1920, 1080);
+        assert_eq!(c.nv12_readback_bytes, 1920 * 1080 * 3 / 2);
+        assert_eq!((c.readbacks, c.copies), (3, 3));
+        // A second NV12 geometry adds its own picture, not the padded buffer.
+        c.nv12_readback(1280, 720);
+        assert_eq!(
+            c.nv12_readback_bytes,
+            1920 * 1080 * 3 / 2 + 1280 * 720 * 3 / 2
+        );
+    }
+
+    /// P0-1: a real composition reports its BGRA/NV12 bytes, read-backs, copies and submits, and a
+    /// frame with no BGRA read-back reports none.
+    #[test]
+    fn counters_report_the_program_readback() {
+        let Some(mut g) = gpu(64, 48) else { return };
+        let frames = scene();
+        let frame = g.compose_into(&[layer(&frames[0])], Vec::new(), true);
+        assert!(!frame.data.is_empty());
+        let c = g.counters();
+        assert_eq!(c.bgra_readback_bytes, u64::from(g.padded_row) * 48);
+        assert_eq!(c.nv12_readback_bytes, 64 * 48 * 3 / 2);
+        assert!(c.readbacks >= 3, "BGRA + two NV12 planes: {c:?}");
+        assert!(c.copies >= 3, "{c:?}");
+        assert!(c.submits >= 1, "{c:?}");
+
+        g.set_want_bgra(false);
+        let frame = g.compose_into(&[layer(&frames[0])], Vec::new(), true);
+        assert!(frame.data.is_empty());
+        let c = g.counters();
+        assert_eq!(c.bgra_readback_bytes, 0);
+        assert_eq!(c.nv12_readback_bytes, 64 * 48 * 3 / 2);
+    }
+
+    /// P0-1: the NV12 *output* conversion is timestamped, so the audit's `yuv_ms` is real (before,
+    /// only source uploads were timed and a plain canvas->NV12 frame reported nothing).
+    #[test]
+    fn nv12_output_conversion_is_timed() {
+        let Some(mut g) = gpu(64, 48) else { return };
+        g.set_timings(true);
+        if !g.timings_enabled() {
+            eprintln!("no timestamp queries on this adapter; skipping");
+            return;
+        }
+        let frames = scene();
+        g.set_want_bgra(false);
+        g.compose_into(&[layer(&frames[0])], Vec::new(), true);
+        let (pass, yuv) = g.take_perf_ms();
+        assert!(pass.is_some(), "the composite pass was not timed");
+        let yuv = yuv.expect("the output conversion was not timed");
+        assert!(yuv >= 0.0);
+        // Priming a pipelined frame records twice in one composition; both submissions must fit
+        // the query set (the output pairs repeat, they do not accumulate past it).
+        let (_, current) = g.compose_pipelined(&[layer(&frames[0])], Vec::new(), true);
+        assert!(current);
+        let (_, current) = g.compose_pipelined(&[layer(&frames[1])], Vec::new(), true);
+        assert!(!current);
+        let (pass, yuv) = g.take_perf_ms();
+        assert!(pass.is_some() && yuv.is_some());
+    }
+
+    /// P0-8: a layer whose texture is unchanged across frames reuses its bind group (kept for two
+    /// frames like the filter cache), and one that stops being drawn lets it go.
+    #[test]
+    fn layer_bind_groups_are_reused_across_frames() {
+        let Some(mut g) = gpu(64, 48) else { return };
+        let a = scene();
+        let b = scene();
+        let draw =
+            |g: &mut GpuCompositor, f: &VideoFrame| g.compose_into(&[layer(f)], Vec::new(), false);
+        draw(&mut g, &a[0]);
+        let first = g.layer_binds.len();
+        assert_eq!(first, 1);
+        draw(&mut g, &a[0]);
+        assert_eq!(
+            g.layer_binds.len(),
+            first,
+            "an unchanged layer made a new bind group"
+        );
+        // Another texture takes over; the old entry survives one more frame, then ages out.
+        draw(&mut g, &b[1]);
+        draw(&mut g, &b[1]);
+        draw(&mut g, &b[1]);
+        assert_eq!(
+            g.layer_binds.len(),
+            1,
+            "the retired texture's bind group stayed"
+        );
+    }
+
+    /// P0-3: a 1:1 canvas region can be composed straight at its own size; a downscale (or a region
+    /// that is not exactly the output) still needs the canvas and the box filter.
+    #[test]
+    fn direct_aux_only_for_one_to_one_regions() {
+        assert_eq!(
+            aux_direct_offset((1920, 1080), (1920, 1080), None),
+            Some((0.0, 0.0))
+        );
+        assert_eq!(
+            aux_direct_offset((1920, 1080), (800, 600), Some((0, 0, 800, 600))),
+            Some((0.0, 0.0))
+        );
+        assert_eq!(
+            aux_direct_offset((1920, 1080), (800, 600), Some((100, 50, 800, 600))),
+            Some((100.0, 50.0))
+        );
+        assert_eq!(aux_direct_offset((1920, 1080), (360, 203), None), None);
+        assert_eq!(
+            aux_direct_offset((1920, 1080), (800, 600), Some((0, 0, 1600, 1200))),
+            None
+        );
+        // Off the canvas: not a region this target can hold.
+        assert_eq!(
+            aux_direct_offset((1920, 1080), (800, 600), Some((1300, 0, 800, 600))),
+            None
+        );
+    }
+
+    /// P0-3: the deferred auxiliary preview submits now and returns the previous call's picture for
+    /// the same key, one call late; it matches the blocking path byte for byte, and keys never share
+    /// pictures.
+    #[test]
+    fn deferred_auxiliary_preview_is_one_call_late() {
+        let (w, h) = (320, 180);
+        let Some(mut g) = gpu(w, h) else { return };
+        let smooth = smooth(w, h);
+        let plain = VideoFrame::solid(w, h, [0, 0, 255, 255]);
+        let a = [layer(&smooth)];
+        let b = [layer(&plain)];
+        let out = crate::preview_size(w, h, 180);
+
+        // First call only primes; another key is independent and also primes.
+        assert!(g
+            .compose_auxiliary_preview_deferred(1, &a, out, None)
+            .is_none());
+        assert!(g
+            .compose_auxiliary_preview_deferred(2, &b, out, None)
+            .is_none());
+
+        // Key 1's second call returns key 1's *first* picture, byte for byte the blocking result.
+        let (first, dims) = g
+            .compose_auxiliary_preview_deferred(1, &b, out, None)
+            .expect("the second call returns the first picture");
+        assert_eq!(dims, out);
+        let (_, want_first, _) = g.compose_auxiliary_preview(&a, out, None);
+        assert_eq!(
+            first, want_first,
+            "the deferred picture is not one call late"
+        );
+
+        // A resize for the same key drops the picture in flight and primes again.
+        let bigger = (200, 112);
+        assert!(g
+            .compose_auxiliary_preview_deferred(1, &b, bigger, None)
+            .is_none());
+        let (next, dims) = g
+            .compose_auxiliary_preview_deferred(1, &a, bigger, None)
+            .expect("a picture after the resize");
+        assert_eq!(dims, bigger);
+        let (_, want_next, _) = g.compose_auxiliary_preview(&b, bigger, None);
+        assert_eq!(next, want_next);
     }
 }

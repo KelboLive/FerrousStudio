@@ -16,7 +16,7 @@ use rayon::prelude::*;
 
 pub use ferrous_core::frame::FramePool;
 pub use ferrous_nvenc;
-pub use gpu::{share_window_device, GpuCompositor, Nv12View};
+pub use gpu::{share_window_device, FrameCounters, GpuCompositor, Nv12View};
 pub use wgpu;
 
 pub struct Composed {
@@ -26,6 +26,10 @@ pub struct Composed {
     /// Per layer; empty when GPU timing isn't available.
     pub gpu_ms: Vec<f32>,
     pub gpu_total_ms: Option<f32>,
+    /// What this composition moved and issued (read-back bytes, read-backs, copies, submits). Integer
+    /// counters only, so they are reported whether or not pass timings are on; zero on the CPU path
+    /// and on a memo hit (nothing was composed or read back).
+    pub counters: FrameCounters,
 }
 
 /// What a nested scene composed into its parent: the picture, the transform the parent draws it
@@ -280,8 +284,13 @@ pub fn plan_nested(layers: &[Layer<'_>], canvas: (u32, u32), outer: &Transform) 
 /// - a **rotated** layer: the box turns about its centre, so its real bounds reach outside the
 ///   unrotated one; only the box would be a wrong (not just conservative) answer, and the rotated
 ///   rasteriser also softens edges a pixel past it;
-/// - a **filtered** layer: a filter may read or bleed past the layer's box (a matte, or a future
-///   blur), so the box is not a safe bound for what it can paint.
+/// - a **`Scroll`-filtered** layer: it is the one filter that wraps picture content back into the
+///   layer, so the box is not treated as the whole story.
+///
+/// Any other filter (chroma key, colour correction, LUT, matte) only shapes the layer's own
+/// texture: it runs as a same-size pass and the layer is drawn as the same quad, so a layer whose
+/// box is entirely off the canvas still cannot paint a pixel. Those are culled, which lets a live
+/// offscreen webcam/browser layer stop defeating the memo.
 ///
 /// Non-finite geometry is kept: the shader stays the authority on what it draws.
 fn layer_contributes(layer: &Layer<'_>, canvas: (u32, u32)) -> bool {
@@ -295,7 +304,12 @@ fn layer_contributes(layer: &Layer<'_>, canvas: (u32, u32)) -> bool {
     if src_w == 0 || src_h == 0 || t.scale_x <= 0.0 || t.scale_y <= 0.0 {
         return false;
     }
-    if t.is_rotated() || !layer.filters.is_empty() {
+    if t.is_rotated()
+        || layer
+            .filters
+            .iter()
+            .any(|f| matches!(f, crate::filters::GpuFilter::Scroll { .. }))
+    {
         return true;
     }
     let dst_w = src_w as f32 * t.scale_x;
@@ -456,6 +470,50 @@ impl Renderer {
             }
             Backend::Cpu(c) => {
                 // No preview pass on the CPU: compose the canvas, then scale (and crop) it.
+                let baked = bake_filters(drawn);
+                let plain = baked_layers(drawn, &baked);
+                let (frame, _) = c.compose_timed(&plain);
+                Some(preview_rgba_region(&frame, crop, out_size))
+            }
+        }
+    }
+
+    /// The non-blocking form of [`Renderer::compose_auxiliary_preview`] for a widget that updates
+    /// every tick: it submits this call's picture and returns the **previous** call's for the same
+    /// `key`, one call late (exactly like the pipelined program picture), so the render thread never
+    /// waits for the auxiliary read-back.
+    ///
+    /// `key` identifies the caller (a multiview thumb id, a source projector id); pictures are never
+    /// handed between keys. `None` is returned until the second call with a key, and after that
+    /// key's `out_size`/`crop` changes. On the CPU path the picture is composed and scaled
+    /// synchronously, so the current result is returned every call.
+    ///
+    /// This is the exact signature the engine should call instead of `compose_auxiliary_preview`:
+    /// ```text
+    /// compose_auxiliary_preview_deferred(
+    ///     key: u64,
+    ///     layers: &[Layer<'_>],
+    ///     out_size: (u32, u32),
+    ///     crop: Option<(u32, u32, u32, u32)>,
+    /// ) -> Option<(Vec<u8>, (u32, u32))>
+    /// ```
+    pub fn compose_auxiliary_preview_deferred(
+        &mut self,
+        key: u64,
+        layers: &[Layer<'_>],
+        out_size: (u32, u32),
+        crop: Option<(u32, u32, u32, u32)>,
+    ) -> Option<(Vec<u8>, (u32, u32))> {
+        let canvas = self.size();
+        let culled = layers
+            .iter()
+            .any(|l| !layer_contributes(l, canvas))
+            .then(|| cull_layers(layers, canvas));
+        let drawn = culled.as_deref().unwrap_or(layers);
+        match &mut self.backend {
+            Backend::Gpu(g) => g.compose_auxiliary_preview_deferred(key, drawn, out_size, crop),
+            Backend::Cpu(c) => {
+                // No GPU pipeline to fill while the CPU reads: compose and scale now.
                 let baked = bake_filters(drawn);
                 let plain = baked_layers(drawn, &baked);
                 let (frame, _) = c.compose_timed(&plain);
@@ -722,6 +780,7 @@ impl Renderer {
                     cpu_ms: vec![0.0; layers.len()],
                     gpu_ms: Vec::new(),
                     gpu_total_ms: None,
+                    counters: FrameCounters::default(),
                 };
             }
         }
@@ -735,6 +794,7 @@ impl Renderer {
                     cpu_ms: expand_ms(layers, canvas, cpu_ms),
                     gpu_ms: Vec::new(),
                     gpu_total_ms: None,
+                    counters: FrameCounters::default(),
                 }
             }
             Backend::Gpu(g) => {
@@ -802,6 +862,7 @@ impl Renderer {
                     cpu_ms,
                     gpu_ms,
                     gpu_total_ms: gpu_total,
+                    counters: g.counters(),
                 }
             }
         };
@@ -2061,7 +2122,8 @@ mod tests {
         };
         assert!(!layer_contributes(&flat, canvas), "zero height");
 
-        // A filtered layer offscreen is kept: filter bleed is not modelled by the box.
+        // A Scroll-filtered layer offscreen is kept: Scroll wraps picture content back in, so it is
+        // the one filter for which the layer's box is not treated as the whole story.
         let filtered = Layer {
             frame: &f,
             transform: Transform {
@@ -2070,7 +2132,38 @@ mod tests {
             },
             filters: std::slice::from_ref(&scroll),
         };
-        assert!(layer_contributes(&filtered, canvas), "filtered stays");
+        assert!(layer_contributes(&filtered, canvas), "scroll stays");
+
+        // Every other filter is a same-size pass and the layer is still one quad: an entirely
+        // offscreen ChromaKey / ColourCorrection / LUT / Matte layer cannot paint, so it is culled.
+        let key = GpuFilter::ChromaKey {
+            key_rgb: [0, 255, 0],
+            similarity: 30,
+            smoothness: 10,
+            spill: 0,
+        };
+        let colour = GpuFilter::ColorCorrection {
+            gamma: 0.0,
+            contrast: 0.0,
+            brightness: 0.0,
+            saturation: 0.0,
+            hue_shift: 0.0,
+            opacity: 1.0,
+        };
+        for (filter, name) in [(key, "chroma key"), (colour, "colour correction")] {
+            let l = Layer {
+                frame: &f,
+                transform: Transform {
+                    x: 500.0,
+                    ..Default::default()
+                },
+                filters: std::slice::from_ref(&filter),
+            };
+            assert!(
+                !layer_contributes(&l, canvas),
+                "an offscreen {name} layer must be culled"
+            );
+        }
 
         // A rotated layer offscreen is kept: its box turns outside the unrotated one.
         let rotated = one(
@@ -2106,6 +2199,66 @@ mod tests {
             vec![(1.0, 2.0), (500.0, 0.0), (500.0, 500.0), (5.0, 6.0)],
             "kept layers stay in order"
         );
+    }
+
+    /// P0-6: a live filtered layer dragged fully off the canvas changes its buffer every tick, but
+    /// it cannot paint there, so it must not defeat the memo. Scroll is the exception (it can wrap
+    /// content back in), and a Scroll layer offscreen still forces a redraw.
+    #[test]
+    fn offscreen_live_filtered_layer_memoises() {
+        use crate::filters::GpuFilter;
+        let (w, h) = (64u32, 48u32);
+        let (mut r, _) = Renderer::new(w, h, false);
+        let base = VideoFrame::solid(w, h, [10, 20, 30, 255]);
+        let key = GpuFilter::ChromaKey {
+            key_rgb: [0, 255, 0],
+            similarity: 30,
+            smoothness: 10,
+            spill: 0,
+        };
+        let scroll = GpuFilter::Scroll { dx: 1.0, dy: 0.0 };
+        let compose = |r: &mut Renderer, live: &VideoFrame, filters: &[GpuFilter]| {
+            let layers = [
+                Layer {
+                    frame: &base,
+                    transform: Transform::default(),
+                    filters: &[],
+                },
+                Layer {
+                    frame: live,
+                    transform: Transform {
+                        x: 500.0,
+                        y: 0.0,
+                        ..Default::default()
+                    },
+                    filters,
+                },
+            ];
+            r.compose(&layers)
+        };
+        // A fresh live buffer every tick (a webcam/browser frame): different allocation, so the
+        // memo key changes unless the layer is culled.
+        let a = VideoFrame::solid(16, 12, [1, 0, 0, 255]);
+        let b = VideoFrame::solid(16, 12, [2, 0, 0, 255]);
+        let first = compose(&mut r, &a, std::slice::from_ref(&key));
+        let second = compose(&mut r, &b, std::slice::from_ref(&key));
+        assert_eq!(first.data.as_slice(), second.data.as_slice());
+        assert!(
+            r.last_was_memoized(),
+            "an offscreen chroma-keyed live layer defeated the memo"
+        );
+        assert!(std::sync::Arc::ptr_eq(&first.data, &second.data));
+
+        // The same layer with Scroll is kept: it is live and offscreen, so every tick composes.
+        let c = VideoFrame::solid(16, 12, [3, 0, 0, 255]);
+        let d = VideoFrame::solid(16, 12, [4, 0, 0, 255]);
+        let third = compose(&mut r, &c, std::slice::from_ref(&scroll));
+        let fourth = compose(&mut r, &d, std::slice::from_ref(&scroll));
+        assert!(
+            !r.last_was_memoized(),
+            "a live Scroll layer must still draw"
+        );
+        assert_eq!(third.data.as_slice(), fourth.data.as_slice());
     }
 
     /// Culling is invisible: a scene with offscreen and zero-opacity layers composes exactly like
@@ -3646,6 +3799,68 @@ mod tests {
         );
     }
 
+    /// `Composed` hands out the per-frame counters (P0-1), and a memo hit composes nothing so it
+    /// reports all zeros.
+    #[test]
+    fn composed_reports_the_frame_counters() {
+        std::env::set_var("FERROUS_FORCE_GPU", "1");
+        let (mut r, err) = Renderer::new(64, 48, true);
+        if err.is_some() || !matches!(r.backend, Backend::Gpu(_)) {
+            eprintln!("no GPU; skipping");
+            return;
+        }
+        let f = VideoFrame::solid(64, 48, [12, 34, 56, 255]);
+        let layers = [Layer {
+            frame: &f,
+            transform: Transform::default(),
+            filters: &[],
+        }];
+        let first = r.compose_timed(&layers);
+        let c = first.counters;
+        assert!(c.submits >= 1, "{c:?}");
+        assert!(c.copies >= 1, "{c:?}");
+        assert_eq!(c.bgra_readback_bytes, 64 * 48 * 4);
+        assert!(c.nv12_readback_bytes == 0, "NV12 was not asked for");
+        // A memo hit draws nothing and reads nothing back.
+        let second = r.compose_timed(&layers);
+        assert!(r.last_was_memoized());
+        assert_eq!(second.counters, FrameCounters::default());
+    }
+
+    /// The deferred auxiliary preview is the non-blocking form of the blocking call: its second call
+    /// for a key is the first call's picture, and it matches the blocking path.
+    #[test]
+    fn deferred_auxiliary_preview_matches_the_blocking_path() {
+        let (w, h) = (320u32, 180u32);
+        let (mut r, err) = Renderer::new(w, h, true);
+        if err.is_some() || !matches!(r.backend, Backend::Gpu(_)) {
+            eprintln!("no GPU; skipping");
+            return;
+        }
+        let back = detailed(w, h);
+        let layers = [Layer {
+            frame: &back,
+            transform: Transform::default(),
+            filters: &[],
+        }];
+        let out = preview_size(w, h, 160);
+        assert!(r
+            .compose_auxiliary_preview_deferred(7, &layers, out, None)
+            .is_none());
+        let (got, dims) = r
+            .compose_auxiliary_preview_deferred(7, &layers, out, None)
+            .expect("the second call returns the first picture");
+        assert_eq!(dims, out);
+        let (want, want_dims) = r
+            .compose_auxiliary_preview(&layers, out, None)
+            .expect("a blocking auxiliary preview");
+        assert_eq!(want_dims, out);
+        assert_eq!(
+            got, want,
+            "the deferred picture differs from the blocking one"
+        );
+    }
+
     /// 1440p multiview (360 wide) and an 800x600 source projector: the old full-canvas path
     /// (`compose` + `preview_rgba` / a row crop) against the auxiliary-preview wrapper, median of 50.
     #[test]
@@ -3785,7 +4000,10 @@ mod tests {
                 } else {
                     [0, 0, 0, 255]
                 };
-                assert_eq!(px, expect, "transparent={transparent} round {round}: the uncovered half must be background");
+                assert_eq!(
+                    px, expect,
+                    "transparent={transparent} round {round}: the uncovered half must be background"
+                );
                 drop(out); // let the pool have it back
             }
         }
