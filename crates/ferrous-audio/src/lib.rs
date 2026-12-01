@@ -1288,15 +1288,17 @@ mod drift_tests {
         let cap_frames = max_queue / CHANNELS;
         // A running channel starts near the target depth (the prefilled input the mixer begins
         // with). 50 ppm fast: the controller can absorb this without ever hitting the 60 ms trim.
-        buf.lock()
-            .extend(std::iter::repeat(0.1f32).take(target_frames() as usize * CHANNELS));
+        buf.lock().extend(std::iter::repeat_n(
+            0.1f32,
+            target_frames() as usize * CHANNELS,
+        ));
         let mut carry = 0.0f64;
         for tick in 0..1000 {
             carry += 480.024;
             let frames = carry.floor() as usize;
             carry -= frames as f64;
             buf.lock()
-                .extend(std::iter::repeat(0.1f32).take(frames * CHANNELS));
+                .extend(std::iter::repeat_n(0.1f32, frames * CHANNELS));
             drain(&buf, &mut out, max_queue, &mut drift);
             let depth = buf.lock().len() / CHANNELS;
             assert!(depth < cap_frames, "trimmed at tick {tick}: {depth} frames");

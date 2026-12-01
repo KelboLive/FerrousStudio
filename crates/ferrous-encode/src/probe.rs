@@ -304,12 +304,10 @@ fn decode_cache(text: &str) -> Option<(CacheKey, ProbeResult)> {
     for line in lines {
         if let Some(name) = line.strip_prefix("ok\t") {
             working.push(crate::catalog::find(name)?);
-        } else if let Some(rest) = line.strip_prefix("fail\t") {
+        } else {
+            let rest = line.strip_prefix("fail\t")?;
             let (name, why) = rest.split_once('\t')?;
             failed.push((crate::catalog::find(name)?, unescape(why)));
-        } else {
-            // A partial or newer file: probe again rather than trust it.
-            return None;
         }
     }
     Some((

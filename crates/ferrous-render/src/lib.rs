@@ -2078,9 +2078,9 @@ mod tests {
                 };
                 let n = ((i as u32).wrapping_mul(2_654_435_761).wrapping_add(seed) >> 8) as u8;
                 let stripes = ((x as f32 * 0.35 + seed as f32).sin() * 60.0 + 120.0) as u8;
-                let b = (40 + (n >> 2)) as u8;
+                let b = 40 + (n >> 2);
                 let g = stripes.saturating_add(n / 8);
-                let red = (200 - (n >> 3)) as u8;
+                let red = 200 - (n >> 3);
                 *p = [b, g, red, (a * 255.0) as u8];
             }
             VideoFrame::new(w, h, d)
@@ -2139,6 +2139,7 @@ mod tests {
             rotation,
             ..Default::default()
         };
+        #[allow(clippy::type_complexity)] // a literal table of named measurement cases
         let cases: [(&str, &[(VideoFrame, Transform)], Transform); 15] = [
             ("multi-0.50", &multi, outer(0.5, 0.0)),
             ("multi-0.25", &multi, outer(0.25, 0.0)),

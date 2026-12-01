@@ -1294,7 +1294,7 @@ mod hardware {
                 let bytes = std::slice::from_raw_parts_mut(ptr.cast::<u8>(), self.size as usize);
                 for y in 0..H as usize {
                     let line = &mut bytes[y * self.row_pitch as usize..][..(W * 4) as usize];
-                    for px in line.chunks_exact_mut(4) {
+                    for px in line.as_chunks_mut::<4>().0 {
                         px[0] = grey;
                         px[1] = grey;
                         px[2] = grey;

@@ -1226,6 +1226,6 @@ mod queue_tests {
     fn audio_and_stream_budgets_are_small_but_roomy() {
         assert!((2 * 1024 * 1024..=4 * 1024 * 1024).contains(&STREAM_BUDGET));
         assert!((200 * 1024..=512 * 1024).contains(&AUDIO_BUDGET));
-        assert!(QUEUE_BUDGET >= STREAM_BUDGET + AUDIO_BUDGET);
+        const { assert!(QUEUE_BUDGET >= STREAM_BUDGET + AUDIO_BUDGET) };
     }
 }

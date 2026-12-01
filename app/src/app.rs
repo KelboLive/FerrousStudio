@@ -293,6 +293,9 @@ struct GoxlrPublished {
 
 type GoxlrDetect = dyn Fn() -> Option<ferrous_audio::goxlr::GoxlrDevice> + Send + Sync;
 
+/// Cached Stats-dock channel snapshot: channel name, buffered milliseconds, active.
+type MixerStats = Vec<(String, f32, bool)>;
+
 /// Finds GoXLR devices on its own thread. Audio endpoint enumeration can take a while on a busy
 /// machine, so the UI only asks for a probe and reads the latest published result.
 struct GoxlrProbe {
@@ -303,7 +306,7 @@ struct GoxlrProbe {
 
 impl GoxlrProbe {
     fn new() -> Self {
-        Self::with_detect(Arc::new(|| ferrous_audio::goxlr::detect()))
+        Self::with_detect(Arc::new(ferrous_audio::goxlr::detect))
     }
 
     fn with_detect(detect: Arc<GoxlrDetect>) -> Self {
@@ -657,7 +660,7 @@ pub struct FerrousApp {
     /// Rows for the Performance dock, rebuilt only when the cached perf/settings refresh.
     perf_rows_cache: Option<(Instant, Vec<crate::docks::PerfRow>)>,
     /// Mixer channel names/buffer health for the Stats dock, refreshed at its sample rate.
-    mixer_stats_cache: Option<(Instant, Vec<(String, f32, bool)>)>,
+    mixer_stats_cache: Option<(Instant, MixerStats)>,
     update_check: crate::update::Checker,
     drag: Option<Drag>,
     rename: Option<Rename>,

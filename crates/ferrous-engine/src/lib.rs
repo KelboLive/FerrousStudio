@@ -1977,6 +1977,15 @@ enum PreviewKind {
 /// Per preview kind: the frame to show, the width to make it, its serial.
 type PreviewSlots = [Option<(VideoFrame, u32, u64)>; 3];
 
+/// The source projector's last converted picture: item id, BGRA buffer, frame and crop sizes.
+type SourceViewFrame = (u64, Arc<Vec<u8>>, u32, u32, u32, u32);
+
+/// A stinger/matte source that is either ready or still being created on a worker.
+type StartedSource = (
+    Option<Box<dyn Source>>,
+    Option<Receiver<anyhow::Result<Box<dyn Source>>>>,
+);
+
 /// Makes the UI previews (downscale + RGBA) on its own thread, so the render
 /// thread only hands over a frame pointer. Each kind has a one-frame slot:
 /// if the worker falls behind, the newest frame wins.
@@ -2184,7 +2193,7 @@ fn render_loop(
     let mut studio_src: Option<Arc<Vec<u8>>> = None;
     // The source projector's last converted picture: (item id, frame buffer, frame size, crop size).
     // The same buffer and crop need no conversion or publish (a static source recomposes to it).
-    let mut source_view_src: Option<(u64, Arc<Vec<u8>>, u32, u32, u32, u32)> = None;
+    let mut source_view_src: Option<SourceViewFrame> = None;
     // The last composed picture with CPU pixels: the virtual camera re-publishes it on frames where
     // no BGRA read-back was made (it takes whole frames at 30 fps, not every composed frame).
     let mut vcam_last: Option<VideoFrame> = None;
@@ -3671,14 +3680,7 @@ fn transition_luma(kind: &ferrous_core::TransitionKind, w: u32, h: u32) -> Optio
 
 /// Starts a stinger/matte video's source on a helper thread, so creating its decoder doesn't hold
 /// up the frame where the scene changes.
-fn start_stinger(
-    kind: &ferrous_core::TransitionKind,
-    env: &SourceEnv,
-    fps: u32,
-) -> (
-    Option<Box<dyn Source>>,
-    Option<Receiver<anyhow::Result<Box<dyn Source>>>>,
-) {
+fn start_stinger(kind: &ferrous_core::TransitionKind, env: &SourceEnv, fps: u32) -> StartedSource {
     let path = match kind {
         ferrous_core::TransitionKind::Stinger { path, .. }
         | ferrous_core::TransitionKind::Matte { path, .. } => path,
