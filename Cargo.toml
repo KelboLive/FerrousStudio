@@ -69,6 +69,7 @@ cpal = "0.18"
 eframe = { version = "0.37", default-features = false, features = ["persistence", "wgpu", "default_fonts", "system_fonts", "clipboard", "links", "accesskit"] }
 egui_stack = { version = "0.25", features = ["serde"] }
 ron = "0.12"
+zip = { version = "9", default-features = false, features = ["deflate"] }
 rfd = "0.15"
 windows-capture = "2.0"
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security", "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_System_Threading"] }

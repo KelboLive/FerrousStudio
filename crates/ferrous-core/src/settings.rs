@@ -713,6 +713,13 @@ pub struct UiSettings {
     /// Mixer channel groups the user collapsed into one row (meter and mute only); e.g. "GoXLR".
     #[serde(default)]
     pub mixer_collapsed_groups: Vec<String>,
+    /// Ask GitHub for the latest release once at startup.
+    #[serde(default = "default_check_updates")]
+    pub check_updates: bool,
+}
+
+fn default_check_updates() -> bool {
+    true
 }
 
 /// A custom browser dock: a named dock showing a web page, like OBS's
@@ -728,7 +735,7 @@ pub struct CustomDock {
 
 impl Default for UiSettings {
     fn default() -> Self {
-        Self { docks: Default::default(), hidden_stats: Vec::new(), recent_sources: Vec::new(), perf_current_scene_only: false, setup_done: false, layout: None, saved_layouts: Default::default(), lock_layout: false, mixer_vertical: false, custom_docks: Vec::new(), preview_enabled: true, preview_max_fps: 0, vertical_preview_detail: 0, preview_slow_when_inactive: true, layout_rev: 0, theme: "ember".into(), glass: 2, motion: 1, gore: 1, simple_mode: true, advanced_layout: None, ui_scale: 1.0, high_contrast: false, meter_patterns: false, reduce_motion: false, tour_done: false, preflight: true, max_fps: 60, mixer_collapsed_groups: Vec::new() }
+        Self { docks: Default::default(), hidden_stats: Vec::new(), recent_sources: Vec::new(), perf_current_scene_only: false, setup_done: false, layout: None, saved_layouts: Default::default(), lock_layout: false, mixer_vertical: false, custom_docks: Vec::new(), preview_enabled: true, preview_max_fps: 0, vertical_preview_detail: 0, preview_slow_when_inactive: true, layout_rev: 0, theme: "ember".into(), glass: 2, motion: 1, gore: 1, simple_mode: true, advanced_layout: None, ui_scale: 1.0, high_contrast: false, meter_patterns: false, reduce_motion: false, tour_done: false, preflight: true, max_fps: 60, mixer_collapsed_groups: Vec::new(), check_updates: true }
     }
 }
 

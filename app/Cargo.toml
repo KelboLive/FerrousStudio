@@ -37,6 +37,8 @@ egui_stack.workspace = true
 ron.workspace = true
 crossbeam-channel.workspace = true
 image.workspace = true
+ureq.workspace = true
+zip.workspace = true
 ferrous-tiktok = { workspace = true, features = ["egui", "keyring-store", "live"] }
 tokio = { version = "1", features = ["rt"] }
 

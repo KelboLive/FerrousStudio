@@ -28,6 +28,7 @@ struct Toast {
 enum ToastAction {
     Undo,
     Fix(crate::preflight::Fix),
+    Open { label: String, url: String },
 }
 
 /// Where a template puts a source once its size is known.
@@ -150,6 +151,7 @@ pub struct FerrousApp {
     settings_win: SettingsWindow,
     probe: SharedProbe,
     toasts: Vec<Toast>,
+    update_check: crate::update::Checker,
     drag: Option<Drag>,
     rename: Option<Rename>,
     /// The audio mixer channel being renamed (its id) and the name being typed.
@@ -297,7 +299,7 @@ impl FerrousApp {
             engine.set_frame_notify(std::sync::Arc::new(move || ctx.request_repaint()));
         }
         let layout = crate::layout::Layout::load_migrated(&mut settings.ui);
-        Self {
+        let mut app = Self {
             layout,
             layout_name: String::new(),
             preview_px: (0, 0),
@@ -324,6 +326,7 @@ impl FerrousApp {
             settings_win: SettingsWindow::new(),
             probe,
             toasts: Vec::new(),
+            update_check: Default::default(),
             drag: None,
             rename: None,
             mixer_rename: None,
@@ -380,7 +383,11 @@ impl FerrousApp {
             goxlr_checked: std::time::Instant::now(),
             pad_editor: None,
             pads_holding: HashSet::new(),
+        };
+        if app.settings.ui.check_updates {
+            app.update_check.start();
         }
+        app
     }
 
     fn toast(&mut self, text: impl Into<String>, error: bool) {
@@ -404,6 +411,48 @@ impl FerrousApp {
         // One Undo at a time is enough; older ones would undo the wrong thing.
         self.toasts.retain(|t| t.action != Some(ToastAction::Undo));
         self.toasts.push(Toast { text: text.into(), detail: None, error: false, action: Some(ToastAction::Undo), at: Instant::now() });
+    }
+
+    /// A message with a button that opens a page (the update check).
+    fn toast_open(&mut self, text: impl Into<String>, label: String, url: String) {
+        let text = text.into();
+        self.toasts.retain(|t| t.text != text || t.action.is_some());
+        self.toasts.push(Toast { text, detail: None, error: false, action: Some(ToastAction::Open { label, url }), at: Instant::now() });
+        let extra = self.toasts.len().saturating_sub(5);
+        self.toasts.drain(..extra);
+    }
+
+    /// Help → Save diagnostics: asks where to put the zip, then writes it.
+    fn save_diagnostics(&mut self) {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Save Ferrous Studio diagnostics")
+            .set_file_name(format!("ferrous-diagnostics-{stamp}.zip"))
+            .add_filter("Zip archive", &["zip"])
+            .save_file()
+        else {
+            return;
+        };
+        let probe = self.probe.lock().clone();
+        let ffmpeg = ferrous_encode::ffmpeg::locate(&self.settings.ffmpeg_path);
+        let status = self.engine.status();
+        let inputs = crate::diagnostics::Inputs {
+            settings: &self.settings,
+            probe: &probe,
+            monitors: &self.monitors,
+            scenes: &self.scenes.scenes,
+            renderer: &status.renderer,
+            fps: status.fps,
+            lagged_frames: status.lagged_frames,
+            recording: status.recording.active,
+            recording_path: status.recording_path.as_deref(),
+            streaming: status.streaming.active,
+            ffmpeg: &ffmpeg,
+        };
+        match crate::diagnostics::save(&inputs, &path) {
+            Ok(()) => self.toast(format!("Diagnostics saved to {}", path.display()), false),
+            Err(e) => self.toast(format!("Couldn't save diagnostics: {e}"), true),
+        }
     }
 
     fn canvas_size(&self) -> (f32, f32) {
@@ -503,6 +552,24 @@ impl FerrousApp {
             match ev {
                 EngineEvent::Info(m) => self.toast(m, false),
                 EngineEvent::Error(m) => self.toast(m, true),
+            }
+        }
+        if let Some(outcome) = self.update_check.poll() {
+            match outcome.result {
+                Ok(Some(release)) => {
+                    let text = format!("Ferrous Studio {} is available. You have {}.", release.version, crate::update::CURRENT);
+                    self.toast_open(text, format!("Get {}", release.version), release.url);
+                }
+                Ok(None) if outcome.manual => {
+                    self.toast(format!("Ferrous Studio {} is the latest version.", crate::update::CURRENT), false);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    log::warn!("update check failed: {e}");
+                    if outcome.manual {
+                        self.toast("Couldn't check for updates. Check your internet connection and try again.", true);
+                    }
+                }
             }
         }
         // Auto "fit to screen" for new captures bigger than the canvas.
@@ -828,6 +895,19 @@ impl FerrousApp {
                 }
                 if ui.button("Troubleshooting").clicked() {
                     self.troubleshooting = true;
+                    ui.close();
+                }
+                if ui
+                    .button("Save diagnostics…")
+                    .on_hover_text("A zip with the log, settings (passwords and keys removed), monitors and encoder list, to attach to a bug report.")
+                    .clicked()
+                {
+                    self.save_diagnostics();
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button(format!("Check for updates…   (v{})", crate::update::CURRENT)).on_hover_text("Asks GitHub for the latest release.").clicked() {
+                    self.update_check.check_now();
                     ui.close();
                 }
             });
@@ -4254,6 +4334,7 @@ impl FerrousApp {
                                 let label = match a {
                                     ToastAction::Undo => "↶ Undo".to_string(),
                                     ToastAction::Fix(f) => f.label().to_string(),
+                                    ToastAction::Open { label, .. } => label.clone(),
                                 };
                                 ui.horizontal(|ui| {
                                     if ui.button(label).clicked() {
@@ -4272,6 +4353,7 @@ impl FerrousApp {
         match clicked {
             Some(ToastAction::Undo) => self.undo_edit(),
             Some(ToastAction::Fix(f)) => self.apply_fix(f),
+            Some(ToastAction::Open { url, .. }) => ctx.open_url(egui::OpenUrl::new_tab(url)),
             None => {}
         }
     }
