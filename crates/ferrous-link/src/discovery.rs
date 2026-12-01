@@ -164,12 +164,38 @@ pub fn announce(a: &Announcement) {
 
 type Seen = HashMap<String, (Announcement, Instant)>;
 
+/// Sender name → (last address, when it was last heard). Bounded, so a network with many names
+/// (or random ids) can't grow it forever; the least recently seen names go first.
+type LastKnown = HashMap<String, (String, Instant)>;
+
+const LAST_KNOWN_MAX: usize = 64;
+
 /// The last address each sender name was heard from, kept after the sender
 /// goes quiet, so a saved link still reconnects by name if beacons stop
 /// arriving (e.g. a firewall change) while the sender itself is reachable.
-fn last_known() -> &'static Mutex<HashMap<String, String>> {
-    static LAST: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+fn last_known() -> &'static Mutex<LastKnown> {
+    static LAST: OnceLock<Mutex<LastKnown>> = OnceLock::new();
     LAST.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Records `address` under `name` (trimmed, case-insensitive) and keeps the map at
+/// `LAST_KNOWN_MAX` by dropping the least recently seen name.
+fn remember_last_known(known: &mut LastKnown, name: &str, address: &str, now: Instant) {
+    let key = name.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return;
+    }
+    known.insert(key, (address.to_string(), now));
+    while known.len() > LAST_KNOWN_MAX {
+        let Some(oldest) = known
+            .iter()
+            .min_by_key(|(_, (_, seen))| *seen)
+            .map(|(name, _)| name.clone())
+        else {
+            break;
+        };
+        known.remove(&oldest);
+    }
 }
 
 /// Where a sender with this name was last heard from, if ever.
@@ -177,7 +203,7 @@ pub fn last_known_address(name: &str) -> Option<String> {
     last_known()
         .lock()
         .get(&name.trim().to_ascii_lowercase())
-        .cloned()
+        .map(|(address, _)| address.clone())
 }
 
 fn seen() -> &'static Mutex<Seen> {
@@ -228,15 +254,17 @@ fn seen() -> &'static Mutex<Seen> {
                                 && t.elapsed() < Duration::from_secs(3)
                         });
                         if !keep_existing {
+                            let now = Instant::now();
+                            let address = a.address();
                             {
                                 // Remembered under both names, matched without regard to case or spaces.
                                 let mut known = last_known().lock();
-                                known.insert(a.name.trim().to_ascii_lowercase(), a.address());
+                                remember_last_known(&mut known, &a.name, &address, now);
                                 if !a.computer.is_empty() {
-                                    known.insert(a.computer.to_ascii_lowercase(), a.address());
+                                    remember_last_known(&mut known, &a.computer, &address, now);
                                 }
                             }
-                            s.insert(a.id.clone(), (a, Instant::now()));
+                            s.insert(a.id.clone(), (a, now));
                         }
                     }
                 }
@@ -258,4 +286,67 @@ pub fn discovered() -> Vec<Announcement> {
 /// Starts the listener early so the list is warm when the UI asks.
 pub fn start_listening() {
     let _ = seen();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn last_known_names_are_trimmed_and_bounded() {
+        let mut known = LastKnown::new();
+        let t0 = Instant::now();
+        remember_last_known(&mut known, "  Gaming PC ", "192.168.1.5:47778", t0);
+        assert_eq!(
+            known.get("gaming pc").map(|(a, _)| a.as_str()),
+            Some("192.168.1.5:47778")
+        );
+        // Blank names are ignored.
+        remember_last_known(&mut known, "   ", "127.0.0.1:1", t0);
+        assert_eq!(known.len(), 1);
+
+        for i in 0..(LAST_KNOWN_MAX + 10) {
+            remember_last_known(
+                &mut known,
+                &format!("sender {i}"),
+                &format!("10.0.0.{i}:47778"),
+                t0 + Duration::from_secs(i as u64 + 1),
+            );
+        }
+        assert_eq!(known.len(), LAST_KNOWN_MAX);
+        assert!(!known.contains_key("gaming pc"));
+        assert!(known.contains_key(&format!("sender {}", LAST_KNOWN_MAX + 9)));
+    }
+
+    #[test]
+    fn least_recently_seen_name_is_evicted() {
+        let mut known = LastKnown::new();
+        let t0 = Instant::now();
+        for i in 0..LAST_KNOWN_MAX {
+            remember_last_known(
+                &mut known,
+                &format!("n{i}"),
+                "a",
+                t0 + Duration::from_secs(i as u64),
+            );
+        }
+        assert_eq!(known.len(), LAST_KNOWN_MAX);
+        // Hearing "n0" again makes it the newest, so "n1" becomes the oldest.
+        remember_last_known(
+            &mut known,
+            "n0",
+            "b",
+            t0 + Duration::from_secs(LAST_KNOWN_MAX as u64 + 1),
+        );
+        remember_last_known(
+            &mut known,
+            "new",
+            "c",
+            t0 + Duration::from_secs(LAST_KNOWN_MAX as u64 + 2),
+        );
+        assert_eq!(known.len(), LAST_KNOWN_MAX);
+        assert_eq!(known.get("n0").map(|(a, _)| a.as_str()), Some("b"));
+        assert!(!known.contains_key("n1"));
+        assert!(known.contains_key("new"));
+    }
 }
