@@ -1630,3 +1630,10 @@ The full audit is in docs/PERFORMANCE-AUDIT.md: measured idle/active GPU, VRAM a
 
 Headline measured changes: an empty scene went from ~24% 3D-engine use and 706 MB VRAM to ~1% and 197 MB; a 2560x1440 display capture with the preview at 30 fps is ~13% and 397 MB flat over minutes; the 60 fps preview/composition path is ~21% and also flat. Capture and media now run at the canvas rate, the idle preview composes only when due, and the UI no longer sleeps for its frame cap.
 
+
+## 1.1.1 released (2026-12-01)
+
+Tag v1.1.1 was cut on main merge e78f6b1. Run 46591398285 passed checks, all 339 tests, the installer/portable build and published the release. Both assets match SHA256SUMS and the installer attestation verifies. The winget 1.1.1 manifests are prepared (GPL-3.0-or-later) and await the 1.0.2 winget PR.
+
+The first main run after the merge had two recording tests time out while the tag build was running concurrently; the tag run of the same tree passed them. The main test job was re-run on an idle runner.
+
