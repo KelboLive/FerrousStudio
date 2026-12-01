@@ -15,6 +15,7 @@ mod gore;
 mod help;
 mod history;
 mod hotkeys;
+mod job;
 mod layout;
 mod mixer;
 mod obs_import;
@@ -51,6 +52,10 @@ fn main() -> eframe::Result {
         std::process::exit(0);
     }
     init_logging();
+    // Before anything spawns a helper: every child (FFmpeg, obs-host, the browser, the VST3 scanner)
+    // joins this job and is ended by Windows when Ferrous exits, a crash included. The browser docks
+    // add their own job on top; job objects nest, and either one ending the process is enough.
+    job::install_kill_on_exit();
     crash::install_panic_hook();
     #[cfg(windows)]
     crash::install_native_crash_log();
