@@ -25,6 +25,9 @@ and diagnostics no longer block the window. There are no new features and no pro
   full GPU ring skips one frame instead of disabling zero-copy, two-buffer JPEG decode pools, a
   reorderer that skips a missing sequence after one frame period, one-copy frames, and capped
   workers and clients.
+- **NVENC**: repeats re-encode the last registered frame without a full-frame copy, free slots are
+  scanned, pending pictures are flushed on end, and input references are released by the output's
+  own timestamp so B-frames/lookahead cannot release a texture still in use.
 - **Engine and render**: vertical GPU NV12 output gets its planes; vertical/Studio previews compose
   only when due and shown; projector, multiview, Studio Mode, Link-scene and source views use an
   auxiliary slot so the program frame is not discarded; the source projector caches and converts in

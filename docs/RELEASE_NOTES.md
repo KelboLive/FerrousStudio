@@ -46,6 +46,10 @@ plugin. Prefer no installer? Use the portable zip and run `Ferrous Studio.exe`.
   A stalled encoder's owed frames are capped, so video jumps to the live edge instead of replaying
   a long burst of stale pictures, and a replay save is given a deadline rather than waiting
   forever.
+- **Hardware encoding repeats without copying.** A repeated picture re-encodes the last registered
+  frame instead of copying it into a new slot, free slots are scanned, and pending pictures are
+  flushed at the end. Headless hardware tests found and fixed a B-frame bookkeeping bug that could
+  release a texture still in use; repeats now decode pixel-identical and real frames advance.
 - **Slow work leaves the window.** Setup and preset benchmarks cancel on close and refuse a second
   run; OBS import, the diagnostics ZIP and screenshots run on workers with progress and cancel;
   scene collections are compared off the UI thread and written by one coalescing worker; and the
