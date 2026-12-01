@@ -8,8 +8,7 @@
 desktop build with optimized codegen, not a release installer.
 
 Status tags: **fixed (1.1.1)** = landed in 1.1.1; **fixed (1.1.2)** = committed on `release/1.1.2`;
-**in progress** = present in the working tree but uncommitted on this branch when it was read (not part
-of the release until committed); **open** = still to do, grouped by priority at the end.
+**open** = still to do, grouped by priority at the end.
 
 ---
 
@@ -38,8 +37,10 @@ Same copied profile (display capture, Link “Gaming PC”, GPU preview on, zero
 | Profile save | fsync + backup every 10 s | only when changed | eliminated |
 | System monitor | 1 Hz forever | only with Stats/Performance open | eliminated when closed |
 
-These are the 1.1.1 numbers; 1.1.2 was not re-measured. The 1.1.2 work below is correctness and
-structural cleanup, so the 1.1.1 figures still describe the branch's cost profile.
+These are the 1.1.1 numbers; the 1.1.2 release was not re-measured on this machine. Most of the
+1.1.2 work is correctness and structural cleanup, so the 1.1.1 figures still describe the branch's
+cost profile. The one measured 1.1.2 win is the bounded nested-scene composition: on a 1920×1080
+realistic scene the single-item path was 3.7–5.1× faster at PSNR ≥53 dB / SSIM ≥0.9987; see §2.
 
 The remaining 60 fps composition cost is the full 2560×1440 compose plus the HDR tone-map, both
 required for a 60 fps stream. NVENC runs on its own engine.
@@ -80,23 +81,37 @@ required for a 60 fps stream. NVENC runs on its own engine.
 - **Vertical NV12 producer (correctness).** Vertical outputs that take the GPU’s NV12 now set the
   vertical renderer’s NV12 output; before, they received a frame with neither pixels nor planes.
   Covered by a unit test (`vertical_nv12_is_produced_for_nv12_only_outputs`).
+- **Bounded nested scenes (single item).** A lone item that fills the nested canvas exactly is
+  passed through with the parent’s transform (no composition, no copy); a single unrotated item is
+  composed at only the visible size and drawn back at exactly the original place/size, memoised by
+  that size. Multi-item and rotated scenes keep the full-canvas path. Measured on a 1920×1080
+  realistic scene (`measure_nested_quality_and_speed`, an ignored test): the single-item path is
+  3.7–5.1× faster at fractional scales and stays at PSNR ≥53 dB / SSIM ≥0.9987 (0.5 and 0.25 are
+  exact); multi-item scenes were 0.9–1.1× (not faster, PSNR <50 / SSIM <0.995) and a rotated parent
+  was slower at PSNR <45 / SSIM <0.995, hence the exact-only policy (`d458938`).
+- **Filter uniforms and bind groups are reused.** Filter passes write one persistent dynamic-offset
+  uniform buffer (one aligned slot per pass) and cache bind groups by the views they bind —
+  parameters no longer key the cache — aging entries out after a frame (`e641e49`).
+- **Redundant clears are gone.** Passes that draw a full-screen quad over the whole target (NV12,
+  preview, filter targets) load instead of clearing; only the canvas/composite pass clears
+  (`e641e49`).
+- **Spare texture pools are capped at 4** each, down from 8 (`e641e49`).
+- **`FERROUS_GPU_STATS` is read once** into a `OnceLock`, instead of on every 300-frame stats
+  line (`e641e49`).
+- **Shader dimensions come from the uniform.** The layer kernels and the filter/matte kernels use
+  source and mask sizes passed in the uniform instead of `textureDimensions()` per tap
+  (`e641e49`).
 
 ### Open
-- **Nested scenes are CPU-composed at full canvas size and uploaded every frame**
-  (`ferrous-engine/src/lib.rs` `compose_nested`; `ferrous-render/src/lib.rs`
-  `compose_transparent`). This is the largest remaining structural cost for PiP/scene-in-scene
-  layouts. A GPU transparent target/pass is the proper fix.
+- **Nested scenes with multiple items (or a rotated parent) are still CPU-composed at full canvas
+  size and uploaded every frame** (`ferrous-engine/src/lib.rs` `compose_nested`;
+  `ferrous-render/src/lib.rs` `compose_transparent`). The single-item bounded/pass-through path
+  above removes the common PiP case; a GPU transparent target/pass is still the proper fix for the
+  rest.
 - **GPU timestamp queries** are resolved, copied, mapped and read every composition although the
   data is only used by the stats dock/perf log. Gate them on a consumer.
-- **GPU filter passes allocate a uniform buffer and bind group per filter per frame**; use a
-  persistent dynamic-offset buffer and cached bind groups.
-- **Shader `textureDimensions()` per tap** in the multi-tap kernels; pass dimensions in the uniform.
-- **Redundant clears** in passes that fully overwrite their target (NV12, preview, filter targets).
-- **Spare texture pools** (`spare`, `spare_yuv`) hold up to 8 full-size textures each for the session
-  and are never trimmed.
 - **Idle/stale first frame:** after a long idle, `compose_pipelined` can return the old pending frame
   when a consumer starts. Discard pending when the canvas is skipped.
-- **`FERROUS_GPU_STATS` is looked up from the environment every composition**; cache it.
 
 ---
 
@@ -128,14 +143,17 @@ required for a 60 fps stream. NVENC runs on its own engine.
   render thread; the render thread only compares an `Arc` pointer (`49919d0`).
 - **FramePool is bounded.** A 64 MB byte cap plus a `take_uninit` path for readbacks that overwrite
   every byte; the duplicate FFmpeg pool is gone (see §8).
+- **Network media probes are bounded.** `probe_media` adds protocol timeouts (`-rw_timeout 5 s`, plus
+  `-timeout`/`-stimeout` for the protocols that take one) for URL inputs; local files keep the old
+  argument list (`419e82f`).
+- **The looping concat list is reused and cleaned up.** A `.ffconcat` whose contents already match is
+  not rewritten, and the list is removed by the last in-process source using it; files that predate
+  the process are left alone (`419e82f`).
 
 ### Open
 - **OBS 33 is rejected by the helper host** (it supports libobs 30–32). On this PC the OBS plugin
   source cannot render at all; the e2e test now skips when the host reports an unsupported version.
   Supporting newer OBS or documenting the supported range is a product decision.
-- **Media probe has no network timeout.** `probe_media` runs a second `ffmpeg -i` without
-  `-rw_timeout`; a bad URL can park a start thread for a long time.
-- **`loop_list` rewrites a 5000-entry `.ffconcat` per start** and leaves the temp file.
 
 ---
 
@@ -169,19 +187,21 @@ required for a 60 fps stream. NVENC runs on its own engine.
 - **The Soundboard pushes no idle silence.** It still ticks and services commands, but only pushes a
   chunk while voices exist or ducking is engaged, so its mixer channel is released when idle
   (`a6a933e`).
+- **The monitor accepts any device format.** Every cpal sample format is converted from the mixer’s
+  f32, and a mono endpoint gets one downmixed sample per frame instead of dropping a side
+  (`cbddbdb`).
+- **Capture and monitor callbacks get MMCSS.** Like the mixer, each callback thread registers with
+  the Windows “Audio” class on first use (`cbddbdb`).
+- **The compressor/limiter has a fast path.** Under the threshold with an instantaneous attack it
+  skips `log10`/`powf` and keeps the makeup gain; above the threshold the output is unchanged
+  (`cbddbdb`).
+- **Input queues are pre-sized** to the 60 ms cap, so the real-time capture callback does not
+  allocate (`cbddbdb`).
+- **Filter chains are built off the mixer lock.** `AudioChannel::set_filters` prepares the new chain
+  and drops the old one outside the lock the mixer takes every 10 ms; every engine/audio call site
+  uses it (`ff3574e`).
 
 ### Open
-- **VST3 install can still run under the chain lock.** `FilterChain::prepare`/`install` were added so
-  callers can build off-lock, but the engine paths (`apply_device_audio`, `sync_sources`) still call
-  `filters.lock().set(...)`, and `set` builds the new chain before returning. Plugin loads/changes
-  can therefore still hold the lock on a settings sync. Partly fixed; switch those call sites to
-  prepare outside the lock.
-- **Monitor requires F32 and mishandles mono devices**; use cpal conversion and one sample per frame
-  on mono.
-- **Capture/monitor threads are not MMCSS-boosted** (only the mixer is); under a busy encode they can
-  be scheduled late.
-- **Compressor/limiter computes `log10`/`powf` per frame even with no reduction**; add the
-  under-threshold fast path.
 - **No mixer watchdog:** a panic in a VST3/filter kills audio for the session.
 
 ---
@@ -215,12 +235,13 @@ required for a 60 fps stream. NVENC runs on its own engine.
   released by the output picture’s own timestamp, so B-frames/look-ahead cannot release a texture
   still in use. Headless hardware tests cover 150/150 B-frame runs, pixel-identical repeats and
   advancing real frames (`2e1b261`).
+- **The replay buffer uses the live encoder config.** Replay falls in with streams (no look-ahead or
+  multipass); its cut points are keyframes, so waiting for future frames would only add delay
+  (`ff3574e`).
 
 ### Open
 - **Output startup order.** Zero-copy start runs on the render thread (~100–500 ms hitch), and audio
   subscription order can leave a small initial A/V offset.
-- **Replay buffer uses record-quality settings** (look-ahead/multipass) although it is live-ish; use
-  low-latency settings.
 - **Replay MP4 still uses `+faststart`.** The 60 s deadline bounds a stuck save, but a shutdown
   during the final moov rewrite can still leave a file without its index; fragmented MP4 or a
   post-process would be safer.
@@ -255,18 +276,17 @@ required for a 60 fps stream. NVENC runs on its own engine.
   frames, and worker/client counts are capped (`f72061a`).
 - **A full GPU ring skips one frame** instead of disabling zero-copy for the rest of the session
   (`f72061a`).
-
-### In progress (uncommitted on this branch)
-- **GPU encoder lifecycle.** The working tree adds a per-Link tag, creates the in-process NVENC
-  encoder only when the first receiver connects, prunes/retains encoders when a Link is removed or
-  replaced, drops them on a worker thread, and removes the 3 s encoder-start wait from settings
-  changes (`ferrous-engine/src/lib.rs`, `ferrous-render/src/gpu.rs`). Not committed; the committed
-  branch still starts the encoder when the Link starts and never stops it on disable.
-- **Link settings changes** still stop every Link and wait up to 500 ms for the port drain on the
-  caller. The uncommitted encoder change removes the 3 s encoder wait and the per-Link restart-on-
-  failure worker, but “restart only changed links, off-thread” is not complete.
+- **Link GPU encoder lifecycle.** A Hardware Link starts listening without an encoder; the render
+  loop requests one when the first receiver connects, without blocking the UI. Encoders are tagged
+  by Link, pruned/retained when a Link is removed or replaced, and dropped on a worker; output
+  encoders are untagged and left alone. This also removes the 3 s encoder-start wait from settings
+  changes (`76f2a43`).
 
 ### Open
+- **Link settings changes** still stop every Link and wait up to 500 ms for the port drain on the
+  caller. The 3 s encoder wait is gone, and a failed in-process encoder now restarts the Link
+  through FFmpeg on a worker (`76f2a43`), but “restart only changed links, off-thread” is not
+  complete.
 - **Hardware receive is not end-to-end zero-copy** (NV12→BGRA blit + copy into the ring).
 - **4 MB socket buffers** add bufferbloat on top of the user-space queue.
 - **Pre-auth allocation up to 64 MB** per message is a cheap LAN DoS.
@@ -308,6 +328,16 @@ required for a 60 fps stream. NVENC runs on its own engine.
   audio stack (`ed88b71`).
 - **Link discovery starts on demand.** It starts when Add Source or a Link sender picker opens,
   instead of on every launch (`ed88b71`).
+- **Hidden browser docks release their page.** A custom dock hidden for 45 s drops its WebView and
+  rebuilds it when shown; the profile (so the sign-in) survives, with a 15 min grace after the page
+  opens a sign-in pop-up (`47a1b0f`).
+- **Hidden projectors and multiview do no work.** Projector/multiview windows skip engine work and
+  uploads while their viewport is minimised or covered, and the whole app stops preview/source work
+  when nothing is visible (`47a1b0f`).
+- **Button font shrinking lands on a half point**, so nearby dock widths share an egui atlas glyph
+  set (`47a1b0f`).
+- **Undo and redo are both capped at 100** snapshots; previously only undo was bounded, so redo
+  could grow without limit (`47a1b0f`).
 
 ### Partly fixed / Open
 - **Whole-scene deep compare and clone still run on the UI thread**, now at 4 Hz instead of every
@@ -315,13 +345,9 @@ required for a 60 fps stream. NVENC runs on its own engine.
   the clone when nothing changed.
 - **An explicit scene save still blocks the UI** on its fsync/`.bak` flush (collection switch,
   rename, exit); debounce it or let the worker finish without waiting.
-- **History can hold ~200 full scene copies** (100 undo + 100 redo, plus the base and saved
-  snapshots) including VST3 state; the cap is by count, not bytes. Cap by bytes or use deltas.
+- **History is still capped by count, not bytes.** Undo and redo are each bounded at 100
+  (`47a1b0f`), but a snapshot can carry large VST3 state; cap by bytes or use deltas.
 - **WebView2 creation blocks the first frame**; create/prewarm off-thread or show a placeholder.
-- **Projectors** redraw extra immediate viewports on every main repaint; skip when
-  minimised/occluded.
-- **Font atlas**: fractional shrink sizes in buttons create a new font size per dock width; round the
-  size or ellipsize.
 
 ---
 
@@ -335,27 +361,33 @@ required for a 60 fps stream. NVENC runs on its own engine.
 - **Frame pools are bounded.** A 64 MB byte cap and a `take_uninit` path for readbacks that overwrite
   every byte; the duplicate FFmpeg pool is gone (`49919d0`).
 - **The active log rotates at 10 MB** instead of growing for the whole session (`039c823`).
+- **`set_scenes` compares and builds outside the scenes lock** and installs only if the snapshot it
+  compared is still current, so a newer update wins (`ff3574e`).
+- **`frame_times` and `Laps` bookkeeping only run under `FERROUS_PERF_LOG`**; otherwise the render
+  loop skips the ring, the mutex and the per-frame clock reads (`ff3574e`).
+- **Stale replay buffers are swept** on a worker at startup: `replay-<pid>` folders of dead
+  processes are removed, while the own PID and running PIDs are kept (`ff3574e`).
+- **Only the render thread is raised above normal priority**; the compose workers no longer are
+  (`ff3574e`).
 
 ### Open
 - **Startup work on the UI thread:** settings migration/recursive copy, profile/collection parse,
   every plugin DLL load, and monitor enumeration remain synchronous. GoXLR enumeration moved to a
   background probe in 1.1.2. Move the rest after the first frame.
 - **`shared.links` lock held across a full scene composition**; snapshot and release.
-- **Audio filter chain is deep-compared under the real-time lock** on every sync; use a
+- **The audio filter config is still deep-compared under the real-time lock** on every sync. The new
+  chain is built off-lock (`ff3574e`), but the comparison before it still runs under the lock; use a
   revision/hash.
-- **`set_scenes` deep-compares under the scenes lock** every UI frame (`ferrous-engine/src/lib.rs`).
 - **Any video setting change restarts the render thread and drops every source**; keep the source
   cache across restarts and only recreate when canvas/fps/renderer changed.
-- **`frame_times`/`Laps` bookkeeping runs every frame** although the app never reads it; gate on the
-  perf log/frame graph.
 - **`sync_sources` rebuilds a HashMap and updates audio settings every 250 ms**; update only changed
   items and cache scene-name/item maps.
 - **`sync_links`** still stops every Link and waits up to 500 ms per settings change, on the caller
-  thread. The uncommitted Link-encoder work removes the 3 s encoder wait; restart only changed links
-  off-thread is still open. **In progress.**
+  thread. The encoder wait is gone (`76f2a43`); restart only changed links off-thread is still open.
 - **Link discovery maps** are capped on insert to 64 names in `discovery.rs`; confirm the app-side
   registry carries the same on-insert cap rather than pruning only when the UI asks.
-- **Temporary concat files and benchmark temp dirs** can be left behind on a crash.
+- **Temporary concat lists and benchmark temp dirs** can still be left behind on a crash; the concat
+  list is now removed on normal drop (`419e82f`).
 
 ---
 
@@ -373,9 +405,9 @@ required for a 60 fps stream. NVENC runs on its own engine.
   undersamples); the handler drops early frames before the tone-map and copies. The capture API
   itself still runs at refresh rate. A per-monitor refresh query could reduce deliveries without
   losing frames; otherwise this is the cost of correctness. **Noted.**
-- **Link start/stop blocks the UI thread** for up to 500 ms of sender drain plus, before the
-  uncommitted change, up to 3 s waiting for a GPU encoder; do it on a worker and publish readiness.
-  The working tree removes the encoder wait; the drain and restart-all remain. **In progress.**
+- **Link start/stop still blocks the UI thread** for up to 500 ms of sender drain; the 3 s GPU
+  encoder wait is gone because the encoder is created on the first client (`76f2a43`). The drain
+  and restart-all remain. **Partly fixed.**
 - **FFmpeg, obs-host and other children are now in a kill-on-close job object**, assigned at startup,
   so they cannot outlive Ferrous (including after a crash); the browser job nests inside it.
   Assignment failure is logged and the app continues. **Fixed in 1.1.2** (`7264e9b`, `dfea09c`).
@@ -390,20 +422,21 @@ required for a 60 fps stream. NVENC runs on its own engine.
   activation. **Open.**
 - **Encoder probe runs ~20 FFmpeg test encodes every launch**; the result is now cached by FFmpeg
   path/mtime and GPU name, and only Re-scan refreshes it. **Fixed in 1.1.2** (`039c823`).
-- **Hidden WebView2 docks keep their Chromium processes**; suspend/drop after a hidden timeout.
-  **Open.**
+- **Hidden WebView2 docks drop their page after 45 s** and rebuild when shown, keeping the profile
+  and sign-in (15 min grace after the page opens a sign-in pop-up). **Fixed in 1.1.2** (`47a1b0f`).
 - **Virtual camera `MFStartup`/`MFShutdown` are balanced** on every path. **Fixed in 1.1.2**
   (`8c0b2bd`).
 - **Link has keepalive and a no-data deadline now**, but DNS resolution is still unbounded; a
   vanished peer can block the reader until TCP gives up. **Partly fixed** (`f72061a`).
-- **Replay directories from crashed sessions are never swept** at startup. **Open.**
+- **Replay directories from crashed sessions are swept** at startup on a worker. **Fixed in 1.1.2**
+  (`ff3574e`).
 - **Link discovery** starts when it is needed instead of at launch; a running sender still broadcasts
   a discovery beacon every second. **Partly fixed** (`ed88b71`).
 - **Log has a 10 MB rotation cap.** **Fixed in 1.1.2** (`039c823`).
 - **TikTok gift-image HTTP client now has 10 s request / 5 s connect timeouts.** **Fixed in 1.1.2**
   (`8c0b2bd`).
-- **Compose workers are all above-normal priority**; raise only the render thread. Background FFmpeg
-  helpers now run below normal, but the compose workers are unchanged. **Open** (`039c823`).
+- **Only the render thread runs above normal priority**; the compose workers no longer do.
+  Background FFmpeg helpers are below normal. **Fixed in 1.1.2** (`ff3574e`).
 
 
 ---
@@ -411,6 +444,8 @@ required for a 60 fps stream. NVENC runs on its own engine.
 ## 10. Priority roadmap
 
 ### 1.1.2 status (branch `release/1.1.2`)
+
+The release includes the earlier 1.1.2 work and these later commits:
 
 **Committed on the branch:**
 - Vertical GPU NV12 output, preview gating, the non-draining auxiliary composition slot, the source
@@ -432,37 +467,50 @@ required for a 60 fps stream. NVENC runs on its own engine.
   dock caches, Petals texture, OBS property backoff, background GoXLR probe and lazy Link discovery
   (`ed88b71`, `6410e66`, `6e90ed0`).
 - Frame-pool byte cap and the text watcher (`49919d0`); TikTok/vcam/crash fixes (`8c0b2bd`).
-
-**In progress (working tree only; not part of the release until committed):**
-- Link GPU encoder lifecycle (create on first client, tag, prune/drop off-thread) and removal of the
-  3 s encoder-start wait from settings changes.
+- Link GPU encoder lifecycle: created on the first client, tagged by Link, pruned/dropped
+  off-thread, and no 3 s encoder wait on settings changes (`76f2a43`).
+- Bounded single-item nested scenes (exact pass-through; visible-size composition for one unrotated
+  item) with the measured quality/speed test and exact-only policy (`d458938`).
+- Filter dynamic-offset UBO and bind-group cache, redundant-clear removal, spare pools capped at 4,
+  cached `FERROUS_GPU_STATS`, and shader dimensions from the uniform (`e641e49`).
+- Hidden browser docks (45 s) and hidden projector/multiview gating, half-point font shrink, and
+  bounded undo/redo (`47a1b0f`).
+- Any-format/mono monitor, MMCSS capture/monitor, compressor fast path, pre-sized queues
+  (`cbddbdb`).
+- Media-probe timeouts and concat-list reuse/cleanup (`419e82f`).
+- Scene swap and filter-chain preparation outside their locks, stale replay-buffer sweep,
+  `FERROUS_PERF_LOG`-gated frame bookkeeping, render-thread-only priority, and low-latency replay
+  encoding (`ff3574e`).
+- Clippy fixes for the new helpers and measurement tables (`d94990f`).
 
 **Still open for the next branch:**
-- Nested scenes on the GPU; idle pending-frame discard; timestamp-query gating; filter UBO/bind
-  cache; shader dimension uniforms; redundant clears; spare-pool trim; cached `FERROUS_GPU_STATS`.
-- Output startup order (zero-copy start on the render thread), replay-buffer low-latency settings,
-  `es_mux` allocations, initial A/V offset.
+- Nested scenes with multiple items/rotated parents on the GPU; idle pending-frame discard;
+  timestamp-query gating.
+- Output startup order (zero-copy start on the render thread), `es_mux` allocations, initial A/V
+  offset, replay `+faststart`.
 - Link hardware-receive zero-copy, 4 MB socket buffers, pre-auth cap, restart-only-changed-links.
 - Scene revision/dirty flag and UI-thread clone, explicit-save UI flush, history byte cap, WebView2
-  warm-up, projector occluding, font atlas, startup migration/plugin loads, `frame_times` gating,
-  `sync_sources` churn, settings fsync, mixer idle loop, NVML lazy init, replay-directory sweep,
-  compose worker priority.
-- Capture: OBS 33 support, media-probe timeout, concat temp cleanup.
+  warm-up, startup migration/plugin loads, `shared.links` lock across composition, audio-filter
+  compare under the lock, `sync_sources` churn, settings fsync, mixer idle loop, NVML lazy init,
+  Link discovery registry cap, crash-left concat/benchmark temp files.
+- Capture: OBS 33 support.
 
 ### 1.1.2 — correctness and hard blockers (original plan)
 1. Vertical NV12 output has no producer. **Done** (`28cade9`).
 2. VST3 panel must not hold the audio filter mutex; apply params/save state under a short lock.
-   **Done for the panel** (`369f7c2`); the engine filter-sync path still installs under the lock.
+   **Done for the panel** (`369f7c2`); the engine filter-sync path now builds off the lock too
+   (`ff3574e`).
 3. Audio clock drift and the silent subscriber-queue drop (A/V sync). **Done** (`dfcc3b7`,
    `0f19b2a`).
 4. Link GPU encoder lifecycle (create with clients, remove on disable) and separate audio budget.
-   Audio budget **done** (`f72061a`); encoder lifecycle **in progress** (uncommitted).
+   Both **done** (`f72061a`, `76f2a43`).
 5. Setup/preset benchmark cancellation; source teardown is already off-thread. **Done**
    (`6e90ed0`).
 
 ### 1.1.2 — biggest remaining wins (original plan)
 6. Nested scenes on the GPU; auxiliary compositions without draining the program pipeline.
-   Auxiliary slot **done** (`28cade9`); nested scenes **open**.
+   Auxiliary slot **done** (`28cade9`); single-item bounded/pass-through **done** (`d458938`);
+   multi-item/rotated scenes on the GPU **open**.
 7. Projector/multiview pipeline fix and source-projector conversion cache. **Done** (`28cade9`).
 8. Studio/vertical preview at preview scale; studio double-compose. **Done** (`28cade9`).
 9. Link jitter decay, dead-link detection, frame-pool sizes, JPEG ordering. **Done** (`f72061a`).
@@ -474,17 +522,17 @@ required for a 60 fps stream. NVENC runs on its own engine.
     revision flag and explicit-save flush **open**.
 
 ### 1.1.3 — polish
-- Nested scenes on the GPU; discard stale pending frames when the canvas is skipped.
-- GPU filter UBO/bind-group cache, shader dimension uniforms, redundant clears, spare-pool trim.
-- Timestamp-query gating, frame_times/Laps gating, per-frame lock snapshotting.
-- Output startup order: move zero-copy start off the render thread; replay low-latency settings;
-  `es_mux` buffer reuse.
+- Nested scenes with multiple items/rotated parents on the GPU; discard stale pending frames when
+  the canvas is skipped.
+- Timestamp-query gating, per-frame lock snapshotting.
+- Output startup order: move zero-copy start off the render thread; `es_mux` buffer reuse; replay
+  `+faststart`.
 - Link hardware-receive zero-copy, restart-only-changed-links off-thread, smaller socket buffers,
   pre-auth allocation cap.
-- Text/media probe timeout, concat temp cleanup, OBS 33 support.
-- History byte cap, WebView2 warm-up, projector occluded skip, font-atlas rounding.
+- Concat crash cleanup, OBS 33 support.
+- History byte cap, WebView2 warm-up.
 - Startup migration/plugin loads off the UI thread, `sync_sources` incremental updates, settings
-  save worker, mixer idle park, NVML lazy init, replay-directory sweep, compose worker priority.
+  save worker, mixer idle park, NVML lazy init, Link discovery registry cap.
 
 ---
 
