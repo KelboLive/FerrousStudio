@@ -809,7 +809,8 @@ impl Engine {
             stream_config: Mutex::new(None),
             links: Mutex::new(Vec::new()),
             perf: Mutex::new(HashMap::new()),
-            sysmon: ferrous_sysmon::SystemMonitor::start(),
+            // Sampling is parked until a dock that shows stats asks for it (`set_system_monitor_active`).
+            sysmon: ferrous_sysmon::SystemMonitor::start_paused(),
             studio_scene: Mutex::new(None),
             studio_preview: Mutex::new(None),
             preview_cfg: Mutex::new(PreviewConfig::default()),
@@ -997,6 +998,19 @@ impl Engine {
     /// System, Ferrous and helper-process resource usage (1 Hz).
     pub fn system(&self) -> ferrous_sysmon::Snapshot {
         self.shared.sysmon.snapshot()
+    }
+
+    /// Turns the 1 Hz system/GPU/process sampling on or off. It starts paused, so the app should
+    /// call this with `true` while a dock showing stats (Stats/Performance) is open and `false`
+    /// when it closes; until then nothing is sampled. Cheap and safe to call every UI frame.
+    /// (Wiring this to dock visibility is a follow-up.)
+    pub fn set_system_monitor_active(&self, active: bool) {
+        self.shared.sysmon.set_active(active);
+    }
+
+    /// Whether the system monitor is currently sampling.
+    pub fn is_system_monitor_active(&self) -> bool {
+        self.shared.sysmon.is_active()
     }
 
     /// Helper process ids of running outputs: (label, pid).
@@ -1750,6 +1764,32 @@ fn same_buffer(last: &Option<Arc<Vec<u8>>>, frame: &VideoFrame) -> bool {
     last.as_ref().is_some_and(|l| Arc::ptr_eq(l, &frame.data))
 }
 
+/// Whether the program picture must be read back as BGRA for the virtual camera on this frame.
+///
+/// The camera takes whole frames at 30 fps, so only frames around its next send need the read-back.
+/// Without pipelining the read-back is this frame's picture, so only a due frame asks for it. With
+/// pipelined read-back the picture returned now was requested last frame, so a frame that is not
+/// due but whose next frame will be asks now, and a due frame asks again only when the previous
+/// frame asked for nothing (otherwise its picture is already on the way). At a canvas rate equal to
+/// the camera's every frame is due, so each one requests the picture for the next.
+fn vcam_wants_bgra(
+    since_last: Duration,
+    interval: Duration,
+    period: Duration,
+    pipelined: bool,
+    previous_read_back: bool,
+) -> bool {
+    let due = since_last >= interval;
+    if !pipelined {
+        return due;
+    }
+    if due {
+        period >= interval || !previous_read_back
+    } else {
+        since_last + period >= interval
+    }
+}
+
 /// Which preview a frame is for.
 #[derive(Clone, Copy)]
 enum PreviewKind {
@@ -1964,6 +2004,14 @@ fn render_loop(
     let mut preview_src: Option<Arc<Vec<u8>>> = None;
     let mut vpreview_src: Option<Arc<Vec<u8>>> = None;
     let mut studio_src: Option<Arc<Vec<u8>>> = None;
+    // The last composed picture with CPU pixels: the virtual camera re-publishes it on frames where
+    // no BGRA read-back was made (it takes whole frames at 30 fps, not every composed frame).
+    let mut vcam_last: Option<VideoFrame> = None;
+    let vcam_interval = Duration::from_millis(1000 / ferrous_vcam::FPS as u64 - 2);
+    // Whether the last program picture was read back as BGRA: with pipelined read-back that is
+    // this frame's picture, so the virtual camera's deadline can avoid asking for one already
+    // on its way.
+    let mut last_program_bgra = false;
     let mut last_start: Option<Instant> = None;
     let previews = PreviewWorker::start(shared.clone());
     let (mut keep_awake, mut awake_check) = (KeepAwake(false), Instant::now());
@@ -2066,6 +2114,9 @@ fn render_loop(
             .as_ref()
             .is_some_and(|(idx, _)| *idx != program)
         {
+            // A new program scene must draw once even if the memo already has it, so the preview
+            // texture changes with the program picture.
+            compositor.force_next_draw();
             let (idx, prev) = last_program.take().unwrap();
             let from = prev.scenes[idx.min(prev.scenes.len().saturating_sub(1))].clone();
             // The scene going live may bring its own transition.
@@ -2110,6 +2161,14 @@ fn render_loop(
         // anything else composed meanwhile goes through the waiting path.
         // The GPU's NV12 conversion (and its extra readback) only pays off when
         // something will encode this picture: skip it for a plain preview.
+        let program_pipelined = pipelined_readback
+            && transition.is_none()
+            && shared.studio_scene.lock().is_none()
+            && !shared
+                .links
+                .lock()
+                .iter()
+                .any(|l| matches!(l.cfg.target, ferrous_core::LinkSourceTarget::Scene { .. }));
         if on_gpu {
             // What the program picture has to come back as, this frame:
             // - video NV12 (BT.709) for outputs that take the GPU's NV12, and Hardware links fed
@@ -2117,7 +2176,8 @@ fn render_loop(
             // - JPEG's YCbCr for JPEG links at canvas size, when nothing needs video NV12 (the GPU
             //   converts once, as OBS does for obs-teleport; with both wanted, the JPEG link uses BGRA);
             // - BGRA (4 bytes a pixel, the GPU path's biggest per-frame cost) only when something on
-            //   the CPU looks at the picture itself.
+            //   the CPU looks at the picture itself (a CPU encoder, or the virtual camera on a frame
+            //   it takes a picture).
             let canvas_size = |l: &ActiveLink| {
                 l.cfg.width == 0
                     || l.cfg.height == 0
@@ -2138,9 +2198,21 @@ fn render_loop(
                             .filter_map(|e| e.output.as_ref()),
                     )
                     .collect();
+                // The virtual camera is handed whole frames at 30 fps, so its BGRA read-back (the
+                // GPU path's biggest per-frame cost) is only needed around its send deadline;
+                // other frames reuse the last picture.
+                let vcam_bgra = o.vcam.as_ref().is_some_and(|v| {
+                    vcam_wants_bgra(
+                        v.last_sent.elapsed(),
+                        vcam_interval,
+                        period,
+                        program_pipelined,
+                        last_program_bgra,
+                    )
+                });
                 (
                     all.iter().any(|x| x.takes_nv12()),
-                    o.vcam.is_some() || all.iter().any(|x| x.needs_bgra()),
+                    vcam_bgra || all.iter().any(|x| x.needs_bgra()),
                 )
             };
             let (links_nv12, jpeg_yuv_links, links_bgra) = {
@@ -2191,24 +2263,15 @@ fn render_loop(
             // The preview is drawn at its own size on the GPU and read back on its own (a quarter of
             // the bytes or less, no CPU downscale), so it doesn't need the full picture.
             compositor.set_preview_width(preview_soon.then_some(pcfg.width));
-            compositor.set_bgra(
-                outputs_bgra
-                    || links_bgra
-                    || jpeg_needs_bgra
-                    || transition.is_some()
-                    || shared.studio_scene.lock().is_some(),
-            );
+            let program_bgra = outputs_bgra
+                || links_bgra
+                || jpeg_needs_bgra
+                || transition.is_some()
+                || shared.studio_scene.lock().is_some();
+            compositor.set_bgra(program_bgra);
+            last_program_bgra = program_bgra;
         }
-        compositor.set_pipelined(
-            pipelined_readback
-                && transition.is_none()
-                && shared.studio_scene.lock().is_none()
-                && !shared
-                    .links
-                    .lock()
-                    .iter()
-                    .any(|l| matches!(l.cfg.target, ferrous_core::LinkSourceTarget::Scene { .. })),
-        );
+        compositor.set_pipelined(program_pipelined);
         // GPU encoders copy the program picture as it is composed; during a transition the blend is
         // made on the CPU, so they get that instead (below).
         let in_transition = transition.is_some();
@@ -2288,6 +2351,9 @@ fn render_loop(
                 let p = elapsed / t.cfg.duration_ms as f32;
                 if p >= 1.0 {
                     transition = None;
+                    // The next composition must draw: the preview texture still holds the last
+                    // blended frame, not the finished scene.
+                    compositor.force_next_draw();
                     to
                 } else {
                     let from =
@@ -2364,6 +2430,11 @@ fn render_loop(
             }
             None => to,
         };
+        // Keep the last read-back picture for the virtual camera to re-publish when this frame was
+        // composed without BGRA (see the `outputs_bgra` decision above).
+        if !canvas.data.is_empty() {
+            vcam_last = Some(canvas.clone());
+        }
         if encoding && in_transition {
             compositor.set_encode_pts(Some(frame_no));
             let _ = compositor.compose(&[Layer {
@@ -2527,12 +2598,22 @@ fn render_loop(
                 r.push_frame(&canvas);
             }
             if let Some(v) = &mut o.vcam {
-                if v.last_sent.elapsed()
-                    >= Duration::from_millis(1000 / ferrous_vcam::FPS as u64 - 2)
-                {
-                    v.last_sent = Instant::now();
-                    let _ = v.tx.try_send(canvas.clone());
+                if v.last_sent.elapsed() >= vcam_interval {
+                    // A frame read back this turn when one was made, else the last picture (the
+                    // camera worker republishes its NV12 unchanged for the same buffer).
+                    let frame = if canvas.data.is_empty() {
+                        vcam_last.clone()
+                    } else {
+                        Some(canvas.clone())
+                    };
+                    if let Some(frame) = frame {
+                        v.last_sent = Instant::now();
+                        let _ = v.tx.try_send(frame);
+                    }
                 }
+            } else if vcam_last.is_some() {
+                // No camera: don't keep a whole frame alive.
+                vcam_last = None;
             }
             if let Some(s) = &o.stream {
                 s.push_frame(&canvas);
@@ -2599,9 +2680,7 @@ fn render_loop(
             if let Some(f) = shared.frame_notify.lock().clone() {
                 f();
             }
-        } else if let (true, Some((w, h, rgba)), false, true) =
-            (main_due, gpu_preview, in_transition, fresh)
-        {
+        } else if let (true, Some((w, h, rgba)), false) = (main_due, gpu_preview, in_transition) {
             serial += 1;
             *shared.preview.lock() = Some(Arc::new(PreviewFrame {
                 width: w,
@@ -2613,11 +2692,7 @@ fn render_loop(
             if let Some(f) = shared.frame_notify.lock().clone() {
                 f();
             }
-        } else if main_due
-            && fresh
-            && !canvas.data.is_empty()
-            && !same_buffer(&preview_src, &canvas)
-        {
+        } else if main_due && !canvas.data.is_empty() && !same_buffer(&preview_src, &canvas) {
             preview_src = Some(canvas.data.clone());
             serial += 1;
             previews.submit(PreviewKind::Program, &canvas, pcfg.width, serial);
@@ -4243,5 +4318,74 @@ mod zero_copy_tests {
         cfg.encoder.custom_args.clear();
         cfg.video.zero_copy_encoding = false;
         assert!(zero_copy_config(&cfg).is_none());
+    }
+}
+
+#[cfg(test)]
+mod vcam_tests {
+    use super::*;
+
+    fn ms(v: u64) -> Duration {
+        Duration::from_millis(v)
+    }
+
+    #[test]
+    fn bgra_only_around_the_camera_deadline() {
+        let interval = ms(31); // 1000 / 30 - 2
+        let period = ms(16); // a 60 fps canvas
+                             // Right after a send: nothing due, nothing requested.
+        assert!(!vcam_wants_bgra(ms(0), interval, period, true, true));
+        // The frame before the deadline asks for the picture the send will use (pipelined
+        // read-back returns the picture drawn a frame ago).
+        assert!(vcam_wants_bgra(ms(16), interval, period, true, true));
+        // The due frame already has that picture on its way, so it doesn't ask again...
+        assert!(!vcam_wants_bgra(ms(33), interval, period, true, true));
+        // ...unless the previous frame asked for nothing, in which case it must recover one.
+        assert!(vcam_wants_bgra(ms(33), interval, period, true, false));
+        // A late frame is due; it keeps the camera fed even between requests.
+        assert!(vcam_wants_bgra(ms(500), interval, period, true, false));
+        // Without pipelining the read-back is this frame's picture, so only a due frame asks.
+        assert!(!vcam_wants_bgra(ms(16), interval, period, false, true));
+        assert!(!vcam_wants_bgra(ms(0), interval, period, false, true));
+        assert!(vcam_wants_bgra(ms(33), interval, period, false, true));
+    }
+
+    #[test]
+    fn a_30_fps_canvas_reads_back_every_frame() {
+        // At 30 fps every frame is due, so each one requests the picture for the next: the
+        // camera's rate and the canvas rate are the same, and no frame may be skipped.
+        let interval = ms(31);
+        let period = ms(33);
+        assert!(vcam_wants_bgra(ms(33), interval, period, false, true));
+        assert!(vcam_wants_bgra(ms(33), interval, period, true, true));
+        assert!(vcam_wants_bgra(ms(33), interval, period, true, false));
+    }
+
+    #[test]
+    fn every_request_is_followed_by_a_feed_frame() {
+        // Simulates the 60 fps loop: each request supplies the picture for the due send one frame
+        // later, and no two frames in a row go without a request (which could starve the camera).
+        let interval = ms(31);
+        let period = ms(16);
+        let mut since = interval;
+        let mut requested_last = false;
+        let mut requests = 0;
+        let mut sends = 0;
+        for _ in 0..40 {
+            let ask = vcam_wants_bgra(since, interval, period, true, requested_last);
+            // This frame's picture was requested on the previous one.
+            let has_data = requested_last;
+            if has_data && since >= interval {
+                sends += 1;
+                since = ms(0);
+            }
+            since += period;
+            if ask {
+                requests += 1;
+            }
+            requested_last = ask;
+        }
+        assert!(requests >= 15, "asked {requests} times for 40 frames");
+        assert!(sends >= 15, "fed the camera {sends} times for 40 frames");
     }
 }

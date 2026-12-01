@@ -223,6 +223,8 @@ pub struct FerrousApp {
     ui_rate: Option<(Instant, u64)>,
     /// The window's FPS cap, shared with the engine's preview frames (see [`FramePace`]).
     pace: Arc<FramePace>,
+    /// Whether the Stats/Performance docks are open (the system monitor samples only then).
+    sysmon_active: bool,
     /// The restored window size has been checked (a tiny saved size is replaced, once).
     window_checked: bool,
     selected: Option<u64>,
@@ -492,6 +494,7 @@ impl FerrousApp {
             goxlr,
             goxlr_checked: std::time::Instant::now(),
             goxlr_misses,
+            sysmon_active: false,
             pad_editor: None,
             pads_holding: HashSet::new(),
         };
@@ -6860,6 +6863,13 @@ impl eframe::App for FerrousApp {
             ui.ctx().request_repaint_after(early);
         }
         self.pace.present();
+        // The system monitor samples 1 Hz only while a dock shows its data.
+        let sysmon = self.layout.is_open(crate::layout::Dock::Stats)
+            || self.layout.is_open(crate::layout::Dock::Performance);
+        if sysmon != self.sysmon_active {
+            self.sysmon_active = sysmon;
+            self.engine.set_system_monitor_active(sysmon);
+        }
         let ctx = ui.ctx().clone();
         // Ctrl+Shift+F12: save a PNG of this window (for bug reports and docs) under the settings folder.
         if ctx.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::F12)) {
