@@ -207,6 +207,7 @@ pub fn create_source(
                     looping: *looping,
                     hw_decode: *hw_decode,
                     fps: ctx.fps,
+                    source_fps: None,
                 },
                 ctx.audio.clone(),
             )?)

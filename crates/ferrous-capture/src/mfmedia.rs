@@ -23,6 +23,7 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
 use windows::Win32::Media::MediaFoundation::*;
 
+use crate::mfcam::FramePacer;
 use crate::{AudioSink, Source};
 
 pub struct MfMediaSource {
@@ -294,8 +295,7 @@ impl Player {
     ) -> anyhow::Result<()> {
         let started = Instant::now();
         // Frames the canvas can't use are decoded and dropped rather than published at the file's rate.
-        let gap = (self.fps > 0).then(|| Duration::from_secs_f64(1.0 / f64::from(self.fps)));
-        let mut last_video: Option<Instant> = None;
+        let mut pacer = FramePacer::new(self.fps);
         // Where this pass of the file starts on the wall clock (100 ns units), and how long earlier passes were.
         let mut origin = Duration::ZERO;
         let mut base: i64 = 0;
@@ -388,14 +388,8 @@ impl Player {
                     }
                 }
             } else {
-                if let Some(gap) = gap {
-                    let now = Instant::now();
-                    if last_video.is_some_and(|last| {
-                        now.duration_since(last) + Duration::from_millis(1) < gap
-                    }) {
-                        continue;
-                    }
-                    last_video = Some(now);
+                if !pacer.due(Instant::now()) {
+                    continue;
                 }
                 let spare = latest
                     .lock()
