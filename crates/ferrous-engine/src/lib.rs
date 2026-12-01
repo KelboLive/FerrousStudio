@@ -3509,7 +3509,20 @@ fn sync_sources(
             wanted.insert(item.id, item);
         }
     }
-    cache.retain(|id, _| wanted.contains_key(id));
+    // Sources (and filter chains) can take hundreds of milliseconds to drop; do it off the render
+    // thread, like failed outputs.
+    let mut retired_sources: Vec<Box<dyn Source>> = Vec::new();
+    let mut retired_entries: Vec<CachedSource> = Vec::new();
+    let gone: Vec<u64> = cache
+        .keys()
+        .filter(|id| !wanted.contains_key(id))
+        .copied()
+        .collect();
+    for id in gone {
+        if let Some(c) = cache.remove(&id) {
+            retired_entries.push(c);
+        }
+    }
     for (id, item) in wanted {
         let config = &item.source;
         let entry = cache.entry(id).or_insert_with(|| CachedSource {
@@ -3543,9 +3556,12 @@ fn sync_sources(
         };
         if sleeping {
             entry.starting = None;
-            if entry.source.take().is_some() {
+            if let Some(s) = entry.source.take() {
                 log::debug!("source {id} ({}) idle, stopped", item.name);
+                retired_sources.push(s);
             }
+            // Release the mixer channel too: otherwise its filters keep processing silence forever.
+            entry.audio = None;
             entry.config = config.clone();
             continue;
         }
@@ -3554,14 +3570,18 @@ fn sync_sources(
             let updated = entry.source.as_mut().is_some_and(|s| s.update(config));
             entry.config = config.clone();
             if !updated {
-                entry.source = None;
+                if let Some(s) = entry.source.take() {
+                    retired_sources.push(s);
+                }
                 entry.starting = None;
                 entry.last_attempt = Instant::now() - Duration::from_secs(60);
             }
         }
         let dead = entry.source.as_ref().is_some_and(|s| !s.is_alive());
         if dead {
-            entry.source = None;
+            if let Some(s) = entry.source.take() {
+                retired_sources.push(s);
+            }
         }
         if matches!(
             config,
@@ -3638,6 +3658,17 @@ fn sync_sources(
                 *ch.name.lock() = item.name.clone();
             }
         }
+    }
+    if !retired_sources.is_empty() || !retired_entries.is_empty() {
+        let _ = std::thread::Builder::new()
+            .name("source-stop".into())
+            .spawn(move || {
+                // Filter chains and sources may join threads or kill helper processes.
+                drop(retired_entries);
+                for s in retired_sources {
+                    drop(s);
+                }
+            });
     }
 }
 
