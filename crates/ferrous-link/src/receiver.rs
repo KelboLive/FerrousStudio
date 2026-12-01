@@ -11,7 +11,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use ferrous_core::VideoFrame;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 
 use crate::codec::{self, LosslessDecoder};
 use crate::discovery;
@@ -274,6 +274,199 @@ fn audio_pcm(p: &[u8]) -> &[u8] {
     p.get(8..).unwrap_or(&[])
 }
 
+/// The sender clock → local presentation clock mapping the [`Pacer`] has worked out, published so
+/// audio can be scheduled on the same clock as video. A frame (or audio chunk) sent at `ts` is shown
+/// at `ts + base_us + delay_us` on the [`Timeline`] clock.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AvClock {
+    /// False until video has given us a transit to anchor audio on.
+    pub synced: bool,
+    /// Smallest sender→local transit seen recently (µs): the offset between the two clocks.
+    pub base_us: i64,
+    /// The jitter delay the pacer is currently applying (µs).
+    pub delay_us: i64,
+}
+
+/// Local presentation time for an audio chunk, using the same mapping the pacer uses for a video
+/// frame sent at the same moment, so a chunk is heard with its picture instead of ahead of it.
+///
+/// `sent_us` is the sender's timestamp (the 8 bytes in front of the PCM); `arrived_us` and the
+/// returned value are on the local [`Timeline`] clock. Without a timestamp, or before video has
+/// synced the clock, the chunk is anchored on arrival and delayed by `applied_delay_us` instead —
+/// still the same lead as the picture, but immune to a wild sender-clock offset. It is never put in
+/// the past: that would burst it out rather than space it.
+pub(crate) fn audio_due(
+    sent_us: Option<u64>,
+    arrived_us: u64,
+    clock: AvClock,
+    applied_delay_us: i64,
+) -> u64 {
+    let due = match (sent_us, clock.synced) {
+        (Some(s), true) => s as i64 + clock.base_us + applied_delay_us,
+        _ => arrived_us as i64 + applied_delay_us,
+    };
+    due.max(arrived_us as i64) as u64
+}
+
+/// Fastest the audio delay may follow the pacer: 25 ms per second. A step the pacer makes (one
+/// frame, half a frame, or the 150 ms snap-back after a clean run) is therefore spread over several
+/// chunks: the sound device's buffer absorbs the shift instead of underrunning or overrunning, which
+/// would click. The shift is only in *when* chunks are released, never in the samples themselves.
+pub(crate) const MAX_DELAY_RAMP_US_PER_SEC: i64 = 25_000;
+
+/// Moves `applied_us` toward `target_us` by at most [`MAX_DELAY_RAMP_US_PER_SEC`] over `elapsed_us`.
+pub(crate) fn ramp_delay(applied_us: i64, target_us: i64, elapsed_us: i64) -> i64 {
+    let max_step = (MAX_DELAY_RAMP_US_PER_SEC * elapsed_us.max(0) / 1_000_000).max(1);
+    applied_us + (target_us - applied_us).clamp(-max_step, max_step)
+}
+
+/// Eases the delay audio is scheduled with toward the pacer's, so the pacer adapting never retimes
+/// the whole queue at once.
+pub(crate) struct AudioScheduler {
+    applied_us: i64,
+    last: Instant,
+}
+
+impl AudioScheduler {
+    pub(crate) fn new(initial_us: i64) -> Self {
+        Self {
+            applied_us: initial_us.max(0),
+            last: Instant::now(),
+        }
+    }
+
+    /// The delay to schedule the next chunk with, eased toward `target_us` since the last one.
+    fn step(&mut self, target_us: i64) -> i64 {
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(self.last).as_micros() as i64;
+        self.last = now;
+        self.applied_us = ramp_delay(self.applied_us, target_us, elapsed);
+        self.applied_us
+    }
+}
+
+/// The 48 kHz stereo f32 contract: interleaved, two channels.
+const AUDIO_RATE: i64 = 48_000;
+const AUDIO_CHANNELS: i64 = 2;
+
+/// Never hold more than this much audio in the receiver. Enough to cover the whole pacer delay
+/// (150 ms) plus a little network jitter, small enough that a stalled player can't turn into growing
+/// latency or memory. The old code had no queue at all, but a queue that only grows is worse than
+/// none: this bound drops the oldest.
+pub(crate) const AUDIO_MAX_US: i64 = 250_000;
+pub(crate) const AUDIO_MAX_CHUNKS: usize = 64;
+
+fn audio_len_us(samples: &[f32]) -> i64 {
+    samples.len() as i64 * 1_000_000 / (AUDIO_RATE * AUDIO_CHANNELS)
+}
+
+struct AudioChunk {
+    /// When to play it, on the [`Timeline`] clock.
+    due: u64,
+    samples: Vec<f32>,
+}
+
+/// Audio waiting for its due time. FIFO, so chunks are heard in the order they were sent; bounded by
+/// total duration (and chunk count) with the oldest dropped if a stalled player lets it grow.
+#[derive(Default)]
+pub(crate) struct AudioQueue {
+    chunks: std::collections::VecDeque<AudioChunk>,
+    queued_us: i64,
+}
+
+impl AudioQueue {
+    /// Queues a chunk for `due`. Returns how many older chunks had to be dropped to stay bounded
+    /// (only when nobody is playing, e.g. the sound device stalled).
+    fn push(&mut self, due: u64, samples: Vec<f32>) -> usize {
+        self.queued_us += audio_len_us(&samples);
+        self.chunks.push_back(AudioChunk { due, samples });
+        let mut dropped = 0;
+        while (self.queued_us > AUDIO_MAX_US || self.chunks.len() > AUDIO_MAX_CHUNKS)
+            && self.chunks.len() > 1
+        {
+            if let Some(c) = self.chunks.pop_front() {
+                self.queued_us -= audio_len_us(&c.samples);
+                dropped += 1;
+            }
+        }
+        dropped
+    }
+
+    /// Removes and returns the chunks whose time has come, oldest first.
+    fn take_due(&mut self, now: u64) -> Vec<AudioChunk> {
+        let mut due = Vec::new();
+        while self.chunks.front().is_some_and(|c| c.due <= now) {
+            let c = self.chunks.pop_front().expect("front checked above");
+            self.queued_us -= audio_len_us(&c.samples);
+            due.push(c);
+        }
+        due
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.chunks.len()
+    }
+
+    #[cfg(test)]
+    fn queued_us(&self) -> i64 {
+        self.queued_us
+    }
+}
+
+/// Plays queued audio on the presentation clock, off the socket thread so a slow sound device can't
+/// stall video and a network burst can't be heard as a burst.
+fn spawn_audio_player(
+    queue: Arc<(Mutex<AudioQueue>, Condvar)>,
+    sink: AudioSink,
+    epoch: Instant,
+    alive: Arc<AtomicBool>,
+) -> std::io::Result<JoinHandle<()>> {
+    thread::Builder::new()
+        .name("link-audio".into())
+        .spawn(move || {
+            let (lock, cv) = &*queue;
+            while alive.load(Ordering::Relaxed) {
+                let mut q = lock.lock();
+                if !alive.load(Ordering::Relaxed) {
+                    return;
+                }
+                let now = epoch.elapsed().as_micros() as u64;
+                let due = q.take_due(now);
+                if !due.is_empty() {
+                    drop(q);
+                    for c in due {
+                        sink(&c.samples);
+                    }
+                    continue;
+                }
+                // Sleep until the next chunk is due (or a short spell, to notice `alive`).
+                let wait = q.chunks.front().map_or(Duration::from_millis(5), |c| {
+                    Duration::from_micros(c.due.saturating_sub(now).clamp(1, 5_000))
+                });
+                cv.wait_for(&mut q, wait);
+            }
+        })
+}
+
+/// Owns the audio player thread and its queue, stopping it however `session` is left, including the
+/// early `?` returns that skip the end-of-loop cleanup.
+struct AudioPlayer {
+    queue: Arc<(Mutex<AudioQueue>, Condvar)>,
+    alive: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for AudioPlayer {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::Relaxed);
+        self.queue.1.notify_one();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
 /// Stops the pinger thread however `session` is left, including early `?` returns.
 struct StopOnDrop(Arc<AtomicBool>);
 impl Drop for StopOnDrop {
@@ -426,6 +619,13 @@ struct Pacer {
 
 const MAX_DELAY_US: i64 = 150_000;
 
+/// A frame counts as late only once it is this fraction of the current delay past its slot: with a
+/// bigger jitter delay small wobbles are normal and must not keep pushing the delay up.
+const LATE_FRACTION: i64 = 4;
+
+/// Clean seconds in a row after which the delay snaps straight back to one frame.
+const SNAP_CLEAN_SECS: u32 = 5;
+
 impl Pacer {
     fn new(fps: u32) -> Self {
         let period_us = 1_000_000 / i64::from(fps.max(1));
@@ -442,6 +642,11 @@ impl Pacer {
         }
     }
 
+    /// Whether a frame ready at `ready` missed its `due` slot by more than a fraction of the delay.
+    fn is_late(ready: i64, due: i64, delay_us: i64) -> bool {
+        ready > due + delay_us / LATE_FRACTION
+    }
+
     /// Local due time for a frame sent at `ts` that arrived at `arrived`
     /// and is ready (decoded) at `ready`.
     fn due(&mut self, ts: u64, arrived: u64, ready: u64) -> u64 {
@@ -456,25 +661,44 @@ impl Pacer {
         let base = self.min_now.min(self.min_prev);
         let due = ts as i64 + base + self.delay_us;
         self.frames += 1;
-        let late = (ready as i64) > due;
-        if late {
+        if Self::is_late(ready as i64, due, self.delay_us) {
             self.late += 1;
         }
         if self.eval.elapsed() >= Duration::from_secs(1) {
             self.eval = Instant::now();
-            if self.late * 100 > self.frames || self.late >= 3 {
-                self.delay_us = (self.delay_us + self.period_us / 2).min(MAX_DELAY_US);
-                self.clean_secs = 0;
-            } else {
-                self.clean_secs += 1;
-                if self.clean_secs >= 5 && self.delay_us > self.period_us / 2 {
-                    self.delay_us -= 1000;
-                }
-            }
-            self.late = 0;
-            self.frames = 0;
+            self.adapt();
         }
         due.max(ready as i64) as u64
+    }
+
+    /// Once a second: three late frames (or a tenth of them) add half a frame period, so the next
+    /// second has room; a clean second shaves a quarter frame off, and after five clean seconds in
+    /// a row the delay snaps back to one frame. The old decay was 1 ms/s, which took minutes to
+    /// undo a burst that lasted a moment.
+    fn adapt(&mut self) {
+        if self.late * 100 > self.frames || self.late >= 3 {
+            self.delay_us = (self.delay_us + self.period_us / 2).min(MAX_DELAY_US);
+            self.clean_secs = 0;
+        } else {
+            self.clean_secs += 1;
+            if self.clean_secs >= SNAP_CLEAN_SECS {
+                self.delay_us = self.period_us;
+            } else if self.delay_us > self.period_us {
+                self.delay_us = (self.delay_us - self.period_us / 4).max(self.period_us);
+            }
+        }
+        self.late = 0;
+        self.frames = 0;
+    }
+
+    /// The clock mapping to publish for audio: the same base transit and delay the pacer is using,
+    /// so a chunk sent at time `t` is scheduled with the frame sent at `t`.
+    fn av_clock(&self) -> AvClock {
+        AvClock {
+            synced: true,
+            base_us: self.min_now.min(self.min_prev),
+            delay_us: self.delay_us,
+        }
     }
 }
 
@@ -489,6 +713,10 @@ fn validate_encryption(hello: &Hello, pin: &str) -> anyhow::Result<()> {
     }
 }
 
+/// No message (not even a pong) for this long ends the session and reconnects: a peer that
+/// vanished without closing its socket must not leave the last picture frozen until TCP gives up.
+const DEAD_LINK: Duration = Duration::from_secs(8);
+
 #[allow(clippy::too_many_arguments)]
 fn session(
     addr: &str,
@@ -500,6 +728,8 @@ fn session(
     stop: &AtomicBool,
     stream_slot: &Mutex<Option<TcpStream>>,
 ) -> anyhow::Result<()> {
+    // Name resolution and connecting happen on this dedicated receive thread (never the UI), so a
+    // slow DNS server only delays the retry loop; the connect itself is time-limited.
     let sock = addr
         .to_socket_addrs()?
         .next()
@@ -553,8 +783,10 @@ fn session(
             Arc::new(Mutex::new(Cipher::new(Some(k_r2s), 2))),
         )
     };
-    stream.set_read_timeout(None)?;
-    stream.set_write_timeout(None)?;
+    // After the handshake, reads use short timeouts so the loop can notice a vanished peer. A
+    // healthy sender answers our once-a-second pings, so silence for this long means it is gone.
+    stream.set_read_timeout(Some(Duration::from_millis(500)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     *stats.sender_name.lock() = hello.name.clone();
     *stats.codec.lock() = format!("{:?}", hello.codec);
     *stats.error.lock() = None;
@@ -588,9 +820,11 @@ fn session(
     // must go in order). A presenter puts results back in order and gives
     // each its due time.
     let workers = match hello.codec {
+        // Whole frames decode independently, but more than a handful of workers only adds
+        // memory (a pool and a JPEG decompressor each) for pictures the timeline then drops.
         CodecKind::Jpeg => thread::available_parallelism()
-            .map_or(4, |n| n.get() / 2)
-            .clamp(2, 8),
+            .map_or(4, |n| n.get().saturating_sub(1))
+            .clamp(1, 8),
         _ => 1,
     };
     let (job_tx, job_rx) = crossbeam_channel::bounded::<(u64, u64, Vec<u8>)>(workers * 2);
@@ -606,7 +840,9 @@ fn session(
                         let mut jpeg = codec::JpegDecoder::new().ok();
                         let mut lossless = LosslessDecoder::default();
                         for (seq, arrived, body) in job_rx {
-                            let parsed = codec::parse_header(&body);
+                            // The decrypted message still starts with its kind byte: parse past it
+                            // instead of copying the payload into a new Vec.
+                            let parsed = body.get(1..).and_then(codec::parse_header);
                             let frame = parsed.and_then(|(_, w, h, data)| match codec_kind {
                                 CodecKind::Jpeg => jpeg.as_mut()?.decode(data, w, h),
                                 CodecKind::Lossless => lossless.decode(data, w, h),
@@ -631,9 +867,21 @@ fn session(
         }
     }
     drop((job_rx, done_tx.clone()));
+    // The pacer publishes its clock mapping here so the audio scheduler can put each chunk on the
+    // same timeline as the frame sent with it. Start at one frame's delay, like the pacer.
+    let av_clock = Arc::new(Mutex::new(AvClock {
+        synced: false,
+        base_us: 0,
+        delay_us: 1_000_000 / i64::from(hello.fps.max(1)),
+    }));
     let presenter = {
-        let (timeline, stats, offset, fps) =
-            (timeline.clone(), stats.clone(), offset.clone(), hello.fps);
+        let (timeline, stats, offset, fps, av_clock) = (
+            timeline.clone(),
+            stats.clone(),
+            offset.clone(),
+            hello.fps,
+            av_clock.clone(),
+        );
         thread::Builder::new()
             .name("link-present".into())
             .spawn(move || {
@@ -651,6 +899,7 @@ fn session(
                         let mut t = timeline.lock();
                         let ready = t.now_us();
                         let due = pacer.due(d.ts, d.arrived, ready);
+                        *av_clock.lock() = pacer.av_clock();
                         // A repeat only means something once a picture is showing.
                         if d.repeat && t.current.is_none() && t.queue.is_empty() {
                             continue;
@@ -668,6 +917,23 @@ fn session(
                 }
             })?
     };
+    // Audio plays on its own thread from a timestamped queue, so it is heard with the same delay as
+    // the picture sent at the same moment instead of the instant the socket reads it.
+    let audio_player = match &audio {
+        Some(sink) => {
+            let queue = Arc::new((Mutex::new(AudioQueue::default()), Condvar::new()));
+            let alive = Arc::new(AtomicBool::new(true));
+            let epoch = timeline.lock().epoch;
+            let thread = spawn_audio_player(queue.clone(), sink.clone(), epoch, alive.clone())?;
+            Some(AudioPlayer {
+                queue,
+                alive,
+                thread: Some(thread),
+            })
+        }
+        None => None,
+    };
+    let mut audio_sched = AudioScheduler::new(av_clock.lock().delay_us);
     let mut seq = 0u64;
     let mut stream_dec: Option<StreamDec> = None;
     // In-process decoding is tried first; FERROUS_LINK_FFMPEG=1 (or any failure) keeps FFmpeg doing it.
@@ -681,9 +947,19 @@ fn session(
         if stop.load(Ordering::Relaxed) {
             break Ok(());
         }
-        let raw = match protocol::read_raw(&mut reader) {
+        let raw = match protocol::read_raw_interruptible(
+            &mut reader,
+            protocol::MAX_MESSAGE,
+            stop,
+            Some(Instant::now() + DEAD_LINK),
+        ) {
             Ok(r) => r,
-            Err(e) => break Err(e),
+            Err(e) => {
+                if stop.load(Ordering::Relaxed) {
+                    break Ok(());
+                }
+                break Err(e);
+            }
         };
         let arrived = timeline.lock().now_us();
         bytes_window.1 += raw.len() as u64 + 4;
@@ -702,12 +978,15 @@ fn session(
             stats.connected.store(true, Ordering::Relaxed);
         }
         // A zero-length message is legal framing: it must not index past the end.
-        let Some((&k, p)) = body.split_first() else {
+        let Some(&k) = body.first() else {
             continue;
         };
+        let p = &body[1..];
         match k {
             kind::VIDEO => {
-                let job = (seq, arrived, p.to_vec());
+                // The decrypted message moves into the decoder as it is (kind byte included):
+                // no copy of the whole frame just to drop one byte.
+                let job = (seq, arrived, body);
                 if hello.codec == CodecKind::Lossless {
                     // Deltas can't be skipped.
                     if job_tx.send(job).is_err() {
@@ -836,14 +1115,32 @@ fn session(
                 }
             }
             kind::AUDIO => {
-                if let Some(sink) = &audio {
-                    let samples: Vec<f32> = audio_pcm(p)
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0)
-                        .collect();
-                    sink(&samples);
+                if let Some(player) = &audio_player {
+                    let pcm = audio_pcm(p);
+                    if !pcm.is_empty() {
+                        let sent = p
+                            .get(..8)
+                            .map(|b| u64::from_be_bytes(b.try_into().unwrap()));
+                        let samples: Vec<f32> = pcm
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0)
+                            .collect();
+                        let clock = *av_clock.lock();
+                        let applied = audio_sched.step(clock.delay_us);
+                        let due = audio_due(sent, arrived, clock, applied);
+                        let dropped = {
+                            let mut q = player.queue.0.lock();
+                            q.push(due, samples)
+                        };
+                        player.queue.1.notify_one();
+                        if dropped > 0 {
+                            log::debug!(
+                                "Ferrous Link: audio queue full; dropped {dropped} stale chunk(s)"
+                            );
+                        }
+                    }
                 }
             }
             kind::PONG if p.len() >= 16 => {
@@ -878,6 +1175,7 @@ fn session(
         let _ = d.join();
     }
     let _ = presenter.join();
+    drop(audio_player);
     timeline.lock().queue.clear();
     result
 }
@@ -943,5 +1241,158 @@ mod resolve_tests {
         assert_eq!(resolve("gaming-pc").as_deref(), Some("gaming-pc:47778"));
         assert_eq!(resolve("10.0.0.5:47779").as_deref(), Some("10.0.0.5:47779"));
         assert_eq!(resolve("  "), None);
+    }
+}
+
+#[cfg(test)]
+mod pacer_tests {
+    use super::*;
+
+    #[test]
+    fn three_late_frames_add_half_a_frame_period() {
+        let mut p = Pacer::new(60);
+        let base = p.delay_us;
+        p.late = 3;
+        p.frames = 60;
+        p.adapt();
+        assert_eq!(p.delay_us, base + p.period_us / 2);
+        assert_eq!(p.clean_secs, 0, "a late second starts the clean run over");
+    }
+
+    #[test]
+    fn clean_seconds_decay_fast_and_then_snap_back() {
+        let mut p = Pacer::new(60);
+        p.delay_us = MAX_DELAY_US;
+        p.frames = 60;
+        p.adapt();
+        assert_eq!(
+            p.delay_us,
+            MAX_DELAY_US - p.period_us / 4,
+            "one clean second shaves a quarter frame"
+        );
+        p.clean_secs = SNAP_CLEAN_SECS - 1;
+        p.adapt();
+        assert_eq!(
+            p.delay_us, p.period_us,
+            "five clean seconds snap back to one frame"
+        );
+        assert!(
+            MAX_DELAY_US / p.period_us > 5,
+            "the old 1 ms/s decay was slower than this"
+        );
+    }
+
+    #[test]
+    fn the_late_threshold_scales_with_the_delay() {
+        // With a 100 ms delay, 5 ms past the slot is normal jitter...
+        assert!(!Pacer::is_late(1_005, 1_000, 100));
+        // ...but 40 ms past it is late.
+        assert!(Pacer::is_late(1_040, 1_000, 100));
+        // A one-frame delay tolerates only a few ms.
+        assert!(!Pacer::is_late(1_004, 1_000, 16));
+        assert!(Pacer::is_late(1_008, 1_000, 16));
+    }
+}
+
+#[cfg(test)]
+mod audio_sync_tests {
+    use super::*;
+
+    fn synced(base_us: i64, delay_us: i64) -> AvClock {
+        AvClock {
+            synced: true,
+            base_us,
+            delay_us,
+        }
+    }
+
+    #[test]
+    fn audio_is_scheduled_with_the_frame_sent_at_the_same_time() {
+        // The pacer maps a sender time t to t + base + delay. A chunk with the same t must land on
+        // that exact slot, not `delay` earlier (which is the bug this fixes).
+        let clock = synced(1_000, 17_000);
+        assert_eq!(audio_due(Some(50_000), 60_000, clock, 17_000), 68_000);
+        // Two chunks spaced 10 ms apart stay 10 ms apart, so a burst is played out evenly.
+        assert_eq!(audio_due(Some(60_000), 70_000, clock, 17_000), 78_000);
+    }
+
+    #[test]
+    fn a_changing_delay_moves_the_slot_not_the_samples() {
+        // Same sender time, a larger pacer delay: the chunk is heard later by exactly the increase.
+        let base = 2_000;
+        assert_eq!(
+            audio_due(Some(100_000), 105_000, synced(base, 16_000), 16_000),
+            118_000
+        );
+        assert_eq!(
+            audio_due(Some(100_000), 105_000, synced(base, 150_000), 150_000),
+            252_000
+        );
+    }
+
+    #[test]
+    fn without_a_timestamp_or_sync_it_grounds_on_arrival() {
+        // No timestamp: still delayed by the pacer's delay, anchored on arrival.
+        assert_eq!(
+            audio_due(None, 10_000, synced(1_000, 20_000), 20_000),
+            30_000
+        );
+        // No video yet (unsynced): a sender timestamp cannot be trusted across clocks, so anchor on
+        // arrival and use the current delay.
+        let unsynced = AvClock::default();
+        assert_eq!(audio_due(Some(999_999), 10_000, unsynced, 16_000), 26_000);
+        // Never in the past, even if the timestamp says it should already be playing.
+        assert_eq!(audio_due(Some(1), 10_000, synced(0, 5_000), 5_000), 10_000);
+    }
+
+    #[test]
+    fn a_delay_change_is_ramped_not_jumped() {
+        // A 150 ms step is followed at no more than 25 ms per second, so the device buffer absorbs it.
+        assert_eq!(ramp_delay(0, 150_000, 1_000_000), 25_000);
+        assert_eq!(ramp_delay(150_000, 0, 1_000_000), 125_000);
+        // It still converges...
+        assert_eq!(ramp_delay(149_000, 150_000, 1_000_000), 150_000);
+        // ...and never overshoots.
+        assert_eq!(ramp_delay(10, 20, 1_000_000), 20);
+        // A tiny interval still makes progress rather than stalling.
+        assert!(ramp_delay(0, 100_000, 10) > 0);
+    }
+
+    #[test]
+    fn the_queue_stays_bounded_and_keeps_the_newest_audio() {
+        let mut q = AudioQueue::default();
+        // 20 ms chunks at 48 kHz stereo: 960 samples = 10 ms, so push plenty to overflow 250 ms.
+        let chunk = || vec![0.0f32; 960];
+        let mut dropped = 0;
+        for i in 0..100u64 {
+            dropped += q.push(i * 10_000, chunk());
+            assert!(
+                q.queued_us() <= AUDIO_MAX_US,
+                "queued {} µs exceeds the cap",
+                q.queued_us()
+            );
+            assert!(q.len() <= AUDIO_MAX_CHUNKS);
+        }
+        assert!(dropped > 0, "an unbounded queue would never drop");
+        // The newest chunk (pushed last) survived: the bound drops the oldest.
+        let due = q.take_due(u64::MAX);
+        assert_eq!(due.last().unwrap().due, 99 * 10_000);
+        assert_eq!(q.queued_us(), 0, "taking everything empties the queue");
+    }
+
+    #[test]
+    fn only_due_chunks_are_taken_in_order() {
+        let mut q = AudioQueue::default();
+        q.push(1_000, vec![0.0; 2]);
+        q.push(3_000, vec![0.0; 2]);
+        q.push(5_000, vec![0.0; 2]);
+        assert!(q.take_due(999).is_empty());
+        let due = q.take_due(3_000);
+        assert_eq!(
+            due.iter().map(|c| c.due).collect::<Vec<_>>(),
+            vec![1_000, 3_000]
+        );
+        assert_eq!(q.len(), 1);
+        assert!(q.queued_us() > 0);
     }
 }

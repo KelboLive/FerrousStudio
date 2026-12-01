@@ -4,7 +4,8 @@
 //! The decoder is asked for NV12 and hands each picture back as a Direct3D texture; the texture is copied
 //! to a CPU-readable one and from there into an NV12 buffer. With "Keep Link pictures on the GPU" on, the
 //! texture is instead converted to BGRA by the video processor and shared with the compositor, so the
-//! picture never visits memory (see `publish_shared`); any failure there falls back to the memory path.
+//! picture never visits memory (see `publish_shared`); a picture that finds every shared texture in
+//! use is skipped, and any real API failure there falls back to the memory path.
 
 use std::mem::ManuallyDrop;
 
@@ -188,18 +189,20 @@ impl MfDecoder {
                     Err(e) => return Err(anyhow!(e).context("decoding failed")),
                 }
                 let Some(sample) = sample else { continue };
-                let v = self.read(&sample, take)?;
-                emit(v);
+                if let Some(v) = self.read(&sample, take)? {
+                    emit(v);
+                }
             }
         }
     }
 
-    /// Copies a decoded NV12 texture out to memory, cropped to the announced size.
+    /// Copies a decoded NV12 texture out to memory, cropped to the announced size. `None` means the
+    /// picture was skipped (every shared GPU texture is still in use), not that decoding failed.
     fn read(
         &mut self,
         sample: &IMFSample,
         take: &mut dyn FnMut(usize) -> Vec<u8>,
-    ) -> anyhow::Result<Decoded> {
+    ) -> anyhow::Result<Option<Decoded>> {
         unsafe {
             let buffer = sample.GetBufferByIndex(0)?;
             let Ok(dxgi) = buffer.cast::<IMFDXGIBuffer>() else {
@@ -223,7 +226,10 @@ impl MfDecoder {
             // Kept on the GPU: converted to colour there and shared, never visiting memory.
             if self.luid.is_some() && self.luid == crate::gpu_frames() && !self.gpu_failed {
                 match self.publish_shared(&tex, sub) {
-                    Ok(f) => return Ok(Decoded::Gpu(f)),
+                    Ok(Some(f)) => return Ok(Some(Decoded::Gpu(f))),
+                    // No free shared texture (the compositor is holding them): skip this picture
+                    // rather than turn zero-copy off for the rest of the session.
+                    Ok(None) => return Ok(None),
                     Err(e) => {
                         log::warn!("Link picture on the GPU failed ({e:#}); reading pictures into memory instead");
                         self.gpu_failed = true;
@@ -279,17 +285,18 @@ impl MfDecoder {
                 );
             }
             self.ctx.Unmap(&staging, 0);
-            Ok(Decoded::Nv12(v))
+            Ok(Some(Decoded::Nv12(v)))
         }
     }
 
     /// Converts the decoded texture to BGRA with the video processor (BT.709 limited range, like the
-    /// compositor's own conversion) and publishes it through the shared ring.
+    /// compositor's own conversion) and publishes it through the shared ring. `None` means every
+    /// shared texture is still held by the consumer: a skipped picture, not a failure.
     unsafe fn publish_shared(
         &mut self,
         tex: &ID3D11Texture2D,
         sub: u32,
-    ) -> anyhow::Result<VideoFrame> {
+    ) -> anyhow::Result<Option<VideoFrame>> {
         let (w, h) = (self.w, self.h);
         if self.gpu.is_none() {
             self.gpu = Some(GpuOut::new(&self.device, &self.ctx, w, h)?);
@@ -330,9 +337,7 @@ impl MfDecoder {
         let [mut stream] = streams;
         ManuallyDrop::drop(&mut stream.pInputSurface);
         r?;
-        g.ring
-            .publish(&self.ctx, &g.bgra)?
-            .ok_or_else(|| anyhow!("every shared texture is still in use"))
+        Ok(g.ring.publish(&self.ctx, &g.bgra)?)
     }
 }
 

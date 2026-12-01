@@ -86,9 +86,33 @@ impl Drop for Mapping {
     }
 }
 
+/// One `MFStartup`, matched by exactly one `MFShutdown` when dropped. It runs even when
+/// creating or starting the camera fails, and however a [`Camera`] goes away.
+struct MfSession;
+
+impl MfSession {
+    fn start() -> anyhow::Result<MfSession> {
+        unsafe {
+            MFStartup(MF_VERSION, MFSTARTUP_FULL).context("Media Foundation")?;
+        }
+        Ok(MfSession)
+    }
+}
+
+impl Drop for MfSession {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = MFShutdown();
+        }
+    }
+}
+
 /// The camera as Windows sees it, while it's on.
 pub struct Camera {
-    cam: IMFVirtualCamera,
+    /// Taken by [`Camera::close`], so stopping twice does nothing.
+    cam: Option<IMFVirtualCamera>,
+    /// Balances the `MFStartup` in [`Camera::start`]: dropped once, on stop or on drop.
+    _mf: MfSession,
 }
 
 unsafe impl Send for Camera {}
@@ -98,7 +122,7 @@ impl Camera {
     /// it (Windows 11). Needs the camera source installed (see [`install`]).
     pub fn start() -> anyhow::Result<Camera> {
         unsafe {
-            MFStartup(MF_VERSION, MFSTARTUP_FULL).context("Media Foundation")?;
+            let mf = MfSession::start()?;
             let cam = MFCreateVirtualCamera(
                 MFVirtualCameraType_SoftwareCameraSource,
                 MFVirtualCameraLifetime_Session,
@@ -110,16 +134,31 @@ impl Camera {
             .map_err(|e| anyhow!("Windows refused to create the virtual camera (it needs Windows 11 and the camera installed): {e}"))?;
             cam.Start(None)
                 .map_err(|e| anyhow!("starting the virtual camera: {e}"))?;
-            Ok(Camera { cam })
+            Ok(Camera {
+                cam: Some(cam),
+                _mf: mf,
+            })
         }
     }
 
-    pub fn stop(self) {
-        unsafe {
-            let _ = self.cam.Stop();
-            let _ = self.cam.Remove();
-            let _ = self.cam.Shutdown();
+    fn close(&mut self) {
+        if let Some(cam) = self.cam.take() {
+            unsafe {
+                let _ = cam.Stop();
+                let _ = cam.Remove();
+                let _ = cam.Shutdown();
+            }
         }
+    }
+
+    pub fn stop(mut self) {
+        self.close();
+    }
+}
+
+impl Drop for Camera {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 

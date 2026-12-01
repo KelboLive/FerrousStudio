@@ -2,6 +2,7 @@
 //! and recommend streaming and recording settings the user can apply.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use eframe::egui::{self, RichText};
@@ -50,6 +51,7 @@ struct Progress {
     total: usize,
     report: BenchReport,
     done: bool,
+    cancelled: bool,
 }
 
 enum Page {
@@ -79,6 +81,9 @@ pub struct Setup {
     apply_stream: bool,
     apply_record: bool,
     base: Settings,
+    /// Set when the window is closed or `Setup` is dropped: the benchmark's thread checks it
+    /// between phases and stops early. Never joined on the UI thread.
+    cancel: Arc<AtomicBool>,
 }
 
 /// Which encoders to benchmark: the best hardware H.264 and HEVC/AV1, plus x264.
@@ -118,10 +123,25 @@ impl Setup {
             apply_stream: true,
             apply_record: true,
             base: current.clone(),
+            cancel: Arc::new(AtomicBool::new(false)),
         }
     }
 
+    /// Whether a benchmark thread is still running.
+    fn is_running(&self) -> bool {
+        matches!(&self.page, Page::Running(p) if !p.lock().done)
+    }
+
+    fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
     fn start(&mut self, probe: &ProbeState, display: (u32, u32), ffmpeg: PathBuf) {
+        // Never start a second run while the first is alive (its thread would still be writing
+        // into the same page).
+        if self.is_running() {
+            return;
+        }
         let ProbeState::Done(p) = probe else { return };
         let encoders = pick_encoders(&p.working);
         let candidates: Vec<(u32, u32, u32)> = ferrous_bench::CANDIDATES
@@ -153,89 +173,112 @@ impl Setup {
             + test_ingests as usize;
         let p2 = prog.clone();
         let gpu = self.base.video.renderer != ferrous_core::RendererMode::Cpu;
-        std::thread::spawn(move || {
-            let log = |m: String| {
-                let mut p = p2.lock();
-                p.log.push(m);
-                p.step += 1;
-            };
-            for &(w, h) in &resolutions {
-                let (desc, ms) = ferrous_bench::bench_compositor(w, h, gpu, 30);
-                log(format!("Compositor {w}×{h}: {ms:.1} ms/frame ({desc})"));
-                p2.lock().report.compositor.push(((w, h), desc, ms));
-            }
-            for enc in &encoders {
-                for &(w, h, f) in &candidates {
-                    match ferrous_bench::bench_encoder(&ffmpeg, enc, w, h, f, 2.5) {
-                        Ok(r) => {
-                            log(format!(
-                                "{} {w}×{h}@{f}: {:.0} fps {}",
-                                enc.name,
-                                r.achieved_fps,
-                                if r.realtime() { "✔" } else { "✖ too slow" }
-                            ));
-                            p2.lock().report.encoders.push(r);
+        self.cancel = Arc::new(AtomicBool::new(false));
+        let cancel = self.cancel.clone();
+        let spawned = std::thread::Builder::new()
+            .name("setup-benchmark".into())
+            .spawn(move || {
+                let cancelled = || cancel.load(Ordering::Relaxed);
+                let log = |m: String| {
+                    let mut p = p2.lock();
+                    p.log.push(m);
+                    p.step += 1;
+                };
+                for &(w, h) in &resolutions {
+                    if cancelled() {
+                        break;
+                    }
+                    let (desc, ms) = ferrous_bench::bench_compositor(w, h, gpu, 30);
+                    log(format!("Compositor {w}×{h}: {ms:.1} ms/frame ({desc})"));
+                    p2.lock().report.compositor.push(((w, h), desc, ms));
+                }
+                'encoders: for enc in &encoders {
+                    for &(w, h, f) in &candidates {
+                        if cancelled() {
+                            break 'encoders;
+                        }
+                        match ferrous_bench::bench_encoder(&ffmpeg, enc, w, h, f, 2.5) {
+                            Ok(r) => {
+                                log(format!(
+                                    "{} {w}×{h}@{f}: {:.0} fps {}",
+                                    enc.name,
+                                    r.achieved_fps,
+                                    if r.realtime() { "✔" } else { "✖ too slow" }
+                                ));
+                                p2.lock().report.encoders.push(r);
+                            }
+                            Err(e) => {
+                                log(format!("{} {w}×{h}@{f}: failed ({e})", enc.name));
+                                p2.lock().report.encoder_errors.push(e.to_string());
+                            }
+                        }
+                    }
+                }
+                if !cancelled() && test_upload {
+                    match ferrous_bench::bench_upload(ferrous_bench::DEFAULT_UPLOAD_URL, 8.0) {
+                        Ok(k) => {
+                            log(format!("Upload: {:.1} Mbps", k as f32 / 1000.0));
+                            p2.lock().report.upload_kbps = Some(k);
                         }
                         Err(e) => {
-                            log(format!("{} {w}×{h}@{f}: failed ({e})", enc.name));
-                            p2.lock().report.encoder_errors.push(e.to_string());
+                            log(format!("Upload test failed: {e}"));
+                            p2.lock().report.upload_error = Some(e.to_string());
                         }
                     }
                 }
-            }
-            if test_upload {
-                match ferrous_bench::bench_upload(ferrous_bench::DEFAULT_UPLOAD_URL, 8.0) {
-                    Ok(k) => {
-                        log(format!("Upload: {:.1} Mbps", k as f32 / 1000.0));
-                        p2.lock().report.upload_kbps = Some(k);
-                    }
-                    Err(e) => {
-                        log(format!("Upload test failed: {e}"));
-                        p2.lock().report.upload_error = Some(e.to_string());
-                    }
-                }
-            }
-            if test_ingests {
-                let list = match platform {
-                    Platform::Twitch => ingest::fetch_twitch().unwrap_or_else(|e| {
-                        log(format!("Couldn't fetch Twitch's ingest list: {e}"));
-                        Vec::new()
-                    }),
-                    Platform::YouTube => ingest::youtube(),
-                    Platform::Custom => custom
-                        .iter()
-                        .map(|s| ingest::Ingest {
-                            name: s.clone(),
-                            server: s.clone(),
-                            priority: 0,
-                            backup: false,
-                        })
-                        .collect(),
-                    _ => Vec::new(),
-                };
-                let mut ranked = ingest::rank(list, 5);
-                // Twitch bandwidth test on the 3 lowest-latency servers (doesn't go live).
-                if platform == Platform::Twitch && !key.is_empty() {
-                    for r in ranked.iter_mut().filter(|r| r.rtt_ms.is_some()).take(3) {
-                        match ingest::twitch_bandwidth_test(
-                            &ffmpeg,
-                            &r.ingest.server,
-                            &key,
-                            8000,
-                            8,
-                        ) {
-                            Ok(k) => r.bandwidth_kbps = Some(k),
-                            Err(e) => r.error = Some(e.to_string()),
+                if !cancelled() && test_ingests {
+                    let list = match platform {
+                        Platform::Twitch => ingest::fetch_twitch().unwrap_or_else(|e| {
+                            log(format!("Couldn't fetch Twitch's ingest list: {e}"));
+                            Vec::new()
+                        }),
+                        Platform::YouTube => ingest::youtube(),
+                        Platform::Custom => custom
+                            .iter()
+                            .map(|s| ingest::Ingest {
+                                name: s.clone(),
+                                server: s.clone(),
+                                priority: 0,
+                                backup: false,
+                            })
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    let mut ranked = ingest::rank(list, 5);
+                    // Twitch bandwidth test on the 3 lowest-latency servers (doesn't go live).
+                    if platform == Platform::Twitch && !key.is_empty() {
+                        for r in ranked.iter_mut().filter(|r| r.rtt_ms.is_some()).take(3) {
+                            if cancelled() {
+                                break;
+                            }
+                            match ingest::twitch_bandwidth_test(
+                                &ffmpeg,
+                                &r.ingest.server,
+                                &key,
+                                8000,
+                                8,
+                            ) {
+                                Ok(k) => r.bandwidth_kbps = Some(k),
+                                Err(e) => r.error = Some(e.to_string()),
+                            }
+                        }
+                        if !cancelled() {
+                            ingest::sort(&mut ranked);
                         }
                     }
-                    ingest::sort(&mut ranked);
+                    log(format!("Ranked {} ingest servers", ranked.len()));
+                    p2.lock().report.ingests = ranked;
                 }
-                log(format!("Ranked {} ingest servers", ranked.len()));
-                p2.lock().report.ingests = ranked;
-            }
-            p2.lock().done = true;
-        });
-        self.page = Page::Running(prog);
+                let mut p = p2.lock();
+                p.cancelled = cancelled();
+                if p.cancelled {
+                    p.log.push("Cancelled.".into());
+                }
+                p.done = true;
+            });
+        if spawned.is_ok() {
+            self.page = Page::Running(prog);
+        }
     }
 
     pub fn show(
@@ -304,6 +347,7 @@ impl Setup {
                         ui.label("Finding encoders…");
                     }
                     if ui.button("Skip").clicked() {
+                        self.cancel();
                         out = Outcome::Close { completed: true };
                     }
                 });
@@ -317,11 +361,18 @@ impl Setup {
                     }
                 });
                 if p.done {
-                    next = Some(Page::Results(p.report.clone()));
+                    next = Some(if p.cancelled {
+                        Page::Choose
+                    } else {
+                        Page::Results(p.report.clone())
+                    });
                 } else {
                     ui.horizontal(|ui| {
                         ui.spinner();
                         ui.label("Benchmarking…");
+                        if ui.button("Cancel").clicked() {
+                            self.cancel();
+                        }
                     });
                     ctx.request_repaint_after(std::time::Duration::from_millis(200));
                 }
@@ -390,6 +441,7 @@ impl Setup {
                         next = Some(Page::Choose);
                     }
                     if ui.button("Close without applying").clicked() {
+                        self.cancel();
                         out = Outcome::Close { completed: true };
                     }
                 });
@@ -399,6 +451,7 @@ impl Setup {
             self.page = p;
         }
         if !open {
+            self.cancel();
             return Outcome::Close { completed: false };
         }
         out
@@ -450,6 +503,13 @@ impl Setup {
     }
 }
 
+impl Drop for Setup {
+    fn drop(&mut self) {
+        // The thread sees this at its next phase boundary; it is never joined here.
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
 fn rec_card(ui: &mut egui::Ui, title: &str, r: &Recommendation, apply: &mut bool) {
     theme::card().show(ui, |ui| {
         ui.checkbox(
@@ -486,4 +546,24 @@ fn rec_card(ui: &mut egui::Ui, title: &str, r: &Recommendation, apply: &mut bool
             );
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_setup_is_not_cancelled_and_not_running() {
+        let s = Setup::new(&Settings::default());
+        assert!(!s.cancel.load(Ordering::Relaxed));
+        assert!(!s.is_running());
+    }
+
+    #[test]
+    fn dropping_setup_cancels_a_running_benchmark() {
+        let s = Setup::new(&Settings::default());
+        let cancel = s.cancel.clone();
+        drop(s);
+        assert!(cancel.load(Ordering::Relaxed));
+    }
 }

@@ -14,6 +14,20 @@ fn lin_to_db(lin: f32) -> f32 {
     20.0 * lin.max(1e-9).log10()
 }
 
+/// Gain applied to one frame for a given gain reduction in dB.
+///
+/// The overwhelmingly common case is no reduction at all (the signal is below the threshold), and
+/// then the gain is exactly the makeup gain, with no `powf`. Above the threshold this keeps the
+/// original `10^(-reduction/20) * makeup` formula bit for bit.
+#[inline]
+fn comp_gain(reduction_db: f32, makeup: f32) -> f32 {
+    if reduction_db > 0.0 {
+        db_to_lin(-reduction_db) * makeup
+    } else {
+        makeup
+    }
+}
+
 /// One-pole smoothing coefficient for a time constant in ms.
 fn coef(ms: f32) -> f32 {
     if ms <= 0.0 {
@@ -47,10 +61,14 @@ enum State {
     Comp {
         ratio: f32,
         thr: f32,
+        /// `db_to_lin(-thr)`, the threshold in amplitude (also the limiter's ceiling).
+        lin_thr: f32,
         attack: f32,
         release: f32,
         makeup: f32,
         env_db: f32,
+        /// `lin_to_db(0.0)`, the envelope's exact floor for digital silence.
+        floor_db: f32,
     },
     Plugin(Option<ferrous_plugins::Instance>),
     Vst3(Option<Box<ferrous_vst3::Plugin>>),
@@ -124,10 +142,12 @@ impl State {
             } => State::Comp {
                 ratio: ratio.max(1.0),
                 thr: threshold_db,
+                lin_thr: db_to_lin(threshold_db),
                 attack: coef(attack_ms),
                 release: coef(release_ms),
                 makeup: db_to_lin(makeup_db),
                 env_db: -120.0,
+                floor_db: lin_to_db(0.0),
             },
             // A limiter is a compressor with an infinite ratio and a
             // near-instant attack, followed by a safety clip below.
@@ -137,10 +157,12 @@ impl State {
             } => State::Comp {
                 ratio: f32::INFINITY,
                 thr: threshold_db,
+                lin_thr: db_to_lin(threshold_db),
                 attack: 0.0,
                 release: coef(release_ms),
                 makeup: 1.0,
                 env_db: -120.0,
+                floor_db: lin_to_db(0.0),
             },
         }
     }
@@ -224,29 +246,48 @@ impl State {
             State::Comp {
                 ratio,
                 thr,
+                lin_thr,
                 attack,
                 release,
                 makeup,
                 env_db,
+                floor_db,
             } => {
                 let limiter = ratio.is_infinite();
+                // `1 - 1/ratio`: exactly 1 for the limiter (`1 - 1/infinity`), finite otherwise.
+                let slope = 1.0 - 1.0 / *ratio;
+                // With an instantaneous attack the envelope is this frame's own peak, so nothing
+                // that happened before can influence the gain.
+                let instantaneous = *attack == 0.0;
                 for fr in buf.as_chunks_mut::<2>().0 {
-                    let peak_db = lin_to_db(fr[0].abs().max(fr[1].abs()));
+                    let peak = fr[0].abs().max(fr[1].abs());
+                    if instantaneous && peak <= *lin_thr {
+                        // Under threshold there is no reduction and no envelope history to keep,
+                        // so both `log10` and `powf` are skipped. The limiter's clamp is also a
+                        // no-op here because the input is already inside the ceiling.
+                        fr[0] *= *makeup;
+                        fr[1] *= *makeup;
+                        continue;
+                    }
+                    // `lin_to_db` maps every sample at or below 1e-9 to the same floor, so
+                    // digital silence doesn't need a `log10` to keep the envelope exact.
+                    let peak_db = if peak <= 1e-9 {
+                        *floor_db
+                    } else {
+                        lin_to_db(peak)
+                    };
                     let c = if peak_db > *env_db { *attack } else { *release };
                     *env_db = c * *env_db + (1.0 - c) * peak_db;
                     let over = *env_db - *thr;
-                    let reduction = if over > 0.0 {
-                        over * (1.0 - 1.0 / *ratio)
-                    } else {
-                        0.0
-                    };
-                    let g = db_to_lin(-reduction) * *makeup;
+                    // Under the threshold the reduction is exactly zero and `comp_gain` returns
+                    // the makeup gain without converting anything.
+                    let reduction = if over > 0.0 { over * slope } else { 0.0 };
+                    let g = comp_gain(reduction, *makeup);
                     fr[0] *= g;
                     fr[1] *= g;
                     if limiter {
-                        let ceil = db_to_lin(*thr);
-                        fr[0] = fr[0].clamp(-ceil, ceil);
-                        fr[1] = fr[1].clamp(-ceil, ceil);
+                        fr[0] = fr[0].clamp(-*lin_thr, *lin_thr);
+                        fr[1] = fr[1].clamp(-*lin_thr, *lin_thr);
                     }
                 }
             }
@@ -266,13 +307,19 @@ impl FilterChain {
         &self.config
     }
 
-    pub fn set(&mut self, config: &AudioFilters) {
-        if *config == self.config {
-            return;
-        }
-        // Keep running instances whose filter is unchanged (a VST3 whose only
-        // change is its saved state counts as unchanged), so editing one
-        // filter doesn't restart, or reload, the others.
+    /// Builds the states `config` needs, reusing the running filters in
+    /// `self` that are unchanged (a VST3 whose only change is its saved state
+    /// still counts as unchanged) so editing one filter doesn't reload the
+    /// others.
+    ///
+    /// Creating a state can load a plugin DLL and restore its whole state, so
+    /// this is the expensive half. Callers that can should call it *before*
+    /// taking the chain lock (the mixer takes the same lock every 10 ms) and
+    /// then [`FilterChain::install`] the result.
+    ///
+    /// The reusable states are moved out of `self`; until the result is
+    /// installed, `self` runs with no filters.
+    pub fn prepare(&mut self, config: &AudioFilters) -> FilterChain {
         let mut old: Vec<(ferrous_core::filters::AudioFilter, Option<State>)> = self
             .config
             .iter()
@@ -291,8 +338,35 @@ impl FilterChain {
                 reuse.unwrap_or_else(|| State::new(&f.filter))
             })
             .collect();
-        self.config = config.clone();
-        self.states = states;
+        FilterChain {
+            config: config.clone(),
+            states,
+        }
+    }
+
+    /// Swaps a chain prepared by [`FilterChain::prepare`] in; this is just a
+    /// move, so it's cheap enough to do under the lock.
+    ///
+    /// Returns the chain it replaced. Drop that *after* releasing the lock:
+    /// its VST3 states are unloaded when they drop, which shouldn't happen on
+    /// the mixer's path.
+    pub fn install(&mut self, prepared: FilterChain) -> FilterChain {
+        std::mem::replace(self, prepared)
+    }
+
+    /// Rebuilds the chain from `config`.
+    ///
+    /// Note that building the new filters (plugin loads) and dropping the old
+    /// ones happen while the caller holds the chain lock. Prefer
+    /// [`FilterChain::prepare`] + [`FilterChain::install`] where the caller
+    /// can release the lock in between.
+    pub fn set(&mut self, config: &AudioFilters) {
+        if *config == self.config {
+            return;
+        }
+        let prepared = self.prepare(config);
+        let old = self.install(prepared);
+        drop(old);
     }
 
     /// The live VST3 instance behind config entry `index`, if it loaded.
@@ -397,6 +471,40 @@ mod tests {
     }
 
     #[test]
+    fn zero_reduction_uses_the_makeup_gain_exactly() {
+        let makeup = db_to_lin(6.0);
+        // At zero reduction the fast path returns the makeup gain, exactly matching the original
+        // `10^(0/20) * makeup`.
+        assert_eq!(comp_gain(0.0, makeup), db_to_lin(-0.0) * makeup);
+        assert_eq!(comp_gain(-1.0, makeup), makeup);
+        // Above the threshold the original formula is untouched.
+        let reduction = 4.5;
+        assert_eq!(comp_gain(reduction, makeup), db_to_lin(-reduction) * makeup);
+    }
+
+    #[test]
+    fn quiet_compressor_is_input_times_makeup() {
+        let makeup_db = 6.0;
+        let mut c = chain(AudioFilter::Compressor {
+            ratio: 4.0,
+            threshold_db: -6.0,
+            attack_ms: 1.0,
+            release_ms: 50.0,
+            makeup_db,
+        });
+        let mut ph = 0.0;
+        // ~-34 dB: the envelope stays below the -6 dB threshold for the whole block, so the
+        // reduction is 0 on every frame.
+        let input = sine(0.02, 480, &mut ph);
+        let mut b = input.clone();
+        c.process(&mut b);
+        let g = db_to_lin(makeup_db);
+        for (o, i) in b.iter().zip(&input) {
+            assert_eq!(*o, i * g, "frame differs from input * makeup");
+        }
+    }
+
+    #[test]
     fn limiter_holds_ceiling() {
         let mut c = chain(AudioFilter::Limiter {
             threshold_db: -6.0,
@@ -408,6 +516,53 @@ mod tests {
             c.process(&mut b);
             assert!(peak(&b) <= db_to_lin(-6.0) + 1e-4);
         }
+    }
+
+    #[test]
+    fn limiter_below_ceiling_is_unchanged() {
+        // Exercises the instantaneous under-threshold fast path: no reduction, no envelope work.
+        let mut c = chain(AudioFilter::Limiter {
+            threshold_db: -6.0,
+            release_ms: 60.0,
+        });
+        let mut ph = 0.0;
+        let input = sine(0.1, 960, &mut ph); // ~-20 dB, below the -6 dB ceiling
+        let mut b = input.clone();
+        c.process(&mut b);
+        assert_eq!(b, input);
+    }
+
+    #[test]
+    fn prepare_builds_off_the_live_chain_and_install_swaps_it() {
+        let mut c = FilterChain::default();
+        let cfg = vec![Filter::new(AudioFilter::Gain { db: -6.0 })];
+        c.set(&cfg);
+        let mut b = vec![1.0f32; 8];
+        c.process(&mut b);
+        assert!((b[0] - 0.501).abs() < 0.01);
+
+        // Preparing leaves the running chain alone (it does move the reusable
+        // states out, so process() has nothing to run until the install).
+        let prepared = c.prepare(&cfg);
+        assert_eq!(c.config(), &cfg);
+        assert!(c.states.is_empty(), "states are handed to the new chain");
+        let old = c.install(prepared);
+        assert_eq!(old.config(), &cfg, "the replaced chain is returned");
+        drop(old);
+
+        let mut b = vec![1.0f32; 8];
+        c.process(&mut b);
+        assert!((b[0] - 0.501).abs() < 0.01);
+    }
+
+    #[test]
+    fn set_is_a_no_op_when_the_config_is_unchanged() {
+        let mut c = FilterChain::default();
+        let cfg = vec![Filter::new(AudioFilter::Gain { db: 0.0 })];
+        c.set(&cfg);
+        let states = c.states.len();
+        c.set(&cfg);
+        assert_eq!(c.states.len(), states);
     }
 
     #[test]

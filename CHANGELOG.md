@@ -3,6 +3,69 @@
 Newest first. Each entry lists what changed for users; the detail and test evidence live in
 [`docs/PROGRESS.md`](docs/PROGRESS.md).
 
+## 1.1.2 - the latency and robustness release
+
+The follow-up to 1.1.1. The path from source to screen and speakers is shorter, a live Link session
+survives network and GPU-ring stalls instead of degrading, and plugin editors, scene saves, imports
+and diagnostics no longer block the window. There are no new features and no protocol changes, so a
+1.1.1 PC and a 1.1.2 PC can still connect.
+
+### Performance and latency
+- **VST3**: the editor draws from a snapshot instead of holding the audio chain lock; parameter and
+  state saves take short locks, per-block arrays are reused, editor creation is a detached worker
+  with a deadline, and a new filter chain is prepared then swapped in.
+- **Audio**: per-channel drift correction targets a 25 ms queue with a 5 ms deadband; subscriber
+  queues are about 80 ms with counted drops; dead device streams clear the channel and expose the
+  error; every output track gets asynchronous resampling, one write per 10 ms chunk and a write
+  timeout; the Soundboard pushes nothing while idle.
+- **Link audio**: received audio is scheduled on the video clock instead of playing on arrival, with
+  a bounded queue and a slow delay ramp.
+- **Link transport**: separate audio/stream budgets with drop-oldest and a 1 s stall timeout, faster
+  jitter recovery that snaps back after 5 clean seconds, TCP keepalive and an 8 s no-data deadline, a
+  full GPU ring skips one frame instead of disabling zero-copy, two-buffer JPEG decode pools, a
+  reorderer that skips a missing sequence after one frame period, one-copy frames, and capped
+  workers and clients.
+- **NVENC**: repeats re-encode the last registered frame without a full-frame copy, free slots are
+  scanned, pending pictures are flushed on end, and input references are released by the output's
+  own timestamp so B-frames/lookahead cannot release a texture still in use.
+- **Engine and render**: vertical GPU NV12 output gets its planes; vertical/Studio previews compose
+  only when due and shown; projector, multiview, Studio Mode, Link-scene and source views use an
+  auxiliary slot so the program frame is not discarded; the source projector caches and converts in
+  chunks; transitions reuse scratch frames and luma maps; the stinger source is created and reaped
+  off the render thread; a single-item nested scene composes at its visible size (or passes through
+  when it fills its parent) while multi-item and rotated scenes keep the full-canvas path.
+- **Link encoder**: a hardware Link listens without an encoder and creates one for its first
+  viewer; encoders are tagged by Link and released when the Link is disabled or removed, with
+  teardown on a worker.
+- **Output**: live streams use a 32-packet input queue and a 256-packet mux queue while files and
+  replay keep deep queues; a stalled encoder's debt is capped at 12 frames; a replay save has a 60 s
+  deadline and bounded joins.
+- **UI**: setup and preset benchmarks cancel and refuse concurrent runs; OBS import, diagnostics,
+  screenshots, scene saves and the GoXLR probe run off the UI thread; dock snapshots, pad hotkeys and
+  the projector title are cached; the Petals grid is one texture; failed OBS property reads retry
+  after 5 s; Link discovery starts when it is needed.
+- **Runtime**: a 1 ms process timer, an encoder probe cached by FFmpeg build and GPU (Re-scan
+  refreshes it), background FFmpeg helpers below normal priority, a 10 MB log rotation, and a
+  kill-on-close job object for child processes.
+- **Core and capture**: a 64 MB frame-pool byte cap with an uninitialised take path for readbacks,
+  and text sources reload from a watcher thread instead of the render loop.
+
+### Fixed
+- Vertical outputs that take GPU NV12 now receive planes.
+- A memoised preview frame is no longer re-published to the window-vertical output.
+- Virtual camera Media Foundation startup and shutdown are balanced on every path.
+- Gift-image downloads time out instead of hanging, and the crash filter has a re-entry guard.
+- Child processes such as FFmpeg and the OBS host cannot outlive Ferrous.
+- Monitor output converts every sample format the device reports and writes one sample per frame on
+  mono devices; capture and monitor callbacks register with MMCSS.
+- A browser dock hidden for 45 s releases its page (profile and sign-in kept), and projectors and
+  multiview stop composing and uploading while hidden.
+- Network media probes time out, looping media reuses its concat list, and undo/redo are both capped
+  at 100 steps.
+
+### Build and release
+- Version 1.1.2.
+
 ## v1.1.1 - the performance and field-fix release
 
 This release is about cost, not features. The compositor, captures and audio engine stop working

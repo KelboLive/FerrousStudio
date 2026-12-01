@@ -19,6 +19,7 @@ struct P {
     m0: vec4<f32>,
     m1: vec4<f32>,
     m2: vec4<f32>,
+    dims: vec4<i32>,   // x/y = source size, z = mask size
 };
 @group(0) @binding(0) var<uniform> p: P;
 @group(0) @binding(1) var src: texture_2d<f32>;
@@ -53,7 +54,7 @@ fn mask_at(x: i32, y: i32) -> f32 { return textureLoad(mask, vec2<i32>(x, y), 0)
 @fragment
 fn fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     let ip = vec2<i32>(frag.xy);
-    let dims = vec2<i32>(textureDimensions(src));
+    let dims = p.dims.xy;
     let kind = p.ints.x;
     var px = textureLoad(src, ip, 0);
     if (kind == 0) {
@@ -86,8 +87,8 @@ fn fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         return vec4<f32>(v, px.a);
     } else {
         // Person mask, upsampled bilinearly, sharpened around a threshold.
-        let size = f32(textureDimensions(mask).x);
-        let hi_i = i32(size) - 1;
+        let size = f32(p.dims.z);
+        let hi_i = p.dims.z - 1;
         let fx = clamp((f32(ip.x) + 0.5) / f32(dims.x) * size - 0.5, 0.0, size - 1.0);
         let fy = clamp((f32(ip.y) + 0.5) / f32(dims.y) * size - 0.5, 0.0, size - 1.0);
         let x0 = i32(floor(fx));
@@ -114,6 +115,7 @@ struct Params {
     m0: [f32; 4],
     m1: [f32; 4],
     m2: [f32; 4],
+    dims: [i32; 4],
 }
 
 type Target = ((u32, u32), wgpu::Texture, wgpu::TextureView);
@@ -131,6 +133,28 @@ pub(crate) struct Fx {
     free: Vec<Target>,
     /// Targets handed out for the frame being prepared; they go back to `free` on the next frame.
     used: Vec<Target>,
+    /// One aligned slot per filter pass in the frame, written once per `run` and selected at draw
+    /// time with a dynamic offset (as the composite pass does), so no buffer is made per pass.
+    ubo: wgpu::Buffer,
+    ubo_stride: u64,
+    ubo_slots: usize,
+    next_slot: usize,
+    /// Parameters for one `run`'s passes, padded to `ubo_stride`.
+    staged: Vec<u8>,
+    /// Bind groups by the views they bind: parameters live at a dynamic offset, so the same views
+    /// serve any op. `u64` is the frame that last used the entry.
+    binds:
+        HashMap<(wgpu::TextureView, wgpu::TextureView, wgpu::TextureView), (wgpu::BindGroup, u64)>,
+    frame: u64,
+}
+
+fn params_buffer(device: &wgpu::Device, stride: u64, slots: usize) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("fx params"),
+        size: stride * slots as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
 }
 
 fn target_usage() -> wgpu::TextureUsages {
@@ -157,8 +181,10 @@ impl Fx {
                     0,
                     wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
+                        has_dynamic_offset: true,
+                        min_binding_size: std::num::NonZeroU64::new(
+                            std::mem::size_of::<Params>() as u64
+                        ),
                     },
                 ),
                 entry(1, tex(wgpu::TextureViewDimension::D2)),
@@ -227,6 +253,10 @@ impl Fx {
             );
             t.create_view(&Default::default())
         };
+        let align = u64::from(device.limits().min_uniform_buffer_offset_alignment).max(1);
+        let ubo_stride = (std::mem::size_of::<Params>() as u64).div_ceil(align) * align;
+        let ubo_slots = 8;
+        let ubo = params_buffer(device, ubo_stride, ubo_slots);
         Self {
             pipeline,
             layout,
@@ -250,15 +280,42 @@ impl Fx {
             mask: None,
             free: Vec::new(),
             used: Vec::new(),
+            ubo,
+            ubo_stride,
+            ubo_slots,
+            next_slot: 0,
+            staged: Vec::new(),
+            binds: HashMap::new(),
+            frame: 0,
         }
     }
 
-    /// Call once per frame before any [`Fx::run`]: last frame's targets are free again, and LUTs
-    /// no longer in use are dropped.
+    /// Call once per frame before any [`Fx::run`]: last frame's targets are free again, the pass
+    /// slots restart, and LUTs and bind groups no longer in use are dropped.
     pub(crate) fn begin_frame(&mut self, live_luts: &[usize]) {
+        self.frame += 1;
         self.free.append(&mut self.used);
         self.free.truncate(12);
         self.luts.retain(|k, _| live_luts.contains(k));
+        let frame = self.frame;
+        self.binds.retain(|_, (_, used)| frame - *used <= 1);
+        self.next_slot = 0;
+    }
+
+    /// Makes room for at least `needed` parameter slots, recreating the buffer (and the bind groups
+    /// that point at it) when it must grow.
+    fn reserve_slots(&mut self, device: &wgpu::Device, needed: usize) {
+        if needed <= self.ubo_slots {
+            return;
+        }
+        self.ubo_slots = needed.next_power_of_two();
+        self.ubo = params_buffer(device, self.ubo_stride, self.ubo_slots);
+        self.binds.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bind_cache_len(&self) -> usize {
+        self.binds.len()
     }
 
     fn target(
@@ -367,6 +424,7 @@ impl Fx {
 
     fn params(op: &GpuFilter, size: (u32, u32)) -> Params {
         let mut p = Params::zeroed();
+        p.dims = [size.0 as i32, size.1 as i32, ferrous_matte::SIZE as i32, 0];
         match op {
             GpuFilter::ChromaKey {
                 key_rgb,
@@ -452,14 +510,21 @@ impl Fx {
         size: (u32, u32),
         ops: &[GpuFilter],
     ) -> wgpu::TextureView {
+        if ops.is_empty() {
+            return src.clone();
+        }
+        self.reserve_slots(device, self.next_slot + ops.len());
+        let first_slot = self.next_slot;
+        let stride = self.ubo_stride as usize;
+        self.staged.clear();
+        self.staged.resize(ops.len() * stride, 0);
+        let frame = self.frame;
         let mut cur = src.clone();
-        for op in ops {
+        for (i, op) in ops.iter().enumerate() {
             let params = Self::params(op, size);
-            let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("fx params"),
-                contents: bytemuck::bytes_of(&params),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
+            let at = i * stride;
+            self.staged[at..at + std::mem::size_of::<Params>()]
+                .copy_from_slice(bytemuck::bytes_of(&params));
             let lut = match op {
                 GpuFilter::Lut { lut, .. } => self.lut_view(device, queue, lut),
                 _ => self.dummy_lut.clone(),
@@ -468,29 +533,52 @@ impl Fx {
                 GpuFilter::Matte { mask, .. } => self.mask_view(device, queue, mask),
                 _ => self.dummy_mask.clone(),
             };
-            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("fx"),
-                layout: &self.layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&cur),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(&lut),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(&mask),
-                    },
-                ],
-            });
+            // The parameters sit at a dynamic offset, so this depends only on the bound views and
+            // can be reused for every op (and every frame) with them.
+            let key = (cur.clone(), lut, mask);
+            let bind = {
+                let layout = &self.layout;
+                let ubo = &self.ubo;
+                let entry = match self.binds.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        let (cur, lut, mask) = e.key();
+                        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("fx"),
+                            layout,
+                            entries: &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                        buffer: ubo,
+                                        offset: 0,
+                                        size: std::num::NonZeroU64::new(
+                                            std::mem::size_of::<Params>() as u64,
+                                        ),
+                                    }),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: wgpu::BindingResource::TextureView(cur),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 2,
+                                    resource: wgpu::BindingResource::TextureView(lut),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 3,
+                                    resource: wgpu::BindingResource::TextureView(mask),
+                                },
+                            ],
+                        });
+                        e.insert((bg, 0))
+                    }
+                };
+                entry.1 = frame;
+                entry.0.clone()
+            };
             let (_tex, out) = self.target(device, size);
+            let offset = ((first_slot + i) as u64 * self.ubo_stride) as u32;
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("fx"),
@@ -499,7 +587,8 @@ impl Fx {
                         depth_slice: None,
                         resolve_target: None,
                         ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            // The full-screen triangle covers the whole target.
+                            load: wgpu::LoadOp::Load,
                             store: wgpu::StoreOp::Store,
                         },
                     })],
@@ -509,11 +598,29 @@ impl Fx {
                     multiview_mask: None,
                 });
                 pass.set_pipeline(&self.pipeline);
-                pass.set_bind_group(0, &bind, &[]);
+                pass.set_bind_group(0, &bind, &[offset]);
                 pass.draw(0..3, 0..1);
             }
             cur = out;
         }
+        queue.write_buffer(&self.ubo, first_slot as u64 * self.ubo_stride, &self.staged);
+        self.next_slot += ops.len();
         cur
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The shader reads its source and mask sizes from the uniform instead of `textureDimensions`,
+    /// so the Rust side must fill them in for every op.
+    #[test]
+    fn params_carry_source_and_mask_sizes() {
+        let p = Fx::params(&GpuFilter::Scroll { dx: 7.0, dy: -5.0 }, (1920, 1080));
+        assert_eq!(p.dims, [1920, 1080, ferrous_matte::SIZE as i32, 0]);
+        // Scroll still wraps within that size.
+        assert_eq!(p.ints[1], 7);
+        assert_eq!(p.ints[2], 1080 - 5);
     }
 }

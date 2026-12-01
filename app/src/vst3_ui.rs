@@ -210,6 +210,23 @@ pub fn add_menu(ui: &mut egui::Ui) -> Option<AudioFilter> {
     picked
 }
 
+/// The parameter list cached for one panel, refreshed whenever the plugin's
+/// edit counter changes.
+type ParamCache = (u64, Vec<ferrous_vst3::Param>);
+
+/// What the panel draws, copied out of the live plugin under a short lock.
+/// The 10 ms mixer takes the same lock, so nothing but plain reads may happen
+/// while it's held: no egui, no editor calls, no state saves.
+struct LiveSnapshot {
+    latency: u32,
+    has_editor: bool,
+    edit_count: u64,
+    editor_error: Option<String>,
+    params: Vec<ferrous_vst3::Param>,
+    /// `params` was rebuilt from the plugin (so the cache needs updating).
+    refreshed: bool,
+}
+
 /// Body of a VST3 filter: its parameters (live) and the editor button.
 /// Edits made here or in the plugin's editor are saved into `f`'s state
 /// (debounced) so they persist.
@@ -231,16 +248,49 @@ pub fn filter_body(
         );
         return;
     };
-    let mut chain = live.lock();
-    // The running chain may be a frame behind the edited list; only touch it when it matches.
-    let matches = chain
-        .config()
-        .get(index)
-        .is_some_and(|c| c.filter.same_instance(f));
-    let AudioFilter::Vst3 { name, state, .. } = f else {
-        return;
+    let id = egui::Id::new(salt);
+    // Include the plugin's identity so swapping the filter at this position
+    // can't show the previous plugin's parameter list.
+    let cache_key = match &*f {
+        AudioFilter::Vst3 { path, cid, .. } => id.with(("params", path.as_str(), cid.as_str())),
+        _ => return,
     };
-    let Some(p) = chain.vst3_mut(index).filter(|_| matches) else {
+    let cached: Option<ParamCache> = ui.data(|d| d.get_temp(cache_key));
+
+    // Snapshot under one short lock, then let it go before drawing anything.
+    // `params()` makes COM calls and strings for every parameter, so it only
+    // runs when the edit counter moved (or there's no cache yet).
+    let snap = {
+        let mut chain = live.lock();
+        if !chain
+            .config()
+            .get(index)
+            .is_some_and(|c| c.filter.same_instance(f))
+        {
+            None
+        } else {
+            chain.vst3_mut(index).map(|p| {
+                let edit_count = p.edit_count();
+                let (params, refreshed) = match cached {
+                    Some((count, params)) if count == edit_count => (params, false),
+                    _ => (p.params(), true),
+                };
+                LiveSnapshot {
+                    latency: p.latency_samples(),
+                    has_editor: p.has_editor(),
+                    edit_count,
+                    editor_error: p.editor_error(),
+                    params,
+                    refreshed,
+                }
+            })
+        }
+    };
+    let Some(snap) = snap else {
+        let name = match &*f {
+            AudioFilter::Vst3 { name, .. } => name.as_str(),
+            _ => return,
+        };
         ui.label(
             RichText::new(format!(
                 "{name} isn't running (it failed to load, or is starting)"
@@ -250,42 +300,54 @@ pub fn filter_body(
         );
         return;
     };
-    let id = egui::Id::new(salt);
+    if snap.refreshed {
+        ui.data_mut(|d| d.insert_temp(cache_key, (snap.edit_count, snap.params.clone())));
+    }
+
+    let name = match &*f {
+        AudioFilter::Vst3 { name, .. } => name.clone(),
+        _ => return,
+    };
+    let mut open_editor = false;
     ui.horizontal(|ui| {
-        let lat = p.latency_samples();
-        if lat > 0 {
+        if snap.latency > 0 {
             ui.label(
-                RichText::new(format!("latency {:.1} ms", lat as f32 / 48.0))
+                RichText::new(format!("latency {:.1} ms", snap.latency as f32 / 48.0))
                     .small()
                     .color(theme::muted()),
             );
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let can = p.has_editor();
+            let can = snap.has_editor;
             let r = ui.add_enabled(can, egui::Button::new("Open plugin editor"));
             let r = if can {
                 r
             } else {
                 r.on_disabled_hover_text("Plugin editors open on Windows")
             };
-            if r.clicked() {
-                if let Err(e) = p.open_editor(&format!("{name} · Ferrous Studio")) {
-                    log::warn!("VST3 editor: {e:#}");
-                }
-            }
+            open_editor = r.clicked();
         });
     });
-    let params = p.params();
+    if let Some(e) = &snap.editor_error {
+        ui.label(
+            RichText::new(format!("Editor: {e}"))
+                .small()
+                .color(theme::warn()),
+        );
+    }
     let search_id = id.with("q");
     let mut q: String = ui.data(|d| d.get_temp(search_id)).unwrap_or_default();
-    if params.len() > 12 {
+    if snap.params.len() > 12 {
         ui.add(
             egui::TextEdit::singleline(&mut q)
-                .hint_text(format!("Filter {} parameters", params.len())),
+                .hint_text(format!("Filter {} parameters", snap.params.len())),
         );
         ui.data_mut(|d| d.insert_temp(search_id, q.clone()));
     }
     let ql = q.to_lowercase();
+    // Parameter edits are collected here and applied under one short lock
+    // after the widgets are done.
+    let mut changes: Vec<(u32, f64)> = Vec::new();
     egui::ScrollArea::vertical()
         .id_salt(id.with("params"))
         .max_height(260.0)
@@ -294,7 +356,8 @@ pub fn filter_body(
                 .num_columns(3)
                 .spacing([8.0, 4.0])
                 .show(ui, |ui| {
-                    for prm in params
+                    for prm in snap
+                        .params
                         .iter()
                         .filter(|p| ql.is_empty() || p.title.to_lowercase().contains(&ql))
                     {
@@ -330,7 +393,7 @@ pub fn filter_body(
                             })
                             .inner;
                         if changed {
-                            p.set_param(prm.id, v);
+                            changes.push((prm.id, v));
                         }
                         ui.label(
                             RichText::new(
@@ -344,8 +407,37 @@ pub fn filter_body(
                     }
                 });
         });
-    // Save the plugin's state shortly after the last edit.
-    let count = p.edit_count();
+    if !changes.is_empty() {
+        let mut chain = live.lock();
+        if chain
+            .config()
+            .get(index)
+            .is_some_and(|c| c.filter.same_instance(f))
+        {
+            if let Some(p) = chain.vst3_mut(index) {
+                for (param, v) in changes {
+                    p.set_param(param, v);
+                }
+            }
+        }
+    }
+    if open_editor {
+        let mut chain = live.lock();
+        if chain
+            .config()
+            .get(index)
+            .is_some_and(|c| c.filter.same_instance(f))
+        {
+            if let Some(p) = chain.vst3_mut(index) {
+                // Non-blocking: the view is created on the plugin's own thread.
+                if let Err(e) = p.open_editor(&format!("{name} · Ferrous Studio")) {
+                    log::warn!("VST3 editor: {e:#}");
+                }
+            }
+        }
+    }
+    // Save the plugin's state shortly after the last edit (short lock).
+    let count = snap.edit_count;
     let key = id.with("saved");
     let (saved, since): (u64, f64) = ui.data(|d| d.get_temp(key)).unwrap_or((0, 0.0));
     let now = ui.input(|i| i.time);
@@ -354,14 +446,30 @@ pub fn filter_body(
             ui.data_mut(|d| d.insert_temp(key, (saved, now)));
             ui.ctx().request_repaint_after(Duration::from_millis(350));
         } else if now - since > 0.3 {
-            *state = p.save_state();
-            ui.data_mut(|d| d.insert_temp(key, (count, 0.0)));
+            let saved_state = {
+                let mut chain = live.lock();
+                if chain
+                    .config()
+                    .get(index)
+                    .is_some_and(|c| c.filter.same_instance(f))
+                {
+                    chain.vst3_mut(index).map(|p| p.save_state())
+                } else {
+                    None
+                }
+            };
+            if let Some(saved_state) = saved_state {
+                if let AudioFilter::Vst3 { state, .. } = f {
+                    *state = saved_state;
+                }
+                ui.data_mut(|d| d.insert_temp(key, (count, 0.0)));
+            }
         } else {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         }
     }
     // The editor window can change parameters while this panel is idle.
-    if p.has_editor() {
+    if snap.has_editor {
         ui.ctx().request_repaint_after(Duration::from_millis(500));
     }
 }

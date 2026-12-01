@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use ferrous_core::VideoFrame;
 
@@ -21,6 +21,7 @@ struct Params {
     opacity: vec4<f32>,  // x = opacity, y = cos, z = sin, w = 1 if rotated (soft edges)
     canvas: vec4<f32>,   // canvas width, height
     mode: vec4<f32>,     // x = scale filter, y = blend mode (see ScaleFilter / BlendMode)
+    src: vec4<f32>,      // source texture width, height
 };
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var tex: texture_2d<f32>;
@@ -56,7 +57,7 @@ fn vs(@builtin(vertex_index) i: u32) -> VsOut {
 // lines vanish or shimmer), so shrunk layers average an n x n grid of taps over the pixel's footprint
 // (premultiplied, so transparent edges don't bleed). 1:1 and upscaled layers keep the single tap.
 fn shrink_sample(uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
-    let dims = vec2<f32>(textureDimensions(tex));
+    let dims = p.src.xy;
     let r = max(length(dx * dims), length(dy * dims));
     if (r <= 1.25) {
         return textureSampleLevel(tex, samp, uv, 0.0);
@@ -79,7 +80,7 @@ fn shrink_sample(uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
 }
 
 fn texel(ip: vec2<i32>) -> vec4<f32> {
-    let d = vec2<i32>(textureDimensions(tex));
+    let d = vec2<i32>(p.src.xy);
     return textureLoad(tex, clamp(ip, vec2<i32>(0, 0), d - vec2<i32>(1, 1)), 0);
 }
 
@@ -109,7 +110,7 @@ fn lanczos_w(x: f32) -> f32 {
 
 // Bicubic (4 x 4 taps) or Lanczos-3 (6 x 6), premultiplied so transparent edges don't bleed.
 fn kernel_sample(uv: vec2<f32>, lanczos: bool) -> vec4<f32> {
-    let d = vec2<f32>(textureDimensions(tex));
+    let d = p.src.xy;
     let pos = uv * d - 0.5;
     let base = floor(pos);
     let f = pos - base;
@@ -141,7 +142,7 @@ fn fs(i: VsOut) -> @location(0) vec4<f32> {
     var c: vec4<f32>;
     switch u32(p.mode.x + 0.5) {
         case 1u: {
-            c = texel(vec2<i32>(floor(i.uv * vec2<f32>(textureDimensions(tex)))));
+            c = texel(vec2<i32>(floor(i.uv * p.src.xy)));
         }
         case 2u: {
             c = textureSampleLevel(tex, samp, i.uv, 0.0);
@@ -182,6 +183,8 @@ struct Params {
     opacity: [f32; 4],
     canvas: [f32; 4],
     mode: [f32; 4],
+    /// Source texture size, so the shader does not have to ask the texture every tap.
+    src: [f32; 4],
 }
 
 /// The layer pipeline for one blend mode. The canvas alpha is never touched (it stays opaque, like
@@ -261,8 +264,42 @@ fn probe_nvenc(device: &wgpu::Device) {
 /// An encoder plus wgpu views of its shared canvas slots.
 #[cfg(windows)]
 struct AttachedEncoder {
+    /// The Ferrous Link it belongs to; `None` for an output (recording, stream, replay, camera),
+    /// which a Link change never removes.
+    tag: Option<u64>,
     enc: ferrous_nvenc::encoder::GpuEncoder,
     slots: Vec<wgpu::Texture>,
+}
+
+// SAFETY: an encoder is owned by one thread at a time: the render thread while it is attached, then
+// (after removal) a drop worker. Its D3D12 resources and fences are free-threaded COM objects, and
+// `GpuEncoder::drop` joins its own encoder thread, so moving the render-thread half is safe.
+#[cfg(windows)]
+unsafe impl Send for AttachedEncoder {}
+
+/// Whether a `retain_encoders` pass keeps an encoder: outputs (no tag) always; a Link's encoder only
+/// while its Link is still configured.
+fn encoder_kept(tag: Option<u64>, keep: &impl Fn(u64) -> bool) -> bool {
+    match tag {
+        None => true,
+        Some(t) => keep(t),
+    }
+}
+
+/// Drops removed encoders on a worker while their NVENC session, worker thread and slot textures
+/// are released, so the render thread never waits for a flush. If no thread can be spawned they are
+/// dropped here instead.
+#[cfg(windows)]
+fn drop_encoders_off_thread(removed: Vec<AttachedEncoder>) {
+    if removed.is_empty() {
+        return;
+    }
+    if let Err(e) = std::thread::Builder::new()
+        .name("encoder-drop".into())
+        .spawn(move || drop(removed))
+    {
+        log::warn!("couldn't spawn the encoder drop worker ({e}); dropping on the render thread");
+    }
 }
 
 impl GpuCompositor {
@@ -329,6 +366,17 @@ impl GpuCompositor {
         config: ferrous_nvenc::Config,
         sink: ferrous_nvenc::Sink,
     ) -> anyhow::Result<std::sync::Arc<ferrous_nvenc::Stats>> {
+        self.add_encoder_tagged(None, config, sink)
+    }
+
+    /// [`GpuCompositor::add_encoder`] for a Ferrous Link: `tag` identifies it, so the encoder can be
+    /// dropped when the Link goes (see [`GpuCompositor::retain_encoders`]); outputs pass `None`.
+    pub fn add_encoder_tagged(
+        &mut self,
+        tag: Option<u64>,
+        config: ferrous_nvenc::Config,
+        sink: ferrous_nvenc::Sink,
+    ) -> anyhow::Result<std::sync::Arc<ferrous_nvenc::Stats>> {
         #[cfg(windows)]
         {
             anyhow::ensure!(self.shared_ok, "the compositor isn't on Direct3D 12");
@@ -384,12 +432,12 @@ impl GpuCompositor {
                 })
                 .collect();
             let stats = enc.stats.clone();
-            self.encoders.push(AttachedEncoder { enc, slots });
+            self.encoders.push(AttachedEncoder { tag, enc, slots });
             Ok(stats)
         }
         #[cfg(not(windows))]
         {
-            let _ = (config, sink);
+            let _ = (tag, config, sink);
             anyhow::bail!("in-process hardware encoding is only available on Windows")
         }
     }
@@ -419,30 +467,73 @@ impl GpuCompositor {
                     );
                 }
             }
-            self.encoders.retain(|a| {
-                let alive = a.enc.is_alive();
-                if !alive {
-                    log::info!(
-                        "GPU encoder stopped ({} frames, {} repeated, {} skipped)",
-                        a.enc
-                            .stats
-                            .frames
-                            .load(std::sync::atomic::Ordering::Relaxed),
-                        a.enc
-                            .stats
-                            .repeats
-                            .load(std::sync::atomic::Ordering::Relaxed),
-                        a.enc
-                            .stats
-                            .skipped
-                            .load(std::sync::atomic::Ordering::Relaxed)
-                    );
-                }
-                alive
-            });
+            self.prune_dead_encoders();
         }
         #[cfg(not(windows))]
         let _ = pts;
+    }
+
+    /// Drops encoders whose output or Link has ended, without ticking them. Called every frame (even
+    /// when nothing is being encoded) so an encoder that stopped while idle can't linger with its
+    /// NVENC session open.
+    pub fn encoders_prune(&mut self) {
+        #[cfg(windows)]
+        self.prune_dead_encoders();
+    }
+
+    #[cfg(windows)]
+    fn prune_dead_encoders(&mut self) {
+        if self.encoders.iter().all(|a| a.enc.is_alive()) {
+            return;
+        }
+        let mut removed = Vec::new();
+        let mut kept = Vec::with_capacity(self.encoders.len());
+        for a in self.encoders.drain(..) {
+            if a.enc.is_alive() {
+                kept.push(a);
+            } else {
+                use std::sync::atomic::Ordering::Relaxed;
+                log::info!(
+                    "GPU encoder stopped ({} frames, {} repeated, {} skipped)",
+                    a.enc.stats.frames.load(Relaxed),
+                    a.enc.stats.repeats.load(Relaxed),
+                    a.enc.stats.skipped.load(Relaxed)
+                );
+                removed.push(a);
+            }
+        }
+        self.encoders = kept;
+        drop_encoders_off_thread(removed);
+    }
+
+    /// Drops encoders whose Link is gone (or was replaced), leaving output encoders (`tag` `None`)
+    /// alone. Call it after taking the Link list and releasing its lock: the encoders are handed to a
+    /// drop worker, so the render (or UI) thread doesn't wait for NVENC to tear down.
+    pub fn retain_encoders(&mut self, keep: impl Fn(u64) -> bool) -> usize {
+        #[cfg(windows)]
+        {
+            if self.encoders.iter().all(|a| encoder_kept(a.tag, &keep)) {
+                return 0;
+            }
+            let mut removed = Vec::new();
+            let mut kept = Vec::with_capacity(self.encoders.len());
+            for a in self.encoders.drain(..) {
+                if encoder_kept(a.tag, &keep) {
+                    kept.push(a);
+                } else {
+                    removed.push(a);
+                }
+            }
+            self.encoders = kept;
+            let n = removed.len();
+            drop_encoders_off_thread(removed);
+            n
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = keep;
+            0
+        }
     }
 
     pub fn encoder_count(&self) -> usize {
@@ -494,6 +585,43 @@ impl GpuCompositor {
             fed.push((k, p, pts));
         }
         fed
+    }
+}
+
+impl crate::Renderer {
+    /// [`GpuCompositor::add_encoder_tagged`] for the renderer: a Ferrous Link's in-process encoder
+    /// carries its tag, so it can be dropped when the Link goes.
+    pub fn add_gpu_encoder_tagged(
+        &mut self,
+        tag: Option<u64>,
+        config: ferrous_nvenc::Config,
+        sink: ferrous_nvenc::Sink,
+    ) -> anyhow::Result<std::sync::Arc<ferrous_nvenc::Stats>> {
+        let r = match &mut self.backend {
+            crate::Backend::Gpu(g) => g.add_encoder_tagged(tag, config, sink),
+            crate::Backend::Cpu(_) => anyhow::bail!("the CPU compositor can't feed a GPU encoder"),
+        };
+        // A memoised (static) scene would never be drawn again, so the new encoder would never get
+        // its first picture and FFmpeg would wait for video forever: draw the next frame for real.
+        self.memo.entries.clear();
+        r
+    }
+
+    /// Drops encoders that have stopped, even on frames where nothing is being encoded (see
+    /// [`GpuCompositor::encoders_prune`]).
+    pub fn encoders_prune(&mut self) {
+        if let crate::Backend::Gpu(g) = &mut self.backend {
+            g.encoders_prune();
+        }
+    }
+
+    /// Drops the encoders of Links that are gone or were replaced; output encoders are kept (see
+    /// [`GpuCompositor::retain_encoders`]).
+    pub fn retain_encoders(&mut self, keep: impl Fn(u64) -> bool) -> usize {
+        match &mut self.backend {
+            crate::Backend::Gpu(g) => g.retain_encoders(keep),
+            crate::Backend::Cpu(_) => 0,
+        }
     }
 }
 
@@ -716,7 +844,17 @@ impl YuvPass {
 /// Source textures no longer on screen, kept for reuse: a live source
 /// brings a new frame every tick, and uploading into an existing texture
 /// is much cheaper than creating (and destroying) one per frame.
-const SPARE_TEXTURES: usize = 8;
+const SPARE_TEXTURES: usize = 4;
+
+/// Full-screen passes below overwrite every pixel of their target, so they load it instead of
+/// clearing it first. The composite pass keeps its clear (it starts the canvas from black).
+const OVERWRITE: wgpu::LoadOp<wgpu::Color> = wgpu::LoadOp::Load;
+
+/// `FERROUS_GPU_STATS` is read once for the process, not once per composition.
+fn gpu_stats() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("FERROUS_GPU_STATS").is_some())
+}
 
 /// NV12 conversion passes timed per frame (the rest still run, just unmeasured).
 const YUV_TIMED: u32 = 4;
@@ -1276,7 +1414,7 @@ impl GpuCompositor {
         }
     }
 
-    fn texture_for(&mut self, frame: &VideoFrame) -> usize {
+    fn texture_for(&mut self, frame: &VideoFrame, hold: bool) -> usize {
         if let Some(shared) = frame.gpu.as_ref() {
             if !self.accepts_shared(frame) && !self.shared.contains_key(&shared.id) {
                 // Can't happen when the engine asked first; draw nothing rather than fail.
@@ -1319,7 +1457,9 @@ impl GpuCompositor {
             if let Some(f) = shared.fence {
                 self.wait_for_capture(f);
             }
-            self.held[0].push(shared.clone());
+            if hold {
+                self.held[0].push(shared.clone());
+            }
             return SHARED_KEY + shared.id as usize;
         }
         if let Some(nv12) = frame.src_nv12.as_ref() {
@@ -1524,7 +1664,8 @@ impl GpuCompositor {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        // The quad covers the whole target, so there is nothing to clear first.
+                        load: OVERWRITE,
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -1573,9 +1714,26 @@ impl GpuCompositor {
     /// `nv12`, the frame also carries the GPU-converted NV12 picture.
     pub fn compose_into(&mut self, layers: &[Layer<'_>], buf: Vec<u8>, nv12: bool) -> VideoFrame {
         self.discard_pending();
-        let groups = self.prepare(layers);
+        let groups = self.prepare(layers, true);
         self.record(&groups, 0, nv12);
         self.collect(0, buf)
+    }
+
+    /// A composition that must not disturb a program frame the pipelined path has in flight (a
+    /// multiview thumb, a source projector, a studio preview, a Link's scene): it records into the
+    /// read-back slot the program frame isn't waiting in, never drains that frame, and leaves
+    /// `pending`/`in_flight` alone. Its own result is waited for as usual, so shared capture textures
+    /// don't need to be held past the call.
+    pub fn compose_auxiliary(
+        &mut self,
+        layers: &[Layer<'_>],
+        buf: Vec<u8>,
+        nv12: bool,
+    ) -> VideoFrame {
+        let slot = self.pending.map_or(0, |p| 1 - p);
+        let groups = self.prepare(layers, false);
+        self.record(&groups, slot, nv12);
+        self.collect(slot, buf)
     }
 
     /// Pipelined: submits this frame and returns the one submitted last
@@ -1589,7 +1747,7 @@ impl GpuCompositor {
         buf: Vec<u8>,
         nv12: bool,
     ) -> (VideoFrame, bool) {
-        let groups = self.prepare(layers);
+        let groups = self.prepare(layers, true);
         match self.pending.take() {
             Some(prev) => {
                 let cur = 1 - prev;
@@ -1616,12 +1774,20 @@ impl GpuCompositor {
         }
     }
 
-    /// Uploads sources and builds one bind group per drawn layer.
-    fn prepare(&mut self, layers: &[Layer<'_>]) -> Vec<(wgpu::BindGroup, usize)> {
+    /// Uploads sources and builds one bind group per drawn layer. `hold_frames` keeps the shared
+    /// capture textures of this composition alive for another frame (the program picture is read
+    /// back a frame late); an auxiliary composition waits for its own result, so it needs no hold.
+    fn prepare(
+        &mut self,
+        layers: &[Layer<'_>],
+        hold_frames: bool,
+    ) -> Vec<(wgpu::BindGroup, usize)> {
         self.frames += 1;
         self.yuv_timed_now = 0;
-        self.held.swap(0, 1);
-        self.held[0].clear();
+        if hold_frames {
+            self.held.swap(0, 1);
+            self.held[0].clear();
+        }
         let frames = self.frames;
         self.shared.retain(|_, t| frames - t.last_used < 240);
         #[cfg(windows)]
@@ -1658,7 +1824,7 @@ impl GpuCompositor {
                     (Some(nv12), Some(r)) if l.frame.gpu.is_none() => {
                         self.texture_for_nv12(l.frame, nv12, Some(*r))
                     }
-                    _ => self.texture_for(l.frame),
+                    _ => self.texture_for(l.frame, hold_frames),
                 })
             })
             .collect();
@@ -1782,6 +1948,7 @@ impl GpuCompositor {
                 ],
                 canvas: [cw, ch, 0.0, 0.0],
                 mode: [t.scale_filter as u8 as f32, t.blend as u8 as f32, 0.0, 0.0],
+                src: [tw, th, 0.0, 0.0],
             };
             staged.resize((bind_groups.len() + 1) * stride, 0);
             let at = bind_groups.len() * stride;
@@ -1831,7 +1998,7 @@ impl GpuCompositor {
         self.layer_binds.retain(|_, (_, used)| *used == frames);
 
         // Opt-in diagnostics for tracking GPU-resident resources across a long session.
-        if std::env::var_os("FERROUS_GPU_STATS").is_some() && frames.is_multiple_of(300) {
+        if gpu_stats() && frames.is_multiple_of(300) {
             #[cfg(windows)]
             log::info!(
                 "GPU stats: {frames} frames, cache {}, shared {}, fences {}, binds {}, spare {}/{}, encoders {}, preview gen {}",
@@ -2503,7 +2670,8 @@ impl PreviewPass {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        // The quad covers the whole target, so there is nothing to clear first.
+                        load: OVERWRITE,
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -2731,7 +2899,8 @@ impl Nv12Pass {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        // The quad covers the whole target, so there is nothing to clear first.
+                        load: OVERWRITE,
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -2809,6 +2978,22 @@ mod tests {
         }
     }
 
+    /// Tag-based retention: an output encoder (no tag) is never removed by a Link change; a Link's
+    /// encoder is kept only while its Link's tag is still configured.
+    #[test]
+    fn tagged_encoders_are_retained_only_while_their_link_exists() {
+        let keep = |t: u64| t == 7;
+        assert!(encoder_kept(None, &keep), "outputs have no tag");
+        assert!(encoder_kept(Some(7), &keep), "the Link still exists");
+        assert!(
+            !encoder_kept(Some(8), &keep),
+            "a removed Link's encoder goes"
+        );
+        let none = |_: u64| false;
+        assert!(encoder_kept(None, &none), "no Link list keeps outputs");
+        assert!(!encoder_kept(Some(1), &none));
+    }
+
     #[test]
     fn nv12_matches_a_reference_conversion() {
         let Some(mut g) = gpu(64, 48) else { return };
@@ -2879,6 +3064,32 @@ mod tests {
         // Leaving the pipeline gives a synchronous, current result again.
         let f3 = g.compose_into(&[layer(&frames[0])], Vec::new(), false);
         assert_eq!(&f3.data[..4], &frames[0].data[..4]);
+    }
+
+    /// A multiview/projector composition must not throw away the program frame in flight: it uses the
+    /// other slot, so the program's next call still returns last frame's picture (no re-prime).
+    #[test]
+    fn an_auxiliary_compose_leaves_the_pipelined_frame_alone() {
+        let Some(mut g) = gpu(64, 48) else { return };
+        let frames = scene();
+        let (f0, current) = g.compose_pipelined(&[layer(&frames[0])], Vec::new(), false);
+        assert!(current);
+        assert_eq!(&f0.data[..4], &frames[0].data[..4]);
+        // An auxiliary picture in between (a different scene) comes back current...
+        let aux_frame = VideoFrame::solid(64, 48, [7, 8, 9, 255]);
+        let aux = g.compose_auxiliary(&[layer(&aux_frame)], Vec::new(), false);
+        assert_eq!(&aux.data[..4], &[7, 8, 9, 255]);
+        // ...and the program picture is still the one submitted before it, one call late.
+        let (f1, current) = g.compose_pipelined(&[layer(&frames[0])], Vec::new(), false);
+        assert!(!current, "the program pipeline was not re-primed");
+        assert_eq!(
+            &f1.data[..4],
+            &frames[0].data[..4],
+            "the program frame in flight survived the auxiliary compose"
+        );
+        // And the program keeps its one-call-late order for the next picture too.
+        let (f2, _) = g.compose_pipelined(&[layer(&frames[0])], Vec::new(), false);
+        assert_eq!(&f2.data[..4], &frames[0].data[..4]);
     }
 
     #[test]
@@ -3161,6 +3372,44 @@ mod tests {
                 "bottom rows come only from the unfiltered layer"
             );
         }
+    }
+
+    /// A filter pass whose views did not change reuses last frame's bind group; the parameters are
+    /// supplied through the dynamic offset, so the output stays the same.
+    #[test]
+    fn filter_bind_groups_are_reused_across_frames() {
+        let Some(mut g) = gpu(96, 64) else { return };
+        let f = varied(96, 64);
+        let plan = [GpuFilter::Scroll { dx: 5.0, dy: 0.0 }];
+        let draw = |g: &mut GpuCompositor| {
+            g.compose_into(
+                &[Layer {
+                    frame: &f,
+                    transform: Transform::default(),
+                    filters: &plan,
+                }],
+                Vec::new(),
+                false,
+            )
+        };
+        let first = draw(&mut g);
+        let first_binds = g.fx.as_ref().unwrap().bind_cache_len();
+        let second = draw(&mut g);
+        let second_binds = g.fx.as_ref().unwrap().bind_cache_len();
+        assert_eq!(
+            first.data, second.data,
+            "the cached bind group changed the frame"
+        );
+        assert_eq!(
+            first_binds, second_binds,
+            "a new bind group was made for an unchanged filter pass"
+        );
+    }
+
+    /// Passes that draw a full-screen quad over their whole target must not pay for a clear.
+    #[test]
+    fn overwrite_passes_load_instead_of_clearing() {
+        assert!(matches!(OVERWRITE, wgpu::LoadOp::Load));
     }
 
     /// Each blend mode and scale filter draws the same picture on the GPU as on the CPU.

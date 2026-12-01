@@ -40,6 +40,10 @@ pub struct SenderStats {
     pub frames_sent: AtomicU64,
     /// Frames a receiver couldn't take in time (per receiver, summed).
     pub frames_dropped: AtomicU64,
+    /// Hardware-stream chunks dropped from a receiver's queue (it was behind).
+    pub stream_dropped: AtomicU64,
+    /// Audio chunks dropped from a receiver's queue (it was behind).
+    pub audio_dropped: AtomicU64,
     /// Frames skipped because the encoder was still busy.
     pub frames_skipped: AtomicU64,
     pub bytes_sent: AtomicU64,
@@ -55,13 +59,22 @@ pub struct SenderStats {
 /// Video goes through a one-frame slot: a new frame replaces one that hasn't
 /// been sent yet, so a receiver that falls behind gets the newest picture
 /// instead of a growing backlog (that backlog was what made latency climb to
-/// hundreds of milliseconds). Everything else (audio, pongs, the hardware
-/// codec's byte stream) is queued in order, bounded by bytes.
+/// hundreds of milliseconds). Audio and the hardware codec's byte stream are
+/// kept per class, each with its own byte budget and drop-oldest semantics, so
+/// a stalled stream can never push out audio (or the other way round). The
+/// control queue (pongs) is small and timely.
 struct Client {
-    tx: Sender<Arc<Vec<u8>>>,
+    /// Pongs: small, rare, never dropped. Kept here so the writer's channel stays open for the
+    /// client's lifetime (dropping it ends the writer).
+    _ctrl: Sender<Arc<Vec<u8>>>,
+    stream_q: Arc<Mutex<ClassQueue>>,
+    audio_q: Arc<Mutex<ClassQueue>>,
+    /// Bytes waiting in `stream_q` and `audio_q` together.
     queued: Arc<AtomicU64>,
     video: Arc<Mutex<std::collections::VecDeque<Arc<Vec<u8>>>>>,
     wake: Sender<()>,
+    /// When the writer last put a message on the wire, µs on [`clock_us`].
+    progress: Arc<AtomicU64>,
     /// Lossless: this receiver missed a delta and needs a keyframe first.
     needs_key: bool,
     /// Hardware stream: hasn't been given a keyframe yet, so gets nothing
@@ -70,9 +83,61 @@ struct Client {
     stream: TcpStream,
 }
 
-/// Byte budget for a receiver's ordered queue (hardware stream, audio). A
-/// receiver this far behind has stalled; it is reconnected.
+/// A receiver's messages of one class, oldest first, bounded by bytes.
+#[derive(Default)]
+struct ClassQueue {
+    q: std::collections::VecDeque<Arc<Vec<u8>>>,
+    bytes: u64,
+}
+
+impl ClassQueue {
+    /// Queues `body`, dropping the oldest chunks to stay within `budget` (a live stream is better
+    /// served by its newest chunks). Returns how many chunks and bytes were dropped.
+    fn push(&mut self, body: Arc<Vec<u8>>, budget: u64) -> (u64, u64) {
+        let mut dropped = (0u64, 0u64);
+        while !self.q.is_empty() && self.bytes + body.len() as u64 > budget {
+            let Some(old) = self.q.pop_front() else {
+                break;
+            };
+            let n = old.len() as u64;
+            self.bytes = self.bytes.saturating_sub(n);
+            dropped = (dropped.0 + 1, dropped.1 + n);
+        }
+        self.bytes += body.len() as u64;
+        self.q.push_back(body);
+        dropped
+    }
+
+    fn pop(&mut self) -> Option<Arc<Vec<u8>>> {
+        let body = self.q.pop_front()?;
+        self.bytes = self.bytes.saturating_sub(body.len() as u64);
+        Some(body)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.q.is_empty()
+    }
+}
+
+/// Hard cap on everything queued for one receiver: past this it has stalled
+/// completely and is disconnected.
 const QUEUE_BUDGET: u64 = 48 * 1024 * 1024;
+
+/// Byte budgets per ordered class: a few seconds of the hardware stream (a
+/// 20 Mbit/s stream is 2.5 MB/s) and a couple of seconds of audio (48 kHz
+/// stereo PCM is 192 KB/s). Older chunks are dropped first.
+const STREAM_BUDGET: u64 = 3 * 1024 * 1024;
+const AUDIO_BUDGET: u64 = 384 * 1024;
+
+/// A receiver that hasn't put a queued chunk on the wire for this long is gone
+/// (or far too slow): close it instead of holding minutes of stale video.
+const STALL_TIMEOUT_US: u64 = 1_000_000;
+
+/// Monotonic microseconds, shared by the queues and their writers.
+fn clock_us() -> u64 {
+    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_micros() as u64
+}
 
 /// Video frames that may wait for one receiver (about 50 ms at 60 fps).
 /// A momentary network hiccup is absorbed without losing a frame; a
@@ -146,24 +211,31 @@ fn codec_kind(c: &LinkCodec) -> CodecKind {
     }
 }
 
-/// Queues `body` for every receiver, in order, without blocking. Only a
-/// receiver that has stalled completely (over [`QUEUE_BUDGET`]) is dropped.
-fn broadcast(clients: &Clients, stats: &SenderStats, body: Vec<u8>) {
+/// Whether a receiver has stopped taking queued chunks (and should be dropped).
+fn stalled(c: &Client, queued: u64) -> bool {
+    queued > QUEUE_BUDGET
+        || (queued > 0
+            && clock_us().saturating_sub(c.progress.load(Ordering::Relaxed)) > STALL_TIMEOUT_US)
+}
+
+/// Queues one audio message for every receiver. Audio past its budget drops the oldest chunks; a
+/// receiver that has been stuck for a second is disconnected.
+fn broadcast_audio(clients: &Clients, stats: &SenderStats, body: Vec<u8>) {
     let body = Arc::new(body);
     let len = body.len() as u64;
     let mut cs = clients.lock();
     cs.retain(|c| {
-        if c.queued.load(Ordering::Relaxed) > QUEUE_BUDGET {
+        if stalled(c, c.queued.load(Ordering::Relaxed)) {
             log::warn!("Ferrous Link: a receiver stopped reading; disconnecting it");
             let _ = c.stream.shutdown(Shutdown::Both);
             return false;
         }
+        let (chunks, bytes) = c.audio_q.lock().push(body.clone(), AUDIO_BUDGET);
+        stats.audio_dropped.fetch_add(chunks, Ordering::Relaxed);
+        c.queued.fetch_sub(bytes, Ordering::Relaxed);
         c.queued.fetch_add(len, Ordering::Relaxed);
-        if c.tx.send(body.clone()).is_err() {
-            return false;
-        }
         stats.bytes_sent.fetch_add(len, Ordering::Relaxed);
-        true
+        !matches!(c.wake.try_send(()), Err(TrySendError::Disconnected(_)))
     });
     stats.clients.store(cs.len() as u32, Ordering::Relaxed);
 }
@@ -175,7 +247,7 @@ fn broadcast_stream(clients: &Clients, stats: &SenderStats, all: Vec<u8>, join: 
     let join = join.map(|j| Arc::new(protocol::frame(kind::STREAM, &j)));
     let mut cs = clients.lock();
     cs.retain_mut(|c| {
-        if c.queued.load(Ordering::Relaxed) > QUEUE_BUDGET {
+        if stalled(c, c.queued.load(Ordering::Relaxed)) {
             log::warn!("Ferrous Link: a receiver stopped reading; disconnecting it");
             let _ = c.stream.shutdown(Shutdown::Both);
             return false;
@@ -191,13 +263,32 @@ fn broadcast_stream(clients: &Clients, stats: &SenderStats, all: Vec<u8>, join: 
         } else {
             all.clone()
         };
-        c.queued.fetch_add(body.len() as u64, Ordering::Relaxed);
-        stats
-            .bytes_sent
-            .fetch_add(body.len() as u64, Ordering::Relaxed);
-        c.tx.send(body).is_ok()
+        let len = body.len() as u64;
+        let (chunks, bytes) = c.stream_q.lock().push(body.clone(), STREAM_BUDGET);
+        stats.stream_dropped.fetch_add(chunks, Ordering::Relaxed);
+        c.queued.fetch_sub(bytes, Ordering::Relaxed);
+        c.queued.fetch_add(len, Ordering::Relaxed);
+        stats.bytes_sent.fetch_add(len, Ordering::Relaxed);
+        !matches!(c.wake.try_send(()), Err(TrySendError::Disconnected(_)))
     });
     stats.clients.store(cs.len() as u32, Ordering::Relaxed);
+}
+
+/// The next message a writer should put on the wire: stream first, then audio, then the newest
+/// waiting video frame.
+fn next_ordered(
+    stream_q: &Mutex<ClassQueue>,
+    audio_q: &Mutex<ClassQueue>,
+    video: &Mutex<std::collections::VecDeque<Arc<Vec<u8>>>>,
+    queued: &AtomicU64,
+) -> Option<Arc<Vec<u8>>> {
+    for q in [stream_q, audio_q] {
+        if let Some(body) = q.lock().pop() {
+            queued.fetch_sub(body.len() as u64, Ordering::Relaxed);
+            return Some(body);
+        }
+    }
+    video.lock().pop_front()
 }
 
 /// Queues a video frame for every receiver (see [`VIDEO_QUEUE`]).
@@ -240,6 +331,22 @@ fn broadcast_video(clients: &Clients, stats: &SenderStats, body: Vec<u8>, kind: 
     });
     stats.clients.store(cs.len() as u32, Ordering::Relaxed);
     want_key
+}
+
+/// Sends every frame that is now contiguous in `pending`, starting at `next`.
+fn send_ready(
+    pending: &mut std::collections::BTreeMap<u64, (Vec<u8>, Video)>,
+    next: &mut u64,
+    clients: &Clients,
+    stats: &SenderStats,
+) {
+    while let Some((body, kind)) = pending.remove(next) {
+        *next += 1;
+        if !body.is_empty() {
+            broadcast_video(clients, stats, body, kind);
+            stats.frames_sent.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Ports senders have just released (see [`LinkSender::start`]).
@@ -434,7 +541,7 @@ impl LinkSender {
                 // short burst to queue instead of frames being skipped while every worker is busy.
                 let workers = thread::available_parallelism()
                     .map_or(4, |n| n.get().saturating_sub(1))
-                    .clamp(2, 16);
+                    .clamp(2, 8);
                 let (job_tx, job_rx) =
                     crossbeam_channel::bounded::<(u64, u64, VideoFrame, u8)>(workers * 2);
                 let (done_tx, done_rx) = crossbeam_channel::unbounded::<(u64, Vec<u8>, Video)>();
@@ -455,14 +562,15 @@ impl LinkSender {
                                     static ONCE: std::sync::Once = std::sync::Once::new();
                                     ONCE.call_once(|| log::info!("Ferrous Link: JPEG straight from the GPU's YCbCr (no BGRA read-back)"));
                                     wstats.frames_from_gpu_yuv.fetch_add(1, Ordering::Relaxed);
-                                    enc.encode_jfif_nv12(w, h, yuv, q, ts)
+                                    enc.encode_jfif_nv12_link(w, h, yuv, q, ts)
                                 }
                                 _ if f.data.is_empty() => Err(anyhow::anyhow!("frame has no pixels")),
-                                _ => enc.encode(&codec::scale(&f, w, h), q, ts),
+                                _ => enc.encode_link(&codec::scale(&f, w, h), q, ts),
                             };
                             match r {
-                                Ok(payload) => {
-                                    let _ = done_tx.send((seq, protocol::frame(kind::VIDEO, &payload), Video::Independent));
+                                // Already a complete message (kind byte included): no copy here.
+                                Ok(body) => {
+                                    let _ = done_tx.send((seq, body, Video::Independent));
                                 }
                                 // Keep the sequence intact: an empty entry is skipped.
                                 Err(e) => {
@@ -475,17 +583,48 @@ impl LinkSender {
                 }
                 {
                     let (clients, stats) = (clients.clone(), stats.clone());
+                    let fps = cfg.fps.max(1);
                     threads.push(thread::Builder::new().name("link-order".into()).spawn(
                         move || {
+                            // A slow worker must not hold newer pictures behind its one frame: wait
+                            // at most a frame period for a missing sequence number, then skip it.
+                            let period = Duration::from_micros(1_000_000 / u64::from(fps));
+                            let max_pending = (workers * 2).max(4);
                             let mut pending = std::collections::BTreeMap::new();
                             let mut next = 0u64;
-                            for (seq, body, kind) in done_rx {
-                                pending.insert(seq, (body, kind));
-                                while let Some((body, kind)) = pending.remove(&next) {
-                                    next += 1;
-                                    if !body.is_empty() {
-                                        broadcast_video(&clients, &stats, body, kind);
-                                        stats.frames_sent.fetch_add(1, Ordering::Relaxed);
+                            let mut missing_since: Option<Instant> = None;
+                            loop {
+                                match done_rx.recv_timeout(period) {
+                                    Ok((seq, body, kind)) => {
+                                        // Already skipped as missing: the slow worker's late
+                                        // result is of no use now.
+                                        if seq < next {
+                                            continue;
+                                        }
+                                        pending.insert(seq, (body, kind));
+                                    }
+                                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                                        if pending.is_empty() {
+                                            continue;
+                                        }
+                                    }
+                                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                                }
+                                send_ready(&mut pending, &mut next, &clients, &stats);
+                                if pending.is_empty() {
+                                    missing_since = None;
+                                    continue;
+                                }
+                                let gap = *missing_since.get_or_insert_with(Instant::now);
+                                if gap.elapsed() >= period || pending.len() > max_pending {
+                                    if let Some(&first) = pending.keys().next() {
+                                        stats.frames_dropped.fetch_add(
+                                            first.saturating_sub(next),
+                                            Ordering::Relaxed,
+                                        );
+                                        next = first;
+                                        missing_since = None;
+                                        send_ready(&mut pending, &mut next, &clients, &stats);
                                     }
                                 }
                             }
@@ -851,7 +990,7 @@ impl LinkSender {
         for s in samples {
             payload.extend_from_slice(&((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
         }
-        broadcast(
+        broadcast_audio(
             &self.clients,
             &self.stats,
             protocol::frame(kind::AUDIO, &payload),
@@ -928,6 +1067,10 @@ fn handshake(
     Ok((stream, rx, tx))
 }
 
+/// Receivers allowed to watch one Link. Each one costs memory and a share of the bandwidth, and
+/// the encoder is shared, so a handful is plenty.
+const MAX_CLIENTS: usize = 8;
+
 fn add_client(
     clients: &Clients,
     stream: TcpStream,
@@ -935,11 +1078,19 @@ fn add_client(
     mut tx_cipher: Cipher,
     stats: Arc<SenderStats>,
 ) {
+    if clients.lock().len() >= MAX_CLIENTS {
+        log::warn!("Ferrous Link: already {MAX_CLIENTS} receivers; refusing another");
+        let _ = stream.shutdown(Shutdown::Both);
+        return;
+    }
     protocol::tune_socket(&stream);
-    let (tx, rx) = crossbeam_channel::unbounded::<Arc<Vec<u8>>>();
+    let (ctrl, ctrl_rx) = crossbeam_channel::unbounded::<Arc<Vec<u8>>>();
     let (wake, woken) = crossbeam_channel::bounded::<()>(1);
     let queued = Arc::new(AtomicU64::new(0));
     let video: Arc<Mutex<std::collections::VecDeque<Arc<Vec<u8>>>>> = Arc::default();
+    let stream_q = Arc::new(Mutex::new(ClassQueue::default()));
+    let audio_q = Arc::new(Mutex::new(ClassQueue::default()));
+    let progress = Arc::new(AtomicU64::new(clock_us()));
     let Ok(writer) = stream.try_clone() else {
         return;
     };
@@ -947,29 +1098,36 @@ fn add_client(
         return;
     };
     {
-        let (queued, video, wake_self) = (queued.clone(), video.clone(), wake.clone());
+        let (queued, video, wake_self, stream_q, audio_q, progress) = (
+            queued.clone(),
+            video.clone(),
+            wake.clone(),
+            stream_q.clone(),
+            audio_q.clone(),
+            progress.clone(),
+        );
         thread::Builder::new()
             .name("link-send".into())
             .spawn(move || {
                 let mut w = protocol::MessageWriter::new(writer);
                 loop {
-                    // Ordered messages (audio, stream, pongs) go first; then
-                    // the newest video frame, if one is waiting.
+                    // Pongs go first (they keep the latency estimate alive); then queued stream and
+                    // audio chunks; then the newest video frame, if one is waiting.
                     let body = crossbeam_channel::select! {
-                        recv(rx) -> m => match m {
-                            Ok(b) => {
-                                queued.fetch_sub(b.len() as u64, Ordering::Relaxed);
-                                b
-                            }
+                        recv(ctrl_rx) -> m => match m {
+                            Ok(b) => b,
                             Err(_) => break,
                         },
                         recv(woken) -> m => match m {
                             Ok(()) => {
-                                let next = video.lock().pop_front();
+                                let next = next_ordered(&stream_q, &audio_q, &video, &queued);
                                 match next {
                                     Some(b) => {
                                         // More waiting: come back for it after this one.
-                                        if !video.lock().is_empty() {
+                                        if !stream_q.lock().is_empty()
+                                            || !audio_q.lock().is_empty()
+                                            || !video.lock().is_empty()
+                                        {
                                             let _ = wake_self.try_send(());
                                         }
                                         b
@@ -983,37 +1141,91 @@ fn add_client(
                     if w.send(&mut tx_cipher, &body).is_err() {
                         break;
                     }
+                    progress.store(clock_us(), Ordering::Relaxed);
                 }
                 let _ = w.into_inner().shutdown(Shutdown::Both);
             })
             .ok();
     }
-    // Reader: answers pings so the receiver can measure latency.
-    let (pong_tx, pong_queued) = (tx.clone(), queued.clone());
-    thread::spawn(move || {
-        let mut r = BufReader::new(reader);
-        while let Ok(raw) = protocol::read_raw(&mut r) {
-            let Ok(body) = rx_cipher.open(raw) else { break };
-            if body.first() == Some(&kind::PING) && body.len() >= 9 {
-                let mut p = body[1..9].to_vec();
-                p.extend_from_slice(&protocol::now_us().to_be_bytes());
-                let msg = Arc::new(protocol::frame(kind::PONG, &p));
-                pong_queued.fetch_add(msg.len() as u64, Ordering::Relaxed);
-                if pong_tx.send(msg).is_err() {
-                    break;
+    // Reader: answers pings so the receiver can measure latency. Its stack is tiny (a BufReader and
+    // a few small messages), so don't reserve the default megabyte for one per receiver.
+    let pong_tx = ctrl.clone();
+    thread::Builder::new()
+        .name("link-recv".into())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let mut r = BufReader::new(reader);
+            while let Ok(raw) = protocol::read_raw(&mut r) {
+                let Ok(body) = rx_cipher.open(raw) else { break };
+                if body.first() == Some(&kind::PING) && body.len() >= 9 {
+                    let mut p = body[1..9].to_vec();
+                    p.extend_from_slice(&protocol::now_us().to_be_bytes());
+                    let msg = Arc::new(protocol::frame(kind::PONG, &p));
+                    if pong_tx.send(msg).is_err() {
+                        break;
+                    }
                 }
             }
-        }
-    });
+        })
+        .ok();
     let mut cs = clients.lock();
+    if cs.len() >= MAX_CLIENTS {
+        log::warn!("Ferrous Link: already {MAX_CLIENTS} receivers; refusing another");
+        let _ = stream.shutdown(Shutdown::Both);
+        return;
+    }
     cs.push(Client {
-        tx,
+        _ctrl: ctrl,
+        stream_q,
+        audio_q,
         queued,
         video,
         wake,
+        progress,
         needs_key: false,
         stream_wait: true,
         stream,
     });
     stats.clients.store(cs.len() as u32, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+
+    fn chunk(n: usize) -> Arc<Vec<u8>> {
+        Arc::new(vec![0u8; n])
+    }
+
+    #[test]
+    fn class_queue_drops_oldest_to_stay_within_budget() {
+        let mut q = ClassQueue::default();
+        assert_eq!(q.push(chunk(100), 250), (0, 0));
+        assert_eq!(q.push(chunk(100), 250), (0, 0));
+        let (chunks, bytes) = q.push(chunk(100), 250);
+        assert_eq!(chunks, 1, "the oldest chunk is dropped");
+        assert_eq!(bytes, 100);
+        assert!(q.bytes <= 250);
+        // The newest two remain, oldest first.
+        assert_eq!(q.pop().map(|b| b.len()), Some(100));
+        assert_eq!(q.pop().map(|b| b.len()), Some(100));
+        assert!(q.pop().is_none());
+        assert!(q.is_empty());
+        assert_eq!(q.bytes, 0);
+    }
+
+    #[test]
+    fn a_chunk_larger_than_the_budget_is_kept_alone() {
+        let mut q = ClassQueue::default();
+        assert_eq!(q.push(chunk(400), 100), (0, 0));
+        assert_eq!(q.bytes, 400);
+        assert_eq!(q.pop().map(|b| b.len()), Some(400));
+    }
+
+    #[test]
+    fn audio_and_stream_budgets_are_small_but_roomy() {
+        assert!((2 * 1024 * 1024..=4 * 1024 * 1024).contains(&STREAM_BUDGET));
+        assert!((200 * 1024..=512 * 1024).contains(&AUDIO_BUDGET));
+        const { assert!(QUEUE_BUDGET >= STREAM_BUDGET + AUDIO_BUDGET) };
+    }
 }

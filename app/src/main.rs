@@ -15,6 +15,7 @@ mod gore;
 mod help;
 mod history;
 mod hotkeys;
+mod job;
 mod layout;
 mod mixer;
 mod obs_import;
@@ -28,6 +29,7 @@ mod setup;
 mod starter_sounds;
 mod theme;
 mod tiktok;
+mod timer;
 mod update;
 mod vst3_ui;
 mod webdock;
@@ -49,22 +51,19 @@ fn main() -> eframe::Result {
         }
         std::process::exit(0);
     }
-    {
-        let mut logger =
-            env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
-        // Release builds on Windows have no console, so stderr goes nowhere:
-        // log to a file next to the settings instead (replaced each launch).
-        // The previous session's log is kept as ferrous-studio.previous.log.
-        if cfg!(all(windows, not(debug_assertions))) {
-            if let Ok(file) = std::fs::File::create(crash::rotate_log()) {
-                logger.target(env_logger::Target::Pipe(Box::new(file)));
-            }
-        }
-        logger.init();
-    }
+    init_logging();
+    // Before anything spawns a helper: every child (FFmpeg, obs-host, the browser, the VST3 scanner)
+    // joins this job and is ended by Windows when Ferrous exits, a crash included. The browser docks
+    // add their own job on top; job objects nest, and either one ending the process is enough.
+    job::install_kill_on_exit();
     crash::install_panic_hook();
     #[cfg(windows)]
     crash::install_native_crash_log();
+
+    // The render loop wakes to 60 fps deadlines and the audio thread sleeps 10 ms, both finer than
+    // Windows's default ~15.6 ms timer tick. A 1 ms resolution for the lifetime of the process stops
+    // those sleeps overshooting; it is released on the way out (and by Drop while a panic unwinds).
+    let mut timer = timer::TimeResolution::acquire();
 
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
@@ -79,14 +78,93 @@ fn main() -> eframe::Result {
         wgpu_options: wgpu_options(),
         ..Default::default()
     };
-    eframe::run_native(
+    let result = eframe::run_native(
         "Ferrous Studio",
         options,
         Box::new(|cc| {
             theme::apply(&cc.egui_ctx);
             Ok(Box::new(app::FerrousApp::new(cc)))
         }),
-    )
+    );
+    timer.release();
+    result
+}
+
+/// Above this size the active log is rotated to `ferrous-studio.previous.log`.
+const LOG_LIMIT: u64 = 10 * 1024 * 1024;
+
+fn init_logging() {
+    let mut logger =
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
+    // Release builds on Windows have no console, so stderr goes nowhere: log to a file next to the
+    // settings instead. `crash::rotate_log` keeps the previous session's log; `RotatingLog` caps the
+    // active one so a long-running session can't fill the drive.
+    if cfg!(all(windows, not(debug_assertions))) {
+        if let Ok(log) = RotatingLog::open(crash::rotate_log()) {
+            logger.target(env_logger::Target::Pipe(Box::new(log)));
+        }
+    }
+    logger.init();
+}
+
+/// Appends to the active log and renames it to `ferrous-studio.previous.log` once it grows past
+/// [`LOG_LIMIT`], then starts a fresh file. Rotation closes the handle before the rename (Windows
+/// cannot rename an open file) and recreates it immediately, so a log call only ever waits for a
+/// close, a rename and a create, never for a large copy. If either step fails the writer is left
+/// with no file and drops further lines rather than panicking inside the logger.
+struct RotatingLog {
+    path: std::path::PathBuf,
+    previous: std::path::PathBuf,
+    file: Option<std::fs::File>,
+    written: u64,
+    limit: u64,
+}
+
+impl RotatingLog {
+    fn open(path: std::path::PathBuf) -> std::io::Result<Self> {
+        Self::open_with_limit(path, LOG_LIMIT)
+    }
+
+    fn open_with_limit(path: std::path::PathBuf, limit: u64) -> std::io::Result<Self> {
+        let file = std::fs::File::create(&path)?;
+        Ok(Self {
+            previous: path.with_extension("previous.log"),
+            path,
+            file: Some(file),
+            written: 0,
+            limit,
+        })
+    }
+
+    fn rotate(&mut self) {
+        self.file = None;
+        let _ = std::fs::rename(&self.path, &self.previous);
+        self.file = std::fs::File::create(&self.path).ok();
+        self.written = 0;
+    }
+}
+
+impl std::io::Write for RotatingLog {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        // Rotate before the write when it would cross the limit, so one log line stays in one file.
+        if self.written > 0 && self.written.saturating_add(buf.len() as u64) > self.limit {
+            self.rotate();
+        }
+        let Some(file) = self.file.as_mut() else {
+            // Rotation failed to reopen the file; never make logging take the app down with it.
+            return Ok(buf.len());
+        };
+        let n = file.write(buf)?;
+        self.written = self.written.saturating_add(n as u64);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self.file.as_mut() {
+            Some(file) => file.flush(),
+            None => Ok(()),
+        }
+    }
 }
 
 /// The window draws with Direct3D 12 on Windows, like the compositor, instead of Vulkan (eframe's
@@ -145,4 +223,35 @@ fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
         }
     }
     config
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+
+    #[test]
+    fn log_rotates_past_the_limit() {
+        let dir = std::env::temp_dir().join(format!("ferrous-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ferrous-studio.log");
+        let mut log = RotatingLog::open_with_limit(path.clone(), 32).unwrap();
+        log.write_all(&[b'x'; 20]).unwrap();
+        log.write_all(&[b'y'; 20]).unwrap();
+
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            vec![b'y'; 20],
+            "the active log restarts after a rotation"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("ferrous-studio.previous.log")).unwrap(),
+            vec![b'x'; 20],
+            "the rotated file keeps the earlier lines"
+        );
+        assert!(!dir.join("ferrous-studio.log.tmp").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

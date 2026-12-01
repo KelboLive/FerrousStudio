@@ -13,6 +13,7 @@ use ferrous_core::{
     TransitionDirection, TransitionKind,
 };
 use ferrous_engine::{Engine, EngineEvent};
+use parking_lot::{Condvar, Mutex};
 
 use crate::settings_ui::{self, ProbeState, SettingsAction, SettingsWindow, SharedProbe};
 use crate::widgets::{self, fmt_duration};
@@ -20,6 +21,14 @@ use crate::{fx, theme};
 
 /// GoXLR detection backs off to a slow probe after this many misses in a row (a minute).
 const GOXLR_MISSES_BEFORE_BACKOFF: u32 = 20;
+
+/// How often the scene autosave may compare the whole collection (deep `PartialEq`): often enough
+/// to notice the last edit quickly, cheap enough to stay off every frame.
+const SCENE_COMPARE_INTERVAL: Duration = Duration::from_millis(250);
+
+/// The shortest gap between scene autosaves: a burst of edits is written once, 2 s after the
+/// previous write.
+const SCENE_SAVE_DEBOUNCE: Duration = Duration::from_secs(2);
 
 /// The window's frame cap, shared with the threads that wake the UI (the engine's preview
 /// frames).
@@ -79,6 +88,300 @@ impl FramePace {
         } else {
             ctx.request_repaint_after(wait);
         }
+    }
+}
+
+/// Throttles the scene autosave: the deep comparison runs at most 4 times a second, and a write
+/// waits 2 s after the previous one.
+struct SceneSaveGate {
+    last_compare: Instant,
+    last_save: Instant,
+}
+
+impl SceneSaveGate {
+    fn new(now: Instant) -> Self {
+        Self {
+            last_compare: now,
+            last_save: now,
+        }
+    }
+
+    /// Whether this frame should compare `scenes` with the last written snapshot.
+    fn compare_due(&mut self, now: Instant) -> bool {
+        if now.saturating_duration_since(self.last_compare) < SCENE_COMPARE_INTERVAL {
+            return false;
+        }
+        self.last_compare = now;
+        true
+    }
+
+    /// Whether a changed collection may be written now (the 2 s debounce has elapsed).
+    fn save_due(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.last_save) >= SCENE_SAVE_DEBOUNCE
+    }
+
+    /// A write was scheduled (or an explicit save happened).
+    fn saved(&mut self, now: Instant) {
+        self.last_save = now;
+        self.last_compare = now;
+    }
+}
+
+/// One scene collection snapshot for the writer thread.
+struct SceneSaveJob {
+    path: std::path::PathBuf,
+    scenes: Arc<SceneCollection>,
+    /// Explicit saves and exit fsync before the rename; autosaves only need the atomic rename.
+    sync: bool,
+}
+
+type SceneWriter = dyn Fn(&SceneSaveJob) + Send + Sync;
+
+#[derive(Default)]
+struct SceneSaverState {
+    /// The newest snapshot waiting to be written. A newer edit replaces it, so a burst of edits
+    /// coalesces into one write instead of growing a queue.
+    pending: Option<(u64, SceneSaveJob)>,
+    /// The id of the newest job the writer has finished.
+    finished: u64,
+    closed: bool,
+}
+
+/// Writes scene collections on one background thread. The UI thread only clones the collection
+/// once when it schedules a write; serialising and the file I/O happen here.
+struct SceneSaver {
+    state: Arc<(Mutex<SceneSaverState>, Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    /// Id of the newest scheduled job (only touched by the UI thread).
+    queued: u64,
+    /// Kept for the no-worker fallback; the thread owns a clone.
+    writer: Arc<SceneWriter>,
+}
+
+impl SceneSaver {
+    fn new() -> Self {
+        Self::with_writer(Arc::new(write_scene_job))
+    }
+
+    fn with_writer(writer: Arc<SceneWriter>) -> Self {
+        let state: Arc<(Mutex<SceneSaverState>, Condvar)> = Arc::new(Default::default());
+        let thread = {
+            let state = state.clone();
+            let writer = writer.clone();
+            std::thread::Builder::new()
+                .name("ferrous-scene-save".into())
+                .spawn(move || scene_writer_loop(state, writer))
+                .map_err(|e| log::warn!("couldn't start the scene writer: {e}"))
+                .ok()
+        };
+        Self {
+            state,
+            thread,
+            queued: 0,
+            writer,
+        }
+    }
+
+    /// Queues `job`, replacing any older snapshot not yet being written.
+    fn schedule(&mut self, job: SceneSaveJob) {
+        let id = self.queued + 1;
+        self.queued = id;
+        let (lock, wake) = &*self.state;
+        let mut state = lock.lock();
+        if self.thread.is_none() {
+            // The worker couldn't start: write here rather than lose the edit.
+            state.finished = id;
+            drop(state);
+            (self.writer)(&job);
+            return;
+        }
+        state.pending = Some((id, job));
+        wake.notify_one();
+    }
+
+    /// Waits until every scheduled write has finished. Explicit saves and exit use this so a stale
+    /// background snapshot can't land after the newest one (or after a rename).
+    fn flush(&mut self) {
+        let target = self.queued;
+        if target == 0 {
+            return;
+        }
+        let (lock, wake) = &*self.state;
+        let mut state = lock.lock();
+        while state.finished < target {
+            if self.thread.as_ref().is_some_and(|t| t.is_finished()) {
+                // The worker stopped unexpectedly: write what is still pending here so the last
+                // edit isn't lost.
+                if let Some((id, job)) = state.pending.take() {
+                    state.finished = id;
+                    drop(state);
+                    (self.writer)(&job);
+                }
+                break;
+            }
+            wake.wait_for(&mut state, Duration::from_millis(200));
+        }
+    }
+}
+
+impl Drop for SceneSaver {
+    fn drop(&mut self) {
+        self.flush();
+        {
+            let (lock, wake) = &*self.state;
+            lock.lock().closed = true;
+            wake.notify_all();
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn scene_writer_loop(state: Arc<(Mutex<SceneSaverState>, Condvar)>, writer: Arc<SceneWriter>) {
+    let (lock, wake) = &*state;
+    loop {
+        let (id, job) = {
+            let mut state = lock.lock();
+            loop {
+                if state.closed && state.pending.is_none() {
+                    return;
+                }
+                if let Some(job) = state.pending.take() {
+                    break job;
+                }
+                wake.wait(&mut state);
+            }
+        };
+        // A malformed collection (or a surprising serialiser panic) must not kill the writer.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| writer(&job)));
+        let mut state = lock.lock();
+        state.finished = state.finished.max(id);
+        wake.notify_all();
+    }
+}
+
+fn write_scene_job(job: &SceneSaveJob) {
+    let json = match serde_json::to_string_pretty(job.scenes.as_ref()) {
+        Ok(json) => json,
+        Err(e) => {
+            log::warn!("saving scenes: {e}");
+            return;
+        }
+    };
+    let result = if job.sync {
+        ferrous_core::paths::write_atomic(&job.path, json, Some("json.bak"))
+    } else {
+        ferrous_core::paths::write_atomic_unsynced(&job.path, json, Some("json.bak"))
+    };
+    if let Err(e) = result {
+        log::warn!("saving scenes to {}: {e}", job.path.display());
+    }
+}
+
+#[derive(Default)]
+struct GoxlrProbeState {
+    requested: bool,
+    closed: bool,
+}
+
+#[derive(Default)]
+struct GoxlrPublished {
+    generation: u64,
+    result: Option<Option<ferrous_audio::goxlr::GoxlrDevice>>,
+}
+
+type GoxlrDetect = dyn Fn() -> Option<ferrous_audio::goxlr::GoxlrDevice> + Send + Sync;
+
+/// Cached Stats-dock channel snapshot: channel name, buffered milliseconds, active.
+type MixerStats = Vec<(String, f32, bool)>;
+
+/// Finds GoXLR devices on its own thread. Audio endpoint enumeration can take a while on a busy
+/// machine, so the UI only asks for a probe and reads the latest published result.
+struct GoxlrProbe {
+    state: Arc<(Mutex<GoxlrProbeState>, Condvar)>,
+    published: Arc<Mutex<GoxlrPublished>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl GoxlrProbe {
+    fn new() -> Self {
+        Self::with_detect(Arc::new(ferrous_audio::goxlr::detect))
+    }
+
+    fn with_detect(detect: Arc<GoxlrDetect>) -> Self {
+        let state = Arc::new((Mutex::new(GoxlrProbeState::default()), Condvar::new()));
+        let published = Arc::new(Mutex::new(GoxlrPublished::default()));
+        let thread = {
+            let state = state.clone();
+            let published = published.clone();
+            std::thread::Builder::new()
+                .name("ferrous-goxlr-probe".into())
+                .spawn(move || goxlr_probe_loop(detect, state, published))
+                .map_err(|e| log::warn!("couldn't start the GoXLR probe: {e}"))
+                .ok()
+        };
+        Self {
+            state,
+            published,
+            thread,
+        }
+    }
+
+    /// Asks for a fresh detection. A request made while one is running is coalesced into the next.
+    fn request(&self) {
+        let (lock, wake) = &*self.state;
+        lock.lock().requested = true;
+        wake.notify_one();
+    }
+
+    /// The newest result, if it is newer than `seen` (generation, plus the device or `None`).
+    fn latest_since(&self, seen: u64) -> Option<(u64, Option<ferrous_audio::goxlr::GoxlrDevice>)> {
+        let published = self.published.lock();
+        if published.generation == seen {
+            return None;
+        }
+        Some((published.generation, published.result.clone().flatten()))
+    }
+}
+
+impl Drop for GoxlrProbe {
+    fn drop(&mut self) {
+        {
+            let (lock, wake) = &*self.state;
+            lock.lock().closed = true;
+            wake.notify_all();
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn goxlr_probe_loop(
+    detect: Arc<GoxlrDetect>,
+    state: Arc<(Mutex<GoxlrProbeState>, Condvar)>,
+    published: Arc<Mutex<GoxlrPublished>>,
+) {
+    let (lock, wake) = &*state;
+    loop {
+        {
+            let mut state = lock.lock();
+            loop {
+                if state.closed {
+                    return;
+                }
+                if state.requested {
+                    state.requested = false;
+                    break;
+                }
+                wake.wait(&mut state);
+            }
+        }
+        let found = detect();
+        let mut published = published.lock();
+        published.result = Some(found);
+        published.generation = published.generation.wrapping_add(1);
     }
 }
 
@@ -203,6 +506,51 @@ enum Rename {
     Item(u64, String),
 }
 
+/// The general hotkeys plus the Soundboard pads' hotkeys, merged only when one of those lists
+/// changes (this runs every repaint, not just while a dock is visible).
+#[derive(Default)]
+struct PadHotkeys {
+    base: Vec<ferrous_core::Hotkey>,
+    pads: Vec<(String, String)>,
+    merged: Vec<ferrous_core::Hotkey>,
+    /// Bumped whenever `merged` is rebuilt (for tests and debugging).
+    generation: u64,
+}
+
+impl PadHotkeys {
+    fn refresh(
+        &mut self,
+        hotkeys: &[ferrous_core::Hotkey],
+        pads: &[ferrous_core::SoundPad],
+    ) -> &[ferrous_core::Hotkey] {
+        let unchanged = self.base.as_slice() == hotkeys
+            && self.pads.len() == pads.len()
+            && self
+                .pads
+                .iter()
+                .zip(pads)
+                .all(|((id, hotkey), p)| id == &p.id && hotkey == &p.hotkey);
+        if !unchanged {
+            self.generation += 1;
+            self.base = hotkeys.to_vec();
+            self.pads = pads
+                .iter()
+                .map(|p| (p.id.clone(), p.hotkey.clone()))
+                .collect();
+            self.merged = hotkeys.to_vec();
+            self.merged.extend(
+                pads.iter()
+                    .filter(|p| !p.hotkey.trim().is_empty())
+                    .map(|p| ferrous_core::Hotkey {
+                        keys: p.hotkey.clone(),
+                        action: HotkeyAction::PlaySound { pad: p.id.clone() },
+                    }),
+            );
+        }
+        &self.merged
+    }
+}
+
 /// See `FerrousApp::starting`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StartKind {
@@ -211,15 +559,79 @@ enum StartKind {
     Replay,
 }
 
+/// The mixer's display rows: channels in groups, keyed by the channel list and the audio
+/// settings that shape it, so they are only rebuilt when one of those changes (not every frame).
+#[derive(Default)]
+struct MixerCache {
+    inputs: Vec<(String, Option<String>)>,
+    collapsed: Vec<String>,
+    channels: Vec<String>,
+    rows: Vec<(Option<String>, Vec<Arc<ferrous_audio::AudioChannel>>)>,
+}
+
+impl MixerCache {
+    fn matches(&self, channels: &[Arc<ferrous_audio::AudioChannel>], settings: &Settings) -> bool {
+        self.inputs.len() == settings.audio.extra_inputs.len()
+            && self.collapsed == settings.ui.mixer_collapsed_groups
+            && self.channels.len() == channels.len()
+            && self
+                .channels
+                .iter()
+                .zip(channels)
+                .all(|(id, ch)| id.as_str() == ch.id.as_str())
+            && self
+                .inputs
+                .iter()
+                .zip(&settings.audio.extra_inputs)
+                .all(|((id, group), e)| id.as_str() == e.id.as_str() && group == &e.group)
+    }
+
+    fn rebuild(&mut self, channels: &[Arc<ferrous_audio::AudioChannel>], settings: &Settings) {
+        self.inputs = settings
+            .audio
+            .extra_inputs
+            .iter()
+            .map(|e| (e.id.clone(), e.group.clone()))
+            .collect();
+        self.collapsed = settings.ui.mixer_collapsed_groups.clone();
+        self.channels = channels.iter().map(|c| c.id.clone()).collect();
+        let group_of: HashMap<&str, &str> = settings
+            .audio
+            .extra_inputs
+            .iter()
+            .filter_map(|e| e.group.as_deref().map(|g| (e.id.as_str(), g)))
+            .collect();
+        let mut seen_groups: HashSet<&str> = HashSet::new();
+        self.rows = channels
+            .iter()
+            .filter_map(|ch| match group_of.get(ch.id.as_str()) {
+                Some(g) if seen_groups.insert(g) => {
+                    let members = channels
+                        .iter()
+                        .filter(|c| group_of.get(c.id.as_str()) == Some(g))
+                        .cloned()
+                        .collect();
+                    Some((Some((*g).to_string()), members))
+                }
+                Some(_) => None,
+                None => Some((None, vec![ch.clone()])),
+            })
+            .collect();
+    }
+}
+
 pub struct FerrousApp {
     pub(crate) engine: Engine,
     pub(crate) settings: Settings,
     /// `settings` as last written to the active profile, so the autosave can skip unchanged writes.
     saved_settings: Option<String>,
     pub(crate) scenes: SceneCollection,
-    saved_scenes: SceneCollection,
+    saved_scenes: Arc<SceneCollection>,
     history: crate::history::History,
-    last_scene_save: Instant,
+    /// Throttles the autosave's deep comparison and its 2 s debounce.
+    scene_gate: SceneSaveGate,
+    /// Writes scene collections off the UI thread.
+    scene_saver: SceneSaver,
     ui_rate: Option<(Instant, u64)>,
     /// The window's FPS cap, shared with the engine's preview frames (see [`FramePace`]).
     pace: Arc<FramePace>,
@@ -239,6 +651,16 @@ pub struct FerrousApp {
     settings_win: SettingsWindow,
     probe: SharedProbe,
     toasts: Vec<Toast>,
+    /// Finished background jobs that report with a toast: (message, was an error).
+    bg_toasts: Vec<std::sync::mpsc::Receiver<(String, bool)>>,
+    /// Cached system-monitor snapshot for the Stats/Performance docks (refreshed at the sample rate).
+    sysmon_cache: Option<(Instant, ferrous_sysmon::Snapshot)>,
+    /// Cached per-source cost map (refreshed at the docks' 4 Hz sample rate).
+    perf_cache: Option<(Instant, HashMap<u64, ferrous_engine::SourcePerf>)>,
+    /// Rows for the Performance dock, rebuilt only when the cached perf/settings refresh.
+    perf_rows_cache: Option<(Instant, Vec<crate::docks::PerfRow>)>,
+    /// Mixer channel names/buffer health for the Stats dock, refreshed at its sample rate.
+    mixer_stats_cache: Option<(Instant, MixerStats)>,
     update_check: crate::update::Checker,
     drag: Option<Drag>,
     rename: Option<Rename>,
@@ -252,6 +674,8 @@ pub struct FerrousApp {
     )>,
     /// The item shown in the source projector window, and its latest picture.
     source_projector: Option<u64>,
+    /// (item id, item name, window title) cached so the title isn't formatted every frame.
+    source_projector_title: Option<(u64, String, String)>,
     source_tex: Option<(u64, TextureHandle)>,
     /// A source screenshot waiting for the engine's picture: item and when it was asked for.
     pending_shot: Option<(u64, std::time::Instant)>,
@@ -270,11 +694,15 @@ pub struct FerrousApp {
     filters_win: Option<u64>,
     audio_apps: Vec<String>,
     hotkeys: crate::hotkeys::Hotkeys,
+    /// General + Soundboard-pad hotkeys, merged only when one of the lists changes.
+    pad_hotkeys: PadHotkeys,
     smooth: crate::docks::Smooth,
     setup_dismissed: bool,
     perf_state: crate::docks::PerfState,
     /// Animated meter/fader state per mixer channel.
     strips: HashMap<String, crate::mixer::Strip>,
+    /// Mixer display rows, rebuilt only when the channel list or audio settings change.
+    mixer_cache: MixerCache,
     /// The modular dock layout (every card is a dock).
     layout: crate::layout::Layout,
     /// Name typed into View → Saved layouts → Save current.
@@ -302,6 +730,9 @@ pub struct FerrousApp {
     studio_tex: Option<TextureHandle>,
     /// Extra windows: a program projector and the scenes multiview.
     projector_open: bool,
+    /// The projector window was on screen in its last frame. A minimized or
+    /// fully covered projector doesn't need the engine to keep composing.
+    projector_shown: bool,
     multiview_open: bool,
     multiview_tex: Vec<Option<(u64, TextureHandle)>>,
     logo: TextureHandle,
@@ -333,6 +764,9 @@ pub struct FerrousApp {
     pending_place: HashMap<u64, Place>,
     /// Last GoXLR detection (device names only; cheap to re-check periodically) and when it ran.
     goxlr: Option<ferrous_audio::goxlr::GoxlrDevice>,
+    /// The background detection thread, and the generation of its result the UI has read.
+    goxlr_probe: GoxlrProbe,
+    goxlr_seen: u64,
     goxlr_checked: std::time::Instant,
     /// Misses in a row: after a minute of them detection slows down (see `GOXLR_MISSES_BEFORE_BACKOFF`).
     goxlr_misses: u32,
@@ -393,12 +827,12 @@ impl FerrousApp {
         }
         let scenes = library.load_collection(&active.collection);
         let probe = settings_ui::start_probe(&settings.ffmpeg_path, cc.egui_ctx.clone());
-        ferrous_link::discovery::start_listening();
         share_window_device(cc, &settings);
         // A saved "use TikTok for the next stream" has to work without opening the dock first.
         let tiktok_enabled = crate::tiktok::saved_enabled();
-        let goxlr = ferrous_audio::goxlr::detect();
-        let goxlr_misses = u32::from(goxlr.is_none());
+        // Enumeration happens on the probe thread, so startup never waits for the audio stack.
+        let goxlr_probe = GoxlrProbe::new();
+        goxlr_probe.request();
         let pace = Arc::new(FramePace::new());
         pace.set_max_fps(settings.ui.max_fps);
         let engine = Engine::start(settings.clone(), scenes.clone());
@@ -418,13 +852,15 @@ impl FerrousApp {
             webdocks: Default::default(),
             dock_editor: None,
             strips: HashMap::new(),
+            mixer_cache: MixerCache::default(),
             engine,
-            saved_scenes: scenes.clone(),
+            saved_scenes: Arc::new(scenes.clone()),
             history: crate::history::History::new(&scenes),
+            scene_gate: SceneSaveGate::new(Instant::now()),
+            scene_saver: SceneSaver::new(),
             scenes,
             settings,
             saved_settings: None,
-            last_scene_save: Instant::now(),
             ui_rate: None,
             pace,
             window_checked: false,
@@ -437,6 +873,11 @@ impl FerrousApp {
             settings_win: SettingsWindow::new(),
             probe,
             toasts: Vec::new(),
+            bg_toasts: Vec::new(),
+            sysmon_cache: None,
+            perf_cache: None,
+            perf_rows_cache: None,
+            mixer_stats_cache: None,
             update_check: Default::default(),
             drag: None,
             rename: None,
@@ -444,6 +885,7 @@ impl FerrousApp {
             clip_item: None,
             clip_filters: None,
             source_projector: None,
+            source_projector_title: None,
             source_tex: None,
             pending_shot: None,
             confirm_resize: None,
@@ -458,6 +900,7 @@ impl FerrousApp {
             filters_win: None,
             audio_apps: Vec::new(),
             hotkeys: crate::hotkeys::Hotkeys::new(cc.egui_ctx.clone()),
+            pad_hotkeys: PadHotkeys::default(),
             smooth: Default::default(),
             setup_dismissed: false,
             perf_state: Default::default(),
@@ -473,6 +916,7 @@ impl FerrousApp {
             studio_scene: 0,
             studio_tex: None,
             projector_open: false,
+            projector_shown: false,
             multiview_open: false,
             multiview_tex: Vec::new(),
             logo: crate::brand::logo_texture(&cc.egui_ctx),
@@ -491,9 +935,11 @@ impl FerrousApp {
             troubleshooting_filter: String::new(),
             scale_applied: 1.0,
             pending_place: HashMap::new(),
-            goxlr,
+            goxlr: None,
+            goxlr_probe,
+            goxlr_seen: 0,
             goxlr_checked: std::time::Instant::now(),
-            goxlr_misses,
+            goxlr_misses: 0,
             // The engine starts the monitor active; the first UI frame pauses it when no dock needs it.
             sysmon_active: true,
             pad_editor: None,
@@ -578,8 +1024,8 @@ impl FerrousApp {
         self.toasts.drain(..extra);
     }
 
-    /// Help → Save diagnostics: asks where to put the zip, then writes it.
-    fn save_diagnostics(&mut self) {
+    /// Help → Save diagnostics: asks where to put the zip, then writes it on a worker thread.
+    fn save_diagnostics(&mut self, ctx: &egui::Context) {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -592,25 +1038,44 @@ impl FerrousApp {
         else {
             return;
         };
+        // The bundle reads live state, so take owned copies before leaving the UI thread.
+        let settings = self.settings.clone();
         let probe = self.probe.lock().clone();
+        let monitors = self.monitors.clone();
+        let scenes = self.scenes.scenes.clone();
         let ffmpeg = ferrous_encode::ffmpeg::locate(&self.settings.ffmpeg_path);
         let status = self.engine.status();
-        let inputs = crate::diagnostics::Inputs {
-            settings: &self.settings,
-            probe: &probe,
-            monitors: &self.monitors,
-            scenes: &self.scenes.scenes,
-            renderer: &status.renderer,
-            fps: status.fps,
-            lagged_frames: status.lagged_frames,
-            recording: status.recording.active,
-            recording_path: status.recording_path.as_deref(),
-            streaming: status.streaming.active,
-            ffmpeg: &ffmpeg,
-        };
-        match crate::diagnostics::save(&inputs, &path) {
-            Ok(()) => self.toast(format!("Diagnostics saved to {}", path.display()), false),
-            Err(e) => self.toast(format!("Couldn't save diagnostics: {e}"), true),
+        let renderer = status.renderer.clone();
+        let recording_path = status.recording_path.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.bg_toasts.push(rx);
+        let ok = format!("Diagnostics saved to {}", path.display());
+        let repaint = ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("diagnostics".into())
+            .spawn(move || {
+                let inputs = crate::diagnostics::Inputs {
+                    settings: &settings,
+                    probe: &probe,
+                    monitors: &monitors,
+                    scenes: &scenes,
+                    renderer: &renderer,
+                    fps: status.fps,
+                    lagged_frames: status.lagged_frames,
+                    recording: status.recording.active,
+                    recording_path: recording_path.as_deref(),
+                    streaming: status.streaming.active,
+                    ffmpeg: &ffmpeg,
+                };
+                let msg = match crate::diagnostics::save(&inputs, &path) {
+                    Ok(()) => (ok, false),
+                    Err(e) => (format!("Couldn't save diagnostics: {e}"), true),
+                };
+                let _ = tx.send(msg);
+                repaint.request_repaint();
+            });
+        if spawned.is_err() {
+            self.toast("Couldn't start the diagnostics job.", true);
         }
     }
 
@@ -665,18 +1130,40 @@ impl FerrousApp {
     }
 
     fn save_scenes_if_changed(&mut self, force: bool) {
-        if self.scenes != self.saved_scenes
-            && (force || self.last_scene_save.elapsed() > Duration::from_secs(2))
-        {
-            if let Err(e) = self
-                .library
-                .save_collection(&self.active.collection, &self.scenes)
-            {
-                log::warn!("saving scenes: {e}");
+        if force {
+            // An explicit save (rename, collection switch, exit) must be on disk before the
+            // caller continues: wait for autosaves still in flight, then write the newest snapshot
+            // with fsync.
+            if self.scenes != *self.saved_scenes {
+                let snapshot = Arc::new(self.scenes.clone());
+                self.scene_saver.schedule(SceneSaveJob {
+                    path: self.library.collection_path(&self.active.collection),
+                    scenes: snapshot.clone(),
+                    sync: true,
+                });
+                self.saved_scenes = snapshot;
             }
-            self.saved_scenes = self.scenes.clone();
-            self.last_scene_save = Instant::now();
+            self.scene_saver.flush();
+            self.scene_gate.saved(Instant::now());
+            return;
         }
+        let now = Instant::now();
+        // Comparing a whole collection is deep work; do it at 4 Hz, not every frame.
+        if !self.scene_gate.compare_due(now) {
+            return;
+        }
+        if self.scenes == *self.saved_scenes || !self.scene_gate.save_due(now) {
+            return;
+        }
+        // Clone once: the writer owns this snapshot while the UI keeps editing `self.scenes`.
+        let snapshot = Arc::new(self.scenes.clone());
+        self.scene_saver.schedule(SceneSaveJob {
+            path: self.library.collection_path(&self.active.collection),
+            scenes: snapshot.clone(),
+            sync: false,
+        });
+        self.saved_scenes = snapshot;
+        self.scene_gate.saved(now);
     }
 
     // ---------------------------------------------------------------- frame
@@ -730,6 +1217,7 @@ impl FerrousApp {
         self.sync_preview_config(ctx);
         self.persist_mixer_state();
         self.poll_starts();
+        self.poll_background_toasts();
         for ev in self.engine.drain_events() {
             match ev {
                 EngineEvent::Info(m) => self.toast(m, false),
@@ -780,11 +1268,12 @@ impl FerrousApp {
             }
         }
         self.place_pending();
-        // Cheap (device names only, no stream opened), but it still enumerates every audio device:
-        // on a machine that has never had a GoXLR (most of them) there's no reason to do that every
-        // 3 s forever. After a minute of misses, probe once every 30 s instead — still enough to
-        // notice one being plugged in later. A GoXLR that is there, or the Settings window being
-        // open (where plugging it in shows up), keeps the fast probe.
+        // Cheap (device names only, no stream opened), but it still enumerates every audio device,
+        // so it runs on the probe thread: the UI only schedules a probe and reads its latest
+        // result. On a machine that has never had a GoXLR (most of them) there's no reason to do
+        // that every 3 s forever. After a minute of misses, probe once every 30 s instead — still
+        // enough to notice one being plugged in later. A GoXLR that is there, or the Settings
+        // window being open (where plugging it in shows up), keeps the fast probe.
         let probe_every = if self.goxlr.is_some()
             || self.settings_win.open
             || self.goxlr_misses < GOXLR_MISSES_BEFORE_BACKOFF
@@ -795,7 +1284,11 @@ impl FerrousApp {
         };
         if self.goxlr_checked.elapsed() >= probe_every {
             self.goxlr_checked = Instant::now();
-            self.goxlr = ferrous_audio::goxlr::detect();
+            self.goxlr_probe.request();
+        }
+        if let Some((generation, found)) = self.goxlr_probe.latest_since(self.goxlr_seen) {
+            self.goxlr_seen = generation;
+            self.goxlr = found;
             if self.goxlr.is_some() {
                 self.goxlr_misses = 0;
             } else {
@@ -808,19 +1301,17 @@ impl FerrousApp {
         // pay for building the merged list on frames where a pad actually has a hotkey bound —
         // most users never touch Soundboard hotkeys, and this runs every repaint, not just while
         // a dock is visible.
-        let pad_keys = self
+        let has_pad_keys = self
             .settings
             .soundboard
             .pads
             .iter()
-            .filter(|p| !p.hotkey.trim().is_empty());
-        let problems = if pad_keys.clone().next().is_some() {
-            let mut all_hotkeys = self.settings.hotkeys.clone();
-            all_hotkeys.extend(pad_keys.map(|p| ferrous_core::Hotkey {
-                keys: p.hotkey.clone(),
-                action: HotkeyAction::PlaySound { pad: p.id.clone() },
-            }));
-            self.hotkeys.sync(&all_hotkeys)
+            .any(|p| !p.hotkey.trim().is_empty());
+        let problems = if has_pad_keys {
+            let merged = self
+                .pad_hotkeys
+                .refresh(&self.settings.hotkeys, &self.settings.soundboard.pads);
+            self.hotkeys.sync(merged)
         } else {
             self.hotkeys.sync(&self.settings.hotkeys)
         };
@@ -912,9 +1403,14 @@ impl FerrousApp {
         }
         self.engine
             .set_studio_scene(self.studio_mode.then(|| self.edit_index()));
-        self.engine.set_multiview(self.multiview_open);
+        // The multiview's window can be minimized or covered too; don't ask the engine for
+        // scene pictures that nobody can see.
+        let multiview_shown =
+            viewport_visible(ctx, egui::ViewportId::from_hash_of("ferrous-multiview"));
+        self.engine
+            .set_multiview(self.multiview_open && multiview_shown);
         self.tick_source_view(ctx);
-        let thumbs = if self.multiview_open {
+        let thumbs = if self.multiview_open && multiview_shown {
             self.engine.multiview_thumbs()
         } else {
             Vec::new()
@@ -1032,7 +1528,7 @@ impl FerrousApp {
             ui.add_space(12.0);
             ui.menu_button("File", |ui| {
                 if ui.button("Import from OBS Studio…").clicked() {
-                    self.obs_wizard = Some(crate::obs_import::Wizard::open());
+                    self.obs_wizard = Some(crate::obs_import::Wizard::open(ui.ctx()));
                     ui.close();
                 }
                 ui.separator();
@@ -1152,7 +1648,7 @@ impl FerrousApp {
                     .on_hover_text("A zip with the log, settings (passwords and keys removed), monitors and encoder list, to attach to a bug report.")
                     .clicked()
                 {
-                    self.save_diagnostics();
+                    self.save_diagnostics(ui.ctx());
                     ui.close();
                 }
                 ui.separator();
@@ -1875,6 +2371,9 @@ impl FerrousApp {
         if !self.add_source.open {
             return;
         }
+        // Only discovery users need the listener: opening Add Source (to add a Link source) is
+        // one of them; it no longer runs on every launch.
+        ferrous_link::discovery::start_listening();
         let own = self.edit_scene().name.clone();
         let existing: Vec<Existing> = self
             .scenes
@@ -1960,6 +2459,13 @@ impl FerrousApp {
                 if ctx.input(|i| i.viewport().close_requested()) {
                     close = true;
                 }
+                // A minimized or fully covered projector shows nothing. Skip the image and
+                // the preview request, which would otherwise keep the engine composing.
+                let shown = ctx.input(|i| i.viewport().visible().unwrap_or(true));
+                self.projector_shown = shown;
+                if !shown {
+                    return;
+                }
                 let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE.fill(Color32::BLACK))
@@ -1996,6 +2502,7 @@ impl FerrousApp {
         );
         if close {
             self.projector_open = false;
+            self.projector_shown = false;
         }
     }
 
@@ -2060,12 +2567,19 @@ impl FerrousApp {
                 );
             }
         }
-        let watch = self
-            .source_projector
-            .or(self.pending_shot.map(|(id, _)| id));
+        // The source projector's window can be minimized or fully covered: nothing is
+        // watching its picture then, so stop asking the engine for one (dropping the
+        // texture in the process). A pending screenshot still needs its picture.
+        let projector = self.source_projector.filter(|_| {
+            viewport_visible(
+                ctx,
+                egui::ViewportId::from_hash_of("ferrous-source-projector"),
+            )
+        });
+        let watch = projector.or(self.pending_shot.map(|(id, _)| id));
         self.engine.watch_source(watch);
         let Some(p) = watch.and_then(|_| self.engine.source_view()) else {
-            if watch.is_none() {
+            if watch.is_none() && self.source_projector.is_none() {
                 self.source_tex = None;
             }
             return;
@@ -2094,16 +2608,8 @@ impl FerrousApp {
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
                 let path = dir.join(format!("{safe} {stamp}.png"));
-                let msg = match image::RgbaImage::from_raw(p.width, p.height, p.rgba.clone())
-                    .map(|i| i.save(&path))
-                {
-                    Some(Ok(())) => (
-                        format!("Source screenshot saved to {}", path.display()),
-                        false,
-                    ),
-                    _ => ("Couldn't save the source screenshot.".to_string(), true),
-                };
-                self.toast(msg.0, msg.1);
+                let ok = format!("Source screenshot saved to {}", path.display());
+                self.save_png_in_background(ctx, path, p.width, p.height, p.rgba.clone(), ok);
             }
         }
         if self.source_projector.is_some()
@@ -2135,11 +2641,22 @@ impl FerrousApp {
             self.source_projector = None;
             return;
         };
+        // The viewport title is rebuilt only when the item or its name changes, not per frame.
+        let title = match &self.source_projector_title {
+            Some((cached_id, cached_name, title)) if *cached_id == id && cached_name == &name => {
+                title.clone()
+            }
+            _ => {
+                let title = format!("Ferrous Studio: {name}");
+                self.source_projector_title = Some((id, name.clone(), title.clone()));
+                title
+            }
+        };
         let mut close = false;
         ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of("ferrous-source-projector"),
             egui::ViewportBuilder::default()
-                .with_title(format!("Ferrous Studio: {name}"))
+                .with_title(title)
                 .with_inner_size([800.0, 450.0])
                 .with_min_inner_size([240.0, 135.0]),
             |root, _| {
@@ -2148,44 +2665,49 @@ impl FerrousApp {
                     close = true;
                 }
                 let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::NONE.fill(Color32::BLACK))
-                    .show_inside(root, |ui| {
-                        let avail = ui.max_rect();
-                        if let Some((_, tex)) = &self.source_tex {
-                            let [w, h] = tex.size();
-                            let scale = (avail.width() / w as f32)
-                                .min(avail.height() / h as f32)
-                                .max(0.01);
-                            let rect = Rect::from_center_size(
-                                avail.center(),
-                                Vec2::new(w as f32 * scale, h as f32 * scale),
+                // A minimized or fully covered window is not shown: skip its picture.
+                let shown = ctx.input(|i| i.viewport().visible().unwrap_or(true));
+                if shown {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE.fill(Color32::BLACK))
+                        .show_inside(root, |ui| {
+                            let avail = ui.max_rect();
+                            if let Some((_, tex)) = &self.source_tex {
+                                let [w, h] = tex.size();
+                                let scale = (avail.width() / w as f32)
+                                    .min(avail.height() / h as f32)
+                                    .max(0.01);
+                                let rect = Rect::from_center_size(
+                                    avail.center(),
+                                    Vec2::new(w as f32 * scale, h as f32 * scale),
+                                );
+                                ui.painter().image(
+                                    tex.id(),
+                                    rect,
+                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                    Color32::WHITE,
+                                );
+                            } else {
+                                ui.centered_and_justified(|ui| {
+                                    ui.label(
+                                        RichText::new("Waiting for the source…")
+                                            .color(Color32::GRAY),
+                                    )
+                                });
+                            }
+                            let r = ui.interact(
+                                avail,
+                                egui::Id::new("source_projector_area"),
+                                Sense::click(),
                             );
-                            ui.painter().image(
-                                tex.id(),
-                                rect,
-                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                Color32::WHITE,
-                            );
-                        } else {
-                            ui.centered_and_justified(|ui| {
-                                ui.label(
-                                    RichText::new("Waiting for the source…").color(Color32::GRAY),
-                                )
-                            });
-                        }
-                        let r = ui.interact(
-                            avail,
-                            egui::Id::new("source_projector_area"),
-                            Sense::click(),
-                        );
-                        if r.double_clicked() {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!full));
-                        }
-                        if full {
-                            ctx.set_cursor_icon(egui::CursorIcon::None);
-                        }
-                    });
+                            if r.double_clicked() {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!full));
+                            }
+                            if full {
+                                ctx.set_cursor_icon(egui::CursorIcon::None);
+                            }
+                        });
+                }
                 if full && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
                 }
@@ -2213,6 +2735,10 @@ impl FerrousApp {
             |root, _| {
                 if root.ctx().input(|i| i.viewport().close_requested()) {
                     close = true;
+                }
+                let shown = root.ctx().input(|i| i.viewport().visible().unwrap_or(true));
+                if !shown {
+                    return;
                 }
                 egui::CentralPanel::default()
                     .frame(
@@ -2563,7 +3089,7 @@ impl FerrousApp {
         if kind == Kind::Collection {
             ui.separator();
             if ui.button("Import from OBS Studio…").clicked() {
-                self.obs_wizard = Some(crate::obs_import::Wizard::open());
+                self.obs_wizard = Some(crate::obs_import::Wizard::open(ui.ctx()));
                 ui.close();
             }
         }
@@ -2602,7 +3128,7 @@ impl FerrousApp {
             }
             ferrous_core::library::Kind::Collection => {
                 self.scenes = self.library.load_collection(&name);
-                self.saved_scenes = self.scenes.clone();
+                self.saved_scenes = Arc::new(self.scenes.clone());
                 self.history.reset(&self.scenes);
                 self.active.collection = name;
                 self.selected = None;
@@ -2682,80 +3208,70 @@ impl FerrousApp {
 
     fn obs_wizard_window(&mut self, ctx: &egui::Context) {
         use crate::obs_import::{Done, Outcome};
-        let Some(w) = &mut self.obs_wizard else {
-            return;
-        };
-        match w.ui(ctx) {
-            Outcome::None => {}
-            Outcome::Close => self.obs_wizard = None,
-            Outcome::Run {
+        // The worker parsed OBS's files off the UI thread; save the collections/profile here, on
+        // the UI thread, where the library is ours alone.
+        let finished = self.obs_wizard.as_mut().and_then(|w| w.take_finished());
+        if let Some(done) = finished.filter(|d| !d.cancelled) {
+            use ferrous_core::library::Kind;
+            let mut results = Vec::new();
+            let mut first = None;
+            for parsed in done.collections {
+                let name = self
+                    .library
+                    .unique_name(Kind::Collection, &format!("{} (from OBS)", parsed.stem));
+                match self.library.save_collection(&name, &parsed.collection) {
+                    Ok(()) => {
+                        first.get_or_insert(name.clone());
+                        results.push(Done::Collection {
+                            name,
+                            report: parsed.report,
+                        });
+                    }
+                    Err(e) => results.push(Done::Failed {
+                        file: parsed.stem,
+                        why: e.to_string(),
+                    }),
+                }
+            }
+            let mut profile_done = None;
+            let mut new_profile = None;
+            if let Some(p) = done.profile {
+                let name = self
+                    .library
+                    .unique_name(Kind::Profile, &format!("{} (from OBS)", p.name));
+                match self.library.save_profile(&name, &p.settings) {
+                    Ok(()) => {
+                        new_profile = Some(name.clone());
+                        profile_done = Some((name, p.notes));
+                    }
+                    Err(e) => results.push(Done::Failed {
+                        file: format!("profile {}", p.name),
+                        why: e.to_string(),
+                    }),
+                }
+            }
+            results.extend(done.failures);
+            if let Some(w) = &mut self.obs_wizard {
+                w.finish(results, profile_done);
+            }
+            if let Some(name) = first {
+                self.switch_library(Kind::Collection, name);
+            }
+            if let Some(name) = new_profile {
+                self.switch_library(Kind::Profile, name);
+            }
+        }
+        let out = self.obs_wizard.as_mut().map(|w| w.ui(ctx));
+        match out {
+            Some(Outcome::None) | None => {}
+            Some(Outcome::Close) => self.obs_wizard = None,
+            Some(Outcome::Run {
                 collections,
                 profile,
-            } => {
-                use ferrous_core::library::Kind;
-                let mut results = Vec::new();
-                let mut first = None;
-                for path in collections {
-                    let stem = path
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or("Imported".into());
-                    match ferrous_core::import_obs::import_file(&path) {
-                        Ok((coll, report)) => {
-                            let name = self
-                                .library
-                                .unique_name(Kind::Collection, &format!("{stem} (from OBS)"));
-                            match self.library.save_collection(&name, &coll) {
-                                Ok(()) => {
-                                    first.get_or_insert(name.clone());
-                                    results.push(Done::Collection { name, report });
-                                }
-                                Err(e) => results.push(Done::Failed {
-                                    file: stem,
-                                    why: e.to_string(),
-                                }),
-                            }
-                        }
-                        Err(e) => results.push(Done::Failed {
-                            file: stem,
-                            why: e.to_string(),
-                        }),
-                    }
-                }
-                let mut profile_done = None;
-                let mut new_profile = None;
-                if let Some((obs_name, dir)) = profile {
-                    let mut s = self.settings.clone();
-                    match ferrous_core::import_obs::apply_profile(&dir, &mut s) {
-                        Ok(notes) => {
-                            let name = self
-                                .library
-                                .unique_name(Kind::Profile, &format!("{obs_name} (from OBS)"));
-                            match self.library.save_profile(&name, &s) {
-                                Ok(()) => {
-                                    new_profile = Some(name.clone());
-                                    profile_done = Some((name, notes));
-                                }
-                                Err(e) => results.push(Done::Failed {
-                                    file: format!("profile {obs_name}"),
-                                    why: e.to_string(),
-                                }),
-                            }
-                        }
-                        Err(e) => results.push(Done::Failed {
-                            file: format!("profile {obs_name}"),
-                            why: e.to_string(),
-                        }),
-                    }
-                }
-                if let Some(name) = first {
-                    self.switch_library(Kind::Collection, name);
-                }
-                if let Some(name) = new_profile {
-                    self.switch_library(Kind::Profile, name);
-                }
+            }) => {
+                let base = self.settings.clone();
                 if let Some(w) = &mut self.obs_wizard {
-                    w.finish(results, profile_done);
+                    w.start(collections, profile, base, ctx);
                 }
             }
         }
@@ -2877,57 +3393,92 @@ impl FerrousApp {
                 self.properties_dock(ui)
             }
             Dock::Stats => {
+                // The engine samples system stats at 1 Hz and the docks read at up to 4 Hz: keep
+                // the snapshot and channel health instead of cloning them on every drawn frame.
+                let now = Instant::now();
+                let stale = self
+                    .mixer_stats_cache
+                    .as_ref()
+                    .is_none_or(|(t, _)| now.duration_since(*t) >= Duration::from_millis(250));
+                if stale {
+                    let mixer = self.engine.mixer();
+                    let channels = mixer
+                        .channels()
+                        .iter()
+                        .map(|c| (c.name.lock().clone(), c.buffered_ms(), c.active()))
+                        .collect();
+                    self.mixer_stats_cache = Some((now, channels));
+                }
+                let (sys_at, sys) = self.dock_system(now);
+                let (channels_at, mut channels) = self
+                    .mixer_stats_cache
+                    .take()
+                    .unwrap_or_else(|| (now, Vec::new()));
                 let status = self.engine.status();
-                let sys = self.engine.system();
                 let destinations = self.engine.destination_status();
-                let mixer = self.engine.mixer();
-                let input = crate::docks::StatsInput {
-                    status: &status,
-                    sys: &sys,
-                    destinations: &destinations,
-                    record_kbps_setting: match self.settings.effective_record_encoder().rate_control
-                    {
+                let record_kbps_setting =
+                    match self.settings.effective_record_encoder().rate_control {
                         ferrous_core::RateControl::Cbr | ferrous_core::RateControl::Vbr => {
                             self.settings.effective_record_encoder().bitrate_kbps
                         }
                         _ => 40_000,
-                    },
+                    };
+                let mut input = crate::docks::StatsInput {
+                    status: &status,
+                    sys: &sys,
+                    destinations: &destinations,
+                    record_kbps_setting,
                     replay_active: self.engine.is_replay_active(),
-                    channels: mixer
-                        .channels()
-                        .iter()
-                        .map(|c| (c.name.lock().clone(), c.buffered_ms(), c.active()))
-                        .collect(),
+                    channels,
                     links: self.engine.link_stats(),
                     remote_clients: self.remote.as_ref().map(|r| r.server.client_count()),
                     fps_target: self.settings.video.fps,
                 };
                 crate::docks::stats_dock(ui, &input, &mut self.settings.ui, &mut self.smooth);
+                channels = std::mem::take(&mut input.channels);
+                drop(input);
+                self.mixer_stats_cache = Some((channels_at, channels));
+                self.sysmon_cache = Some((sys_at, sys));
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_millis(250));
             }
             Dock::Performance => {
-                let perf = self.engine.perf();
-                let only_current = self.settings.ui.perf_current_scene_only;
-                let program = self.scenes.current;
-                let mut rows = Vec::new();
-                for (si, sc) in self.scenes.scenes.iter().enumerate() {
-                    if only_current && si != program && si != self.edit_index() {
-                        continue;
-                    }
-                    for it in &sc.items {
-                        if let Some(p) = perf.get(&it.id) {
-                            rows.push(crate::docks::PerfRow {
-                                id: it.id,
-                                scene: sc.name.clone(),
-                                name: it.name.clone(),
-                                kind: it.source.kind_label(),
-                                perf: p.clone(),
-                            });
+                let now = Instant::now();
+                let stale = self
+                    .perf_cache
+                    .as_ref()
+                    .is_none_or(|(t, _)| now.duration_since(*t) >= Duration::from_millis(250));
+                if stale {
+                    self.perf_cache = Some((now, self.engine.perf()));
+                    let perf = self.perf_cache.as_ref().map(|(_, p)| p).unwrap();
+                    let only_current = self.settings.ui.perf_current_scene_only;
+                    let program = self.scenes.current;
+                    let edit = self.edit_index();
+                    let mut rows = Vec::new();
+                    for (si, sc) in self.scenes.scenes.iter().enumerate() {
+                        if only_current && si != program && si != edit {
+                            continue;
+                        }
+                        for it in &sc.items {
+                            if let Some(p) = perf.get(&it.id) {
+                                rows.push(crate::docks::PerfRow {
+                                    id: it.id,
+                                    scene: sc.name.clone(),
+                                    name: it.name.clone(),
+                                    kind: it.source.kind_label(),
+                                    perf: p.clone(),
+                                });
+                            }
                         }
                     }
+                    self.perf_rows_cache = Some((now, rows));
                 }
-                let sys = self.engine.system();
+                let (sys_at, sys) = self.dock_system(now);
+                let rows = self
+                    .perf_rows_cache
+                    .take()
+                    .map(|(_, rows)| rows)
+                    .unwrap_or_default();
                 let outputs = self.engine.output_pids();
                 let fps = self.engine.status().fps.max(1.0);
                 crate::docks::perf_dock(
@@ -2940,6 +3491,8 @@ impl FerrousApp {
                     &mut self.settings.ui,
                     &mut self.smooth,
                 );
+                self.perf_rows_cache = Some((now, rows));
+                self.sysmon_cache = Some((sys_at, sys));
             }
         }
     }
@@ -2952,20 +3505,16 @@ impl FerrousApp {
             .or_else(|| self.preview_tex.as_ref().map(|t| t.id()))
     }
 
-    /// Each mixer channel's monitoring mode (0 off, 1 monitor only, 2 monitor and output), from
-    /// where it is saved: the device settings for Desktop/Mic, the scene item for a source.
-    fn channel_monitors(&self) -> std::collections::HashMap<String, u8> {
-        let mut m = std::collections::HashMap::new();
-        m.insert("desktop".to_string(), self.settings.audio.desktop_monitor);
-        m.insert("mic".to_string(), self.settings.audio.mic_monitor);
-        for e in &self.settings.audio.extra_inputs {
-            m.insert(e.id.clone(), e.monitor);
+    /// The system-monitor snapshot for the docks, refreshed at most 4 times a second. Taken out
+    /// of the field so the dock can also borrow the other `self` fields mutably; the caller puts
+    /// it back afterwards.
+    fn dock_system(&mut self, now: Instant) -> (Instant, ferrous_sysmon::Snapshot) {
+        match self.sysmon_cache.take() {
+            Some((t, snapshot)) if now.duration_since(t) < Duration::from_millis(250) => {
+                (t, snapshot)
+            }
+            _ => (now, self.engine.system()),
         }
-        for it in self.scenes.scenes.iter().flat_map(|s| &s.items) {
-            m.entry(format!("source-{}", it.id))
-                .or_insert(it.audio_monitor);
-        }
-        m
     }
 
     /// Sets a channel's monitoring as its settings window does (same storage, same effect).
@@ -3055,6 +3604,52 @@ impl FerrousApp {
             if !msg.is_empty() {
                 self.toast(msg, error);
             }
+        }
+    }
+
+    /// Shows the toast for background work (diagnostics, screenshots) that just finished.
+    fn poll_background_toasts(&mut self) {
+        let mut done = Vec::new();
+        self.bg_toasts.retain(|rx| match rx.try_recv() {
+            Ok(msg) => {
+                done.push(msg);
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => true,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => false,
+        });
+        for (msg, error) in done {
+            self.toast(msg, error);
+        }
+    }
+
+    /// Encodes and writes a PNG on a worker thread; the toast is shown when it finishes.
+    fn save_png_in_background(
+        &mut self,
+        ctx: &egui::Context,
+        path: std::path::PathBuf,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+        ok: String,
+    ) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.bg_toasts.push(rx);
+        let repaint = ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("screenshot".into())
+            .spawn(move || {
+                let msg =
+                    match image::RgbaImage::from_raw(width, height, rgba).map(|i| i.save(&path)) {
+                        Some(Ok(())) => (ok, false),
+                        Some(Err(e)) => (format!("Couldn't save the screenshot: {e}"), true),
+                        None => ("Couldn't save the screenshot".to_string(), true),
+                    };
+                let _ = tx.send(msg);
+                repaint.request_repaint();
+            });
+        if spawned.is_err() {
+            self.toast("Couldn't start the screenshot.", true);
         }
     }
 
@@ -3715,33 +4310,13 @@ impl FerrousApp {
             })
             .collect();
         // Which group (if any) a channel belongs to, and whether that group is collapsed into one
-        // row. A channel not in any group is always shown on its own.
-        let group_of: std::collections::HashMap<String, String> = self
-            .settings
-            .audio
-            .extra_inputs
-            .iter()
-            .filter_map(|e| e.group.clone().map(|g| (e.id.clone(), g)))
-            .collect();
+        // row. A channel not in any group is always shown on its own. Rows are cached: rebuilding
+        // them means walking every channel and cloning its group on each draw otherwise.
+        if !self.mixer_cache.matches(&channels, &self.settings) {
+            self.mixer_cache.rebuild(&channels, &self.settings);
+        }
         let collapsed_groups = self.settings.ui.mixer_collapsed_groups.clone();
-        // Channels in display order, grouped: `None` is a standalone channel, `Some(name)` is the
-        // first appearance of that group (carrying every member, in their original order).
-        let mut seen_groups: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let rows: Vec<(Option<String>, Vec<Arc<ferrous_audio::AudioChannel>>)> = channels
-            .iter()
-            .filter_map(|ch| match group_of.get(&ch.id) {
-                Some(g) if seen_groups.insert(g.clone()) => {
-                    let members: Vec<_> = channels
-                        .iter()
-                        .filter(|c| group_of.get(&c.id) == Some(g))
-                        .cloned()
-                        .collect();
-                    Some((Some(g.clone()), members))
-                }
-                Some(_) => None,
-                None => Some((None, vec![ch.clone()])),
-            })
-            .collect();
+        let rows = std::mem::take(&mut self.mixer_cache.rows);
         // The names given to the permanent channels (desktop/mic keep a separate built-in default;
         // extra channels, e.g. GoXLR's, just carry their own name).
         for ch in &channels {
@@ -3807,9 +4382,8 @@ impl FerrousApp {
         let vertical = self.settings.ui.mixer_vertical;
         let mut set_volume: Vec<(String, f32)> = Vec::new();
         let mut open_props = None;
-        // Each channel's monitoring, for its quick toggle (🎧).
+        // Each channel's monitoring, for its quick toggle (🎧), comes from the live channel.
         let mut toggle_monitor: Option<String> = None;
-        let monitors: std::collections::HashMap<String, u8> = self.channel_monitors();
         let mut toggle_layout = false;
         let mut toggle_group: Option<String> = None;
         let mut start_rename: Option<String> = None;
@@ -3964,12 +4538,7 @@ impl FerrousApp {
                                         if mute_button(ui, ch.muted(), mute_t).clicked() {
                                             ch.set_muted(!ch.muted());
                                         }
-                                        if monitor_button(
-                                            ui,
-                                            monitors.get(&ch.id).copied().unwrap_or(0),
-                                        )
-                                        .clicked()
-                                        {
+                                        if monitor_button(ui, ch.monitor() as u8).clicked() {
                                             toggle_monitor = Some(ch.id.clone());
                                         }
                                         if icon_button(ui, "⚙", false)
@@ -4024,12 +4593,7 @@ impl FerrousApp {
                                     {
                                         open_props = Some(ch.id.clone());
                                     }
-                                    if monitor_button(
-                                        ui,
-                                        monitors.get(&ch.id).copied().unwrap_or(0),
-                                    )
-                                    .clicked()
-                                    {
+                                    if monitor_button(ui, ch.monitor() as u8).clicked() {
                                         toggle_monitor = Some(ch.id.clone());
                                     }
                                     ui.label(
@@ -4059,7 +4623,9 @@ impl FerrousApp {
                                                 .truncate(),
                                         );
                                         if !ch.active() {
-                                            r.on_hover_text(format!("{name}: no device"));
+                                            r.on_hover_ui(|ui| {
+                                                ui.label(format!("{name}: no device"));
+                                            });
                                         }
                                     });
                                 });
@@ -4118,6 +4684,7 @@ impl FerrousApp {
                 }
             }
         });
+        self.mixer_cache.rows = rows;
         for (id, g) in set_volume {
             if let Some(ch) = channels.iter().find(|c| c.id == id) {
                 ch.set_volume(g);
@@ -4139,11 +4706,12 @@ impl FerrousApp {
             }
         }
         if let Some(id) = toggle_monitor {
-            let next = if monitors.get(&id).copied().unwrap_or(0) == 0 {
-                2
-            } else {
-                0
-            };
+            let current = channels
+                .iter()
+                .find(|c| c.id == id)
+                .map(|c| c.monitor() as u8)
+                .unwrap_or(0);
+            let next = if current == 0 { 2 } else { 0 };
             self.set_channel_monitor(&id, next);
         }
         if let Some(id) = open_props {
@@ -4588,8 +5156,32 @@ impl FerrousApp {
         let mut refresh_windows = false;
         let mut refresh_devices = false;
         let mut refresh_apps = false;
-        let audio_apps = self.audio_apps.clone();
-        let scene_names: Vec<String> = {
+        // Only the lists the selected source type actually shows are cloned: enumerating (and
+        // copying) every monitor, window and device for every source on every frame was wasted.
+        let (want_monitors, want_windows, want_devices, want_apps, want_scenes, want_clones) = self
+            .scenes
+            .scenes
+            .iter()
+            .flat_map(|s| &s.items)
+            .find(|i| i.id == id)
+            .map(|i| match &i.source {
+                SourceConfig::DisplayCapture { .. } => (true, false, false, false, false, false),
+                SourceConfig::WindowCapture { .. } | SourceConfig::GameCapture { .. } => {
+                    (false, true, false, false, false, false)
+                }
+                SourceConfig::VideoDevice { .. } => (false, false, true, false, false, false),
+                SourceConfig::ApplicationAudio { .. } => (false, false, false, true, false, false),
+                SourceConfig::Scene { .. } => (false, false, false, false, true, false),
+                SourceConfig::Clone { .. } => (false, false, false, false, false, true),
+                _ => (false, false, false, false, false, false),
+            })
+            .unwrap_or((false, false, false, false, false, false));
+        let audio_apps = if want_apps {
+            self.audio_apps.clone()
+        } else {
+            Vec::new()
+        };
+        let scene_names: Vec<String> = if want_scenes {
             let own = self.edit_scene().name.clone();
             self.scenes
                 .scenes
@@ -4597,16 +5189,37 @@ impl FerrousApp {
                 .map(|s| s.name.clone())
                 .filter(|n| *n != own)
                 .collect()
+        } else {
+            Vec::new()
         };
-        let clone_targets: Vec<(u64, String)> = self
-            .clonable_items()
-            .into_iter()
-            .filter(|(i, _)| *i != id)
-            .collect();
-        let video_devices = self.video_devices.clone();
-        let dshow_audio = self.dshow_audio_devices.clone();
-        let monitors = self.monitors.clone();
-        let windows = self.windows.clone();
+        let clone_targets: Vec<(u64, String)> = if want_clones {
+            self.clonable_items()
+                .into_iter()
+                .filter(|(i, _)| *i != id)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let video_devices = if want_devices {
+            self.video_devices.clone()
+        } else {
+            Vec::new()
+        };
+        let dshow_audio = if want_devices {
+            self.dshow_audio_devices.clone()
+        } else {
+            Vec::new()
+        };
+        let monitors = if want_monitors {
+            self.monitors.clone()
+        } else {
+            Vec::new()
+        };
+        let windows = if want_windows {
+            self.windows.clone()
+        } else {
+            Vec::new()
+        };
         let live_chain = self.engine.mixer().channel(&format!("source-{id}"));
         let Some(item) = self.item_mut(id) else {
             return;
@@ -4798,6 +5411,8 @@ impl FerrousApp {
                         });
                     }
                     SourceConfig::LinkReceiver { sender, pin } => {
+                        // The sender picker needs discovery; start it the first time this is shown.
+                        ferrous_link::discovery::start_listening();
                         let found = ferrous_link::discovered();
                         egui::ComboBox::from_id_salt("linksrc").selected_text(if sender.is_empty() { "Select a sender" } else { sender.as_str() }).width(220.0).show_ui(ui, |ui| {
                             for a in &found {
@@ -5384,16 +5999,19 @@ impl FerrousApp {
         let (main_px, vert_px) = std::mem::take(&mut self.preview_px);
         let (cw, _) = self.canvas_size();
         let vw = self.vertical_size().map(|(w, _)| w).unwrap_or(1080.0);
+        // An open projector only counts while its window is on screen (not minimized or
+        // covered); its frame skips asking for a picture otherwise.
+        let projector = self.projector_open && self.projector_shown;
         // Rounded up to 64 px so resizing a dock doesn't change it every frame.
         let fit =
             |px: u32, max: f32| -> u32 { (px.div_ceil(64) * 64).clamp(160, (max as u32).max(160)) };
         let cfg = ferrous_engine::PreviewConfig {
             enabled: self.settings.ui.preview_enabled
-                && (!minimised || self.projector_open)
-                && (main_px > 0 || vert_px > 0 || self.projector_open),
+                && (!minimised || projector)
+                && (main_px > 0 || vert_px > 0 || projector),
             // Nothing on screen shows the main canvas (its Preview dock closed, vertical-only): don't
             // draw its preview at all.
-            main: main_px > 0 || self.projector_open,
+            main: main_px > 0 || projector,
             vertical: vert_px > 0,
             // Behind a game the preview is rarely looked at: 30 fps at most (a lower cap of the user's stays).
             // An uncapped preview still can't show more frames than the window redraws, so use the UI
@@ -6854,6 +7472,40 @@ impl eframe::App for FerrousApp {
         std::time::Duration::from_secs(10)
     }
 
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // `logic` also runs before every normal pass, so only act when the whole
+        // app is hidden: the main window minimized or covered and no projector,
+        // multiview or other extra window on screen. Nothing can show a preview
+        // then, and eframe runs no UI pass, so stop the engine's preview work
+        // until the window comes back. A pending source screenshot still needs
+        // its picture, so keep watching that source.
+        let something_visible =
+            ctx.input(|i| i.raw.viewports.values().any(|v| v.visible() != Some(false)));
+        if something_visible {
+            return;
+        }
+        if self
+            .pending_shot
+            .is_some_and(|(_, at)| at.elapsed() > Duration::from_secs(4))
+        {
+            self.pending_shot = None;
+        }
+        self.preview_px = (0, 0);
+        let cfg = ferrous_engine::PreviewConfig {
+            enabled: false,
+            main: false,
+            vertical: false,
+            ..self.preview_sent.unwrap_or_default()
+        };
+        if self.preview_sent != Some(cfg) {
+            self.engine.set_preview_config(cfg);
+            self.preview_sent = Some(cfg);
+        }
+        self.engine
+            .watch_source(self.pending_shot.map(|(id, _)| id));
+        self.engine.set_multiview(false);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.fix_tiny_window(ui.ctx());
         // The window redraws at most `max_fps` times a second, however many things ask for a
@@ -6878,6 +7530,9 @@ impl eframe::App for FerrousApp {
         let ctx = ui.ctx().clone();
         // Ctrl+Shift+F12: save a PNG of this window (for bug reports and docs) under the settings folder.
         if ctx.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::F12)) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.bg_toasts.push(rx);
+            let repaint = ctx.clone();
             ctx.request_screenshot(move |img| {
                 let dir = ferrous_core::paths::config_dir().join("screenshots");
                 let _ = std::fs::create_dir_all(&dir);
@@ -6888,14 +7543,29 @@ impl eframe::App for FerrousApp {
                 let path = dir.join(format!("Ferrous Studio {stamp}.png"));
                 let [w, h] = img.size;
                 let rgba: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
-                let msg = match image::RgbaImage::from_raw(w as u32, h as u32, rgba)
-                    .map(|i| i.save(&path))
-                {
-                    Some(Ok(())) => format!("Screenshot saved to {}", path.display()),
-                    Some(Err(e)) => format!("Couldn't save the screenshot: {e}"),
-                    None => "Couldn't save the screenshot".to_string(),
-                };
-                log::info!("{msg}");
+                let ok = format!("Screenshot saved to {}", path.display());
+                // Encoding a full-window PNG takes long enough to freeze a frame: do it off
+                // the UI thread and report through the app's toast queue.
+                let spawned =
+                    std::thread::Builder::new()
+                        .name("screenshot".into())
+                        .spawn(move || {
+                            let msg = match image::RgbaImage::from_raw(w as u32, h as u32, rgba)
+                                .map(|i| i.save(&path))
+                            {
+                                Some(Ok(())) => (ok, false),
+                                Some(Err(e)) => {
+                                    (format!("Couldn't save the screenshot: {e}"), true)
+                                }
+                                None => ("Couldn't save the screenshot".to_string(), true),
+                            };
+                            log::info!("{}", msg.0);
+                            let _ = tx.send(msg);
+                            repaint.request_repaint();
+                        });
+                if spawned.is_err() {
+                    log::warn!("Couldn't start the screenshot thread");
+                }
             });
         }
         let (tid, tglass, tmotion) = match self.settings_win.theme_preview() {
@@ -7096,6 +7766,20 @@ impl Drop for FerrousApp {
             .library
             .save_profile(&self.active.profile, &self.settings);
     }
+}
+
+/// Whether one of the app's extra windows (an immediate viewport) is on
+/// screen. Minimized and fully covered windows show nothing, so their frame
+/// can skip drawing and asking the engine for a picture. Unknown (a platform
+/// that doesn't report it, or a window not created yet) counts as visible.
+fn viewport_visible(ctx: &egui::Context, id: egui::ViewportId) -> bool {
+    ctx.input(|i| {
+        i.raw
+            .viewports
+            .get(&id)
+            .and_then(|v| v.visible())
+            .unwrap_or(true)
+    })
 }
 
 /// Kind, duration and the kind's own options.
@@ -8024,4 +8708,192 @@ fn capture_limit_ui(ui: &mut egui::Ui, max_fps: &mut u32) {
             ui.add(egui::DragValue::new(max_fps).range(1..=240).suffix(" fps"));
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferrous_core::{Hotkey, SoundPad};
+
+    #[test]
+    fn pad_hotkeys_are_only_rebuilt_when_a_list_changes() {
+        let mut cache = PadHotkeys::default();
+        let hotkeys = vec![Hotkey {
+            keys: "F9".into(),
+            action: HotkeyAction::ToggleStreaming,
+        }];
+        let mut pads = vec![SoundPad {
+            id: "p1".into(),
+            hotkey: "Ctrl+1".into(),
+            ..Default::default()
+        }];
+        let merged = cache.refresh(&hotkeys, &pads).to_vec();
+        assert_eq!(merged.len(), 2, "general hotkey plus the pad's");
+        let generation = cache.generation;
+        assert_eq!(cache.refresh(&hotkeys, &pads), merged.as_slice());
+        assert_eq!(
+            cache.generation, generation,
+            "unchanged lists reuse the merged cache"
+        );
+        pads[0].hotkey = "Ctrl+2".into();
+        let merged = cache.refresh(&hotkeys, &pads);
+        assert!(merged.iter().any(|h| h.keys == "Ctrl+2"));
+        assert_eq!(
+            cache.generation,
+            generation + 1,
+            "a changed pad rebuilds it"
+        );
+    }
+
+    #[test]
+    fn mixer_layout_is_rebuilt_when_the_audio_settings_change() {
+        let mut cache = MixerCache::default();
+        let mut settings = Settings::default();
+        assert!(cache.matches(&[], &settings));
+        settings.ui.mixer_collapsed_groups.push("Group".into());
+        assert!(!cache.matches(&[], &settings));
+        cache.rebuild(&[], &settings);
+        assert!(cache.matches(&[], &settings));
+        assert_eq!(cache.collapsed, vec!["Group".to_string()]);
+    }
+
+    #[test]
+    fn scene_save_gate_throttles_comparisons_and_debounces_writes() {
+        let t0 = Instant::now();
+        let mut gate = SceneSaveGate::new(t0);
+        assert!(!gate.compare_due(t0 + Duration::from_millis(249)));
+        assert!(gate.compare_due(t0 + SCENE_COMPARE_INTERVAL));
+        assert!(!gate.compare_due(t0 + Duration::from_millis(499)));
+        assert!(gate.compare_due(t0 + Duration::from_millis(500)));
+        assert!(!gate.save_due(t0 + Duration::from_millis(1999)));
+        assert!(gate.save_due(t0 + SCENE_SAVE_DEBOUNCE));
+        gate.saved(t0 + SCENE_SAVE_DEBOUNCE);
+        assert!(!gate.save_due(t0 + Duration::from_millis(2500)));
+        assert!(!gate.compare_due(t0 + SCENE_SAVE_DEBOUNCE));
+        assert!(gate.compare_due(t0 + SCENE_SAVE_DEBOUNCE + SCENE_COMPARE_INTERVAL));
+    }
+
+    #[test]
+    fn scene_saver_coalesces_a_burst_into_the_newest_snapshot() {
+        let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
+        let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+        let writes = Arc::new(AtomicU32::new(0));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (w, s) = (writes.clone(), seen.clone());
+        let writer: Arc<SceneWriter> = Arc::new(move |job: &SceneSaveJob| {
+            let n = w.fetch_add(1, Ordering::SeqCst);
+            s.lock().push(job.scenes.current);
+            if n == 0 {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            }
+        });
+        let job = |current: usize| {
+            let mut scenes = SceneCollection::default();
+            scenes.current = current;
+            SceneSaveJob {
+                path: std::path::PathBuf::from("unused.json"),
+                scenes: Arc::new(scenes),
+                sync: false,
+            }
+        };
+        let mut saver = SceneSaver::with_writer(writer);
+        saver.schedule(job(0));
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the writer should start the first snapshot");
+        // While the first write is busy, these two replace each other instead of queueing.
+        saver.schedule(job(1));
+        saver.schedule(job(2));
+        release_tx.send(()).unwrap();
+        saver.flush();
+        assert_eq!(
+            writes.load(Ordering::SeqCst),
+            2,
+            "one write per snapshot kept"
+        );
+        assert_eq!(
+            *seen.lock(),
+            vec![0, 2],
+            "only the newest pending snapshot is written"
+        );
+    }
+
+    #[test]
+    fn scene_saver_flushes_the_last_edit_and_keeps_the_previous_file() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "ferrous-scene-saver-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scenes.json");
+        let mut first = SceneCollection::default();
+        first.add_scene("Second");
+        let mut second = first.clone();
+        second.current = 1;
+
+        let mut saver = SceneSaver::new();
+        saver.schedule(SceneSaveJob {
+            path: path.clone(),
+            scenes: Arc::new(first),
+            sync: true,
+        });
+        saver.flush();
+        assert_eq!(SceneCollection::load(&path).unwrap().current, 0);
+
+        saver.schedule(SceneSaveJob {
+            path: path.clone(),
+            scenes: Arc::new(second),
+            sync: false,
+        });
+        saver.flush();
+        assert_eq!(
+            SceneCollection::load(&path).unwrap().current,
+            1,
+            "the last edit reached disk"
+        );
+        assert_eq!(
+            SceneCollection::load(&dir.join("scenes.json.bak"))
+                .unwrap()
+                .current,
+            0,
+            "the previous version is kept as .bak"
+        );
+        drop(saver);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn goxlr_probe_publishes_its_result_off_the_ui_thread() {
+        let calls = Arc::new(AtomicU32::new(0));
+        let c = calls.clone();
+        let probe = GoxlrProbe::with_detect(Arc::new(move || {
+            c.fetch_add(1, Ordering::SeqCst);
+            Some(ferrous_audio::goxlr::GoxlrDevice {
+                mini: true,
+                channels: Vec::new(),
+                mic: None,
+            })
+        }));
+        probe.request();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let (generation, found) = loop {
+            if let Some(published) = probe.latest_since(0) {
+                break published;
+            }
+            assert!(Instant::now() < deadline, "the probe published nothing");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(generation, 1);
+        assert!(found.is_some_and(|d| d.mini));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            probe.latest_since(generation).is_none(),
+            "an already-read result is not reported twice"
+        );
+    }
 }

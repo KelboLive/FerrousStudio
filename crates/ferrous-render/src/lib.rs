@@ -11,7 +11,7 @@ mod gpufx;
 pub mod matte;
 pub mod transitions;
 
-use ferrous_core::{Transform, VideoFrame};
+use ferrous_core::{BlendMode, Transform, VideoFrame};
 use rayon::prelude::*;
 
 pub use ferrous_core::frame::FramePool;
@@ -28,6 +28,34 @@ pub struct Composed {
     pub gpu_total_ms: Option<f32>,
 }
 
+/// What a nested scene composed into its parent: the picture, the transform the parent draws it
+/// with, and whether it was a single item passed straight through.
+pub struct NestedComposition {
+    pub frame: VideoFrame,
+    /// Already carries the parent item's placement; the caller draws `frame` with this instead of
+    /// the item's own transform (whose scale/crop were folded in).
+    pub transform: Transform,
+    /// True when `frame` is the nested scene's one item (no canvas was allocated).
+    pub passed_through: bool,
+}
+
+/// How a nested scene should reach its parent.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NestedPlan {
+    /// One item: draw its frame with this transform, no transparent canvas at all.
+    PassThrough(Transform),
+    /// Compose the items on a canvas of `size`, with each layer's transform scaled by `scale` and
+    /// moved by `offset`, then draw the result with `transform`.
+    Compose {
+        size: (u32, u32),
+        scale: (f32, f32),
+        offset: (f32, f32),
+        transform: Transform,
+    },
+    /// Compose on the full canvas and draw it with this transform (nothing could be bounded).
+    Full(Transform),
+}
+
 /// Whichever compositor is in use. GPU when available, CPU otherwise.
 ///
 /// Compositions are memoised: when every layer is the same frame buffer
@@ -41,6 +69,9 @@ pub struct Renderer {
     pool: FramePool,
     /// Read the GPU result a frame late instead of waiting for it.
     pipelined: bool,
+    /// Compose on the slot the pipelined program frame isn't in (an auxiliary picture: multiview,
+    /// a source projector, studio or a Link's scene), so the program frame stays in flight.
+    auxiliary: bool,
     /// Have the GPU also produce the NV12 picture for encoders.
     nv12: bool,
     /// See [`Renderer::set_bgra`].
@@ -119,6 +150,127 @@ fn baked_layers<'a>(layers: &[Layer<'a>], baked: &'a [Option<VideoFrame>]) -> Ve
         .collect()
 }
 
+/// An even pixel count for a bounded canvas (2 is the smallest useful texture).
+fn even_pixels(v: f32) -> u32 {
+    let n = v.round().max(2.0) as u32;
+    n + (n & 1)
+}
+
+/// True when a layer paints exactly the whole nested canvas: same size, no crop/scale/offset/
+/// rotation, full opacity and normal blending.
+fn fills_canvas(layer: &Layer<'_>, canvas: (u32, u32)) -> bool {
+    let (f, t) = (layer.frame, &layer.transform);
+    layer.filters.is_empty()
+        && (f.width, f.height) == canvas
+        && t.crop == [0; 4]
+        && t.x == 0.0
+        && t.y == 0.0
+        && (t.scale_x - 1.0).abs() < 1e-6
+        && (t.scale_y - 1.0).abs() < 1e-6
+        && t.opacity >= 1.0
+        && !t.is_rotated()
+        && t.blend == BlendMode::Normal
+}
+
+/// A single item can stand in for its nested scene directly, drawn with the parent's own transform.
+///
+/// Only the exact case is allowed: the item is the whole canvas, pixel for pixel. A smaller item
+/// would be resampled once instead of twice and the canvas around it would clamp instead of being
+/// transparent, which changes its edges, so that goes through the bounded/whole composition.
+fn passthrough_transform(
+    layers: &[Layer<'_>],
+    canvas: (u32, u32),
+    outer: &Transform,
+) -> Option<Transform> {
+    let [layer] = layers else { return None };
+    fills_canvas(layer, canvas).then_some(*outer)
+}
+
+/// Whether the bounded composition is worth using for this scene.
+///
+/// Measured on a 1920x1080 realistic scene (see `measure_nested_quality_and_speed`): a single,
+/// unrotated item is 3.7-5.1x faster and stays at PSNR >= 53 dB / SSIM >= 0.9987 at fractional
+/// scales (0.5 and 0.25 are exact). Multi-item scenes were not faster on the CPU (0.9-1.1x) and
+/// dropped below PSNR 50 / SSIM 0.995; a rotated parent was slower and below PSNR 45 / SSIM 0.995
+/// even for a single item. Those keep the full-canvas composition.
+fn use_bounded(layers: &[Layer<'_>], outer: &Transform) -> bool {
+    layers.len() == 1 && !outer.is_rotated()
+}
+
+/// The geometric plan for a nested scene: pass a lone item through, compose only the area the
+/// parent's transform shows, or (when that would be larger than the canvas) compose it whole.
+///
+/// [`Renderer::compose_nested`] also applies `use_bounded` to the compose plan, because the
+/// measurement rejects multi-item and rotated-parent cases even when the geometry could be bounded.
+pub fn plan_nested(layers: &[Layer<'_>], canvas: (u32, u32), outer: &Transform) -> NestedPlan {
+    let (w, h) = canvas;
+    if w == 0
+        || h == 0
+        || !outer.scale_x.is_finite()
+        || !outer.scale_y.is_finite()
+        || outer.scale_x <= 0.0
+        || outer.scale_y <= 0.0
+    {
+        return NestedPlan::Full(*outer);
+    }
+    let [cl, ct, cr, cb] = outer.crop;
+    let cw = w.saturating_sub(cl.saturating_add(cr));
+    let ch = h.saturating_sub(ct.saturating_add(cb));
+    if cw == 0 || ch == 0 {
+        return NestedPlan::Full(*outer);
+    }
+    let (ow, oh) = outer.output_size(w, h);
+    if !(ow >= 1.0 && oh >= 1.0) {
+        return NestedPlan::Full(*outer);
+    }
+    if let Some(t) = passthrough_transform(layers, canvas, outer) {
+        return NestedPlan::PassThrough(t);
+    }
+    let size = (even_pixels(ow), even_pixels(oh));
+    // Zooming in is cheaper (and no worse) by composing at canvas size and letting the parent
+    // scale up, so only bound when the visible area is actually smaller.
+    if size.0 as u64 * size.1 as u64 >= w as u64 * h as u64 {
+        return NestedPlan::Full(*outer);
+    }
+    // Layer transforms are folded into this canvas, then the parent scales the (rounded) result
+    // back to exactly the output size, so total geometry stays identical.
+    let sx = size.0 as f32 / cw as f32;
+    let sy = size.1 as f32 / ch as f32;
+    let transform = Transform {
+        x: outer.x,
+        y: outer.y,
+        scale_x: ow / size.0 as f32,
+        scale_y: oh / size.1 as f32,
+        crop: [0; 4],
+        opacity: outer.opacity,
+        rotation: outer.rotation,
+        scale_filter: outer.scale_filter,
+        blend: outer.blend,
+    };
+    NestedPlan::Compose {
+        size,
+        scale: (sx, sy),
+        offset: (cl as f32, ct as f32),
+        transform,
+    }
+}
+
+/// A nested layer's transform on the bounded canvas: the parent's crop moves the origin and its
+/// scale multiplies positions and sizes.
+fn fold_transform(t: &Transform, scale: (f32, f32), offset: (f32, f32)) -> Transform {
+    Transform {
+        x: (t.x - offset.0) * scale.0,
+        y: (t.y - offset.1) * scale.1,
+        scale_x: t.scale_x * scale.0,
+        scale_y: t.scale_y * scale.1,
+        crop: t.crop,
+        opacity: t.opacity,
+        rotation: t.rotation,
+        scale_filter: t.scale_filter,
+        blend: t.blend,
+    }
+}
+
 pub enum Backend {
     Cpu(Compositor),
     Gpu(Box<GpuCompositor>),
@@ -134,6 +286,7 @@ impl Renderer {
                 memo: Memo::default(),
                 pool: FramePool::default(),
                 pipelined: false,
+                auxiliary: false,
                 nv12: false,
                 bgra: true,
                 nv12_jfif: false,
@@ -251,6 +404,14 @@ impl Renderer {
         self.pipelined = on;
     }
 
+    /// Compose pictures that are not the program (a multiview thumb, a source projector, a studio
+    /// preview, a Link's scene) without draining the program frame the pipelined read-back holds: they
+    /// use the other read-back slot, so the next program call returns its frame a frame late as usual
+    /// instead of re-priming. Turn it off before composing the program again. No effect on the CPU path.
+    pub fn set_auxiliary(&mut self, on: bool) {
+        self.auxiliary = on;
+    }
+
     /// Whether the GPU path should also produce NV12 for the encoders.
     pub fn set_nv12(&mut self, on: bool) {
         self.nv12 = on;
@@ -315,6 +476,8 @@ impl Renderer {
     pub fn compose_timed(&mut self, layers: &[Layer<'_>]) -> Composed {
         // A memoised frame only counts if it has what this frame needs.
         let gpu = matches!(self.backend, Backend::Gpu(_));
+        let pipelined = self.pipelined && !self.auxiliary;
+        let canvas = self.size();
         self.memoized = false;
         // A preview on the window's own device is the texture drawn by the last real composition:
         // an unchanged scene can reuse it as-is, so a memo hit is allowed once one exists. A
@@ -336,7 +499,7 @@ impl Renderer {
         if !forced {
             if let Some(frame) = self
                 .memo
-                .get(false, layers)
+                .get(false, canvas, layers)
                 .filter(|_| preview_ready && preview_matches)
                 .filter(|f| {
                     (!need_bgra || !f.data.is_empty())
@@ -375,7 +538,7 @@ impl Renderer {
                 } else {
                     (Vec::new(), false)
                 };
-                let frame = if self.pipelined {
+                let frame = if pipelined {
                     let (frame, is_current) = g.compose_pipelined(layers, buf, self.nv12);
                     // The frame that came back belongs to the inputs it was
                     // submitted with; remember it under those.
@@ -385,10 +548,13 @@ impl Renderer {
                         self.in_flight.take()
                     };
                     if let Some(inputs) = owner {
-                        self.memo.put_inputs(false, inputs, &frame);
+                        self.memo.put_inputs(false, canvas, inputs, &frame);
                     }
                     self.in_flight = Some(inputs_of(layers));
                     frame
+                } else if self.auxiliary {
+                    // Leave the program frame in flight untouched (see `set_auxiliary`).
+                    g.compose_auxiliary(layers, buf, self.nv12)
                 } else {
                     g.discard_pending();
                     self.in_flight = None;
@@ -416,8 +582,8 @@ impl Renderer {
                 }
             }
         };
-        if !self.pipelined || matches!(self.backend, Backend::Cpu(_)) {
-            self.memo.put(false, layers, &out.frame);
+        if !pipelined || matches!(self.backend, Backend::Cpu(_)) {
+            self.memo.put(false, canvas, layers, &out.frame);
         }
         // A passed-through source frame isn't ours to recycle.
         if !layers
@@ -434,16 +600,36 @@ impl Renderer {
 
     /// Composes onto a transparent canvas (for nested scenes, which must
     /// let what's beneath show through). Always on the CPU path.
+    ///
+    /// A nested scene should normally go through [`Renderer::compose_nested`], which passes a
+    /// full-canvas lone item straight through and bounds a single, unrotated item. Measured
+    /// multi-item bounded compositions were not faster on the CPU and lost SSIM, so those use this
+    /// full-canvas path.
+    ///
+    /// Design note (the remaining large item from the audit): the bounded CPU path below removes the
+    /// full-canvas allocation and the parent's full-canvas upload for a single-item PiP, but a live
+    /// nested scene still round-trips through BGRA. A GPU texture for the nested result would need a private-texture
+    /// `VideoFrame` variant, a draw of that texture as an ordinary parent layer (sampled by the same
+    /// shader as a shared source), and lifetime tracking in `GpuCompositor` so the memo entry owns
+    /// the texture (including when the GPU path is pipelined or auxiliary). That changes the shared
+    /// frame representation and the parent's texture binding, so it is deliberately left for its own
+    /// change rather than half-implemented here.
     pub fn compose_transparent(&mut self, layers: &[Layer<'_>]) -> VideoFrame {
-        if let Some(frame) = self.memo.get(true, layers) {
+        let size = self.size();
+        self.compose_transparent_at(layers, size)
+    }
+
+    /// [`Renderer::compose_transparent`] on a canvas of `size` (a nested scene bounded to what the
+    /// parent's transform shows). Memoised by the input frames/transforms/filters and the size.
+    fn compose_transparent_at(&mut self, layers: &[Layer<'_>], size: (u32, u32)) -> VideoFrame {
+        if let Some(frame) = self.memo.get(true, size, layers) {
             return frame;
         }
-        let (w, h) = self.size();
-        let mut c = Compositor::new(w, h);
+        let mut c = Compositor::new(size.0, size.1);
         c.background = [0, 0, 0, 0];
         let baked = bake_filters(layers);
         let (frame, _) = c.compose_timed_with(&baked_layers(layers, &baked), &mut self.pool);
-        self.memo.put(true, layers, &frame);
+        self.memo.put(true, size, layers, &frame);
         if !layers
             .iter()
             .any(|l| std::sync::Arc::ptr_eq(&l.frame.data, &frame.data))
@@ -451,6 +637,53 @@ impl Renderer {
             self.pool.track(&frame);
         }
         frame
+    }
+
+    /// Composes a scene nested in another one. `canvas` is the nested scene's own canvas and
+    /// `outer` the item's transform in the parent. A full-canvas single item is passed through
+    /// untouched; a single unrotated item is bounded to the area the parent shows (the returned
+    /// transform draws that smaller frame at exactly the original place and size); anything else
+    /// keeps the full transparent canvas, as measured in `measure_nested_quality_and_speed`.
+    pub fn compose_nested(
+        &mut self,
+        layers: &[Layer<'_>],
+        canvas: (u32, u32),
+        outer: Transform,
+    ) -> NestedComposition {
+        match plan_nested(layers, canvas, &outer) {
+            NestedPlan::PassThrough(transform) => NestedComposition {
+                frame: layers[0].frame.clone(),
+                transform,
+                passed_through: true,
+            },
+            NestedPlan::Compose {
+                size,
+                scale,
+                offset,
+                transform,
+            } if use_bounded(layers, &outer) => {
+                let mapped: Vec<Layer<'_>> = layers
+                    .iter()
+                    .map(|l| Layer {
+                        frame: l.frame,
+                        transform: fold_transform(&l.transform, scale, offset),
+                        filters: l.filters,
+                    })
+                    .collect();
+                NestedComposition {
+                    frame: self.compose_transparent_at(&mapped, size),
+                    transform,
+                    passed_through: false,
+                }
+            }
+            // A bounded multi-item scene measured no faster (and lower quality) than the full
+            // canvas, so it takes the same path as an unbounded one.
+            NestedPlan::Compose { .. } | NestedPlan::Full(_) => NestedComposition {
+                frame: self.compose_transparent(layers),
+                transform: outer,
+                passed_through: false,
+            },
+        }
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -511,6 +744,8 @@ struct Memo {
 
 struct MemoEntry {
     transparent: bool,
+    /// Canvas the entry was composed on (a bounded nested scene is smaller than the renderer's).
+    size: (u32, u32),
     inputs: Inputs,
     output: VideoFrame,
     used: u64,
@@ -519,8 +754,9 @@ struct MemoEntry {
 const MEMO_ENTRIES: usize = 8;
 
 impl Memo {
-    fn matches(e: &MemoEntry, transparent: bool, layers: &[Layer<'_>]) -> bool {
+    fn matches(e: &MemoEntry, transparent: bool, size: (u32, u32), layers: &[Layer<'_>]) -> bool {
         e.transparent == transparent
+            && e.size == size
             && e.inputs.len() == layers.len()
             && e.inputs.iter().zip(layers).all(|((d, w, h, t, f), l)| {
                 std::sync::Arc::ptr_eq(d, l.frame.identity())
@@ -531,24 +767,42 @@ impl Memo {
             })
     }
 
-    fn get(&mut self, transparent: bool, layers: &[Layer<'_>]) -> Option<VideoFrame> {
+    fn get(
+        &mut self,
+        transparent: bool,
+        size: (u32, u32),
+        layers: &[Layer<'_>],
+    ) -> Option<VideoFrame> {
         self.tick += 1;
         let tick = self.tick;
         let e = self
             .entries
             .iter_mut()
-            .find(|e| Self::matches(e, transparent, layers))?;
+            .find(|e| Self::matches(e, transparent, size, layers))?;
         e.used = tick;
         Some(e.output.clone())
     }
 
-    fn put(&mut self, transparent: bool, layers: &[Layer<'_>], output: &VideoFrame) {
-        self.put_inputs(transparent, inputs_of(layers), output);
+    fn put(
+        &mut self,
+        transparent: bool,
+        size: (u32, u32),
+        layers: &[Layer<'_>],
+        output: &VideoFrame,
+    ) {
+        self.put_inputs(transparent, size, inputs_of(layers), output);
     }
 
-    fn put_inputs(&mut self, transparent: bool, inputs: Inputs, output: &VideoFrame) {
+    fn put_inputs(
+        &mut self,
+        transparent: bool,
+        size: (u32, u32),
+        inputs: Inputs,
+        output: &VideoFrame,
+    ) {
         let entry = MemoEntry {
             transparent,
+            size,
             inputs,
             output: output.clone(),
             used: self.tick,
@@ -557,6 +811,7 @@ impl Memo {
         // replace that entry, so live scenes hold one slot, not eight.
         let same_layout = |e: &MemoEntry| {
             e.transparent == transparent
+                && e.size == size
                 && e.inputs.len() == entry.inputs.len()
                 && e.inputs.iter().zip(&entry.inputs).all(
                     |((_, w, h, t, f), (_, w2, h2, t2, f2))| {
@@ -1095,6 +1350,46 @@ mod tests {
         assert_eq!(&r.compose(&l(&a)).data[..4], &[255, 0, 0, 255]);
     }
 
+    /// An auxiliary composition (set with `set_auxiliary`) returns its own picture but leaves the
+    /// program frame in flight alone: the next program call still gets the frame submitted before the
+    /// auxiliary one, instead of re-priming and composing the program twice.
+    #[test]
+    fn an_auxiliary_compose_does_not_drain_the_program_pipeline() {
+        std::env::set_var("FERROUS_FORCE_GPU", "1");
+        let (mut r, err) = Renderer::new(32, 32, true);
+        if err.is_some() || !matches!(r.backend, Backend::Gpu(_)) {
+            eprintln!("no GPU; skipping");
+            return;
+        }
+        fn l(f: &VideoFrame) -> [Layer<'_>; 1] {
+            [Layer {
+                frame: f,
+                transform: Transform::default(),
+                filters: &[],
+            }]
+        }
+        let (red, blue, green) = (
+            VideoFrame::solid(32, 32, [255, 0, 0, 255]),
+            VideoFrame::solid(32, 32, [0, 0, 255, 255]),
+            VideoFrame::solid(32, 32, [0, 255, 0, 255]),
+        );
+        r.set_pipelined(true);
+        // Prime with red.
+        assert_eq!(&r.compose(&l(&red)).data[..4], &[255, 0, 0, 255]);
+        // An auxiliary picture (a multiview thumb) comes back current...
+        r.set_auxiliary(true);
+        assert_eq!(&r.compose(&l(&blue)).data[..4], &[0, 0, 255, 255]);
+        r.set_auxiliary(false);
+        // ...and the program picture is still the red frame submitted before it, not a re-primed
+        // green one (the drained path would return green here).
+        r.force_next_draw();
+        assert_eq!(
+            &r.compose(&l(&green)).data[..4],
+            &[255, 0, 0, 255],
+            "the program frame in flight survived the auxiliary composition"
+        );
+    }
+
     /// Only the visible part of an NV12 picture is uploaded and converted, and the result is the same picture
     /// as drawing the whole of it: every filter, scale, offset (hanging off any edge) and crop.
     #[test]
@@ -1561,6 +1856,482 @@ mod tests {
             filters: &three,
         }]);
         assert!(std::sync::Arc::ptr_eq(&b.data, &again.data));
+    }
+
+    /// A lone item stands in for its scene; multi-item scenes compose only the visible, even-sized
+    /// area; zooming in is not bounded (the full canvas is smaller).
+    #[test]
+    fn nested_plan_passes_single_items_through_and_bounds_multi_item_scenes() {
+        let a = VideoFrame::solid(100, 100, [0, 255, 0, 255]);
+        let b = VideoFrame::solid(100, 100, [255, 0, 0, 255]);
+        let identity = Transform::default();
+        let outer = Transform {
+            x: 50.0,
+            y: 50.0,
+            scale_x: 0.5,
+            scale_y: 0.5,
+            ..Default::default()
+        };
+        let one = [Layer {
+            frame: &a,
+            transform: identity,
+            filters: &[],
+        }];
+        assert_eq!(
+            plan_nested(&one, (100, 100), &outer),
+            NestedPlan::PassThrough(outer),
+            "a full-canvas item is the nested picture itself"
+        );
+
+        // A smaller single item isn't exact passed through (its edges resample differently), so it
+        // is bounded like any other scene.
+        let small = VideoFrame::solid(20, 10, [0, 255, 0, 255]);
+        let one = [Layer {
+            frame: &small,
+            transform: Transform {
+                x: 5.0,
+                y: 7.0,
+                scale_x: 2.0,
+                scale_y: 2.0,
+                ..Default::default()
+            },
+            filters: &[],
+        }];
+        let at = Transform {
+            x: 3.0,
+            y: 4.0,
+            scale_x: 0.5,
+            scale_y: 0.5,
+            ..Default::default()
+        };
+        match plan_nested(&one, (100, 100), &at) {
+            NestedPlan::Compose { size, .. } => assert_eq!(size, (50, 50)),
+            other => panic!("expected a bounded compose, got {other:?}"),
+        }
+
+        let two = [
+            Layer {
+                frame: &a,
+                transform: identity,
+                filters: &[],
+            },
+            Layer {
+                frame: &b,
+                transform: Transform {
+                    x: 1.0,
+                    ..Default::default()
+                },
+                filters: &[],
+            },
+        ];
+        // Measured: only a single, unrotated item gets the bounded path.
+        assert!(use_bounded(&one, &at));
+        assert!(!use_bounded(&two, &at));
+        assert!(!use_bounded(
+            &one,
+            &Transform {
+                rotation: 20.0,
+                ..at
+            }
+        ));
+        // A full-canvas item is still passed through exactly, rotation or not.
+        assert!(matches!(
+            plan_nested(
+                &[Layer {
+                    frame: &a,
+                    transform: identity,
+                    filters: &[]
+                }],
+                (100, 100),
+                &outer
+            ),
+            NestedPlan::PassThrough(_)
+        ));
+        // 100x100 cropped by 10 on every side is 80x80; at half scale the visible area is 40x40.
+        let crop = Transform {
+            x: 10.0,
+            y: 20.0,
+            scale_x: 0.5,
+            scale_y: 0.5,
+            crop: [10, 10, 10, 10],
+            ..Default::default()
+        };
+        match plan_nested(&two, (100, 100), &crop) {
+            NestedPlan::Compose {
+                size,
+                scale,
+                offset,
+                transform,
+            } => {
+                assert_eq!(size, (40, 40));
+                assert_eq!(scale, (0.5, 0.5));
+                assert_eq!(offset, (10.0, 10.0));
+                assert_eq!((transform.x, transform.y), (10.0, 20.0));
+                assert_eq!(transform.crop, [0; 4]);
+                assert_eq!((transform.scale_x, transform.scale_y), (1.0, 1.0));
+            }
+            other => panic!("expected a bounded compose, got {other:?}"),
+        }
+
+        // Odd output sizes round up to even, and the parent scale corrects the difference.
+        let odd = Transform {
+            scale_x: 0.33,
+            scale_y: 0.33,
+            ..Default::default()
+        };
+        match plan_nested(&two, (100, 100), &odd) {
+            NestedPlan::Compose {
+                size, transform, ..
+            } => {
+                assert_eq!(size, (34, 34));
+                assert!((transform.scale_x - 33.0 / 34.0).abs() < 1e-6);
+            }
+            other => panic!("expected a bounded compose, got {other:?}"),
+        }
+
+        // Enlarging is not bounded: the full canvas is the smaller texture.
+        let zoom = Transform {
+            scale_x: 2.0,
+            scale_y: 2.0,
+            ..Default::default()
+        };
+        assert_eq!(plan_nested(&two, (100, 100), &zoom), NestedPlan::Full(zoom));
+    }
+
+    /// A bounded nested scene is memoised at its size, and moving its parent (without resizing it)
+    /// reuses the same composition.
+    #[test]
+    fn a_bounded_nested_scene_is_memoised_and_moves_without_recomposing() {
+        let (mut r, _) = Renderer::new(100, 100, false);
+        let a = VideoFrame::solid(20, 20, [0, 255, 0, 255]);
+        let layers = [Layer {
+            frame: &a,
+            transform: Transform {
+                x: 5.0,
+                ..Default::default()
+            },
+            filters: &[],
+        }];
+        let outer = Transform {
+            x: 10.0,
+            y: 20.0,
+            scale_x: 0.5,
+            scale_y: 0.5,
+            ..Default::default()
+        };
+        let first = r.compose_nested(&layers, (100, 100), outer);
+        assert_eq!((first.frame.width, first.frame.height), (50, 50));
+        let again = r.compose_nested(&layers, (100, 100), outer);
+        assert!(
+            std::sync::Arc::ptr_eq(&first.frame.data, &again.frame.data),
+            "an unchanged nested scene must come from the memo"
+        );
+        let moved = r.compose_nested(&layers, (100, 100), Transform { x: 30.0, ..outer });
+        assert!(
+            std::sync::Arc::ptr_eq(&first.frame.data, &moved.frame.data),
+            "moving the parent doesn't change the bounded picture"
+        );
+        assert_eq!(moved.transform.x, 30.0);
+    }
+
+    /// Measurement for the nested-scene quality rule: dumps the old full-canvas composition and the
+    /// candidate bounded/pass-through one, plus CPU composition time per frame. Run with
+    /// `cargo test -p ferrous-render --lib measure_nested_quality -- --ignored --nocapture`, then
+    /// compare the PNGs with `ffmpeg -lavfi ssim` / `psnr`.
+    ///
+    /// This deliberately measures the geometry candidate even for multi-item scenes; the renderer
+    /// only takes the bounded path when `use_bounded` says the measurement supported it.
+    #[test]
+    #[ignore]
+    fn measure_nested_quality_and_speed() {
+        use std::time::Instant;
+
+        fn photo(w: u32, h: u32, seed: u32) -> VideoFrame {
+            let mut d = vec![0u8; (w * h * 4) as usize];
+            for (i, p) in d.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let (x, y) = ((i as u32 % w) as f32, (i as u32 / w) as f32);
+                let (fx, fy) = (x / w as f32, y / h as f32);
+                let n = ((i as u32)
+                    .wrapping_mul(1_103_515_245)
+                    .wrapping_add(seed * 97)
+                    >> 8) as u8;
+                let r = (128.0 + 90.0 * (fx * 9.0 + fy * 3.0).sin() + n as f32 * 0.12) as u8;
+                let g = (120.0 + 80.0 * (fy * 11.0 - fx * 4.0).cos() + n as f32 * 0.10) as u8;
+                let b = (96.0 + 100.0 * ((fx + fy) * 13.0).sin() + n as f32 * 0.08) as u8;
+                *p = [b, g, r, 255];
+            }
+            VideoFrame::new(w, h, d)
+        }
+
+        fn card(w: u32, h: u32, seed: u32, soft: bool) -> VideoFrame {
+            let mut d = vec![0u8; (w * h * 4) as usize];
+            for (i, p) in d.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let (x, y) = (i as u32 % w, i as u32 / w);
+                let (cx, cy) = (x as f32 / w as f32 - 0.5, y as f32 / h as f32 - 0.5);
+                let r = (cx * cx + cy * cy).sqrt() * 2.0;
+                let a = if soft {
+                    ((1.0 - r) * 3.5).clamp(0.0, 1.0)
+                } else if r < 0.82 {
+                    1.0
+                } else {
+                    0.0
+                };
+                let n = ((i as u32).wrapping_mul(2_654_435_761).wrapping_add(seed) >> 8) as u8;
+                let stripes = ((x as f32 * 0.35 + seed as f32).sin() * 60.0 + 120.0) as u8;
+                let b = 40 + (n >> 2);
+                let g = stripes.saturating_add(n / 8);
+                let red = 200 - (n >> 3);
+                *p = [b, g, red, (a * 255.0) as u8];
+            }
+            VideoFrame::new(w, h, d)
+        }
+
+        let canvas = (1920u32, 1080u32);
+        let bg = photo(canvas.0, canvas.1, 7);
+        let c1 = card(640, 360, 3, false);
+        let c2 = card(480, 270, 11, true);
+        let c3 = card(320, 320, 19, false);
+
+        let t1 = Transform {
+            x: 140.0,
+            y: 90.0,
+            scale_x: 0.9,
+            scale_y: 0.9,
+            ..Default::default()
+        };
+        let t2 = Transform {
+            x: 1080.0,
+            y: 610.0,
+            scale_x: 1.15,
+            scale_y: 1.15,
+            opacity: 0.85,
+            rotation: 8.0,
+            ..Default::default()
+        };
+        let t3 = Transform {
+            x: 760.0,
+            y: 330.0,
+            ..Default::default()
+        };
+        let multi = [
+            (bg.clone(), Transform::default()),
+            (c1.clone(), t1),
+            (c2.clone(), t2),
+            (c3.clone(), t3),
+        ];
+        // A PiP scene made of overlays with a transparent background (the common nested case).
+        let clear = [(c1.clone(), t1), (c2.clone(), t2), (c3.clone(), t3)];
+        let single_fill = [(bg.clone(), Transform::default())];
+        let single_small = [(
+            c1.clone(),
+            Transform {
+                x: 240.0,
+                y: 180.0,
+                ..Default::default()
+            },
+        )];
+
+        let outer = |scale: f32, rotation: f32| Transform {
+            x: 100.0,
+            y: 80.0,
+            scale_x: scale,
+            scale_y: scale,
+            rotation,
+            ..Default::default()
+        };
+        #[allow(clippy::type_complexity)] // a literal table of named measurement cases
+        let cases: [(&str, &[(VideoFrame, Transform)], Transform); 15] = [
+            ("multi-0.50", &multi, outer(0.5, 0.0)),
+            ("multi-0.25", &multi, outer(0.25, 0.0)),
+            ("multi-0.37", &multi, outer(0.37, 0.0)),
+            ("multi-0.50-rot20", &multi, outer(0.5, 20.0)),
+            ("clear-0.50", &clear, outer(0.5, 0.0)),
+            ("clear-0.25", &clear, outer(0.25, 0.0)),
+            ("clear-0.37", &clear, outer(0.37, 0.0)),
+            ("clear-0.50-rot20", &clear, outer(0.5, 20.0)),
+            ("single-fill-0.37", &single_fill, outer(0.37, 0.0)),
+            ("single-small-0.50", &single_small, outer(0.5, 0.0)),
+            ("single-small-0.37", &single_small, outer(0.37, 0.0)),
+            ("single-small-0.25", &single_small, outer(0.25, 0.0)),
+            ("single-small-0.75", &single_small, outer(0.75, 0.0)),
+            ("single-small-0.10", &single_small, outer(0.10, 0.0)),
+            ("single-small-0.37-rot20", &single_small, outer(0.37, 20.0)),
+        ];
+
+        fn layers_of(items: &[(VideoFrame, Transform)]) -> Vec<Layer<'_>> {
+            items
+                .iter()
+                .map(|(f, t)| Layer {
+                    frame: f,
+                    transform: *t,
+                    filters: &[],
+                })
+                .collect()
+        }
+
+        fn reference(
+            layers: &[Layer<'_>],
+            canvas: (u32, u32),
+            outer: Transform,
+            pool: &mut FramePool,
+        ) -> VideoFrame {
+            let mut nested = Compositor::new(canvas.0, canvas.1);
+            nested.background = [0, 0, 0, 0];
+            let (full, _) = nested.compose_timed_with(layers, pool);
+            pool.track(&full);
+            let mut parent = Compositor::new(canvas.0, canvas.1);
+            parent.background = [0, 0, 0, 255];
+            let (out, _) = parent.compose_timed_with(
+                &[Layer {
+                    frame: &full,
+                    transform: outer,
+                    filters: &[],
+                }],
+                pool,
+            );
+            pool.track(&out);
+            drop(full);
+            out
+        }
+
+        fn bounded(
+            layers: &[Layer<'_>],
+            canvas: (u32, u32),
+            outer: Transform,
+            pool: &mut FramePool,
+        ) -> VideoFrame {
+            let mut parent = Compositor::new(canvas.0, canvas.1);
+            parent.background = [0, 0, 0, 255];
+            match plan_nested(layers, canvas, &outer) {
+                NestedPlan::PassThrough(transform) => {
+                    let (out, _) = parent.compose_timed_with(
+                        &[Layer {
+                            frame: layers[0].frame,
+                            transform,
+                            filters: &[],
+                        }],
+                        pool,
+                    );
+                    pool.track(&out);
+                    out
+                }
+                NestedPlan::Compose {
+                    size,
+                    scale,
+                    offset,
+                    transform,
+                } => {
+                    let mapped: Vec<Layer<'_>> = layers
+                        .iter()
+                        .map(|l| Layer {
+                            frame: l.frame,
+                            transform: fold_transform(&l.transform, scale, offset),
+                            filters: l.filters,
+                        })
+                        .collect();
+                    let mut nested = Compositor::new(size.0, size.1);
+                    nested.background = [0, 0, 0, 0];
+                    let (frame, _) = nested.compose_timed_with(&mapped, pool);
+                    pool.track(&frame);
+                    let (out, _) = parent.compose_timed_with(
+                        &[Layer {
+                            frame: &frame,
+                            transform,
+                            filters: &[],
+                        }],
+                        pool,
+                    );
+                    pool.track(&out);
+                    drop(frame);
+                    out
+                }
+                NestedPlan::Full(transform) => reference(layers, canvas, transform, pool),
+            }
+        }
+
+        fn time(f: impl Fn(&mut FramePool) -> VideoFrame, iterations: usize) -> f64 {
+            let mut pool = FramePool::default();
+            for _ in 0..5 {
+                drop(f(&mut pool));
+            }
+            let t = Instant::now();
+            for _ in 0..iterations {
+                drop(f(&mut pool));
+            }
+            t.elapsed().as_secs_f64() * 1000.0 / iterations as f64
+        }
+
+        fn crop_bounds(outer: &Transform, canvas: (u32, u32)) -> (u32, u32, u32, u32) {
+            let (x0, y0, x1, y1) = outer.bounds(canvas.0, canvas.1);
+            let x0 = x0.floor().max(0.0) as u32;
+            let y0 = y0.floor().max(0.0) as u32;
+            let x1 = (x1.ceil() as i64).clamp(x0 as i64, canvas.0 as i64) as u32;
+            let y1 = (y1.ceil() as i64).clamp(y0 as i64, canvas.1 as i64) as u32;
+            (x0, y0, x1 - x0, y1 - y0)
+        }
+
+        fn delta(a: &VideoFrame, b: &VideoFrame, crop: (u32, u32, u32, u32)) -> (f64, u32) {
+            let (x0, y0, w, h) = crop;
+            let mut sum = 0u64;
+            let mut max = 0u32;
+            let mut n = 0u64;
+            for y in 0..h {
+                for x in 0..w {
+                    let i = (((y0 + y) * a.width + x0 + x) * 4) as usize;
+                    for c in 0..3 {
+                        let d = (a.data[i + c] as i32 - b.data[i + c] as i32).unsigned_abs();
+                        sum += d as u64;
+                        max = max.max(d);
+                        n += 1;
+                    }
+                }
+            }
+            (sum as f64 / n as f64, max)
+        }
+
+        fn save_crop(frame: &VideoFrame, crop: (u32, u32, u32, u32), path: &std::path::Path) {
+            let (x0, y0, w, h) = crop;
+            let mut out = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h {
+                for x in 0..w {
+                    let i = (((y0 + y) * frame.width + x0 + x) * 4) as usize;
+                    let o = ((y * w + x) * 4) as usize;
+                    out[o] = frame.data[i + 2];
+                    out[o + 1] = frame.data[i + 1];
+                    out[o + 2] = frame.data[i];
+                    out[o + 3] = 255;
+                }
+            }
+            image::RgbaImage::from_raw(w, h, out)
+                .unwrap()
+                .save(path)
+                .unwrap();
+        }
+
+        let dir = std::env::temp_dir().join("ferrous-nested-measure");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, items, outer) in cases {
+            let layers = layers_of(items);
+            let crop = crop_bounds(&outer, canvas);
+            let mut rpool = FramePool::default();
+            let mut npool = FramePool::default();
+            let ref_frame = reference(&layers, canvas, outer, &mut rpool);
+            let new_frame = bounded(&layers, canvas, outer, &mut npool);
+            save_crop(&ref_frame, crop, &dir.join(format!("{name}-ref.png")));
+            save_crop(&new_frame, crop, &dir.join(format!("{name}-new.png")));
+            let (mean, max) = delta(&ref_frame, &new_frame, crop);
+            drop(ref_frame);
+            drop(new_frame);
+            let ref_ms = time(|p| reference(&layers, canvas, outer, p), 100);
+            let new_ms = time(|p| bounded(&layers, canvas, outer, p), 100);
+            println!(
+                "CASE {name} crop {}x{} mean {mean:.4} max {max} ref_ms {ref_ms:.3} new_ms {new_ms:.3} speedup {:.2}x",
+                crop.2,
+                crop.3,
+                ref_ms / new_ms
+            );
+        }
+        println!("PNG DIR {}", dir.display());
     }
 
     #[test]

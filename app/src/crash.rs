@@ -99,6 +99,12 @@ pub fn install_native_crash_log() {
     };
 
     unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
+        // A fault inside this filter must not fault it again: the second entry just lets Windows
+        // handle the exception. The flag stays set because the process is on its way out anyway.
+        static IN_FILTER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if IN_FILTER.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return 0; // EXCEPTION_CONTINUE_SEARCH
+        }
         // SAFETY: Windows passes a valid pointer; everything below only reads from it.
         unsafe {
             let (mut code, mut addr) = (0u32, std::ptr::null_mut());
@@ -120,12 +126,12 @@ pub fn install_native_crash_log() {
                 let n = GetModuleFileNameW(Some(handle), &mut buf) as usize;
                 module = String::from_utf16_lossy(&buf[..n.min(buf.len())]);
             }
+            // No logger here: it allocates and takes locks, which can fault or deadlock when the
+            // crash happened inside them. The report file is the record this handler writes.
             let text = format!(
                 "Ferrous Studio {} native crash: exception 0x{code:08X} at {addr:p} in {module}\n",
                 env!("CARGO_PKG_VERSION")
             );
-            log::error!("{text}");
-            log::logger().flush();
             if let Ok(mut f) = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)

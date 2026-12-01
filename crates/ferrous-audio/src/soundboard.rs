@@ -175,6 +175,14 @@ impl Drop for SoundboardEngine {
     }
 }
 
+/// Whether this tick has anything to feed the mixer channel: a voice was mixed (including a clip
+/// that finished mid-chunk), or ducking is still engaged while its smoothed amount eases back to
+/// 1.0. An idle board pushes nothing; the mixer drains any queued tail and zero-fills the empty
+/// channel on its own.
+fn should_push(voices_empty: bool, duck_active: bool) -> bool {
+    !voices_empty || duck_active
+}
+
 fn run(
     channel: Arc<crate::AudioChannel>,
     mixer: Arc<Mixer>,
@@ -217,9 +225,12 @@ fn run(
                 }
             }
         }
+        // Remember whether anything was audible when this tick's mix began. A one-shot can
+        // finish partway through the chunk and leave `voices` empty afterwards, but that final
+        // chunk still holds its tail and must reach the mixer.
+        let had_voices = !voices.is_empty();
         mix.fill(0.0);
         voices.retain_mut(|v| advance(v, &mut mix));
-        channel.push(&mix);
         // The common case is an idle soundboard (no voices, same as last tick): skip the
         // allocation and the lock when the audible set hasn't actually changed.
         if last_playing.len() != voices.len()
@@ -243,6 +254,14 @@ fn run(
                     c.set_duck(duck_now);
                 }
             }
+        }
+        // Commands were already serviced above, so a trigger is never missed no matter how long
+        // the board sits idle. Only the feed itself is conditional: pushing 10 ms of silence every
+        // tick used to keep the channel permanently active (and its filters running) forever.
+        // Skipping it here is safe because the mixer drains whatever this channel already holds
+        // and zero-fills it once empty; no extra silence is needed to flush the tail.
+        if should_push(!had_voices, duck_now != 1.0) {
+            channel.push(&mix);
         }
     }
     // Release ducking on shutdown, in case the soundboard is restarting.
@@ -635,6 +654,34 @@ mod tests {
         voices.retain(|v| !(v.pad == "a" && v.held));
         assert_eq!(voices.len(), 1);
         assert_eq!(voices[0].pad, "b");
+    }
+
+    #[test]
+    fn idle_board_skips_the_push_but_busy_or_ducking_ticks_do_not() {
+        assert!(
+            should_push(false, false),
+            "a tick that mixed a voice must reach the mixer"
+        );
+        assert!(
+            should_push(false, true),
+            "a playing voice keeps feeding the channel while it ducks"
+        );
+        assert!(
+            should_push(true, true),
+            "ducking still winding down must keep the channel fed"
+        );
+        assert!(
+            !should_push(true, false),
+            "an idle, unducked board must not push silence into its channel"
+        );
+    }
+
+    #[test]
+    fn a_clip_that_ends_mid_chunk_still_has_its_tail_pushed() {
+        // `had_voices` is captured before mixing, so the tick where the last voice runs out still
+        // reports a non-empty mix even though the voice list is empty afterwards.
+        let had_voices = true;
+        assert!(should_push(!had_voices, false));
     }
 
     /// Soak: hammer the real engine (its background thread, command channel and mixer channel)

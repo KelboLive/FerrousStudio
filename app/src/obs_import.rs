@@ -3,9 +3,13 @@
 //! checklist of what still needs a human (devices, stream key, plugins).
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 
 use eframe::egui::{self, RichText};
 use ferrous_core::import_obs::{ImportReport, ObsInstall};
+use ferrous_core::{SceneCollection, Settings};
+use parking_lot::Mutex;
 
 use crate::theme;
 
@@ -26,6 +30,40 @@ pub enum Done {
     Failed { file: String, why: String },
 }
 
+/// A scene collection parsed on the worker; the app saves it on the UI thread.
+pub struct ParsedCollection {
+    pub stem: String,
+    pub collection: SceneCollection,
+    pub report: ImportReport,
+}
+
+/// Profile settings read on the worker; the app saves/selects it on the UI thread.
+pub struct ParsedProfile {
+    pub name: String,
+    pub settings: Settings,
+    pub notes: Vec<String>,
+}
+
+/// Everything the import worker produced, handed back once when it finishes.
+pub struct Finished {
+    pub collections: Vec<ParsedCollection>,
+    pub failures: Vec<Done>,
+    pub profile: Option<ParsedProfile>,
+    pub cancelled: bool,
+}
+
+#[derive(Default)]
+struct Job {
+    total: usize,
+    step: usize,
+    current: String,
+    collections: Vec<ParsedCollection>,
+    failures: Vec<Done>,
+    profile: Option<ParsedProfile>,
+    done: bool,
+    cancelled: bool,
+}
+
 #[derive(Default)]
 pub struct Wizard {
     step: usize,
@@ -36,6 +74,11 @@ pub struct Wizard {
     extra: Vec<PathBuf>,
     pub results: Vec<Done>,
     pub profile_done: Option<(String, Vec<String>)>,
+    /// OBS's folder is found off the UI thread (it walks AppData).
+    discover: Option<mpsc::Receiver<Option<ObsInstall>>>,
+    /// The import itself (parsing JSON, reading the profile), with a progress log and cancel path.
+    job: Option<Arc<Mutex<Job>>>,
+    cancel: Arc<AtomicBool>,
 }
 
 const STEPS: [&str; 4] = [
@@ -46,15 +89,155 @@ const STEPS: [&str; 4] = [
 ];
 
 impl Wizard {
-    pub fn open() -> Self {
+    pub fn open(ctx: &egui::Context) -> Self {
         let mut w = Wizard::default();
-        w.rescan();
+        w.start_discovery(ctx);
         w
     }
 
-    fn rescan(&mut self) {
-        self.install = ferrous_core::import_obs::detect();
-        self.load_install();
+    fn start_discovery(&mut self, ctx: &egui::Context) {
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("obs-discovery".into())
+            .spawn(move || {
+                let found = ferrous_core::import_obs::detect();
+                let _ = tx.send(found);
+                ctx.request_repaint();
+            });
+        if spawned.is_ok() {
+            self.discover = Some(rx);
+        }
+    }
+
+    fn poll_discovery(&mut self) {
+        let Some(rx) = &self.discover else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(found) => {
+                self.install = found;
+                self.discover = None;
+                self.load_install();
+            }
+            Err(mpsc::TryRecvError::Disconnected) => self.discover = None,
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
+    /// Starts the import on a worker thread. Progress is shown in step 2 and the results are
+    /// collected with [`Wizard::take_finished`] so the app can save/select them on the UI thread.
+    pub fn start(
+        &mut self,
+        collections: Vec<PathBuf>,
+        profile: Option<(String, PathBuf)>,
+        base: Settings,
+        ctx: &egui::Context,
+    ) {
+        if self.job.as_ref().is_some_and(|j| !j.lock().done) {
+            return;
+        }
+        self.cancel = Arc::new(AtomicBool::new(false));
+        let total = collections.len() + usize::from(profile.is_some());
+        let job = Arc::new(Mutex::new(Job {
+            total,
+            ..Default::default()
+        }));
+        self.job = Some(job.clone());
+        let cancel = self.cancel.clone();
+        let ctx = ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("obs-import".into())
+            .spawn(move || {
+                let cancelled = || cancel.load(Ordering::Relaxed);
+                for path in collections {
+                    if cancelled() {
+                        break;
+                    }
+                    let stem = path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or("Imported".into());
+                    job.lock().current = format!("Reading {stem}…");
+                    ctx.request_repaint();
+                    let result = ferrous_core::import_obs::import_file(&path);
+                    let mut j = job.lock();
+                    match result {
+                        Ok((collection, report)) => j.collections.push(ParsedCollection {
+                            stem,
+                            collection,
+                            report,
+                        }),
+                        Err(e) => j.failures.push(Done::Failed {
+                            file: stem,
+                            why: e.to_string(),
+                        }),
+                    }
+                    j.step += 1;
+                    drop(j);
+                    ctx.request_repaint();
+                }
+                if let Some((name, dir)) = profile {
+                    if !cancelled() {
+                        job.lock().current = format!("Reading profile {name}…");
+                        ctx.request_repaint();
+                        let mut settings = base;
+                        let applied = ferrous_core::import_obs::apply_profile(&dir, &mut settings);
+                        let mut j = job.lock();
+                        match applied {
+                            Ok(notes) => {
+                                j.profile = Some(ParsedProfile {
+                                    name,
+                                    settings,
+                                    notes,
+                                })
+                            }
+                            Err(e) => j.failures.push(Done::Failed {
+                                file: format!("profile {name}"),
+                                why: e.to_string(),
+                            }),
+                        }
+                        j.step += 1;
+                    }
+                }
+                let mut j = job.lock();
+                j.cancelled = cancelled();
+                j.current.clear();
+                j.done = true;
+                ctx.request_repaint();
+            });
+        if spawned.is_err() {
+            // Don't leave the wizard stuck on "Importing…".
+            if let Some(job) = &self.job {
+                let mut j = job.lock();
+                j.cancelled = true;
+                j.done = true;
+            }
+        }
+    }
+
+    /// Takes the worker's output once it has finished. A cancelled run is discarded and the
+    /// wizard goes back to the choose step.
+    pub fn take_finished(&mut self) -> Option<Finished> {
+        let job = self.job.as_ref()?;
+        let mut j = job.lock();
+        if !j.done {
+            return None;
+        }
+        let cancelled = j.cancelled;
+        let finished = Finished {
+            collections: std::mem::take(&mut j.collections),
+            failures: std::mem::take(&mut j.failures),
+            profile: j.profile.take(),
+            cancelled,
+        };
+        drop(j);
+        self.job = None;
+        if cancelled {
+            self.step = 1;
+            return Some(finished);
+        }
+        Some(finished)
     }
 
     fn load_install(&mut self) {
@@ -74,6 +257,7 @@ impl Wizard {
     }
 
     pub fn ui(&mut self, ctx: &egui::Context) -> Outcome {
+        self.poll_discovery();
         let mut out = Outcome::None;
         let mut open = true;
         egui::Window::new("Import from OBS Studio")
@@ -100,7 +284,38 @@ impl Wizard {
                     0 => self.intro(ui),
                     1 => out = self.choose(ui),
                     2 => {
-                        ui.label("Importing…");
+                        let Some(job) = self.job.clone() else {
+                            ui.label("Importing…");
+                            return;
+                        };
+                        let j = job.lock();
+                        let text = if j.current.is_empty() {
+                            "Reading OBS's files…".to_string()
+                        } else {
+                            j.current.clone()
+                        };
+                        ui.add(
+                            egui::ProgressBar::new(j.step as f32 / j.total.max(1) as f32)
+                                .text(text),
+                        );
+                        if j.done {
+                            if j.cancelled {
+                                ui.label("Cancelled.");
+                            } else {
+                                ui.label("Saving…");
+                            }
+                        } else {
+                            drop(j);
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label("Importing…");
+                                if ui.button("Cancel").clicked() {
+                                    self.cancel.store(true, Ordering::Relaxed);
+                                }
+                            });
+                            ui.ctx()
+                                .request_repaint_after(std::time::Duration::from_millis(150));
+                        }
                     }
                     _ => {
                         if self.done(ui) {
@@ -109,8 +324,14 @@ impl Wizard {
                     }
                 }
             });
+        if self.discover.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
         match (&out, open) {
-            (Outcome::None, false) => Outcome::Close,
+            (Outcome::None, false) => {
+                self.cancel.store(true, Ordering::Relaxed);
+                Outcome::Close
+            }
             _ => out,
         }
     }
@@ -157,11 +378,18 @@ impl Wizard {
                 );
             }
             None => {
-                ui.colored_label(
-                    theme::warn(),
-                    "Couldn't find OBS Studio's saved data on this computer.",
-                );
-                ui.label(RichText::new("It lives in your AppData folder as “obs-studio”. If OBS is on another computer, copy that whole folder here and choose it below. You can also just pick a scene collection file.").small());
+                if self.discover.is_some() {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Looking for OBS Studio's saved data…");
+                    });
+                } else {
+                    ui.colored_label(
+                        theme::warn(),
+                        "Couldn't find OBS Studio's saved data on this computer.",
+                    );
+                    ui.label(RichText::new("It lives in your AppData folder as “obs-studio”. If OBS is on another computer, copy that whole folder here and choose it below. You can also just pick a scene collection file.").small());
+                }
             }
         }
         ui.horizontal(|ui| {
@@ -175,10 +403,12 @@ impl Wizard {
                         ferrous_core::import_obs::scan(&dir.join("config").join("obs-studio"))
                     }) {
                         Some(found) => {
+                            self.discover = None;
                             self.install = Some(found);
                             self.load_install();
                         }
                         None => {
+                            self.discover = None;
                             ui.ctx()
                                 .data_mut(|d| d.insert_temp(egui::Id::new("obs_wiz_err"), true));
                         }
@@ -198,7 +428,7 @@ impl Wizard {
                 }
             }
             if ui.button("Look again").clicked() {
-                self.rescan();
+                self.start_discovery(ui.ctx());
             }
         });
         if ui
@@ -413,5 +643,55 @@ impl Wizard {
             .color(theme::muted()),
         );
         ui.button("Close").clicked()
+    }
+}
+
+impl Drop for Wizard {
+    fn drop(&mut self) {
+        // Closing the wizard must stop an import in progress; the worker checks this between
+        // files and is never joined on the UI thread.
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropping_the_wizard_cancels_the_import() {
+        let w = Wizard::default();
+        let cancel = w.cancel.clone();
+        drop(w);
+        assert!(cancel.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_cancelled_job_is_discarded_and_returns_to_choosing() {
+        let mut w = Wizard::default();
+        w.step = 2;
+        w.job = Some(Arc::new(Mutex::new(Job {
+            total: 1,
+            step: 1,
+            done: true,
+            cancelled: true,
+            ..Default::default()
+        })));
+        let finished = w.take_finished().expect("finished job");
+        assert!(finished.cancelled);
+        assert!(w.job.is_none());
+        assert_eq!(w.step, 1, "back to the choose step");
+    }
+
+    #[test]
+    fn an_unfinished_job_is_not_taken() {
+        let mut w = Wizard::default();
+        w.job = Some(Arc::new(Mutex::new(Job {
+            total: 2,
+            step: 1,
+            ..Default::default()
+        })));
+        assert!(w.take_finished().is_none());
+        assert!(w.job.is_some());
     }
 }

@@ -4,16 +4,17 @@
 //! FFmpeg writes BGRA frames to stdout and, when the input has audio,
 //! 48 kHz stereo f32 to a loopback TCP socket we listen on.
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read};
 use std::net::TcpListener;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use ferrous_core::VideoFrame;
+use ferrous_core::{FramePool, VideoFrame};
 use ferrous_encode::ffmpeg;
 use parking_lot::Mutex;
 
@@ -41,10 +42,83 @@ pub enum Input<'a> {
     },
 }
 
+/// Bound on the probe's network I/O, in microseconds, so a dead URL can't park the start thread for minutes.
+const PROBE_TIMEOUT_US: &str = "5000000";
+
+/// The URL scheme of `input` (lowercase), when it has one.
+fn url_scheme(input: &str) -> Option<String> {
+    let (scheme, _) = input.split_once("://")?;
+    if scheme.is_empty()
+        || !scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    {
+        return None;
+    }
+    Some(scheme.to_ascii_lowercase())
+}
+
+fn is_network_scheme(scheme: &str) -> bool {
+    matches!(
+        scheme,
+        "http"
+            | "https"
+            | "hls"
+            | "rtmp"
+            | "rtmps"
+            | "rtmpt"
+            | "rtmpe"
+            | "rtmpte"
+            | "rtsp"
+            | "rtsps"
+            | "srt"
+            | "udp"
+            | "tcp"
+            | "ftp"
+            | "ftps"
+            | "sftp"
+    )
+}
+
+/// Input options that bound a network probe. Local files get none, so their probe is unchanged.
+fn probe_timeout_args(input: &str) -> Vec<String> {
+    let Some(scheme) = url_scheme(input) else {
+        return Vec::new();
+    };
+    if !is_network_scheme(&scheme) {
+        return Vec::new();
+    }
+    let mut a: Vec<String> = ["-rw_timeout", PROBE_TIMEOUT_US]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    match scheme.as_str() {
+        // These protocols take a socket timeout in microseconds.
+        "http" | "https" | "hls" | "tcp" | "udp" | "srt" => {
+            a.extend(["-timeout".into(), PROBE_TIMEOUT_US.into()]);
+        }
+        "rtsp" | "rtsps" => a.extend(["-stimeout".into(), PROBE_TIMEOUT_US.into()]),
+        // RTMP's own timeout unit differs; `-rw_timeout` still bounds the generic I/O.
+        _ => {}
+    }
+    a
+}
+
+/// The command-line arguments for the `ffmpeg -i` stream probe.
+fn probe_args(input: &str) -> Vec<String> {
+    let mut a: Vec<String> = ["-hide_banner", "-nostdin"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    a.extend(probe_timeout_args(input));
+    a.extend(["-i".into(), input.to_string()]);
+    a
+}
+
 /// Whether a media input has an audio stream and its video frame rate, from one `ffmpeg -i` listing.
 fn probe_media(ffmpeg_path: &Path, input: &str) -> (bool, Option<u32>) {
     let out = ffmpeg::command(ffmpeg_path)
-        .args(["-hide_banner", "-nostdin", "-i", input])
+        .args(probe_args(input))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -87,13 +161,9 @@ fn parse_video_fps(text: &str) -> Option<u32> {
 /// (a single hitch), so this is hours of playback for any normal clip.
 const LOOP_REPEATS: usize = 5000;
 
-/// A looping file played with FFmpeg's `-stream_loop` hitches at every wrap: the decoder is flushed, and the
-/// few frames it was holding back are lost (about 4 frames, 130 ms, measured on a 30 fps H.264 clip). The concat
-/// demuxer instead keeps one decoder running over the file repeated back to back, with no gap.
-/// Writes that list (a temporary `.ffconcat` file) for `input` and returns its path; `None` when `input`
-/// isn't a local file.
-fn loop_list(input: &str) -> Option<String> {
-    let path = std::path::Path::new(input);
+/// The temporary concat list's path and expected contents for `input`; `None` when `input` isn't a local file.
+fn loop_list_target(input: &str) -> Option<(PathBuf, String)> {
+    let path = Path::new(input);
     if !path.is_file() {
         return None;
     }
@@ -115,8 +185,93 @@ fn loop_list(input: &str) -> Option<String> {
     for _ in 0..LOOP_REPEATS {
         text.push_str(&line);
     }
-    std::fs::write(&list, text).ok()?;
+    Some((list, text))
+}
+
+/// Writes the concat list only when its contents don't already match; returns whether it wrote the file.
+fn write_loop_list(list: &Path, text: &str) -> std::io::Result<bool> {
+    match std::fs::read(list) {
+        Ok(existing) if existing == text.as_bytes() => Ok(false),
+        _ => {
+            std::fs::write(list, text)?;
+            Ok(true)
+        }
+    }
+}
+
+/// A looping file played with FFmpeg's `-stream_loop` hitches at every wrap: the decoder is flushed, and the
+/// few frames it was holding back are lost (about 4 frames, 130 ms, measured on a 30 fps H.264 clip). The concat
+/// demuxer instead keeps one decoder running over the file repeated back to back, with no gap.
+/// Writes that list (a temporary `.ffconcat` file) for `input` and returns its path; `None` when `input`
+/// isn't a local file.
+fn loop_list(input: &str) -> Option<String> {
+    let (list, text) = loop_list_target(input)?;
+    write_loop_list(&list, &text).ok()?;
     Some(list.to_string_lossy().replace('\\', "/"))
+}
+
+#[derive(Default)]
+struct LoopFile {
+    refs: usize,
+    /// Whether this process created the file. A list that was already on disk is left alone on drop:
+    /// another process may be using it.
+    owned: bool,
+}
+
+fn loop_files() -> &'static Mutex<HashMap<PathBuf, LoopFile>> {
+    static FILES: OnceLock<Mutex<HashMap<PathBuf, LoopFile>>> = OnceLock::new();
+    FILES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Keeps one concat list alive for a source and removes it when the last source using it drops.
+struct LoopListGuard {
+    path: PathBuf,
+}
+
+impl LoopListGuard {
+    fn acquire(input: &str) -> Option<Self> {
+        let (path, text) = loop_list_target(input)?;
+        let existed = path.exists();
+        write_loop_list(&path, &text).ok()?;
+        let mut files = loop_files().lock();
+        match files.get_mut(&path) {
+            Some(entry) => entry.refs += 1,
+            None => {
+                files.insert(
+                    path.clone(),
+                    LoopFile {
+                        refs: 1,
+                        owned: !existed,
+                    },
+                );
+            }
+        }
+        Some(Self { path })
+    }
+}
+
+impl Drop for LoopListGuard {
+    fn drop(&mut self) {
+        let remove = {
+            let mut files = loop_files().lock();
+            match files.get_mut(&self.path) {
+                Some(entry) => {
+                    entry.refs = entry.refs.saturating_sub(1);
+                    if entry.refs == 0 {
+                        let remove = entry.owned;
+                        files.remove(&self.path);
+                        remove
+                    } else {
+                        false
+                    }
+                }
+                None => false,
+            }
+        };
+        if remove {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }
 
 /// Arguments for the input side.
@@ -217,42 +372,8 @@ pub fn parse_output_size(line: &str) -> Option<(u32, u32)> {
         })
 }
 
-/// Reuses frame buffers. A new 8 MB buffer (1080p BGRA) for every frame meant allocating and zeroing about
-/// 500 MB a second per source; instead, a frame that has been replaced is taken back once nothing else is
-/// holding it (the engine may still be drawing from it for a moment) and its memory is read into again.
-#[derive(Default)]
-struct FramePool {
-    free: Vec<Vec<u8>>,
-    waiting: std::collections::VecDeque<Arc<Vec<u8>>>,
-}
-
-impl FramePool {
-    /// A buffer of `len` bytes (contents are overwritten by the caller).
-    fn take(&mut self, len: usize) -> Vec<u8> {
-        for _ in 0..self.waiting.len() {
-            let Some(a) = self.waiting.pop_front() else {
-                break;
-            };
-            match Arc::try_unwrap(a) {
-                Ok(v) => self.free.push(v),
-                Err(a) => self.waiting.push_back(a),
-            }
-        }
-        match self.free.pop() {
-            Some(v) if v.len() == len => v,
-            _ => vec![0u8; len],
-        }
-    }
-
-    /// A replaced frame's data, to be reused once nobody else holds it.
-    fn give_back(&mut self, data: Arc<Vec<u8>>) {
-        // A few buffers at most: if the consumer holds on to more, the rest are simply freed.
-        if self.waiting.len() < 6 {
-            self.waiting.push_back(data);
-        }
-    }
-}
-
+/// Reuses frame buffers: [`ferrous_core::FramePool`] hands a replaced frame's memory back for the next
+/// `read_exact` (see [`FramePool::take_uninit`]), so a 1080p stream doesn't allocate and zero 8 MB per frame.
 pub struct FfmpegSource {
     latest: Arc<Mutex<Option<VideoFrame>>>,
     alive: Arc<AtomicBool>,
@@ -261,6 +382,8 @@ pub struct FfmpegSource {
     threads: Vec<JoinHandle<()>>,
     /// Devices are restarted by the engine when they die; finished files aren't.
     restart_on_exit: bool,
+    /// Removes the looping concat list this source created, once no live source uses it.
+    _loop_list: Option<LoopListGuard>,
 }
 
 impl FfmpegSource {
@@ -281,6 +404,15 @@ impl FfmpegSource {
             input,
             Input::Device { .. } | Input::Media { looping: true, .. }
         );
+        // Held until drop so the concat file is reused across starts and removed by its last owner.
+        let loop_list = match &input {
+            Input::Media {
+                input,
+                looping: true,
+                ..
+            } => LoopListGuard::acquire(input),
+            _ => None,
+        };
 
         let listener = if want_audio {
             Some(TcpListener::bind("127.0.0.1:0")?)
@@ -387,12 +519,13 @@ impl FfmpegSource {
                 let len = (w * h * 4) as usize;
                 let mut pool = FramePool::default();
                 loop {
-                    let mut buf = pool.take(len);
+                    // SAFETY: `read_exact` overwrites the whole buffer before it is read.
+                    let mut buf = unsafe { pool.take_uninit(len) };
                     if out.read_exact(&mut buf).is_err() || stop.load(Ordering::Relaxed) {
                         break;
                     }
                     if let Some(old) = latest.lock().replace(VideoFrame::new(w, h, buf)) {
-                        pool.give_back(old.data);
+                        pool.track(&old);
                     }
                 }
                 alive.store(false, Ordering::Relaxed);
@@ -454,6 +587,7 @@ impl FfmpegSource {
             child,
             threads,
             restart_on_exit,
+            _loop_list: loop_list,
         })
     }
 }
@@ -573,23 +707,97 @@ mod tests {
     #[test]
     fn frame_pool_reuses_buffers_once_released() {
         let mut pool = FramePool::default();
-        let mut a = pool.take(16);
+        let mut a = pool.take(16).0;
         a[0] = 7;
         let ptr = a.as_ptr();
         let shared = Arc::new(a);
         let held = shared.clone();
-        pool.give_back(shared);
+        pool.track_buffer(&shared);
+        drop(shared);
         // Still held elsewhere: a fresh buffer, and the old one keeps waiting.
-        let fresh = pool.take(16);
+        let fresh = pool.take(16).0;
         assert_ne!(fresh.as_ptr(), ptr);
         drop(held);
         // Released: the same memory comes back.
-        let again = pool.take(16);
+        let again = pool.take(16).0;
         assert_eq!(again.as_ptr(), ptr);
         drop(fresh);
+        drop(again);
         // A different size is never reused.
-        pool.give_back(Arc::new(again));
-        assert_eq!(pool.take(32).len(), 32);
+        let small = Arc::new(vec![0u8; 16]);
+        pool.track_buffer(&small);
+        assert_eq!(pool.take(32).0.len(), 32);
+    }
+
+    #[test]
+    fn probe_args_bound_network_inputs_only() {
+        let local = probe_args("clip.mp4");
+        assert_eq!(local.join(" "), "-hide_banner -nostdin -i clip.mp4");
+        assert!(!local.iter().any(|a| a == "-rw_timeout"));
+        assert!(!local.iter().any(|a| a == "-timeout" || a == "-stimeout"));
+
+        let http = probe_args("https://example.com/live/index.m3u8");
+        assert_eq!(
+            http.join(" "),
+            "-hide_banner -nostdin -rw_timeout 5000000 -timeout 5000000 \
+             -i https://example.com/live/index.m3u8"
+        );
+
+        let srt = probe_args("srt://example.com:9000?mode=caller");
+        assert!(srt.windows(2).any(|w| w == ["-rw_timeout", "5000000"]));
+        assert!(srt.windows(2).any(|w| w == ["-timeout", "5000000"]));
+
+        let rtsp = probe_args("rtsp://example.com/live");
+        assert!(rtsp.windows(2).any(|w| w == ["-rw_timeout", "5000000"]));
+        assert!(rtsp.windows(2).any(|w| w == ["-stimeout", "5000000"]));
+
+        // RTMP's own timeout unit differs, so it gets the generic I/O timeout only.
+        let rtmp = probe_args("rtmp://example.com/live/stream");
+        assert!(rtmp.windows(2).any(|w| w == ["-rw_timeout", "5000000"]));
+        assert!(!rtmp.iter().any(|a| a == "-timeout" || a == "-stimeout"));
+
+        // Only a URL scheme at the start is a network input.
+        assert!(probe_timeout_args("C:/clips/http://a.mp4").is_empty());
+    }
+
+    #[test]
+    fn concat_list_is_reused_and_removed_by_its_last_owner() {
+        let dir =
+            std::env::temp_dir().join(format!("ferrous-concat-reuse-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip = dir.join("reused clip.mp4");
+        std::fs::write(&clip, b"x").unwrap();
+        let input = clip.to_str().unwrap();
+        let (list, text) = loop_list_target(input).unwrap();
+
+        assert!(
+            write_loop_list(&list, &text).unwrap(),
+            "the first start writes the list"
+        );
+        assert!(
+            !write_loop_list(&list, &text).unwrap(),
+            "a matching list is reused instead of rewritten"
+        );
+        std::fs::write(&list, b"stale").unwrap();
+        assert!(
+            write_loop_list(&list, &text).unwrap(),
+            "a stale list is replaced"
+        );
+        assert_eq!(std::fs::read(&list).unwrap(), text.as_bytes());
+        assert_eq!(
+            std::fs::read_to_string(&list).unwrap().lines().count(),
+            1 + LOOP_REPEATS
+        );
+
+        std::fs::remove_file(&list).unwrap();
+        let first = LoopListGuard::acquire(input).unwrap();
+        let second = LoopListGuard::acquire(input).unwrap();
+        assert!(list.exists());
+        drop(first);
+        assert!(list.exists(), "another live source still uses the list");
+        drop(second);
+        assert!(!list.exists(), "the last owner removes its concat file");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
