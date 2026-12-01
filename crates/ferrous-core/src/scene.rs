@@ -91,6 +91,7 @@ pub enum SourceConfig {
     /// A web page (overlays, alerts, chat widgets) rendered by Chromium/Edge.
     Browser {
         url: String,
+        /// The page's viewport (layout) size.
         width: u32,
         height: u32,
         #[serde(default)]
@@ -98,6 +99,12 @@ pub enum SourceConfig {
         /// CSS injected into the page, e.g. to hide backgrounds.
         #[serde(default)]
         css: String,
+        /// Capture the page at the size the item is shown at instead of its full viewport.
+        /// The page still lays out at `width`x`height` (so it looks the same); only the captured
+        /// picture is smaller, which is what makes a large page shown small cheap to decode.
+        /// Off by default, so existing sources keep their exact behaviour.
+        #[serde(default)]
+        auto_size: bool,
     },
     /// Video/audio received from another Ferrous over Ferrous Link.
     /// `sender` is a discovered sender's name or a `host:port` address.
@@ -157,6 +164,40 @@ impl SourceConfig {
             SourceConfig::LinkReceiver { .. } => "Ferrous Link",
         }
     }
+}
+
+/// Smallest side an auto-sized browser capture shrinks to: below this the saving is noise, and
+/// tiny alerts would turn to mush.
+pub const BROWSER_CAPTURE_MIN: u32 = 64;
+/// Largest side an auto-sized browser capture will ask for (the same ceiling as the manual size).
+pub const BROWSER_CAPTURE_MAX: (u32, u32) = (3840, 2160);
+/// Auto-sizing captures this many pixels per shown pixel. Capturing exactly the shown size is
+/// cheaper still, but at 1:1 a page's fine text and sub-pixel edges land slightly differently from
+/// the full-size capture downscaled by the compositor (36.8-43.4 dB PSNR in our probe, content
+/// dependent, below the 45 dB gate); two samples per shown pixel clears the gate (51.6 dB) and
+/// still costs a quarter of a full-size capture at quarter size.
+pub const BROWSER_CAPTURE_SUPERSAMPLE: f32 = 2.0;
+
+/// Capture size for a browser page with a `native` viewport shown at `scale`.
+///
+/// Auto-sizing only ever shrinks the capture: a page shown at its own size or larger keeps
+/// capturing its full viewport, so its pixels are never upscaled. It captures
+/// [`BROWSER_CAPTURE_SUPERSAMPLE`] samples per shown pixel so text and UI edges keep their detail
+/// after the compositor's downscale. The result is rounded up to even (the compositor and 4:2:0
+/// encoders want even sizes), floored at [`BROWSER_CAPTURE_MIN`] and capped at the page's own size
+/// / [`BROWSER_CAPTURE_MAX`].
+pub fn browser_capture_size(native: (u32, u32), scale: (f32, f32)) -> (u32, u32) {
+    let even_up = |v: f32| -> u32 { (v.max(0.0).ceil() as u32).saturating_add(1) & !1 };
+    let axis = |n: u32, s: f32, max: u32| -> u32 {
+        // The page's own (even) size is the ceiling: asking for more would only upscale.
+        let cap = (n.max(16) & !1).max(16).min(max);
+        let wanted = n as f32 * s.max(0.0) * BROWSER_CAPTURE_SUPERSAMPLE;
+        even_up(wanted).max(BROWSER_CAPTURE_MIN.min(cap)).min(cap)
+    };
+    (
+        axis(native.0, scale.0, BROWSER_CAPTURE_MAX.0),
+        axis(native.1, scale.1, BROWSER_CAPTURE_MAX.1),
+    )
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1332,6 +1373,27 @@ mod tests {
         let mut c = SceneCollection::default();
         c.remove_scene(0);
         assert_eq!(c.scenes.len(), 1);
+    }
+
+    #[test]
+    fn browser_capture_size_rounds_floors_and_never_upscales() {
+        // Shown at its own size: capture the whole page (the supersample cap is the page itself).
+        assert_eq!(browser_capture_size((1920, 1080), (1.0, 1.0)), (1920, 1080));
+        // Shown at a third: two samples per shown pixel, still even.
+        assert_eq!(
+            browser_capture_size((1920, 1080), (1.0 / 3.0, 1.0 / 3.0)),
+            (1280, 720)
+        );
+        // Odd sizes round the capture up to even, but never past the page's own even size.
+        assert_eq!(browser_capture_size((1919, 1079), (0.3, 0.3)), (1152, 648));
+        assert_eq!(browser_capture_size((801, 601), (1.0, 1.0)), (800, 600));
+        // Tiny items keep a sane floor.
+        assert_eq!(browser_capture_size((1920, 1080), (0.001, 0.001)), (64, 64));
+        // Larger than the page (or a negative scale) never asks for an upscale.
+        assert_eq!(browser_capture_size((1920, 1080), (2.0, 2.0)), (1920, 1080));
+        assert_eq!(browser_capture_size((1920, 1080), (-1.0, 0.0)), (64, 64));
+        // The absolute ceiling applies even to a huge page.
+        assert_eq!(browser_capture_size((7680, 4320), (1.0, 1.0)), (3840, 2160));
     }
 }
 

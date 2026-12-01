@@ -472,6 +472,8 @@ pub struct EngineStatus {
 struct CachedSource {
     config: SourceConfig,
     source: Option<Box<dyn Source>>,
+    /// For an auto-sized browser: the live size its capture is taken at (see `CaptureSize`).
+    capture: Option<ferrous_capture::browser::CaptureSize>,
     last_attempt: Instant,
     error: Option<String>,
     size: (u32, u32),
@@ -491,7 +493,13 @@ struct CachedSource {
     shown: Option<(bool, Instant)>,
 }
 
-type StartResult = anyhow::Result<Box<dyn Source>>;
+struct LaunchedSource {
+    source: Box<dyn Source>,
+    /// Set for an auto-sized browser, whose capture size can follow the item while it runs.
+    capture: Option<ferrous_capture::browser::CaptureSize>,
+}
+
+type StartResult = anyhow::Result<LaunchedSource>;
 
 struct PendingStart {
     config: SourceConfig,
@@ -2890,6 +2898,8 @@ fn render_loop(
         fps,
         ffmpeg: ffmpeg_path,
         mixer: audio.mixer.clone(),
+        canvas: (video.base_width, video.base_height),
+        vertical_canvas: vertical.as_ref().map(|(size, _)| *size),
     };
     let mut next = Instant::now();
     let mut serial = 0u64;
@@ -4855,7 +4865,11 @@ fn collect_scene_layers(
         }
         if let Some(c) = cache.get_mut(&item.id) {
             if let Some(f) = latest {
-                c.size = (f.width, f.height);
+                // An auto-sized browser's frame is smaller than its page: report and draw it at
+                // the page's own size, so hit-testing, transitions and the picture all agree
+                // with what the viewer saw before the capture was shrunk.
+                let native = auto_browser_native(item, all);
+                c.size = native.unwrap_or((f.width, f.height));
                 let mut plan = Vec::new();
                 if item.video_filters.iter().any(|f| f.enabled) {
                     // On the GPU the filters run as passes over the layer's texture; a chain with a
@@ -4879,7 +4893,8 @@ fn collect_scene_layers(
                 } else {
                     c.filter_error = None;
                 }
-                slots.push((f, transform, plan));
+                let draw_t = transform_for_frame(item, &f, all, transform);
+                slots.push((f, draw_t, plan));
                 ids.push(item.id);
             }
             c.acc.0 += t.elapsed().as_secs_f32() * 1000.0;
@@ -5087,8 +5102,10 @@ fn compose_vertical(
         let Some(f) = frame else { continue };
         // The size the UI hit-tests with and OBS-imported layouts resolve against. The main canvas
         // records it too, but it isn't composed while only the vertical canvas is on screen.
+        // Auto-sized browser frames are smaller than the page, so report the page's size.
+        let native = auto_browser_native(item, Some(all));
         if let Some(c) = cache.get_mut(&item.id) {
-            c.size = (f.width, f.height);
+            c.size = native.unwrap_or((f.width, f.height));
         }
         let (t, visible) = scene.vertical_layout(item, canvas, main);
         if visible {
@@ -5116,7 +5133,8 @@ fn compose_vertical(
                     }),
                 }
             }
-            slots.push((f, t, plan));
+            let draw_t = transform_for_frame(item, &f, Some(all), t);
+            slots.push((f, draw_t, plan));
             ids.push(item.id);
         }
     }
@@ -5141,6 +5159,182 @@ struct SourceEnv {
     fps: u32,
     ffmpeg: PathBuf,
     mixer: Arc<Mixer>,
+    /// The program canvas (base resolution), for resolving vertical layouts.
+    canvas: (u32, u32),
+    /// The vertical canvas, when one is configured.
+    vertical_canvas: Option<(u32, u32)>,
+}
+
+/// The page size an auto-sized browser item is laid out at (its configured viewport), following a
+/// Source Clone to the original item.
+fn auto_browser_native(
+    item: &ferrous_core::SceneItem,
+    all: Option<&SceneCollection>,
+) -> Option<(u32, u32)> {
+    let source = match &item.source {
+        SourceConfig::Clone { source } => {
+            &all?
+                .scenes
+                .iter()
+                .flat_map(|s| &s.items)
+                .find(|i| i.id == *source)?
+                .source
+        }
+        source => source,
+    };
+    match source {
+        SourceConfig::Browser {
+            width,
+            height,
+            auto_size: true,
+            ..
+        } => Some(((*width).clamp(16, 3840), (*height).clamp(16, 2160))),
+        _ => None,
+    }
+}
+
+/// The transform to hand the compositor for `frame`. An auto-sized browser captures fewer pixels
+/// than its page's viewport, so scale and crop are mapped back into the page's own pixels: the
+/// picture lands exactly where the full-size capture did.
+fn transform_for_frame(
+    item: &ferrous_core::SceneItem,
+    frame: &VideoFrame,
+    all: Option<&SceneCollection>,
+    t: ferrous_core::Transform,
+) -> ferrous_core::Transform {
+    let Some((nw, nh)) = auto_browser_native(item, all) else {
+        return t;
+    };
+    if frame.width == 0
+        || frame.height == 0
+        || (frame.width, frame.height) == (nw.max(1), nh.max(1))
+    {
+        return t;
+    }
+    let (kx, ky) = (
+        nw as f32 / frame.width as f32,
+        nh as f32 / frame.height as f32,
+    );
+    // The item's crop is in page pixels; the frame has fewer, so map it down too.
+    let crop = [
+        (t.crop[0] as f32 / kx).round() as u32,
+        (t.crop[1] as f32 / ky).round() as u32,
+        (t.crop[2] as f32 / kx).round() as u32,
+        (t.crop[3] as f32 / ky).round() as u32,
+    ];
+    ferrous_core::Transform {
+        scale_x: t.scale_x * kx,
+        scale_y: t.scale_y * ky,
+        crop,
+        ..t
+    }
+}
+
+/// The scale a browser item is shown at: the larger of its program and vertical placements.
+fn shown_scale(
+    item: &ferrous_core::SceneItem,
+    scene: &ferrous_core::Scene,
+    env: &SourceEnv,
+) -> (f32, f32) {
+    let mut scale = (item.transform.scale_x, item.transform.scale_y);
+    if let Some(vc) = env.vertical_canvas {
+        let (vt, _) = scene.vertical_layout(item, vc, env.canvas);
+        scale.0 = scale.0.max(vt.scale_x);
+        scale.1 = scale.1.max(vt.scale_y);
+    }
+    scale
+}
+
+/// The capture size for every auto-sized browser, keyed by its item id. A Source Clone shares the
+/// original's capture, so the largest placement of any clone (and of the original) decides it: a
+/// big clone must not end up upscaling a capture sized for a small original.
+fn auto_capture_sizes(scenes: &SceneCollection, env: &SourceEnv) -> HashMap<u64, (u32, u32)> {
+    let mut max_scale: HashMap<u64, (f32, f32)> = HashMap::new();
+    let mut native: HashMap<u64, (u32, u32)> = HashMap::new();
+    for scene in &scenes.scenes {
+        for item in &scene.items {
+            let (id, source) = match &item.source {
+                SourceConfig::Clone { source } => {
+                    let Some(original) = scenes
+                        .scenes
+                        .iter()
+                        .flat_map(|s| &s.items)
+                        .find(|i| i.id == *source)
+                    else {
+                        continue;
+                    };
+                    if !matches!(
+                        original.source,
+                        SourceConfig::Browser {
+                            auto_size: true,
+                            ..
+                        }
+                    ) {
+                        continue;
+                    }
+                    (*source, &original.source)
+                }
+                source @ SourceConfig::Browser {
+                    auto_size: true, ..
+                } => (item.id, source),
+                _ => continue,
+            };
+            let SourceConfig::Browser { width, height, .. } = source else {
+                continue;
+            };
+            native.insert(id, ((*width).clamp(16, 3840), (*height).clamp(16, 2160)));
+            let scale = shown_scale(item, scene, env);
+            let e = max_scale.entry(id).or_insert((0.0, 0.0));
+            e.0 = e.0.max(scale.0);
+            e.1 = e.1.max(scale.1);
+        }
+    }
+    native
+        .into_iter()
+        .map(|(id, size)| {
+            let scale = max_scale.get(&id).copied().unwrap_or((1.0, 1.0));
+            (id, ferrous_core::scene::browser_capture_size(size, scale))
+        })
+        .collect()
+}
+
+/// Starts a source, auto-sizing browsers through their live capture handle.
+fn start_config_source(
+    config: &SourceConfig,
+    ctx: &ferrous_capture::SourceContext,
+    auto_capture: Option<(u32, u32)>,
+) -> StartResult {
+    if let SourceConfig::Browser {
+        url,
+        width,
+        height,
+        fps,
+        css,
+        auto_size: true,
+    } = config
+    {
+        let fps = if ctx.fps > 0 {
+            (*fps).min(ctx.fps)
+        } else {
+            *fps
+        };
+        let capture = auto_capture.unwrap_or((*width, *height));
+        let (source, size) = ferrous_capture::browser::BrowserSource::start_auto(
+            url,
+            (*width, *height),
+            capture,
+            fps,
+            css,
+        )?;
+        return Ok(LaunchedSource {
+            source: Box::new(source),
+            capture: Some(size),
+        });
+    }
+    Ok(LaunchedSource {
+        source: ferrous_capture::create_source(config, ctx)?,
+        capture: None,
+    })
 }
 
 /// Creates, recreates and drops sources so the cache matches every item in
@@ -5152,16 +5346,17 @@ fn sync_sources(
     shown: &HashSet<u64>,
     idle_grace: Duration,
 ) {
-    let mut wanted: HashMap<u64, &ferrous_core::SceneItem> = HashMap::new();
+    let mut wanted: HashMap<u64, (&ferrous_core::SceneItem, &ferrous_core::Scene)> = HashMap::new();
     for scene in &scenes.scenes {
         for item in &scene.items {
-            wanted.insert(item.id, item);
+            wanted.insert(item.id, (item, scene));
         }
     }
     // Sources (and filter chains) can take hundreds of milliseconds to drop; do it off the render
     // thread, like failed outputs.
     let mut retired_sources: Vec<Box<dyn Source>> = Vec::new();
     let mut retired_entries: Vec<CachedSource> = Vec::new();
+    let auto_sizes = auto_capture_sizes(scenes, env);
     let gone: Vec<u64> = cache
         .keys()
         .filter(|id| !wanted.contains_key(id))
@@ -5172,11 +5367,13 @@ fn sync_sources(
             retired_entries.push(c);
         }
     }
-    for (id, item) in wanted {
+    for (id, (item, _scene)) in wanted {
         let config = &item.source;
+        let auto_capture = auto_sizes.get(&id).copied();
         let entry = cache.entry(id).or_insert_with(|| CachedSource {
             config: config.clone(),
             source: None,
+            capture: None,
             last_attempt: Instant::now() - Duration::from_secs(60),
             error: None,
             size: (0, 0),
@@ -5205,6 +5402,7 @@ fn sync_sources(
         };
         if sleeping {
             entry.starting = None;
+            entry.capture = None;
             if let Some(s) = entry.source.take() {
                 log::debug!("source {id} ({}) idle, stopped", item.name);
                 retired_sources.push(s);
@@ -5219,6 +5417,7 @@ fn sync_sources(
             let updated = entry.source.as_mut().is_some_and(|s| s.update(config));
             entry.config = config.clone();
             if !updated {
+                entry.capture = None;
                 if let Some(s) = entry.source.take() {
                     retired_sources.push(s);
                 }
@@ -5228,9 +5427,15 @@ fn sync_sources(
         }
         let dead = entry.source.as_ref().is_some_and(|s| !s.is_alive());
         if dead {
+            entry.capture = None;
             if let Some(s) = entry.source.take() {
                 retired_sources.push(s);
             }
+        }
+        // The item was resized (or the vertical layout changed): take the new capture size while
+        // the page keeps running, its layout and state untouched.
+        if let (Some(size), Some(capture)) = (auto_capture, &entry.capture) {
+            capture.set(size.0, size.1);
         }
         if matches!(
             config,
@@ -5275,7 +5480,7 @@ fn sync_sources(
                 fps: env.fps,
             };
             if starts_instantly(config) {
-                let res = ferrous_capture::create_source(config, &ctx);
+                let res = start_config_source(config, &ctx, auto_capture);
                 finish_start(entry, item, res, channel);
             } else {
                 let (tx, rx) = crossbeam_channel::bounded::<StartResult>(1);
@@ -5284,7 +5489,7 @@ fn sync_sources(
                     .name(format!("start source {id}"))
                     .spawn(move || {
                         // Nobody waiting any more: the source is dropped here.
-                        let _ = tx.send(ferrous_capture::create_source(&cfg, &ctx));
+                        let _ = tx.send(start_config_source(&cfg, &ctx, auto_capture));
                     });
                 match spawned {
                     Ok(_) => {
@@ -5329,8 +5534,9 @@ fn finish_start(
     channel: Option<Arc<ferrous_audio::AudioChannel>>,
 ) {
     match res {
-        Ok(s) => {
-            entry.source = Some(s);
+        Ok(started) => {
+            entry.source = Some(started.source);
+            entry.capture = started.capture;
             entry.error = None;
             if let Some(ch) = &channel {
                 ch.set_volume(item.audio_volume);
@@ -5749,6 +5955,8 @@ mod idle_tests {
             fps: 60,
             ffmpeg: PathBuf::from("ffmpeg"),
             mixer: Arc::new(Mixer::default()),
+            canvas: (1920, 1080),
+            vertical_canvas: None,
         };
         let mut cache = HashMap::new();
         sync_sources(
@@ -5808,6 +6016,8 @@ mod idle_tests {
             fps: 60,
             ffmpeg: PathBuf::from("ffmpeg"),
             mixer: Arc::new(Mixer::default()),
+            canvas: (1920, 1080),
+            vertical_canvas: None,
         };
         let mut cache = HashMap::new();
         sync_sources(&mut cache, &c, &env, &on_screen, IDLE_GRACE);
@@ -5858,6 +6068,8 @@ mod idle_tests {
             fps: 60,
             ffmpeg: PathBuf::from("ffmpeg"),
             mixer: Arc::new(Mixer::default()),
+            canvas: (1920, 1080),
+            vertical_canvas: None,
         };
         let mut cache = HashMap::new();
         let shown = shown_items(&c, 0, None, None, &[]);
@@ -5909,6 +6121,8 @@ mod idle_tests {
             fps: 60,
             ffmpeg: PathBuf::from("ffmpeg"),
             mixer: Arc::new(Mixer::default()),
+            canvas: (1920, 1080),
+            vertical_canvas: None,
         };
         let mut cache = HashMap::new();
         let on_screen = shown_items(&c, 0, None, None, &[]);
@@ -6770,6 +6984,188 @@ mod auxiliary_preview_tests {
         assert_eq!(multiview_size((2560, 1440), 240), (240, 135));
     }
 
+    /// A browser item's auto capture is the largest of its program/vertical placements, never
+    /// bigger than the page itself, and only when the source opts in.
+    #[test]
+    fn auto_browser_capture_follows_the_shown_size_without_upscaling() {
+        let mut c = SceneCollection::default();
+        let id = c.add_item(
+            "page",
+            SourceConfig::Browser {
+                url: "https://example.com".into(),
+                width: 1920,
+                height: 1080,
+                fps: 30,
+                css: String::new(),
+                auto_size: true,
+            },
+        );
+        let set_scale = |c: &mut SceneCollection, sx: f32, sy: f32| {
+            let item = c.scenes[0].items.iter_mut().find(|i| i.id == id).unwrap();
+            item.transform.scale_x = sx;
+            item.transform.scale_y = sy;
+        };
+        let env = |vertical_canvas| SourceEnv {
+            fps: 60,
+            ffmpeg: PathBuf::from("ffmpeg"),
+            mixer: Arc::new(Mixer::default()),
+            canvas: (1920, 1080),
+            vertical_canvas,
+        };
+        let off = env(None);
+        let capture =
+            |c: &SceneCollection, env: &SourceEnv| auto_capture_sizes(c, env).get(&id).copied();
+
+        // A third of its size on the canvas: two samples per shown pixel.
+        set_scale(&mut c, 1.0 / 3.0, 1.0 / 3.0);
+        assert_eq!(capture(&c, &off), Some((1280, 720)));
+
+        // Larger than the page: no upscale.
+        set_scale(&mut c, 2.0, 2.0);
+        assert_eq!(capture(&c, &off), Some((1920, 1080)));
+
+        // A big vertical placement wins, so one capture serves both canvases.
+        set_scale(&mut c, 1.0 / 3.0, 1.0 / 3.0);
+        c.scenes[0]
+            .vertical
+            .push(ferrous_core::scene::VerticalPlacement {
+                item_id: id,
+                visible: true,
+                transform: ferrous_core::Transform {
+                    scale_x: 0.5,
+                    scale_y: 0.5,
+                    ..Default::default()
+                },
+            });
+        let vertical = env(Some((720, 1280)));
+        assert_eq!(capture(&c, &vertical), Some((1920, 1080)));
+
+        // Opting out keeps the old full-size capture.
+        c.scenes[0]
+            .items
+            .iter_mut()
+            .find(|i| i.id == id)
+            .unwrap()
+            .source = SourceConfig::Browser {
+            url: "https://example.com".into(),
+            width: 1920,
+            height: 1080,
+            fps: 30,
+            css: String::new(),
+            auto_size: false,
+        };
+        assert_eq!(capture(&c, &vertical), None);
+    }
+
+    /// A Source Clone shares its original's capture: a big clone must size the capture, or it
+    /// would upscale a picture sized for a small original.
+    #[test]
+    fn a_clone_sizes_the_shared_browser_capture() {
+        let mut c = SceneCollection::default();
+        let page = c.add_item(
+            "page",
+            SourceConfig::Browser {
+                url: "https://example.com".into(),
+                width: 1920,
+                height: 1080,
+                fps: 30,
+                css: String::new(),
+                auto_size: true,
+            },
+        );
+        c.scenes[0]
+            .items
+            .iter_mut()
+            .find(|i| i.id == page)
+            .unwrap()
+            .transform
+            .scale_x = 0.25;
+        c.scenes[0]
+            .items
+            .iter_mut()
+            .find(|i| i.id == page)
+            .unwrap()
+            .transform
+            .scale_y = 0.25;
+        let env = SourceEnv {
+            fps: 60,
+            ffmpeg: PathBuf::from("ffmpeg"),
+            mixer: Arc::new(Mixer::default()),
+            canvas: (1920, 1080),
+            vertical_canvas: None,
+        };
+        // Only the small original: a capture for it.
+        let sizes = auto_capture_sizes(&c, &env);
+        assert_eq!(sizes.get(&page), Some(&(960, 540)));
+
+        // A clone shown at full size needs a full-size capture.
+        let clone = c.add_item("clone", SourceConfig::Clone { source: page });
+        c.scenes[0]
+            .items
+            .iter_mut()
+            .find(|i| i.id == clone)
+            .unwrap()
+            .transform
+            .scale_x = 1.0;
+        c.scenes[0]
+            .items
+            .iter_mut()
+            .find(|i| i.id == clone)
+            .unwrap()
+            .transform
+            .scale_y = 1.0;
+        let sizes = auto_capture_sizes(&c, &env);
+        assert_eq!(sizes.get(&page), Some(&(1920, 1080)));
+    }
+
+    /// A smaller auto-sized frame is mapped back to the page's own pixels, so it lands where the
+    /// full-size capture did (scale and crop included).
+    #[test]
+    fn auto_browser_frames_map_back_to_the_page_size() {
+        let mut c = SceneCollection::default();
+        let id = c.add_item(
+            "page",
+            SourceConfig::Browser {
+                url: "https://example.com".into(),
+                width: 1920,
+                height: 1080,
+                fps: 30,
+                css: String::new(),
+                auto_size: true,
+            },
+        );
+        let mut item = c.scenes[0]
+            .items
+            .iter()
+            .find(|i| i.id == id)
+            .expect("added")
+            .clone();
+        item.transform.scale_x = 1.0 / 3.0;
+        item.transform.scale_y = 1.0 / 3.0;
+        item.transform.crop = [30, 0, 0, 0];
+        let frame = VideoFrame::new(640, 360, vec![0; 640 * 360 * 4]);
+        let t = transform_for_frame(&item, &frame, Some(&c), item.transform);
+        let (w, h) = t.output_size(frame.width, frame.height);
+        let (want_w, want_h) = item.transform.output_size(1920, 1080);
+        assert!((w - want_w).abs() < 1.0, "{w} vs {want_w}");
+        assert!((h - want_h).abs() < 1.0, "{h} vs {want_h}");
+        assert_eq!(t.crop, [10, 0, 0, 0], "crop moves into capture pixels");
+
+        // A non-auto browser (or a frame already at the page size) is left alone.
+        item.source = SourceConfig::Browser {
+            url: "https://example.com".into(),
+            width: 1920,
+            height: 1080,
+            fps: 30,
+            css: String::new(),
+            auto_size: false,
+        };
+        assert_eq!(
+            transform_for_frame(&item, &frame, Some(&c), item.transform),
+            item.transform
+        );
+    }
+
     /// The projector reads back its item's whole rectangle at the top-left, at the size the old
     /// full-canvas crop used (source size * fit, rounded, clamped to the canvas).
     #[test]
@@ -6843,6 +7239,8 @@ mod auxiliary_preview_tests {
             fps: 60,
             ffmpeg: PathBuf::from("ffmpeg"),
             mixer: Arc::new(Mixer::default()),
+            canvas: (1920, 1080),
+            vertical_canvas: None,
         };
         let mut cache = HashMap::new();
         let shown = shown_items(&scenes, 0, None, None, &[]);

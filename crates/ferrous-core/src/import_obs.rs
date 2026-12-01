@@ -200,6 +200,8 @@ fn map_source(kind: &str, s: &Value, name: &str) -> Result<SourceConfig, String>
                 height: s["height"].as_u64().unwrap_or(600) as u32,
                 fps: s["fps"].as_u64().unwrap_or(30) as u32,
                 css: s["css"].as_str().unwrap_or_default().to_string(),
+                // Imported layouts keep their exact OBS size; opting in is up to the user.
+                auto_size: false,
             }
         }
         "wasapi_process_output_capture" => {

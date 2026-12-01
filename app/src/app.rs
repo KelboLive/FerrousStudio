@@ -2313,6 +2313,9 @@ impl FerrousApp {
                     height: 600,
                     fps: 30,
                     css: String::new(),
+                    // New sources follow the size they're shown at (up to the page's own size),
+                    // so a page shown small doesn't decode the whole page every frame.
+                    auto_size: true,
                 },
             ),
             Kind::Scene => {
@@ -5481,14 +5484,21 @@ impl FerrousApp {
                             }
                         });
                     }
-                    SourceConfig::Browser { url, width, height, fps, css } => {
+                    SourceConfig::Browser { url, width, height, fps, css, auto_size } => {
                         ui.add(egui::TextEdit::singleline(url).hint_text("https://…").desired_width(f32::INFINITY));
                         ui.horizontal(|ui| {
+                            ui.label(RichText::new("Page size").small().color(theme::muted()));
                             ui.add(egui::DragValue::new(width).range(16..=3840));
                             ui.label("×");
                             ui.add(egui::DragValue::new(height).range(16..=2160));
                             ui.add(egui::DragValue::new(fps).range(1..=60).suffix(" fps"));
                         });
+                        ui.checkbox(auto_size, "Capture at the size it's shown on screen");
+                        ui.label(RichText::new(if *auto_size {
+                            "The page keeps this layout size; only the captured picture follows the item on the canvas. Shrinking the item costs less with no visible change, and resizing it updates live without reloading the page."
+                        } else {
+                            "The page is captured at its full page size. Turn this on to capture only what the item shows; a large page shown small costs much less."
+                        }).small().color(theme::muted()));
                         ui.label(RichText::new("Custom CSS").small().color(theme::muted()));
                         ui.add(egui::TextEdit::multiline(css).desired_rows(2).desired_width(f32::INFINITY).hint_text("body { background: transparent; }"));
                         ui.label(RichText::new("Rendered by Microsoft Edge (headless), transparent background.").small().color(theme::muted()));
