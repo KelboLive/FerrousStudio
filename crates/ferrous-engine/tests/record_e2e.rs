@@ -1396,28 +1396,39 @@ fn record_1440p_to_1080p(
     (path, st.render_ms, frames, stats, renderer)
 }
 
-/// One decoded frame as RGB24 at the file's own size.
+/// One decoded frame as RGB24 at the file's own size. A short recording may not have a frame at
+/// `secs` (a heavily loaded CI runner can write only a few frames); fall back to the first frame,
+/// which is the same static picture.
 fn decoded_rgb24(path: &Path, secs: f32) -> Vec<u8> {
-    let out = Command::new("ffmpeg")
-        .args(["-v", "error", "-ss", &secs.to_string(), "-i"])
-        .arg(path)
-        .args([
-            "-frames:v",
-            "1",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgb24",
-            "pipe:1",
-        ])
-        .output()
-        .expect("ffmpeg decodes a frame");
-    assert!(
-        out.status.success(),
-        "decoding failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    out.stdout
+    let decode = |at: f32| {
+        let out = Command::new("ffmpeg")
+            .args(["-v", "error", "-ss", &at.to_string(), "-i"])
+            .arg(path)
+            .args([
+                "-frames:v",
+                "1",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb24",
+                "pipe:1",
+            ])
+            .output()
+            .expect("ffmpeg decodes a frame");
+        assert!(
+            out.status.success(),
+            "decoding failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    };
+    let frame = decode(secs);
+    if !frame.is_empty() || secs <= 0.0 {
+        return frame;
+    }
+    let first = decode(0.0);
+    assert!(!first.is_empty(), "decoding produced no frame");
+    first
 }
 
 fn rgb_psnr(a: &[u8], b: &[u8]) -> f64 {
@@ -1504,6 +1515,7 @@ fn scaled_gpu_nv12_records_1440p_canvas_to_1080p() {
     println!(
         "CPU reference recording: render {cpu_render_ms:.2} ms/frame, {cpu_frames} frames, nv12 {cpu_stats:?}, {cpu_renderer}"
     );
+    assert!(cpu_frames > 0, "the CPU reference wrote no frames");
     assert_eq!(cpu_stats, Default::default(), "CPU path made NV12");
     let reference = decoded_rgb24(&cpu_path, 0.7);
     let db = rgb_psnr(&frame, &reference);
