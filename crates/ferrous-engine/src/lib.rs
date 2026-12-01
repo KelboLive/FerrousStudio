@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -603,6 +603,8 @@ const REPLAY_SEGMENT_SECS: u32 = 2;
 struct EncoderRequest {
     /// Attach to the vertical canvas's renderer instead of the program's.
     vertical: bool,
+    /// The Ferrous Link it belongs to; `None` for an output, which is never removed by a Link change.
+    tag: Option<u64>,
     config: ferrous_render::ferrous_nvenc::Config,
     sink: ferrous_render::ferrous_nvenc::Sink,
     reply: Sender<Result<(), String>>,
@@ -729,6 +731,7 @@ fn start_zero_copy(
     let (reply, rx) = crossbeam_channel::bounded(1);
     shared.encoder_requests.lock().push(EncoderRequest {
         vertical,
+        tag: None,
         config,
         sink,
         reply,
@@ -833,8 +836,9 @@ impl Engine {
         );
         shared.sysmon.set_disk_path(&settings.record.folder);
         let render = Some(spawn_render(shared.clone(), audio.clone(), &settings));
-        // After the render thread is up: a Hardware Link asks it for a GPU encoder (before, it waited
-        // 3 s for an answer that couldn't come and fell back to FFmpeg).
+        // After the render thread is up. A Hardware Link only starts listening here: its in-process
+        // GPU encoder is requested from the render loop once a receiver connects, so an enabled Link
+        // nobody watches holds no NVENC session (and settings changes never wait 3 s for one).
         sync_links(&shared, &audio, &settings);
         Self {
             shared,
@@ -2116,12 +2120,91 @@ fn render_loop(
             };
             let res = match target {
                 Some(t) => t
-                    .add_gpu_encoder(r.config, r.sink)
+                    .add_gpu_encoder_tagged(r.tag, r.config, r.sink)
                     .map(|_| ())
                     .map_err(|e| format!("{e:#}")),
                 None => Err("the vertical canvas is off".to_string()),
             };
             let _ = r.reply.send(res);
+        }
+        // An encoder that stopped (its output or Link went away) must leave even on a frame where
+        // nothing is being encoded any more; before, it was only pruned while an output was active.
+        compositor.encoders_prune();
+        if let Some((_, vr)) = vertical.as_mut() {
+            vr.encoders_prune();
+        }
+        // Ferrous Link GPU encoders: ask for one when its first receiver connects, so an enabled
+        // Hardware Link nobody watches holds no NVENC session or slot textures. The render thread
+        // attaches it at the top of the next frame; poll that answer without blocking.
+        let mut failed_links = Vec::new();
+        {
+            let mut links = shared.links.lock();
+            for l in links.iter_mut() {
+                if l.gpu == LinkGpuState::Starting {
+                    let reply = l.gpu_reply.take();
+                    let polled = reply.as_ref().map(|rx| rx.try_recv());
+                    match polled {
+                        Some(Ok(Ok(()))) => {
+                            l.gpu = LinkGpuState::Attached;
+                            log::info!(
+                                "Ferrous Link \"{}\": encoding on the GPU inside Ferrous Studio (zero copy)",
+                                l.cfg.name
+                            );
+                        }
+                        Some(Ok(Err(e))) => {
+                            l.gpu = LinkGpuState::Ffmpeg;
+                            log::warn!(
+                                "Ferrous Link \"{}\": GPU encoder not used ({e}); using FFmpeg",
+                                l.cfg.name
+                            );
+                            failed_links.push((l.tag, l.cfg.clone(), l.sc.clone(), l.interval));
+                        }
+                        Some(Err(crossbeam_channel::TryRecvError::Disconnected)) => {
+                            l.gpu = LinkGpuState::Ffmpeg;
+                            log::warn!(
+                                "Ferrous Link \"{}\": GPU encoder stopped before it started; using FFmpeg",
+                                l.cfg.name
+                            );
+                            failed_links.push((l.tag, l.cfg.clone(), l.sc.clone(), l.interval));
+                        }
+                        Some(Err(crossbeam_channel::TryRecvError::Empty)) => {
+                            l.gpu_reply = reply;
+                        }
+                        None => l.gpu = LinkGpuState::Ffmpeg,
+                    }
+                } else if link_gpu_encoder_due(l.sender.has_clients(), l.gpu) {
+                    if let Some(plan) = l.gpu_plan.take() {
+                        let (reply, rx) = crossbeam_channel::bounded(1);
+                        shared.encoder_requests.lock().push(EncoderRequest {
+                            vertical: false,
+                            tag: Some(l.tag),
+                            config: plan.config.clone(),
+                            sink: link_encoder_sink(&plan),
+                            reply,
+                        });
+                        l.gpu = LinkGpuState::Starting;
+                        l.gpu_reply = Some(rx);
+                    } else {
+                        l.gpu = LinkGpuState::Ffmpeg;
+                    }
+                }
+            }
+        }
+        // A Link's encoder goes when its Link does (removed, disabled, or restarted with a new tag);
+        // outputs have no tag and are never removed here. Copy the tags under the lock and drop the
+        // encoders after releasing it, so nothing that tears down NVENC holds up the Link list.
+        let live_tags: Vec<u64> = shared.links.lock().iter().map(|l| l.tag).collect();
+        let mut dropped = compositor.retain_encoders(|t| live_tags.contains(&t));
+        if let Some((_, vr)) = vertical.as_mut() {
+            dropped += vr.retain_encoders(|t| live_tags.contains(&t));
+        }
+        if dropped > 0 {
+            log::info!("dropped {dropped} GPU encoder(s) of Links that are gone");
+        }
+        // A Link whose in-process encoder couldn't start is restarted through FFmpeg on a worker:
+        // the port drain and encoder start never block a frame.
+        for (tag, cfg, sc, interval) in failed_links {
+            restart_link_with_ffmpeg(shared.clone(), audio.clone(), tag, cfg, sc, interval);
         }
         let pcfg = *shared.preview_cfg.lock();
         let preview_due = preview_is_due(&pcfg, frame_no, fps);
@@ -3072,18 +3155,81 @@ fn render_loop(
     }
 }
 
+/// Where a Link's in-process GPU encoder is in its life.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinkGpuState {
+    /// No in-process encoder: the sender encodes through FFmpeg.
+    Ffmpeg,
+    /// The sender is up with its stream input, waiting for the first receiver.
+    Waiting,
+    /// Asked the render thread for the encoder; the reply is polled.
+    Starting,
+    /// The compositor feeds it.
+    Attached,
+}
+
+/// Whether a Link should ask for its in-process encoder now: only on its first client, and only once.
+/// An enabled Hardware Link with nobody watching must not hold an NVENC session.
+fn link_gpu_encoder_due(has_clients: bool, state: LinkGpuState) -> bool {
+    has_clients && state == LinkGpuState::Waiting
+}
+
+/// A Hardware Link's in-process encoder, built when its first receiver connects.
+struct LinkGpuPlan {
+    config: ferrous_render::ferrous_nvenc::Config,
+    /// The sender's `external_stream` input: MPEG-TS from the in-process encoder.
+    input: Sender<Vec<u8>>,
+}
+
 struct ActiveLink {
+    /// Unique for each started sender: its GPU encoder carries it, so replacing the Link drops the
+    /// old encoder (output encoders have no tag and are left alone).
+    tag: u64,
     cfg: ferrous_core::LinkOutputSettings,
     sender: Arc<ferrous_link::LinkSender>,
+    /// How the sender was started, kept so a failed GPU encoder can be retried through FFmpeg.
+    sc: ferrous_link::sender::SenderConfig,
     interval: Duration,
     last_push: Instant,
     audio_stop: Arc<AtomicBool>,
+    gpu: LinkGpuState,
+    /// The encoder to attach when the first client connects (`Waiting` only).
+    gpu_plan: Option<LinkGpuPlan>,
+    /// The render thread's reply while `Starting`.
+    gpu_reply: Option<Receiver<Result<(), String>>>,
 }
 
 impl Drop for ActiveLink {
     fn drop(&mut self) {
         self.audio_stop.store(true, Ordering::Relaxed);
     }
+}
+
+/// Unique ids for Link senders (see [`ActiveLink::tag`]).
+fn next_link_tag() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Subscribes a Link's audio thread to its mixer track and returns its stop flag.
+fn spawn_link_audio(
+    sender: &Arc<ferrous_link::LinkSender>,
+    audio: &AudioEngine,
+    cfg: &ferrous_core::LinkOutputSettings,
+) -> Arc<AtomicBool> {
+    let audio_stop = Arc::new(AtomicBool::new(false));
+    if cfg.audio {
+        let rx = audio.subscribe_track(cfg.audio_track);
+        let (s, stop) = (sender.clone(), audio_stop.clone());
+        thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                if let Ok(chunk) = rx.recv_timeout(Duration::from_millis(100)) {
+                    s.push_audio(&chunk);
+                }
+            }
+        });
+    }
+    audio_stop
 }
 
 /// Starts/stops Ferrous Link outputs to match the settings.
@@ -3103,8 +3249,7 @@ fn sync_links(shared: &Shared, audio: &AudioEngine, settings: &Settings) {
         }
         drop(sender); // the last reference: closes the listener and records the port as just released
     }
-    // (The new links are built without holding the lock: starting a GPU encoder waits for the render
-    // thread, which takes that lock every frame.)
+    // (The new links are built without holding the lock.)
     let v = &settings.video;
     for cfg in settings.links.iter().filter(|l| l.enabled) {
         let fps = if cfg.fps == 0 {
@@ -3129,31 +3274,32 @@ fn sync_links(shared: &Shared, audio: &AudioEngine, settings: &Settings) {
             ffmpeg: ferrous_encode::ffmpeg::locate(&settings.ffmpeg_path),
             external_stream: false,
         };
-        match start_link_sender(shared, sc, cfg, settings) {
-            Ok(sender) => {
+        // Kept on the Link so a GPU encoder that can't start at its first client can be replaced by
+        // the FFmpeg path without waiting for the next settings change.
+        let restart = sc.clone();
+        match start_link_sender(sc, cfg, settings) {
+            Ok((sender, plan)) => {
                 let sender = Arc::new(sender);
-                let audio_stop = Arc::new(AtomicBool::new(false));
-                if cfg.audio {
-                    let rx = audio.subscribe_track(cfg.audio_track);
-                    let (s, stop) = (sender.clone(), audio_stop.clone());
-                    thread::spawn(move || {
-                        while !stop.load(Ordering::Relaxed) {
-                            if let Ok(chunk) = rx.recv_timeout(Duration::from_millis(100)) {
-                                s.push_audio(&chunk);
-                            }
-                        }
-                    });
-                }
+                let audio_stop = spawn_link_audio(&sender, audio, cfg);
                 let _ = shared.events.try_send(EngineEvent::Info(format!(
                     "Ferrous Link \"{}\" ready on port {}",
                     cfg.name, sender.port
                 )));
                 links.push(ActiveLink {
+                    tag: next_link_tag(),
                     cfg: cfg.clone(),
                     sender,
+                    sc: restart,
                     interval: Duration::from_secs_f64(1.0 / fps.max(1) as f64),
                     last_push: Instant::now() - Duration::from_secs(1),
                     audio_stop,
+                    gpu: if plan.is_some() {
+                        LinkGpuState::Waiting
+                    } else {
+                        LinkGpuState::Ffmpeg
+                    },
+                    gpu_plan: plan,
+                    gpu_reply: None,
                 });
             }
             Err(e) => {
@@ -3164,18 +3310,20 @@ fn sync_links(shared: &Shared, audio: &AudioEngine, settings: &Settings) {
             }
         }
     }
+    // The render loop drops the encoders of the Links that are gone (by tag) as soon as it sees this
+    // list; output encoders have no tag and are left alone.
     *shared.links.lock() = links;
 }
 
 /// Starts a link's sender. A Hardware link of the program picture with an NVIDIA encoder is fed by an
 /// in-process GPU encoder straight from the canvas (no read-back, no FFmpeg on this PC), the way
-/// recording is; anything else, or any failure starting that, uses the FFmpeg encoder.
+/// recording is; anything else uses the FFmpeg encoder. The GPU encoder itself is created only when
+/// the first receiver connects (the render loop asks for it), so an idle Link holds no NVENC session.
 fn start_link_sender(
-    shared: &Shared,
     mut sc: ferrous_link::sender::SenderConfig,
     cfg: &ferrous_core::LinkOutputSettings,
     settings: &Settings,
-) -> anyhow::Result<ferrous_link::LinkSender> {
+) -> anyhow::Result<(ferrous_link::LinkSender, Option<LinkGpuPlan>)> {
     use ferrous_render::ferrous_nvenc::{Codec, Config, Rate};
     let v = &settings.video;
     let gpu = match &cfg.codec {
@@ -3215,53 +3363,108 @@ fn start_link_sender(
         _ => None,
     };
     if let Some(config) = gpu {
+        // The sender accepts the in-process encoder's MPEG-TS; the encoder is requested later.
         sc.external_stream = true;
-        let sender = ferrous_link::LinkSender::start(sc.clone())?;
+        let sender = ferrous_link::LinkSender::start(sc)?;
         let input = sender.stream_input().expect("external stream requested");
-        let kind = if config.codec == Codec::Hevc {
-            ferrous_output::es_mux::EsKind::Hevc
-        } else {
-            ferrous_output::es_mux::EsKind::H264
-        };
-        let mut mux = ferrous_output::es_mux::EsMux::new(kind, config.fps, config.output);
-        let sink: ferrous_render::ferrous_nvenc::Sink = Box::new(move |p| {
-            let mut buf = Vec::with_capacity(p.data.len() + p.data.len() / 180 * 8 + 1024);
-            mux.frame(p.data, p.pts, p.dts, p.keyframe, &mut buf);
-            match input.send_timeout(buf, Duration::from_millis(500)) {
-                Ok(()) => true,
-                Err(crossbeam_channel::SendTimeoutError::Timeout(_)) => true, // a stalled receiver; it rejoins at a keyframe
-                Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => false,
-            }
-        });
-        let (reply, rx) = crossbeam_channel::bounded(1);
-        shared.encoder_requests.lock().push(EncoderRequest {
-            vertical: false,
-            config,
-            sink,
-            reply,
-        });
-        match rx.recv_timeout(Duration::from_secs(3)) {
-            Ok(Ok(())) => {
-                log::info!(
-                    "Ferrous Link \"{}\": encoding on the GPU inside Ferrous Studio (zero copy)",
-                    cfg.name
-                );
-                return Ok(sender);
-            }
-            Ok(Err(e)) => log::warn!(
-                "Ferrous Link \"{}\": GPU encoder not used ({e}); using FFmpeg",
-                cfg.name
-            ),
-            Err(_) => log::warn!(
-                "Ferrous Link \"{}\": GPU encoder didn't start in time; using FFmpeg",
-                cfg.name
-            ),
-        }
-        // Free the port before starting again on the FFmpeg path.
-        drop(sender);
-        sc.external_stream = false;
+        return Ok((sender, Some(LinkGpuPlan { config, input })));
     }
-    ferrous_link::LinkSender::start(sc)
+    Ok((ferrous_link::LinkSender::start(sc)?, None))
+}
+
+/// The sink for a Link's in-process encoder: MPEG-TS into its sender's stream input.
+fn link_encoder_sink(plan: &LinkGpuPlan) -> ferrous_render::ferrous_nvenc::Sink {
+    use ferrous_render::ferrous_nvenc::Codec;
+    let kind = if plan.config.codec == Codec::Hevc {
+        ferrous_output::es_mux::EsKind::Hevc
+    } else {
+        ferrous_output::es_mux::EsKind::H264
+    };
+    let mut mux = ferrous_output::es_mux::EsMux::new(kind, plan.config.fps, plan.config.output);
+    let input = plan.input.clone();
+    Box::new(move |p| {
+        let mut buf = Vec::with_capacity(p.data.len() + p.data.len() / 180 * 8 + 1024);
+        mux.frame(p.data, p.pts, p.dts, p.keyframe, &mut buf);
+        match input.send_timeout(buf, Duration::from_millis(500)) {
+            Ok(()) => true,
+            Err(crossbeam_channel::SendTimeoutError::Timeout(_)) => true, // a stalled receiver; it rejoins at a keyframe
+            Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => false,
+        }
+    })
+}
+
+/// Restarts a Link through FFmpeg when its in-process GPU encoder couldn't start, on a worker so the
+/// render thread never waits for the port to drain or for FFmpeg. If a settings change rebuilt the
+/// Link meanwhile, the rebuilt one wins.
+fn restart_link_with_ffmpeg(
+    shared: Arc<Shared>,
+    audio: Arc<AudioEngine>,
+    tag: u64,
+    cfg: ferrous_core::LinkOutputSettings,
+    mut sc: ferrous_link::sender::SenderConfig,
+    interval: Duration,
+) {
+    let name = cfg.name.clone();
+    let spawned = thread::Builder::new()
+        .name("link-ffmpeg".into())
+        .spawn(move || {
+            sc.external_stream = false;
+            // The sender holds the port, so it must be stopped before its replacement can listen.
+            let old = {
+                let mut links = shared.links.lock();
+                links
+                    .iter()
+                    .position(|l| l.tag == tag)
+                    .map(|i| links.remove(i))
+            };
+            let Some(old) = old else { return };
+            old.audio_stop.store(true, Ordering::Relaxed);
+            let sender = old.sender.clone();
+            drop(old);
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while Arc::strong_count(&sender) > 1 && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            drop(sender);
+            let sender = match ferrous_link::LinkSender::start(sc.clone()) {
+                Ok(s) => Arc::new(s),
+                Err(e) => {
+                    let _ = shared.events.try_send(EngineEvent::Error(format!(
+                        "Ferrous Link \"{}\" failed: {e}",
+                        cfg.name
+                    )));
+                    return;
+                }
+            };
+            let audio_stop = spawn_link_audio(&sender, &audio, &cfg);
+            let port = sender.port;
+            {
+                let mut links = shared.links.lock();
+                if links.iter().any(|l| l.cfg.name == cfg.name) {
+                    audio_stop.store(true, Ordering::Relaxed);
+                    return;
+                }
+                links.push(ActiveLink {
+                    tag: next_link_tag(),
+                    cfg: cfg.clone(),
+                    sender,
+                    sc,
+                    interval,
+                    last_push: Instant::now() - Duration::from_secs(1),
+                    audio_stop,
+                    gpu: LinkGpuState::Ffmpeg,
+                    gpu_plan: None,
+                    gpu_reply: None,
+                });
+            }
+            let _ = shared.events.try_send(EngineEvent::Info(format!(
+                "Ferrous Link \"{}\" ready on port {}",
+                cfg.name, port
+            )));
+        });
+    if let Err(e) = spawned {
+        log::warn!("couldn't restart Ferrous Link \"{name}\" through FFmpeg: {e}");
+    }
 }
 
 struct ActiveTransition {
@@ -4600,6 +4803,37 @@ mod preview_and_vertical_tests {
             "no studio preview on an off frame (the program keeps pipelining)"
         );
         assert!(studio_preview_on(Some(2), true));
+    }
+}
+
+#[cfg(test)]
+mod link_encoder_tests {
+    use super::*;
+
+    /// An enabled Hardware Link with nobody watching must not create its in-process encoder; the
+    /// first receiver asks for it once, and further clients don't ask again.
+    #[test]
+    fn a_hardware_link_creates_its_encoder_only_for_its_first_client() {
+        assert!(
+            !link_gpu_encoder_due(false, LinkGpuState::Waiting),
+            "an idle Link holds no NVENC session"
+        );
+        assert!(
+            link_gpu_encoder_due(true, LinkGpuState::Waiting),
+            "the first client asks for it"
+        );
+        assert!(
+            !link_gpu_encoder_due(true, LinkGpuState::Starting),
+            "one request at a time"
+        );
+        assert!(
+            !link_gpu_encoder_due(true, LinkGpuState::Attached),
+            "an attached encoder isn't asked for again"
+        );
+        assert!(
+            !link_gpu_encoder_due(true, LinkGpuState::Ffmpeg),
+            "the FFmpeg path has no in-process encoder"
+        );
     }
 }
 

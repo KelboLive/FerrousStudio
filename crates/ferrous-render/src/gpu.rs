@@ -261,8 +261,42 @@ fn probe_nvenc(device: &wgpu::Device) {
 /// An encoder plus wgpu views of its shared canvas slots.
 #[cfg(windows)]
 struct AttachedEncoder {
+    /// The Ferrous Link it belongs to; `None` for an output (recording, stream, replay, camera),
+    /// which a Link change never removes.
+    tag: Option<u64>,
     enc: ferrous_nvenc::encoder::GpuEncoder,
     slots: Vec<wgpu::Texture>,
+}
+
+// SAFETY: an encoder is owned by one thread at a time: the render thread while it is attached, then
+// (after removal) a drop worker. Its D3D12 resources and fences are free-threaded COM objects, and
+// `GpuEncoder::drop` joins its own encoder thread, so moving the render-thread half is safe.
+#[cfg(windows)]
+unsafe impl Send for AttachedEncoder {}
+
+/// Whether a `retain_encoders` pass keeps an encoder: outputs (no tag) always; a Link's encoder only
+/// while its Link is still configured.
+fn encoder_kept(tag: Option<u64>, keep: &impl Fn(u64) -> bool) -> bool {
+    match tag {
+        None => true,
+        Some(t) => keep(t),
+    }
+}
+
+/// Drops removed encoders on a worker while their NVENC session, worker thread and slot textures
+/// are released, so the render thread never waits for a flush. If no thread can be spawned they are
+/// dropped here instead.
+#[cfg(windows)]
+fn drop_encoders_off_thread(removed: Vec<AttachedEncoder>) {
+    if removed.is_empty() {
+        return;
+    }
+    if let Err(e) = std::thread::Builder::new()
+        .name("encoder-drop".into())
+        .spawn(move || drop(removed))
+    {
+        log::warn!("couldn't spawn the encoder drop worker ({e}); dropping on the render thread");
+    }
 }
 
 impl GpuCompositor {
@@ -329,6 +363,17 @@ impl GpuCompositor {
         config: ferrous_nvenc::Config,
         sink: ferrous_nvenc::Sink,
     ) -> anyhow::Result<std::sync::Arc<ferrous_nvenc::Stats>> {
+        self.add_encoder_tagged(None, config, sink)
+    }
+
+    /// [`GpuCompositor::add_encoder`] for a Ferrous Link: `tag` identifies it, so the encoder can be
+    /// dropped when the Link goes (see [`GpuCompositor::retain_encoders`]); outputs pass `None`.
+    pub fn add_encoder_tagged(
+        &mut self,
+        tag: Option<u64>,
+        config: ferrous_nvenc::Config,
+        sink: ferrous_nvenc::Sink,
+    ) -> anyhow::Result<std::sync::Arc<ferrous_nvenc::Stats>> {
         #[cfg(windows)]
         {
             anyhow::ensure!(self.shared_ok, "the compositor isn't on Direct3D 12");
@@ -384,12 +429,12 @@ impl GpuCompositor {
                 })
                 .collect();
             let stats = enc.stats.clone();
-            self.encoders.push(AttachedEncoder { enc, slots });
+            self.encoders.push(AttachedEncoder { tag, enc, slots });
             Ok(stats)
         }
         #[cfg(not(windows))]
         {
-            let _ = (config, sink);
+            let _ = (tag, config, sink);
             anyhow::bail!("in-process hardware encoding is only available on Windows")
         }
     }
@@ -419,30 +464,73 @@ impl GpuCompositor {
                     );
                 }
             }
-            self.encoders.retain(|a| {
-                let alive = a.enc.is_alive();
-                if !alive {
-                    log::info!(
-                        "GPU encoder stopped ({} frames, {} repeated, {} skipped)",
-                        a.enc
-                            .stats
-                            .frames
-                            .load(std::sync::atomic::Ordering::Relaxed),
-                        a.enc
-                            .stats
-                            .repeats
-                            .load(std::sync::atomic::Ordering::Relaxed),
-                        a.enc
-                            .stats
-                            .skipped
-                            .load(std::sync::atomic::Ordering::Relaxed)
-                    );
-                }
-                alive
-            });
+            self.prune_dead_encoders();
         }
         #[cfg(not(windows))]
         let _ = pts;
+    }
+
+    /// Drops encoders whose output or Link has ended, without ticking them. Called every frame (even
+    /// when nothing is being encoded) so an encoder that stopped while idle can't linger with its
+    /// NVENC session open.
+    pub fn encoders_prune(&mut self) {
+        #[cfg(windows)]
+        self.prune_dead_encoders();
+    }
+
+    #[cfg(windows)]
+    fn prune_dead_encoders(&mut self) {
+        if self.encoders.iter().all(|a| a.enc.is_alive()) {
+            return;
+        }
+        let mut removed = Vec::new();
+        let mut kept = Vec::with_capacity(self.encoders.len());
+        for a in self.encoders.drain(..) {
+            if a.enc.is_alive() {
+                kept.push(a);
+            } else {
+                use std::sync::atomic::Ordering::Relaxed;
+                log::info!(
+                    "GPU encoder stopped ({} frames, {} repeated, {} skipped)",
+                    a.enc.stats.frames.load(Relaxed),
+                    a.enc.stats.repeats.load(Relaxed),
+                    a.enc.stats.skipped.load(Relaxed)
+                );
+                removed.push(a);
+            }
+        }
+        self.encoders = kept;
+        drop_encoders_off_thread(removed);
+    }
+
+    /// Drops encoders whose Link is gone (or was replaced), leaving output encoders (`tag` `None`)
+    /// alone. Call it after taking the Link list and releasing its lock: the encoders are handed to a
+    /// drop worker, so the render (or UI) thread doesn't wait for NVENC to tear down.
+    pub fn retain_encoders(&mut self, keep: impl Fn(u64) -> bool) -> usize {
+        #[cfg(windows)]
+        {
+            if self.encoders.iter().all(|a| encoder_kept(a.tag, &keep)) {
+                return 0;
+            }
+            let mut removed = Vec::new();
+            let mut kept = Vec::with_capacity(self.encoders.len());
+            for a in self.encoders.drain(..) {
+                if encoder_kept(a.tag, &keep) {
+                    kept.push(a);
+                } else {
+                    removed.push(a);
+                }
+            }
+            self.encoders = kept;
+            let n = removed.len();
+            drop_encoders_off_thread(removed);
+            n
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = keep;
+            0
+        }
     }
 
     pub fn encoder_count(&self) -> usize {
@@ -494,6 +582,43 @@ impl GpuCompositor {
             fed.push((k, p, pts));
         }
         fed
+    }
+}
+
+impl crate::Renderer {
+    /// [`GpuCompositor::add_encoder_tagged`] for the renderer: a Ferrous Link's in-process encoder
+    /// carries its tag, so it can be dropped when the Link goes.
+    pub fn add_gpu_encoder_tagged(
+        &mut self,
+        tag: Option<u64>,
+        config: ferrous_nvenc::Config,
+        sink: ferrous_nvenc::Sink,
+    ) -> anyhow::Result<std::sync::Arc<ferrous_nvenc::Stats>> {
+        let r = match &mut self.backend {
+            crate::Backend::Gpu(g) => g.add_encoder_tagged(tag, config, sink),
+            crate::Backend::Cpu(_) => anyhow::bail!("the CPU compositor can't feed a GPU encoder"),
+        };
+        // A memoised (static) scene would never be drawn again, so the new encoder would never get
+        // its first picture and FFmpeg would wait for video forever: draw the next frame for real.
+        self.memo.entries.clear();
+        r
+    }
+
+    /// Drops encoders that have stopped, even on frames where nothing is being encoded (see
+    /// [`GpuCompositor::encoders_prune`]).
+    pub fn encoders_prune(&mut self) {
+        if let crate::Backend::Gpu(g) = &mut self.backend {
+            g.encoders_prune();
+        }
+    }
+
+    /// Drops the encoders of Links that are gone or were replaced; output encoders are kept (see
+    /// [`GpuCompositor::retain_encoders`]).
+    pub fn retain_encoders(&mut self, keep: impl Fn(u64) -> bool) -> usize {
+        match &mut self.backend {
+            crate::Backend::Gpu(g) => g.retain_encoders(keep),
+            crate::Backend::Cpu(_) => 0,
+        }
     }
 }
 
@@ -2834,6 +2959,22 @@ mod tests {
             transform: Transform::default(),
             filters: &[],
         }
+    }
+
+    /// Tag-based retention: an output encoder (no tag) is never removed by a Link change; a Link's
+    /// encoder is kept only while its Link's tag is still configured.
+    #[test]
+    fn tagged_encoders_are_retained_only_while_their_link_exists() {
+        let keep = |t: u64| t == 7;
+        assert!(encoder_kept(None, &keep), "outputs have no tag");
+        assert!(encoder_kept(Some(7), &keep), "the Link still exists");
+        assert!(
+            !encoder_kept(Some(8), &keep),
+            "a removed Link's encoder goes"
+        );
+        let none = |_: u64| false;
+        assert!(encoder_kept(None, &none), "no Link list keeps outputs");
+        assert!(!encoder_kept(Some(1), &none));
     }
 
     #[test]
