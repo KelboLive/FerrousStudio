@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use ferrous_core::VideoFrame;
+use ferrous_core::{FramePool, VideoFrame};
 use ferrous_encode::ffmpeg;
 use parking_lot::Mutex;
 
@@ -217,42 +217,8 @@ pub fn parse_output_size(line: &str) -> Option<(u32, u32)> {
         })
 }
 
-/// Reuses frame buffers. A new 8 MB buffer (1080p BGRA) for every frame meant allocating and zeroing about
-/// 500 MB a second per source; instead, a frame that has been replaced is taken back once nothing else is
-/// holding it (the engine may still be drawing from it for a moment) and its memory is read into again.
-#[derive(Default)]
-struct FramePool {
-    free: Vec<Vec<u8>>,
-    waiting: std::collections::VecDeque<Arc<Vec<u8>>>,
-}
-
-impl FramePool {
-    /// A buffer of `len` bytes (contents are overwritten by the caller).
-    fn take(&mut self, len: usize) -> Vec<u8> {
-        for _ in 0..self.waiting.len() {
-            let Some(a) = self.waiting.pop_front() else {
-                break;
-            };
-            match Arc::try_unwrap(a) {
-                Ok(v) => self.free.push(v),
-                Err(a) => self.waiting.push_back(a),
-            }
-        }
-        match self.free.pop() {
-            Some(v) if v.len() == len => v,
-            _ => vec![0u8; len],
-        }
-    }
-
-    /// A replaced frame's data, to be reused once nobody else holds it.
-    fn give_back(&mut self, data: Arc<Vec<u8>>) {
-        // A few buffers at most: if the consumer holds on to more, the rest are simply freed.
-        if self.waiting.len() < 6 {
-            self.waiting.push_back(data);
-        }
-    }
-}
-
+/// Reuses frame buffers: [`ferrous_core::FramePool`] hands a replaced frame's memory back for the next
+/// `read_exact` (see [`FramePool::take_uninit`]), so a 1080p stream doesn't allocate and zero 8 MB per frame.
 pub struct FfmpegSource {
     latest: Arc<Mutex<Option<VideoFrame>>>,
     alive: Arc<AtomicBool>,
@@ -387,12 +353,13 @@ impl FfmpegSource {
                 let len = (w * h * 4) as usize;
                 let mut pool = FramePool::default();
                 loop {
-                    let mut buf = pool.take(len);
+                    // SAFETY: `read_exact` overwrites the whole buffer before it is read.
+                    let mut buf = unsafe { pool.take_uninit(len) };
                     if out.read_exact(&mut buf).is_err() || stop.load(Ordering::Relaxed) {
                         break;
                     }
                     if let Some(old) = latest.lock().replace(VideoFrame::new(w, h, buf)) {
-                        pool.give_back(old.data);
+                        pool.track(&old);
                     }
                 }
                 alive.store(false, Ordering::Relaxed);
@@ -573,23 +540,26 @@ mod tests {
     #[test]
     fn frame_pool_reuses_buffers_once_released() {
         let mut pool = FramePool::default();
-        let mut a = pool.take(16);
+        let mut a = pool.take(16).0;
         a[0] = 7;
         let ptr = a.as_ptr();
         let shared = Arc::new(a);
         let held = shared.clone();
-        pool.give_back(shared);
+        pool.track_buffer(&shared);
+        drop(shared);
         // Still held elsewhere: a fresh buffer, and the old one keeps waiting.
-        let fresh = pool.take(16);
+        let fresh = pool.take(16).0;
         assert_ne!(fresh.as_ptr(), ptr);
         drop(held);
         // Released: the same memory comes back.
-        let again = pool.take(16);
+        let again = pool.take(16).0;
         assert_eq!(again.as_ptr(), ptr);
         drop(fresh);
+        drop(again);
         // A different size is never reused.
-        pool.give_back(Arc::new(again));
-        assert_eq!(pool.take(32).len(), 32);
+        let small = Arc::new(vec![0u8; 16]);
+        pool.track_buffer(&small);
+        assert_eq!(pool.take(32).0.len(), 32);
     }
 
     #[test]

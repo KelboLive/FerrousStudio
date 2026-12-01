@@ -174,25 +174,68 @@ impl std::fmt::Debug for VideoFrame {
 #[derive(Default)]
 pub struct FramePool {
     handed_out: Vec<Arc<Vec<u8>>>,
+    /// Sum of `handed_out` lengths, to enforce [`POOL_BYTES`] without re-adding them every time.
+    bytes: usize,
 }
 
 /// Recent frames tracked for reuse; more in flight just means a fresh buffer.
 const POOL_FRAMES: usize = 6;
 
+/// Most memory kept in recycled buffers. The count cap alone let a few 4K buffers (33 MB each) pin
+/// hundreds of MB; with this, 1080p still keeps its six frames while oversized ones are trimmed.
+const POOL_BYTES: usize = 64 << 20;
+
 impl FramePool {
     /// A buffer of `len` bytes. Returns it and whether it is fresh (zeroed);
     /// a recycled one holds an old frame and must be fully overwritten.
     pub fn take(&mut self, len: usize) -> (Vec<u8>, bool) {
-        if let Some(i) = self
-            .handed_out
-            .iter()
-            .position(|a| Arc::strong_count(a) == 1 && a.len() == len)
-        {
-            if let Ok(v) = Arc::try_unwrap(self.handed_out.swap_remove(i)) {
-                return (v, false);
+        match self.recycle(len) {
+            Some(v) => (v, false),
+            None => (vec![0u8; len], true),
+        }
+    }
+
+    /// A buffer of `len` bytes whose contents are uninitialised, for callers that overwrite every
+    /// byte before reading any (a pipe read, a capture row copy): no zeroing pass on a fresh
+    /// allocation.
+    ///
+    /// # Safety
+    ///
+    /// The buffer's bytes are uninitialised. The caller must write every one of the `len` bytes
+    /// before reading any of them; reading uninitialised memory is undefined behaviour. A recycled
+    /// buffer instead holds an old frame, so it must be overwritten just the same.
+    pub unsafe fn take_uninit(&mut self, len: usize) -> Vec<u8> {
+        match self.recycle(len) {
+            Some(v) => v,
+            None => {
+                let mut v = Vec::with_capacity(len);
+                // SAFETY: the capacity is `len`, and the caller overwrites all of it before
+                // reading (see this method's contract); `u8` has no drop glue.
+                unsafe { v.set_len(len) };
+                v
             }
         }
-        (vec![0u8; len], true)
+    }
+
+    /// A recycled buffer of exactly `len` bytes, if one has been released by every consumer.
+    fn recycle(&mut self, len: usize) -> Option<Vec<u8>> {
+        let i = self
+            .handed_out
+            .iter()
+            .position(|a| Arc::strong_count(a) == 1 && a.len() == len)?;
+        let a = self.handed_out.swap_remove(i);
+        let bytes = a.len();
+        match Arc::try_unwrap(a) {
+            Ok(v) => {
+                self.bytes = self.bytes.saturating_sub(bytes);
+                Some(v)
+            }
+            // Lost a race with a late clone: keep accounting honest and try a fresh buffer.
+            Err(a) => {
+                self.handed_out.push(a);
+                None
+            }
+        }
     }
 
     /// Remembers a frame this pool's buffer went into.
@@ -205,9 +248,84 @@ impl FramePool {
         if self.handed_out.iter().any(|a| Arc::ptr_eq(a, buf)) {
             return;
         }
-        if self.handed_out.len() >= POOL_FRAMES {
-            self.handed_out.remove(0);
+        // A buffer over the whole budget buys nothing: keeping it would evict every other one.
+        if buf.len() > POOL_BYTES {
+            return;
         }
+        // Trim the oldest buffers until this one fits both caps.
+        while !self.handed_out.is_empty()
+            && (self.handed_out.len() >= POOL_FRAMES || self.bytes + buf.len() > POOL_BYTES)
+        {
+            let old = self.handed_out.remove(0);
+            self.bytes = self.bytes.saturating_sub(old.len());
+        }
+        self.bytes += buf.len();
         self.handed_out.push(buf.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pool_recycles_a_released_buffer() {
+        let mut pool = FramePool::default();
+        let (mut buf, fresh) = pool.take(64);
+        assert!(fresh, "nothing handed out yet");
+        buf[0] = 9;
+        let frame = VideoFrame::new(4, 4, buf);
+        pool.track(&frame);
+        // Still held by the frame: a fresh, zeroed buffer comes out.
+        let (mut other, fresh) = pool.take(64);
+        assert!(fresh);
+        assert!(other.iter().all(|&b| b == 0));
+        drop(frame);
+        // Released: the same memory comes back, old contents and all.
+        let (recycled, fresh) = pool.take(64);
+        assert!(!fresh);
+        assert_eq!(recycled.len(), 64);
+        assert_eq!(recycled[0], 9);
+        other[0] = 1;
+    }
+
+    #[test]
+    fn byte_cap_evicts_the_oldest_buffers() {
+        let mut pool = FramePool::default();
+        // Three buffers fit in the budget; a fourth must evict the oldest.
+        let per = POOL_BYTES / 3;
+        let bufs: Vec<Arc<Vec<u8>>> = (0..4).map(|_| Arc::new(vec![0u8; per])).collect();
+        for b in &bufs {
+            pool.track_buffer(b);
+        }
+        assert!(pool.bytes <= POOL_BYTES, "{} bytes kept", pool.bytes);
+        assert_eq!(pool.handed_out.len(), 3);
+        assert!(
+            !pool.handed_out.iter().any(|a| Arc::ptr_eq(a, &bufs[0])),
+            "the oldest buffer must be the one evicted"
+        );
+        assert!(pool.handed_out.iter().any(|a| Arc::ptr_eq(a, &bufs[3])));
+        // A buffer larger than the whole budget is never kept.
+        let huge = Arc::new(vec![0u8; POOL_BYTES + 1]);
+        pool.track_buffer(&huge);
+        assert!(!pool.handed_out.iter().any(|a| Arc::ptr_eq(a, &huge)));
+    }
+
+    #[test]
+    fn take_uninit_returns_the_requested_length() {
+        let mut pool = FramePool::default();
+        // SAFETY: the buffer is filled before anything reads it.
+        let mut v = unsafe { pool.take_uninit(1024) };
+        assert_eq!(v.len(), 1024);
+        assert!(v.capacity() >= 1024);
+        v.fill(7);
+        let frame = VideoFrame::new(16, 16, v);
+        pool.track(&frame);
+        drop(frame);
+        // SAFETY: the recycled buffer is filled before anything reads it.
+        let mut again = unsafe { pool.take_uninit(1024) };
+        assert_eq!(again.len(), 1024);
+        assert_eq!(again[0], 7, "the pool recycles the same buffer");
+        again.fill(0);
     }
 }

@@ -247,7 +247,10 @@ impl GraphicsCaptureApiHandler for Handler {
         if mapped.is_some() {
             let (w, h) = (frame.width(), frame.height());
             let row = w as usize * 4;
-            let (mut pixels, _) = self.pool.take(row * h as usize);
+            // SAFETY: every byte of the buffer is written by the tone mapper's readback below:
+            // `read` calls back once per row of this same height, and each call copies that row's
+            // whole `row` bytes into it, so nothing is read before it has been overwritten.
+            let mut pixels = unsafe { self.pool.take_uninit(row * h as usize) };
             let tm = self.tonemap.as_mut().expect("made with `mapped`");
             tm.read(frame.device(), frame.device_context(), |y, src| {
                 pixels[y * row..(y + 1) * row].copy_from_slice(src)
@@ -263,7 +266,9 @@ impl GraphicsCaptureApiHandler for Handler {
         // One copy, row by row from the mapped texture (dropping any row
         // padding) into a recycled buffer: no scratch copy, no fresh 8 MB
         // allocation per frame.
-        let (mut pixels, _) = self.pool.take(row * h as usize);
+        // SAFETY: every byte of the buffer is written by the row copy below: its length is exactly
+        // `row * h`, so the chunks cover it with no remainder, and each chunk is overwritten whole.
+        let mut pixels = unsafe { self.pool.take_uninit(row * h as usize) };
         let raw = buffer.as_raw_buffer();
         for (y, dst) in pixels.chunks_exact_mut(row).enumerate() {
             dst.copy_from_slice(&raw[y * pitch..y * pitch + row]);

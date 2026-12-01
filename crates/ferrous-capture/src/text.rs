@@ -1,12 +1,16 @@
 //! Text source, rasterised with fontdue.
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use ferrous_core::scene::TextAlign;
 use ferrous_core::VideoFrame;
 use fontdue::layout::{CoordinateSystem, HorizontalAlign, Layout, LayoutSettings, TextStyle};
 use fontdue::{Font, FontSettings};
+use parking_lot::Mutex;
 
 use crate::Source;
 
@@ -159,11 +163,16 @@ pub fn render_text(font: &Font, text: &str, st: &TextStyleConfig) -> VideoFrame 
 pub struct TextSource {
     font: Font,
     style: TextStyleConfig,
-    text: String,
-    from_file: Option<PathBuf>,
-    last_check: Instant,
+    /// The text `frame` was rendered from. Shared as an `Arc` so the watcher can hand over a new
+    /// string, and the render thread only compares pointers instead of whole strings.
+    text: Arc<str>,
     frame: VideoFrame,
+    /// Re-reads the file off the render thread; `None` for fixed text.
+    watcher: Option<TextWatcher>,
 }
+
+/// How often a text file is re-read.
+const RELOAD_EVERY: Duration = Duration::from_secs(1);
 
 impl TextSource {
     pub fn new(
@@ -177,36 +186,90 @@ impl TextSource {
         let bytes = std::fs::read(&path)?;
         let font = Font::from_bytes(bytes, FontSettings::default())
             .map_err(|e| anyhow::anyhow!("bad font {}: {e}", path.display()))?;
-        let text = match &from_file {
-            Some(p) => std::fs::read_to_string(p).unwrap_or_default(),
-            None => text.to_string(),
+        let text: Arc<str> = match &from_file {
+            Some(p) => std::fs::read_to_string(p).unwrap_or_default().into(),
+            None => text.into(),
         };
         let frame = render_text(&font, &text, &style);
+        let watcher = from_file
+            .as_ref()
+            .map(|p| TextWatcher::start(p.clone(), text.clone()));
         Ok(Self {
             font,
             style,
             text,
-            from_file,
-            last_check: Instant::now(),
             frame,
+            watcher,
         })
     }
 }
 
 impl Source for TextSource {
     fn latest_frame(&mut self) -> Option<VideoFrame> {
-        if let Some(p) = &self.from_file {
-            if self.last_check.elapsed() >= Duration::from_secs(1) {
-                self.last_check = Instant::now();
-                if let Ok(t) = std::fs::read_to_string(p) {
-                    if t != self.text {
-                        self.text = t;
-                        self.frame = render_text(&self.font, &self.text, &self.style);
-                    }
-                }
+        if let Some(w) = &self.watcher {
+            let text = w.latest();
+            if !Arc::ptr_eq(&text, &self.text) {
+                self.text = text;
+                self.frame = render_text(&self.font, &self.text, &self.style);
             }
         }
         Some(self.frame.clone())
+    }
+}
+
+/// Re-reads a text file on its own thread and publishes the newest contents, so the render thread
+/// never touches the disk (reading a file there once a second could stall a frame).
+struct TextWatcher {
+    /// Newest file contents; replaced (as a new `Arc`) only when they differ.
+    text: Arc<Mutex<Arc<str>>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl TextWatcher {
+    fn start(path: PathBuf, initial: Arc<str>) -> Self {
+        let text = Arc::new(Mutex::new(initial));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let (text, stop) = (text.clone(), stop.clone());
+            thread::spawn(move || {
+                // Polling in short steps lets `drop` stop the thread within 100 ms, not a whole
+                // reload interval.
+                loop {
+                    for _ in 0..(RELOAD_EVERY.as_millis() / 100) {
+                        if stop.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                    if let Ok(t) = std::fs::read_to_string(&path) {
+                        let mut current = text.lock();
+                        if &**current != t.as_str() {
+                            *current = Arc::from(t);
+                        }
+                    }
+                }
+            })
+        };
+        Self {
+            text,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    /// The newest published text (cheap: a pointer clone under a short lock).
+    fn latest(&self) -> Arc<str> {
+        self.text.lock().clone()
+    }
+}
+
+impl Drop for TextWatcher {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
     }
 }
 
@@ -262,5 +325,42 @@ mod tests {
         st.wrap_width = 120;
         let wrapped = render_text(&font, "Hello there wide world", &st);
         assert!(wrapped.width <= 120 + 8 && wrapped.height > f.height);
+    }
+
+    #[test]
+    fn watches_a_text_file_off_the_render_thread() {
+        if resolve_font("").is_none() {
+            eprintln!("no system font; skipping");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("ferrous-text-watch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("text.txt");
+        std::fs::write(&file, "Hi").unwrap();
+        let mut src = TextSource::new("", Some(file.clone()), "", style()).unwrap();
+        let first = src.latest_frame().unwrap();
+        std::fs::write(&file, "A much longer line of text").unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut latest = first.clone();
+        while std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+            latest = src.latest_frame().unwrap();
+            if latest.width != first.width {
+                break;
+            }
+        }
+        assert_ne!(
+            latest.width, first.width,
+            "the watcher never picked up the new text"
+        );
+        // Dropping the source stops its thread promptly instead of waiting a whole interval.
+        let start = std::time::Instant::now();
+        drop(src);
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "the watcher thread stopped in {:?}",
+            start.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
