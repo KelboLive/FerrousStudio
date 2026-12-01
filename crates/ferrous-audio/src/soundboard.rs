@@ -524,11 +524,18 @@ mod tests {
         mixer.source_channel("mic", "Mic");
         let engine = SoundboardEngine::start(mixer.clone());
         engine.set_ducking(-12.0, vec!["mic".to_string()]);
+        // Command/mixing/ducking shutdown, without Media Foundation decoding: a real file here
+        // makes `drop` wait on MF's worker threads on this machine. Decode is covered by the other
+        // soundboard tests.
+        let mut hold = pad("a", PlayMode::Hold, Retrigger::Restart);
+        let mut one_shot = pad("b", PlayMode::OneShot, Retrigger::Overlap);
+        hold.file.clear();
+        one_shot.file.clear();
         let start = Instant::now();
         while start.elapsed() < Duration::from_millis(300) {
-            engine.play(&pad("a", PlayMode::Hold, Retrigger::Restart));
+            engine.play(&hold);
             engine.release("a");
-            engine.play(&pad("b", PlayMode::OneShot, Retrigger::Overlap));
+            engine.play(&one_shot);
             let _ = engine.playing();
         }
         engine.stop_all();
