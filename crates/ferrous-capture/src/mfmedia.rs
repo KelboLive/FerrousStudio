@@ -40,6 +40,7 @@ impl MfMediaSource {
         looping: bool,
         hw_decode: bool,
         audio: Option<AudioSink>,
+        fps: u32,
     ) -> anyhow::Result<Self> {
         let latest: Arc<Mutex<Option<VideoFrame>>> = Arc::default();
         let alive = Arc::new(AtomicBool::new(true));
@@ -57,7 +58,7 @@ impl MfMediaSource {
                         return;
                     }
                 };
-                let player = match Player::open(&input, hw_decode, audio.is_some()) {
+                let player = match Player::open(&input, hw_decode, audio.is_some(), fps) {
                     Ok(p) => p,
                     Err(e) => {
                         let _ = ready_tx.send(Err(e));
@@ -137,6 +138,8 @@ struct Player {
     device: Option<ID3D11Device>,
     /// Kept alive: the decoder uses the device through it.
     _manager: Option<IMFDXGIDeviceManager>,
+    /// The canvas rate: frames above it are decoded but not published.
+    fps: u32,
     video_index: u32,
     audio_index: Option<u32>,
     size: (u32, u32),
@@ -148,7 +151,7 @@ fn ratio(attr: u64) -> (u32, u32) {
 }
 
 impl Player {
-    fn open(input: &str, hw_decode: bool, want_audio: bool) -> anyhow::Result<Self> {
+    fn open(input: &str, hw_decode: bool, want_audio: bool, fps: u32) -> anyhow::Result<Self> {
         unsafe {
             let mut attrs = None;
             MFCreateAttributes(&mut attrs, 4)?;
@@ -261,6 +264,7 @@ impl Player {
                 ctx,
                 device,
                 _manager: manager,
+                fps,
                 video_index: video_real,
                 audio_index,
                 size: (w & !1, h & !1),
@@ -278,6 +282,9 @@ impl Player {
         stop: &AtomicBool,
     ) -> anyhow::Result<()> {
         let started = Instant::now();
+        // Frames the canvas can't use are decoded and dropped rather than published at the file's rate.
+        let gap = (self.fps > 0).then(|| Duration::from_secs_f64(1.0 / f64::from(self.fps)));
+        let mut last_video: Option<Instant> = None;
         // Where this pass of the file starts on the wall clock (100 ns units), and how long earlier passes were.
         let mut origin = Duration::ZERO;
         let mut base: i64 = 0;
@@ -371,6 +378,15 @@ impl Player {
                     }
                 }
             } else {
+                if let Some(gap) = gap {
+                    let now = Instant::now();
+                    if last_video.is_some_and(|last| {
+                        now.duration_since(last) + Duration::from_millis(1) < gap
+                    }) {
+                        continue;
+                    }
+                    last_video = Some(now);
+                }
                 let spare = latest
                     .lock()
                     .take()

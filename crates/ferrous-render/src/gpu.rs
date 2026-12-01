@@ -293,6 +293,12 @@ impl GpuCompositor {
             .map(|p| (p.tex.clone(), self.preview_generation))
     }
 
+    /// Whether a preview texture exists from an earlier composition: an unchanged scene can reuse it
+    /// instead of composing again.
+    pub fn has_preview(&self) -> bool {
+        self.preview_pass.is_some()
+    }
+
     /// Whether this compositor runs on the window's own device.
     pub fn on_window_device(&self) -> bool {
         self.on_window

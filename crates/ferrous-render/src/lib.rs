@@ -49,6 +49,8 @@ pub struct Renderer {
     nv12_jfif: bool,
     /// See [`Renderer::set_preview_width`].
     preview: Option<u32>,
+    /// Whether the last composition was served from the memo (nothing was drawn).
+    memoized: bool,
     /// Inputs of the frame in flight on the GPU, so its result can be
     /// memoised under the right key when it arrives.
     in_flight: Option<Inputs>,
@@ -118,6 +120,7 @@ impl Renderer {
                 bgra: true,
                 nv12_jfif: false,
                 preview: None,
+                memoized: false,
                 in_flight: None,
             },
             err,
@@ -266,6 +269,11 @@ impl Renderer {
         matches!(&self.backend, Backend::Gpu(g) if g.on_window_device())
     }
 
+    /// Whether the last composition was served from the memo (nothing was drawn).
+    pub fn last_was_memoized(&self) -> bool {
+        self.memoized
+    }
+
     /// The GPU-made preview of the frame last returned, if one was drawn: (width, height, RGBA).
     pub fn take_preview(&mut self) -> Option<(u32, u32, Vec<u8>)> {
         match &mut self.backend {
@@ -281,23 +289,25 @@ impl Renderer {
     pub fn compose_timed(&mut self, layers: &[Layer<'_>]) -> Composed {
         // A memoised frame only counts if it has what this frame needs.
         let gpu = matches!(self.backend, Backend::Gpu(_));
-        // (A preview from the GPU needs a fresh drawing, or a memoised frame with BGRA to scale.)
-        // A preview drawn on the window's device holds whatever was drawn last, which needn't be the
-        // memoised frame (or its size): draw it fresh then.
-        let window_preview = self.preview.is_some() && self.on_window_device();
-        let (need_bgra, need_nv12) = (
-            self.bgra || !gpu || self.preview.is_some(),
-            self.nv12 && gpu,
-        );
+        self.memoized = false;
+        // A preview on the window's own device is the texture drawn by the last real composition:
+        // an unchanged scene can reuse it as-is, so a memo hit is allowed once one exists. A
+        // read-back preview needs the picture itself, hence the BGRA requirement below.
+        let need_bgra = self.bgra || !gpu || (self.preview.is_some() && !self.on_window_device());
+        let need_nv12 = self.nv12 && gpu;
+        let preview_ready = self.preview.is_none()
+            || !gpu
+            || matches!(&self.backend, Backend::Gpu(g) if g.has_preview());
         if let Some(frame) = self
             .memo
             .get(false, layers)
-            .filter(|_| !window_preview)
+            .filter(|_| preview_ready)
             .filter(|f| {
                 (!need_bgra || !f.data.is_empty())
                     && (!need_nv12 || (f.nv12.is_some() && f.nv12_jfif == self.nv12_jfif))
             })
         {
+            self.memoized = true;
             return Composed {
                 frame,
                 cpu_ms: vec![0.0; layers.len()],

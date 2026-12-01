@@ -135,6 +135,8 @@ pub struct ToneMapper {
     cbuf: ID3D11Buffer,
     out: Option<(u32, u32, ID3D11Texture2D, ID3D11RenderTargetView)>,
     staging: Option<(u32, u32, ID3D11Texture2D)>,
+    /// The source texture last seen and its view (WGC reuses a small texture pool).
+    srv: Option<(*mut c_void, ID3D11ShaderResourceView)>,
     white_nits: f32,
 }
 
@@ -204,6 +206,7 @@ impl ToneMapper {
             cbuf: cbuf.ok_or("no constant buffer")?,
             out: None,
             staging: None,
+            srv: None,
             white_nits,
         })
     }
@@ -255,8 +258,17 @@ impl ToneMapper {
         // SAFETY: binds this mapper's own objects and a view of the captured texture for one draw,
         // then unbinds them so the capture's texture isn't held.
         unsafe {
-            let mut srv = None;
-            device.CreateShaderResourceView(src, None, Some(&mut srv))?;
+            let key = windows::core::Interface::as_raw(src);
+            let srv = match &self.srv {
+                Some((k, v)) if *k == key => v.clone(),
+                _ => {
+                    let mut srv = None;
+                    device.CreateShaderResourceView(src, None, Some(&mut srv))?;
+                    let srv = srv.ok_or("no HDR source view")?;
+                    self.srv = Some((key, srv.clone()));
+                    srv
+                }
+            };
             ctx.UpdateSubresource(
                 &self.cbuf,
                 0,
@@ -269,7 +281,7 @@ impl ToneMapper {
             ctx.IASetInputLayout(None);
             ctx.VSSetShader(&self.vs, None);
             ctx.PSSetShader(&self.ps, None);
-            ctx.PSSetShaderResources(0, Some(&[srv.clone()]));
+            ctx.PSSetShaderResources(0, Some(&[Some(srv)]));
             ctx.PSSetConstantBuffers(0, Some(&[Some(self.cbuf.clone())]));
             ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
             ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {

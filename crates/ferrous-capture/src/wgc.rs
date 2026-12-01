@@ -67,6 +67,9 @@ struct Shared {
     epoch: std::time::Instant,
     /// Set when the display is in HDR: capture scRGB and tone-map it, with this SDR white (nits).
     hdr_white: Option<f32>,
+    /// The shortest gap between processed frames (canvas/source cap). Enforced here as well because
+    /// Windows only honours `MinimumUpdateIntervalSettings` on 11 22H2 and later.
+    frame_gap: std::time::Duration,
 }
 
 impl Shared {
@@ -92,6 +95,8 @@ struct Handler {
     ring: Option<Ring>,
     /// HDR displays only: scRGB -> SDR on the GPU.
     tonemap: Option<crate::hdr::ToneMapper>,
+    /// When the last frame was processed (for the frame-rate cap).
+    last_frame: Option<std::time::Instant>,
 }
 
 impl Handler {
@@ -129,6 +134,7 @@ impl GraphicsCaptureApiHandler for Handler {
             pool: ferrous_core::FramePool::default(),
             ring: None,
             tonemap: None,
+            last_frame: None,
         })
     }
 
@@ -137,6 +143,18 @@ impl GraphicsCaptureApiHandler for Handler {
         frame: &mut Frame,
         _control: InternalCaptureControl,
     ) -> Result<(), Self::Error> {
+        // Windows delivers a frame per display refresh. Keep only the frames the canvas can use, even
+        // on versions where the capture API ignores the requested minimum interval.
+        if !self.shared.frame_gap.is_zero() {
+            let now = std::time::Instant::now();
+            if self.last_frame.is_some_and(|last| {
+                now.duration_since(last) + std::time::Duration::from_millis(1)
+                    < self.shared.frame_gap
+            }) {
+                return Ok(());
+            }
+            self.last_frame = Some(now);
+        }
         // On an HDR display the capture is scRGB: tone-map it to an ordinary BGRA picture first.
         let mapped = match self.shared.hdr_white {
             Some(white) => {
@@ -229,7 +247,7 @@ fn min_interval(canvas_fps: u32, max_fps: u32) -> MinimumUpdateIntervalSettings 
         return MinimumUpdateIntervalSettings::Default;
     }
     MinimumUpdateIntervalSettings::Custom(std::time::Duration::from_secs_f64(
-        0.75 / f64::from(canvas_fps),
+        1.0 / f64::from(canvas_fps),
     ))
 }
 
@@ -263,6 +281,19 @@ impl WgcSource {
             cpu_wanted: Arc::new(AtomicU64::new(0)),
             epoch: std::time::Instant::now(),
             hdr_white: crate::hdr::hdr_display(),
+            frame_gap: {
+                let fps = match (canvas_fps, max_fps) {
+                    (0, 0) => 0,
+                    (0, m) => m,
+                    (c, 0) => c,
+                    (c, m) => c.min(m),
+                };
+                if fps == 0 {
+                    std::time::Duration::ZERO
+                } else {
+                    std::time::Duration::from_secs_f64(1.0 / f64::from(fps))
+                }
+            },
         };
         let color = if shared.hdr_white.is_some() {
             ColorFormat::Rgba16F

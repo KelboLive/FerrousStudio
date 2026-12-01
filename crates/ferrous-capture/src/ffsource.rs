@@ -24,6 +24,8 @@ pub enum Input<'a> {
         input: &'a str,
         looping: bool,
         hw_decode: bool,
+        /// Cap the decoded frames to this rate (the canvas rate); 0 = the file's own.
+        fps: u32,
     },
     Device {
         device: &'a str,
@@ -93,6 +95,7 @@ pub fn input_args(input: &Input<'_>) -> Vec<String> {
             input,
             looping,
             hw_decode,
+            fps,
         } => {
             // Read at native speed, like playing it.
             a.push("-re".into());
@@ -114,6 +117,10 @@ pub fn input_args(input: &Input<'_>) -> Vec<String> {
                     list,
                 ]),
                 None => a.extend(["-i".into(), input.to_string()]),
+            }
+            // The canvas never uses more than its own rate, so don't decode and pipe the rest.
+            if *fps > 0 {
+                a.extend(["-r".into(), fps.to_string()]);
             }
         }
         Input::Device {
@@ -546,6 +553,7 @@ mod tests {
             input: clip.to_str().unwrap(),
             looping: true,
             hw_decode: false,
+            fps: 0,
         });
         assert!(a.windows(2).any(|w| w == ["-f", "concat"]), "{a:?}");
         assert!(!a.iter().any(|x| x == "-stream_loop"));
@@ -561,12 +569,14 @@ mod tests {
             input: "http://example.com/a.mp4",
             looping: true,
             hw_decode: false,
+            fps: 0,
         });
         assert!(url.iter().any(|x| x == "-stream_loop"));
         let once = input_args(&Input::Media {
             input: clip.to_str().unwrap(),
             looping: false,
             hw_decode: false,
+            fps: 0,
         });
         assert!(!once.iter().any(|x| x == "concat" || x == "-stream_loop"));
         let _ = std::fs::remove_dir_all(&dir);

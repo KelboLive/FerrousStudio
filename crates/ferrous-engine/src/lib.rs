@@ -2580,8 +2580,10 @@ fn render_loop(
         }
 
         laps.lap(3);
-        // Program preview: every rendered frame unless capped.
-        let window_tex = if main_due && !in_transition {
+        // Program preview: every rendered frame unless capped. A memoised composition drew nothing,
+        // so there is no new preview texture to publish.
+        let fresh = !compositor.last_was_memoized();
+        let window_tex = if main_due && !in_transition && fresh {
             compositor.window_preview()
         } else {
             None
@@ -2597,7 +2599,9 @@ fn render_loop(
             if let Some(f) = shared.frame_notify.lock().clone() {
                 f();
             }
-        } else if let (true, Some((w, h, rgba)), false) = (main_due, gpu_preview, in_transition) {
+        } else if let (true, Some((w, h, rgba)), false, true) =
+            (main_due, gpu_preview, in_transition, fresh)
+        {
             serial += 1;
             *shared.preview.lock() = Some(Arc::new(PreviewFrame {
                 width: w,
@@ -2609,7 +2613,11 @@ fn render_loop(
             if let Some(f) = shared.frame_notify.lock().clone() {
                 f();
             }
-        } else if main_due && !canvas.data.is_empty() && !same_buffer(&preview_src, &canvas) {
+        } else if main_due
+            && fresh
+            && !canvas.data.is_empty()
+            && !same_buffer(&preview_src, &canvas)
+        {
             preview_src = Some(canvas.data.clone());
             serial += 1;
             previews.submit(PreviewKind::Program, &canvas, pcfg.width, serial);
