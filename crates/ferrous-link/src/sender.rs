@@ -279,8 +279,8 @@ impl LinkSender {
         let clients: Clients = Arc::default();
         let stop = Arc::new(AtomicBool::new(false));
         let force_key = Arc::new(AtomicBool::new(false));
-        // The key is derived per connection (fresh salt in each Hello). One key shared by every
-        // connection would reuse AEAD nonces, since the counters restart at 0 on each one.
+        // The PAKE runs per connection with fresh ephemeral secrets; the record keys are derived
+        // from its session key, so a reused key (and nonce sequence) cannot happen.
         let pin = cfg.pin.clone();
         let hello = Hello {
             proto: protocol::PROTO_VERSION,
@@ -291,7 +291,6 @@ impl LinkSender {
             codec: codec_kind(&cfg.codec),
             audio: cfg.audio,
             encrypted: !pin.is_empty(),
-            salt: String::new(),
         };
         let mut threads = Vec::new();
 
@@ -362,7 +361,7 @@ impl LinkSender {
             let stop = stop.clone();
             let ann = Announcement {
                 ember_link: protocol::PROTO_VERSION,
-                id: protocol::random_hex(8),
+                id: protocol::random_hex(8)?,
                 name: cfg.name.trim().to_string(),
                 port,
                 codec: codec_kind(&cfg.codec),
@@ -725,22 +724,37 @@ impl Drop for LinkSender {
 /// Handshakes allowed at once; further connections are dropped until one finishes.
 const MAX_PENDING_HANDSHAKES: usize = 8;
 
-/// Sends the Hello (with a fresh salt, so every connection has its own key) and checks the receiver's
-/// first message. Fails after 5 s of silence.
+/// Sends the Hello, runs the PAKE when a PIN is set, and verifies both confirmations. Fails after
+/// 5 s of silence.
 fn handshake(mut stream: TcpStream, hello: &Hello, pin: &str) -> anyhow::Result<(TcpStream, Cipher, Cipher)> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-    let mut hello = hello.clone();
-    hello.salt = protocol::random_hex(16);
-    let key = (!pin.is_empty()).then(|| protocol::derive_key(pin, &hello.salt));
-    protocol::write_raw(&mut stream, &serde_json::to_vec(&hello)?)?;
-    // Direction 1 = sender→receiver, 2 = receiver→sender.
-    let tx = Cipher::new(key, 1);
-    let mut rx = Cipher::new(key, 2);
-    let auth = rx.open(protocol::read_raw(&mut stream)?)?;
-    if auth.first() != Some(&kind::AUTH) {
-        anyhow::bail!("bad handshake");
+    let hello_bytes = serde_json::to_vec(hello)?;
+    protocol::write_raw(&mut stream, &hello_bytes)?;
+    if pin.is_empty() {
+        // Open link: the receiver's plaintext AUTH is the only handshake message.
+        let mut rx = Cipher::new(None, 2);
+        let auth = rx.open(protocol::read_raw_limited(&mut stream, protocol::MAX_HANDSHAKE)?)?;
+        if auth.first() != Some(&kind::AUTH) {
+            anyhow::bail!("bad handshake");
+        }
+        stream.set_read_timeout(None)?;
+        stream.set_write_timeout(None)?;
+        return Ok((stream, rx, Cipher::new(None, 1)));
     }
+
+    // SPAKE2: the sender is party A. The Hello bytes are the associated data.
+    let (pa, state) = crate::pake::start_sender(pin, &hello_bytes)?;
+    protocol::write_raw(&mut stream, &pa)?;
+    let pb = protocol::read_raw_limited(&mut stream, protocol::MAX_HANDSHAKE)?;
+    let out = crate::pake::finish_sender(state, &pb)?;
+    protocol::write_raw(&mut stream, &out.confirmation)?;
+    let peer = protocol::read_raw_limited(&mut stream, protocol::MAX_HANDSHAKE)?;
+    out.verify_peer(&peer)?;
+
+    let (k_s2r, k_r2s) = protocol::record_keys(&out.session_key);
+    let tx = Cipher::new(Some(k_s2r), 1);
+    let rx = Cipher::new(Some(k_r2s), 2);
     stream.set_read_timeout(None)?;
     stream.set_write_timeout(None)?;
     Ok((stream, rx, tx))

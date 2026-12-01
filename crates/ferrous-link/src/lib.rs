@@ -14,6 +14,7 @@
 pub mod codec;
 pub mod discovery;
 pub mod protocol;
+mod pake;
 pub mod receiver;
 pub mod sender;
 pub mod ts;

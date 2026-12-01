@@ -427,6 +427,14 @@ impl Pacer {
     }
 }
 
+fn validate_encryption(hello: &Hello, pin: &str) -> anyhow::Result<()> {
+    match (hello.encrypted, pin.is_empty()) {
+        (true, true) => anyhow::bail!("\"{}\" needs a PIN", hello.name),
+        (false, false) => anyhow::bail!("\"{}\" sent an unencrypted link; it must use the PIN too", hello.name),
+        _ => Ok(()),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn session(
     addr: &str,
@@ -441,9 +449,12 @@ fn session(
     let sock = addr.to_socket_addrs()?.next().ok_or_else(|| anyhow::anyhow!("can't resolve {addr}"))?;
     let mut stream = TcpStream::connect_timeout(&sock, Duration::from_secs(3))?;
     protocol::tune_socket(&stream);
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     *stream_slot.lock() = Some(stream.try_clone()?);
     let mut reader = BufReader::with_capacity(1024 * 1024, stream.try_clone()?);
-    let hello: Hello = serde_json::from_slice(&protocol::read_raw(&mut reader)?)?;
+    let hello_bytes = protocol::read_raw_limited(&mut reader, protocol::MAX_HANDSHAKE)?;
+    let hello: Hello = serde_json::from_slice(&hello_bytes)?;
     if hello.proto != protocol::PROTO_VERSION {
         anyhow::bail!(
             "\"{}\" runs a different Ferrous Studio version (link protocol {}, this one speaks {}). Install the same build on both PCs.",
@@ -455,16 +466,28 @@ fn session(
     if codec::frame_bytes(hello.width, hello.height).is_none() || hello.fps == 0 || hello.fps > 1000 {
         anyhow::bail!("\"{}\" announced a picture size this PC can't use ({}x{} at {} fps)", hello.name, hello.width, hello.height, hello.fps);
     }
-    if hello.encrypted && pin.is_empty() {
-        anyhow::bail!("\"{}\" needs a PIN", hello.name);
-    }
-    let key = hello.encrypted.then(|| protocol::derive_key(pin, &hello.salt));
-    let mut rx = Cipher::new(key, 1);
-    let tx = Arc::new(Mutex::new(Cipher::new(key, 2)));
-    {
+    validate_encryption(&hello, pin)?;
+    let (mut rx, tx) = if pin.is_empty() {
+        // Open link: a plaintext AUTH is the only handshake message.
+        let rx = Cipher::new(None, 1);
+        let tx = Arc::new(Mutex::new(Cipher::new(None, 2)));
         let sealed = tx.lock().seal(protocol::frame(kind::AUTH, b"{}"))?;
         protocol::write_raw(&mut stream, &sealed)?;
-    }
+        (rx, tx)
+    } else {
+        // SPAKE2: the receiver is party B. The Hello bytes are the associated data.
+        let pa = protocol::read_raw_limited(&mut reader, protocol::MAX_HANDSHAKE)?;
+        let (pb, state) = crate::pake::start_receiver(pin, &hello_bytes)?;
+        protocol::write_raw(&mut stream, &pb)?;
+        let out = crate::pake::finish_receiver(state, &pa)?;
+        let peer = protocol::read_raw_limited(&mut reader, protocol::MAX_HANDSHAKE)?;
+        out.verify_peer(&peer)?;
+        protocol::write_raw(&mut stream, &out.confirmation)?;
+        let (k_s2r, k_r2s) = protocol::record_keys(&out.session_key);
+        (Cipher::new(Some(k_s2r), 1), Arc::new(Mutex::new(Cipher::new(Some(k_r2s), 2))))
+    };
+    stream.set_read_timeout(None)?;
+    stream.set_write_timeout(None)?;
     *stats.sender_name.lock() = hello.name.clone();
     *stats.codec.lock() = format!("{:?}", hello.codec);
     *stats.error.lock() = None;

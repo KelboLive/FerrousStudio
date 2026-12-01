@@ -2,6 +2,8 @@
 //! `[u8 type][payload]`, AEAD-sealed when the link has a PIN.
 
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
@@ -11,7 +13,8 @@ use sha2::{Digest, Sha256};
 /// 2: lossless frames are LZ4-compressed in parallel chunks; REPEAT messages.
 /// 3: whole-frame libjpeg-turbo JPEG; timestamps in microseconds; the
 ///    hardware codec carries NV12 end to end.
-pub const PROTO_VERSION: u32 = 3;
+/// 4: SPAKE2 (pakery-spake2 ristretto255) replaces the PIN/SHA-256 handshake.
+pub const PROTO_VERSION: u32 = 4;
 /// Upper bound on one message (a lossless 4K keyframe is ~33 MB raw).
 pub const MAX_MESSAGE: usize = 64 * 1024 * 1024;
 
@@ -34,7 +37,8 @@ pub enum CodecKind {
     Stream,
 }
 
-/// First message, sent in the clear by the sender.
+/// First message, sent in the clear by the sender. The whole serialized message is the associated
+/// data for the PAKE, so changing a field breaks the key confirmation.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Hello {
     pub proto: u32,
@@ -45,12 +49,19 @@ pub struct Hello {
     pub codec: CodecKind,
     pub audio: bool,
     pub encrypted: bool,
-    /// Hex salt for key derivation.
-    pub salt: String,
 }
 
-pub fn derive_key(pin: &str, salt: &str) -> [u8; 32] {
-    Sha256::digest(format!("ferrous-link-v1|{pin}|{salt}").as_bytes()).into()
+/// Direction keys for the record layer, derived from the PAKE session key.
+pub fn record_keys(session: &[u8]) -> ([u8; 32], [u8; 32]) {
+    let derive = |label: &[u8]| -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(b"ferrous-link-v4/");
+        h.update(label);
+        h.update(b"|");
+        h.update(session);
+        h.finalize().into()
+    };
+    (derive(b"sender-to-receiver"), derive(b"receiver-to-sender"))
 }
 
 /// Per-direction AEAD with a counter nonce. `None` = plaintext link.
@@ -62,7 +73,7 @@ pub struct Cipher {
 
 impl Cipher {
     pub fn new(key: Option<[u8; 32]>, direction: u8) -> Self {
-        Self { aead: key.map(|k| ChaCha20Poly1305::new(Key::from_slice(&k))), direction, counter: 0 }
+        Self { aead: key.map(|k| ChaCha20Poly1305::new(&Key::from(k))), direction, counter: 0 }
     }
 
     fn nonce(&mut self) -> [u8; 12] {
@@ -76,7 +87,7 @@ impl Cipher {
     pub fn seal(&mut self, body: Vec<u8>) -> anyhow::Result<Vec<u8>> {
         let n = self.nonce();
         match &self.aead {
-            Some(a) => a.encrypt(Nonce::from_slice(&n), body.as_slice()).map_err(|_| anyhow::anyhow!("encrypt failed")),
+            Some(a) => a.encrypt(&Nonce::from(n), body.as_slice()).map_err(|_| anyhow::anyhow!("encrypt failed")),
             None => Ok(body),
         }
     }
@@ -84,7 +95,7 @@ impl Cipher {
     pub fn open(&mut self, body: Vec<u8>) -> anyhow::Result<Vec<u8>> {
         let n = self.nonce();
         match &self.aead {
-            Some(a) => a.decrypt(Nonce::from_slice(&n), body.as_slice()).map_err(|_| anyhow::anyhow!("wrong PIN or corrupted data")),
+            Some(a) => a.decrypt(&Nonce::from(n), body.as_slice()).map_err(|_| anyhow::anyhow!("wrong PIN or corrupted data")),
             None => Ok(body),
         }
     }
@@ -130,17 +141,62 @@ impl<W: Write> MessageWriter<W> {
     }
 }
 
+/// Upper bound on a handshake message (the Hello or its reply): the Hello is a small JSON object.
+pub const MAX_HANDSHAKE: usize = 64 * 1024;
+
 pub fn write_raw(w: &mut impl Write, body: &[u8]) -> std::io::Result<()> {
     w.write_all(&(body.len() as u32).to_be_bytes())?;
     w.write_all(body)
 }
 
 pub fn read_raw(r: &mut impl Read) -> anyhow::Result<Vec<u8>> {
+    read_raw_limited(r, MAX_MESSAGE)
+}
+
+/// Like [`read_raw`], but stops waiting when `stop` is set. The stream must have a read timeout:
+/// timeouts are retried and the partial length/body is kept, so a timeout cannot lose framing. With
+/// a `deadline`, a peer that never answers is given up on instead of pinning the thread.
+pub fn read_raw_interruptible(r: &mut impl Read, max: usize, stop: &AtomicBool, deadline: Option<Instant>) -> anyhow::Result<Vec<u8>> {
+    let mut len = [0u8; 4];
+    read_exact_interruptible(r, &mut len, stop, deadline)?;
+    let len = u32::from_be_bytes(len) as usize;
+    if len > max {
+        anyhow::bail!("message too large ({len} bytes, limit {max})");
+    }
+    let mut body = vec![0u8; len];
+    read_exact_interruptible(r, &mut body, stop, deadline)?;
+    Ok(body)
+}
+
+fn read_exact_interruptible(r: &mut impl Read, buf: &mut [u8], stop: &AtomicBool, deadline: Option<Instant>) -> anyhow::Result<()> {
+    use std::io::ErrorKind;
+    let mut filled = 0;
+    while filled < buf.len() {
+        if stop.load(Ordering::Relaxed) {
+            anyhow::bail!("stopped");
+        }
+        match r.read(&mut buf[filled..]) {
+            Ok(0) => return Err(std::io::Error::from(ErrorKind::UnexpectedEof).into()),
+            Ok(n) => filled += n,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                if deadline.is_some_and(|at| Instant::now() >= at) {
+                    anyhow::bail!("the other side stopped responding");
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+/// Like [`read_raw`], but refuses a length above `max` before allocating. Handshake messages are
+/// read before either side is authenticated, so a stranger must not be able to ask for 64 MB.
+pub fn read_raw_limited(r: &mut impl Read, max: usize) -> anyhow::Result<Vec<u8>> {
     let mut len = [0u8; 4];
     r.read_exact(&mut len)?;
     let len = u32::from_be_bytes(len) as usize;
-    if len > MAX_MESSAGE {
-        anyhow::bail!("message too large ({len} bytes)");
+    if len > max {
+        anyhow::bail!("message too large ({len} bytes, limit {max})");
     }
     let mut body = vec![0u8; len];
     r.read_exact(&mut body)?;
@@ -163,10 +219,12 @@ pub fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
-pub fn random_hex(bytes: usize) -> String {
+/// Cryptographically random bytes as lowercase hex. Fails rather than returning zeroes: a salt of
+/// zeroes would reuse a key (and its nonces) on every connection.
+pub fn random_hex(bytes: usize) -> anyhow::Result<String> {
     let mut b = vec![0u8; bytes];
-    let _ = getrandom::fill(&mut b);
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    getrandom::fill(&mut b).map_err(|e| anyhow::anyhow!("the OS random number generator failed: {e}"))?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
 #[cfg(test)]
@@ -175,10 +233,10 @@ mod tests {
 
     #[test]
     fn seal_open_roundtrip_and_wrong_pin() {
-        let salt = random_hex(16);
-        let mut tx = Cipher::new(Some(derive_key("1234", &salt)), 1);
-        let mut rx = Cipher::new(Some(derive_key("1234", &salt)), 1);
-        let mut bad = Cipher::new(Some(derive_key("9999", &salt)), 1);
+        let key = [7u8; 32];
+        let mut tx = Cipher::new(Some(key), 1);
+        let mut rx = Cipher::new(Some(key), 1);
+        let mut bad = Cipher::new(Some([9u8; 32]), 1);
         let sealed = tx.seal(frame(kind::PING, b"hello")).unwrap();
         assert_ne!(&sealed[1..6], b"hello", "ciphertext isn't plaintext");
         assert!(bad.open(sealed.clone()).is_err());
@@ -186,5 +244,77 @@ mod tests {
         // Counters advance in lockstep.
         let s2 = tx.seal(vec![9]).unwrap();
         assert_eq!(rx.open(s2).unwrap(), vec![9]);
+    }
+
+    #[test]
+    fn handshake_reads_are_bounded_before_allocating() {
+        let mut too_big = Vec::new();
+        write_raw(&mut too_big, &[0u8; 4096]).unwrap();
+        assert!(read_raw_limited(&mut too_big.as_slice(), 1024).is_err());
+
+        let mut exact = Vec::new();
+        write_raw(&mut exact, &[7u8; 1024]).unwrap();
+        assert_eq!(read_raw_limited(&mut exact.as_slice(), 1024).unwrap(), vec![7u8; 1024]);
+    }
+
+    #[test]
+    fn random_hex_is_not_zero_and_fails_closed() {
+        let salt = random_hex(16).expect("salt");
+        assert_eq!(salt.len(), 32);
+        assert_ne!(salt, "0".repeat(32));
+    }
+
+    struct Flaky {
+        data: Vec<u8>,
+        timeouts: usize,
+    }
+
+    impl std::io::Read for Flaky {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.timeouts > 0 {
+                self.timeouts -= 1;
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
+            let n = buf.len().min(self.data.len());
+            buf[..n].copy_from_slice(&self.data[..n]);
+            self.data.drain(..n);
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn interruptible_read_retries_timeouts_and_honours_stop() {
+        let body = frame(kind::PING, b"hi");
+        let mut wire = Vec::new();
+        write_raw(&mut wire, &body).unwrap();
+        let mut flaky = Flaky { data: wire, timeouts: 3 };
+        let stop = AtomicBool::new(false);
+        assert_eq!(read_raw_interruptible(&mut flaky, 1024, &stop, None).unwrap(), body);
+
+        let mut stalled = Flaky { data: Vec::new(), timeouts: 1000 };
+        let stop = AtomicBool::new(false);
+        assert!(read_raw_interruptible(&mut stalled, 1024, &stop, Some(Instant::now())).is_err());
+
+        let stop = AtomicBool::new(true);
+        assert!(read_raw_interruptible(&mut stalled, 1024, &stop, None).is_err());
+    }
+
+    #[test]
+    fn malformed_handshake_and_frame_bytes_never_panic() {
+        let mut seed = 0x9E37_79B9u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed
+        };
+        for _ in 0..2000 {
+            let len = (next() % 256) as usize;
+            let bytes: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+            let mut cursor = bytes.as_slice();
+            let _ = read_raw_limited(&mut cursor, 1024);
+            let _ = serde_json::from_slice::<Hello>(&bytes);
+            let mut cipher = Cipher::new(Some([7u8; 32]), 1);
+            let _ = cipher.open(bytes.clone());
+            let _ = crate::codec::parse_header(&bytes);
+        }
     }
 }

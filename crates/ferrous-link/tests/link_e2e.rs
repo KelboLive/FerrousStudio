@@ -11,7 +11,18 @@ use ferrous_link::{LinkReceiver, LinkSender};
 use parking_lot::Mutex;
 
 fn cfg(name: &str, codec: LinkCodec, pin: &str) -> SenderConfig {
-    SenderConfig { name: name.into(), codec, width: 320, height: 180, fps: 30, port: 0, pin: pin.into(), audio: true, ffmpeg: PathBuf::from("ffmpeg"), external_stream: false }
+    SenderConfig {
+        name: name.into(),
+        codec,
+        width: 320,
+        height: 180,
+        fps: 30,
+        port: 0,
+        pin: pin.into(),
+        audio: true,
+        ffmpeg: PathBuf::from("ffmpeg"),
+        external_stream: false,
+    }
 }
 
 fn frame(t: u8) -> VideoFrame {
@@ -40,7 +51,8 @@ fn jpeg_link_with_pin_audio_and_stats() {
     let s = LinkSender::start(cfg("Gaming PC", LinkCodec::Jpeg { quality: 90, full_chroma: false }, "4321")).unwrap();
     let heard: Arc<Mutex<Vec<f32>>> = Arc::default();
     let h2 = heard.clone();
-    let r = LinkReceiver::start(&format!("127.0.0.1:{}", s.port), "4321", PathBuf::from("ffmpeg"), Some(Arc::new(move |a: &[f32]| h2.lock().extend_from_slice(a))));
+    let r =
+        LinkReceiver::start(&format!("127.0.0.1:{}", s.port), "4321", PathBuf::from("ffmpeg"), Some(Arc::new(move |a: &[f32]| h2.lock().extend_from_slice(a))));
     let f = frame(100);
     let got = pump(&s, &r, &f, 10).expect("no frame received");
     assert_eq!((got.width, got.height), (320, 180));
@@ -59,7 +71,12 @@ fn jpeg_link_with_pin_audio_and_stats() {
     assert!(r.stats.latency_ms.load(Ordering::Relaxed) < 500, "latency {}", r.stats.latency_ms.load(Ordering::Relaxed));
     assert_eq!(s.stats.clients.load(Ordering::Relaxed), 1);
     assert!(s.stats.kbps.load(Ordering::Relaxed) > 0);
-    println!("latency {} ms, rtt {} ms, {} kbps", r.stats.latency_ms.load(Ordering::Relaxed), r.stats.rtt_ms.load(Ordering::Relaxed), r.stats.kbps.load(Ordering::Relaxed));
+    println!(
+        "latency {} ms, rtt {} ms, {} kbps",
+        r.stats.latency_ms.load(Ordering::Relaxed),
+        r.stats.rtt_ms.load(Ordering::Relaxed),
+        r.stats.kbps.load(Ordering::Relaxed)
+    );
 }
 
 #[test]
@@ -75,6 +92,15 @@ fn wrong_or_missing_pin_is_refused() {
     assert!(!e1.is_empty(), "wrong PIN reported");
     assert!(e2.contains("PIN"), "{e2}");
     assert!(!wrong.stats.connected.load(Ordering::Relaxed));
+}
+
+#[test]
+fn a_pin_receiver_refuses_an_unencrypted_sender() {
+    let s = LinkSender::start(cfg("Open", LinkCodec::Jpeg { quality: 90, full_chroma: false }, "")).unwrap();
+    let r = LinkReceiver::start(&format!("127.0.0.1:{}", s.port), "1234", PathBuf::from("ffmpeg"), None);
+    assert!(pump(&s, &r, &frame(1), 3).is_none(), "an unencrypted sender must not be accepted");
+    let e = r.stats.error.lock().clone().unwrap_or_default();
+    assert!(e.contains("unencrypted"), "{e}");
 }
 
 #[test]
@@ -106,7 +132,9 @@ fn discovered_by_name() {
     let s = LinkSender::start(cfg("Discoverable PC", LinkCodec::Jpeg { quality: 80, full_chroma: false }, "")).unwrap();
     ferrous_link::discovery::start_listening();
     let mut found = false;
-    for _ in 0..40 {
+    // Senders announce once a second; CI runs test binaries concurrently and discovery is shared
+    // by every process on the machine, so allow 10 s rather than assuming the first beacon lands.
+    for _ in 0..100 {
         if ferrous_link::discovered().iter().any(|a| a.name == "Discoverable PC" && a.port == s.port) {
             found = true;
             break;
@@ -142,6 +170,10 @@ fn static_scene_repeats_and_late_joiners_get_the_picture() {
         }
         let per_frame = (s.stats.bytes_sent.load(Ordering::Relaxed) - before) / 30;
         assert!(per_frame < 200, "{codec:?}: static frames cost {per_frame} bytes each (should be tiny repeats)");
+        // Dropping each receiver must stop its thread, including one that joined a static scene.
+        drop(late);
+        drop(first);
+        drop(s);
     }
 }
 
@@ -195,7 +227,7 @@ fn receiver_survives_a_hostile_sender() {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
-    let hello = br#"{"proto":3,"name":"evil","width":320,"height":180,"fps":30,"codec":"Lossless","audio":true,"encrypted":false,"salt":""}"#;
+    let hello = br#"{"proto":4,"name":"evil","width":320,"height":180,"fps":30,"codec":"Lossless","audio":true,"encrypted":false}"#;
     let evil = std::thread::spawn(move || {
         let mut sessions = 0;
         listener.set_nonblocking(false).unwrap();
@@ -233,25 +265,79 @@ fn receiver_survives_a_hostile_sender() {
     drop(rx);
 }
 
-fn read_hello_salt(port: u16) -> String {
+fn read_pake_share(port: u16) -> Vec<u8> {
     use std::io::Read;
     let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     let mut len = [0u8; 4];
     c.read_exact(&mut len).unwrap();
     let mut body = vec![0u8; u32::from_be_bytes(len) as usize];
     c.read_exact(&mut body).unwrap();
     let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    v["salt"].as_str().unwrap().to_string()
+    assert_eq!(v["proto"], 4);
+    c.read_exact(&mut len).unwrap();
+    let mut share = vec![0u8; u32::from_be_bytes(len) as usize];
+    c.read_exact(&mut share).unwrap();
+    share
 }
 
-/// Every connection must be encrypted under its own key. With one salt per sender, the nonce counters
-/// (which restart at 0 on each connection) repeated under the same key.
+/// Every connection must use fresh PAKE ephemeral secrets; the derived keys (and nonce counters,
+/// which restart at 0) would otherwise repeat.
 #[test]
-fn each_connection_gets_a_fresh_salt() {
+fn each_connection_gets_a_fresh_pake_share() {
     let s = LinkSender::start(cfg("Salty", LinkCodec::Jpeg { quality: 80, full_chroma: false }, "2468")).unwrap();
-    let (a, b) = (read_hello_salt(s.port), read_hello_salt(s.port));
+    let (a, b) = (read_pake_share(s.port), read_pake_share(s.port));
     assert!(!a.is_empty() && !b.is_empty());
-    assert_ne!(a, b, "two connections shared a key");
+    assert_ne!(a, b, "two connections shared a PAKE share");
+}
+
+/// A loopback proxy that changes the sender's `Hello` before the receiver sees it, then relays
+/// everything else. Returns the port the receiver should connect to.
+fn tampering_proxy(upstream: u16) -> u16 {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let Ok((mut client, _)) = listener.accept() else { return };
+        let Ok(mut server) = std::net::TcpStream::connect(("127.0.0.1", upstream)) else { return };
+        // The first frame is the Hello. Parse it, change one field, and re-frame it.
+        let mut len = [0u8; 4];
+        if server.read_exact(&mut len).is_err() {
+            return;
+        }
+        let mut body = vec![0u8; u32::from_be_bytes(len) as usize];
+        if server.read_exact(&mut body).is_err() {
+            return;
+        }
+        let Ok(mut hello) = serde_json::from_slice::<serde_json::Value>(&body) else { return };
+        hello["name"] = serde_json::Value::String("Tampered".into());
+        let body = serde_json::to_vec(&hello).unwrap();
+        let _ = client.write_all(&(body.len() as u32).to_be_bytes());
+        let _ = client.write_all(&body);
+        // Relay the rest both ways.
+        let mut up = client.try_clone().unwrap();
+        let mut down = server.try_clone().unwrap();
+        let t = std::thread::spawn(move || {
+            let _ = std::io::copy(&mut server, &mut up);
+        });
+        let _ = std::io::copy(&mut client, &mut down);
+        let _ = t.join();
+    });
+    port
+}
+
+/// The Hello is the PAKE associated data: changing one field on the way must not produce a picture,
+/// and the receiver must say the pairing failed.
+#[test]
+fn a_tampered_hello_is_refused() {
+    let s = LinkSender::start(cfg("Honest", LinkCodec::Jpeg { quality: 80, full_chroma: false }, "1357")).unwrap();
+    let proxy = tampering_proxy(s.port);
+    let r = LinkReceiver::start(&format!("127.0.0.1:{proxy}"), "1357", PathBuf::from("ffmpeg"), None);
+    assert!(pump(&s, &r, &frame(3), 3).is_none(), "a changed Hello must not produce video");
+    std::thread::sleep(Duration::from_millis(300));
+    let e = r.stats.error.lock().clone().unwrap_or_default().to_lowercase();
+    assert!(e.contains("pairing") || e.contains("confirmation"), "unexpected error: {e:?}");
+    assert!(!r.stats.connected.load(Ordering::Relaxed));
 }
 
 /// A peer that connects and never speaks must not stop others joining.
@@ -292,7 +378,13 @@ fn externally_fed_link_stops_while_its_encoder_still_runs() {
 #[test]
 fn externally_fed_hevc_stream_decodes() {
     let Ok(ts) = std::fs::read("/tmp/tsx/out.ts") else { return };
-    let c = SenderConfig { width: 1280, height: 720, fps: 60, external_stream: true, ..cfg("Ext", LinkCodec::Hardware { encoder: "hevc_nvenc".into(), bitrate_kbps: 20_000, preset: 6 }, "") };
+    let c = SenderConfig {
+        width: 1280,
+        height: 720,
+        fps: 60,
+        external_stream: true,
+        ..cfg("Ext", LinkCodec::Hardware { encoder: "hevc_nvenc".into(), bitrate_kbps: 20_000, preset: 6 }, "")
+    };
     let s = LinkSender::start(c).unwrap();
     let input = s.stream_input().unwrap();
     let r = LinkReceiver::start(&format!("127.0.0.1:{}", s.port), "", PathBuf::from("ffmpeg"), None);
