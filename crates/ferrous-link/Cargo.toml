@@ -30,3 +30,7 @@ turbojpeg = { version = "1.5", default-features = false, features = ["cmake", "r
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = ["Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Dxgi", "Win32_System_Variant", "Win32_UI_Shell_PropertiesSystem"] }
+
+[features]
+# Entry points for the cargo-fuzz targets; not part of the normal API.
+fuzzing = []

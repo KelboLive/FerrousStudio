@@ -1,5 +1,9 @@
 /target
 /dist
+/fuzz/target
+/fuzz/corpus
+/fuzz/artifacts
+/fuzz/coverage
 *.mkv
 *.mp4
 *.zip

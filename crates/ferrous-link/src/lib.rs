@@ -13,6 +13,9 @@
 
 pub mod codec;
 pub mod discovery;
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzz;
 #[cfg(windows)]
 pub mod gpu_ring;
 #[cfg(windows)]

@@ -2212,16 +2212,30 @@ fn render_loop(
         // GPU encoders copy the program picture as it is composed; during a transition the blend is
         // made on the CPU, so they get that instead (below).
         let in_transition = transition.is_some();
-        let encoding = compositor.gpu_encoder_count() > 0;
+        // A clientless Link is not a consumer. A GPU encoder created for a zero-copy Hardware Link
+        // outlives its receiver, so feed/tick it only while an output or a Program Link with a
+        // receiver is actually active; otherwise an idle Link kept the canvas composing forever.
+        let links_on = shared.links.lock().iter().any(|l| {
+            matches!(l.cfg.target, ferrous_core::LinkSourceTarget::Program)
+                && l.sender.has_clients()
+        });
+        let outputs_active = {
+            let o = shared.outputs.lock();
+            o.record.is_some()
+                || o.stream.is_some()
+                || o.replay.is_some()
+                || o.replay_vertical.is_some()
+                || o.vcam.is_some()
+                || o.extras.iter().any(|e| e.output.is_some())
+        };
+        let encoding = compositor.gpu_encoder_count() > 0 && (outputs_active || links_on);
         if encoding && !in_transition {
             compositor.set_encode_pts(Some(frame_no));
         }
         // Nothing uses the main canvas this frame (vertical-only on screen, or the window minimised,
-        // and no output, Link, virtual camera, studio mode or transition): don't composite it.
-        let (studio_on, links_on) = (
-            shared.studio_scene.lock().is_some(),
-            !shared.links.lock().is_empty(),
-        );
+        // and no output, active Program Link, virtual camera, studio mode or transition): don't
+        // composite it.
+        let studio_on = shared.studio_scene.lock().is_some();
         let main_reasons = {
             let o = shared.outputs.lock();
             [

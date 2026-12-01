@@ -1,0 +1,61 @@
+[package]
+name = "ferrous-link-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+ferrous-link = { path = "../crates/ferrous-link", features = ["fuzzing"] }
+
+[[bin]]
+name = "read_raw"
+path = "fuzz_targets/read_raw.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hello"
+path = "fuzz_targets/hello.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "announcement"
+path = "fuzz_targets/announcement.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cipher_open"
+path = "fuzz_targets/cipher_open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "codec_header"
+path = "fuzz_targets/codec_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pake"
+path = "fuzz_targets/pake.rs"
+test = false
+doc = false
+bench = false
+
+[profile.release]
+debug = 1
+
+# Detach from the repository workspace: cargo-fuzz builds its own target directory and is run with
+# a nightly toolchain.
+[workspace]

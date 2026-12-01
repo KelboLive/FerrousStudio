@@ -1,0 +1,59 @@
+name: Fuzz
+
+on:
+  schedule:
+    # Weekly, after the Monday advisories run. Fuzzing is not on the push path: it is slower than
+    # the test suite and its value comes from long, repeated runs rather than one per commit.
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  link:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # rust-toolchain.toml pins the stable build; cargo-fuzz needs nightly, and RUSTUP_TOOLCHAIN
+    # overrides the file.
+    env:
+      RUSTUP_TOOLCHAIN: nightly
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install the fuzzing toolchain
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake nasm
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: nightly
+          components: rust-src
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: fuzz
+          # Only main writes caches; scheduled runs still restore them.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+
+      - name: Fuzz the Link parsers
+        shell: bash
+        working-directory: fuzz
+        env:
+          CC: clang
+          CXX: clang++
+        run: |
+          for target in read_raw hello announcement cipher_open codec_header pake; do
+            if [ -d "seeds/$target" ]; then
+              mkdir -p "corpus/$target"
+              cp seeds/$target/* "corpus/$target/"
+            fi
+            echo "::group::$target"
+            cargo fuzz run "$target" -- -max_total_time=60 -timeout=10 -rss_limit_mb=4096
+            echo "::endgroup::"
+          done
