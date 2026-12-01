@@ -63,7 +63,15 @@ impl IPlugFrameTrait for Frame {
         }
         let r = &*new_size;
         let (w, hgt) = outer_size(r.right - r.left, r.bottom - r.top);
-        let _ = SetWindowPos(h, None, 0, 0, w, hgt, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        let _ = SetWindowPos(
+            h,
+            None,
+            0,
+            0,
+            w,
+            hgt,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
         if let Some(v) = vst3::ComRef::from_raw(view) {
             let mut rr = *r;
             v.onSize(&mut rr);
@@ -77,7 +85,12 @@ fn style() -> WINDOW_STYLE {
 }
 
 fn outer_size(w: i32, h: i32) -> (i32, i32) {
-    let mut r = RECT { left: 0, top: 0, right: w.max(64), bottom: h.max(48) };
+    let mut r = RECT {
+        left: 0,
+        top: 0,
+        right: w.max(64),
+        bottom: h.max(48),
+    };
     unsafe {
         let _ = AdjustWindowRect(&mut r, style(), false);
     }
@@ -98,73 +111,91 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
 }
 
-pub(crate) fn open(controller: ComPtr<IEditController>, title: &str) -> anyhow::Result<EditorHandle> {
+pub(crate) fn open(
+    controller: ComPtr<IEditController>,
+    title: &str,
+) -> anyhow::Result<EditorHandle> {
     let hwnd = Arc::new(AtomicIsize::new(0));
     let open = Arc::new(AtomicBool::new(true));
     let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
     let ctl = SendPtr(controller);
     let title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
     let (hwnd2, open2) = (hwnd.clone(), open.clone());
-    std::thread::Builder::new().name("vst3-editor".into()).spawn(move || unsafe {
-        let ctl = ctl;
-        let result = (|| -> Result<(ComPtr<IPlugView>, HWND), String> {
-            let view_raw = ctl.0.createView(ViewType::kEditor);
-            let view = ComPtr::<IPlugView>::from_raw(view_raw).ok_or("the plugin has no editor")?;
-            if view.isPlatformTypeSupported(kPlatformTypeHWND) != kResultTrue {
-                return Err("the editor doesn't support Windows".into());
-            }
-            let hinst = GetModuleHandleW(None).map_err(|e| e.to_string())?;
-            let class = w!("FerrousVst3Editor");
-            let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: hinst.into(), lpszClassName: class, hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(), ..Default::default() };
-            RegisterClassW(&wc); // fails harmlessly if already registered
-            let mut rect: ViewRect = std::mem::zeroed();
-            view.getSize(&mut rect);
-            let (w, h) = outer_size(rect.right - rect.left, rect.bottom - rect.top);
-            let hwnd = CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                class,
-                PCWSTR(title.as_ptr()),
-                style(),
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                w,
-                h,
-                None,
-                None,
-                Some(hinst.into()),
-                None,
-            )
-            .map_err(|e| e.to_string())?;
-            hwnd2.store(hwnd.0 as isize, Ordering::Relaxed);
-            if let Some(frame) = ComWrapper::new(Frame { hwnd: hwnd2.clone() }).to_com_ptr::<IPlugFrame>() {
-                view.setFrame(frame.as_ptr());
-                std::mem::forget(frame); // the view holds it until removed()
-            }
-            if view.attached(hwnd.0, kPlatformTypeHWND) != kResultOk {
-                let _ = DestroyWindow(hwnd);
-                return Err("the editor failed to open".into());
-            }
-            let _ = ShowWindow(hwnd, SW_SHOW);
-            Ok((view, hwnd))
-        })();
-        match result {
-            Ok((view, _hwnd)) => {
-                let _ = tx.send(Ok(()));
-                let mut msg = MSG::default();
-                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                    let _ = TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
+    std::thread::Builder::new()
+        .name("vst3-editor".into())
+        .spawn(move || unsafe {
+            let ctl = ctl;
+            let result = (|| -> Result<(ComPtr<IPlugView>, HWND), String> {
+                let view_raw = ctl.0.createView(ViewType::kEditor);
+                let view =
+                    ComPtr::<IPlugView>::from_raw(view_raw).ok_or("the plugin has no editor")?;
+                if view.isPlatformTypeSupported(kPlatformTypeHWND) != kResultTrue {
+                    return Err("the editor doesn't support Windows".into());
                 }
-                view.removed();
-                view.setFrame(std::ptr::null_mut());
+                let hinst = GetModuleHandleW(None).map_err(|e| e.to_string())?;
+                let class = w!("FerrousVst3Editor");
+                let wc = WNDCLASSW {
+                    lpfnWndProc: Some(wndproc),
+                    hInstance: hinst.into(),
+                    lpszClassName: class,
+                    hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                    ..Default::default()
+                };
+                RegisterClassW(&wc); // fails harmlessly if already registered
+                let mut rect: ViewRect = std::mem::zeroed();
+                view.getSize(&mut rect);
+                let (w, h) = outer_size(rect.right - rect.left, rect.bottom - rect.top);
+                let hwnd = CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    class,
+                    PCWSTR(title.as_ptr()),
+                    style(),
+                    CW_USEDEFAULT,
+                    CW_USEDEFAULT,
+                    w,
+                    h,
+                    None,
+                    None,
+                    Some(hinst.into()),
+                    None,
+                )
+                .map_err(|e| e.to_string())?;
+                hwnd2.store(hwnd.0 as isize, Ordering::Relaxed);
+                if let Some(frame) = ComWrapper::new(Frame {
+                    hwnd: hwnd2.clone(),
+                })
+                .to_com_ptr::<IPlugFrame>()
+                {
+                    view.setFrame(frame.as_ptr());
+                    std::mem::forget(frame); // the view holds it until removed()
+                }
+                if view.attached(hwnd.0, kPlatformTypeHWND) != kResultOk {
+                    let _ = DestroyWindow(hwnd);
+                    return Err("the editor failed to open".into());
+                }
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                Ok((view, hwnd))
+            })();
+            match result {
+                Ok((view, _hwnd)) => {
+                    let _ = tx.send(Ok(()));
+                    let mut msg = MSG::default();
+                    while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                    view.removed();
+                    view.setFrame(std::ptr::null_mut());
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                }
             }
-            Err(e) => {
-                let _ = tx.send(Err(e));
-            }
-        }
-        hwnd2.store(0, Ordering::Relaxed);
-        open2.store(false, Ordering::Relaxed);
-    })?;
-    rx.recv().map_err(|e| anyhow!("{e}"))?.map_err(|e| anyhow!(e))?;
+            hwnd2.store(0, Ordering::Relaxed);
+            open2.store(false, Ordering::Relaxed);
+        })?;
+    rx.recv()
+        .map_err(|e| anyhow!("{e}"))?
+        .map_err(|e| anyhow!(e))?;
     Ok(EditorHandle { hwnd, open })
 }

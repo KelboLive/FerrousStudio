@@ -45,8 +45,12 @@ impl Axis {
             .map(|o| {
                 let center = (o as f32 + 0.5) * scale - 0.5;
                 let lo = ((center - support).floor() as isize + 1).max(0) as usize;
-                let hi = ((center + support).ceil() as isize - 1).min(src as isize - 1).max(lo as isize) as usize;
-                let mut w: Vec<f32> = (lo..=hi).map(|i| (1.0 - (i as f32 - center).abs() / support).max(0.0)).collect();
+                let hi = ((center + support).ceil() as isize - 1)
+                    .min(src as isize - 1)
+                    .max(lo as isize) as usize;
+                let mut w: Vec<f32> = (lo..=hi)
+                    .map(|i| (1.0 - (i as f32 - center).abs() / support).max(0.0))
+                    .collect();
                 let sum: f32 = w.iter().sum();
                 if sum <= 0.0 {
                     w.iter_mut().for_each(|x| *x = 0.0);
@@ -57,7 +61,12 @@ impl Axis {
                 // Quantise so each row sums to exactly 1 << 14.
                 let mut q: Vec<i32> = w.iter().map(|x| (x * 16384.0).round() as i32).collect();
                 let err = 16384 - q.iter().sum::<i32>();
-                let big = q.iter().enumerate().max_by_key(|(_, v)| **v).map(|(i, _)| i).unwrap_or(0);
+                let big = q
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|(_, v)| **v)
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
                 q[big] += err;
                 (lo, q)
             })
@@ -120,8 +129,11 @@ impl Converter {
     pub fn ready_made<'a>(&self, frame: &'a ferrous_core::VideoFrame) -> Option<&'a [u8]> {
         // (JPEG's YCbCr, made for the JPEG Link, is not video's.)
         let nv12 = frame.nv12.as_ref().filter(|_| !frame.nv12_jfif)?;
-        (self.layout == YuvLayout::Nv12 && self.src == self.dst && (frame.width, frame.height) == self.src && nv12.len() == self.output_bytes())
-            .then_some(nv12.as_slice())
+        (self.layout == YuvLayout::Nv12
+            && self.src == self.dst
+            && (frame.width, frame.height) == self.src
+            && nv12.len() == self.output_bytes())
+        .then_some(nv12.as_slice())
     }
 
     pub fn output_bytes(&self) -> usize {
@@ -135,12 +147,14 @@ impl Converter {
         out.resize(self.output_bytes(), 0);
         if bgra.len() != sw * sh * 4 {
             // E.g. a GPU-resident frame with no CPU pixels: drop the picture instead of panicking.
-            log::warn!("convert: input is {} bytes, expected {sw}x{sh} BGRA; frame skipped", bgra.len());
+            log::warn!(
+                "convert: input is {} bytes, expected {sw}x{sh} BGRA; frame skipped",
+                bgra.len()
+            );
             return;
         }
         let (y_plane, chroma) = out.split_at_mut(dw * dh);
         let (cw, ch) = (dw / 2, dh / 2);
-
 
         if self.x.is_none() {
             // Same size: straight from BGRA bytes, two rows at a time.
@@ -161,7 +175,11 @@ impl Converter {
                     let (u_plane, v_plane) = chroma.split_at_mut(cw * ch);
                     y_plane
                         .par_chunks_exact_mut(dw * 2)
-                        .zip(u_plane.par_chunks_exact_mut(cw).zip(v_plane.par_chunks_exact_mut(cw)))
+                        .zip(
+                            u_plane
+                                .par_chunks_exact_mut(cw)
+                                .zip(v_plane.par_chunks_exact_mut(cw)),
+                        )
                         .enumerate()
                         .for_each(|(pair, (yr, (ur, vr)))| {
                             let src = &bgra[pair * 2 * row..(pair * 2 + 2) * row];
@@ -177,20 +195,28 @@ impl Converter {
         let init = || ([vec![0i32; dw * 3], vec![0i32; dw * 3]], vec![0i32; sw * 3]);
         match self.layout {
             YuvLayout::Nv12 => {
-                y_plane.par_chunks_exact_mut(dw * 2).zip(chroma.par_chunks_exact_mut(cw * 2)).enumerate().for_each_init(init, |(rgb, tmp), (pair, (yr, uv))| {
-                    self.luma_pair(bgra, sw, pair, yr, rgb, tmp);
-                    for cx in 0..cw {
-                        let (r, g, b) = avg4(rgb, cx);
-                        uv[cx * 2] = u_of(r, g, b);
-                        uv[cx * 2 + 1] = v_of(r, g, b);
-                    }
-                });
+                y_plane
+                    .par_chunks_exact_mut(dw * 2)
+                    .zip(chroma.par_chunks_exact_mut(cw * 2))
+                    .enumerate()
+                    .for_each_init(init, |(rgb, tmp), (pair, (yr, uv))| {
+                        self.luma_pair(bgra, sw, pair, yr, rgb, tmp);
+                        for cx in 0..cw {
+                            let (r, g, b) = avg4(rgb, cx);
+                            uv[cx * 2] = u_of(r, g, b);
+                            uv[cx * 2 + 1] = v_of(r, g, b);
+                        }
+                    });
             }
             YuvLayout::I420 => {
                 let (u_plane, v_plane) = chroma.split_at_mut(cw * ch);
                 y_plane
                     .par_chunks_exact_mut(dw * 2)
-                    .zip(u_plane.par_chunks_exact_mut(cw).zip(v_plane.par_chunks_exact_mut(cw)))
+                    .zip(
+                        u_plane
+                            .par_chunks_exact_mut(cw)
+                            .zip(v_plane.par_chunks_exact_mut(cw)),
+                    )
                     .enumerate()
                     .for_each_init(init, |(rgb, tmp), (pair, (yr, (ur, vr)))| {
                         self.luma_pair(bgra, sw, pair, yr, rgb, tmp);
@@ -205,7 +231,15 @@ impl Converter {
     }
 
     /// Resamples output rows 2*pair and 2*pair+1 into `rgb` and writes their luma.
-    fn luma_pair(&self, bgra: &[u8], sw: usize, pair: usize, yr: &mut [u8], rgb: &mut [Vec<i32>; 2], tmp: &mut [i32]) {
+    fn luma_pair(
+        &self,
+        bgra: &[u8],
+        sw: usize,
+        pair: usize,
+        yr: &mut [u8],
+        rgb: &mut [Vec<i32>; 2],
+        tmp: &mut [i32],
+    ) {
         let dw = self.dst.0 as usize;
         for k in 0..2 {
             self.resample_row(bgra, sw, pair * 2 + k, &mut rgb[k], tmp);
@@ -260,10 +294,21 @@ impl Converter {
 
 /// Two BGRA rows (no scaling) to two luma rows and one chroma row.
 #[inline(always)]
-fn direct_pair(src: &[u8], row: usize, yr: &mut [u8], dw: usize, mut put: impl FnMut(usize, u8, u8)) {
+fn direct_pair(
+    src: &[u8],
+    row: usize,
+    yr: &mut [u8],
+    dw: usize,
+    mut put: impl FnMut(usize, u8, u8),
+) {
     let (r0, r1) = src.split_at(row);
     let (y0, y1) = yr.split_at_mut(dw);
-    for (cx, ((a, b), (ya, yb))) in r0.chunks_exact(8).zip(r1.chunks_exact(8)).zip(y0.chunks_exact_mut(2).zip(y1.chunks_exact_mut(2))).enumerate() {
+    for (cx, ((a, b), (ya, yb))) in r0
+        .chunks_exact(8)
+        .zip(r1.chunks_exact(8))
+        .zip(y0.chunks_exact_mut(2).zip(y1.chunks_exact_mut(2)))
+        .enumerate()
+    {
         let (b0, g0, r0_) = (a[0] as i32, a[1] as i32, a[2] as i32);
         let (b1, g1, r1_) = (a[4] as i32, a[5] as i32, a[6] as i32);
         let (b2, g2, r2) = (b[0] as i32, b[1] as i32, b[2] as i32);
@@ -272,7 +317,11 @@ fn direct_pair(src: &[u8], row: usize, yr: &mut [u8], dw: usize, mut put: impl F
         ya[1] = y_of(r1_, g1, b1);
         yb[0] = y_of(r2, g2, b2);
         yb[1] = y_of(r3, g3, b3);
-        let (r, g, bl) = ((r0_ + r1_ + r2 + r3 + 2) >> 2, (g0 + g1 + g2 + g3 + 2) >> 2, (b0 + b1 + b2 + b3 + 2) >> 2);
+        let (r, g, bl) = (
+            (r0_ + r1_ + r2 + r3 + 2) >> 2,
+            (g0 + g1 + g2 + g3 + 2) >> 2,
+            (b0 + b1 + b2 + b3 + 2) >> 2,
+        );
         put(cx, u_of(r, g, bl), v_of(r, g, bl));
     }
 }
@@ -308,17 +357,34 @@ mod tests {
             p.copy_from_slice(&[(x * 2) as u8, (y * 3) as u8, ((x ^ y) * 4) as u8, 255]);
         }
         let src = VideoFrame::new(96, 64, px);
-        let out = gpu.compose_into(&[Layer { frame: &src, transform: Transform::default(), filters: &[] }], Vec::new(), true);
+        let out = gpu.compose_into(
+            &[Layer {
+                frame: &src,
+                transform: Transform::default(),
+                filters: &[],
+            }],
+            Vec::new(),
+            true,
+        );
         let conv = Converter::new((96, 64), (96, 64), YuvLayout::Nv12);
         let ready = conv.ready_made(&out).expect("same size, NV12 layout");
         let mut cpu = Vec::new();
         conv.convert(&out.data, &mut cpu);
         assert_eq!(ready.len(), cpu.len());
-        let worst = ready.iter().zip(&cpu).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap();
+        let worst = ready
+            .iter()
+            .zip(&cpu)
+            .map(|(a, b)| (*a as i32 - *b as i32).abs())
+            .max()
+            .unwrap();
         assert!(worst <= 3, "GPU and CPU NV12 differ by {worst}");
         // A scaled output, or another layout, isn't served from the GPU frame.
-        assert!(Converter::new((96, 64), (48, 32), YuvLayout::Nv12).ready_made(&out).is_none());
-        assert!(Converter::new((96, 64), (96, 64), YuvLayout::I420).ready_made(&out).is_none());
+        assert!(Converter::new((96, 64), (48, 32), YuvLayout::Nv12)
+            .ready_made(&out)
+            .is_none());
+        assert!(Converter::new((96, 64), (96, 64), YuvLayout::I420)
+            .ready_made(&out)
+            .is_none());
     }
 
     use super::*;
@@ -348,14 +414,19 @@ mod tests {
             c.convert(&bgra(2, 2, |_, _| rgb), &mut out);
             let got = [out[0], out[4], out[5]];
             for i in 0..3 {
-                assert!((got[i] as i32 - yuv[i]).abs() <= 1, "{rgb:?}: {got:?} vs {yuv:?}");
+                assert!(
+                    (got[i] as i32 - yuv[i]).abs() <= 1,
+                    "{rgb:?}: {got:?} vs {yuv:?}"
+                );
             }
         }
     }
 
     #[test]
     fn nv12_and_i420_carry_the_same_samples() {
-        let src = bgra(64, 36, |x, y| [(x * 4) as u8, (y * 7) as u8, ((x + y) * 3) as u8]);
+        let src = bgra(64, 36, |x, y| {
+            [(x * 4) as u8, (y * 7) as u8, ((x + y) * 3) as u8]
+        });
         let (mut a, mut b) = (Vec::new(), Vec::new());
         Converter::new((64, 36), (64, 36), YuvLayout::Nv12).convert(&src, &mut a);
         Converter::new((64, 36), (64, 36), YuvLayout::I420).convert(&src, &mut b);
@@ -371,13 +442,26 @@ mod tests {
     #[test]
     fn downscale_averages_and_keeps_flat_areas_exact() {
         // A fine checkerboard averages to mid-grey when halved; flat stays flat.
-        let src = bgra(128, 64, |x, y| if (x + y) % 2 == 0 { [255, 255, 255] } else { [0, 0, 0] });
+        let src = bgra(128, 64, |x, y| {
+            if (x + y) % 2 == 0 {
+                [255, 255, 255]
+            } else {
+                [0, 0, 0]
+            }
+        });
         let c = Converter::new((128, 64), (64, 32), YuvLayout::I420);
         let mut out = Vec::new();
         c.convert(&src, &mut out);
         let mid = y_of(128, 128, 128) as i32;
-        let worst = out[..64 * 32].iter().map(|v| (*v as i32 - mid).abs()).max().unwrap();
-        assert!(worst <= 3, "checkerboard should blur to grey, off by {worst}");
+        let worst = out[..64 * 32]
+            .iter()
+            .map(|v| (*v as i32 - mid).abs())
+            .max()
+            .unwrap();
+        assert!(
+            worst <= 3,
+            "checkerboard should blur to grey, off by {worst}"
+        );
         let flat = bgra(1920, 1080, |_, _| [200, 100, 50]);
         Converter::new((1920, 1080), (1280, 720), YuvLayout::Nv12).convert(&flat, &mut out);
         let y = y_of(200, 100, 50);

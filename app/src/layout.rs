@@ -95,7 +95,10 @@ impl Dock {
         matches!(self, Dock::Preview | Dock::Vertical | Dock::Custom(_))
     }
     fn wide(self) -> bool {
-        matches!(self, Dock::Stats | Dock::Performance | Dock::Vertical | Dock::Soundboard)
+        matches!(
+            self,
+            Dock::Stats | Dock::Performance | Dock::Vertical | Dock::Soundboard
+        )
     }
 }
 
@@ -116,7 +119,12 @@ pub enum Preset {
     Simple,
 }
 
-pub const PRESETS: [Preset; 4] = [Preset::Ferrous, Preset::Classic, Preset::Analytics, Preset::Vertical];
+pub const PRESETS: [Preset; 4] = [
+    Preset::Ferrous,
+    Preset::Classic,
+    Preset::Analytics,
+    Preset::Vertical,
+];
 
 impl Preset {
     pub fn label(self) -> &'static str {
@@ -182,12 +190,26 @@ impl Layout {
     /// switches of earlier versions).
     pub fn load(ui: &UiSettings) -> Self {
         if let Some(tree) = ui.layout.as_deref().and_then(parse) {
-            return Self { tree, anchors: HashMap::new(), saved: ui.layout.clone() };
+            return Self {
+                tree,
+                anchors: HashMap::new(),
+                saved: ui.layout.clone(),
+            };
         }
-        let mut l = Self::from_preset(if ui.simple_mode { Preset::Simple } else { Preset::Ferrous });
+        let mut l = Self::from_preset(if ui.simple_mode {
+            Preset::Simple
+        } else {
+            Preset::Ferrous
+        });
         // Docks that were never part of the old layout start closed.
         l.close(Dock::Vertical);
-        for d in [Dock::Scenes, Dock::Sources, Dock::Controls, Dock::Mixer, Dock::Properties] {
+        for d in [
+            Dock::Scenes,
+            Dock::Sources,
+            Dock::Controls,
+            Dock::Mixer,
+            Dock::Properties,
+        ] {
             match ui.docks.get(d.id()) {
                 Some(LegacyDockState::Hidden) => l.close(d),
                 Some(LegacyDockState::Floating) => l.float(d, egui::pos2(200.0, 150.0)),
@@ -229,7 +251,11 @@ impl Layout {
     }
 
     pub fn from_preset(p: Preset) -> Self {
-        Self { tree: p.build(), anchors: HashMap::new(), saved: None }
+        Self {
+            tree: p.build(),
+            anchors: HashMap::new(),
+            saved: None,
+        }
     }
 
     /// Write the layout into settings if it changed.
@@ -262,7 +288,13 @@ impl Layout {
 
     fn mate_of(&self, d: Dock) -> Option<Dock> {
         let path = self.find(d)?;
-        let leaf = self.tree.leaf(egui_stack::NodePath { surface: path.surface, node: path.node }).ok()?;
+        let leaf = self
+            .tree
+            .leaf(egui_stack::NodePath {
+                surface: path.surface,
+                node: path.node,
+            })
+            .ok()?;
         leaf.tabs().iter().copied().find(|t| *t != d)
     }
 
@@ -270,7 +302,9 @@ impl Layout {
     /// dock closed from its tab still knows where it lived).
     pub fn mates(&self) -> HashMap<Dock, Dock> {
         let open: Vec<Dock> = self.tree.iter_all_tabs().map(|(_, d)| *d).collect();
-        open.into_iter().filter_map(|d| self.mate_of(d).map(|m| (d, m))).collect()
+        open.into_iter()
+            .filter_map(|d| self.mate_of(d).map(|m| (d, m)))
+            .collect()
     }
 
     pub fn set_anchor(&mut self, d: Dock, mate: Dock) {
@@ -306,7 +340,10 @@ impl Layout {
         }
         if let Some(anchor) = self.anchors.get(&d).copied() {
             if let Some(p) = self.find(anchor) {
-                if let Ok(leaf) = self.tree.leaf_mut(egui_stack::NodePath { surface: p.surface, node: p.node }) {
+                if let Ok(leaf) = self.tree.leaf_mut(egui_stack::NodePath {
+                    surface: p.surface,
+                    node: p.node,
+                }) {
                     leaf.append_tab(d);
                     if let Some(p) = self.find(d) {
                         let _ = self.tree.set_active_tab(p);
@@ -341,7 +378,11 @@ impl Layout {
         if let Some(p) = self.find(d) {
             self.tree.remove_tab(p);
         }
-        let size = if d.wide() { egui::vec2(640.0, 380.0) } else { egui::vec2(340.0, 380.0) };
+        let size = if d.wide() {
+            egui::vec2(640.0, 380.0)
+        } else {
+            egui::vec2(340.0, 380.0)
+        };
         let s = self.tree.add_window(vec![d]);
         if let Some(w) = self.tree.get_window_state_mut(s) {
             w.set_position(at).set_size(size);
@@ -374,7 +415,10 @@ impl Layout {
 
     #[cfg(test)]
     pub fn window_count(&self) -> usize {
-        self.tree.iter_surfaces_indexed().filter(|(i, s)| !i.is_main() && s.iter_all_tabs().next().is_some()).count()
+        self.tree
+            .iter_surfaces_indexed()
+            .filter(|(i, s)| !i.is_main() && s.iter_all_tabs().next().is_some())
+            .count()
     }
 }
 
@@ -423,17 +467,39 @@ pub fn style(egui_style: &egui::Style) -> Style {
     s.tab_bar.bg_fill = theme::chrome();
     s.tab_bar.height = 22.0;
     s.tab_bar.hline_color = theme::border();
-    s.tab_bar.corner_radius = CornerRadius { nw: 5, ne: 5, sw: 0, se: 0 };
+    s.tab_bar.corner_radius = CornerRadius {
+        nw: 5,
+        ne: 5,
+        sw: 0,
+        se: 0,
+    };
 
     let tab = |bg: Color32, text: Color32, outline: Color32| egui_stack::TabInteractionStyle {
         outline_color: outline,
-        corner_radius: CornerRadius { nw: 4, ne: 4, sw: 0, se: 0 },
+        corner_radius: CornerRadius {
+            nw: 4,
+            ne: 4,
+            sw: 0,
+            se: 0,
+        },
         bg_fill: bg,
         text_color: text,
     };
-    s.tab.active = tab(theme::tint(theme::panel(), 0.5), theme::text(), theme::border());
-    s.tab.focused = tab(theme::tint(theme::panel(), 0.5), Color32::WHITE, accent.linear_multiply(0.8));
-    s.tab.hovered = tab(theme::tint(theme::surface(), 0.7), theme::text(), theme::border());
+    s.tab.active = tab(
+        theme::tint(theme::panel(), 0.5),
+        theme::text(),
+        theme::border(),
+    );
+    s.tab.focused = tab(
+        theme::tint(theme::panel(), 0.5),
+        Color32::WHITE,
+        accent.linear_multiply(0.8),
+    );
+    s.tab.hovered = tab(
+        theme::tint(theme::surface(), 0.7),
+        theme::text(),
+        theme::border(),
+    );
     s.tab.inactive = tab(theme::chrome(), theme::muted(), Color32::TRANSPARENT);
     s.tab.active_with_kb_focus = s.tab.active.clone();
     s.tab.focused_with_kb_focus = s.tab.focused.clone();
@@ -442,7 +508,14 @@ pub fn style(egui_style: &egui::Style) -> Style {
     s.tab.tab_body.inner_margin = Margin::same(5);
     // A tile without a tab bar is dragged by the strip holding its corner title.
     s.tab.tab_body.hidden_tab_bar_drag_height = Some(5.0 + crate::app::CORNER_TITLE_H);
-    s.tab.tab_body.stroke = Stroke::new(1.0, if theme::glassy() { theme::border().lerp_to_gamma(Color32::WHITE, 0.22) } else { theme::border() });
+    s.tab.tab_body.stroke = Stroke::new(
+        1.0,
+        if theme::glassy() {
+            theme::border().lerp_to_gamma(Color32::WHITE, 0.22)
+        } else {
+            theme::border()
+        },
+    );
     let br = if theme::glassy() { 8 } else { 5 };
     s.tab.tab_body.corner_radius = CornerRadius::same(br);
     s.tab.tab_body.bg_fill = theme::tint(theme::panel(), 0.5);
@@ -518,7 +591,10 @@ mod tests {
             let l = Layout::from_preset(p);
             let d = docks(&l);
             assert!(d.contains(&Dock::Preview), "{p:?}");
-            assert!(d.contains(&Dock::Scenes) && d.contains(&Dock::Sources) && d.contains(&Dock::Mixer), "{p:?}");
+            assert!(
+                d.contains(&Dock::Scenes) && d.contains(&Dock::Sources) && d.contains(&Dock::Mixer),
+                "{p:?}"
+            );
             // No duplicates.
             let mut u = d.clone();
             u.dedup();
@@ -548,7 +624,13 @@ mod tests {
         l.open(Dock::Stats);
         l.close(Dock::Stats);
         let src = l.find(Dock::Sources).unwrap();
-        let leaf = l.tree.leaf_mut(egui_stack::NodePath { surface: src.surface, node: src.node }).unwrap();
+        let leaf = l
+            .tree
+            .leaf_mut(egui_stack::NodePath {
+                surface: src.surface,
+                node: src.node,
+            })
+            .unwrap();
         leaf.append_tab(Dock::Stats);
         l.close(Dock::Stats);
         assert!(!l.is_open(Dock::Stats));
@@ -594,7 +676,8 @@ mod tests {
         let mut ui = UiSettings::default();
         ui.docks.insert("mixer".into(), LegacyDockState::Hidden);
         ui.docks.insert("stats".into(), LegacyDockState::Docked);
-        ui.docks.insert("controls".into(), LegacyDockState::Floating);
+        ui.docks
+            .insert("controls".into(), LegacyDockState::Floating);
         let l = Layout::load(&ui);
         assert!(!l.is_open(Dock::Mixer));
         assert!(l.is_open(Dock::Stats));
@@ -604,7 +687,10 @@ mod tests {
 
     #[test]
     fn corrupt_layout_falls_back_to_default() {
-        let ui = UiSettings { layout: Some("{not json".into()), ..Default::default() };
+        let ui = UiSettings {
+            layout: Some("{not json".into()),
+            ..Default::default()
+        };
         let l = Layout::load(&ui);
         assert!(l.is_open(Dock::Preview) && l.is_open(Dock::Scenes));
     }
@@ -619,9 +705,15 @@ mod tests {
         assert!(Layout::load(&ui).is_open(Dock::Properties));
 
         let mut l = Layout::load_migrated(&mut ui);
-        assert!(!l.is_open(Dock::Properties), "closed by the one-time update");
+        assert!(
+            !l.is_open(Dock::Properties),
+            "closed by the one-time update"
+        );
         assert_eq!(ui.layout_rev, 2);
-        assert!(!ui.simple_mode, "an existing, customised layout keeps the full interface");
+        assert!(
+            !ui.simple_mode,
+            "an existing, customised layout keeps the full interface"
+        );
 
         // Re-opened by hand: stays open on the next load.
         l.open(Dock::Properties);
@@ -649,7 +741,13 @@ mod tests {
     #[test]
     fn garbage_layouts_fall_back_instead_of_crashing() {
         assert!(parse("").is_none() && parse("(((").is_none() && parse("{\"a\":1}").is_none());
-        let mut ui = UiSettings { layout: Some("not a layout".into()), advanced_layout: Some("???".into()), simple_mode: true, layout_rev: 2, ..Default::default() };
+        let mut ui = UiSettings {
+            layout: Some("not a layout".into()),
+            advanced_layout: Some("???".into()),
+            simple_mode: true,
+            layout_rev: 2,
+            ..Default::default()
+        };
         let l = Layout::load_migrated(&mut ui);
         assert!(l.is_open(Dock::Preview) && l.is_open(Dock::Scenes));
         // Leaving Simple mode with a damaged parked layout gives the default one.
@@ -661,7 +759,11 @@ mod tests {
     #[test]
     fn presets_leave_properties_to_the_right_click_menu() {
         for p in PRESETS {
-            assert!(!Layout::from_preset(p).is_open(Dock::Properties), "{}", p.label());
+            assert!(
+                !Layout::from_preset(p).is_open(Dock::Properties),
+                "{}",
+                p.label()
+            );
         }
     }
 }

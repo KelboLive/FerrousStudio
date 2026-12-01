@@ -92,7 +92,12 @@ impl SoundboardEngine {
                 .spawn(move || run(channel, mixer, rx, stop, playing))
                 .expect("spawn soundboard thread")
         };
-        Self { cmd: tx, stop, thread: Some(thread), playing }
+        Self {
+            cmd: tx,
+            stop,
+            thread: Some(thread),
+            playing,
+        }
     }
 
     /// Triggers a pad: One-shot/Loop start it (honouring its retrigger rule if it's already
@@ -130,7 +135,13 @@ impl Drop for SoundboardEngine {
     }
 }
 
-fn run(channel: Arc<crate::AudioChannel>, mixer: Arc<Mixer>, rx: crossbeam_channel::Receiver<Cmd>, stop: Arc<AtomicBool>, playing: Arc<Mutex<Vec<String>>>) {
+fn run(
+    channel: Arc<crate::AudioChannel>,
+    mixer: Arc<Mixer>,
+    rx: crossbeam_channel::Receiver<Cmd>,
+    stop: Arc<AtomicBool>,
+    playing: Arc<Mutex<Vec<String>>>,
+) {
     let mut cache = Cache::default();
     let mut voices: Vec<Voice> = Vec::new();
     let n = CHUNK_FRAMES * CHANNELS;
@@ -171,12 +182,21 @@ fn run(channel: Arc<crate::AudioChannel>, mixer: Arc<Mixer>, rx: crossbeam_chann
         channel.push(&mix);
         // The common case is an idle soundboard (no voices, same as last tick): skip the
         // allocation and the lock when the audible set hasn't actually changed.
-        if last_playing.len() != voices.len() || voices.iter().map(|v| v.pad.as_str()).ne(last_playing.iter().map(String::as_str)) {
+        if last_playing.len() != voices.len()
+            || voices
+                .iter()
+                .map(|v| v.pad.as_str())
+                .ne(last_playing.iter().map(String::as_str))
+        {
             last_playing = voices.iter().map(|v| v.pad.clone()).collect();
             *playing.lock() = last_playing.clone();
         }
         if duck_db < 0.0 {
-            let want = if voices.is_empty() { 1.0 } else { 10f32.powf(duck_db / 20.0) };
+            let want = if voices.is_empty() {
+                1.0
+            } else {
+                10f32.powf(duck_db / 20.0)
+            };
             duck_now += (want - duck_now) * 0.1;
             for id in &duck_channels {
                 if let Some(c) = mixer.channel(id) {
@@ -231,7 +251,14 @@ fn trigger(cache: &mut Cache, voices: &mut Vec<Voice>, pad: &SoundPad) {
     let already = voices.iter().position(|v| v.pad == pad.id);
     let mut spawn = |looping: bool, held: bool| {
         if let Ok(clip) = cache.get_or_decode(Path::new(&pad.file)) {
-            voices.push(Voice { pad: pad.id.clone(), clip, pos: 0, volume: pad.volume, looping, held });
+            voices.push(Voice {
+                pad: pad.id.clone(),
+                clip,
+                pos: 0,
+                volume: pad.volume,
+                looping,
+                held,
+            });
         } else {
             log::warn!("soundboard: couldn't decode \"{}\"", pad.file);
         }
@@ -269,7 +296,9 @@ fn decode_to_pcm(path: &Path) -> anyhow::Result<Vec<f32>> {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
         let result = (|| -> anyhow::Result<Vec<f32>> {
-            let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path.to_string_lossy().as_ref()), None).context("Windows can't open this file")?;
+            let reader =
+                MFCreateSourceReaderFromURL(&HSTRING::from(path.to_string_lossy().as_ref()), None)
+                    .context("Windows can't open this file")?;
             let out = MFCreateMediaType()?;
             out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
             out.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Float)?;
@@ -315,7 +344,14 @@ mod tests {
     use super::*;
 
     fn pad(id: &str, mode: PlayMode, retrigger: Retrigger) -> SoundPad {
-        SoundPad { id: id.into(), file: "x.wav".into(), mode, retrigger, volume: 1.0, ..Default::default() }
+        SoundPad {
+            id: id.into(),
+            file: "x.wav".into(),
+            mode,
+            retrigger,
+            volume: 1.0,
+            ..Default::default()
+        }
     }
 
     fn fake_clip(len: usize) -> Clip {
@@ -324,7 +360,14 @@ mod tests {
 
     #[test]
     fn one_shot_stops_when_the_clip_ends() {
-        let mut v = Voice { pad: "a".into(), clip: fake_clip(4), pos: 0, volume: 1.0, looping: false, held: false };
+        let mut v = Voice {
+            pad: "a".into(),
+            clip: fake_clip(4),
+            pos: 0,
+            volume: 1.0,
+            looping: false,
+            held: false,
+        };
         let mut mix = vec![0f32; 4];
         assert!(!advance(&mut v, &mut mix));
         assert_eq!(mix, vec![0.5; 4]);
@@ -332,7 +375,14 @@ mod tests {
 
     #[test]
     fn looping_wraps_instead_of_stopping() {
-        let mut v = Voice { pad: "a".into(), clip: fake_clip(2), pos: 0, volume: 1.0, looping: true, held: false };
+        let mut v = Voice {
+            pad: "a".into(),
+            clip: fake_clip(2),
+            pos: 0,
+            volume: 1.0,
+            looping: true,
+            held: false,
+        };
         let mut mix = vec![0f32; 4];
         assert!(advance(&mut v, &mut mix));
         assert_eq!(mix, vec![0.5; 4]); // played through twice over a 2-sample clip, never silent
@@ -341,8 +391,19 @@ mod tests {
     #[test]
     fn restart_retrigger_replays_from_the_top() {
         let mut cache = Cache::default();
-        let mut voices = vec![Voice { pad: "a".into(), clip: fake_clip(100), pos: 50, volume: 1.0, looping: false, held: false }];
-        trigger(&mut cache, &mut voices, &pad("a", PlayMode::OneShot, Retrigger::Restart));
+        let mut voices = vec![Voice {
+            pad: "a".into(),
+            clip: fake_clip(100),
+            pos: 50,
+            volume: 1.0,
+            looping: false,
+            held: false,
+        }];
+        trigger(
+            &mut cache,
+            &mut voices,
+            &pad("a", PlayMode::OneShot, Retrigger::Restart),
+        );
         assert_eq!(voices.len(), 1);
         assert_eq!(voices[0].pos, 0);
     }
@@ -350,8 +411,19 @@ mod tests {
     #[test]
     fn stop_if_playing_retrigger_silences_it() {
         let mut cache = Cache::default();
-        let mut voices = vec![Voice { pad: "a".into(), clip: fake_clip(100), pos: 50, volume: 1.0, looping: false, held: false }];
-        trigger(&mut cache, &mut voices, &pad("a", PlayMode::OneShot, Retrigger::StopIfPlaying));
+        let mut voices = vec![Voice {
+            pad: "a".into(),
+            clip: fake_clip(100),
+            pos: 50,
+            volume: 1.0,
+            looping: false,
+            held: false,
+        }];
+        trigger(
+            &mut cache,
+            &mut voices,
+            &pad("a", PlayMode::OneShot, Retrigger::StopIfPlaying),
+        );
         assert!(voices.is_empty());
     }
 
@@ -396,17 +468,43 @@ mod tests {
             cache.clips.remove(&e);
         }
         cache.order.push(PathBuf::from("new.wav"));
-        cache.clips.insert(PathBuf::from("new.wav"), Arc::new(vec![0.0; 1]));
-        assert_eq!(cache.clips.len(), CACHE_CLIPS, "a soundboard with a big library must not grow its decoded-audio cache without bound");
-        assert!(!cache.clips.contains_key(&new_oldest), "the least-recently-used clip should have been evicted");
-        assert!(cache.clips.contains_key(&oldest), "the clip touched just before eviction should have survived it");
+        cache
+            .clips
+            .insert(PathBuf::from("new.wav"), Arc::new(vec![0.0; 1]));
+        assert_eq!(
+            cache.clips.len(),
+            CACHE_CLIPS,
+            "a soundboard with a big library must not grow its decoded-audio cache without bound"
+        );
+        assert!(
+            !cache.clips.contains_key(&new_oldest),
+            "the least-recently-used clip should have been evicted"
+        );
+        assert!(
+            cache.clips.contains_key(&oldest),
+            "the clip touched just before eviction should have survived it"
+        );
     }
 
     #[test]
     fn hold_release_stops_only_held_voices() {
         let mut voices = vec![
-            Voice { pad: "a".into(), clip: fake_clip(100), pos: 0, volume: 1.0, looping: true, held: true },
-            Voice { pad: "b".into(), clip: fake_clip(100), pos: 0, volume: 1.0, looping: false, held: false },
+            Voice {
+                pad: "a".into(),
+                clip: fake_clip(100),
+                pos: 0,
+                volume: 1.0,
+                looping: true,
+                held: true,
+            },
+            Voice {
+                pad: "b".into(),
+                clip: fake_clip(100),
+                pos: 0,
+                volume: 1.0,
+                looping: false,
+                held: false,
+            },
         ];
         voices.retain(|v| !(v.pad == "a" && v.held));
         assert_eq!(voices.len(), 1);
@@ -434,7 +532,10 @@ mod tests {
         engine.stop_all();
         let drop_start = Instant::now();
         drop(engine);
-        assert!(drop_start.elapsed() < Duration::from_secs(2), "SoundboardEngine::drop should join its thread quickly, not hang");
+        assert!(
+            drop_start.elapsed() < Duration::from_secs(2),
+            "SoundboardEngine::drop should join its thread quickly, not hang"
+        );
         // Ducking must have been released on shutdown rather than leaving the mic stuck quiet for
         // whatever restarts next (the engine itself is gone, so this is the mixer's own state).
         assert_eq!(mixer.channel("mic").unwrap().duck(), 1.0);

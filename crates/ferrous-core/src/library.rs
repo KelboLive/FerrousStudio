@@ -21,7 +21,10 @@ pub struct Active {
 
 impl Default for Active {
     fn default() -> Self {
-        Self { profile: "Default".into(), collection: "Default".into() }
+        Self {
+            profile: "Default".into(),
+            collection: "Default".into(),
+        }
     }
 }
 
@@ -34,15 +37,27 @@ pub fn sanitize(name: &str) -> String {
     let cleaned: String = name
         .trim()
         .chars()
-        .map(|c| if r#"<>:"/\|?*"#.contains(c) || c.is_control() { '_' } else { c })
+        .map(|c| {
+            if r#"<>:"/\|?*"#.contains(c) || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
         .collect();
     let cleaned = cleaned.trim_end_matches(['.', ' ']).to_string();
-    if cleaned.is_empty() { "Untitled".into() } else { cleaned }
+    if cleaned.is_empty() {
+        "Untitled".into()
+    } else {
+        cleaned
+    }
 }
 
 impl Library {
     pub fn open(root: &Path) -> Self {
-        let lib = Self { root: root.to_path_buf() };
+        let lib = Self {
+            root: root.to_path_buf(),
+        };
         let _ = std::fs::create_dir_all(lib.dir("profiles"));
         let _ = std::fs::create_dir_all(lib.dir("collections"));
         lib.migrate();
@@ -71,11 +86,13 @@ impl Library {
     }
 
     pub fn profile_path(&self, name: &str) -> PathBuf {
-        self.dir("profiles").join(format!("{}.json", sanitize(name)))
+        self.dir("profiles")
+            .join(format!("{}.json", sanitize(name)))
     }
 
     pub fn collection_path(&self, name: &str) -> PathBuf {
-        self.dir("collections").join(format!("{}.json", sanitize(name)))
+        self.dir("collections")
+            .join(format!("{}.json", sanitize(name)))
     }
 
     fn list(&self, kind: &str) -> Vec<String> {
@@ -84,7 +101,11 @@ impl Library {
                 d.flatten()
                     .filter_map(|e| {
                         let p = e.path();
-                        if p.extension()? == "json" { Some(p.file_stem()?.to_string_lossy().into_owned()) } else { None }
+                        if p.extension()? == "json" {
+                            Some(p.file_stem()?.to_string_lossy().into_owned())
+                        } else {
+                            None
+                        }
                     })
                     .collect()
             })
@@ -109,7 +130,11 @@ impl Library {
     }
 
     pub fn set_active(&self, a: &Active) -> anyhow::Result<()> {
-        crate::paths::write_atomic(&self.root.join("active.json"), serde_json::to_string_pretty(a)?, None)?;
+        crate::paths::write_atomic(
+            &self.root.join("active.json"),
+            serde_json::to_string_pretty(a)?,
+            None,
+        )?;
         Ok(())
     }
 
@@ -130,7 +155,11 @@ impl Library {
                 // aside so the next save doesn't destroy someone's scenes.
                 if path.exists() {
                     let bad = path.with_extension("json.bad");
-                    log::warn!("scene collection {} is unreadable ({e}); kept as {}", path.display(), bad.display());
+                    log::warn!(
+                        "scene collection {} is unreadable ({e}); kept as {}",
+                        path.display(),
+                        bad.display()
+                    );
                     let _ = std::fs::copy(&path, &bad);
                 }
                 SceneCollection::default()
@@ -152,7 +181,10 @@ impl Library {
         if !existing.iter().any(|e| e.eq_ignore_ascii_case(&base)) {
             return base;
         }
-        (2..).map(|n| format!("{base} {n}")).find(|n| !existing.iter().any(|e| e.eq_ignore_ascii_case(n))).unwrap()
+        (2..)
+            .map(|n| format!("{base} {n}"))
+            .find(|n| !existing.iter().any(|e| e.eq_ignore_ascii_case(n)))
+            .unwrap()
     }
 
     pub fn rename(&self, kind: Kind, from: &str, to: &str) -> anyhow::Result<String> {
@@ -197,11 +229,17 @@ mod tests {
         let lib = Library::open(&root);
         let c = lib.load_collection("Nope");
         assert_eq!(c.scenes.len(), 1);
-        assert!(!lib.collection_path("Nope").with_extension("json.bad").exists());
+        assert!(!lib
+            .collection_path("Nope")
+            .with_extension("json.bad")
+            .exists());
         std::fs::write(lib.collection_path("Broken"), "{ not json").unwrap();
         let c = lib.load_collection("Broken");
         assert_eq!(c.scenes.len(), 1);
-        assert!(lib.collection_path("Broken").with_extension("json.bad").exists());
+        assert!(lib
+            .collection_path("Broken")
+            .with_extension("json.bad")
+            .exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -220,13 +258,22 @@ mod tests {
 
         lib.save_profile("Streaming", &Settings::default()).unwrap();
         assert_eq!(lib.unique_name(Kind::Profile, "streaming"), "streaming 2");
-        let renamed = lib.rename(Kind::Profile, "Streaming", "TikTok: Vertical").unwrap();
+        let renamed = lib
+            .rename(Kind::Profile, "Streaming", "TikTok: Vertical")
+            .unwrap();
         assert_eq!(renamed, "TikTok_ Vertical");
         assert_eq!(lib.profiles(), vec!["Default", "TikTok_ Vertical"]);
         lib.remove(Kind::Profile, "Default").unwrap();
-        assert!(lib.remove(Kind::Profile, "TikTok_ Vertical").is_err(), "keeps the last one");
+        assert!(
+            lib.remove(Kind::Profile, "TikTok_ Vertical").is_err(),
+            "keeps the last one"
+        );
 
-        lib.set_active(&Active { profile: "A".into(), collection: "B".into() }).unwrap();
+        lib.set_active(&Active {
+            profile: "A".into(),
+            collection: "B".into(),
+        })
+        .unwrap();
         assert_eq!(lib.active().collection, "B");
         let _ = std::fs::remove_dir_all(&root);
     }

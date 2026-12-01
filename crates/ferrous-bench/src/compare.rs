@@ -75,7 +75,11 @@ impl TrialResult {
 
     /// Smallest quality gap that is worth caring about, in `quality()` units.
     pub fn noticeable(&self) -> f32 {
-        if self.vmaf.is_some() { 1.0 } else { 0.5 }
+        if self.vmaf.is_some() {
+            1.0
+        } else {
+            0.5
+        }
     }
 }
 
@@ -95,21 +99,40 @@ pub struct Picks {
 
 /// Chooses from the trials that keep up in real time.
 pub fn recommend(results: &[TrialResult]) -> Picks {
-    let ok: Vec<usize> = (0..results.len()).filter(|&i| results[i].realtime()).collect();
+    let ok: Vec<usize> = (0..results.len())
+        .filter(|&i| results[i].realtime())
+        .collect();
     let cmp = |a: &f32, b: &f32| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal);
-    let best_quality = ok.iter().copied().max_by(|&a, &b| cmp(&results[a].quality(), &results[b].quality()));
-    let lightest = ok.iter().copied().max_by(|&a, &b| cmp(&results[a].fps, &results[b].fps));
+    let best_quality = ok
+        .iter()
+        .copied()
+        .max_by(|&a, &b| cmp(&results[a].quality(), &results[b].quality()));
+    let lightest = ok
+        .iter()
+        .copied()
+        .max_by(|&a, &b| cmp(&results[a].fps, &results[b].fps));
     let best_value = best_quality.and_then(|b| {
         let floor = results[b].quality() - results[b].noticeable();
-        ok.iter().copied().filter(|&i| results[i].quality() >= floor).max_by(|&a, &b| cmp(&results[a].fps, &results[b].fps))
+        ok.iter()
+            .copied()
+            .filter(|&i| results[i].quality() >= floor)
+            .max_by(|&a, &b| cmp(&results[a].fps, &results[b].fps))
     });
-    Picks { best_quality, best_value, lightest }
+    Picks {
+        best_quality,
+        best_value,
+        lightest,
+    }
 }
 
 /// The same settings forced to one bitrate (VBR), so the comparison shows
 /// how efficiently each encoder uses bits rather than how many it spends.
 pub fn at_bitrate(e: &EncoderSettings, kbps: u32) -> EncoderSettings {
-    EncoderSettings { rate_control: RateControl::Vbr, bitrate_kbps: kbps, ..e.clone() }
+    EncoderSettings {
+        rate_control: RateControl::Vbr,
+        bitrate_kbps: kbps,
+        ..e.clone()
+    }
 }
 
 /// Whether this FFmpeg can compute VMAF.
@@ -143,17 +166,39 @@ pub fn prepare_reference(ffmpeg_path: &Path, spec: &Spec, dir: &Path) -> anyhow:
     }
     cmd.args(["-t", &spec.secs.to_string()]);
     if matches!(spec.source, Source::Clip(_)) {
-        cmd.args(["-vf", &format!("scale={}:{}:flags=bicubic,fps={},format=yuv420p", spec.width, spec.height, spec.fps)]);
+        cmd.args([
+            "-vf",
+            &format!(
+                "scale={}:{}:flags=bicubic,fps={},format=yuv420p",
+                spec.width, spec.height, spec.fps
+            ),
+        ]);
     }
-    let res = cmd.args(["-an", "-c:v", "utvideo"]).arg(&out).stdin(Stdio::null()).output()?;
+    let res = cmd
+        .args(["-an", "-c:v", "utvideo"])
+        .arg(&out)
+        .stdin(Stdio::null())
+        .output()?;
     if !res.status.success() || !out.exists() {
-        anyhow::bail!("couldn't prepare the test footage: {}", String::from_utf8_lossy(&res.stderr).lines().last().unwrap_or("unknown error"));
+        anyhow::bail!(
+            "couldn't prepare the test footage: {}",
+            String::from_utf8_lossy(&res.stderr)
+                .lines()
+                .last()
+                .unwrap_or("unknown error")
+        );
     }
     Ok(out)
 }
 
 /// Encodes the reference with `trial` and measures it.
-pub fn run_trial(ffmpeg_path: &Path, spec: &Spec, reference: &Path, trial: &Trial, vmaf: bool) -> anyhow::Result<TrialResult> {
+pub fn run_trial(
+    ffmpeg_path: &Path,
+    spec: &Spec,
+    reference: &Path,
+    trial: &Trial,
+    vmaf: bool,
+) -> anyhow::Result<TrialResult> {
     let dir = reference.parent().unwrap_or(Path::new("."));
     let encoded = dir.join("trial.mkv");
     let _ = std::fs::remove_file(&encoded);
@@ -169,11 +214,26 @@ pub fn run_trial(ffmpeg_path: &Path, spec: &Spec, reference: &Path, trial: &Tria
     if let Some((global, _)) = &hw {
         cmd.args(global);
     }
-    cmd.arg("-i").arg(reference).args(["-an", "-vf", &vf]).args(args::video_args(es, spec.fps)).arg(&encoded);
-    let out = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).output()?;
+    cmd.arg("-i")
+        .arg(reference)
+        .args(["-an", "-vf", &vf])
+        .args(args::video_args(es, spec.fps))
+        .arg(&encoded);
+    let out = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()?;
     let text = String::from_utf8_lossy(&out.stderr);
     if !out.status.success() {
-        anyhow::bail!("{} failed: {}", es.encoder, text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or_default());
+        anyhow::bail!(
+            "{} failed: {}",
+            es.encoder,
+            text.lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or_default()
+        );
     }
     let speed = crate::parse_speed(&text).ok_or_else(|| anyhow::anyhow!("no speed reported"))?;
     let bytes = std::fs::metadata(&encoded)?.len() as f32;
@@ -193,16 +253,35 @@ pub fn run_trial(ffmpeg_path: &Path, spec: &Spec, reference: &Path, trial: &Tria
         Ok(String::from_utf8_lossy(&o.stderr).into_owned())
     };
     let norm = "[0:v]format=yuv420p[d];[1:v]format=yuv420p[r];";
-    let ssim = parse_ssim(&measure(&format!("{norm}[d][r]ssim"))?).ok_or_else(|| anyhow::anyhow!("couldn't measure SSIM"))?;
+    let ssim = parse_ssim(&measure(&format!("{norm}[d][r]ssim"))?)
+        .ok_or_else(|| anyhow::anyhow!("couldn't measure SSIM"))?;
     let psnr = parse_psnr(&measure(&format!("{norm}[d][r]psnr"))?).unwrap_or(0.0);
-    let vmaf = if vmaf { parse_vmaf(&measure(&format!("{norm}[d][r]libvmaf=n_threads=4:n_subsample=2"))?) } else { None };
+    let vmaf = if vmaf {
+        parse_vmaf(&measure(&format!(
+            "{norm}[d][r]libvmaf=n_threads=4:n_subsample=2"
+        ))?)
+    } else {
+        None
+    };
     let _ = std::fs::remove_file(&encoded);
-    Ok(TrialResult { label: trial.label.clone(), encoder: es.clone(), fps: speed * spec.fps as f32, bitrate_kbps, ssim, psnr, vmaf, target_fps: spec.fps })
+    Ok(TrialResult {
+        label: trial.label.clone(),
+        encoder: es.clone(),
+        fps: speed * spec.fps as f32,
+        bitrate_kbps,
+        ssim,
+        psnr,
+        vmaf,
+        target_fps: spec.fps,
+    })
 }
 
 fn number_after(text: &str, key: &str) -> Option<f32> {
     let rest = text.rsplit(key).next().filter(|_| text.contains(key))?;
-    rest.split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-')).find(|t| !t.is_empty())?.parse().ok()
+    rest.split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
+        .find(|t| !t.is_empty())?
+        .parse()
+        .ok()
 }
 
 pub fn parse_ssim(stderr: &str) -> Option<f32> {
@@ -220,13 +299,26 @@ pub fn parse_vmaf(stderr: &str) -> Option<f32> {
 #[derive(Clone, Debug)]
 pub enum Event {
     Preparing,
-    Started { index: usize, total: usize, label: String },
-    Finished { index: usize, result: Result<TrialResult, String> },
+    Started {
+        index: usize,
+        total: usize,
+        label: String,
+    },
+    Finished {
+        index: usize,
+        result: Result<TrialResult, String>,
+    },
 }
 
 /// Runs every trial in turn (one at a time, so timings are honest).
 /// Stops early when `cancel` is set. Returns the results that completed.
-pub fn run_all(ffmpeg_path: &Path, spec: &Spec, trials: &[Trial], cancel: &AtomicBool, mut on_event: impl FnMut(Event)) -> anyhow::Result<Vec<TrialResult>> {
+pub fn run_all(
+    ffmpeg_path: &Path,
+    spec: &Spec,
+    trials: &[Trial],
+    cancel: &AtomicBool,
+    mut on_event: impl FnMut(Event),
+) -> anyhow::Result<Vec<TrialResult>> {
     let dir = std::env::temp_dir().join(format!("ferrous-bench-{}", std::process::id()));
     std::fs::create_dir_all(&dir)?;
     let mut run = || -> anyhow::Result<Vec<TrialResult>> {
@@ -238,9 +330,16 @@ pub fn run_all(ffmpeg_path: &Path, spec: &Spec, trials: &[Trial], cancel: &Atomi
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
-            on_event(Event::Started { index: i, total: trials.len(), label: t.label.clone() });
+            on_event(Event::Started {
+                index: i,
+                total: trials.len(),
+                label: t.label.clone(),
+            });
             let r = run_trial(ffmpeg_path, spec, &reference, t, vmaf);
-            on_event(Event::Finished { index: i, result: r.as_ref().map(|x| x.clone()).map_err(|e| e.to_string()) });
+            on_event(Event::Finished {
+                index: i,
+                result: r.as_ref().map(|x| x.clone()).map_err(|e| e.to_string()),
+            });
             if let Ok(r) = r {
                 done.push(r);
             }
@@ -258,13 +357,29 @@ pub fn run_all(ffmpeg_path: &Path, spec: &Spec, trials: &[Trial], cancel: &Atomi
 pub fn sweep(working: &[&'static catalog::EncoderInfo], base: &EncoderSettings) -> Vec<Trial> {
     let mut trials = Vec::new();
     for e in working.iter().filter(|e| e.name != "libaom-av1") {
-        let names: Vec<&str> = if e.presets.is_empty() { vec![""] } else { vec![e.presets[0], e.presets[e.presets.len() / 2], e.presets[e.presets.len() - 1]] };
+        let names: Vec<&str> = if e.presets.is_empty() {
+            vec![""]
+        } else {
+            vec![
+                e.presets[0],
+                e.presets[e.presets.len() / 2],
+                e.presets[e.presets.len() - 1],
+            ]
+        };
         for name in names {
-            let mut es = EncoderSettings { encoder: e.name.to_string(), preset: name.to_string(), ..base.clone() };
+            let mut es = EncoderSettings {
+                encoder: e.name.to_string(),
+                preset: name.to_string(),
+                ..base.clone()
+            };
             if e.vendor.is_hardware() && matches!(es.rate_control, RateControl::Cbr) {
                 es.b_frames = base.b_frames;
             }
-            let label = if name.is_empty() { e.name.to_string() } else { format!("{} {name}", e.name) };
+            let label = if name.is_empty() {
+                e.name.to_string()
+            } else {
+                format!("{} {name}", e.name)
+            };
             trials.push(Trial { label, encoder: es });
         }
     }
@@ -281,12 +396,24 @@ mod tests {
         assert_eq!(parse_ssim(s), Some(0.990321));
         let p = "[Parsed_psnr_2 @ 0x1] PSNR y:41.2 u:44.0 v:44.1 average:42.05 min:38.0 max:48.0\n";
         assert_eq!(parse_psnr(p), Some(42.05));
-        assert_eq!(parse_vmaf("[libvmaf @ 0x1] VMAF score: 95.250000\n"), Some(95.25));
+        assert_eq!(
+            parse_vmaf("[libvmaf @ 0x1] VMAF score: 95.250000\n"),
+            Some(95.25)
+        );
         assert_eq!(parse_ssim("nothing here"), None);
     }
 
     fn result(label: &str, fps: f32, ssim: f32) -> TrialResult {
-        TrialResult { label: label.into(), encoder: EncoderSettings::default(), fps, bitrate_kbps: 1.0, ssim, psnr: 40.0, vmaf: None, target_fps: 60 }
+        TrialResult {
+            label: label.into(),
+            encoder: EncoderSettings::default(),
+            fps,
+            bitrate_kbps: 1.0,
+            ssim,
+            psnr: 40.0,
+            vmaf: None,
+            target_fps: 60,
+        }
     }
 
     #[test]
@@ -313,7 +440,11 @@ mod tests {
 
     #[test]
     fn sweep_tries_a_few_presets_per_encoder() {
-        let w = [catalog::find("libx264").unwrap(), catalog::find("hevc_vulkan").unwrap(), catalog::find("libaom-av1").unwrap()];
+        let w = [
+            catalog::find("libx264").unwrap(),
+            catalog::find("hevc_vulkan").unwrap(),
+            catalog::find("libaom-av1").unwrap(),
+        ];
         let t = sweep(&w, &EncoderSettings::recording_default());
         assert_eq!(t.len(), 4);
         assert_eq!(t[0].encoder.preset, "ultrafast");
@@ -328,10 +459,23 @@ mod tests {
             eprintln!("no ffmpeg; skipping");
             return;
         }
-        let spec = Spec { width: 320, height: 180, fps: 30, secs: 1.0, source: Source::Synthetic };
+        let spec = Spec {
+            width: 320,
+            height: 180,
+            fps: 30,
+            secs: 1.0,
+            source: Source::Synthetic,
+        };
         let mk = |q: u32, preset: &str| Trial {
             label: format!("crf{q}"),
-            encoder: EncoderSettings { encoder: "libx264".into(), rate_control: RateControl::Quality, quality: q, preset: preset.into(), b_frames: 2, ..EncoderSettings::default() },
+            encoder: EncoderSettings {
+                encoder: "libx264".into(),
+                rate_control: RateControl::Quality,
+                quality: q,
+                preset: preset.into(),
+                b_frames: 2,
+                ..EncoderSettings::default()
+            },
         };
         let trials = [mk(16, "veryfast"), mk(38, "veryfast")];
         let mut events = 0;
@@ -344,8 +488,15 @@ mod tests {
         };
         assert_eq!(r.len(), 2);
         assert_eq!(events, 5);
-        assert!(r[0].quality() > r[1].quality() + 3.0, "{} vs {}", r[0].quality(), r[1].quality());
+        assert!(
+            r[0].quality() > r[1].quality() + 3.0,
+            "{} vs {}",
+            r[0].quality(),
+            r[1].quality()
+        );
         assert!(r[0].bitrate_kbps > r[1].bitrate_kbps);
-        assert!(r.iter().all(|x| x.fps > 0.0 && x.ssim > 0.0 && x.ssim <= 1.0 && x.psnr > 10.0));
+        assert!(r
+            .iter()
+            .all(|x| x.fps > 0.0 && x.ssim > 0.0 && x.ssim <= 1.0 && x.psnr > 10.0));
     }
 }

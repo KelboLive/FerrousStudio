@@ -84,7 +84,10 @@ enum Event {
     LoginUrl(String),
     Token(Result<String>),
     Account(Result<AccountInfo>),
-    Categories { seq: u64, result: Result<Vec<Category>> },
+    Categories {
+        seq: u64,
+        result: Result<Vec<Category>>,
+    },
     Started(Result<RtmpCredentials>),
     Ended(Result<()>),
     Recovered(Result<bool>),
@@ -163,7 +166,11 @@ impl TikTokDock {
     /// The signed-in account's TikTok @handle (without the @), once known.
     pub fn username(&self) -> Option<String> {
         match &self.account {
-            Account::Ready(info) => info.user.as_ref().and_then(|u| u.username.clone()).filter(|n| !n.is_empty()),
+            Account::Ready(info) => info
+                .user
+                .as_ref()
+                .and_then(|u| u.username.clone())
+                .filter(|n| !n.is_empty()),
             _ => None,
         }
     }
@@ -191,12 +198,19 @@ impl TikTokDock {
         let s = &self.settings;
         let params = LiveParams {
             title: s.title.clone(),
-            category: (!s.category_id.is_empty())
-                .then(|| Category { full_name: s.category_name.clone(), game_mask_id: s.category_id.clone() }),
+            category: (!s.category_id.is_empty()).then(|| Category {
+                full_name: s.category_name.clone(),
+                game_mask_id: s.category_id.clone(),
+            }),
             mature: s.mature,
         };
         self.spawn(move || async move {
-            let r = live.lock().await.go_live(&params).await.map(RtmpCredentials::from);
+            let r = live
+                .lock()
+                .await
+                .go_live(&params)
+                .await
+                .map(RtmpCredentials::from);
             Event::Started(r)
         });
     }
@@ -210,7 +224,9 @@ impl TikTokDock {
     /// Call when the output stops, or fails to connect. Safe to call when not live.
     pub fn stream_stopped(&mut self) {
         self.pump();
-        let Some(live) = self.live.clone() else { return };
+        let Some(live) = self.live.clone() else {
+            return;
+        };
         if self.status == Status::Idle {
             return;
         }
@@ -227,9 +243,14 @@ impl TikTokDock {
 
     /// For app shutdown, from a non-async thread. Ends the room and waits (max 10 s).
     pub fn end_blocking(&mut self) {
-        let Some(live) = self.live.clone() else { return };
+        let Some(live) = self.live.clone() else {
+            return;
+        };
         let _ = self.rt.block_on(async {
-            tokio::time::timeout(Duration::from_secs(10), async { live.lock().await.end().await }).await
+            tokio::time::timeout(Duration::from_secs(10), async {
+                live.lock().await.end().await
+            })
+            .await
         });
         self.status = Status::Idle;
     }
@@ -253,7 +274,10 @@ impl TikTokDock {
     }
 
     fn api_base(&self) -> String {
-        self.cfg.api_base.clone().unwrap_or_else(|| DEFAULT_BASE.into())
+        self.cfg
+            .api_base
+            .clone()
+            .unwrap_or_else(|| DEFAULT_BASE.into())
     }
 
     fn connect(&mut self, token: &str) {
@@ -296,7 +320,13 @@ impl TikTokDock {
         }
         self.account = Account::SigningIn { url: None };
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
-        let (api, web) = (self.api_base(), self.cfg.web_base.clone().unwrap_or_else(|| "https://streamlabs.com".into()));
+        let (api, web) = (
+            self.api_base(),
+            self.cfg
+                .web_base
+                .clone()
+                .unwrap_or_else(|| "https://streamlabs.com".into()),
+        );
         let task = self.rt.spawn(async move {
             let send = |e| {
                 let _ = tx.send(e);
@@ -313,9 +343,10 @@ impl TikTokDock {
         self.login_task = Some(task.abort_handle());
     }
 
-
     fn maybe_search(&mut self) {
-        let Some(edited) = self.search_edited else { return };
+        let Some(edited) = self.search_edited else {
+            return;
+        };
         let wait = SEARCH_DEBOUNCE.saturating_sub(edited.elapsed());
         if !wait.is_zero() {
             self.ctx.request_repaint_after(wait);
@@ -323,14 +354,21 @@ impl TikTokDock {
         }
         self.search_edited = None;
         let q = self.settings.category_name.trim().to_owned();
-        let Some(client) = self.client.clone() else { return };
+        let Some(client) = self.client.clone() else {
+            return;
+        };
         if q.is_empty() || q == self.last_searched {
             return;
         }
         self.last_searched = q.clone();
         self.search_seq += 1;
         let seq = self.search_seq;
-        self.spawn(move || async move { Event::Categories { seq, result: client.search_categories(&q).await } });
+        self.spawn(move || async move {
+            Event::Categories {
+                seq,
+                result: client.search_categories(&q).await,
+            }
+        });
     }
 
     /// Apply finished background work. Called by `ui` and by the host-facing polls.
@@ -378,7 +416,9 @@ impl TikTokDock {
                 }
                 Event::Recovered(r) => {
                     if let Ok(true) = r {
-                        self.status = Status::Error("Ended a TikTok room left open by a previous session.".into());
+                        self.status = Status::Error(
+                            "Ended a TikTok room left open by a previous session.".into(),
+                        );
                     }
                 }
             }
@@ -403,7 +443,14 @@ impl TikTokDock {
         }
         if live {
             self.live_ui(ui, host);
-            if big_button(ui, "⏹  End LIVE", egui::Color32::from_rgb(36, 35, 46), egui::Color32::from_rgb(240, 150, 150)).clicked() {
+            if big_button(
+                ui,
+                "⏹  End LIVE",
+                egui::Color32::from_rgb(36, 35, 46),
+                egui::Color32::from_rgb(240, 150, 150),
+            )
+            .clicked()
+            {
                 action = PanelAction::EndLive;
             }
             hint(ui, "Stops the stream and ends the TikTok room");
@@ -414,13 +461,33 @@ impl TikTokDock {
                 self.details_ui(ui);
             });
             self.status_ui(ui);
-            let label = if matches!(self.status, Status::Working(_)) { "Creating your room…" } else { "📡  Go LIVE on TikTok" };
+            let label = if matches!(self.status, Status::Working(_)) {
+                "Creating your room…"
+            } else {
+                "📡  Go LIVE on TikTok"
+            };
             let enabled = !busy && self.settings.enabled;
-            let r = ui.add_enabled_ui(enabled, |ui| big_button(ui, label, egui::Color32::from_rgb(226, 75, 74), egui::Color32::WHITE)).inner;
+            let r = ui
+                .add_enabled_ui(enabled, |ui| {
+                    big_button(
+                        ui,
+                        label,
+                        egui::Color32::from_rgb(226, 75, 74),
+                        egui::Color32::WHITE,
+                    )
+                })
+                .inner;
             if r.clicked() {
                 action = PanelAction::GoLive;
             }
-            hint(ui, if self.settings.enabled { "Same as Start Streaming · the room ends when you stop" } else { "Turn on “Use TikTok for next stream” first" });
+            hint(
+                ui,
+                if self.settings.enabled {
+                    "Same as Start Streaming · the room ends when you stop"
+                } else {
+                    "Turn on “Use TikTok for next stream” first"
+                },
+            );
         }
         action
     }
@@ -437,8 +504,18 @@ impl TikTokDock {
         card(ui, |ui| match &self.account {
             Account::SignedOut => {
                 ui.label(egui::RichText::new("Go live on TikTok from Ferrous Studio").strong());
-                hint(ui, "Sign in once with the Streamlabs account linked to your TikTok.");
-                if big_button(ui, "Sign in with Streamlabs", egui::Color32::from_rgb(83, 74, 183), egui::Color32::WHITE).clicked() {
+                hint(
+                    ui,
+                    "Sign in once with the Streamlabs account linked to your TikTok.",
+                );
+                if big_button(
+                    ui,
+                    "Sign in with Streamlabs",
+                    egui::Color32::from_rgb(83, 74, 183),
+                    egui::Color32::WHITE,
+                )
+                .clicked()
+                {
                     act = Act::Login;
                 }
             }
@@ -465,20 +542,39 @@ impl TikTokDock {
                 });
             }
             Account::Ready(info) => {
-                let name = info.user.as_ref().and_then(|u| u.username.clone()).unwrap_or_else(|| "unknown".into());
+                let name = info
+                    .user
+                    .as_ref()
+                    .and_then(|u| u.username.clone())
+                    .unwrap_or_else(|| "unknown".into());
                 ui.horizontal(|ui| {
                     avatar(ui, &name, live);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         ui.label(egui::RichText::new(format!("@{name}")).strong());
                         if live {
-                            let t = host.live_since.map(|s| clock(s.elapsed())).unwrap_or_default();
-                            ui.label(egui::RichText::new(format!("● LIVE · {t}")).small().color(egui::Color32::from_rgb(240, 150, 150)));
+                            let t = host
+                                .live_since
+                                .map(|s| clock(s.elapsed()))
+                                .unwrap_or_default();
+                            ui.label(
+                                egui::RichText::new(format!("● LIVE · {t}"))
+                                    .small()
+                                    .color(egui::Color32::from_rgb(240, 150, 150)),
+                            );
                             ui.ctx().request_repaint_after(Duration::from_secs(1));
                         } else if info.can_be_live {
-                            ui.label(egui::RichText::new("✔ LIVE access").small().color(egui::Color32::from_rgb(93, 202, 165)));
+                            ui.label(
+                                egui::RichText::new("✔ LIVE access")
+                                    .small()
+                                    .color(egui::Color32::from_rgb(93, 202, 165)),
+                            );
                         } else {
-                            ui.label(egui::RichText::new("⚠ No LIVE access").small().color(egui::Color32::from_rgb(239, 159, 39)));
+                            ui.label(
+                                egui::RichText::new("⚠ No LIVE access")
+                                    .small()
+                                    .color(egui::Color32::from_rgb(239, 159, 39)),
+                            );
                         }
                     });
                     if !streaming {
@@ -490,7 +586,10 @@ impl TikTokDock {
                     }
                 });
                 if !info.can_be_live {
-                    hint(ui, "This account has no TikTok LIVE access through Streamlabs yet.");
+                    hint(
+                        ui,
+                        "This account has no TikTok LIVE access through Streamlabs yet.",
+                    );
                     ui.hyperlink_to("Request access", ACCESS_URL);
                 }
             }
@@ -523,13 +622,19 @@ impl TikTokDock {
     fn switch_card(&mut self, ui: &mut egui::Ui) {
         card(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("♪").size(18.0).color(egui::Color32::from_rgb(237, 147, 177)));
+                ui.label(
+                    egui::RichText::new("♪")
+                        .size(18.0)
+                        .color(egui::Color32::from_rgb(237, 147, 177)),
+                );
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     ui.label(egui::RichText::new("Use TikTok for next stream").strong());
                     hint(ui, "Creates the room and fills in the key");
                 });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| toggle(ui, &mut self.settings.enabled));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    toggle(ui, &mut self.settings.enabled)
+                });
             });
         });
     }
@@ -537,12 +642,20 @@ impl TikTokDock {
     fn details_ui(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             hint(ui, "Title");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| hint(ui, &format!("{} characters", self.settings.title.chars().count())));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                hint(
+                    ui,
+                    &format!("{} characters", self.settings.title.chars().count()),
+                )
+            });
         });
         ui.add(field(&mut self.settings.title, "What's your LIVE about?"));
 
         hint(ui, "Category");
-        let r = ui.add(field(&mut self.settings.category_name, "🔍  Search games and topics…"));
+        let r = ui.add(field(
+            &mut self.settings.category_name,
+            "🔍  Search games and topics…",
+        ));
         if r.changed() {
             self.settings.category_id.clear(); // typed text invalidates the earlier pick
             self.search_edited = Some(Instant::now());
@@ -551,14 +664,21 @@ impl TikTokDock {
         let mut picked = None;
         if self.show_suggestions && !self.suggestions.is_empty() {
             card(ui, |ui| {
-                egui::ScrollArea::vertical().max_height(160.0).auto_shrink([false, true]).show(ui, |ui| {
-                    for c in &self.suggestions {
-                        let on = self.settings.category_id == c.game_mask_id && !c.game_mask_id.is_empty();
-                        if ui.selectable_label(on, format!("🎮  {}", c.full_name)).clicked() {
-                            picked = Some(c.clone());
+                egui::ScrollArea::vertical()
+                    .max_height(160.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for c in &self.suggestions {
+                            let on = self.settings.category_id == c.game_mask_id
+                                && !c.game_mask_id.is_empty();
+                            if ui
+                                .selectable_label(on, format!("🎮  {}", c.full_name))
+                                .clicked()
+                            {
+                                picked = Some(c.clone());
+                            }
                         }
-                    }
-                });
+                    });
             });
         }
         if let Some(c) = picked {
@@ -574,24 +694,55 @@ impl TikTokDock {
         ui.horizontal(|ui| {
             ui.label("Mature content");
             hint(ui, "· 18+ viewers only");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| toggle(ui, &mut self.settings.mature));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                toggle(ui, &mut self.settings.mature)
+            });
         });
     }
 
     fn live_ui(&mut self, ui: &mut egui::Ui, host: &PanelHost) {
         card(ui, |ui| {
             hint(ui, "Room");
-            let title = if self.settings.title.trim().is_empty() { "Untitled LIVE" } else { self.settings.title.as_str() };
+            let title = if self.settings.title.trim().is_empty() {
+                "Untitled LIVE"
+            } else {
+                self.settings.title.as_str()
+            };
             ui.label(egui::RichText::new(title).strong());
-            let cat = if self.settings.category_name.trim().is_empty() { "Other" } else { self.settings.category_name.as_str() };
-            hint(ui, &format!("🎮 {cat}{}", if self.settings.mature { " · 18+" } else { "" }));
+            let cat = if self.settings.category_name.trim().is_empty() {
+                "Other"
+            } else {
+                self.settings.category_name.as_str()
+            };
+            hint(
+                ui,
+                &format!(
+                    "🎮 {cat}{}",
+                    if self.settings.mature { " · 18+" } else { "" }
+                ),
+            );
         });
         let ok = egui::Color32::from_rgb(93, 202, 165);
         let wait = egui::Color32::from_rgb(138, 136, 160);
-        for (done, text) in [(true, "Room created"), (true, "Key filled in"), (host.stream_connected, "Stream connected to TikTok"), (host.chat_connected, "Chat dock connected")] {
+        for (done, text) in [
+            (true, "Room created"),
+            (true, "Key filled in"),
+            (host.stream_connected, "Stream connected to TikTok"),
+            (host.chat_connected, "Chat dock connected"),
+        ] {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(if done { "✔" } else { "…" }).color(if done { ok } else { wait }));
-                ui.label(egui::RichText::new(text).small().color(if done { ui.visuals().text_color() } else { wait }));
+                ui.label(
+                    egui::RichText::new(if done { "✔" } else { "…" }).color(if done {
+                        ok
+                    } else {
+                        wait
+                    }),
+                );
+                ui.label(egui::RichText::new(text).small().color(if done {
+                    ui.visuals().text_color()
+                } else {
+                    wait
+                }));
             });
         }
     }
@@ -640,7 +791,15 @@ pub enum PanelAction {
 fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     egui::Frame::new()
         .fill(ui.visuals().faint_bg_color.gamma_multiply(1.6))
-        .stroke(egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color.gamma_multiply(0.6)))
+        .stroke(egui::Stroke::new(
+            1.0,
+            ui.visuals()
+                .widgets
+                .noninteractive
+                .bg_stroke
+                .color
+                .gamma_multiply(0.6),
+        ))
         .corner_radius(12)
         .inner_margin(egui::Margin::same(10))
         .show(ui, |ui| {
@@ -655,11 +814,24 @@ fn hint(ui: &mut egui::Ui, text: &str) {
 }
 
 fn field<'a>(text: &'a mut String, placeholder: &'a str) -> egui::TextEdit<'a> {
-    egui::TextEdit::singleline(text).hint_text(placeholder).desired_width(f32::INFINITY).margin(egui::Margin::symmetric(10, 8))
+    egui::TextEdit::singleline(text)
+        .hint_text(placeholder)
+        .desired_width(f32::INFINITY)
+        .margin(egui::Margin::symmetric(10, 8))
 }
 
-fn big_button(ui: &mut egui::Ui, text: &str, fill: egui::Color32, ink: egui::Color32) -> egui::Response {
-    ui.add_sized([ui.available_width(), 40.0], egui::Button::new(egui::RichText::new(text).strong().color(ink).size(14.0)).fill(fill).corner_radius(12))
+fn big_button(
+    ui: &mut egui::Ui,
+    text: &str,
+    fill: egui::Color32,
+    ink: egui::Color32,
+) -> egui::Response {
+    ui.add_sized(
+        [ui.available_width(), 40.0],
+        egui::Button::new(egui::RichText::new(text).strong().color(ink).size(14.0))
+            .fill(fill)
+            .corner_radius(12),
+    )
 }
 
 fn pill(ui: &mut egui::Ui, text: &str) -> egui::Response {
@@ -680,11 +852,23 @@ fn toggle(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
     }
     let t = ui.ctx().animate_bool_responsive(r.id, *on);
     let off = ui.visuals().widgets.inactive.bg_fill;
-    let fill = if ui.is_enabled() { lerp_color(off, ui.visuals().selection.bg_fill, t) } else { off };
+    let fill = if ui.is_enabled() {
+        lerp_color(off, ui.visuals().selection.bg_fill, t)
+    } else {
+        off
+    };
     let p = ui.painter();
     p.rect_filled(rect, 11.0, fill);
     let x = egui::lerp((rect.left() + 11.0)..=(rect.right() - 11.0), t);
-    p.circle_filled(egui::pos2(x, rect.center().y), 8.0, if *on { egui::Color32::WHITE } else { ui.visuals().weak_text_color() });
+    p.circle_filled(
+        egui::pos2(x, rect.center().y),
+        8.0,
+        if *on {
+            egui::Color32::WHITE
+        } else {
+            ui.visuals().weak_text_color()
+        },
+    );
     r
 }
 
@@ -698,11 +882,25 @@ fn avatar(ui: &mut egui::Ui, name: &str, live: bool) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(38.0, 38.0), egui::Sense::hover());
     let p = ui.painter();
     if live {
-        p.circle_stroke(rect.center(), 19.0, egui::Stroke::new(2.0, egui::Color32::from_rgb(226, 75, 74)));
+        p.circle_stroke(
+            rect.center(),
+            19.0,
+            egui::Stroke::new(2.0, egui::Color32::from_rgb(226, 75, 74)),
+        );
     }
     p.circle_filled(rect.center(), 16.5, egui::Color32::from_rgb(83, 74, 183));
-    let initial = name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
-    p.text(rect.center(), egui::Align2::CENTER_CENTER, initial, egui::FontId::proportional(15.0), egui::Color32::from_rgb(238, 237, 254));
+    let initial = name
+        .chars()
+        .next()
+        .map(|c| c.to_uppercase().to_string())
+        .unwrap_or_default();
+    p.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        initial,
+        egui::FontId::proportional(15.0),
+        egui::Color32::from_rgb(238, 237, 254),
+    );
 }
 
 /// 1:24:07.

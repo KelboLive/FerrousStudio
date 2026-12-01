@@ -38,7 +38,9 @@ fn is_goxlr(label: &str) -> bool {
 }
 
 fn has_word(label: &str, word: &str) -> bool {
-    label.split(|c: char| !c.is_alphanumeric()).any(|w| w.eq_ignore_ascii_case(word))
+    label
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| w.eq_ignore_ascii_case(word))
 }
 
 /// Looks for a connected GoXLR or GoXLR Mini by its Windows device names.
@@ -48,18 +50,35 @@ pub fn detect() -> Option<GoxlrDevice> {
     if !outputs.iter().chain(&inputs).any(|d| is_goxlr(d)) {
         return None;
     }
-    let mini = outputs.iter().chain(&inputs).any(|d| is_goxlr(d) && d.to_lowercase().contains("mini"));
+    let mini = outputs
+        .iter()
+        .chain(&inputs)
+        .any(|d| is_goxlr(d) && d.to_lowercase().contains("mini"));
     let channels: Vec<GoxlrChannel> = PLAYBACK
         .iter()
         .filter_map(|&name| {
-            outputs.iter().find(|d| is_goxlr(d) && has_word(d, name)).map(|d| GoxlrChannel { label: name, device: d.clone(), loopback: true })
+            outputs
+                .iter()
+                .find(|d| is_goxlr(d) && has_word(d, name))
+                .map(|d| GoxlrChannel {
+                    label: name,
+                    device: d.clone(),
+                    loopback: true,
+                })
         })
         .collect();
-    let mic = inputs.iter().find(|d| is_goxlr(d) && d.to_lowercase().contains("chat mic")).cloned();
+    let mic = inputs
+        .iter()
+        .find(|d| is_goxlr(d) && d.to_lowercase().contains("chat mic"))
+        .cloned();
     if channels.is_empty() && mic.is_none() {
         return None;
     }
-    Some(GoxlrDevice { mini, channels, mic })
+    Some(GoxlrDevice {
+        mini,
+        channels,
+        mic,
+    })
 }
 
 /// The mixer channels auto-setup would add for a detected GoXLR, all tagged with the "GoXLR"
@@ -100,8 +119,16 @@ mod tests {
         let dev = GoxlrDevice {
             mini: true,
             channels: vec![
-                GoxlrChannel { label: "System", device: "System (TC-Helicon GoXLR Mini)".into(), loopback: true },
-                GoxlrChannel { label: "Chat", device: "Chat (TC-Helicon GoXLR Mini)".into(), loopback: true },
+                GoxlrChannel {
+                    label: "System",
+                    device: "System (TC-Helicon GoXLR Mini)".into(),
+                    loopback: true,
+                },
+                GoxlrChannel {
+                    label: "Chat",
+                    device: "Chat (TC-Helicon GoXLR Mini)".into(),
+                    loopback: true,
+                },
             ],
             mic: Some("Chat Mic (TC-Helicon GoXLR Mini)".into()),
         };

@@ -8,9 +8,11 @@ use std::ffi::c_void;
 
 use windows::core::{s, PCSTR};
 use windows::Win32::Devices::Display::{
-    DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig, DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
-    DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_MODE_INFO,
-    DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SDR_WHITE_LEVEL, QDC_ONLY_ACTIVE_PATHS,
+    DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
+    DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
+    DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
+    DISPLAYCONFIG_SDR_WHITE_LEVEL, QDC_ONLY_ACTIVE_PATHS,
 };
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{ID3DBlob, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST};
@@ -25,7 +27,9 @@ pub fn hdr_display() -> Option<f32> {
     let r = query_hdr();
     static LOGGED: std::sync::Once = std::sync::Once::new();
     LOGGED.call_once(|| match r {
-        Some(n) => log::info!("display is in HDR (SDR content brightness {n:.0} nits): captures will be tone-mapped"),
+        Some(n) => log::info!(
+            "display is in HDR (SDR content brightness {n:.0} nits): captures will be tone-mapped"
+        ),
         None => log::info!("no display is in HDR: captures are standard range"),
     });
     r
@@ -35,14 +39,36 @@ fn query_hdr() -> Option<f32> {
     // SAFETY: plain Win32 queries into buffers sized by the API itself.
     unsafe {
         let (mut np, mut nm) = (0u32, 0u32);
-        GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm).ok().ok()?;
+        GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm)
+            .ok()
+            .ok()?;
         let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
         let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
-        QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut np, paths.as_mut_ptr(), &mut nm, modes.as_mut_ptr(), None).ok().ok()?;
+        QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            &mut np,
+            paths.as_mut_ptr(),
+            &mut nm,
+            modes.as_mut_ptr(),
+            None,
+        )
+        .ok()
+        .ok()?;
         paths.truncate(np as usize);
         for p in &paths {
-            let header = |kind, size: usize| DISPLAYCONFIG_DEVICE_INFO_HEADER { r#type: kind, size: size as u32, adapterId: p.targetInfo.adapterId, id: p.targetInfo.id };
-            let mut color = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO { header: header(DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, std::mem::size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>()), ..Default::default() };
+            let header = |kind, size: usize| DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: kind,
+                size: size as u32,
+                adapterId: p.targetInfo.adapterId,
+                id: p.targetInfo.id,
+            };
+            let mut color = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO {
+                header: header(
+                    DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
+                    std::mem::size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>(),
+                ),
+                ..Default::default()
+            };
             if DisplayConfigGetDeviceInfo(&mut color.header) != 0 {
                 continue;
             }
@@ -50,12 +76,19 @@ fn query_hdr() -> Option<f32> {
             if color.Anonymous.value & 0b10 == 0 {
                 continue;
             }
-            let mut white = DISPLAYCONFIG_SDR_WHITE_LEVEL { header: header(DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, std::mem::size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>()), SDRWhiteLevel: 0 };
-            let nits = if DisplayConfigGetDeviceInfo(&mut white.header) == 0 && white.SDRWhiteLevel > 0 {
-                white.SDRWhiteLevel as f32 / 1000.0 * 80.0
-            } else {
-                203.0
+            let mut white = DISPLAYCONFIG_SDR_WHITE_LEVEL {
+                header: header(
+                    DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
+                    std::mem::size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>(),
+                ),
+                SDRWhiteLevel: 0,
             };
+            let nits =
+                if DisplayConfigGetDeviceInfo(&mut white.header) == 0 && white.SDRWhiteLevel > 0 {
+                    white.SDRWhiteLevel as f32 / 1000.0 * 80.0
+                } else {
+                    203.0
+                };
             return Some(nits.clamp(80.0, 1000.0));
         }
         None
@@ -112,10 +145,30 @@ fn compile(entry: PCSTR, target: PCSTR) -> Result<ID3DBlob, BoxError> {
     let mut code = None;
     let mut errors = None;
     // SAFETY: the source buffer outlives the call; the blobs are returned owned.
-    let r = unsafe { D3DCompile(SHADER.as_ptr() as *const c_void, SHADER.len(), PCSTR::null(), None, None, entry, target, 0, 0, &mut code, Some(&mut errors)) };
+    let r = unsafe {
+        D3DCompile(
+            SHADER.as_ptr() as *const c_void,
+            SHADER.len(),
+            PCSTR::null(),
+            None,
+            None,
+            entry,
+            target,
+            0,
+            0,
+            &mut code,
+            Some(&mut errors),
+        )
+    };
     if let Err(e) = r {
         let msg = errors
-            .map(|b: ID3DBlob| unsafe { String::from_utf8_lossy(std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize())).into_owned() })
+            .map(|b: ID3DBlob| unsafe {
+                String::from_utf8_lossy(std::slice::from_raw_parts(
+                    b.GetBufferPointer() as *const u8,
+                    b.GetBufferSize(),
+                ))
+                .into_owned()
+            })
             .unwrap_or_default();
         return Err(format!("HDR shader didn't compile: {e} {msg}").into());
     }
@@ -145,19 +198,40 @@ impl ToneMapper {
             device.CreateBuffer(&desc, None, Some(&mut cbuf))?;
         }
         log::info!("HDR display: tone-mapping captures to SDR (SDR white {white_nits:.0} nits)");
-        Ok(Self { vs: vs.ok_or("no vertex shader")?, ps: ps.ok_or("no pixel shader")?, cbuf: cbuf.ok_or("no constant buffer")?, out: None, staging: None, white_nits })
+        Ok(Self {
+            vs: vs.ok_or("no vertex shader")?,
+            ps: ps.ok_or("no pixel shader")?,
+            cbuf: cbuf.ok_or("no constant buffer")?,
+            out: None,
+            staging: None,
+            white_nits,
+        })
     }
 
     /// Tone-maps `src` (scRGB, R16G16B16A16_FLOAT) into the mapper's BGRA texture and returns it.
-    pub fn run(&mut self, device: &ID3D11Device, ctx: &ID3D11DeviceContext, src: &ID3D11Texture2D, w: u32, h: u32) -> Result<ID3D11Texture2D, BoxError> {
-        if self.out.as_ref().is_none_or(|(ow, oh, ..)| (*ow, *oh) != (w, h)) {
+    pub fn run(
+        &mut self,
+        device: &ID3D11Device,
+        ctx: &ID3D11DeviceContext,
+        src: &ID3D11Texture2D,
+        w: u32,
+        h: u32,
+    ) -> Result<ID3D11Texture2D, BoxError> {
+        if self
+            .out
+            .as_ref()
+            .is_none_or(|(ow, oh, ..)| (*ow, *oh) != (w, h))
+        {
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: w,
                 Height: h,
                 MipLevels: 1,
                 ArraySize: 1,
                 Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
                 Usage: D3D11_USAGE_DEFAULT,
                 BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
                 CPUAccessFlags: 0,
@@ -173,13 +247,24 @@ impl ToneMapper {
             self.out = Some((w, h, tex.ok_or("no HDR target")?, rtv.ok_or("no HDR view")?));
         }
         let (_, _, out, rtv) = self.out.as_ref().expect("made above");
-        let params = Params { scale: 80.0 / self.white_nits, knee: 0.75, pad: [0.0; 2] };
+        let params = Params {
+            scale: 80.0 / self.white_nits,
+            knee: 0.75,
+            pad: [0.0; 2],
+        };
         // SAFETY: binds this mapper's own objects and a view of the captured texture for one draw,
         // then unbinds them so the capture's texture isn't held.
         unsafe {
             let mut srv = None;
             device.CreateShaderResourceView(src, None, Some(&mut srv))?;
-            ctx.UpdateSubresource(&self.cbuf, 0, None, &params as *const Params as *const c_void, 0, 0);
+            ctx.UpdateSubresource(
+                &self.cbuf,
+                0,
+                None,
+                &params as *const Params as *const c_void,
+                0,
+                0,
+            );
             ctx.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             ctx.IASetInputLayout(None);
             ctx.VSSetShader(&self.vs, None);
@@ -187,7 +272,14 @@ impl ToneMapper {
             ctx.PSSetShaderResources(0, Some(&[srv.clone()]));
             ctx.PSSetConstantBuffers(0, Some(&[Some(self.cbuf.clone())]));
             ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
-            ctx.RSSetViewports(Some(&[D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: w as f32, Height: h as f32, MinDepth: 0.0, MaxDepth: 1.0 }]));
+            ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: w as f32,
+                Height: h as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            }]));
             ctx.Draw(3, 0);
             ctx.PSSetShaderResources(0, Some(&[None]));
             ctx.OMSetRenderTargets(None, None);
@@ -196,17 +288,31 @@ impl ToneMapper {
     }
 
     /// Copies the last tone-mapped picture to the CPU: calls `row(y, bytes)` for every row (BGRA).
-    pub fn read(&mut self, device: &ID3D11Device, ctx: &ID3D11DeviceContext, mut row: impl FnMut(usize, &[u8])) -> Result<(), BoxError> {
-        let Some((w, h, out, _)) = self.out.as_ref() else { return Ok(()) };
+    pub fn read(
+        &mut self,
+        device: &ID3D11Device,
+        ctx: &ID3D11DeviceContext,
+        mut row: impl FnMut(usize, &[u8]),
+    ) -> Result<(), BoxError> {
+        let Some((w, h, out, _)) = self.out.as_ref() else {
+            return Ok(());
+        };
         let (w, h) = (*w, *h);
-        if self.staging.as_ref().is_none_or(|(sw, sh, _)| (*sw, *sh) != (w, h)) {
+        if self
+            .staging
+            .as_ref()
+            .is_none_or(|(sw, sh, _)| (*sw, *sh) != (w, h))
+        {
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: w,
                 Height: h,
                 MipLevels: 1,
                 ArraySize: 1,
                 Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
                 Usage: D3D11_USAGE_STAGING,
                 BindFlags: 0,
                 CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
@@ -227,11 +333,13 @@ impl ToneMapper {
             let base = m.pData as *const u8;
             let pitch = m.RowPitch as usize;
             for y in 0..h as usize {
-                row(y, std::slice::from_raw_parts(base.add(y * pitch), w as usize * 4));
+                row(
+                    y,
+                    std::slice::from_raw_parts(base.add(y * pitch), w as usize * 4),
+                );
             }
             ctx.Unmap(staging, 0);
         }
         Ok(())
     }
 }
-

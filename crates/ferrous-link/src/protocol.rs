@@ -73,7 +73,11 @@ pub struct Cipher {
 
 impl Cipher {
     pub fn new(key: Option<[u8; 32]>, direction: u8) -> Self {
-        Self { aead: key.map(|k| ChaCha20Poly1305::new(&Key::from(k))), direction, counter: 0 }
+        Self {
+            aead: key.map(|k| ChaCha20Poly1305::new(&Key::from(k))),
+            direction,
+            counter: 0,
+        }
     }
 
     fn nonce(&mut self) -> [u8; 12] {
@@ -87,7 +91,9 @@ impl Cipher {
     pub fn seal(&mut self, body: Vec<u8>) -> anyhow::Result<Vec<u8>> {
         let n = self.nonce();
         match &self.aead {
-            Some(a) => a.encrypt(&Nonce::from(n), body.as_slice()).map_err(|_| anyhow::anyhow!("encrypt failed")),
+            Some(a) => a
+                .encrypt(&Nonce::from(n), body.as_slice())
+                .map_err(|_| anyhow::anyhow!("encrypt failed")),
             None => Ok(body),
         }
     }
@@ -95,7 +101,9 @@ impl Cipher {
     pub fn open(&mut self, body: Vec<u8>) -> anyhow::Result<Vec<u8>> {
         let n = self.nonce();
         match &self.aead {
-            Some(a) => a.decrypt(&Nonce::from(n), body.as_slice()).map_err(|_| anyhow::anyhow!("wrong PIN or corrupted data")),
+            Some(a) => a
+                .decrypt(&Nonce::from(n), body.as_slice())
+                .map_err(|_| anyhow::anyhow!("wrong PIN or corrupted data")),
             None => Ok(body),
         }
     }
@@ -120,7 +128,9 @@ pub struct MessageWriter<W: Write> {
 
 impl<W: Write> MessageWriter<W> {
     pub fn new(w: W) -> Self {
-        Self { inner: std::io::BufWriter::with_capacity(256 * 1024, w) }
+        Self {
+            inner: std::io::BufWriter::with_capacity(256 * 1024, w),
+        }
     }
 
     pub fn send(&mut self, cipher: &mut Cipher, body: &[u8]) -> anyhow::Result<()> {
@@ -156,7 +166,12 @@ pub fn read_raw(r: &mut impl Read) -> anyhow::Result<Vec<u8>> {
 /// Like [`read_raw`], but stops waiting when `stop` is set. The stream must have a read timeout:
 /// timeouts are retried and the partial length/body is kept, so a timeout cannot lose framing. With
 /// a `deadline`, a peer that never answers is given up on instead of pinning the thread.
-pub fn read_raw_interruptible(r: &mut impl Read, max: usize, stop: &AtomicBool, deadline: Option<Instant>) -> anyhow::Result<Vec<u8>> {
+pub fn read_raw_interruptible(
+    r: &mut impl Read,
+    max: usize,
+    stop: &AtomicBool,
+    deadline: Option<Instant>,
+) -> anyhow::Result<Vec<u8>> {
     let mut len = [0u8; 4];
     read_exact_interruptible(r, &mut len, stop, deadline)?;
     let len = u32::from_be_bytes(len) as usize;
@@ -168,7 +183,12 @@ pub fn read_raw_interruptible(r: &mut impl Read, max: usize, stop: &AtomicBool, 
     Ok(body)
 }
 
-fn read_exact_interruptible(r: &mut impl Read, buf: &mut [u8], stop: &AtomicBool, deadline: Option<Instant>) -> anyhow::Result<()> {
+fn read_exact_interruptible(
+    r: &mut impl Read,
+    buf: &mut [u8],
+    stop: &AtomicBool,
+    deadline: Option<Instant>,
+) -> anyhow::Result<()> {
     use std::io::ErrorKind;
     let mut filled = 0;
     while filled < buf.len() {
@@ -212,18 +232,25 @@ pub fn frame(kind: u8, payload: &[u8]) -> Vec<u8> {
 
 /// Wall-clock microseconds (frame timestamps, latency and pacing).
 pub fn now_us() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros() as u64).unwrap_or(0)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_micros() as u64)
+        .unwrap_or(0)
 }
 
 pub fn now_ms() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// Cryptographically random bytes as lowercase hex. Fails rather than returning zeroes: a salt of
 /// zeroes would reuse a key (and its nonces) on every connection.
 pub fn random_hex(bytes: usize) -> anyhow::Result<String> {
     let mut b = vec![0u8; bytes];
-    getrandom::fill(&mut b).map_err(|e| anyhow::anyhow!("the OS random number generator failed: {e}"))?;
+    getrandom::fill(&mut b)
+        .map_err(|e| anyhow::anyhow!("the OS random number generator failed: {e}"))?;
     Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
@@ -254,7 +281,10 @@ mod tests {
 
         let mut exact = Vec::new();
         write_raw(&mut exact, &[7u8; 1024]).unwrap();
-        assert_eq!(read_raw_limited(&mut exact.as_slice(), 1024).unwrap(), vec![7u8; 1024]);
+        assert_eq!(
+            read_raw_limited(&mut exact.as_slice(), 1024).unwrap(),
+            vec![7u8; 1024]
+        );
     }
 
     #[test]
@@ -287,11 +317,20 @@ mod tests {
         let body = frame(kind::PING, b"hi");
         let mut wire = Vec::new();
         write_raw(&mut wire, &body).unwrap();
-        let mut flaky = Flaky { data: wire, timeouts: 3 };
+        let mut flaky = Flaky {
+            data: wire,
+            timeouts: 3,
+        };
         let stop = AtomicBool::new(false);
-        assert_eq!(read_raw_interruptible(&mut flaky, 1024, &stop, None).unwrap(), body);
+        assert_eq!(
+            read_raw_interruptible(&mut flaky, 1024, &stop, None).unwrap(),
+            body
+        );
 
-        let mut stalled = Flaky { data: Vec::new(), timeouts: 1000 };
+        let mut stalled = Flaky {
+            data: Vec::new(),
+            timeouts: 1000,
+        };
         let stop = AtomicBool::new(false);
         assert!(read_raw_interruptible(&mut stalled, 1024, &stop, Some(Instant::now())).is_err());
 

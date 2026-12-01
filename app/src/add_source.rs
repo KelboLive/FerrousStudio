@@ -132,7 +132,9 @@ impl Kind {
             SourceConfig::Color { .. } => Kind::Color,
             SourceConfig::TestPattern { .. } => Kind::Pattern,
             SourceConfig::Plugin { plugin, .. } => Kind::Plugin(plugin.clone(), plugin.clone()),
-            SourceConfig::ObsPlugin { type_id, name, .. } => Kind::Obs(type_id.clone(), name.clone()),
+            SourceConfig::ObsPlugin { type_id, name, .. } => {
+                Kind::Obs(type_id.clone(), name.clone())
+            }
             SourceConfig::Clone { .. } => return None,
         })
     }
@@ -171,7 +173,13 @@ pub struct State {
 
 impl Default for State {
     fn default() -> Self {
-        Self { open: false, page: Page::Recent, picked: None, name: String::new(), visible: true }
+        Self {
+            open: false,
+            page: Page::Recent,
+            picked: None,
+            name: String::new(),
+            visible: true,
+        }
     }
 }
 
@@ -202,11 +210,28 @@ pub fn show(ctx: &egui::Context, st: &mut State, cat: &Catalog) -> Outcome {
     let mut out = Outcome::None;
     let mut open = true;
     // Every kind the list offers, built-ins first.
-    let mut kinds: Vec<Kind> = Kind::BUILTIN.iter().filter(|k| cfg!(windows) || **k != Kind::AppAudio).cloned().collect();
+    let mut kinds: Vec<Kind> = Kind::BUILTIN
+        .iter()
+        .filter(|k| cfg!(windows) || **k != Kind::AppAudio)
+        .cloned()
+        .collect();
     kinds.sort_by_key(|k| k.title());
-    let plugin_kinds: Vec<Kind> = cat.plugins.iter().map(|(id, n)| Kind::Plugin(id.clone(), n.clone())).collect();
-    let obs_kinds: Vec<Kind> = cat.obs.unwrap_or_default().iter().map(|(id, n)| Kind::Obs(id.clone(), n.clone())).collect();
-    let all: Vec<&Kind> = kinds.iter().chain(&plugin_kinds).chain(&obs_kinds).collect();
+    let plugin_kinds: Vec<Kind> = cat
+        .plugins
+        .iter()
+        .map(|(id, n)| Kind::Plugin(id.clone(), n.clone()))
+        .collect();
+    let obs_kinds: Vec<Kind> = cat
+        .obs
+        .unwrap_or_default()
+        .iter()
+        .map(|(id, n)| Kind::Obs(id.clone(), n.clone()))
+        .collect();
+    let all: Vec<&Kind> = kinds
+        .iter()
+        .chain(&plugin_kinds)
+        .chain(&obs_kinds)
+        .collect();
 
     egui::Window::new("Add Source")
         .open(&mut open)
@@ -349,16 +374,33 @@ fn disabled(k: &Kind, cat: &Catalog) -> bool {
 /// One row of the type list.
 fn row(ui: &mut egui::Ui, st: &mut State, page: Page, icon: &str, title: &str) {
     let selected = st.page == page;
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::click());
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::click());
     let p = ui.painter();
     if selected {
         p.rect_filled(rect, 6.0, theme::accent().gamma_multiply(0.85));
     } else if resp.hovered() {
         p.rect_filled(rect, 6.0, theme::surface());
     }
-    let col = if selected { theme::on(theme::accent()) } else { theme::text() };
-    p.text(rect.left_center() + Vec2::new(10.0, 0.0), Align2::LEFT_CENTER, icon, FontId::proportional(14.0), col);
-    p.text(rect.left_center() + Vec2::new(34.0, 0.0), Align2::LEFT_CENTER, title, FontId::proportional(14.0), col);
+    let col = if selected {
+        theme::on(theme::accent())
+    } else {
+        theme::text()
+    };
+    p.text(
+        rect.left_center() + Vec2::new(10.0, 0.0),
+        Align2::LEFT_CENTER,
+        icon,
+        FontId::proportional(14.0),
+        col,
+    );
+    p.text(
+        rect.left_center() + Vec2::new(34.0, 0.0),
+        Align2::LEFT_CENTER,
+        title,
+        FontId::proportional(14.0),
+        col,
+    );
     if resp.clicked() {
         st.page = page;
         st.picked = None;
@@ -366,21 +408,61 @@ fn row(ui: &mut egui::Ui, st: &mut State, page: Page, icon: &str, title: &str) {
 }
 
 /// A card: a big icon on a darker panel, with a title and a small line under it.
-fn tile(ui: &mut egui::Ui, icon: &str, title: &str, sub: &str, selected: bool, enabled: bool) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(TILE, if enabled { Sense::click() } else { Sense::hover() });
+fn tile(
+    ui: &mut egui::Ui,
+    icon: &str,
+    title: &str,
+    sub: &str,
+    selected: bool,
+    enabled: bool,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(
+        TILE,
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
     let p = ui.painter();
-    let fill = if resp.hovered() && enabled { theme::surface().lerp_to_gamma(Color32::WHITE, 0.08) } else { theme::surface() };
+    let fill = if resp.hovered() && enabled {
+        theme::surface().lerp_to_gamma(Color32::WHITE, 0.08)
+    } else {
+        theme::surface()
+    };
     p.rect_filled(rect, 8.0, fill);
-    let stroke = if selected { egui::Stroke::new(2.0, theme::accent()) } else { egui::Stroke::new(1.0, theme::border()) };
+    let stroke = if selected {
+        egui::Stroke::new(2.0, theme::accent())
+    } else {
+        egui::Stroke::new(1.0, theme::border())
+    };
     p.rect_stroke(rect, 8.0, stroke, egui::StrokeKind::Inside);
     let dim = |c: Color32| if enabled { c } else { c.gamma_multiply(0.4) };
-    let art = egui::Rect::from_min_size(rect.min + Vec2::splat(6.0), Vec2::new(rect.width() - 12.0, 58.0));
+    let art = egui::Rect::from_min_size(
+        rect.min + Vec2::splat(6.0),
+        Vec2::new(rect.width() - 12.0, 58.0),
+    );
     p.rect_filled(art, 6.0, theme::bg().lerp_to_gamma(Color32::BLACK, 0.25));
-    p.text(art.center(), Align2::CENTER_CENTER, icon, FontId::proportional(30.0), dim(theme::text()));
-    let short: String = if title.chars().count() > 23 { title.chars().take(22).collect::<String>() + "…" } else { title.to_string() };
+    p.text(
+        art.center(),
+        Align2::CENTER_CENTER,
+        icon,
+        FontId::proportional(30.0),
+        dim(theme::text()),
+    );
+    let short: String = if title.chars().count() > 23 {
+        title.chars().take(22).collect::<String>() + "…"
+    } else {
+        title.to_string()
+    };
     let name = p.layout_no_wrap(short, FontId::proportional(13.5), dim(theme::text()));
     p.galley(rect.min + Vec2::new(8.0, 68.0), name, theme::text());
-    let sub = p.layout(sub.to_string(), FontId::proportional(11.0), dim(theme::muted()), rect.width() - 16.0);
+    let sub = p.layout(
+        sub.to_string(),
+        FontId::proportional(11.0),
+        dim(theme::muted()),
+        rect.width() - 16.0,
+    );
     p.galley(rect.min + Vec2::new(8.0, 87.0), sub, theme::muted());
     if resp.hovered() && enabled {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);

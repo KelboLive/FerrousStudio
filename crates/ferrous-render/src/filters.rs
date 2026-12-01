@@ -29,13 +29,19 @@ impl Lut3d {
             if l.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
                 continue; // TITLE, DOMAIN_MIN/MAX, LUT_1D_SIZE…
             }
-            let v: Vec<f32> = l.split_whitespace().filter_map(|t| t.parse().ok()).collect();
+            let v: Vec<f32> = l
+                .split_whitespace()
+                .filter_map(|t| t.parse().ok())
+                .collect();
             if v.len() == 3 {
                 data.push([v[0], v[1], v[2]]);
             }
         }
         if size < 2 || data.len() != size * size * size {
-            anyhow::bail!("not a valid 3D .cube LUT ({} entries for size {size})", data.len());
+            anyhow::bail!(
+                "not a valid 3D .cube LUT ({} entries for size {size})",
+                data.len()
+            );
         }
         Ok(Self { size, data })
     }
@@ -65,7 +71,8 @@ impl Lut3d {
         let (ri, rf) = f(r);
         let (gi, gf) = f(g);
         let (bi, bf) = f(b);
-        let at = |r: usize, g: usize, b: usize| self.data[r + g * self.size + b * self.size * self.size];
+        let at =
+            |r: usize, g: usize, b: usize| self.data[r + g * self.size + b * self.size * self.size];
         let mut out = [0f32; 3];
         for (c, o) in out.iter_mut().enumerate() {
             let c00 = at(ri, gi, bi)[c] * (1.0 - rf) + at(ri + 1, gi, bi)[c] * rf;
@@ -102,7 +109,13 @@ fn map_pixels(frame: &VideoFrame, f: impl Fn(&mut [u8]) + Sync) -> VideoFrame {
     VideoFrame::new(frame.width, frame.height, data)
 }
 
-pub fn chroma_key(frame: &VideoFrame, key_rgb: [u8; 3], similarity: u32, smoothness: u32, spill: u32) -> VideoFrame {
+pub fn chroma_key(
+    frame: &VideoFrame,
+    key_rgb: [u8; 3],
+    similarity: u32,
+    smoothness: u32,
+    spill: u32,
+) -> VideoFrame {
     let k = key_rgb.map(|v| v as f32 / 255.0);
     let (kcb, kcr) = chroma(k[0], k[1], k[2]);
     let sim = similarity as f32 / 1000.0;
@@ -110,7 +123,11 @@ pub fn chroma_key(frame: &VideoFrame, key_rgb: [u8; 3], similarity: u32, smoothn
     let spill = (spill as f32 / 1000.0).max(0.001);
     // Same maths as OBS's chroma_key shader.
     map_pixels(frame, |px| {
-        let (b, g, r) = (px[0] as f32 / 255.0, px[1] as f32 / 255.0, px[2] as f32 / 255.0);
+        let (b, g, r) = (
+            px[0] as f32 / 255.0,
+            px[1] as f32 / 255.0,
+            px[2] as f32 / 255.0,
+        );
         let (cb, cr) = chroma(r, g, b);
         let base = ((cb - kcb).powi(2) + (cr - kcr).powi(2)).sqrt() - sim;
         let alpha = (base / smooth).clamp(0.0, 1.0).powf(1.5);
@@ -136,7 +153,11 @@ pub fn color_correction(
     opacity: f32,
 ) -> VideoFrame {
     // Tone curve as a 256-entry table: gamma, then contrast about mid-grey, then brightness.
-    let g = if gamma < 0.0 { 1.0 - gamma } else { 1.0 / (1.0 + gamma) };
+    let g = if gamma < 0.0 {
+        1.0 - gamma
+    } else {
+        1.0 / (1.0 + gamma)
+    };
     let c = contrast + 1.0;
     let lut: Vec<f32> = (0..256)
         .map(|i| {
@@ -150,13 +171,29 @@ pub fn color_correction(
     let k = 1.0 / 3.0;
     let sq = (1.0f32 / 3.0).sqrt();
     let m = [
-        [cos + (1.0 - cos) * k, k * (1.0 - cos) - sq * sin, k * (1.0 - cos) + sq * sin],
-        [k * (1.0 - cos) + sq * sin, cos + k * (1.0 - cos), k * (1.0 - cos) - sq * sin],
-        [k * (1.0 - cos) - sq * sin, k * (1.0 - cos) + sq * sin, cos + k * (1.0 - cos)],
+        [
+            cos + (1.0 - cos) * k,
+            k * (1.0 - cos) - sq * sin,
+            k * (1.0 - cos) + sq * sin,
+        ],
+        [
+            k * (1.0 - cos) + sq * sin,
+            cos + k * (1.0 - cos),
+            k * (1.0 - cos) - sq * sin,
+        ],
+        [
+            k * (1.0 - cos) - sq * sin,
+            k * (1.0 - cos) + sq * sin,
+            cos + k * (1.0 - cos),
+        ],
     ];
     let identity_hue = hue_shift.abs() < 0.01;
     map_pixels(frame, |px| {
-        let mut rgb = [lut[px[2] as usize], lut[px[1] as usize], lut[px[0] as usize]];
+        let mut rgb = [
+            lut[px[2] as usize],
+            lut[px[1] as usize],
+            lut[px[0] as usize],
+        ];
         if !identity_hue {
             let o = rgb;
             for (i, row) in m.iter().enumerate() {
@@ -185,20 +222,26 @@ pub fn scroll(frame: &VideoFrame, dx: f32, dy: f32) -> VideoFrame {
     let row = (w * 4) as usize;
     let src = frame.data.as_slice();
     let mut out = vec![0u8; src.len()];
-    out.par_chunks_exact_mut(row).enumerate().for_each(|(y, dst)| {
-        let sy = (y + h as usize - oy) % h as usize;
-        let s = &src[sy * row..(sy + 1) * row];
-        let split = (w as usize - ox) * 4;
-        dst[ox * 4..].copy_from_slice(&s[..split]);
-        dst[..ox * 4].copy_from_slice(&s[split..]);
-    });
+    out.par_chunks_exact_mut(row)
+        .enumerate()
+        .for_each(|(y, dst)| {
+            let sy = (y + h as usize - oy) % h as usize;
+            let s = &src[sy * row..(sy + 1) * row];
+            let split = (w as usize - ox) * 4;
+            dst[ox * 4..].copy_from_slice(&s[..split]);
+            dst[..ox * 4].copy_from_slice(&s[split..]);
+        });
     VideoFrame::new(frame.width, frame.height, out)
 }
 
 pub fn apply_lut(frame: &VideoFrame, lut: &Lut3d, amount: f32) -> VideoFrame {
     let a = amount.clamp(0.0, 1.0);
     map_pixels(frame, |px| {
-        let (r, g, b) = (px[2] as f32 / 255.0, px[1] as f32 / 255.0, px[0] as f32 / 255.0);
+        let (r, g, b) = (
+            px[2] as f32 / 255.0,
+            px[1] as f32 / 255.0,
+            px[0] as f32 / 255.0,
+        );
         let o = lut.sample(r, g, b);
         px[2] = ((r + (o[0] - r) * a) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
         px[1] = ((g + (o[1] - g) * a) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
@@ -210,25 +253,89 @@ pub fn apply_lut(frame: &VideoFrame, lut: &Lut3d, amount: f32) -> VideoFrame {
 /// the CPU fallback ([`GpuFilter::apply_cpu`]), so both produce the same picture.
 #[derive(Clone)]
 pub enum GpuFilter {
-    ChromaKey { key_rgb: [u8; 3], similarity: u32, smoothness: u32, spill: u32 },
-    ColorCorrection { gamma: f32, contrast: f32, brightness: f32, saturation: f32, hue_shift: f32, opacity: f32 },
+    ChromaKey {
+        key_rgb: [u8; 3],
+        similarity: u32,
+        smoothness: u32,
+        spill: u32,
+    },
+    ColorCorrection {
+        gamma: f32,
+        contrast: f32,
+        brightness: f32,
+        saturation: f32,
+        hue_shift: f32,
+        opacity: f32,
+    },
     /// Offset in pixels (wraps).
     Scroll { dx: f32, dy: f32 },
-    Lut { lut: std::sync::Arc<Lut3d>, amount: f32 },
-    Matte { mask: std::sync::Arc<crate::matte::Mask>, threshold: f32, softness: f32 },
+    Lut {
+        lut: std::sync::Arc<Lut3d>,
+        amount: f32,
+    },
+    Matte {
+        mask: std::sync::Arc<crate::matte::Mask>,
+        threshold: f32,
+        softness: f32,
+    },
 }
 
 impl PartialEq for GpuFilter {
     fn eq(&self, other: &Self) -> bool {
         use GpuFilter::*;
         match (self, other) {
-            (ChromaKey { key_rgb: a, similarity: b, smoothness: c, spill: d }, ChromaKey { key_rgb: a2, similarity: b2, smoothness: c2, spill: d2 }) => (a, b, c, d) == (a2, b2, c2, d2),
-            (ColorCorrection { gamma: a, contrast: b, brightness: c, saturation: d, hue_shift: e, opacity: f }, ColorCorrection { gamma: a2, contrast: b2, brightness: c2, saturation: d2, hue_shift: e2, opacity: f2 }) => {
-                (a, b, c, d, e, f) == (a2, b2, c2, d2, e2, f2)
-            }
+            (
+                ChromaKey {
+                    key_rgb: a,
+                    similarity: b,
+                    smoothness: c,
+                    spill: d,
+                },
+                ChromaKey {
+                    key_rgb: a2,
+                    similarity: b2,
+                    smoothness: c2,
+                    spill: d2,
+                },
+            ) => (a, b, c, d) == (a2, b2, c2, d2),
+            (
+                ColorCorrection {
+                    gamma: a,
+                    contrast: b,
+                    brightness: c,
+                    saturation: d,
+                    hue_shift: e,
+                    opacity: f,
+                },
+                ColorCorrection {
+                    gamma: a2,
+                    contrast: b2,
+                    brightness: c2,
+                    saturation: d2,
+                    hue_shift: e2,
+                    opacity: f2,
+                },
+            ) => (a, b, c, d, e, f) == (a2, b2, c2, d2, e2, f2),
             (Scroll { dx, dy }, Scroll { dx: dx2, dy: dy2 }) => (dx, dy) == (dx2, dy2),
-            (Lut { lut, amount }, Lut { lut: l2, amount: a2 }) => std::sync::Arc::ptr_eq(lut, l2) && amount == a2,
-            (Matte { mask, threshold, softness }, Matte { mask: m2, threshold: t2, softness: s2 }) => mask.version == m2.version && (threshold, softness) == (t2, s2),
+            (
+                Lut { lut, amount },
+                Lut {
+                    lut: l2,
+                    amount: a2,
+                },
+            ) => std::sync::Arc::ptr_eq(lut, l2) && amount == a2,
+            (
+                Matte {
+                    mask,
+                    threshold,
+                    softness,
+                },
+                Matte {
+                    mask: m2,
+                    threshold: t2,
+                    softness: s2,
+                },
+            ) => mask.version == m2.version && (threshold, softness) == (t2, s2),
             _ => false,
         }
     }
@@ -238,13 +345,35 @@ impl GpuFilter {
     /// The CPU version of this step (used when there is no GPU compositor).
     pub fn apply_cpu(&self, frame: &VideoFrame) -> VideoFrame {
         match self {
-            GpuFilter::ChromaKey { key_rgb, similarity, smoothness, spill } => chroma_key(frame, *key_rgb, *similarity, *smoothness, *spill),
-            GpuFilter::ColorCorrection { gamma, contrast, brightness, saturation, hue_shift, opacity } => {
-                color_correction(frame, *gamma, *contrast, *brightness, *saturation, *hue_shift, *opacity)
-            }
+            GpuFilter::ChromaKey {
+                key_rgb,
+                similarity,
+                smoothness,
+                spill,
+            } => chroma_key(frame, *key_rgb, *similarity, *smoothness, *spill),
+            GpuFilter::ColorCorrection {
+                gamma,
+                contrast,
+                brightness,
+                saturation,
+                hue_shift,
+                opacity,
+            } => color_correction(
+                frame,
+                *gamma,
+                *contrast,
+                *brightness,
+                *saturation,
+                *hue_shift,
+                *opacity,
+            ),
             GpuFilter::Scroll { dx, dy } => scroll(frame, *dx, *dy),
             GpuFilter::Lut { lut, amount } => apply_lut(frame, lut, *amount),
-            GpuFilter::Matte { mask, threshold, softness } => crate::matte::apply_mask(frame, mask, *threshold, *softness),
+            GpuFilter::Matte {
+                mask,
+                threshold,
+                softness,
+            } => crate::matte::apply_mask(frame, mask, *threshold, *softness),
         }
     }
 }
@@ -255,7 +384,12 @@ pub fn apply_plan_cpu(frame: &VideoFrame, plan: &[GpuFilter]) -> VideoFrame {
 }
 
 /// Input buffer, settings, output and error of the last filter run.
-type FilterMemo = (std::sync::Arc<Vec<u8>>, VideoFilters, VideoFrame, Option<String>);
+type FilterMemo = (
+    std::sync::Arc<Vec<u8>>,
+    VideoFilters,
+    VideoFrame,
+    Option<String>,
+);
 
 /// A source's video filters plus the state they need (scroll clock, LUTs).
 pub struct VideoFilterChain {
@@ -277,17 +411,35 @@ type MatteMemo = (std::sync::Arc<Vec<u8>>, u64, f32, f32, VideoFrame);
 
 impl Default for VideoFilterChain {
     fn default() -> Self {
-        Self { start: Instant::now(), lut: None, plugins: Vec::new(), memo: None, matte: None, matte_memo: None }
+        Self {
+            start: Instant::now(),
+            lut: None,
+            plugins: Vec::new(),
+            memo: None,
+            matte: None,
+            matte_memo: None,
+        }
     }
 }
 
 impl VideoFilterChain {
     /// Applies the enabled filters in order. Returns the first error (e.g.
     /// a LUT that won't load) alongside the best-effort frame.
-    pub fn apply(&mut self, frame: VideoFrame, filters: &VideoFilters) -> (VideoFrame, Option<String>) {
+    pub fn apply(
+        &mut self,
+        frame: VideoFrame,
+        filters: &VideoFilters,
+    ) -> (VideoFrame, Option<String>) {
         // A static source through stateless filters gives the same result
         // every tick; reuse it rather than re-filtering every pixel.
-        let pure = filters.iter().filter(|f| f.enabled).all(|f| !matches!(f.filter, VideoFilter::Scroll { .. } | VideoFilter::Plugin { .. } | VideoFilter::BackgroundRemoval { .. }));
+        let pure = filters.iter().filter(|f| f.enabled).all(|f| {
+            !matches!(
+                f.filter,
+                VideoFilter::Scroll { .. }
+                    | VideoFilter::Plugin { .. }
+                    | VideoFilter::BackgroundRemoval { .. }
+            )
+        });
         if pure {
             if let Some((input, cfg, out, err)) = &self.memo {
                 if std::sync::Arc::ptr_eq(input, &frame.data) && cfg == filters {
@@ -303,32 +455,68 @@ impl VideoFilterChain {
 
     /// The enabled filters as GPU steps, in order, plus the first error. `None` when the chain has a
     /// step only the CPU can run (a plugin): use [`VideoFilterChain::apply`] for that one.
-    pub fn plan(&mut self, frame: &VideoFrame, filters: &VideoFilters) -> Option<(Vec<GpuFilter>, Option<String>)> {
-        if filters.iter().any(|f| f.enabled && matches!(f.filter, VideoFilter::Plugin { .. })) {
+    pub fn plan(
+        &mut self,
+        frame: &VideoFrame,
+        filters: &VideoFilters,
+    ) -> Option<(Vec<GpuFilter>, Option<String>)> {
+        if filters
+            .iter()
+            .any(|f| f.enabled && matches!(f.filter, VideoFilter::Plugin { .. }))
+        {
             return None;
         }
         let mut err = None;
         let mut plan = Vec::new();
-        if !filters.iter().any(|fl| fl.enabled && matches!(fl.filter, VideoFilter::BackgroundRemoval { .. })) {
+        if !filters
+            .iter()
+            .any(|fl| fl.enabled && matches!(fl.filter, VideoFilter::BackgroundRemoval { .. }))
+        {
             self.matte = None;
         }
         for filter in filters.iter().filter(|f| f.enabled) {
             match &filter.filter {
-                VideoFilter::BackgroundRemoval { threshold, softness, smoothing, max_fps } => {
-                    let worker = self.matte.get_or_insert_with(crate::matte::MatteWorker::start);
+                VideoFilter::BackgroundRemoval {
+                    threshold,
+                    softness,
+                    smoothing,
+                    max_fps,
+                } => {
+                    let worker = self
+                        .matte
+                        .get_or_insert_with(crate::matte::MatteWorker::start);
                     worker.submit(frame, *max_fps, *smoothing);
                     if let Some(e) = worker.error() {
                         err.get_or_insert(e);
                     }
                     // No mask yet (model still loading): show the picture as it is.
                     if let Some(mask) = worker.mask() {
-                        plan.push(GpuFilter::Matte { mask, threshold: *threshold, softness: *softness });
+                        plan.push(GpuFilter::Matte {
+                            mask,
+                            threshold: *threshold,
+                            softness: *softness,
+                        });
                     }
                 }
-                VideoFilter::ChromaKey { key_rgb, similarity, smoothness, spill } => {
-                    plan.push(GpuFilter::ChromaKey { key_rgb: *key_rgb, similarity: *similarity, smoothness: *smoothness, spill: *spill })
-                }
-                VideoFilter::ColorCorrection { gamma, contrast, brightness, saturation, hue_shift, opacity } => plan.push(GpuFilter::ColorCorrection {
+                VideoFilter::ChromaKey {
+                    key_rgb,
+                    similarity,
+                    smoothness,
+                    spill,
+                } => plan.push(GpuFilter::ChromaKey {
+                    key_rgb: *key_rgb,
+                    similarity: *similarity,
+                    smoothness: *smoothness,
+                    spill: *spill,
+                }),
+                VideoFilter::ColorCorrection {
+                    gamma,
+                    contrast,
+                    brightness,
+                    saturation,
+                    hue_shift,
+                    opacity,
+                } => plan.push(GpuFilter::ColorCorrection {
                     gamma: *gamma,
                     contrast: *contrast,
                     brightness: *brightness,
@@ -338,14 +526,25 @@ impl VideoFilterChain {
                 }),
                 VideoFilter::Scroll { speed_x, speed_y } => {
                     let t = self.start.elapsed().as_secs_f32();
-                    plan.push(GpuFilter::Scroll { dx: speed_x * t, dy: speed_y * t });
+                    plan.push(GpuFilter::Scroll {
+                        dx: speed_x * t,
+                        dy: speed_y * t,
+                    });
                 }
                 VideoFilter::Lut { path, amount } => {
                     if self.lut.as_ref().map(|(p, _)| p != path).unwrap_or(true) {
-                        self.lut = Some((path.clone(), Lut3d::load(path).map(std::sync::Arc::new).map_err(|e| e.to_string())));
+                        self.lut = Some((
+                            path.clone(),
+                            Lut3d::load(path)
+                                .map(std::sync::Arc::new)
+                                .map_err(|e| e.to_string()),
+                        ));
                     }
                     match &self.lut.as_ref().unwrap().1 {
-                        Ok(lut) => plan.push(GpuFilter::Lut { lut: lut.clone(), amount: *amount }),
+                        Ok(lut) => plan.push(GpuFilter::Lut {
+                            lut: lut.clone(),
+                            amount: *amount,
+                        }),
                         Err(e) => {
                             err.get_or_insert_with(|| format!("LUT: {e}"));
                         }
@@ -365,14 +564,24 @@ impl VideoFilterChain {
             filters.iter().any(|fl| fl.enabled && matches!(&fl.filter, VideoFilter::Plugin { plugin, settings } if (plugin, settings) == (&k.0, &k.1)))
         });
         // The model thread only lives while a Background Removal filter is on.
-        if !filters.iter().any(|fl| fl.enabled && matches!(fl.filter, VideoFilter::BackgroundRemoval { .. })) {
+        if !filters
+            .iter()
+            .any(|fl| fl.enabled && matches!(fl.filter, VideoFilter::BackgroundRemoval { .. }))
+        {
             self.matte = None;
             self.matte_memo = None;
         }
         for filter in filters.iter().filter(|f| f.enabled) {
             f = match &filter.filter {
-                VideoFilter::BackgroundRemoval { threshold, softness, smoothing, max_fps } => {
-                    let worker = self.matte.get_or_insert_with(crate::matte::MatteWorker::start);
+                VideoFilter::BackgroundRemoval {
+                    threshold,
+                    softness,
+                    smoothing,
+                    max_fps,
+                } => {
+                    let worker = self
+                        .matte
+                        .get_or_insert_with(crate::matte::MatteWorker::start);
                     worker.submit(&f, *max_fps, *smoothing);
                     if let Some(e) = worker.error() {
                         err.get_or_insert(e);
@@ -381,21 +590,51 @@ impl VideoFilterChain {
                         // No mask yet (model still loading): show the picture as it is.
                         None => f,
                         Some(mask) => match &self.matte_memo {
-                            Some((input, v, t, s, out)) if std::sync::Arc::ptr_eq(input, &f.data) && *v == mask.version && t == threshold && s == softness => out.clone(),
+                            Some((input, v, t, s, out))
+                                if std::sync::Arc::ptr_eq(input, &f.data)
+                                    && *v == mask.version
+                                    && t == threshold
+                                    && s == softness =>
+                            {
+                                out.clone()
+                            }
                             _ => {
-                                let out = crate::matte::apply_mask(&f, &mask, *threshold, *softness);
-                                self.matte_memo = Some((f.data.clone(), mask.version, *threshold, *softness, out.clone()));
+                                let out =
+                                    crate::matte::apply_mask(&f, &mask, *threshold, *softness);
+                                self.matte_memo = Some((
+                                    f.data.clone(),
+                                    mask.version,
+                                    *threshold,
+                                    *softness,
+                                    out.clone(),
+                                ));
                                 out
                             }
                         },
                     }
                 }
-                VideoFilter::ChromaKey { key_rgb, similarity, smoothness, spill } => {
-                    chroma_key(&f, *key_rgb, *similarity, *smoothness, *spill)
-                }
-                VideoFilter::ColorCorrection { gamma, contrast, brightness, saturation, hue_shift, opacity } => {
-                    color_correction(&f, *gamma, *contrast, *brightness, *saturation, *hue_shift, *opacity)
-                }
+                VideoFilter::ChromaKey {
+                    key_rgb,
+                    similarity,
+                    smoothness,
+                    spill,
+                } => chroma_key(&f, *key_rgb, *similarity, *smoothness, *spill),
+                VideoFilter::ColorCorrection {
+                    gamma,
+                    contrast,
+                    brightness,
+                    saturation,
+                    hue_shift,
+                    opacity,
+                } => color_correction(
+                    &f,
+                    *gamma,
+                    *contrast,
+                    *brightness,
+                    *saturation,
+                    *hue_shift,
+                    *opacity,
+                ),
                 VideoFilter::Scroll { speed_x, speed_y } => {
                     let t = self.start.elapsed().as_secs_f32();
                     scroll(&f, speed_x * t, speed_y * t)
@@ -403,7 +642,12 @@ impl VideoFilterChain {
                 VideoFilter::Plugin { plugin, settings } => {
                     let key = (plugin.clone(), settings.clone());
                     if !self.plugins.iter().any(|(k, _)| *k == key) {
-                        let inst = ferrous_plugins::Instance::new(plugin, settings, ferrous_plugins::Kind::VideoFilter).map_err(|e| e.to_string());
+                        let inst = ferrous_plugins::Instance::new(
+                            plugin,
+                            settings,
+                            ferrous_plugins::Kind::VideoFilter,
+                        )
+                        .map_err(|e| e.to_string());
                         self.plugins.push((key.clone(), inst));
                     }
                     match &mut self.plugins.iter_mut().find(|(k, _)| *k == key).unwrap().1 {
@@ -416,7 +660,12 @@ impl VideoFilterChain {
                 }
                 VideoFilter::Lut { path, amount } => {
                     if self.lut.as_ref().map(|(p, _)| p != path).unwrap_or(true) {
-                        self.lut = Some((path.clone(), Lut3d::load(path).map(std::sync::Arc::new).map_err(|e| e.to_string())));
+                        self.lut = Some((
+                            path.clone(),
+                            Lut3d::load(path)
+                                .map(std::sync::Arc::new)
+                                .map_err(|e| e.to_string()),
+                        ));
                     }
                     match &self.lut.as_ref().unwrap().1 {
                         Ok(lut) => apply_lut(&f, lut, *amount),

@@ -43,7 +43,10 @@ impl Drop for Nvml {
     fn drop(&mut self) {
         // SAFETY: balances the nvmlInit_v2 in `new`; nothing uses the handle afterwards.
         unsafe {
-            if let Ok(shutdown) = self._lib.get::<unsafe extern "C" fn() -> i32>(b"nvmlShutdown\0") {
+            if let Ok(shutdown) = self
+                ._lib
+                .get::<unsafe extern "C" fn() -> i32>(b"nvmlShutdown\0")
+            {
                 let _ = shutdown();
             }
         }
@@ -58,11 +61,17 @@ impl Nvml {
         // SAFETY: loading NVIDIA's driver library and looking up its documented C entry points.
         unsafe {
             let lib = libloading::Library::new("nvml.dll")
-                .or_else(|_| libloading::Library::new(r"C:\Program Files\NVIDIA Corporation\NVSMI\nvml.dll"))
+                .or_else(|_| {
+                    libloading::Library::new(r"C:\Program Files\NVIDIA Corporation\NVSMI\nvml.dll")
+                })
                 .ok()?;
-            let init: libloading::Symbol<unsafe extern "C" fn() -> i32> = lib.get(b"nvmlInit_v2\0").ok()?;
-            let by_index: libloading::Symbol<unsafe extern "C" fn(u32, *mut Handle) -> i32> = lib.get(b"nvmlDeviceGetHandleByIndex_v2\0").ok()?;
-            let utilization: libloading::Symbol<unsafe extern "C" fn(Handle, *mut Utilization) -> i32> = lib.get(b"nvmlDeviceGetUtilizationRates\0").ok()?;
+            let init: libloading::Symbol<unsafe extern "C" fn() -> i32> =
+                lib.get(b"nvmlInit_v2\0").ok()?;
+            let by_index: libloading::Symbol<unsafe extern "C" fn(u32, *mut Handle) -> i32> =
+                lib.get(b"nvmlDeviceGetHandleByIndex_v2\0").ok()?;
+            let utilization: libloading::Symbol<
+                unsafe extern "C" fn(Handle, *mut Utilization) -> i32,
+            > = lib.get(b"nvmlDeviceGetUtilizationRates\0").ok()?;
             if init() != 0 {
                 return None;
             }
@@ -71,10 +80,32 @@ impl Nvml {
                 return None;
             }
             let utilization = *utilization;
-            let clock_now = lib.get::<unsafe extern "C" fn(Handle, u32, *mut u32) -> i32>(b"nvmlDeviceGetClockInfo\0").ok().map(|f| *f);
-            let clock_max = lib.get::<unsafe extern "C" fn(Handle, u32, *mut u32) -> i32>(b"nvmlDeviceGetMaxClockInfo\0").ok().map(|f| *f);
-            let sessions = lib.get::<unsafe extern "C" fn(Handle, *mut u32, *mut EncoderSession) -> i32>(b"nvmlDeviceGetEncoderSessions\0").ok().map(|f| *f);
-            Some(Self { _lib: lib, device, utilization, clock_now, clock_max, sessions })
+            let clock_now = lib
+                .get::<unsafe extern "C" fn(Handle, u32, *mut u32) -> i32>(
+                    b"nvmlDeviceGetClockInfo\0",
+                )
+                .ok()
+                .map(|f| *f);
+            let clock_max = lib
+                .get::<unsafe extern "C" fn(Handle, u32, *mut u32) -> i32>(
+                    b"nvmlDeviceGetMaxClockInfo\0",
+                )
+                .ok()
+                .map(|f| *f);
+            let sessions = lib
+                .get::<unsafe extern "C" fn(Handle, *mut u32, *mut EncoderSession) -> i32>(
+                    b"nvmlDeviceGetEncoderSessions\0",
+                )
+                .ok()
+                .map(|f| *f);
+            Some(Self {
+                _lib: lib,
+                device,
+                utilization,
+                clock_now,
+                clock_max,
+                sessions,
+            })
         }
     }
 
@@ -92,7 +123,10 @@ impl Nvml {
         unsafe {
             let (mut now, mut max) = (0u32, 0u32);
             // Clock type 0 is the graphics clock.
-            (clock(self.device, 0, &mut now) == 0 && max_clock(self.device, 0, &mut max) == 0 && max > 0).then_some((now, max))
+            (clock(self.device, 0, &mut now) == 0
+                && max_clock(self.device, 0, &mut max) == 0
+                && max > 0)
+                .then_some((now, max))
         }
     }
 
@@ -133,7 +167,13 @@ impl Nvml {
             if f(self.device, &mut count, buf.as_mut_ptr()) != 0 {
                 return None;
             }
-            Some(buf[..(count as usize).min(buf.len())].iter().map(|s| s.pid).filter(|p| *p != own_pid).collect())
+            Some(
+                buf[..(count as usize).min(buf.len())]
+                    .iter()
+                    .map(|s| s.pid)
+                    .filter(|p| *p != own_pid)
+                    .collect(),
+            )
         }
     }
 }

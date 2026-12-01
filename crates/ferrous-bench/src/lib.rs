@@ -53,7 +53,14 @@ pub fn parse_speed(stderr: &str) -> Option<f32> {
 }
 
 /// Encodes `secs` of a moving test pattern as fast as possible.
-pub fn bench_encoder(ffmpeg_path: &Path, enc: &'static EncoderInfo, w: u32, h: u32, fps: u32, secs: f32) -> anyhow::Result<EncoderResult> {
+pub fn bench_encoder(
+    ffmpeg_path: &Path,
+    enc: &'static EncoderInfo,
+    w: u32,
+    h: u32,
+    fps: u32,
+    secs: f32,
+) -> anyhow::Result<EncoderResult> {
     let es = EncoderSettings {
         encoder: enc.name.to_string(),
         rate_control: RateControl::Cbr,
@@ -65,7 +72,10 @@ pub fn bench_encoder(ffmpeg_path: &Path, enc: &'static EncoderInfo, w: u32, h: u
         .args(["-hide_banner", "-nostdin", "-stats", "-f", "lavfi", "-i"])
         .arg(format!("testsrc2=s={w}x{h}:r={fps}"))
         .args(["-t", &format!("{secs}")])
-        .args(["-vf", &format!("format={}", ferrous_encode::args::encoder_pix_fmt(enc.name))])
+        .args([
+            "-vf",
+            &format!("format={}", ferrous_encode::args::encoder_pix_fmt(enc.name)),
+        ])
         .args(ferrous_encode::args::video_args(&es, fps))
         .args(["-f", "null", "-"])
         .stdin(Stdio::null())
@@ -74,10 +84,20 @@ pub fn bench_encoder(ffmpeg_path: &Path, enc: &'static EncoderInfo, w: u32, h: u
         .output()?;
     let text = String::from_utf8_lossy(&out.stderr);
     if !out.status.success() {
-        anyhow::bail!("{} failed: {}", enc.name, text.lines().last().unwrap_or_default());
+        anyhow::bail!(
+            "{} failed: {}",
+            enc.name,
+            text.lines().last().unwrap_or_default()
+        );
     }
     let speed = parse_speed(&text).ok_or_else(|| anyhow::anyhow!("no speed reported"))?;
-    Ok(EncoderResult { encoder: enc, width: w, height: h, target_fps: fps, achieved_fps: speed * fps as f32 })
+    Ok(EncoderResult {
+        encoder: enc,
+        width: w,
+        height: h,
+        target_fps: fps,
+        achieved_fps: speed * fps as f32,
+    })
 }
 
 /// Milliseconds per frame to compose a busy 3-layer scene at `w x h`.
@@ -94,15 +114,40 @@ pub fn bench_compositor(w: u32, h: u32, gpu: bool, frames: u32) -> (String, f32)
         live[(i as usize * 4) % n] = i as u8;
         let live = VideoFrame::new(w, h, live);
         let layers = [
-            Layer { frame: &live, transform: Transform::default(), filters: &[] },
-            Layer { frame: &cam, transform: Transform { x: w as f32 * 0.6, y: h as f32 * 0.6, scale_x: 1.1, scale_y: 1.1, ..Default::default() }, filters: &[] },
-            Layer { frame: &overlay, transform: Transform { y: h as f32 * 0.8, opacity: 0.8, ..Default::default() }, filters: &[] },
+            Layer {
+                frame: &live,
+                transform: Transform::default(),
+                filters: &[],
+            },
+            Layer {
+                frame: &cam,
+                transform: Transform {
+                    x: w as f32 * 0.6,
+                    y: h as f32 * 0.6,
+                    scale_x: 1.1,
+                    scale_y: 1.1,
+                    ..Default::default()
+                },
+                filters: &[],
+            },
+            Layer {
+                frame: &overlay,
+                transform: Transform {
+                    y: h as f32 * 0.8,
+                    opacity: 0.8,
+                    ..Default::default()
+                },
+                filters: &[],
+            },
         ];
         let t = Instant::now();
         let _ = r.compose(&layers);
         total += t.elapsed();
     }
-    (r.describe(), total.as_secs_f32() * 1000.0 / frames.max(1) as f32)
+    (
+        r.describe(),
+        total.as_secs_f32() * 1000.0 / frames.max(1) as f32,
+    )
 }
 
 /// Uploads generated data for `secs` and returns kbps. Uses chunked
@@ -135,9 +180,19 @@ pub fn bench_upload(url: &str, secs: f32) -> anyhow::Result<u32> {
         })
         .collect();
     let start = Instant::now();
-    let mut body = Timed { until: start + Duration::from_secs_f32(secs), sent: 0, buf };
-    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs_f32(secs + 15.0))).build().into();
-    let res = agent.post(url).header("Content-Type", "application/octet-stream").send(ureq::SendBody::from_reader(&mut body));
+    let mut body = Timed {
+        until: start + Duration::from_secs_f32(secs),
+        sent: 0,
+        buf,
+    };
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs_f32(secs + 15.0)))
+        .build()
+        .into();
+    let res = agent
+        .post(url)
+        .header("Content-Type", "application/octet-stream")
+        .send(ureq::SendBody::from_reader(&mut body));
     let elapsed = start.elapsed().as_secs_f32();
     res.map_err(|e| anyhow::anyhow!("upload test failed: {e}"))?;
     Ok((body.sent as f32 * 8.0 / 1000.0 / elapsed.max(0.1)) as u32)
@@ -163,20 +218,46 @@ pub struct Recommendation {
 }
 
 /// Candidate outputs, best first, keeping 16:9.
-pub const CANDIDATES: &[(u32, u32, u32)] = &[(2560, 1440, 60), (1920, 1080, 60), (1920, 1080, 30), (1280, 720, 60), (1280, 720, 30)];
+pub const CANDIDATES: &[(u32, u32, u32)] = &[
+    (2560, 1440, 60),
+    (1920, 1080, 60),
+    (1920, 1080, 30),
+    (1280, 720, 60),
+    (1280, 720, 30),
+];
 
 /// Best encoder result that runs in real time at this size and rate.
-fn capable<'a>(r: &'a BenchReport, enc: &str, w: u32, h: u32, fps: u32) -> Option<&'a EncoderResult> {
-    r.encoders.iter().find(|e| e.encoder.name == enc && e.width == w && e.height == h && e.target_fps == fps && e.realtime())
+fn capable<'a>(
+    r: &'a BenchReport,
+    enc: &str,
+    w: u32,
+    h: u32,
+    fps: u32,
+) -> Option<&'a EncoderResult> {
+    r.encoders.iter().find(|e| {
+        e.encoder.name == enc
+            && e.width == w
+            && e.height == h
+            && e.target_fps == fps
+            && e.realtime()
+    })
 }
 
 fn compositor_ok(r: &BenchReport, w: u32, h: u32, fps: u32) -> bool {
     // Unknown sizes are assumed fine; otherwise keep compositing under 60% of the frame budget.
-    r.compositor.iter().find(|(s, _, _)| *s == (w, h)).is_none_or(|(_, _, ms)| *ms <= 0.6 * 1000.0 / fps as f32)
+    r.compositor
+        .iter()
+        .find(|(s, _, _)| *s == (w, h))
+        .is_none_or(|(_, _, ms)| *ms <= 0.6 * 1000.0 / fps as f32)
 }
 
 /// Turns measurements into a recommendation for one goal.
-pub fn recommend(r: &BenchReport, goal: Goal, display: (u32, u32), platform_max_kbps: u32) -> Recommendation {
+pub fn recommend(
+    r: &BenchReport,
+    goal: Goal,
+    display: (u32, u32),
+    platform_max_kbps: u32,
+) -> Recommendation {
     let working: Vec<&'static EncoderInfo> = {
         let mut v: Vec<&'static EncoderInfo> = r.encoders.iter().map(|e| e.encoder).collect();
         v.dedup_by_key(|e| e.name);
@@ -191,11 +272,23 @@ pub fn recommend(r: &BenchReport, goal: Goal, display: (u32, u32), platform_max_
         platform_max_kbps,
     });
     // Keep the encoder/bitrate reasoning; resolution is decided below from measurements.
-    let mut notes: Vec<String> = base.notes.iter().filter(|n| !n.starts_with("Streaming at") && !n.starts_with("Recording at") && !n.starts_with("Frame rate lowered")).cloned().collect();
+    let mut notes: Vec<String> = base
+        .notes
+        .iter()
+        .filter(|n| {
+            !n.starts_with("Streaming at")
+                && !n.starts_with("Recording at")
+                && !n.starts_with("Frame rate lowered")
+        })
+        .cloned()
+        .collect();
     let enc_name = base.encoder.encoder.clone();
     // Walk down from the autoconfig choice until the measured encoder and
     // compositor both keep up.
-    let start = CANDIDATES.iter().position(|(_, h, f)| *h <= base.output.1 && *f <= base.fps).unwrap_or(0);
+    let start = CANDIDATES
+        .iter()
+        .position(|(_, h, f)| *h <= base.output.1 && *f <= base.fps)
+        .unwrap_or(0);
     let mut chosen = None;
     for &(w, h, f) in &CANDIDATES[start..] {
         if h > display.1 {
@@ -203,11 +296,16 @@ pub fn recommend(r: &BenchReport, goal: Goal, display: (u32, u32), platform_max_
         }
         if let Some(e) = capable(r, &enc_name, w, h, f) {
             if compositor_ok(r, w, h, f) {
-                notes.push(format!("{} sustained {:.0} fps at {w}×{h} (needs {f})", e.encoder.name, e.achieved_fps));
+                notes.push(format!(
+                    "{} sustained {:.0} fps at {w}×{h} (needs {f})",
+                    e.encoder.name, e.achieved_fps
+                ));
                 chosen = Some((w, h, f));
                 break;
             }
-            notes.push(format!("Compositing {w}×{h} is too slow for {f} fps on this PC"));
+            notes.push(format!(
+                "Compositing {w}×{h} is too slow for {f} fps on this PC"
+            ));
         }
     }
     let (w, h, fps) = chosen.unwrap_or_else(|| {
@@ -222,7 +320,12 @@ pub fn recommend(r: &BenchReport, goal: Goal, display: (u32, u32), platform_max_
         // Bitrate stays within the upload budget computed by autoconfig.
         encoder.bitrate_kbps = encoder.bitrate_kbps.min(base.encoder.bitrate_kbps);
     }
-    Recommendation { output: (w, h), fps, encoder, notes }
+    Recommendation {
+        output: (w, h),
+        fps,
+        encoder,
+        notes,
+    }
 }
 
 #[cfg(test)]
@@ -237,7 +340,13 @@ mod tests {
     }
 
     fn result(enc: &str, w: u32, h: u32, f: u32, got: f32) -> EncoderResult {
-        EncoderResult { encoder: find(enc).unwrap(), width: w, height: h, target_fps: f, achieved_fps: got }
+        EncoderResult {
+            encoder: find(enc).unwrap(),
+            width: w,
+            height: h,
+            target_fps: f,
+            achieved_fps: got,
+        }
     }
 
     #[test]
@@ -250,7 +359,10 @@ mod tests {
                 result("hevc_nvenc", 2560, 1440, 60, 90.0),
                 result("hevc_nvenc", 1920, 1080, 60, 150.0),
             ],
-            compositor: vec![((2560, 1440), "CPU".into(), 6.0), ((1920, 1080), "CPU".into(), 3.0)],
+            compositor: vec![
+                ((2560, 1440), "CPU".into(), 6.0),
+                ((1920, 1080), "CPU".into(), 3.0),
+            ],
             upload_kbps: Some(30_000),
             ..Default::default()
         };
@@ -265,8 +377,15 @@ mod tests {
     #[test]
     fn slow_compositor_lowers_resolution() {
         let r = BenchReport {
-            encoders: vec![result("libx264", 1920, 1080, 60, 80.0), result("libx264", 1920, 1080, 30, 90.0), result("libx264", 1280, 720, 60, 150.0)],
-            compositor: vec![((1920, 1080), "CPU".into(), 14.0), ((1280, 720), "CPU".into(), 5.0)],
+            encoders: vec![
+                result("libx264", 1920, 1080, 60, 80.0),
+                result("libx264", 1920, 1080, 30, 90.0),
+                result("libx264", 1280, 720, 60, 150.0),
+            ],
+            compositor: vec![
+                ((1920, 1080), "CPU".into(), 14.0),
+                ((1280, 720), "CPU".into(), 5.0),
+            ],
             upload_kbps: Some(50_000),
             ..Default::default()
         };
@@ -278,7 +397,11 @@ mod tests {
     #[test]
     fn real_encoder_and_compositor_bench() {
         let Some(x264) = find("libx264") else { return };
-        if std::process::Command::new("ffmpeg").arg("-version").output().is_err() {
+        if std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .is_err()
+        {
             return;
         }
         let r = bench_encoder(Path::new("ffmpeg"), x264, 640, 360, 30, 1.0).unwrap();
@@ -320,7 +443,8 @@ mod tests {
                 }
             }
             let mut s = s;
-            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").unwrap();
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
         });
         let kbps = bench_upload(&format!("http://127.0.0.1:{port}/up"), 1.0).unwrap();
         println!("loopback upload {kbps} kbps");

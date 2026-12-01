@@ -57,8 +57,6 @@ struct obs_audio_info {
     speakers: u32,
 }
 
-
-
 #[repr(C)]
 struct audio_data {
     data: [*mut u8; MAX_AV_PLANES],
@@ -179,7 +177,11 @@ api! {
 }
 
 fn s(p: *const c_char) -> String {
-    if p.is_null() { String::new() } else { unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned() }
+    if p.is_null() {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+    }
 }
 
 fn c(s: &str) -> CString {
@@ -219,7 +221,10 @@ unsafe extern "C" fn on_draw(param: P, _cx: u32, _cy: u32) {
         return;
     }
     let a = &*api;
-    let (w, h) = ((a.obs_source_get_width)(src), (a.obs_source_get_height)(src));
+    let (w, h) = (
+        (a.obs_source_get_width)(src),
+        (a.obs_source_get_height)(src),
+    );
     if w == 0 || h == 0 {
         return;
     }
@@ -235,7 +240,12 @@ unsafe extern "C" fn on_draw(param: P, _cx: u32, _cy: u32) {
     (a.gs_clear)(GS_CLEAR_COLOR, &zero, 0.0, 0);
     (a.gs_ortho)(0.0, w as f32, 0.0, h as f32, -100.0, 100.0);
     (a.gs_blend_state_push)();
-    (a.gs_blend_function_separate)(GS_BLEND_SRCALPHA, GS_BLEND_INVSRCALPHA, GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
+    (a.gs_blend_function_separate)(
+        GS_BLEND_SRCALPHA,
+        GS_BLEND_INVSRCALPHA,
+        GS_BLEND_ONE,
+        GS_BLEND_INVSRCALPHA,
+    );
     (a.obs_source_video_render)(src);
     (a.gs_blend_state_pop)();
     (a.gs_texrender_end)(g.texrender);
@@ -258,7 +268,10 @@ unsafe extern "C" fn on_draw(param: P, _cx: u32, _cy: u32) {
             let row = (w * 4) as usize;
             let mut buf = Vec::with_capacity(row * h as usize);
             for y in 0..h as usize {
-                buf.extend_from_slice(std::slice::from_raw_parts(data.add(y * linesize as usize), row));
+                buf.extend_from_slice(std::slice::from_raw_parts(
+                    data.add(y * linesize as usize),
+                    row,
+                ));
             }
             (a.gs_stagesurface_unmap)(g.stage);
             // Blending left the colour premultiplied; Ferrous composites straight alpha.
@@ -270,7 +283,16 @@ unsafe extern "C" fn on_draw(param: P, _cx: u32, _cy: u32) {
                     }
                 }
             }
-            let _ = m.tx.try_send((MediaHeader { kind: KIND_VIDEO, width: w, height: h, timestamp: 0, len: buf.len() as u32 }, buf));
+            let _ = m.tx.try_send((
+                MediaHeader {
+                    kind: KIND_VIDEO,
+                    width: w,
+                    height: h,
+                    timestamp: 0,
+                    len: buf.len() as u32,
+                },
+                buf,
+            ));
         }
     }
     (a.gs_stage_texture)(g.stage, (a.gs_texrender_get_texture)(g.texrender));
@@ -294,7 +316,16 @@ unsafe extern "C" fn on_audio(param: P, _mix: usize, data: *mut audio_data) {
         buf.extend_from_slice(&l[i].to_le_bytes());
         buf.extend_from_slice(&r[i].to_le_bytes());
     }
-    let _ = m.tx.try_send((MediaHeader { kind: KIND_AUDIO, width: 0, height: 0, timestamp: d.timestamp, len: buf.len() as u32 }, buf));
+    let _ = m.tx.try_send((
+        MediaHeader {
+            kind: KIND_AUDIO,
+            width: 0,
+            height: 0,
+            timestamp: d.timestamp,
+            len: buf.len() as u32,
+        },
+        buf,
+    ));
 }
 
 fn reply(r: &Reply) {
@@ -313,43 +344,91 @@ struct Host {
 impl Host {
     /// `probe_only`: load just this module (to see if it survives loading
     /// without OBS's UI) and stop.
-    unsafe fn start(obs_dir: &Path, media: Box<Media>, probe_only: Option<&Path>) -> anyhow::Result<Host> {
+    unsafe fn start(
+        obs_dir: &Path,
+        media: Box<Media>,
+        probe_only: Option<&Path>,
+    ) -> anyhow::Result<Host> {
         #[cfg(windows)]
         let (lib_path, graphics, modules, data, libobs_data) = {
             let bin = obs_dir.join("bin").join("64bit");
             // obs.dll's dependencies live next to it.
             std::env::set_current_dir(&bin).ok();
-            (bin.join("obs.dll"), "libobs-d3d11", obs_dir.join("obs-plugins").join("64bit"), obs_dir.join("data").join("obs-plugins").join("%module%"), obs_dir.join("data").join("libobs"))
+            (
+                bin.join("obs.dll"),
+                "libobs-d3d11",
+                obs_dir.join("obs-plugins").join("64bit"),
+                obs_dir.join("data").join("obs-plugins").join("%module%"),
+                obs_dir.join("data").join("libobs"),
+            )
         };
         #[cfg(not(windows))]
         let (lib_path, graphics, modules, data, libobs_data) = {
-            let lib = ["lib/x86_64-linux-gnu/libobs.so.0", "lib/libobs.so.0", "lib64/libobs.so.0"].iter().map(|p| obs_dir.join(p)).find(|p| p.exists()).unwrap_or_else(|| "libobs.so.0".into());
+            let lib = [
+                "lib/x86_64-linux-gnu/libobs.so.0",
+                "lib/libobs.so.0",
+                "lib64/libobs.so.0",
+            ]
+            .iter()
+            .map(|p| obs_dir.join(p))
+            .find(|p| p.exists())
+            .unwrap_or_else(|| "libobs.so.0".into());
             let libdir = lib.parent().map(Path::to_path_buf).unwrap_or_default();
-            (lib, "libobs-opengl", libdir.join("obs-plugins"), obs_dir.join("share").join("obs").join("obs-plugins").join("%module%"), obs_dir.join("share").join("obs").join("libobs"))
+            (
+                lib,
+                "libobs-opengl",
+                libdir.join("obs-plugins"),
+                obs_dir
+                    .join("share")
+                    .join("obs")
+                    .join("obs-plugins")
+                    .join("%module%"),
+                obs_dir.join("share").join("obs").join("libobs"),
+            )
         };
-        let lib = Library::new(&lib_path).with_context(|| format!("loading {}", lib_path.display()))?;
+        let lib =
+            Library::new(&lib_path).with_context(|| format!("loading {}", lib_path.display()))?;
         #[cfg(not(windows))]
         nix_platform(&lib)?;
         let api = Api::load(lib)?;
         let version = s((api.obs_get_version_string)());
-        let major: u32 = version.split('.').next().and_then(|m| m.parse().ok()).unwrap_or(0);
+        let major: u32 = version
+            .split('.')
+            .next()
+            .and_then(|m| m.parse().ok())
+            .unwrap_or(0);
         if !(30..=32).contains(&major) {
             bail!("libobs {version} isn't supported (OBS 30 to 32 are)");
         }
         let cfg = std::env::temp_dir().join("ferrous-obs-host-config");
         let _ = std::fs::create_dir_all(&cfg);
-        if !(api.obs_startup)(c("en-US").as_ptr(), c(&cfg.to_string_lossy()).as_ptr(), std::ptr::null_mut()) {
+        if !(api.obs_startup)(
+            c("en-US").as_ptr(),
+            c(&cfg.to_string_lossy()).as_ptr(),
+            std::ptr::null_mut(),
+        ) {
             bail!("obs_startup failed");
         }
         (api.obs_add_data_path)(c(&format!("{}/", libobs_data.display())).as_ptr());
-        let ai = obs_audio_info { samples_per_sec: 48_000, speakers: SPEAKERS_STEREO };
+        let ai = obs_audio_info {
+            samples_per_sec: 48_000,
+            speakers: SPEAKERS_STEREO,
+        };
         if !(api.obs_reset_audio)(&ai) {
             bail!("obs_reset_audio failed");
         }
-        let mut host = Host { api: Box::new(api), source: std::ptr::null_mut(), media, graphics: c(graphics) };
+        let mut host = Host {
+            api: Box::new(api),
+            source: std::ptr::null_mut(),
+            media,
+            graphics: c(graphics),
+        };
         // The canvas only drives libobs's render loop; sources are read back on their own.
         host.reset_video(64, 64)?;
-        host.media.api.store(&*host.api as *const Api as *mut Api, std::sync::atomic::Ordering::Release);
+        host.media.api.store(
+            &*host.api as *const Api as *mut Api,
+            std::sync::atomic::Ordering::Release,
+        );
         (host.api.obs_add_main_render_callback)(on_draw, host.media_ptr());
         let _ = &data;
         host.load_modules(&modules, &data, probe_only)?;
@@ -358,7 +437,12 @@ impl Host {
         if probe_only.is_some() {
             return Ok(host);
         }
-        let conv = audio_convert_info { samples_per_sec: 48_000, format: AUDIO_FORMAT_FLOAT_PLANAR, speakers: SPEAKERS_STEREO, allow_clipping: false };
+        let conv = audio_convert_info {
+            samples_per_sec: 48_000,
+            format: AUDIO_FORMAT_FLOAT_PLANAR,
+            speakers: SPEAKERS_STEREO,
+            allow_clipping: false,
+        };
         (host.api.obs_add_raw_audio_callback)(0, &conv, on_audio, host.media_ptr());
         reply(&Reply::Ready { version });
         Ok(host)
@@ -368,30 +452,51 @@ impl Host {
     /// (docks, menus) abort when there's no main window, so each module is
     /// first tried in a throwaway child process; ones that crash are
     /// remembered and skipped.
-    unsafe fn load_modules(&mut self, dir: &Path, data_tmpl: &Path, probe_only: Option<&Path>) -> anyhow::Result<()> {
+    unsafe fn load_modules(
+        &mut self,
+        dir: &Path,
+        data_tmpl: &Path,
+        probe_only: Option<&Path>,
+    ) -> anyhow::Result<()> {
         let ext = if cfg!(windows) { "dll" } else { "so" };
         let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
-            .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == ext)).collect())
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().is_some_and(|x| x == ext))
+                    .collect()
+            })
             .unwrap_or_default();
         files.sort();
         if let Some(only) = probe_only {
             files = vec![only.to_path_buf()];
         }
-        let cache_path = std::env::temp_dir().join("ferrous-obs-host-config").join("modules.json");
-        let mut cache: std::collections::BTreeMap<String, (u64, bool)> =
-            std::fs::read(&cache_path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let cache_path = std::env::temp_dir()
+            .join("ferrous-obs-host-config")
+            .join("modules.json");
+        let mut cache: std::collections::BTreeMap<String, (u64, bool)> = std::fs::read(&cache_path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
         let exe = std::env::current_exe().ok();
         let mut changed = false;
         for f in files {
             let key = f.to_string_lossy().into_owned();
-            let mtime = std::fs::metadata(&f).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+            let mtime = std::fs::metadata(&f)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
             if probe_only.is_none() {
                 let ok = match cache.get(&key) {
                     Some((t, ok)) if *t == mtime => *ok,
                     _ => {
                         // Plugins that attach to OBS's main window are UI plugins
                         // (docks, menus); without OBS's window they abort.
-                        let ui_plugin = std::fs::read(&f).map(|b| contains(&b, b"obs_frontend_get_main_window")).unwrap_or(false);
+                        let ui_plugin = std::fs::read(&f)
+                            .map(|b| contains(&b, b"obs_frontend_get_main_window"))
+                            .unwrap_or(false);
                         let ok = !ui_plugin && exe.as_ref().is_some_and(|exe| probe(exe, &f));
                         cache.insert(key.clone(), (mtime, ok));
                         changed = true;
@@ -399,14 +504,26 @@ impl Host {
                     }
                 };
                 if !ok {
-                    eprintln!("ferrous-obs-host: skipping {} (needs OBS's UI)", f.display());
+                    eprintln!(
+                        "ferrous-obs-host: skipping {} (needs OBS's UI)",
+                        f.display()
+                    );
                     continue;
                 }
             }
-            let name = f.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            let name = f
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
             let data = data_tmpl.to_string_lossy().replace("%module%", &name);
             let mut module: P = std::ptr::null_mut();
-            if (self.api.obs_open_module)(&mut module, c(&f.to_string_lossy()).as_ptr(), c(&data).as_ptr()) == 0 && !module.is_null() {
+            if (self.api.obs_open_module)(
+                &mut module,
+                c(&f.to_string_lossy()).as_ptr(),
+                c(&data).as_ptr(),
+            ) == 0
+                && !module.is_null()
+            {
                 (self.api.obs_init_module)(module);
             }
         }
@@ -448,7 +565,11 @@ impl Host {
         let mut i = 0;
         let mut id: *const c_char = std::ptr::null();
         loop {
-            let more = if filters { (self.api.obs_enum_filter_types)(i, &mut id) } else { (self.api.obs_enum_input_types)(i, &mut id) };
+            let more = if filters {
+                (self.api.obs_enum_filter_types)(i, &mut id)
+            } else {
+                (self.api.obs_enum_input_types)(i, &mut id)
+            };
             if !more {
                 break;
             }
@@ -459,25 +580,44 @@ impl Host {
                 continue;
             }
             let name = s((self.api.obs_source_get_display_name)(id));
-            v.push(TypeInfo { id: s(id), name: if name.is_empty() { s(id) } else { name }, video: flags & OBS_SOURCE_VIDEO != 0, audio: flags & OBS_SOURCE_AUDIO != 0 });
+            v.push(TypeInfo {
+                id: s(id),
+                name: if name.is_empty() { s(id) } else { name },
+                video: flags & OBS_SOURCE_VIDEO != 0,
+                audio: flags & OBS_SOURCE_AUDIO != 0,
+            });
         }
         v
     }
 
-    unsafe fn create(&mut self, id: &str, settings: &serde_json::Value) -> anyhow::Result<(u32, u32)> {
+    unsafe fn create(
+        &mut self,
+        id: &str,
+        settings: &serde_json::Value,
+    ) -> anyhow::Result<(u32, u32)> {
         if !self.source.is_null() {
             bail!("this host already runs a source");
         }
         let data = (self.api.obs_data_create_from_json)(c(&settings.to_string()).as_ptr());
-        let src = (self.api.obs_source_create)(c(id).as_ptr(), c("Ferrous Studio").as_ptr(), data, std::ptr::null_mut());
+        let src = (self.api.obs_source_create)(
+            c(id).as_ptr(),
+            c("Ferrous Studio").as_ptr(),
+            data,
+            std::ptr::null_mut(),
+        );
         (self.api.obs_data_release)(data);
         if src.is_null() {
             bail!("OBS couldn't create a \"{id}\" source (is its plugin installed?)");
         }
         self.source = src;
-        self.media.source.store(src, std::sync::atomic::Ordering::Release);
+        self.media
+            .source
+            .store(src, std::sync::atomic::Ordering::Release);
         let flags = (self.api.obs_get_source_output_flags)(c(id).as_ptr());
-        self.media.audio.store(flags & OBS_SOURCE_AUDIO != 0, std::sync::atomic::Ordering::Relaxed);
+        self.media.audio.store(
+            flags & OBS_SOURCE_AUDIO != 0,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         (self.api.obs_set_output_source)(0, src);
         // Async sources (media, capture) only know their size after the first frame.
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -497,7 +637,10 @@ impl Host {
         if self.source.is_null() {
             return (0, 0);
         }
-        ((self.api.obs_source_get_width)(self.source) & !1, (self.api.obs_source_get_height)(self.source) & !1)
+        (
+            (self.api.obs_source_get_width)(self.source) & !1,
+            (self.api.obs_source_get_height)(self.source) & !1,
+        )
     }
 
     unsafe fn properties(&self) -> anyhow::Result<(Vec<Property>, serde_json::Value)> {
@@ -505,7 +648,11 @@ impl Host {
             bail!("no source yet");
         }
         let props = (self.api.obs_source_properties)(self.source);
-        let list = if props.is_null() { Vec::new() } else { self.walk(props) };
+        let list = if props.is_null() {
+            Vec::new()
+        } else {
+            self.walk(props)
+        };
         if !props.is_null() {
             (self.api.obs_properties_destroy)(props);
         }
@@ -518,7 +665,8 @@ impl Host {
             if d.is_null() {
                 return serde_json::json!({});
             }
-            let v = serde_json::from_str(&s((self.api.obs_data_get_json)(d))).unwrap_or(serde_json::json!({}));
+            let v = serde_json::from_str(&s((self.api.obs_data_get_json)(d)))
+                .unwrap_or(serde_json::json!({}));
             (self.api.obs_data_release)(d);
             v
         };
@@ -538,15 +686,33 @@ impl Host {
         while !p.is_null() {
             let kind = match (a.obs_property_get_type)(p) {
                 1 => PropertyKind::Bool,
-                2 => PropertyKind::Int { min: (a.obs_property_int_min)(p) as i64, max: (a.obs_property_int_max)(p) as i64, step: (a.obs_property_int_step)(p).max(1) as i64, suffix: s((a.obs_property_int_suffix)(p)) },
-                3 => PropertyKind::Float { min: (a.obs_property_float_min)(p), max: (a.obs_property_float_max)(p), step: (a.obs_property_float_step)(p), suffix: s((a.obs_property_float_suffix)(p)) },
+                2 => PropertyKind::Int {
+                    min: (a.obs_property_int_min)(p) as i64,
+                    max: (a.obs_property_int_max)(p) as i64,
+                    step: (a.obs_property_int_step)(p).max(1) as i64,
+                    suffix: s((a.obs_property_int_suffix)(p)),
+                },
+                3 => PropertyKind::Float {
+                    min: (a.obs_property_float_min)(p),
+                    max: (a.obs_property_float_max)(p),
+                    step: (a.obs_property_float_step)(p),
+                    suffix: s((a.obs_property_float_suffix)(p)),
+                },
                 4 => {
                     let t = (a.obs_property_text_type)(p);
-                    PropertyKind::Text { password: t == 1, multiline: t == 2, info: t == 3 }
+                    PropertyKind::Text {
+                        password: t == 1,
+                        multiline: t == 2,
+                        info: t == 3,
+                    }
                 }
                 5 => {
                     let t = (a.obs_property_path_type)(p);
-                    PropertyKind::Path { filter: s((a.obs_property_path_filter)(p)), save: t == 1, directory: t == 2 }
+                    PropertyKind::Path {
+                        filter: s((a.obs_property_path_filter)(p)),
+                        save: t == 1,
+                        directory: t == 2,
+                    }
                 }
                 6 => {
                     let fmt = (a.obs_property_list_format)(p);
@@ -569,11 +735,23 @@ impl Host {
                 9 => PropertyKind::Font,
                 12 => {
                     let content = (a.obs_property_group_content)(p);
-                    PropertyKind::Group { properties: if content.is_null() { Vec::new() } else { self.walk(content) } }
+                    PropertyKind::Group {
+                        properties: if content.is_null() {
+                            Vec::new()
+                        } else {
+                            self.walk(content)
+                        },
+                    }
                 }
                 t => PropertyKind::Other { obs_type: t },
             };
-            out.push(Property { name: s((a.obs_property_name)(p)), description: s((a.obs_property_description)(p)), visible: (a.obs_property_visible)(p), enabled: (a.obs_property_enabled)(p), kind });
+            out.push(Property {
+                name: s((a.obs_property_name)(p)),
+                description: s((a.obs_property_description)(p)),
+                visible: (a.obs_property_visible)(p),
+                enabled: (a.obs_property_enabled)(p),
+                kind,
+            });
             if !(a.obs_property_next)(&mut p) {
                 break;
             }
@@ -605,12 +783,18 @@ impl Host {
             }
         }
         (self.api.obs_properties_destroy)(props);
-        if found { Ok(()) } else { Err(anyhow!("no button {name}")) }
+        if found {
+            Ok(())
+        } else {
+            Err(anyhow!("no button {name}"))
+        }
     }
 
     unsafe fn shutdown(self) {
         (self.api.obs_remove_main_render_callback)(on_draw, self.media_ptr());
-        self.media.source.store(std::ptr::null_mut(), std::sync::atomic::Ordering::Release);
+        self.media
+            .source
+            .store(std::ptr::null_mut(), std::sync::atomic::Ordering::Release);
         {
             (self.api.obs_enter_graphics)();
             let mut g = self.media.gfx.lock().unwrap();
@@ -657,7 +841,14 @@ fn probe(exe: &Path, module: &Path) -> bool {
     if let Some(d) = std::env::args().skip_while(|a| a != "--obs-dir").nth(1) {
         cmd.arg("--obs-dir").arg(d);
     }
-    let Ok(mut child) = cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn() else { return false };
+    let Ok(mut child) = cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut out = child.stdout.take();
     let reader = std::thread::spawn(move || {
@@ -681,7 +872,9 @@ fn probe(exe: &Path, module: &Path) -> bool {
 }
 
 fn writer(port: u16, rx: Receiver<(MediaHeader, Vec<u8>)>) {
-    let Ok(mut sock) = TcpStream::connect(("127.0.0.1", port)) else { return };
+    let Ok(mut sock) = TcpStream::connect(("127.0.0.1", port)) else {
+        return;
+    };
     let _ = sock.set_nodelay(true);
     while let Ok((h, buf)) = rx.recv() {
         if sock.write_all(&h.to_bytes()).is_err() || sock.write_all(&buf).is_err() {
@@ -692,8 +885,19 @@ fn writer(port: u16, rx: Receiver<(MediaHeader, Vec<u8>)>) {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let arg = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
-    let obs_dir = PathBuf::from(arg("--obs-dir").unwrap_or_else(|| if cfg!(windows) { "C:\\Program Files\\obs-studio".into() } else { "/usr".into() }));
+    let arg = |k: &str| {
+        args.iter()
+            .position(|a| a == k)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
+    let obs_dir = PathBuf::from(arg("--obs-dir").unwrap_or_else(|| {
+        if cfg!(windows) {
+            "C:\\Program Files\\obs-studio".into()
+        } else {
+            "/usr".into()
+        }
+    }));
     let port: Option<u16> = arg("--media-port").and_then(|p| p.parse().ok());
 
     let probe_module = arg("--probe-module").map(PathBuf::from);
@@ -706,7 +910,12 @@ fn main() {
         audio: Default::default(),
         api: Default::default(),
         source: Default::default(),
-        gfx: std::sync::Mutex::new(Gfx { texrender: std::ptr::null_mut(), stage: std::ptr::null_mut(), stage_size: (0, 0), staged: false }),
+        gfx: std::sync::Mutex::new(Gfx {
+            texrender: std::ptr::null_mut(),
+            stage: std::ptr::null_mut(),
+            stage_size: (0, 0),
+            staged: false,
+        }),
     });
     if let Some(m) = &probe_module {
         // Loading succeeded if we get here; skip libobs teardown (some UI
@@ -724,7 +933,9 @@ fn main() {
     let mut host = match unsafe { Host::start(&obs_dir, media, None) } {
         Ok(h) => h,
         Err(e) => {
-            reply(&Reply::Error { message: format!("{e:#}") });
+            reply(&Reply::Error {
+                message: format!("{e:#}"),
+            });
             std::process::exit(1);
         }
     };
@@ -748,20 +959,32 @@ fn main() {
         let cmd: Command_ = match serde_json::from_str(&line) {
             Ok(c) => c,
             Err(e) => {
-                reply(&Reply::Error { message: format!("bad command: {e}") });
+                reply(&Reply::Error {
+                    message: format!("bad command: {e}"),
+                });
                 continue;
             }
         };
         let r = unsafe {
             match cmd {
-                Command_::List => Reply::Types { inputs: host.types(false), filters: host.types(true) },
+                Command_::List => Reply::Types {
+                    inputs: host.types(false),
+                    filters: host.types(true),
+                },
                 Command_::Create { id, settings } => match host.create(&id, &settings) {
                     Ok((width, height)) => Reply::Created { width, height },
-                    Err(e) => Reply::Error { message: format!("{e:#}") },
+                    Err(e) => Reply::Error {
+                        message: format!("{e:#}"),
+                    },
                 },
                 Command_::Properties => match host.properties() {
-                    Ok((properties, settings)) => Reply::Properties { properties, settings },
-                    Err(e) => Reply::Error { message: format!("{e:#}") },
+                    Ok((properties, settings)) => Reply::Properties {
+                        properties,
+                        settings,
+                    },
+                    Err(e) => Reply::Error {
+                        message: format!("{e:#}"),
+                    },
                 },
                 Command_::Update { settings } => {
                     host.update(&settings);
@@ -769,7 +992,9 @@ fn main() {
                 }
                 Command_::Click { property } => match host.click(&property) {
                     Ok(()) => Reply::Ok,
-                    Err(e) => Reply::Error { message: format!("{e:#}") },
+                    Err(e) => Reply::Error {
+                        message: format!("{e:#}"),
+                    },
                 },
                 Command_::Quit => break,
             }

@@ -53,7 +53,10 @@ pub fn parse_twitch(json: &str) -> anyhow::Result<Vec<Ingest>> {
         .into_iter()
         .map(|i| Ingest {
             name: i.name,
-            server: i.url_template.replace("/{stream_key}", "").replace("{stream_key}", ""),
+            server: i
+                .url_template
+                .replace("/{stream_key}", "")
+                .replace("{stream_key}", ""),
             priority: i.priority,
             backup: false,
         })
@@ -61,16 +64,33 @@ pub fn parse_twitch(json: &str) -> anyhow::Result<Vec<Ingest>> {
 }
 
 pub fn fetch_twitch() -> anyhow::Result<Vec<Ingest>> {
-    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(10))).build().into();
-    let text = agent.get(TWITCH_INGESTS_URL).call()?.body_mut().read_to_string()?;
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(10)))
+        .build()
+        .into();
+    let text = agent
+        .get(TWITCH_INGESTS_URL)
+        .call()?
+        .body_mut()
+        .read_to_string()?;
     parse_twitch(&text)
 }
 
 /// YouTube's primary and backup RTMP ingest (the backup is for redundancy).
 pub fn youtube() -> Vec<Ingest> {
     vec![
-        Ingest { name: "YouTube primary".into(), server: "rtmp://a.rtmp.youtube.com/live2".into(), priority: 0, backup: false },
-        Ingest { name: "YouTube backup (redundancy only)".into(), server: "rtmp://b.rtmp.youtube.com/live2?backup=1".into(), priority: 1, backup: true },
+        Ingest {
+            name: "YouTube primary".into(),
+            server: "rtmp://a.rtmp.youtube.com/live2".into(),
+            priority: 0,
+            backup: false,
+        },
+        Ingest {
+            name: "YouTube backup (redundancy only)".into(),
+            server: "rtmp://b.rtmp.youtube.com/live2?backup=1".into(),
+            priority: 1,
+            backup: true,
+        },
     ]
 }
 
@@ -94,7 +114,11 @@ pub fn host_port(url: &str) -> Option<(String, u16)> {
 /// Median TCP connect time and jitter over `samples` attempts.
 pub fn measure_rtt(url: &str, samples: usize) -> Result<(f32, f32), String> {
     let (host, port) = host_port(url).ok_or("bad server URL")?;
-    let addr = (host.as_str(), port).to_socket_addrs().map_err(|e| e.to_string())?.next().ok_or("can't resolve")?;
+    let addr = (host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|e| e.to_string())?
+        .next()
+        .ok_or("can't resolve")?;
     let mut times = Vec::new();
     for _ in 0..samples {
         let t = Instant::now();
@@ -141,7 +165,10 @@ pub fn rank(ingests: Vec<Ingest>, samples: usize) -> Vec<IngestResult> {
 
 pub fn score(r: &IngestResult) -> f32 {
     match (r.rtt_ms, r.ingest.backup) {
-        (Some(rtt), false) => rtt + r.jitter_ms.unwrap_or(0.0) * 0.5 - r.bandwidth_kbps.map(|b| b as f32 / 1000.0).unwrap_or(0.0),
+        (Some(rtt), false) => {
+            rtt + r.jitter_ms.unwrap_or(0.0) * 0.5
+                - r.bandwidth_kbps.map(|b| b as f32 / 1000.0).unwrap_or(0.0)
+        }
         (Some(rtt), true) => 10_000.0 + rtt,
         (None, _) => f32::INFINITY,
     }
@@ -153,24 +180,70 @@ pub fn sort(results: &mut [IngestResult]) {
 
 /// The server to use: the best-scoring reachable non-backup ingest.
 pub fn fastest(results: &[IngestResult]) -> Option<&IngestResult> {
-    results.iter().find(|r| r.rtt_ms.is_some() && !r.ingest.backup)
+    results
+        .iter()
+        .find(|r| r.rtt_ms.is_some() && !r.ingest.backup)
 }
 
 /// Twitch bandwidth test: streams a test pattern to the ingest with
 /// `?bandwidthtest=true` (Twitch accepts it without going live) and
 /// returns the kbps the connection sustained.
-pub fn twitch_bandwidth_test(ffmpeg_path: &Path, server: &str, key: &str, target_kbps: u32, secs: u32) -> anyhow::Result<u32> {
-    let url = format!("{}/{}?bandwidthtest=true", server.trim_end_matches('/'), key.trim());
+pub fn twitch_bandwidth_test(
+    ffmpeg_path: &Path,
+    server: &str,
+    key: &str,
+    target_kbps: u32,
+    secs: u32,
+) -> anyhow::Result<u32> {
+    let url = format!(
+        "{}/{}?bandwidthtest=true",
+        server.trim_end_matches('/'),
+        key.trim()
+    );
     stream_test(ffmpeg_path, &url, target_kbps, secs)
 }
 
 /// Pushes a CBR test stream for `secs` and reports the average kbps achieved.
-pub fn stream_test(ffmpeg_path: &Path, url: &str, target_kbps: u32, secs: u32) -> anyhow::Result<u32> {
+pub fn stream_test(
+    ffmpeg_path: &Path,
+    url: &str,
+    target_kbps: u32,
+    secs: u32,
+) -> anyhow::Result<u32> {
     let br = format!("{target_kbps}k");
     let out = ferrous_encode::ffmpeg::command(ffmpeg_path)
-        .args(["-hide_banner", "-nostdin", "-stats", "-re", "-f", "lavfi", "-i", "testsrc2=s=1280x720:r=30"])
-        .args(["-t", &secs.to_string(), "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency"])
-        .args(["-b:v", &br, "-minrate", &br, "-maxrate", &br, "-bufsize", &br, "-x264-params", "nal-hrd=cbr:filler=1"])
+        .args([
+            "-hide_banner",
+            "-nostdin",
+            "-stats",
+            "-re",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=1280x720:r=30",
+        ])
+        .args([
+            "-t",
+            &secs.to_string(),
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-tune",
+            "zerolatency",
+        ])
+        .args([
+            "-b:v",
+            &br,
+            "-minrate",
+            &br,
+            "-maxrate",
+            &br,
+            "-bufsize",
+            &br,
+            "-x264-params",
+            "nal-hrd=cbr:filler=1",
+        ])
         .args(["-pix_fmt", "yuv420p", "-g", "60", "-f", "flv", url])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -198,8 +271,14 @@ mod tests {
         let l = parse_twitch(json).unwrap();
         assert_eq!(l.len(), 2);
         assert_eq!(l[0].server, "rtmp://iad05.contribute.live-video.net/app");
-        assert_eq!(host_port(&l[0].server), Some(("iad05.contribute.live-video.net".into(), 1935)));
-        assert_eq!(host_port("rtmps://a.rtmps.youtube.com:443/live2"), Some(("a.rtmps.youtube.com".into(), 443)));
+        assert_eq!(
+            host_port(&l[0].server),
+            Some(("iad05.contribute.live-video.net".into(), 1935))
+        );
+        assert_eq!(
+            host_port("rtmps://a.rtmps.youtube.com:443/live2"),
+            Some(("a.rtmps.youtube.com".into(), 443))
+        );
     }
 
     #[test]
@@ -207,32 +286,82 @@ mod tests {
         // Two local "ingests": one answers immediately, one is closed.
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
-        std::thread::spawn(move || for s in l.incoming() { drop(s) });
-        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                drop(s)
+            }
+        });
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
         let ingests = vec![
-            Ingest { name: "down".into(), server: format!("rtmp://127.0.0.1:{closed}/app"), priority: 0, backup: false },
-            Ingest { name: "backup".into(), server: format!("rtmp://127.0.0.1:{port}/app"), priority: 1, backup: true },
-            Ingest { name: "up".into(), server: format!("rtmp://127.0.0.1:{port}/app"), priority: 2, backup: false },
+            Ingest {
+                name: "down".into(),
+                server: format!("rtmp://127.0.0.1:{closed}/app"),
+                priority: 0,
+                backup: false,
+            },
+            Ingest {
+                name: "backup".into(),
+                server: format!("rtmp://127.0.0.1:{port}/app"),
+                priority: 1,
+                backup: true,
+            },
+            Ingest {
+                name: "up".into(),
+                server: format!("rtmp://127.0.0.1:{port}/app"),
+                priority: 2,
+                backup: false,
+            },
         ];
         let r = rank(ingests, 3);
         assert_eq!(r[0].ingest.name, "up");
         assert!(r[0].rtt_ms.unwrap() < 50.0);
         assert_eq!(fastest(&r).unwrap().ingest.name, "up");
-        assert!(r.iter().find(|x| x.ingest.name == "down").unwrap().error.is_some());
+        assert!(r
+            .iter()
+            .find(|x| x.ingest.name == "down")
+            .unwrap()
+            .error
+            .is_some());
     }
 
     /// Bandwidth test against a local FFmpeg RTMP listener.
     #[test]
     fn stream_test_measures_throughput() {
-        if std::process::Command::new("ffmpeg").arg("-version").output().is_err() {
+        if std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .is_err()
+        {
             return;
         }
         let mut server = std::process::Command::new("ffmpeg")
-            .args(["-v", "error", "-listen", "1", "-timeout", "15", "-i", "rtmp://127.0.0.1:19366/app/key", "-f", "null", "-"])
+            .args([
+                "-v",
+                "error",
+                "-listen",
+                "1",
+                "-timeout",
+                "15",
+                "-i",
+                "rtmp://127.0.0.1:19366/app/key",
+                "-f",
+                "null",
+                "-",
+            ])
             .spawn()
             .unwrap();
         std::thread::sleep(Duration::from_millis(700));
-        let kbps = stream_test(Path::new("ffmpeg"), "rtmp://127.0.0.1:19366/app/key", 3000, 3).unwrap();
+        let kbps = stream_test(
+            Path::new("ffmpeg"),
+            "rtmp://127.0.0.1:19366/app/key",
+            3000,
+            3,
+        )
+        .unwrap();
         let _ = server.wait();
         println!("stream test: {kbps} kbps");
         assert!(kbps >= 2500, "{kbps}");

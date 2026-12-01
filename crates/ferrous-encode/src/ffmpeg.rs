@@ -14,7 +14,9 @@ pub fn locate(configured: &str) -> PathBuf {
     // A configured path that no longer exists (a moved or deleted install) falls back to the bundled
     // FFmpeg instead of failing every encode and every hardware Link with "file not found".
     let configured = configured.trim().trim_matches('"');
-    if !configured.is_empty() && (Path::new(configured).is_file() || !Path::new(configured).is_absolute()) {
+    if !configured.is_empty()
+        && (Path::new(configured).is_file() || !Path::new(configured).is_absolute())
+    {
         return PathBuf::from(configured);
     }
     if let Ok(exe) = std::env::current_exe() {
@@ -44,7 +46,10 @@ pub fn command(ffmpeg: &Path) -> Command {
 
 /// `ffmpeg -version` first line, or an error if FFmpeg can't be run.
 pub fn version(ffmpeg: &Path) -> anyhow::Result<String> {
-    let out = command(ffmpeg).arg("-hide_banner").arg("-version").output()?;
+    let out = command(ffmpeg)
+        .arg("-hide_banner")
+        .arg("-version")
+        .output()?;
     let text = String::from_utf8_lossy(&out.stdout);
     Ok(text.lines().next().unwrap_or("ffmpeg").to_string())
 }

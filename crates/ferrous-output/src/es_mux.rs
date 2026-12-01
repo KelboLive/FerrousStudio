@@ -49,7 +49,15 @@ pub struct EsMux {
 
 impl EsMux {
     pub fn new(kind: EsKind, fps: u32, size: (u32, u32)) -> Self {
-        Self { kind, fps: fps.max(1), size, frame: 0, cc_video: 0, cc_pat: 0, cc_pmt: 0 }
+        Self {
+            kind,
+            fps: fps.max(1),
+            size,
+            frame: 0,
+            cc_video: 0,
+            cc_pat: 0,
+            cc_pmt: 0,
+        }
     }
 
     /// Appends the next frame (in decode order) to `out`. `pts`/`dts` count frames from the first;
@@ -162,11 +170,28 @@ impl EsMux {
 
     fn tables(&mut self, out: &mut Vec<u8>) {
         // PAT: program 1 -> PMT.
-        let mut pat = vec![0x00, 0xB0, 0, 0x00, 0x01, 0xC1, 0x00, 0x00, 0x00, 0x01, 0xE0 | (PID_PMT >> 8) as u8, PID_PMT as u8];
+        let mut pat = vec![
+            0x00,
+            0xB0,
+            0,
+            0x00,
+            0x01,
+            0xC1,
+            0x00,
+            0x00,
+            0x00,
+            0x01,
+            0xE0 | (PID_PMT >> 8) as u8,
+            PID_PMT as u8,
+        ];
         finish_section(&mut pat);
         section_packet(0, &mut self.cc_pat, &pat, out);
         // PMT: one video stream, which also carries the PCR.
-        let stream_type = if self.kind == EsKind::Hevc { 0x24 } else { 0x1B };
+        let stream_type = if self.kind == EsKind::Hevc {
+            0x24
+        } else {
+            0x1B
+        };
         let mut pmt = vec![
             0x02,
             0xB0,
@@ -204,7 +229,14 @@ fn pts_bytes(prefix: u8, pts: u64) -> [u8; 5] {
 
 fn pcr_bytes(base: u64) -> [u8; 6] {
     let b = base & 0x1_FFFF_FFFF;
-    [(b >> 25) as u8, (b >> 17) as u8, (b >> 9) as u8, (b >> 1) as u8, ((b as u8 & 1) << 7) | 0x7E, 0]
+    [
+        (b >> 25) as u8,
+        (b >> 17) as u8,
+        (b >> 9) as u8,
+        (b >> 1) as u8,
+        ((b as u8 & 1) << 7) | 0x7E,
+        0,
+    ]
 }
 
 /// Fills in the section length and appends the CRC.
@@ -233,7 +265,11 @@ fn crc32_mpeg2(data: &[u8]) -> u32 {
     for &b in data {
         crc ^= u32::from(b) << 24;
         for _ in 0..8 {
-            crc = if crc & 0x8000_0000 != 0 { (crc << 1) ^ 0x04C1_1DB7 } else { crc << 1 };
+            crc = if crc & 0x8000_0000 != 0 {
+                (crc << 1) ^ 0x04C1_1DB7
+            } else {
+                crc << 1
+            };
         }
     }
     crc
@@ -271,7 +307,27 @@ mod tests {
         let tee = "[f=h264]v.h264|[f=mpegts]ref.ts";
         let ok = Command::new("ffmpeg")
             .current_dir(&dir)
-            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=2", "-c:v", "libx264", "-bf", "2", "-x264-params", "aud=1", "-map", "0", "-f", "tee", tee])
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=320x180:r=30:d=2",
+                "-c:v",
+                "libx264",
+                "-bf",
+                "2",
+                "-x264-params",
+                "aud=1",
+                "-map",
+                "0",
+                "-f",
+                "tee",
+                tee,
+            ])
             .stderr(Stdio::null())
             .status()
             .is_ok_and(|s| s.success());
@@ -280,12 +336,27 @@ mod tests {
             return;
         }
         // The encoder's timestamps, per packet in decode order.
-        let probe = Command::new("ffprobe").args(["-v", "error", "-show_entries", "packet=pts_time,dts_time,flags", "-of", "csv=p=0"]).arg(&mkv).output().unwrap();
+        let probe = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "packet=pts_time,dts_time,flags",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(&mkv)
+            .output()
+            .unwrap();
         let times: Vec<(f64, f64, bool)> = String::from_utf8_lossy(&probe.stdout)
             .lines()
             .filter_map(|l| {
                 let f: Vec<&str> = l.split(',').collect();
-                Some((f.first()?.parse().ok()?, f.get(1)?.parse().ok()?, f.get(2)?.contains('K')))
+                Some((
+                    f.first()?.parse().ok()?,
+                    f.get(1)?.parse().ok()?,
+                    f.get(2)?.contains('K'),
+                ))
             })
             .collect();
         let data = std::fs::read(&es).unwrap();
@@ -308,14 +379,47 @@ mod tests {
         let ts = dir.join("v.ts");
         std::fs::write(&ts, &out).unwrap();
         let mux = dir.join("out.mkv");
-        let st = Command::new("ffmpeg").args(["-hide_banner", "-loglevel", "error", "-y", "-f", "mpegts", "-i"]).arg(&ts).args(["-c", "copy"]).arg(&mux).status().unwrap();
+        let st = Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "mpegts",
+                "-i",
+            ])
+            .arg(&ts)
+            .args(["-c", "copy"])
+            .arg(&mux)
+            .status()
+            .unwrap();
         assert!(st.success());
         // Decoding gives every frame once, at 1/30 s steps from 0.
-        let frames = Command::new("ffprobe").args(["-v", "error", "-show_entries", "frame=pts_time", "-of", "csv=p=0"]).arg(&mux).output().unwrap();
-        let t: Vec<f64> = String::from_utf8_lossy(&frames.stdout).lines().filter_map(|l| l.split(',').next()?.trim().parse().ok()).collect();
+        let frames = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "frame=pts_time",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(&mux)
+            .output()
+            .unwrap();
+        let t: Vec<f64> = String::from_utf8_lossy(&frames.stdout)
+            .lines()
+            .filter_map(|l| l.split(',').next()?.trim().parse().ok())
+            .collect();
         assert_eq!(t.len(), 60, "decoded frames");
         for (i, w) in t.windows(2).enumerate() {
-            assert!((w[1] - w[0] - 1.0 / 30.0).abs() < 0.002, "frame {i}: {} -> {}", w[0], w[1]);
+            assert!(
+                (w[1] - w[0] - 1.0 / 30.0).abs() < 0.002,
+                "frame {i}: {} -> {}",
+                w[0],
+                w[1]
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -327,10 +431,30 @@ mod tests {
         use std::process::{Command, Stdio};
         let dir = std::env::temp_dir().join(format!("esmux-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
-        for (kind, enc, params, aud) in [(EsKind::H264, "libx264", "-x264-params", "aud=1"), (EsKind::Hevc, "libx265", "-x265-params", "aud=1:log-level=0")] {
+        for (kind, enc, params, aud) in [
+            (EsKind::H264, "libx264", "-x264-params", "aud=1"),
+            (EsKind::Hevc, "libx265", "-x265-params", "aud=1:log-level=0"),
+        ] {
             let es = dir.join("v.es");
             let ok = Command::new("ffmpeg")
-                .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=2", "-c:v", enc, "-bf", "0", params, aud, "-f", if kind == EsKind::H264 { "h264" } else { "hevc" }])
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=s=320x180:r=30:d=2",
+                    "-c:v",
+                    enc,
+                    "-bf",
+                    "0",
+                    params,
+                    aud,
+                    "-f",
+                    if kind == EsKind::H264 { "h264" } else { "hevc" },
+                ])
                 .arg(&es)
                 .stderr(Stdio::null())
                 .status()
@@ -344,7 +468,11 @@ mod tests {
             let mut starts = Vec::new();
             for i in 0..data.len().saturating_sub(4) {
                 if data[i..i + 3] == [0, 0, 1] {
-                    let t = if kind == EsKind::H264 { data[i + 3] & 0x1F } else { (data[i + 3] >> 1) & 0x3F };
+                    let t = if kind == EsKind::H264 {
+                        data[i + 3] & 0x1F
+                    } else {
+                        (data[i + 3] >> 1) & 0x3F
+                    };
                     if t == aud_type {
                         starts.push(if i > 0 && data[i - 1] == 0 { i - 1 } else { i });
                     }
@@ -359,15 +487,40 @@ mod tests {
             let ts = dir.join("v.ts");
             std::fs::write(&ts, &out).unwrap();
             let mkv = dir.join("v.mkv");
-            let st = Command::new("ffmpeg").args(["-hide_banner", "-loglevel", "error", "-y", "-f", "mpegts", "-i"]).arg(&ts).args(["-c", "copy"]).arg(&mkv).status().unwrap();
+            let st = Command::new("ffmpeg")
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-f",
+                    "mpegts",
+                    "-i",
+                ])
+                .arg(&ts)
+                .args(["-c", "copy"])
+                .arg(&mkv)
+                .status()
+                .unwrap();
             assert!(st.success(), "{kind:?}: ffmpeg couldn't read the stream");
             let probe = Command::new("ffprobe")
-                .args(["-v", "error", "-count_packets", "-show_entries", "stream=nb_read_packets:format=duration", "-of", "csv=p=0"])
+                .args([
+                    "-v",
+                    "error",
+                    "-count_packets",
+                    "-show_entries",
+                    "stream=nb_read_packets:format=duration",
+                    "-of",
+                    "csv=p=0",
+                ])
                 .arg(&mkv)
                 .output()
                 .unwrap();
             let text = String::from_utf8_lossy(&probe.stdout);
-            assert!(text.contains("60"), "{kind:?}: expected 60 frames, got {text}");
+            assert!(
+                text.contains("60"),
+                "{kind:?}: expected 60 frames, got {text}"
+            );
             let dur: f64 = text.lines().last().unwrap().trim().parse().unwrap();
             assert!((dur - 2.0).abs() < 0.05, "{kind:?}: duration {dur}");
         }

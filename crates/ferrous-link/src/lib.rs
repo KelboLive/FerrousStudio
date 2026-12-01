@@ -13,17 +13,17 @@
 
 pub mod codec;
 pub mod discovery;
-pub mod protocol;
+#[cfg(windows)]
+pub mod gpu_ring;
+#[cfg(windows)]
+mod mfdec;
+pub(crate) mod native;
 mod pake;
+pub mod protocol;
 pub mod receiver;
 pub mod sender;
 pub mod ts;
 pub mod tsdemux;
-pub(crate) mod native;
-#[cfg(windows)]
-mod mfdec;
-#[cfg(windows)]
-pub mod gpu_ring;
 
 pub use discovery::{discovered, Announcement};
 pub use receiver::{LinkReceiver, ReceiverStats};

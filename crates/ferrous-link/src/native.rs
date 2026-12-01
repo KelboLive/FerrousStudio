@@ -15,9 +15,9 @@ use crossbeam_channel::{bounded, Sender};
 use ferrous_core::VideoFrame;
 use parking_lot::Mutex;
 
+use crate::receiver::Timeline;
 use crate::receiver::{PlayOut, ReceiverStats};
 use crate::tsdemux::{AccessUnit, Demuxer};
-use crate::receiver::Timeline;
 
 /// A decoded picture: NV12 in memory, or already a shared GPU texture (see [`crate::gpu_ring`]).
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -30,7 +30,12 @@ pub enum Decoded {
 pub trait PictureDecoder {
     /// Decodes `au`; each finished picture is passed to `emit`: NV12 as `w * h * 3 / 2` bytes taken from
     /// `take`, or a GPU frame when the pictures are being kept on the GPU.
-    fn decode(&mut self, au: &AccessUnit, take: &mut dyn FnMut(usize) -> Vec<u8>, emit: &mut dyn FnMut(Decoded)) -> anyhow::Result<()>;
+    fn decode(
+        &mut self,
+        au: &AccessUnit,
+        take: &mut dyn FnMut(usize) -> Vec<u8>,
+        emit: &mut dyn FnMut(Decoded),
+    ) -> anyhow::Result<()>;
 }
 
 pub struct NativeDecoder {
@@ -42,27 +47,50 @@ pub struct NativeDecoder {
 }
 
 impl NativeDecoder {
-    pub fn start(w: u32, h: u32, fps: u32, timeline: Arc<Mutex<Timeline>>, stats: Arc<ReceiverStats>) -> anyhow::Result<Self> {
+    pub fn start(
+        w: u32,
+        h: u32,
+        fps: u32,
+        timeline: Arc<Mutex<Timeline>>,
+        stats: Arc<ReceiverStats>,
+    ) -> anyhow::Result<Self> {
         let (w, h) = ((w & !1).max(2), (h & !1).max(2));
-        anyhow::ensure!(crate::codec::frame_bytes(w, h).is_some(), "unusable picture size {w}x{h}");
-        anyhow::ensure!(cfg!(windows), "in-process decoding is only available on Windows");
+        anyhow::ensure!(
+            crate::codec::frame_bytes(w, h).is_some(),
+            "unusable picture size {w}x{h}"
+        );
+        anyhow::ensure!(
+            cfg!(windows),
+            "in-process decoding is only available on Windows"
+        );
         let (tx, rx) = bounded::<Vec<u8>>(256);
         let failed = Arc::new(AtomicBool::new(false));
         let why = Arc::new(Mutex::new(String::new()));
         let (f2, why2) = (failed.clone(), why.clone());
-        let thread = thread::Builder::new().name("link-native-dec".into()).spawn(move || {
-            let result = run(rx, w, h, fps, &timeline, &stats, &mut |codec| make_decoder(codec, w, h));
-            if let Err(e) = result {
-                *why2.lock() = format!("{e:#}");
-                f2.store(true, Ordering::Relaxed);
-            }
-        })?;
-        Ok(Self { tx: Some(tx), thread: Some(thread), failed, why })
+        let thread = thread::Builder::new()
+            .name("link-native-dec".into())
+            .spawn(move || {
+                let result = run(rx, w, h, fps, &timeline, &stats, &mut |codec| {
+                    make_decoder(codec, w, h)
+                });
+                if let Err(e) = result {
+                    *why2.lock() = format!("{e:#}");
+                    f2.store(true, Ordering::Relaxed);
+                }
+            })?;
+        Ok(Self {
+            tx: Some(tx),
+            thread: Some(thread),
+            failed,
+            why,
+        })
     }
 
     /// Hands on bytes of the transport stream; false once the decoder has stopped.
     pub fn write(&self, bytes: &[u8]) -> bool {
-        self.tx.as_ref().is_some_and(|tx| tx.send(bytes.to_vec()).is_ok())
+        self.tx
+            .as_ref()
+            .is_some_and(|tx| tx.send(bytes.to_vec()).is_ok())
     }
 }
 
@@ -76,12 +104,20 @@ impl Drop for NativeDecoder {
 }
 
 #[cfg(windows)]
-fn make_decoder(codec: crate::tsdemux::VideoCodec, w: u32, h: u32) -> anyhow::Result<Box<dyn PictureDecoder>> {
+fn make_decoder(
+    codec: crate::tsdemux::VideoCodec,
+    w: u32,
+    h: u32,
+) -> anyhow::Result<Box<dyn PictureDecoder>> {
     Ok(Box::new(crate::mfdec::MfDecoder::new(codec, w, h)?))
 }
 
 #[cfg(not(windows))]
-fn make_decoder(_: crate::tsdemux::VideoCodec, _: u32, _: u32) -> anyhow::Result<Box<dyn PictureDecoder>> {
+fn make_decoder(
+    _: crate::tsdemux::VideoCodec,
+    _: u32,
+    _: u32,
+) -> anyhow::Result<Box<dyn PictureDecoder>> {
     anyhow::bail!("in-process decoding is only available on Windows")
 }
 
@@ -149,7 +185,12 @@ mod tests {
         seen: Arc<Mutex<Vec<usize>>>,
     }
     impl PictureDecoder for Fake {
-        fn decode(&mut self, au: &AccessUnit, take: &mut dyn FnMut(usize) -> Vec<u8>, emit: &mut dyn FnMut(Decoded)) -> anyhow::Result<()> {
+        fn decode(
+            &mut self,
+            au: &AccessUnit,
+            take: &mut dyn FnMut(usize) -> Vec<u8>,
+            emit: &mut dyn FnMut(Decoded),
+        ) -> anyhow::Result<()> {
             self.seen.lock().push(au.data.len());
             self.n = self.n.wrapping_add(1);
             let mut v = take(16 * 16 * 3 / 2);
@@ -166,7 +207,28 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let ts = dir.join("a.ts");
         let Ok(st) = Command::new("ffmpeg")
-            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=30", "-t", "1", "-c:v", "libx264", "-bf", "0", "-g", "30", "-f", "mpegts", "-flush_packets", "1"])
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x240:rate=30",
+                "-t",
+                "1",
+                "-c:v",
+                "libx264",
+                "-bf",
+                "0",
+                "-g",
+                "30",
+                "-f",
+                "mpegts",
+                "-flush_packets",
+                "1",
+            ])
             .arg(&ts)
             .status()
         else {
@@ -186,11 +248,17 @@ mod tests {
         let s2 = seen.clone();
         run(rx, 16, 16, 30, &timeline, &stats, &mut |c| {
             assert_eq!(c, VideoCodec::H264);
-            Ok(Box::new(Fake { n: 0, seen: s2.clone() }))
+            Ok(Box::new(Fake {
+                n: 0,
+                seen: s2.clone(),
+            }))
         })
         .unwrap();
         assert!(seen.lock().len() >= 29, "{} pictures", seen.lock().len());
-        assert_eq!(stats.frames.load(Ordering::Relaxed) as usize, seen.lock().len());
+        assert_eq!(
+            stats.frames.load(Ordering::Relaxed) as usize,
+            seen.lock().len()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -198,7 +266,12 @@ mod tests {
     fn a_decoder_error_stops_the_loop_with_the_reason() {
         struct Broken;
         impl PictureDecoder for Broken {
-            fn decode(&mut self, _: &AccessUnit, _: &mut dyn FnMut(usize) -> Vec<u8>, _: &mut dyn FnMut(Decoded)) -> anyhow::Result<()> {
+            fn decode(
+                &mut self,
+                _: &AccessUnit,
+                _: &mut dyn FnMut(usize) -> Vec<u8>,
+                _: &mut dyn FnMut(Decoded),
+            ) -> anyhow::Result<()> {
                 anyhow::bail!("driver said no")
             }
         }
@@ -206,7 +279,24 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let ts = dir.join("a.ts");
         let Ok(st) = Command::new("ffmpeg")
-            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=30", "-t", "1", "-c:v", "libx264", "-bf", "0", "-f", "mpegts"])
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x240:rate=30",
+                "-t",
+                "1",
+                "-c:v",
+                "libx264",
+                "-bf",
+                "0",
+                "-f",
+                "mpegts",
+            ])
             .arg(&ts)
             .status()
         else {
@@ -220,7 +310,10 @@ mod tests {
         drop(tx);
         let timeline = Arc::new(Mutex::new(Timeline::new()));
         let stats = Arc::new(ReceiverStats::default());
-        let err = run(rx, 16, 16, 30, &timeline, &stats, &mut |_| Ok(Box::new(Broken))).unwrap_err();
+        let err = run(rx, 16, 16, 30, &timeline, &stats, &mut |_| {
+            Ok(Box::new(Broken))
+        })
+        .unwrap_err();
         assert!(format!("{err:#}").contains("driver said no"));
         let _ = std::fs::remove_dir_all(&dir);
     }

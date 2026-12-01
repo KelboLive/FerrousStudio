@@ -48,15 +48,31 @@ fn pump(s: &LinkSender, r: &LinkReceiver, f: &VideoFrame, secs: u64) -> Option<V
 
 #[test]
 fn jpeg_link_with_pin_audio_and_stats() {
-    let s = LinkSender::start(cfg("Gaming PC", LinkCodec::Jpeg { quality: 90, full_chroma: false }, "4321")).unwrap();
+    let s = LinkSender::start(cfg(
+        "Gaming PC",
+        LinkCodec::Jpeg {
+            quality: 90,
+            full_chroma: false,
+        },
+        "4321",
+    ))
+    .unwrap();
     let heard: Arc<Mutex<Vec<f32>>> = Arc::default();
     let h2 = heard.clone();
-    let r =
-        LinkReceiver::start(&format!("127.0.0.1:{}", s.port), "4321", PathBuf::from("ffmpeg"), Some(Arc::new(move |a: &[f32]| h2.lock().extend_from_slice(a))));
+    let r = LinkReceiver::start(
+        &format!("127.0.0.1:{}", s.port),
+        "4321",
+        PathBuf::from("ffmpeg"),
+        Some(Arc::new(move |a: &[f32]| h2.lock().extend_from_slice(a))),
+    );
     let f = frame(100);
     let got = pump(&s, &r, &f, 10).expect("no frame received");
     assert_eq!((got.width, got.height), (320, 180));
-    assert!((got.data[0] as i32 - 100).abs() < 8, "blue channel ~100, got {}", got.data[0]);
+    assert!(
+        (got.data[0] as i32 - 100).abs() < 8,
+        "blue channel ~100, got {}",
+        got.data[0]
+    );
     for _ in 0..30 {
         s.push_frame(&f);
         s.push_audio(&[0.5f32; 960]);
@@ -68,7 +84,11 @@ fn jpeg_link_with_pin_audio_and_stats() {
     assert!(r.stats.connected.load(Ordering::Relaxed));
     assert_eq!(*r.stats.sender_name.lock(), "Gaming PC");
     assert!(r.stats.rtt_ms.load(Ordering::Relaxed) < 200);
-    assert!(r.stats.latency_ms.load(Ordering::Relaxed) < 500, "latency {}", r.stats.latency_ms.load(Ordering::Relaxed));
+    assert!(
+        r.stats.latency_ms.load(Ordering::Relaxed) < 500,
+        "latency {}",
+        r.stats.latency_ms.load(Ordering::Relaxed)
+    );
     assert_eq!(s.stats.clients.load(Ordering::Relaxed), 1);
     assert!(s.stats.kbps.load(Ordering::Relaxed) > 0);
     println!(
@@ -81,7 +101,15 @@ fn jpeg_link_with_pin_audio_and_stats() {
 
 #[test]
 fn wrong_or_missing_pin_is_refused() {
-    let s = LinkSender::start(cfg("Locked", LinkCodec::Jpeg { quality: 80, full_chroma: false }, "1111")).unwrap();
+    let s = LinkSender::start(cfg(
+        "Locked",
+        LinkCodec::Jpeg {
+            quality: 80,
+            full_chroma: false,
+        },
+        "1111",
+    ))
+    .unwrap();
     let addr = format!("127.0.0.1:{}", s.port);
     let wrong = LinkReceiver::start(&addr, "2222", PathBuf::from("ffmpeg"), None);
     let none = LinkReceiver::start(&addr, "", PathBuf::from("ffmpeg"), None);
@@ -96,9 +124,25 @@ fn wrong_or_missing_pin_is_refused() {
 
 #[test]
 fn a_pin_receiver_refuses_an_unencrypted_sender() {
-    let s = LinkSender::start(cfg("Open", LinkCodec::Jpeg { quality: 90, full_chroma: false }, "")).unwrap();
-    let r = LinkReceiver::start(&format!("127.0.0.1:{}", s.port), "1234", PathBuf::from("ffmpeg"), None);
-    assert!(pump(&s, &r, &frame(1), 3).is_none(), "an unencrypted sender must not be accepted");
+    let s = LinkSender::start(cfg(
+        "Open",
+        LinkCodec::Jpeg {
+            quality: 90,
+            full_chroma: false,
+        },
+        "",
+    ))
+    .unwrap();
+    let r = LinkReceiver::start(
+        &format!("127.0.0.1:{}", s.port),
+        "1234",
+        PathBuf::from("ffmpeg"),
+        None,
+    );
+    assert!(
+        pump(&s, &r, &frame(1), 3).is_none(),
+        "an unencrypted sender must not be accepted"
+    );
     let e = r.stats.error.lock().clone().unwrap_or_default();
     assert!(e.contains("unencrypted"), "{e}");
 }
@@ -106,7 +150,12 @@ fn a_pin_receiver_refuses_an_unencrypted_sender() {
 #[test]
 fn lossless_link_is_exact_including_alpha() {
     let s = LinkSender::start(cfg("Overlay", LinkCodec::Lossless, "")).unwrap();
-    let r = LinkReceiver::start(&format!("127.0.0.1:{}", s.port), "", PathBuf::from("ffmpeg"), None);
+    let r = LinkReceiver::start(
+        &format!("127.0.0.1:{}", s.port),
+        "",
+        PathBuf::from("ffmpeg"),
+        None,
+    );
     let f = frame(77);
     let got = pump(&s, &r, &f, 10).expect("no frame");
     assert_eq!(got.data, f.data);
@@ -114,28 +163,61 @@ fn lossless_link_is_exact_including_alpha() {
 
 #[test]
 fn hardware_codec_stream_decodes() {
-    if std::process::Command::new("ffmpeg").arg("-version").output().is_err() {
+    if std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .is_err()
+    {
         return;
     }
-    let s = LinkSender::start(cfg("H264", LinkCodec::Hardware { encoder: "libx264".into(), bitrate_kbps: 2000, preset: 6 }, "")).unwrap();
-    let r = LinkReceiver::start(&format!("127.0.0.1:{}", s.port), "", PathBuf::from("ffmpeg"), None);
+    let s = LinkSender::start(cfg(
+        "H264",
+        LinkCodec::Hardware {
+            encoder: "libx264".into(),
+            bitrate_kbps: 2000,
+            preset: 6,
+        },
+        "",
+    ))
+    .unwrap();
+    let r = LinkReceiver::start(
+        &format!("127.0.0.1:{}", s.port),
+        "",
+        PathBuf::from("ffmpeg"),
+        None,
+    );
     let f = frame(150);
     let got = pump(&s, &r, &f, 15).expect("no decoded frame from the H.264 link");
     assert_eq!((got.width, got.height), (320, 180));
     // Lossy, but colours should be close in the opaque area.
     let i = (90 * 320 + 200) * 4;
-    assert!((got.data[i + 2] as i32 - 200).abs() < 20, "red ~200, got {}", got.data[i + 2]);
+    assert!(
+        (got.data[i + 2] as i32 - 200).abs() < 20,
+        "red ~200, got {}",
+        got.data[i + 2]
+    );
 }
 
 #[test]
 fn discovered_by_name() {
-    let s = LinkSender::start(cfg("Discoverable PC", LinkCodec::Jpeg { quality: 80, full_chroma: false }, "")).unwrap();
+    let s = LinkSender::start(cfg(
+        "Discoverable PC",
+        LinkCodec::Jpeg {
+            quality: 80,
+            full_chroma: false,
+        },
+        "",
+    ))
+    .unwrap();
     ferrous_link::discovery::start_listening();
     let mut found = false;
     // Senders announce once a second; CI runs test binaries concurrently and discovery is shared
     // by every process on the machine, so allow 10 s rather than assuming the first beacon lands.
     for _ in 0..100 {
-        if ferrous_link::discovered().iter().any(|a| a.name == "Discoverable PC" && a.port == s.port) {
+        if ferrous_link::discovered()
+            .iter()
+            .any(|a| a.name == "Discoverable PC" && a.port == s.port)
+        {
             found = true;
             break;
         }
@@ -148,18 +230,38 @@ fn discovered_by_name() {
 
 #[test]
 fn static_scene_repeats_and_late_joiners_get_the_picture() {
-    for codec in [LinkCodec::Jpeg { quality: 90, full_chroma: false }, LinkCodec::Lossless] {
+    for codec in [
+        LinkCodec::Jpeg {
+            quality: 90,
+            full_chroma: false,
+        },
+        LinkCodec::Lossless,
+    ] {
         let s = LinkSender::start(cfg("Static", codec.clone(), "")).unwrap();
         let f = frame(42);
-        let first = LinkReceiver::start(&format!("127.0.0.1:{}", s.port), "", PathBuf::from("ffmpeg"), None);
-        assert!(pump(&s, &first, &f, 5).is_some(), "{codec:?}: first receiver gets a frame");
+        let first = LinkReceiver::start(
+            &format!("127.0.0.1:{}", s.port),
+            "",
+            PathBuf::from("ffmpeg"),
+            None,
+        );
+        assert!(
+            pump(&s, &first, &f, 5).is_some(),
+            "{codec:?}: first receiver gets a frame"
+        );
         // Keep the picture static for a while, then a second receiver joins.
         for _ in 0..30 {
             s.push_frame(&f);
             std::thread::sleep(Duration::from_millis(10));
         }
-        let late = LinkReceiver::start(&format!("127.0.0.1:{}", s.port), "", PathBuf::from("ffmpeg"), None);
-        let got = pump(&s, &late, &f, 5).unwrap_or_else(|| panic!("{codec:?}: late joiner got no picture from a static scene"));
+        let late = LinkReceiver::start(
+            &format!("127.0.0.1:{}", s.port),
+            "",
+            PathBuf::from("ffmpeg"),
+            None,
+        );
+        let got = pump(&s, &late, &f, 5)
+            .unwrap_or_else(|| panic!("{codec:?}: late joiner got no picture from a static scene"));
         if codec == LinkCodec::Lossless {
             assert_eq!(got.data, f.data, "lossless picture is exact");
         }
@@ -169,7 +271,10 @@ fn static_scene_repeats_and_late_joiners_get_the_picture() {
             std::thread::sleep(Duration::from_millis(10));
         }
         let per_frame = (s.stats.bytes_sent.load(Ordering::Relaxed) - before) / 30;
-        assert!(per_frame < 200, "{codec:?}: static frames cost {per_frame} bytes each (should be tiny repeats)");
+        assert!(
+            per_frame < 200,
+            "{codec:?}: static frames cost {per_frame} bytes each (should be tiny repeats)"
+        );
         // Dropping each receiver must stop its thread, including one that joined a static scene.
         drop(late);
         drop(first);
@@ -181,25 +286,55 @@ fn static_scene_repeats_and_late_joiners_get_the_picture() {
 /// must come back with the new codec, on the same port, and show its picture.
 #[test]
 fn receiver_follows_encoder_switches() {
-    if std::process::Command::new("ffmpeg").arg("-version").output().is_err() {
+    if std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .is_err()
+    {
         return;
     }
-    let hw = |bitrate| LinkCodec::Hardware { encoder: "libx264".into(), bitrate_kbps: bitrate, preset: 6 };
+    let hw = |bitrate| LinkCodec::Hardware {
+        encoder: "libx264".into(),
+        bitrate_kbps: bitrate,
+        preset: 6,
+    };
     // A port of its own: the other tests start senders on the default range
     // in parallel and would take this one in the gap between two senders.
     let mut c0 = cfg("Switcher", hw(2000), "");
     c0.port = 47_930;
     let first = LinkSender::start(c0).unwrap();
     let port = first.port;
-    let r = LinkReceiver::start(&format!("127.0.0.1:{port}"), "", PathBuf::from("ffmpeg"), None);
-    assert!(pump(&first, &r, &frame(60), 15).is_some(), "no picture from the first encoder");
+    let r = LinkReceiver::start(
+        &format!("127.0.0.1:{port}"),
+        "",
+        PathBuf::from("ffmpeg"),
+        None,
+    );
+    assert!(
+        pump(&first, &r, &frame(60), 15).is_some(),
+        "no picture from the first encoder"
+    );
     drop(first);
 
-    for (n, codec) in [LinkCodec::Jpeg { quality: 90, full_chroma: false }, hw(3000), LinkCodec::Lossless, hw(2500)].into_iter().enumerate() {
+    for (n, codec) in [
+        LinkCodec::Jpeg {
+            quality: 90,
+            full_chroma: false,
+        },
+        hw(3000),
+        LinkCodec::Lossless,
+        hw(2500),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let mut c = cfg("Switcher", codec, "");
         c.port = port;
         let s = LinkSender::start(c).unwrap();
-        assert_eq!(s.port, port, "switch {n}: the sender must take its old port back");
+        assert_eq!(
+            s.port, port,
+            "switch {n}: the sender must take its old port back"
+        );
         // Only frames from the new sender count: forget the old picture.
         let marker = 120 + n as u8 * 20;
         let f = frame(marker);
@@ -215,7 +350,10 @@ fn receiver_follows_encoder_switches() {
                 }
             }
         }
-        assert!(ok, "switch {n}: the receiver never showed the new sender's picture");
+        assert!(
+            ok,
+            "switch {n}: the receiver never showed the new sender's picture"
+        );
         drop(s);
     }
 }
@@ -261,7 +399,11 @@ fn receiver_survives_a_hostile_sender() {
         sessions
     });
     let rx = LinkReceiver::start(&addr, "", PathBuf::from("ffmpeg"), None);
-    assert_eq!(evil.join().unwrap(), 2, "the receiver stopped reconnecting after hostile input");
+    assert_eq!(
+        evil.join().unwrap(),
+        2,
+        "the receiver stopped reconnecting after hostile input"
+    );
     drop(rx);
 }
 
@@ -285,7 +427,15 @@ fn read_pake_share(port: u16) -> Vec<u8> {
 /// which restart at 0) would otherwise repeat.
 #[test]
 fn each_connection_gets_a_fresh_pake_share() {
-    let s = LinkSender::start(cfg("Salty", LinkCodec::Jpeg { quality: 80, full_chroma: false }, "2468")).unwrap();
+    let s = LinkSender::start(cfg(
+        "Salty",
+        LinkCodec::Jpeg {
+            quality: 80,
+            full_chroma: false,
+        },
+        "2468",
+    ))
+    .unwrap();
     let (a, b) = (read_pake_share(s.port), read_pake_share(s.port));
     assert!(!a.is_empty() && !b.is_empty());
     assert_ne!(a, b, "two connections shared a PAKE share");
@@ -298,8 +448,12 @@ fn tampering_proxy(upstream: u16) -> u16 {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
-        let Ok((mut client, _)) = listener.accept() else { return };
-        let Ok(mut server) = std::net::TcpStream::connect(("127.0.0.1", upstream)) else { return };
+        let Ok((mut client, _)) = listener.accept() else {
+            return;
+        };
+        let Ok(mut server) = std::net::TcpStream::connect(("127.0.0.1", upstream)) else {
+            return;
+        };
         // The first frame is the Hello. Parse it, change one field, and re-frame it.
         let mut len = [0u8; 4];
         if server.read_exact(&mut len).is_err() {
@@ -309,7 +463,9 @@ fn tampering_proxy(upstream: u16) -> u16 {
         if server.read_exact(&mut body).is_err() {
             return;
         }
-        let Ok(mut hello) = serde_json::from_slice::<serde_json::Value>(&body) else { return };
+        let Ok(mut hello) = serde_json::from_slice::<serde_json::Value>(&body) else {
+            return;
+        };
         hello["name"] = serde_json::Value::String("Tampered".into());
         let body = serde_json::to_vec(&hello).unwrap();
         let _ = client.write_all(&(body.len() as u32).to_be_bytes());
@@ -330,30 +486,81 @@ fn tampering_proxy(upstream: u16) -> u16 {
 /// and the receiver must say the pairing failed.
 #[test]
 fn a_tampered_hello_is_refused() {
-    let s = LinkSender::start(cfg("Honest", LinkCodec::Jpeg { quality: 80, full_chroma: false }, "1357")).unwrap();
+    let s = LinkSender::start(cfg(
+        "Honest",
+        LinkCodec::Jpeg {
+            quality: 80,
+            full_chroma: false,
+        },
+        "1357",
+    ))
+    .unwrap();
     let proxy = tampering_proxy(s.port);
-    let r = LinkReceiver::start(&format!("127.0.0.1:{proxy}"), "1357", PathBuf::from("ffmpeg"), None);
-    assert!(pump(&s, &r, &frame(3), 3).is_none(), "a changed Hello must not produce video");
+    let r = LinkReceiver::start(
+        &format!("127.0.0.1:{proxy}"),
+        "1357",
+        PathBuf::from("ffmpeg"),
+        None,
+    );
+    assert!(
+        pump(&s, &r, &frame(3), 3).is_none(),
+        "a changed Hello must not produce video"
+    );
     std::thread::sleep(Duration::from_millis(300));
-    let e = r.stats.error.lock().clone().unwrap_or_default().to_lowercase();
-    assert!(e.contains("pairing") || e.contains("confirmation"), "unexpected error: {e:?}");
+    let e = r
+        .stats
+        .error
+        .lock()
+        .clone()
+        .unwrap_or_default()
+        .to_lowercase();
+    assert!(
+        e.contains("pairing") || e.contains("confirmation"),
+        "unexpected error: {e:?}"
+    );
     assert!(!r.stats.connected.load(Ordering::Relaxed));
 }
 
 /// A peer that connects and never speaks must not stop others joining.
 #[test]
 fn a_silent_connection_does_not_block_real_receivers() {
-    let s = LinkSender::start(cfg("Busy", LinkCodec::Jpeg { quality: 80, full_chroma: false }, "")).unwrap();
-    let _silent: Vec<_> = (0..3).map(|_| std::net::TcpStream::connect(("127.0.0.1", s.port)).unwrap()).collect();
-    let r = LinkReceiver::start(&format!("127.0.0.1:{}", s.port), "", PathBuf::from("ffmpeg"), None);
-    assert!(pump(&s, &r, &frame(9), 4).is_some(), "a real receiver waited behind silent peers");
+    let s = LinkSender::start(cfg(
+        "Busy",
+        LinkCodec::Jpeg {
+            quality: 80,
+            full_chroma: false,
+        },
+        "",
+    ))
+    .unwrap();
+    let _silent: Vec<_> = (0..3)
+        .map(|_| std::net::TcpStream::connect(("127.0.0.1", s.port)).unwrap())
+        .collect();
+    let r = LinkReceiver::start(
+        &format!("127.0.0.1:{}", s.port),
+        "",
+        PathBuf::from("ffmpeg"),
+        None,
+    );
+    assert!(
+        pump(&s, &r, &frame(9), 4).is_some(),
+        "a real receiver waited behind silent peers"
+    );
 }
 
 /// A Hardware Link fed by the in-process GPU encoder stops promptly even while that encoder still
 /// holds its channel open (restarting such a Link used to hang the settings window for good).
 #[test]
 fn externally_fed_link_stops_while_its_encoder_still_runs() {
-    let mut c = cfg("Restart", LinkCodec::Hardware { encoder: "hevc_nvenc".into(), bitrate_kbps: 20_000, preset: 6 }, "");
+    let mut c = cfg(
+        "Restart",
+        LinkCodec::Hardware {
+            encoder: "hevc_nvenc".into(),
+            bitrate_kbps: 20_000,
+            preset: 6,
+        },
+        "",
+    );
     c.external_stream = true;
     let s = LinkSender::start(c).expect("sender");
     let encoder_side = s.stream_input().expect("external input");
@@ -364,30 +571,51 @@ fn externally_fed_link_stops_while_its_encoder_still_runs() {
         drop(s);
         let _ = done_tx.send(());
     });
-    assert!(done_rx.recv_timeout(Duration::from_secs(5)).is_ok(), "the Link stopped while its encoder still held the channel");
+    assert!(
+        done_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+        "the Link stopped while its encoder still held the channel"
+    );
     // And the encoder now finds the Link gone (it stops itself on that).
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while encoder_side.send(vec![0x47; 188]).is_ok() && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(encoder_side.send(vec![0x47; 188]).is_err(), "the encoder's channel is closed");
+    assert!(
+        encoder_side.send(vec![0x47; 188]).is_err(),
+        "the encoder's channel is closed"
+    );
 }
 
 /// The in-process GPU encoder's path: MPEG-TS pushed into the sender (HEVC here, from a file made
 /// with libx265 and wrapped by `EsMux`), decoded by a receiver.
 #[test]
 fn externally_fed_hevc_stream_decodes() {
-    let Ok(ts) = std::fs::read("/tmp/tsx/out.ts") else { return };
+    let Ok(ts) = std::fs::read("/tmp/tsx/out.ts") else {
+        return;
+    };
     let c = SenderConfig {
         width: 1280,
         height: 720,
         fps: 60,
         external_stream: true,
-        ..cfg("Ext", LinkCodec::Hardware { encoder: "hevc_nvenc".into(), bitrate_kbps: 20_000, preset: 6 }, "")
+        ..cfg(
+            "Ext",
+            LinkCodec::Hardware {
+                encoder: "hevc_nvenc".into(),
+                bitrate_kbps: 20_000,
+                preset: 6,
+            },
+            "",
+        )
     };
     let s = LinkSender::start(c).unwrap();
     let input = s.stream_input().unwrap();
-    let r = LinkReceiver::start(&format!("127.0.0.1:{}", s.port), "", PathBuf::from("ffmpeg"), None);
+    let r = LinkReceiver::start(
+        &format!("127.0.0.1:{}", s.port),
+        "",
+        PathBuf::from("ffmpeg"),
+        None,
+    );
     let end = Instant::now() + Duration::from_secs(20);
     let mut got = 0;
     'outer: while Instant::now() < end {

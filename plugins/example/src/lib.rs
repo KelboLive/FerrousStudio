@@ -45,7 +45,10 @@ unsafe extern "C" fn gradient_render(p: *mut c_void, f: *mut FerrousFrame, time_
     let f = &mut *f;
     let shift = ((time_ns as f64 / 1e9) * g.speed * 64.0) as u32;
     for y in 0..f.height {
-        let row = std::slice::from_raw_parts_mut(f.data.add((y * f.stride) as usize), (f.width * 4) as usize);
+        let row = std::slice::from_raw_parts_mut(
+            f.data.add((y * f.stride) as usize),
+            (f.width * 4) as usize,
+        );
         for x in 0..f.width {
             let i = (x * 4) as usize;
             row[i] = (y * 255 / f.height.max(1)) as u8; // B
@@ -69,7 +72,10 @@ unsafe extern "C" fn invert_destroy(p: *mut c_void) {
 unsafe extern "C" fn invert_render(_: *mut c_void, f: *mut FerrousFrame, _: u64) {
     let f = &mut *f;
     for y in 0..f.height {
-        let row = std::slice::from_raw_parts_mut(f.data.add((y * f.stride) as usize), (f.width * 4) as usize);
+        let row = std::slice::from_raw_parts_mut(
+            f.data.add((y * f.stride) as usize),
+            (f.width * 4) as usize,
+        );
         for px in row.chunks_exact_mut(4) {
             px[0] = 255 - px[0];
             px[1] = 255 - px[1];
@@ -129,8 +135,11 @@ static PLUGINS: [FerrousPluginDesc; 3] = [
     },
 ];
 
-static MODULE: FerrousPluginModule =
-    FerrousPluginModule { abi_version: FERROUS_PLUGIN_ABI_VERSION, count: 3, plugins: PLUGINS.as_ptr() };
+static MODULE: FerrousPluginModule = FerrousPluginModule {
+    abi_version: FERROUS_PLUGIN_ABI_VERSION,
+    count: 3,
+    plugins: PLUGINS.as_ptr(),
+};
 
 #[no_mangle]
 pub extern "C" fn ferrous_plugin_module() -> *const FerrousPluginModule {

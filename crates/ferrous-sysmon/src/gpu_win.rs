@@ -5,8 +5,9 @@ use std::collections::HashMap;
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::System::Performance::{
-    PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW, PdhOpenQueryW, PDH_FMT_COUNTERVALUE_ITEM_W,
-    PDH_FMT_DOUBLE, PDH_FMT_LARGE, PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA,
+    PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
+    PdhOpenQueryW, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_FMT_LARGE, PDH_HCOUNTER,
+    PDH_HQUERY, PDH_MORE_DATA,
 };
 
 pub struct GpuSample {
@@ -28,7 +29,11 @@ pub struct GpuCounters {
 unsafe impl Send for GpuCounters {}
 
 fn check(status: u32, what: &str) -> Result<(), String> {
-    if status == 0 { Ok(()) } else { Err(format!("{what} failed (0x{status:08X})")) }
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(format!("{what} failed (0x{status:08X})"))
+    }
 }
 
 /// Reads every instance of a wildcard counter as (instance name, value).
@@ -43,7 +48,9 @@ unsafe fn read_array(counter: PDH_HCOUNTER, large: bool) -> Vec<(String, f64)> {
     // The API wants a byte buffer; items are followed by their name strings.
     let items = (size as usize).div_ceil(std::mem::size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>());
     let mut buf: Vec<PDH_FMT_COUNTERVALUE_ITEM_W> = vec![Default::default(); items];
-    let status = unsafe { PdhGetFormattedCounterArrayW(counter, fmt, &mut size, &mut count, Some(buf.as_mut_ptr())) };
+    let status = unsafe {
+        PdhGetFormattedCounterArrayW(counter, fmt, &mut size, &mut count, Some(buf.as_mut_ptr()))
+    };
     if status != 0 {
         return Vec::new();
     }
@@ -52,7 +59,13 @@ unsafe fn read_array(counter: PDH_HCOUNTER, large: bool) -> Vec<(String, f64)> {
         .filter(|it| it.FmtValue.CStatus == 0)
         .map(|it| {
             let name = unsafe { it.szName.to_string() }.unwrap_or_default();
-            let v = unsafe { if large { it.FmtValue.Anonymous.largeValue as f64 } else { it.FmtValue.Anonymous.doubleValue } };
+            let v = unsafe {
+                if large {
+                    it.FmtValue.Anonymous.largeValue as f64
+                } else {
+                    it.FmtValue.Anonymous.doubleValue
+                }
+            };
             (name, v)
         })
         .collect()
@@ -64,14 +77,42 @@ impl GpuCounters {
             let mut query = PDH_HQUERY::default();
             check(PdhOpenQueryW(PCWSTR::null(), 0, &mut query), "PdhOpenQuery")?;
             let mut engine = PDH_HCOUNTER::default();
-            check(PdhAddEnglishCounterW(query, w!("\\GPU Engine(*)\\Utilization Percentage"), 0, &mut engine), "GPU Engine counter")?;
+            check(
+                PdhAddEnglishCounterW(
+                    query,
+                    w!("\\GPU Engine(*)\\Utilization Percentage"),
+                    0,
+                    &mut engine,
+                ),
+                "GPU Engine counter",
+            )?;
             let mut memory = PDH_HCOUNTER::default();
-            check(PdhAddEnglishCounterW(query, w!("\\GPU Process Memory(*)\\Dedicated Usage"), 0, &mut memory), "GPU memory counter")?;
+            check(
+                PdhAddEnglishCounterW(
+                    query,
+                    w!("\\GPU Process Memory(*)\\Dedicated Usage"),
+                    0,
+                    &mut memory,
+                ),
+                "GPU memory counter",
+            )?;
             // Rate counters need two collections before the first value.
             let mut adapters = PDH_HCOUNTER::default();
-            let adapters = (PdhAddEnglishCounterW(query, w!("\\GPU Adapter Memory(*)\\Dedicated Usage"), 0, &mut adapters) == 0).then_some(adapters);
+            let adapters = (PdhAddEnglishCounterW(
+                query,
+                w!("\\GPU Adapter Memory(*)\\Dedicated Usage"),
+                0,
+                &mut adapters,
+            ) == 0)
+                .then_some(adapters);
             let _ = PdhCollectQueryData(query);
-            Ok(Self { query, engine, memory, adapters, last_report: std::time::Instant::now() - std::time::Duration::from_secs(60) })
+            Ok(Self {
+                query,
+                engine,
+                memory,
+                adapters,
+                last_report: std::time::Instant::now() - std::time::Duration::from_secs(60),
+            })
         }
     }
 
@@ -83,14 +124,21 @@ impl GpuCounters {
             let engines = read_array(self.engine, false);
             // The graphics card is the adapter with the most video memory in use.
             let main = self.adapters.and_then(|c| {
-                read_array(c, true).into_iter().filter_map(|(n, v)| crate::luid_of(&n).map(|l| (l, v))).max_by(|a, b| a.1.total_cmp(&b.1)).map(|(l, _)| l)
+                read_array(c, true)
+                    .into_iter()
+                    .filter_map(|(n, v)| crate::luid_of(&n).map(|l| (l, v)))
+                    .max_by(|a, b| a.1.total_cmp(&b.1))
+                    .map(|(l, _)| l)
             });
             let (per_pid, total) = crate::aggregate_gpu_on(&engines, main.as_deref());
             if total >= 30.0 && self.last_report.elapsed() >= std::time::Duration::from_secs(30) {
                 self.last_report = std::time::Instant::now();
                 let mut top: Vec<_> = engines.iter().filter(|(_, v)| *v > 1.0).collect();
                 top.sort_by(|a, b| b.1.total_cmp(&a.1));
-                log::debug!("GPU reads {total:.0}% (main adapter {main:?}); busiest engine instances: {:?}", top.into_iter().take(6).collect::<Vec<_>>());
+                log::debug!(
+                    "GPU reads {total:.0}% (main adapter {main:?}); busiest engine instances: {:?}",
+                    top.into_iter().take(6).collect::<Vec<_>>()
+                );
             }
             let mut vram_per_pid: HashMap<u32, u64> = HashMap::new();
             for (name, v) in read_array(self.memory, true) {
@@ -99,7 +147,12 @@ impl GpuCounters {
                 }
             }
             let vram_total = vram_per_pid.values().sum();
-            Some(GpuSample { total, per_pid, vram_total, vram_per_pid })
+            Some(GpuSample {
+                total,
+                per_pid,
+                vram_total,
+                vram_per_pid,
+            })
         }
     }
 }

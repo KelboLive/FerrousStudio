@@ -15,15 +15,31 @@ fn bundle() -> PathBuf {
 
 fn build_bundle() -> PathBuf {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let st = Command::new(env!("CARGO")).current_dir(&root).args(["build", "-q", "-p", "vst3-test-gain"]).status().unwrap();
+    let st = Command::new(env!("CARGO"))
+        .current_dir(&root)
+        .args(["build", "-q", "-p", "vst3-test-gain"])
+        .status()
+        .unwrap();
     assert!(st.success());
-    let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or(root.join("target"));
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or(root.join("target"));
     let (lib, arch, ext) = if cfg!(windows) {
         ("vst3_test_gain.dll", "x86_64-win", "vst3")
     } else {
-        ("libvst3_test_gain.so", if cfg!(target_arch = "aarch64") { "aarch64-linux" } else { "x86_64-linux" }, "so")
+        (
+            "libvst3_test_gain.so",
+            if cfg!(target_arch = "aarch64") {
+                "aarch64-linux"
+            } else {
+                "x86_64-linux"
+            },
+            "so",
+        )
     };
-    let b = std::env::temp_dir().join(format!("ferrous-vst3-e2e-{}", std::process::id())).join("FerrousTestGain.vst3");
+    let b = std::env::temp_dir()
+        .join(format!("ferrous-vst3-e2e-{}", std::process::id()))
+        .join("FerrousTestGain.vst3");
     let dir = b.join("Contents").join(arch);
     std::fs::create_dir_all(&dir).unwrap();
     let dest = dir.join(format!("FerrousTestGain.{ext}"));
@@ -34,10 +50,12 @@ fn build_bundle() -> PathBuf {
 }
 
 fn tone(n: usize) -> Vec<f32> {
-    (0..n).flat_map(|i| {
-        let v = (i as f32 * 0.05).sin() * 0.5;
-        [v, -v * 0.5]
-    }).collect()
+    (0..n)
+        .flat_map(|i| {
+            let v = (i as f32 * 0.05).sin() * 0.5;
+            [v, -v * 0.5]
+        })
+        .collect()
 }
 
 #[test]
@@ -91,16 +109,36 @@ fn scan_load_process_params_state() {
     drop(p);
     let mut q = ferrous_vst3::Plugin::load(&b, &c.cid, 48_000.0, 480, Some(&state)).unwrap();
     let ps = q.params();
-    assert!((ps[0].value - 0.5).abs() < 1e-9 && ps[1].value == 1.0, "controller got the state: {ps:?}");
+    assert!(
+        (ps[0].value - 0.5).abs() < 1e-9 && ps[1].value == 1.0,
+        "controller got the state: {ps:?}"
+    );
     let mut buf = src.clone();
     q.process(&mut buf);
-    assert!((buf[10] + src[10] * 0.5).abs() < 1e-6, "processor got the state");
+    assert!(
+        (buf[10] + src[10] * 0.5).abs() < 1e-6,
+        "processor got the state"
+    );
     assert!(!q.has_editor() || cfg!(windows));
 }
 
 #[test]
 fn rejects_bad_input() {
-    assert!(ferrous_vst3::Plugin::load(std::path::Path::new("/nonexistent.vst3"), "00000000000000000000000000000000", 48_000.0, 480, None).is_err());
+    assert!(ferrous_vst3::Plugin::load(
+        std::path::Path::new("/nonexistent.vst3"),
+        "00000000000000000000000000000000",
+        48_000.0,
+        480,
+        None
+    )
+    .is_err());
     let b = bundle();
-    assert!(ferrous_vst3::Plugin::load(&b, "00000000000000000000000000000000", 48_000.0, 480, None).is_err());
+    assert!(ferrous_vst3::Plugin::load(
+        &b,
+        "00000000000000000000000000000000",
+        48_000.0,
+        480,
+        None
+    )
+    .is_err());
 }

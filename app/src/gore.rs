@@ -9,10 +9,10 @@
 //! shades. Drips are cheap meshes rebuilt each frame. Everything is placed by
 //! hashing, so it stays put from frame to frame.
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Mutex;
 
-use eframe::egui::{self, Color32, Pos2, Rect, Shape, TextureHandle, vec2};
+use eframe::egui::{self, vec2, Color32, Pos2, Rect, Shape, TextureHandle};
 
 static LEVEL: AtomicU8 = AtomicU8::new(1);
 
@@ -45,10 +45,26 @@ pub fn note_panel(r: Rect) {
 fn bank(ctx: &egui::Context) -> std::sync::MutexGuard<'static, Option<Bank>> {
     let mut g = BANK.lock().unwrap();
     if g.is_none() {
-        let tex = |name: String, img: egui::ColorImage| ctx.load_texture(name, img, egui::TextureOptions::LINEAR);
+        let tex = |name: String, img: egui::ColorImage| {
+            ctx.load_texture(name, img, egui::TextureOptions::LINEAR)
+        };
         *g = Some(Bank {
-            spatter: (0..6).map(|i| tex(format!("gore-spatter-{i}"), spatter_image(160, 0x51ed_270b ^ (i * 7919)))).collect(),
-            smears: (0..3).map(|i| tex(format!("gore-smear-{i}"), smear_image(320, 96, 0x2c1b_3c6d ^ (i * 104_729)))).collect(),
+            spatter: (0..6)
+                .map(|i| {
+                    tex(
+                        format!("gore-spatter-{i}"),
+                        spatter_image(160, 0x51ed_270b ^ (i * 7919)),
+                    )
+                })
+                .collect(),
+            smears: (0..3)
+                .map(|i| {
+                    tex(
+                        format!("gore-smear-{i}"),
+                        smear_image(320, 96, 0x2c1b_3c6d ^ (i * 104_729)),
+                    )
+                })
+                .collect(),
         });
     }
     g
@@ -70,7 +86,10 @@ fn rnd(seed: u32, i: u32) -> f32 {
 }
 
 fn lattice(seed: u32, x: i32, y: i32) -> f32 {
-    rnd(seed, (x as u32).wrapping_mul(73_856_093) ^ (y as u32).wrapping_mul(19_349_663))
+    rnd(
+        seed,
+        (x as u32).wrapping_mul(73_856_093) ^ (y as u32).wrapping_mul(19_349_663),
+    )
 }
 
 /// Smooth value noise, 0..1.
@@ -79,12 +98,15 @@ fn noise(seed: u32, x: f32, y: f32) -> f32 {
     let (fx, fy) = (x - x.floor(), y - y.floor());
     let (sx, sy) = (fx * fx * (3.0 - 2.0 * fx), fy * fy * (3.0 - 2.0 * fy));
     let a = lattice(seed, xi, yi) + (lattice(seed, xi + 1, yi) - lattice(seed, xi, yi)) * sx;
-    let b = lattice(seed, xi, yi + 1) + (lattice(seed, xi + 1, yi + 1) - lattice(seed, xi, yi + 1)) * sx;
+    let b = lattice(seed, xi, yi + 1)
+        + (lattice(seed, xi + 1, yi + 1) - lattice(seed, xi, yi + 1)) * sx;
     a + (b - a) * sy
 }
 
 fn fbm(seed: u32, x: f32, y: f32) -> f32 {
-    noise(seed, x, y) * 0.55 + noise(seed ^ 0x5bd1, x * 2.1, y * 2.1) * 0.3 + noise(seed ^ 0x1b87, x * 4.3, y * 4.3) * 0.15
+    noise(seed, x, y) * 0.55
+        + noise(seed ^ 0x5bd1, x * 2.1, y * 2.1) * 0.3
+        + noise(seed ^ 0x1b87, x * 4.3, y * 4.3) * 0.15
 }
 
 fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
@@ -135,7 +157,8 @@ fn spatter_image(size: usize, seed: u32) -> egui::ColorImage {
             balls.push((p, r * r, dir, 1.0));
         }
         if rnd(seed, 180 + k) > 0.3 {
-            let p = c + vec2((a + bend).cos(), (a + bend).sin()) * (body * 0.8 + len * (1.02 + 0.08 * rnd(seed, 190 + k)));
+            let p = c + vec2((a + bend).cos(), (a + bend).sin())
+                * (body * 0.8 + len * (1.02 + 0.08 * rnd(seed, 190 + k)));
             let r = w0 * (0.55 + 0.6 * rnd(seed, 200 + k));
             balls.push((p, r * r, dir, 1.0 + 0.8 * rnd(seed, 210 + k)));
         }
@@ -153,7 +176,10 @@ fn spatter_image(size: usize, seed: u32) -> egui::ColorImage {
         .map(|k| {
             let a = rnd(seed, 500 + k) * std::f32::consts::TAU;
             let d = body * 1.2 + s * 0.38 * rnd(seed, 520 + k).sqrt();
-            (c + vec2(a.cos(), a.sin()) * d, 0.35 + 0.9 * rnd(seed, 540 + k).powi(2))
+            (
+                c + vec2(a.cos(), a.sin()) * d,
+                0.35 + 0.9 * rnd(seed, 540 + k).powi(2),
+            )
         })
         .collect();
 
@@ -180,7 +206,8 @@ fn spatter_image(size: usize, seed: u32) -> egui::ColorImage {
             }
             // Wet centres catch light; the rim dries darker; a little mottling.
             let core = smooth(1.2, 5.0, f);
-            let shade = 0.58 + 0.34 * core + 0.12 * (noise(seed ^ 0x77, p.x * 0.25, p.y * 0.25) - 0.5);
+            let shade =
+                0.58 + 0.34 * core + 0.12 * (noise(seed ^ 0x77, p.x * 0.25, p.y * 0.25) - 0.5);
             pixel(&mut px, y * size + x, shade, a * (0.82 + 0.18 * core));
         }
     }
@@ -196,7 +223,9 @@ fn smear_image(w: usize, h: usize, seed: u32) -> egui::ColorImage {
         for x in 0..w {
             let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
             let u = fx / wf;
-            let centre = hf * 0.5 + (noise(seed, u * 2.5, 0.0) - 0.5) * hf * 0.35 + (u * 5.0 + rnd(seed, 1) * 6.0).sin() * 2.0;
+            let centre = hf * 0.5
+                + (noise(seed, u * 2.5, 0.0) - 0.5) * hf * 0.35
+                + (u * 5.0 + rnd(seed, 1) * 6.0).sin() * 2.0;
             let half = hf * (0.36 - 0.24 * u) * (0.8 + 0.4 * noise(seed ^ 3, u * 9.0, 0.0));
             let d = (fy - centre).abs() / half.max(0.5);
             let edge = d + (fbm(seed ^ 9, fx * 0.12, fy * 0.12) - 0.5) * 0.5;
@@ -208,8 +237,10 @@ fn smear_image(w: usize, h: usize, seed: u32) -> egui::ColorImage {
             let dry = fbm(seed ^ 0x99, fx * 0.05, fy * 0.2);
             a *= smooth(u * 0.75 - 0.05, u * 0.75 + 0.12, dry);
             // Heavy deposit at the start.
-            let blob = ((fx - wf * 0.12) / (hf * 0.6)).hypot((fy - centre) / (hf * 0.34)) + (fbm(seed ^ 0x7, fx * 0.1, fy * 0.1) - 0.5) * 0.6;
-            let start = (1.0 - smooth(0.7, 1.0, blob)) * (0.6 + 0.4 * smooth(0.2, 0.6, streak + 0.3));
+            let blob = ((fx - wf * 0.12) / (hf * 0.6)).hypot((fy - centre) / (hf * 0.34))
+                + (fbm(seed ^ 0x7, fx * 0.1, fy * 0.1) - 0.5) * 0.6;
+            let start =
+                (1.0 - smooth(0.7, 1.0, blob)) * (0.6 + 0.4 * smooth(0.2, 0.6, streak + 0.3));
             a *= smooth(wf * 0.06, wf * 0.12, fx);
             a = a.max(start);
             let shade = 0.5 + 0.3 * start + 0.2 * streak;
@@ -227,18 +258,45 @@ fn blood(seed: u32, k: u32) -> Color32 {
     let fresh = (150.0, 10.0, 14.0);
     let dried = (66.0, 6.0, 8.0);
     let mix = |a: f32, b: f32| (a + (b - a) * t) as u8;
-    Color32::from_rgb(mix(fresh.0, dried.0), mix(fresh.1, dried.1), mix(fresh.2, dried.2))
+    Color32::from_rgb(
+        mix(fresh.0, dried.0),
+        mix(fresh.1, dried.1),
+        mix(fresh.2, dried.2),
+    )
 }
 
-fn stamp(paint: &egui::Painter, tex: &TextureHandle, centre: Pos2, size: egui::Vec2, angle: f32, tint: Color32) {
+fn stamp(
+    paint: &egui::Painter,
+    tex: &TextureHandle,
+    centre: Pos2,
+    size: egui::Vec2,
+    angle: f32,
+    tint: Color32,
+) {
     let (c, s) = (angle.cos(), angle.sin());
     let corner = |x: f32, y: f32| centre + vec2(x * c - y * s, x * s + y * c);
     let (hw, hh) = (size.x * 0.5, size.y * 0.5);
     let mut m = egui::Mesh::with_texture(tex.id());
-    m.vertices.push(egui::epaint::Vertex { pos: corner(-hw, -hh), uv: egui::pos2(0.0, 0.0), color: tint });
-    m.vertices.push(egui::epaint::Vertex { pos: corner(hw, -hh), uv: egui::pos2(1.0, 0.0), color: tint });
-    m.vertices.push(egui::epaint::Vertex { pos: corner(hw, hh), uv: egui::pos2(1.0, 1.0), color: tint });
-    m.vertices.push(egui::epaint::Vertex { pos: corner(-hw, hh), uv: egui::pos2(0.0, 1.0), color: tint });
+    m.vertices.push(egui::epaint::Vertex {
+        pos: corner(-hw, -hh),
+        uv: egui::pos2(0.0, 0.0),
+        color: tint,
+    });
+    m.vertices.push(egui::epaint::Vertex {
+        pos: corner(hw, -hh),
+        uv: egui::pos2(1.0, 0.0),
+        color: tint,
+    });
+    m.vertices.push(egui::epaint::Vertex {
+        pos: corner(hw, hh),
+        uv: egui::pos2(1.0, 1.0),
+        color: tint,
+    });
+    m.vertices.push(egui::epaint::Vertex {
+        pos: corner(-hw, hh),
+        uv: egui::pos2(0.0, 1.0),
+        color: tint,
+    });
     m.add_triangle(0, 1, 2);
     m.add_triangle(0, 2, 3);
     paint.add(Shape::mesh(m));
@@ -254,18 +312,45 @@ pub fn paint_backdrop(ctx: &egui::Context, paint: &egui::Painter, area: Rect) {
     let seed = 0xb100_d000;
     for i in 0..n {
         let tex = &b.spatter[(hash(seed ^ i) % b.spatter.len() as u32) as usize];
-        let p = area.min + vec2(rnd(seed, i * 3) * area.width(), rnd(seed, i * 3 + 1) * area.height());
+        let p = area.min
+            + vec2(
+                rnd(seed, i * 3) * area.width(),
+                rnd(seed, i * 3 + 1) * area.height(),
+            );
         let sz = (90.0 + 260.0 * rnd(seed, i * 3 + 2).powi(2)) * scale;
         let squash = 0.75 + 0.5 * rnd(seed, i + 900);
-        stamp(paint, tex, p, vec2(sz, sz * squash), rnd(seed, i + 700) * std::f32::consts::TAU, blood(seed, i + 800).gamma_multiply(0.85));
+        stamp(
+            paint,
+            tex,
+            p,
+            vec2(sz, sz * squash),
+            rnd(seed, i + 700) * std::f32::consts::TAU,
+            blood(seed, i + 800).gamma_multiply(0.85),
+        );
     }
     let smears = [1u32, 3, 5][usize::from(lv)];
     for i in 0..smears {
         let tex = &b.smears[(i as usize) % b.smears.len()];
-        let p = area.min + vec2(rnd(seed ^ 1, i * 3) * area.width(), rnd(seed ^ 1, i * 3 + 1) * area.height());
+        let p = area.min
+            + vec2(
+                rnd(seed ^ 1, i * 3) * area.width(),
+                rnd(seed ^ 1, i * 3 + 1) * area.height(),
+            );
         let len = (220.0 + 260.0 * rnd(seed ^ 1, i * 3 + 2)) * scale;
-        let ang = (rnd(seed ^ 1, i + 50) - 0.5) * 1.2 + if rnd(seed ^ 1, i + 60) > 0.5 { std::f32::consts::PI } else { 0.0 };
-        stamp(paint, tex, p, vec2(len, len * 0.3), ang, blood(seed ^ 1, i).gamma_multiply(0.8));
+        let ang = (rnd(seed ^ 1, i + 50) - 0.5) * 1.2
+            + if rnd(seed ^ 1, i + 60) > 0.5 {
+                std::f32::consts::PI
+            } else {
+                0.0
+            };
+        stamp(
+            paint,
+            tex,
+            p,
+            vec2(len, len * 0.3),
+            ang,
+            blood(seed ^ 1, i).gamma_multiply(0.8),
+        );
     }
 }
 
@@ -282,7 +367,9 @@ struct Drip {
 fn drip_x(d: &Drip, s: f32) -> f32 {
     let p = rnd(d.seed, 1) * 10.0;
     let a = 0.6 + 1.6 * rnd(d.seed, 2);
-    d.top.x + (s * 0.045 + p).sin() * a * (s / 60.0).min(1.0) + (noise(d.seed, s * 0.03, 0.0) - 0.5) * 3.0
+    d.top.x
+        + (s * 0.045 + p).sin() * a * (s / 60.0).min(1.0)
+        + (noise(d.seed, s * 0.03, 0.0) - 0.5) * 3.0
 }
 
 fn drip_w(d: &Drip, s: f32, len: f32) -> f32 {
@@ -324,19 +411,32 @@ fn paint_drip(paint: &egui::Painter, d: &Drip, grow: f32, t: f32, moving: bool) 
     }
     paint.add(Shape::mesh(m));
     // A wet sheen down the left side of the run.
-    let sheen: Vec<Pos2> = (0..=n.min(40)).map(|i| {
-        let s = len * 0.7 * i as f32 / n.clamp(1, 40) as f32;
-        egui::pos2(drip_x(d, s) - drip_w(d, s, len) * 0.22, d.top.y + s)
-    }).collect();
-    paint.add(Shape::line(sheen, egui::Stroke::new(0.8, Color32::from_rgba_unmultiplied(255, 120, 120, 34))));
+    let sheen: Vec<Pos2> = (0..=n.min(40))
+        .map(|i| {
+            let s = len * 0.7 * i as f32 / n.clamp(1, 40) as f32;
+            egui::pos2(drip_x(d, s) - drip_w(d, s, len) * 0.22, d.top.y + s)
+        })
+        .collect();
+    paint.add(Shape::line(
+        sheen,
+        egui::Stroke::new(0.8, Color32::from_rgba_unmultiplied(255, 120, 120, 34)),
+    ));
 
     // The bead at the tip swells, wobbles, lets go and starts again.
     let period = 7.0 + 9.0 * rnd(d.seed, 40);
-    let phase = if moving { ((t + rnd(d.seed, 41) * period) / period).fract() } else { 0.6 };
+    let phase = if moving {
+        ((t + rnd(d.seed, 41) * period) / period).fract()
+    } else {
+        0.6
+    };
     let tip = egui::pos2(drip_x(d, len), d.top.y + len);
     let swell = smooth(0.0, 0.85, phase);
     let r = d.width * (0.55 + 0.6 * swell);
-    let wobble = if moving { 1.0 + 0.08 * (t * 9.0 + d.seed as f32).sin() * swell } else { 1.0 };
+    let wobble = if moving {
+        1.0 + 0.08 * (t * 9.0 + d.seed as f32).sin() * swell
+    } else {
+        1.0
+    };
     if phase < 0.9 || grow < 1.0 {
         teardrop(paint, tip, r, r * (1.25 + 0.35 * swell) * wobble, d.color);
     } else if moving {
@@ -344,7 +444,13 @@ fn paint_drip(paint: &egui::Painter, d: &Drip, grow: f32, t: f32, moving: bool) 
         let f = (phase - 0.9) / 0.1;
         let fall = 120.0 * f * f;
         teardrop(paint, tip, d.width * 0.5, d.width * 0.7, d.color);
-        teardrop(paint, tip + vec2(0.0, fall), r * (1.0 - 0.3 * f), r * (1.6 + f), d.color.gamma_multiply(1.0 - f * 0.7));
+        teardrop(
+            paint,
+            tip + vec2(0.0, fall),
+            r * (1.0 - 0.3 * f),
+            r * (1.6 + f),
+            d.color.gamma_multiply(1.0 - f * 0.7),
+        );
     }
 }
 
@@ -355,11 +461,18 @@ fn teardrop(paint: &egui::Painter, neck: Pos2, rx: f32, ry: f32, color: Color32)
             let a = i as f32 / 20.0 * std::f32::consts::TAU;
             let (sx, sy) = (a.sin(), -a.cos());
             let bulge = 0.35 + 0.65 * ((sy + 1.0) * 0.5).powf(0.6);
-            egui::pos2(neck.x + sx * rx * bulge, neck.y + ry * (sy + 1.0) * 0.5 * 1.6)
+            egui::pos2(
+                neck.x + sx * rx * bulge,
+                neck.y + ry * (sy + 1.0) * 0.5 * 1.6,
+            )
         })
         .collect();
     paint.add(Shape::convex_polygon(pts, color, egui::Stroke::NONE));
-    paint.circle_filled(neck + vec2(-rx * 0.3, ry * 0.9), (rx * 0.25).max(0.6), Color32::from_rgba_unmultiplied(255, 150, 150, 60));
+    paint.circle_filled(
+        neck + vec2(-rx * 0.3, ry * 0.9),
+        (rx * 0.25).max(0.6),
+        Color32::from_rgba_unmultiplied(255, 150, 150, 60),
+    );
 }
 
 /// Drips, corner spatter, gushes and pools on the docks. Call after the docks are painted.
@@ -376,7 +489,11 @@ pub fn paint(ctx: &egui::Context, t: f32, moving: bool) {
     for (pi, r) in panels.iter().enumerate() {
         let seed = hash(0xd21b ^ pi as u32);
         for side in 0..2u32 {
-            let edge = if side == 0 { r.left() - 1.5 } else { r.right() + 1.5 };
+            let edge = if side == 0 {
+                r.left() - 1.5
+            } else {
+                r.right() + 1.5
+            };
             // Not every edge bleeds at the lower levels.
             if lv == 0 && rnd(seed, side) > 0.5 {
                 continue;
@@ -384,7 +501,10 @@ pub fn paint(ctx: &egui::Context, t: f32, moving: bool) {
             for k in 0..per_side {
                 let ds = seed ^ (side * 101 + k * 7);
                 let d = Drip {
-                    top: egui::pos2(edge + (rnd(ds, 0) - 0.5) * 3.0, r.top() + 4.0 + rnd(ds, 3) * r.height() * 0.25),
+                    top: egui::pos2(
+                        edge + (rnd(ds, 0) - 0.5) * 3.0,
+                        r.top() + 4.0 + rnd(ds, 3) * r.height() * 0.25,
+                    ),
                     len: r.height() * reach * (0.3 + 0.7 * rnd(ds, 4)),
                     width: 2.2 + 3.0 * rnd(ds, 5) * (0.7 + 0.3 * f32::from(lv)),
                     seed: ds,
@@ -408,14 +528,28 @@ pub fn paint(ctx: &egui::Context, t: f32, moving: bool) {
                 let tex = &b.spatter[(hash(ds) % b.spatter.len() as u32) as usize];
                 let out = if side == 0 { -1.0 } else { 1.0 };
                 let sz = (26.0 + 30.0 * rnd(ds, 11)) * (0.8 + 0.25 * f32::from(lv));
-                stamp(&paint, tex, d.top + vec2(out * sz * 0.3, 0.0), vec2(sz, sz * (0.7 + 0.5 * rnd(ds, 12))), rnd(ds, 13) * 6.3, d.color);
+                stamp(
+                    &paint,
+                    tex,
+                    d.top + vec2(out * sz * 0.3, 0.0),
+                    vec2(sz, sz * (0.7 + 0.5 * rnd(ds, 12))),
+                    rnd(ds, 13) * 6.3,
+                    d.color,
+                );
             }
             // Gruesome: a pool gathers where the drops land at the bottom corner, and now and then a gush.
             if lv >= 2 {
                 let corner = egui::pos2(edge, r.bottom() - 2.0);
                 let pool = 14.0 + 10.0 * rnd(seed, 20 + side);
                 let tex = &b.spatter[(hash(seed ^ side) % b.spatter.len() as u32) as usize];
-                stamp(&paint, tex, corner, vec2(pool * 2.4, pool * 1.1), 0.0, blood(seed, 22 + side));
+                stamp(
+                    &paint,
+                    tex,
+                    corner,
+                    vec2(pool * 2.4, pool * 1.1),
+                    0.0,
+                    blood(seed, 22 + side),
+                );
                 if moving {
                     let period = 40.0 + 30.0 * rnd(seed, 23 + side);
                     let ph = ((t + rnd(seed, 24 + side) * period) / period).fract();
@@ -425,7 +559,8 @@ pub fn paint(ctx: &egui::Context, t: f32, moving: bool) {
                             len: r.height() * 0.95,
                             width: 6.5,
                             seed: seed ^ 0x9a5 ^ side,
-                            color: blood(seed, 25 + side).gamma_multiply(1.0 - smooth(0.2, 0.35, ph)),
+                            color: blood(seed, 25 + side)
+                                .gamma_multiply(1.0 - smooth(0.2, 0.35, ph)),
                         };
                         paint_drip(&paint, &gush, smooth(0.0, 0.12, ph), t, moving);
                     }
@@ -454,7 +589,16 @@ mod tests {
         let cov = coverage(&a);
         assert!(cov > 0.02 && cov < 0.6, "coverage {cov}");
         // Not a disc: the covered pixels' distances from the centre spread widely.
-        let mut ds: Vec<f32> = a.pixels.iter().enumerate().filter(|(_, p)| p.a() > 40).map(|(i, _)| { let (x, y) = ((i % 96) as f32 - 48.0, (i / 96) as f32 - 48.0); (x * x + y * y).sqrt() }).collect();
+        let mut ds: Vec<f32> = a
+            .pixels
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.a() > 40)
+            .map(|(i, _)| {
+                let (x, y) = ((i % 96) as f32 - 48.0, (i / 96) as f32 - 48.0);
+                (x * x + y * y).sqrt()
+            })
+            .collect();
         ds.sort_by(f32::total_cmp);
         assert!(ds[ds.len() * 95 / 100] > ds[ds.len() / 2] * 1.6);
     }
@@ -464,4 +608,3 @@ mod tests {
         assert!(coverage(&smear_image(160, 48, 3)) > 0.08);
     }
 }
-

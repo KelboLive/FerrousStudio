@@ -4,8 +4,8 @@
 //! mixed 48 kHz float audio goes in over a loopback TCP socket, and FFmpeg
 //! scales, encodes and muxes to a file or a live ingest URL.
 
-pub mod es_mux;
 pub mod convert;
+pub mod es_mux;
 mod stats;
 
 use std::io::{BufRead, BufReader, Write};
@@ -18,7 +18,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, TrySendError};
-use ferrous_core::{AudioCodec, ConversionMode, EncoderSettings, RecordingFormat, VideoFrame, VideoSettings};
+use ferrous_core::{
+    AudioCodec, ConversionMode, EncoderSettings, RecordingFormat, VideoFrame, VideoSettings,
+};
 use ferrous_encode::{args, ffmpeg};
 use parking_lot::Mutex;
 
@@ -28,10 +30,19 @@ pub type AudioChunk = Arc<Vec<f32>>;
 
 #[derive(Clone, Debug)]
 pub enum Target {
-    File { path: PathBuf, format: RecordingFormat },
-    Stream { url: String },
+    File {
+        path: PathBuf,
+        format: RecordingFormat,
+    },
+    Stream {
+        url: String,
+    },
     /// Rolling MPEG-TS segments in `dir`, `segment_secs` long, `count` kept.
-    Replay { dir: PathBuf, segment_secs: u32, count: u32 },
+    Replay {
+        dir: PathBuf,
+        segment_secs: u32,
+        count: u32,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -108,14 +119,28 @@ pub fn recording_stem(filename_format: &str) -> String {
     let valid = !items.is_empty() && !items.iter().any(|i| matches!(i, Item::Error));
     let fmt = if valid { filename_format } else { DEFAULT };
     let raw = chrono::Local::now().format(fmt).to_string();
-    let mut stem: String = raw.chars().map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '-' } else { c }).collect();
+    let mut stem: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_control() || "<>:\"/\\|?*".contains(c) {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect();
     while stem.contains("..") {
         stem = stem.replace("..", ".");
     }
-    let stem = stem.trim_matches(|c: char| c == '.' || c == ' ').to_string();
+    let stem = stem
+        .trim_matches(|c: char| c == '.' || c == ' ')
+        .to_string();
     let upper = stem.to_ascii_uppercase();
     let base = upper.split('.').next().unwrap_or("");
-    let reserved = matches!(base, "CON" | "PRN" | "AUX" | "NUL") || (base.len() == 4 && (base.starts_with("COM") || base.starts_with("LPT")) && base.as_bytes()[3].is_ascii_digit());
+    let reserved = matches!(base, "CON" | "PRN" | "AUX" | "NUL")
+        || (base.len() == 4
+            && (base.starts_with("COM") || base.starts_with("LPT"))
+            && base.as_bytes()[3].is_ascii_digit());
     if stem.is_empty() || reserved {
         return chrono::Local::now().format(DEFAULT).to_string();
     }
@@ -142,9 +167,16 @@ pub fn set_gpu_nv12(on: bool) {
 /// [`resolved_conversion`] for a particular encoder: Ferrous also wins on
 /// "Auto" when the GPU hands over finished NV12 (no CPU work left to save
 /// by letting FFmpeg do it).
-pub fn effective_conversion(v: &VideoSettings, es: &ferrous_core::EncoderSettings) -> ConversionMode {
+pub fn effective_conversion(
+    v: &VideoSettings,
+    es: &ferrous_core::EncoderSettings,
+) -> ConversionMode {
     match resolved_conversion(v) {
-        ConversionMode::Ffmpeg if v.conversion == ConversionMode::Auto && GPU_NV12.load(std::sync::atomic::Ordering::Relaxed) && gpu_nv12_applies(v, es) => {
+        ConversionMode::Ffmpeg
+            if v.conversion == ConversionMode::Auto
+                && GPU_NV12.load(std::sync::atomic::Ordering::Relaxed)
+                && gpu_nv12_applies(v, es) =>
+        {
             ConversionMode::Ferrous
         }
         m => m,
@@ -155,9 +187,15 @@ pub fn effective_conversion(v: &VideoSettings, es: &ferrous_core::EncoderSetting
 pub fn resolved_conversion(v: &VideoSettings) -> ConversionMode {
     match v.conversion {
         ConversionMode::Auto => {
-            let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+            let cores = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4);
             let bgra_rate = v.base_width as u64 * v.base_height as u64 * v.fps as u64;
-            if bgra_rate > 1920 * 1080 * 60 || cores >= 8 { ConversionMode::Ferrous } else { ConversionMode::Ffmpeg }
+            if bgra_rate > 1920 * 1080 * 60 || cores >= 8 {
+                ConversionMode::Ferrous
+            } else {
+                ConversionMode::Ffmpeg
+            }
         }
         m => m,
     }
@@ -189,7 +227,21 @@ fn probe_input_queue_option(ffmpeg: &std::path::Path) {
         return;
     }
     let ok = ffmpeg::command(ffmpeg)
-        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-thread_queue_size", "8", "-f", "lavfi", "-i", "nullsrc=s=16x16:d=0.04", "-f", "null", "-"])
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-thread_queue_size",
+            "8",
+            "-f",
+            "lavfi",
+            "-i",
+            "nullsrc=s=16x16:d=0.04",
+            "-f",
+            "null",
+            "-",
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -219,13 +271,30 @@ pub fn build_args(cfg: &OutputConfig, audio_ports: &[u16]) -> Vec<String> {
 /// [`build_args`]; with `encoded` (an FFmpeg input format: `h264`, `hevc` or `obu` for AV1), the
 /// video arrives already compressed by Ferrous's own GPU encoder and FFmpeg only muxes it
 /// (`-c:v copy`), the way OBS hands its encoder output to the muxer.
-pub fn build_args_for(cfg: &OutputConfig, audio_ports: &[u16], encoded: Option<&str>) -> Vec<String> {
+pub fn build_args_for(
+    cfg: &OutputConfig,
+    audio_ports: &[u16],
+    encoded: Option<&str>,
+) -> Vec<String> {
     let v = &cfg.video;
     let mut a: Vec<String> = Vec::new();
     let mut push = |items: &[&str]| a.extend(items.iter().map(|s| s.to_string()));
 
-    push(&["-hide_banner", "-loglevel", "warning", "-stats", "-stats_period", "1", "-nostdin", "-y"]);
-    let hw = if encoded.is_some() { None } else { args::hw_upload(&cfg.encoder.encoder) };
+    push(&[
+        "-hide_banner",
+        "-loglevel",
+        "warning",
+        "-stats",
+        "-stats_period",
+        "1",
+        "-nostdin",
+        "-y",
+    ]);
+    let hw = if encoded.is_some() {
+        None
+    } else {
+        args::hw_upload(&cfg.encoder.encoder)
+    };
     if let Some((global, _)) = &hw {
         a.extend(global.iter().cloned());
     }
@@ -237,13 +306,34 @@ pub fn build_args_for(cfg: &OutputConfig, audio_ports: &[u16], encoded: Option<&
     if let Some(fmt) = encoded {
         // The frames arrive wrapped in a small container that carries their exact timestamps
         // (see `es_mux`); a bare stream has none, and newer FFmpeg then starves the audio input.
-        let container = es_mux::EsKind::from_format(fmt).map_or("mpegts", es_mux::EsKind::ffmpeg_format);
+        let container =
+            es_mux::EsKind::from_format(fmt).map_or("mpegts", es_mux::EsKind::ffmpeg_format);
         push(&[tqs(), &["-f", container, "-i", "pipe:0"]].concat());
     } else if converted {
         let (w, h) = encoder_input_size(v);
         let size = format!("{w}x{h}");
-        push(&[tqs(), &["-f", "rawvideo", "-pix_fmt", encoder_layout(&cfg.encoder).ffmpeg_pix_fmt()]].concat());
-        push(&["-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]);
+        push(
+            &[
+                tqs(),
+                &[
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    encoder_layout(&cfg.encoder).ffmpeg_pix_fmt(),
+                ],
+            ]
+            .concat(),
+        );
+        push(&[
+            "-color_range",
+            "tv",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+        ]);
         push(&["-video_size", &size, "-framerate", &fps, "-i", "pipe:0"]);
     } else {
         let size = format!("{}x{}", v.base_width, v.base_height);
@@ -253,7 +343,13 @@ pub fn build_args_for(cfg: &OutputConfig, audio_ports: &[u16], encoded: Option<&
     // Inputs 1..: one mixed audio track each.
     for port in audio_ports {
         let audio_url = format!("tcp://127.0.0.1:{port}?listen=1");
-        push(&[tqs(), &["-f", "f32le", "-ar", "48000", "-ac", "2", "-i", &audio_url]].concat());
+        push(
+            &[
+                tqs(),
+                &["-f", "f32le", "-ar", "48000", "-ac", "2", "-i", &audio_url],
+            ]
+            .concat(),
+        );
     }
     push(&["-map", "0:v"]);
     for i in 0..audio_ports.len() {
@@ -300,12 +396,19 @@ pub fn build_args_for(cfg: &OutputConfig, audio_ports: &[u16], encoded: Option<&
                 _ => {}
             }
             for (i, t) in cfg.tracks().iter().enumerate() {
-                push(&[&format!("-metadata:s:a:{i}"), &format!("title=Track {}", t + 1)]);
+                push(&[
+                    &format!("-metadata:s:a:{i}"),
+                    &format!("title=Track {}", t + 1),
+                ]);
             }
             push(&["-f", format.ffmpeg_muxer()]);
             a.push(path.to_string_lossy().into_owned());
         }
-        Target::Replay { dir, segment_secs, count } => {
+        Target::Replay {
+            dir,
+            segment_secs,
+            count,
+        } => {
             a.extend(args::audio_args(AudioCodec::Aac, cfg.audio_bitrate_kbps));
             let mut push = |items: &[&str]| a.extend(items.iter().map(|s| s.to_string()));
             // Keyframe on every segment boundary so clips can start anywhere.
@@ -318,13 +421,22 @@ pub fn build_args_for(cfg: &OutputConfig, audio_ports: &[u16], encoded: Option<&
             push(&["-f", "segment", "-segment_time", &segment_secs.to_string()]);
             // Timestamps run on across segments (no reset): saving joins the segments end to end, and
             // per-segment timestamps left a ~50 ms hole at every 2 s boundary (a visible hitch).
-            push(&["-segment_wrap", &count.to_string(), "-segment_format", "mpegts"]);
+            push(&[
+                "-segment_wrap",
+                &count.to_string(),
+                "-segment_format",
+                "mpegts",
+            ]);
             a.push(dir.join("seg%03d.ts").to_string_lossy().into_owned());
         }
         Target::Stream { url } => {
             let mux = stream_muxer(url);
             // Live protocols: FLV/RTMP needs AAC, WebRTC (WHIP) needs Opus.
-            let codec = if mux == "whip" { AudioCodec::Opus } else { AudioCodec::Aac };
+            let codec = if mux == "whip" {
+                AudioCodec::Opus
+            } else {
+                AudioCodec::Aac
+            };
             a.extend(args::audio_args(codec, cfg.audio_bitrate_kbps));
             let mut push = |items: &[&str]| a.extend(items.iter().map(|s| s.to_string()));
             push(&["-max_muxing_queue_size", "4096"]);
@@ -375,7 +487,10 @@ impl PacketSink {
         if self.closed.load(Ordering::Relaxed) {
             return false;
         }
-        match self.tx.send_timeout(VideoIn::Packet(packet), Duration::from_secs(2)) {
+        match self
+            .tx
+            .send_timeout(VideoIn::Packet(packet), Duration::from_secs(2))
+        {
             Ok(()) => true,
             Err(crossbeam_channel::SendTimeoutError::Timeout(_)) => {
                 self.stats.fail("FFmpeg stopped accepting video");
@@ -412,14 +527,29 @@ impl Output {
 
     /// An output whose video is compressed by Ferrous itself (`format`: `h264`, `hevc` or `obu`);
     /// feed it through the returned sink. FFmpeg only muxes and sends.
-    pub fn start_encoded(cfg: OutputConfig, audio: Vec<Receiver<AudioChunk>>, format: &str) -> anyhow::Result<(Self, PacketSink)> {
+    pub fn start_encoded(
+        cfg: OutputConfig,
+        audio: Vec<Receiver<AudioChunk>>,
+        format: &str,
+    ) -> anyhow::Result<(Self, PacketSink)> {
         let out = Self::start_with(cfg, audio, Some(format))?;
-        let tx = out.video_tx.clone().ok_or_else(|| anyhow::anyhow!("output has no video input"))?;
-        let sink = PacketSink { tx, stats: out.stats.clone(), closed: out.video_closed.clone() };
+        let tx = out
+            .video_tx
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("output has no video input"))?;
+        let sink = PacketSink {
+            tx,
+            stats: out.stats.clone(),
+            closed: out.video_closed.clone(),
+        };
         Ok((out, sink))
     }
 
-    fn start_with(cfg: OutputConfig, audio: Vec<Receiver<AudioChunk>>, encoded: Option<&str>) -> anyhow::Result<Self> {
+    fn start_with(
+        cfg: OutputConfig,
+        audio: Vec<Receiver<AudioChunk>>,
+        encoded: Option<&str>,
+    ) -> anyhow::Result<Self> {
         let mut ports = Vec::new();
         for _ in 0..audio.len() {
             let l = TcpListener::bind("127.0.0.1:0")?;
@@ -435,7 +565,9 @@ impl Output {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| anyhow::anyhow!("couldn't launch FFmpeg ({}): {e}", cfg.ffmpeg.display()))?;
+            .map_err(|e| {
+                anyhow::anyhow!("couldn't launch FFmpeg ({}): {e}", cfg.ffmpeg.display())
+            })?;
         let mut stdin = child.stdin.take().expect("stdin piped");
         let stderr = child.stderr.take().expect("stderr piped");
         let child = Arc::new(Mutex::new(child));
@@ -446,13 +578,21 @@ impl Output {
         let owed = Arc::new(AtomicU64::new(0));
         let audio_stop = Arc::new(AtomicBool::new(false));
         let frame_bytes = cfg.video.base_width as usize * cfg.video.base_height as usize * 4;
-        let converter = (effective_conversion(&cfg.video, &cfg.encoder) == ConversionMode::Ferrous).then(|| {
-            convert::Converter::new((cfg.video.base_width, cfg.video.base_height), encoder_input_size(&cfg.video), encoder_layout(&cfg.encoder))
-        });
+        let converter = (effective_conversion(&cfg.video, &cfg.encoder) == ConversionMode::Ferrous)
+            .then(|| {
+                convert::Converter::new(
+                    (cfg.video.base_width, cfg.video.base_height),
+                    encoder_input_size(&cfg.video),
+                    encoder_layout(&cfg.encoder),
+                )
+            });
         // A few frames of buffer; more just adds latency and memory.
         // (Compressed packets are small; give them more room so a muxer hiccup doesn't stall the encoder.)
-        let (video_tx, video_rx) = crossbeam_channel::bounded::<VideoIn>(if encoded.is_some() { 240 } else { 8 });
-        let mut es = encoded.and_then(es_mux::EsKind::from_format).map(|k| es_mux::EsMux::new(k, cfg.video.fps, encoder_input_size(&cfg.video)));
+        let (video_tx, video_rx) =
+            crossbeam_channel::bounded::<VideoIn>(if encoded.is_some() { 240 } else { 8 });
+        let mut es = encoded
+            .and_then(es_mux::EsKind::from_format)
+            .map(|k| es_mux::EsMux::new(k, cfg.video.fps, encoder_input_size(&cfg.video)));
         let mut es_buf = Vec::new();
         let video_closed = Arc::new(AtomicBool::new(false));
         let closed = video_closed.clone();
@@ -542,92 +682,106 @@ impl Output {
         let mut audio_threads = Vec::new();
         for (port, rx) in ports.iter().copied().zip(audio) {
             let (stop, stats) = (audio_stop.clone(), stats.clone());
-            audio_threads.push(thread::Builder::new().name("output-audio".into()).spawn(move || {
-                let deadline = Instant::now() + Duration::from_secs(15);
-                // FFmpeg opens this input only after it has read the start of the video, which can take
-                // seconds. Keep the audio from that wait (instead of letting the mixer drop it) so the
-                // sound starts with the first picture rather than seconds ahead of it.
-                let mut early: Vec<AudioChunk> = Vec::new();
-                let mut sock = loop {
-                    while let Ok(chunk) = rx.try_recv() {
-                        early.push(chunk);
-                    }
-                    match TcpStream::connect(("127.0.0.1", port)) {
-                        Ok(s) => break s,
-                        Err(_) if Instant::now() < deadline && !stop.load(Ordering::Relaxed) => {
-                            thread::sleep(Duration::from_millis(20))
+            audio_threads.push(thread::Builder::new().name("output-audio".into()).spawn(
+                move || {
+                    let deadline = Instant::now() + Duration::from_secs(15);
+                    // FFmpeg opens this input only after it has read the start of the video, which can take
+                    // seconds. Keep the audio from that wait (instead of letting the mixer drop it) so the
+                    // sound starts with the first picture rather than seconds ahead of it.
+                    let mut early: Vec<AudioChunk> = Vec::new();
+                    let mut sock = loop {
+                        while let Ok(chunk) = rx.try_recv() {
+                            early.push(chunk);
                         }
-                        Err(e) => {
-                            if !stop.load(Ordering::Relaxed) {
-                                stats.fail(&format!("FFmpeg audio input never opened: {e}"));
+                        match TcpStream::connect(("127.0.0.1", port)) {
+                            Ok(s) => break s,
+                            Err(_)
+                                if Instant::now() < deadline && !stop.load(Ordering::Relaxed) =>
+                            {
+                                thread::sleep(Duration::from_millis(20))
                             }
+                            Err(e) => {
+                                if !stop.load(Ordering::Relaxed) {
+                                    stats.fail(&format!("FFmpeg audio input never opened: {e}"));
+                                }
+                                return;
+                            }
+                        }
+                    };
+                    let _ = sock.set_nodelay(true);
+                    let mut bytes = Vec::with_capacity(480 * 2 * 4);
+                    for chunk in early.drain(..) {
+                        bytes.clear();
+                        for s in chunk.iter() {
+                            bytes.extend_from_slice(&s.to_le_bytes());
+                        }
+                        if sock.write_all(&bytes).is_err() {
                             return;
                         }
                     }
-                };
-                let _ = sock.set_nodelay(true);
-                let mut bytes = Vec::with_capacity(480 * 2 * 4);
-                for chunk in early.drain(..) {
-                    bytes.clear();
-                    for s in chunk.iter() {
-                        bytes.extend_from_slice(&s.to_le_bytes());
+                    while !stop.load(Ordering::Relaxed) {
+                        let Ok(chunk) = rx.recv_timeout(Duration::from_millis(100)) else {
+                            continue;
+                        };
+                        bytes.clear();
+                        for s in chunk.iter() {
+                            bytes.extend_from_slice(&s.to_le_bytes());
+                        }
+                        if sock.write_all(&bytes).is_err() {
+                            break;
+                        }
                     }
-                    if sock.write_all(&bytes).is_err() {
-                        return;
-                    }
-                }
-                while !stop.load(Ordering::Relaxed) {
-                    let Ok(chunk) = rx.recv_timeout(Duration::from_millis(100)) else { continue };
-                    bytes.clear();
-                    for s in chunk.iter() {
-                        bytes.extend_from_slice(&s.to_le_bytes());
-                    }
-                    if sock.write_all(&bytes).is_err() {
-                        break;
-                    }
-                }
-                let _ = sock.shutdown(Shutdown::Both);
-            })?);
+                    let _ = sock.shutdown(Shutdown::Both);
+                },
+            )?);
         }
 
         let log_thread = {
             let stats = stats.clone();
-            thread::Builder::new().name("output-log".into()).spawn(move || {
-                // FFmpeg separates progress updates with '\r', log lines with '\n'.
-                let mut reader = BufReader::new(stderr);
-                let mut buf = Vec::new();
-                loop {
-                    let chunk = match reader.fill_buf() {
-                        Ok([]) | Err(_) => break,
-                        Ok(c) => c,
-                    };
-                    let n = chunk.len();
-                    for &b in chunk {
-                        if b == b'\r' || b == b'\n' {
-                            if !buf.is_empty() {
-                                stats.ingest_line(&String::from_utf8_lossy(&buf));
-                                buf.clear();
+            thread::Builder::new()
+                .name("output-log".into())
+                .spawn(move || {
+                    // FFmpeg separates progress updates with '\r', log lines with '\n'.
+                    let mut reader = BufReader::new(stderr);
+                    let mut buf = Vec::new();
+                    loop {
+                        let chunk = match reader.fill_buf() {
+                            Ok([]) | Err(_) => break,
+                            Ok(c) => c,
+                        };
+                        let n = chunk.len();
+                        for &b in chunk {
+                            if b == b'\r' || b == b'\n' {
+                                if !buf.is_empty() {
+                                    stats.ingest_line(&String::from_utf8_lossy(&buf));
+                                    buf.clear();
+                                }
+                            } else if buf.len() < MAX_LOG_LINE {
+                                buf.push(b); // a runaway line without a break is cut, not stored whole
                             }
-                        } else if buf.len() < MAX_LOG_LINE {
-                            buf.push(b); // a runaway line without a break is cut, not stored whole
                         }
+                        reader.consume(n);
                     }
-                    reader.consume(n);
-                }
-                let _ = reader.fill_buf();
-            })?
+                    let _ = reader.fill_buf();
+                })?
         };
 
         Ok(Self {
             video_tx: Some(video_tx),
             encoded: encoded.is_some(),
-            nv12_input: encoded.is_none() && effective_conversion(&cfg.video, &cfg.encoder) == ConversionMode::Ferrous && gpu_nv12_applies(&cfg.video, &cfg.encoder),
+            nv12_input: encoded.is_none()
+                && effective_conversion(&cfg.video, &cfg.encoder) == ConversionMode::Ferrous
+                && gpu_nv12_applies(&cfg.video, &cfg.encoder),
             video_closed,
             owed_frames: owed,
             stats,
             child,
             audio_stop,
-            threads: { let mut t = vec![video_thread, log_thread]; t.extend(audio_threads); t },
+            threads: {
+                let mut t = vec![video_thread, log_thread];
+                t.extend(audio_threads);
+                t
+            },
             target: cfg.target,
             started: Instant::now(),
         })
@@ -756,7 +910,14 @@ impl Drop for Output {
 }
 
 /// Concatenates the newest replay segments covering `seconds` into `out`.
-pub fn save_replay(ffmpeg_path: &Path, dir: &Path, seconds: u32, segment_secs: u32, out: &Path, format: RecordingFormat) -> anyhow::Result<()> {
+pub fn save_replay(
+    ffmpeg_path: &Path,
+    dir: &Path,
+    seconds: u32,
+    segment_secs: u32,
+    out: &Path,
+    format: RecordingFormat,
+) -> anyhow::Result<()> {
     let mut segs: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(dir)?
         .filter_map(|e| e.ok())
         .map(|e| e.path())
@@ -772,13 +933,29 @@ pub fn save_replay(ffmpeg_path: &Path, dir: &Path, seconds: u32, segment_secs: u
     // MPEG-TS segments with continuous timestamps join byte for byte; FFmpeg's concat demuxer instead
     // spaced them by an estimated duration and left a gap of a few frames at every boundary.
     let mut cmd = ffmpeg::command(ffmpeg_path);
-    cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-f", "mpegts", "-i", "pipe:0"]);
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "mpegts",
+        "-i",
+        "pipe:0",
+    ]);
     cmd.args(["-map", "0", "-c", "copy"]);
-    if matches!(format, RecordingFormat::Mp4 | RecordingFormat::FragmentedMp4 | RecordingFormat::Mov) {
+    if matches!(
+        format,
+        RecordingFormat::Mp4 | RecordingFormat::FragmentedMp4 | RecordingFormat::Mov
+    ) {
         cmd.args(["-bsf:a", "aac_adtstoasc", "-movflags", "+faststart"]);
     }
     cmd.args(["-f", format.ffmpeg_muxer()]).arg(out);
-    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?;
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
     let mut stdin = child.stdin.take().expect("piped stdin");
     let files: Vec<PathBuf> = chosen.iter().map(|(_, p)| p.clone()).collect();
     let feeder = std::thread::spawn(move || {
@@ -794,7 +971,10 @@ pub fn save_replay(ffmpeg_path: &Path, dir: &Path, seconds: u32, segment_secs: u
     let o = child.wait_with_output()?;
     let _ = feeder.join();
     if !o.status.success() {
-        anyhow::bail!("saving replay failed: {}", String::from_utf8_lossy(&o.stderr).trim());
+        anyhow::bail!(
+            "saving replay failed: {}",
+            String::from_utf8_lossy(&o.stderr).trim()
+        );
     }
     Ok(())
 }
@@ -809,9 +989,12 @@ fn secrets_in(argv: &[String]) -> Vec<String> {
     for a in argv {
         let lower = a.to_ascii_lowercase();
         let secret = if lower.starts_with("srt://") {
-            a.split(['?', '&']).find_map(|p| p.strip_prefix("streamid=")).map(str::to_string)
+            a.split(['?', '&'])
+                .find_map(|p| p.strip_prefix("streamid="))
+                .map(str::to_string)
         } else if lower.starts_with("rtmp") || lower.starts_with("http") {
-            a.rfind('/').map(|i| a[i + 1..].split('?').next().unwrap_or("").to_string())
+            a.rfind('/')
+                .map(|i| a[i + 1..].split('?').next().unwrap_or("").to_string())
         } else {
             None
         };
@@ -829,7 +1012,8 @@ fn redact(argv: &[String]) -> Vec<String> {
     argv.iter()
         .map(|a| {
             let lower = a.to_ascii_lowercase();
-            if lower.starts_with("rtmp") || lower.starts_with("srt://") || lower.starts_with("http") {
+            if lower.starts_with("rtmp") || lower.starts_with("srt://") || lower.starts_with("http")
+            {
                 match a.rfind('/') {
                     Some(i) if !lower.starts_with("srt://") => format!("{}/****", &a[..i]),
                     _ => a.split('?').next().unwrap_or("").to_string() + "?****",
@@ -858,9 +1042,41 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         // The same segmenting as the replay buffer, from a B-frame stream with audio.
         let ok = ffmpeg::command(ff)
-            .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=60", "-f", "lavfi", "-i", "sine", "-t", "9"])
-            .args(["-c:v", "libx264", "-bf", "3", "-force_key_frames", "expr:gte(t,n_forced*2)", "-c:a", "aac"])
-            .args(["-f", "segment", "-segment_time", "2", "-segment_wrap", "18", "-segment_format", "mpegts"])
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x180:rate=60",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine",
+                "-t",
+                "9",
+            ])
+            .args([
+                "-c:v",
+                "libx264",
+                "-bf",
+                "3",
+                "-force_key_frames",
+                "expr:gte(t,n_forced*2)",
+                "-c:a",
+                "aac",
+            ])
+            .args([
+                "-f",
+                "segment",
+                "-segment_time",
+                "2",
+                "-segment_wrap",
+                "18",
+                "-segment_format",
+                "mpegts",
+            ])
             .arg(dir.join("seg%03d.ts"))
             .status()
             .unwrap()
@@ -870,11 +1086,23 @@ mod tests {
         save_replay(ff, &dir, 6, 2, &out, RecordingFormat::Mkv).unwrap();
         for stream in ["v", "a"] {
             let o = std::process::Command::new("ffprobe")
-                .args(["-v", "error", "-select_streams", stream, "-show_entries", "packet=pts_time", "-of", "csv=p=0"])
+                .args([
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    stream,
+                    "-show_entries",
+                    "packet=pts_time",
+                    "-of",
+                    "csv=p=0",
+                ])
                 .arg(&out)
                 .output()
                 .unwrap();
-            let mut t: Vec<f64> = String::from_utf8_lossy(&o.stdout).lines().filter_map(|l| l.trim().trim_end_matches(',').parse().ok()).collect();
+            let mut t: Vec<f64> = String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .filter_map(|l| l.trim().trim_end_matches(',').parse().ok())
+                .collect();
             t.sort_by(f64::total_cmp);
             assert!(t.len() > 100, "{stream}: {} packets", t.len());
             let worst = t.windows(2).map(|w| w[1] - w[0]).fold(0.0, f64::max);
@@ -885,9 +1113,18 @@ mod tests {
 
     #[test]
     fn urls() {
-        assert_eq!(stream_url("rtmp://live.twitch.tv/app/", "abc"), "rtmp://live.twitch.tv/app/abc");
-        assert_eq!(stream_url("srt://host:9000", "k"), "srt://host:9000?streamid=k");
-        assert_eq!(stream_muxer("rtmps://a.rtmps.youtube.com:443/live2/x"), "flv");
+        assert_eq!(
+            stream_url("rtmp://live.twitch.tv/app/", "abc"),
+            "rtmp://live.twitch.tv/app/abc"
+        );
+        assert_eq!(
+            stream_url("srt://host:9000", "k"),
+            "srt://host:9000?streamid=k"
+        );
+        assert_eq!(
+            stream_muxer("rtmps://a.rtmps.youtube.com:443/live2/x"),
+            "flv"
+        );
         assert_eq!(stream_muxer("srt://x:1"), "mpegts");
         assert_eq!(stream_muxer("https://whip.example/endpoint"), "whip");
     }
@@ -898,15 +1135,29 @@ mod tests {
         let j = build_args_for(&c, &[5000], Some("h264")).join(" ");
         assert!(j.contains("-f mpegts -i pipe:0"), "{j}");
         assert!(j.contains("-c:v copy"), "{j}");
-        assert!(!j.contains("-c:v h264_nvenc") && !j.contains("-vf") && !j.contains("-fps_mode"), "{j}");
+        assert!(
+            !j.contains("-c:v h264_nvenc") && !j.contains("-vf") && !j.contains("-fps_mode"),
+            "{j}"
+        );
     }
 
     fn cfg(encoder: &str, conversion: ConversionMode) -> OutputConfig {
         OutputConfig {
             ffmpeg: "ffmpeg".into(),
-            target: Target::File { path: "out.mkv".into(), format: RecordingFormat::Mkv },
-            video: VideoSettings { output_width: 1280, output_height: 720, conversion, ..Default::default() },
-            encoder: EncoderSettings { encoder: encoder.into(), ..EncoderSettings::recording_default() },
+            target: Target::File {
+                path: "out.mkv".into(),
+                format: RecordingFormat::Mkv,
+            },
+            video: VideoSettings {
+                output_width: 1280,
+                output_height: 720,
+                conversion,
+                ..Default::default()
+            },
+            encoder: EncoderSettings {
+                encoder: encoder.into(),
+                ..EncoderSettings::recording_default()
+            },
             audio_codec: AudioCodec::Aac,
             audio_bitrate_kbps: 192,
             audio_tracks: vec![],
@@ -925,8 +1176,14 @@ mod tests {
     #[test]
     fn args_ferrous_conversion_pipes_yuv_at_output_size() {
         let j = build_args(&cfg("libx264", ConversionMode::Ferrous), &[5000]).join(" ");
-        assert!(j.contains("-pix_fmt yuv420p -color_range tv -colorspace bt709"), "{j}");
-        assert!(j.contains("-video_size 1280x720 -framerate 60 -i pipe:0"), "{j}");
+        assert!(
+            j.contains("-pix_fmt yuv420p -color_range tv -colorspace bt709"),
+            "{j}"
+        );
+        assert!(
+            j.contains("-video_size 1280x720 -framerate 60 -i pipe:0"),
+            "{j}"
+        );
         assert!(!j.contains("scale="), "{j}");
         let j = build_args(&cfg("h264_nvenc", ConversionMode::Ferrous), &[5000]).join(" ");
         assert!(j.contains("-pix_fmt nv12"), "{j}");
@@ -936,10 +1193,19 @@ mod tests {
     fn vendor_neutral_gpu_encoders_upload_to_the_device() {
         let j = build_args(&cfg("hevc_d3d12va", ConversionMode::Ferrous), &[5000]).join(" ");
         // The device comes before the inputs (-thread_queue_size follows only when this FFmpeg accepts it).
-        assert!(j.contains("-y -init_hw_device d3d12va=ember -filter_hw_device ember -"), "{j}");
-        assert!(j.find("-init_hw_device").unwrap() < j.find("-i pipe:0").unwrap(), "{j}");
+        assert!(
+            j.contains("-y -init_hw_device d3d12va=ember -filter_hw_device ember -"),
+            "{j}"
+        );
+        assert!(
+            j.find("-init_hw_device").unwrap() < j.find("-i pipe:0").unwrap(),
+            "{j}"
+        );
         assert!(j.contains("-vf hwupload"), "{j}");
-        assert!(j.contains("-rc_mode") && j.contains("-c:v hevc_d3d12va"), "{j}");
+        assert!(
+            j.contains("-rc_mode") && j.contains("-c:v hevc_d3d12va"),
+            "{j}"
+        );
         let j = build_args(&cfg("av1_vulkan", ConversionMode::Ffmpeg), &[5000]).join(" ");
         assert!(j.contains("-init_hw_device vulkan=ember"), "{j}");
         assert!(j.contains("format=nv12,hwupload"), "{j}");
@@ -967,7 +1233,9 @@ mod tests {
         std::thread::spawn(move || {
             let _ = done_tx.send(out.stop().is_err());
         });
-        let killed = done_rx.recv_timeout(std::time::Duration::from_secs(10)).expect("Stop hung on a stalled FFmpeg");
+        let killed = done_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("Stop hung on a stalled FFmpeg");
         assert!(killed, "a stalled FFmpeg should be reported as killed");
     }
 
@@ -976,7 +1244,11 @@ mod tests {
     #[test]
     fn ferrous_conversion_matches_ffmpeg_conversion() {
         let ffmpeg = std::path::PathBuf::from("ffmpeg");
-        if std::process::Command::new(&ffmpeg).arg("-version").output().is_err() {
+        if std::process::Command::new(&ffmpeg)
+            .arg("-version")
+            .output()
+            .is_err()
+        {
             eprintln!("no ffmpeg; skipping");
             return;
         }
@@ -998,10 +1270,21 @@ mod tests {
             let path = dir.join(name);
             let mut c = cfg("libx264", mode);
             c.ffmpeg = ffmpeg.clone();
-            c.video = VideoSettings { base_width: w, base_height: h, output_width: 320, output_height: 180, fps: 30, conversion: mode, ..Default::default() };
+            c.video = VideoSettings {
+                base_width: w,
+                base_height: h,
+                output_width: 320,
+                output_height: 180,
+                fps: 30,
+                conversion: mode,
+                ..Default::default()
+            };
             c.encoder.rate_control = ferrous_core::RateControl::Quality;
             c.encoder.quality = 0; // lossless-ish
-            c.target = Target::File { path: path.clone(), format: RecordingFormat::Mkv };
+            c.target = Target::File {
+                path: path.clone(),
+                format: RecordingFormat::Mkv,
+            };
             // FFmpeg waits for audio before reading video, so feed silence.
             let (tx, rx) = crossbeam_channel::unbounded();
             let out = Output::start(c, vec![rx]).unwrap();
@@ -1014,15 +1297,27 @@ mod tests {
             }
             out.stop().unwrap();
             let o = std::process::Command::new(&ffmpeg)
-                .args(["-v", "error", "-i"]).arg(&path)
+                .args(["-v", "error", "-i"])
+                .arg(&path)
                 .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
-                .output().unwrap();
-            assert_eq!(o.stdout.len(), 320 * 180 * 3, "{}", String::from_utf8_lossy(&o.stderr));
+                .output()
+                .unwrap();
+            assert_eq!(
+                o.stdout.len(),
+                320 * 180 * 3,
+                "{}",
+                String::from_utf8_lossy(&o.stderr)
+            );
             o.stdout
         };
         let a = decode(ConversionMode::Ferrous, "ember.mkv");
         let b = decode(ConversionMode::Ffmpeg, "ffmpeg.mkv");
-        let mse = a.iter().zip(&b).map(|(x, y)| (*x as f64 - *y as f64).powi(2)).sum::<f64>() / a.len() as f64;
+        let mse = a
+            .iter()
+            .zip(&b)
+            .map(|(x, y)| (*x as f64 - *y as f64).powi(2))
+            .sum::<f64>()
+            / a.len() as f64;
         let psnr = 10.0 * (255.0f64 * 255.0 / mse.max(1e-9)).log10();
         println!("Ferrous Studio vs FFmpeg conversion PSNR: {psnr:.1} dB");
         assert!(psnr > 30.0, "PSNR {psnr:.1} dB");
@@ -1031,7 +1326,11 @@ mod tests {
     /// Throughput of the converter on a 1080p and a 4K canvas.
     #[test]
     fn converter_throughput() {
-        for (w, h, ow, oh) in [(1920u32, 1080u32, 1920u32, 1080u32), (3840, 2160, 3840, 2160), (3840, 2160, 1920, 1080)] {
+        for (w, h, ow, oh) in [
+            (1920u32, 1080u32, 1920u32, 1080u32),
+            (3840, 2160, 3840, 2160),
+            (3840, 2160, 1920, 1080),
+        ] {
             let src = vec![128u8; (w * h * 4) as usize];
             let c = convert::Converter::new((w, h), (ow, oh), convert::YuvLayout::Nv12);
             let mut out = Vec::new();
@@ -1049,7 +1348,9 @@ mod tests {
 
     #[test]
     fn ffmpeg_messages_lose_the_stream_key() {
-        let argv: Vec<String> = ["-f", "flv", "rtmp://live.example.com/app/abcd-1234-secret"].map(String::from).to_vec();
+        let argv: Vec<String> = ["-f", "flv", "rtmp://live.example.com/app/abcd-1234-secret"]
+            .map(String::from)
+            .to_vec();
         let stats = OutputStats::default();
         stats.set_secrets(secrets_in(&argv));
         stats.ingest_line("[tcp @ 0x1] Connection to tcp://live.example.com failed; Failed to open rtmp://live.example.com/app/abcd-1234-secret");
@@ -1064,7 +1365,10 @@ mod tests {
     fn recording_names_stay_inside_the_folder() {
         for bad in ["../../evil", "a/b\\c", "%Q%!", "", "CON", "..", "x:y*z"] {
             let s = recording_stem(bad);
-            assert!(!s.is_empty() && !s.contains(['/', '\\', ':', '*']) && !s.contains(".."), "{bad:?} -> {s:?}");
+            assert!(
+                !s.is_empty() && !s.contains(['/', '\\', ':', '*']) && !s.contains(".."),
+                "{bad:?} -> {s:?}"
+            );
         }
         assert_eq!(recording_stem("clip"), "clip");
     }

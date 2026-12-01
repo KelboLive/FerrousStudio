@@ -40,12 +40,15 @@ pub struct FerrousFrame {
 pub type CreateFn = unsafe extern "C" fn(settings_json: *const c_char) -> *mut c_void;
 pub type DestroyFn = unsafe extern "C" fn(instance: *mut c_void);
 /// Video sources: the size of the next frame.
-pub type VideoSizeFn = unsafe extern "C" fn(instance: *mut c_void, width: *mut u32, height: *mut u32);
+pub type VideoSizeFn =
+    unsafe extern "C" fn(instance: *mut c_void, width: *mut u32, height: *mut u32);
 /// Video sources fill `frame`; video filters modify it in place.
 /// `time_ns` is nanoseconds since the instance was created.
-pub type VideoRenderFn = unsafe extern "C" fn(instance: *mut c_void, frame: *mut FerrousFrame, time_ns: u64);
+pub type VideoRenderFn =
+    unsafe extern "C" fn(instance: *mut c_void, frame: *mut FerrousFrame, time_ns: u64);
 /// Audio filters process `frames` stereo frames in place.
-pub type AudioProcessFn = unsafe extern "C" fn(instance: *mut c_void, samples: *mut f32, frames: u32);
+pub type AudioProcessFn =
+    unsafe extern "C" fn(instance: *mut c_void, samples: *mut f32, frames: u32);
 
 #[repr(C)]
 pub struct FerrousPluginDesc {

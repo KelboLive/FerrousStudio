@@ -26,14 +26,20 @@ pub struct RtmpCredentials {
 
 impl From<&LiveSession> for RtmpCredentials {
     fn from(s: &LiveSession) -> Self {
-        Self { server: s.rtmp_url.clone(), key: s.stream_key.clone() }
+        Self {
+            server: s.rtmp_url.clone(),
+            key: s.stream_key.clone(),
+        }
     }
 }
 
 // Never print the stream key.
 impl std::fmt::Debug for RtmpCredentials {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RtmpCredentials").field("server", &self.server).field("key", &"<redacted>").finish()
+        f.debug_struct("RtmpCredentials")
+            .field("server", &self.server)
+            .field("key", &"<redacted>")
+            .finish()
     }
 }
 
@@ -53,7 +59,11 @@ pub struct TikTokLive {
 
 impl TikTokLive {
     pub fn new(client: StreamlabsClient) -> Self {
-        Self { client, session: None, session_file: None }
+        Self {
+            client,
+            session: None,
+            session_file: None,
+        }
     }
 
     /// Remember the running room's id on disk (id only, never the key) so a room
@@ -66,8 +76,12 @@ impl TikTokLive {
     /// End a room left over from a previous run. Returns `true` if one was found.
     /// The file is removed either way, so a stale id can't be retried forever.
     pub async fn recover_orphan(&self) -> Result<bool> {
-        let Some(path) = &self.session_file else { return Ok(false) };
-        let Ok(id) = std::fs::read_to_string(path) else { return Ok(false) };
+        let Some(path) = &self.session_file else {
+            return Ok(false);
+        };
+        let Ok(id) = std::fs::read_to_string(path) else {
+            return Ok(false);
+        };
         let id = id.trim().to_owned();
         let _ = std::fs::remove_file(path);
         if id.is_empty() {
@@ -101,7 +115,11 @@ impl TikTokLive {
             .client
             .start(&StartRequest {
                 title: params.title.clone(),
-                category_id: params.category.as_ref().map(|c| c.game_mask_id.clone()).unwrap_or_default(),
+                category_id: params
+                    .category
+                    .as_ref()
+                    .map(|c| c.game_mask_id.clone())
+                    .unwrap_or_default(),
                 mature: params.mature,
             })
             .await?;
@@ -112,7 +130,11 @@ impl TikTokLive {
     }
 
     /// Convenience: `go_live` + write the result into the host's RTMP fields.
-    pub async fn go_live_into(&mut self, params: &LiveParams, host: &mut dyn RtmpHost) -> Result<()> {
+    pub async fn go_live_into(
+        &mut self,
+        params: &LiveParams,
+        host: &mut dyn RtmpHost,
+    ) -> Result<()> {
         let s = self.go_live(params).await?;
         host.set_custom_rtmp(&s.rtmp_url, &s.stream_key);
         Ok(())

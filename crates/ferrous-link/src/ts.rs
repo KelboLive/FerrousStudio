@@ -37,7 +37,9 @@ impl Scanner {
         let mut at = 0;
         loop {
             // Resynchronise on 0x47 that repeats at the packet interval.
-            while at + PACKET < self.carry.len() && !(self.carry[at] == 0x47 && self.carry[at + PACKET] == 0x47) {
+            while at + PACKET < self.carry.len()
+                && !(self.carry[at] == 0x47 && self.carry[at + PACKET] == 0x47)
+            {
                 at += 1;
             }
             if at + PACKET > self.carry.len() {
@@ -68,7 +70,10 @@ impl Scanner {
                 let ptr = p[4] as usize;
                 let t = 5 + ptr;
                 if t + 12 <= PACKET && p[t] == 0 {
-                    let (prog, pm) = (u16::from_be_bytes([p[t + 8], p[t + 9]]), pid(&[0, p[t + 10], p[t + 11]]));
+                    let (prog, pm) = (
+                        u16::from_be_bytes([p[t + 8], p[t + 9]]),
+                        pid(&[0, p[t + 10], p[t + 11]]),
+                    );
                     if prog != 0 {
                         self.pmt_pid = Some(pm);
                     }
@@ -121,7 +126,12 @@ mod tests {
 
     #[test]
     fn finds_keyframes_and_remembers_tables_across_odd_chunks() {
-        let (a, b, c, d) = (pat(0x1000), pkt(0x1000, true, None), pkt(0x100, true, Some(0x40)), pkt(0x100, false, None));
+        let (a, b, c, d) = (
+            pat(0x1000),
+            pkt(0x1000, true, None),
+            pkt(0x100, true, Some(0x40)),
+            pkt(0x100, false, None),
+        );
         let mut stream = vec![0x12, 0x34, 0x56]; // junk before sync
         for p in [&a, &b, &c, &d, &d] {
             stream.extend_from_slice(p);
@@ -133,7 +143,10 @@ mod tests {
         }
         // The final packet can't be confirmed until another follows.
         let kinds: Vec<_> = got.iter().map(|g| g.1).collect();
-        assert_eq!(&kinds[..4], &[Packet::Pat, Packet::Pmt, Packet::Keyframe, Packet::Other]);
+        assert_eq!(
+            &kinds[..4],
+            &[Packet::Pat, Packet::Pmt, Packet::Keyframe, Packet::Other]
+        );
         assert!(s.pat.is_some() && s.pmt.is_some());
     }
 }

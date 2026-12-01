@@ -22,9 +22,13 @@ use windows::core::{Interface, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HMODULE, LUID};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::*;
-use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Fence, ID3D12Resource, D3D12_FENCE_FLAG_SHARED};
+use windows::Win32::Graphics::Direct3D12::{
+    ID3D12Device, ID3D12Fence, ID3D12Resource, D3D12_FENCE_FLAG_SHARED,
+};
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4, IDXGIResource1};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4, IDXGIResource1,
+};
 
 use crate::sys::*;
 use crate::{check, struct_ver, Api, Codec, Config, Rate, Sink, Stats};
@@ -92,7 +96,8 @@ impl GpuEncoder {
             Some(&mut context),
         )?;
         let device: ID3D11Device = device.ok_or_else(|| anyhow::anyhow!("no D3D11 device"))?;
-        let context: ID3D11DeviceContext = context.ok_or_else(|| anyhow::anyhow!("no D3D11 context"))?;
+        let context: ID3D11DeviceContext =
+            context.ok_or_else(|| anyhow::anyhow!("no D3D11 context"))?;
         let device5: ID3D11Device5 = device.cast()?;
         let context4: ID3D11DeviceContext4 = context.cast()?;
 
@@ -118,11 +123,15 @@ impl GpuEncoder {
             MipLevels: 1,
             ArraySize: 1,
             Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
             Usage: D3D11_USAGE_DEFAULT,
             BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
             CPUAccessFlags: 0,
-            MiscFlags: (D3D11_RESOURCE_MISC_SHARED.0 | D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0) as u32,
+            MiscFlags: (D3D11_RESOURCE_MISC_SHARED.0 | D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0)
+                as u32,
         };
         let mut slots11 = Vec::new();
         let mut slots12 = Vec::new();
@@ -130,7 +139,11 @@ impl GpuEncoder {
             let mut tex: Option<ID3D11Texture2D> = None;
             device.CreateTexture2D(&bgra_desc, None, Some(&mut tex))?;
             let tex = tex.ok_or_else(|| anyhow::anyhow!("no slot texture"))?;
-            let h = tex.cast::<IDXGIResource1>()?.CreateSharedHandle(None, 0x8000_0001, PCWSTR::null())?;
+            let h = tex.cast::<IDXGIResource1>()?.CreateSharedHandle(
+                None,
+                0x8000_0001,
+                PCWSTR::null(),
+            )?;
             let mut res: Option<ID3D12Resource> = None;
             let r = d3d12.OpenSharedHandle(h, &mut res);
             let _ = CloseHandle(h);
@@ -143,7 +156,10 @@ impl GpuEncoder {
         let (ow, oh) = config.output;
         let vdev: ID3D11VideoDevice = device.cast()?;
         let vctx: ID3D11VideoContext1 = context.cast()?;
-        let rate = DXGI_RATIONAL { Numerator: config.fps.max(1), Denominator: 1 };
+        let rate = DXGI_RATIONAL {
+            Numerator: config.fps.max(1),
+            Denominator: 1,
+        };
         let content = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
             InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
             InputFrameRate: rate,
@@ -164,7 +180,12 @@ impl GpuEncoder {
             let desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
                 FourCC: 0,
                 ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: 0 } },
+                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPIV {
+                        MipSlice: 0,
+                        ArraySlice: 0,
+                    },
+                },
             };
             let mut v = None;
             vdev.CreateVideoProcessorInputView(t, &vp_enum, &desc, Some(&mut v))?;
@@ -174,7 +195,11 @@ impl GpuEncoder {
         // NVENC session on the D3D11 device, and its pool of NV12 inputs and bitstream buffers.
         let session = Session::open(api.clone(), device.as_raw())?;
         let lookahead = if config.lookahead { 20 } else { 0 };
-        let bframes = if config.codec == Codec::Av1 { 0 } else { config.bframes.min(4) };
+        let bframes = if config.codec == Codec::Av1 {
+            0
+        } else {
+            config.bframes.min(4)
+        };
         let pool = 4 + lookahead as usize + bframes as usize;
         let enc = session.initialize(&config, lookahead, bframes)?;
         let nv12_desc = D3D11_TEXTURE2D_DESC {
@@ -183,7 +208,10 @@ impl GpuEncoder {
             MipLevels: 1,
             ArraySize: 1,
             Format: DXGI_FORMAT_NV12,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
             Usage: D3D11_USAGE_DEFAULT,
             BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
             CPUAccessFlags: 0,
@@ -196,13 +224,21 @@ impl GpuEncoder {
             let tex = tex.ok_or_else(|| anyhow::anyhow!("no NV12 texture"))?;
             let desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
                 ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 } },
+                Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+                },
             };
             let mut view = None;
             vdev.CreateVideoProcessorOutputView(&tex, &vp_enum, &desc, Some(&mut view))?;
             let registered = enc.register(tex.as_raw(), ow, oh)?;
             let bitstream = enc.bitstream_buffer()?;
-            frames.push(NvFrame { tex, view: view.ok_or_else(|| anyhow::anyhow!("no output view"))?, registered, mapped: std::ptr::null_mut(), bitstream });
+            frames.push(NvFrame {
+                tex,
+                view: view.ok_or_else(|| anyhow::anyhow!("no output view"))?,
+                registered,
+                mapped: std::ptr::null_mut(),
+                bitstream,
+            });
         }
 
         let stats = Arc::new(Stats::default());
@@ -232,14 +268,38 @@ impl GpuEncoder {
             _api: api,
         };
         let job_rx = SendBox((worker, rx));
-        let thread = std::thread::Builder::new().name("gpu-encoder".into()).spawn(move || {
-            // (Bind the box whole, so the closure captures the Send wrapper and not its fields.)
-            let boxed = job_rx;
-            let SendBox((mut w, rx)) = boxed;
-            w.run(rx);
-        })?;
-        log::info!("GPU encoder: {:?} {}x{} -> {}x{} at {} fps, {:?}, p{}", config.codec, iw, ih, ow, oh, config.fps, config.rate, config.preset);
-        Ok(Self { slots: slots12, last_use: [0; SLOTS], ready, free, value: 0, next: 0, sent_pts: None, tx: Some(tx), thread: Some(thread), stats, config })
+        let thread = std::thread::Builder::new()
+            .name("gpu-encoder".into())
+            .spawn(move || {
+                // (Bind the box whole, so the closure captures the Send wrapper and not its fields.)
+                let boxed = job_rx;
+                let SendBox((mut w, rx)) = boxed;
+                w.run(rx);
+            })?;
+        log::info!(
+            "GPU encoder: {:?} {}x{} -> {}x{} at {} fps, {:?}, p{}",
+            config.codec,
+            iw,
+            ih,
+            ow,
+            oh,
+            config.fps,
+            config.rate,
+            config.preset
+        );
+        Ok(Self {
+            slots: slots12,
+            last_use: [0; SLOTS],
+            ready,
+            free,
+            value: 0,
+            next: 0,
+            sent_pts: None,
+            tx: Some(tx),
+            thread: Some(thread),
+            stats,
+            config,
+        })
     }
 
     /// The shared slot textures, for the renderer to wrap and copy into.
@@ -271,14 +331,21 @@ impl GpuEncoder {
             return None;
         }
         self.value += 1;
-        Some(Pending { slot, value: self.value })
+        Some(Pending {
+            slot,
+            value: self.value,
+        })
     }
 
     /// The copy for `p` has been submitted (with the ready fence signalled after it).
     pub fn submitted(&mut self, p: Pending, pts: u64) {
         self.last_use[p.slot] = p.value;
         self.next = (p.slot + 1) % SLOTS;
-        self.send(Job::Frame { slot: p.slot, ready: p.value, pts });
+        self.send(Job::Frame {
+            slot: p.slot,
+            ready: p.value,
+            pts,
+        });
     }
 
     /// Called once per output frame after the program picture was produced: if no new frame was
@@ -330,14 +397,19 @@ impl Session {
         p.device = device;
         p.apiVersion = NVENCAPI_VERSION;
         let mut enc = std::ptr::null_mut();
-        let open = api.f.nvEncOpenEncodeSessionEx.ok_or_else(|| anyhow::anyhow!("NVENC: no open-session entry"))?;
+        let open = api
+            .f
+            .nvEncOpenEncodeSessionEx
+            .ok_or_else(|| anyhow::anyhow!("NVENC: no open-session entry"))?;
         check("open session", open(&mut p, &mut enc))?;
         Ok(Self { api, enc })
     }
 
     /// An encoder capability for `codec` (0 when it can't be read).
     unsafe fn cap(&self, codec: GUID, cap: NV_ENC_CAPS) -> i32 {
-        let Some(get) = self.api.f.nvEncGetEncodeCaps else { return 0 };
+        let Some(get) = self.api.f.nvEncGetEncodeCaps else {
+            return 0;
+        };
         let mut param: NV_ENC_CAPS_PARAM = std::mem::zeroed();
         param.version = struct_ver(1);
         param.capsToQuery = cap;
@@ -356,8 +428,13 @@ impl Session {
         let mut pc: NV_ENC_PRESET_CONFIG = std::mem::zeroed();
         pc.version = struct_ver(5) | (1 << 31);
         pc.presetCfg.version = struct_ver(9) | (1 << 31);
-        let get = f.nvEncGetEncodePresetConfigEx.ok_or_else(|| anyhow::anyhow!("no preset query"))?;
-        check("preset config", get(self.enc, codec, preset, tuning, &mut pc))?;
+        let get = f
+            .nvEncGetEncodePresetConfigEx
+            .ok_or_else(|| anyhow::anyhow!("no preset query"))?;
+        check(
+            "preset config",
+            get(self.enc, codec, preset, tuning, &mut pc),
+        )?;
         let mut c = pc.presetCfg;
         let gop = cfg.keyframe_interval_frames.max(1);
         c.gopLength = gop;
@@ -387,7 +464,11 @@ impl Session {
             Rate::Cqp(q) => {
                 rc.rateControlMode = _NV_ENC_PARAMS_RC_MODE_NV_ENC_PARAMS_RC_CONSTQP;
                 let q = u32::from(q.min(51));
-                rc.constQP = NV_ENC_QP { qpInterP: q, qpInterB: q, qpIntra: q };
+                rc.constQP = NV_ENC_QP {
+                    qpInterP: q,
+                    qpInterB: q,
+                    qpIntra: q,
+                };
             }
         }
         rc.set_enableAQ(1);
@@ -410,7 +491,10 @@ impl Session {
         // Only where the caller asks (recordings): on a real TikTok stream (HEVC, 3 B-frames) the picture froze
         // while the sound carried on, and with B-frames at 0 it moved, so live streams keep it off until that is
         // understood. FERROUS_NVENC_BREF forces it on for every output, to test.
-        let b_ref = (cfg.b_ref || std::env::var_os("FERROUS_NVENC_BREF").is_some()) && cfg.codec == Codec::Hevc && bframes >= 2 && self.cap(codec, _NV_ENC_CAPS_NV_ENC_CAPS_SUPPORT_BFRAME_REF_MODE) & 2 != 0;
+        let b_ref = (cfg.b_ref || std::env::var_os("FERROUS_NVENC_BREF").is_some())
+            && cfg.codec == Codec::Hevc
+            && bframes >= 2
+            && self.cap(codec, _NV_ENC_CAPS_NV_ENC_CAPS_SUPPORT_BFRAME_REF_MODE) & 2 != 0;
         // BT.709, limited range, signalled in the stream so players show the right colours.
         match cfg.codec {
             Codec::H264 => {
@@ -433,7 +517,8 @@ impl Session {
                 a.idrPeriod = gop;
                 a.set_repeatSeqHdr(1);
                 a.colorPrimaries = _NV_ENC_VUI_COLOR_PRIMARIES_NV_ENC_VUI_COLOR_PRIMARIES_BT709;
-                a.transferCharacteristics = _NV_ENC_VUI_TRANSFER_CHARACTERISTIC_NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
+                a.transferCharacteristics =
+                    _NV_ENC_VUI_TRANSFER_CHARACTERISTIC_NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
                 a.matrixCoefficients = _NV_ENC_VUI_MATRIX_COEFFS_NV_ENC_VUI_MATRIX_COEFFS_BT709;
                 a.colorRange = 0;
             }
@@ -455,13 +540,18 @@ impl Session {
         init.enablePTD = 1;
         init.encodeConfig = &mut c;
         init.tuningInfo = tuning;
-        let initialize = f.nvEncInitializeEncoder.ok_or_else(|| anyhow::anyhow!("no initialise entry"))?;
-        check("initialise", initialize(self.enc, &mut init)).map_err(|e| anyhow::anyhow!("{e}: {}", self.last_error()))?;
+        let initialize = f
+            .nvEncInitializeEncoder
+            .ok_or_else(|| anyhow::anyhow!("no initialise entry"))?;
+        check("initialise", initialize(self.enc, &mut init))
+            .map_err(|e| anyhow::anyhow!("{e}: {}", self.last_error()))?;
         Ok(self)
     }
 
     fn last_error(&self) -> String {
-        let Some(f) = self.api.f.nvEncGetLastErrorString else { return String::new() };
+        let Some(f) = self.api.f.nvEncGetLastErrorString else {
+            return String::new();
+        };
         // SAFETY: returns a NUL-terminated string owned by the session (or null).
         unsafe {
             let p = f(self.enc);
@@ -482,7 +572,11 @@ impl Session {
         r.resourceToRegister = texture;
         r.bufferFormat = _NV_ENC_BUFFER_FORMAT_NV_ENC_BUFFER_FORMAT_NV12;
         r.bufferUsage = _NV_ENC_BUFFER_USAGE_NV_ENC_INPUT_IMAGE;
-        let f = self.api.f.nvEncRegisterResource.ok_or_else(|| anyhow::anyhow!("no register entry"))?;
+        let f = self
+            .api
+            .f
+            .nvEncRegisterResource
+            .ok_or_else(|| anyhow::anyhow!("no register entry"))?;
         check("register texture", f(self.enc, &mut r))?;
         Ok(r.registeredResource)
     }
@@ -490,7 +584,11 @@ impl Session {
     unsafe fn bitstream_buffer(&self) -> anyhow::Result<*mut c_void> {
         let mut b: NV_ENC_CREATE_BITSTREAM_BUFFER = std::mem::zeroed();
         b.version = struct_ver(1);
-        let f = self.api.f.nvEncCreateBitstreamBuffer.ok_or_else(|| anyhow::anyhow!("no bitstream entry"))?;
+        let f = self
+            .api
+            .f
+            .nvEncCreateBitstreamBuffer
+            .ok_or_else(|| anyhow::anyhow!("no bitstream entry"))?;
         check("bitstream buffer", f(self.enc, &mut b))?;
         Ok(b.bitstreamBuffer)
     }
@@ -511,20 +609,61 @@ fn vui709(v: &mut NV_ENC_CONFIG_H264_VUI_PARAMETERS) {
     v.videoFullRangeFlag = 0;
     v.colourDescriptionPresentFlag = 1;
     v.colourPrimaries = _NV_ENC_VUI_COLOR_PRIMARIES_NV_ENC_VUI_COLOR_PRIMARIES_BT709;
-    v.transferCharacteristics = _NV_ENC_VUI_TRANSFER_CHARACTERISTIC_NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
+    v.transferCharacteristics =
+        _NV_ENC_VUI_TRANSFER_CHARACTERISTIC_NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
     v.colourMatrix = _NV_ENC_VUI_MATRIX_COEFFS_NV_ENC_VUI_MATRIX_COEFFS_BT709;
 }
 
 fn preset_guid(p: u8) -> GUID {
-    let g = |d1: u32, d2: u16, d3: u16, d4: [u8; 8]| GUID { Data1: d1 as _, Data2: d2, Data3: d3, Data4: d4 };
+    let g = |d1: u32, d2: u16, d3: u16, d4: [u8; 8]| GUID {
+        Data1: d1 as _,
+        Data2: d2,
+        Data3: d3,
+        Data4: d4,
+    };
     match p {
-        1 => g(0xfc0a8d3e, 0x45f8, 0x4cf8, [0x80, 0xc7, 0x29, 0x88, 0x71, 0x59, 0x0e, 0xbf]),
-        2 => g(0xf581cfb8, 0x88d6, 0x4381, [0x93, 0xf0, 0xdf, 0x13, 0xf9, 0xc2, 0x7d, 0xab]),
-        3 => g(0x36850110, 0x3a07, 0x441f, [0x94, 0xd5, 0x36, 0x70, 0x63, 0x1f, 0x91, 0xf6]),
-        4 => g(0x90a7b826, 0xdf06, 0x4862, [0xb9, 0xd2, 0xcd, 0x6d, 0x73, 0xa0, 0x86, 0x81]),
-        6 => g(0x8e75c279, 0x6299, 0x4ab6, [0x83, 0x02, 0x0b, 0x21, 0x5a, 0x33, 0x5c, 0xf5]),
-        7 => g(0x84848c12, 0x6f71, 0x4c13, [0x93, 0x1b, 0x53, 0xe2, 0x83, 0xf5, 0x79, 0x74]),
-        _ => g(0x21c6e6b4, 0x297a, 0x4cba, [0x99, 0x8f, 0xb6, 0xcb, 0xde, 0x72, 0xad, 0xe3]), // p5
+        1 => g(
+            0xfc0a8d3e,
+            0x45f8,
+            0x4cf8,
+            [0x80, 0xc7, 0x29, 0x88, 0x71, 0x59, 0x0e, 0xbf],
+        ),
+        2 => g(
+            0xf581cfb8,
+            0x88d6,
+            0x4381,
+            [0x93, 0xf0, 0xdf, 0x13, 0xf9, 0xc2, 0x7d, 0xab],
+        ),
+        3 => g(
+            0x36850110,
+            0x3a07,
+            0x441f,
+            [0x94, 0xd5, 0x36, 0x70, 0x63, 0x1f, 0x91, 0xf6],
+        ),
+        4 => g(
+            0x90a7b826,
+            0xdf06,
+            0x4862,
+            [0xb9, 0xd2, 0xcd, 0x6d, 0x73, 0xa0, 0x86, 0x81],
+        ),
+        6 => g(
+            0x8e75c279,
+            0x6299,
+            0x4ab6,
+            [0x83, 0x02, 0x0b, 0x21, 0x5a, 0x33, 0x5c, 0xf5],
+        ),
+        7 => g(
+            0x84848c12,
+            0x6f71,
+            0x4c13,
+            [0x93, 0x1b, 0x53, 0xe2, 0x83, 0xf5, 0x79, 0x74],
+        ),
+        _ => g(
+            0x21c6e6b4,
+            0x297a,
+            0x4cba,
+            [0x99, 0x8f, 0xb6, 0xcb, 0xde, 0x72, 0xad, 0xe3],
+        ), // p5
     }
 }
 
@@ -617,7 +756,9 @@ impl Worker {
                 ..Default::default()
             };
             let streams = [stream];
-            let r = self.vctx.VideoProcessorBlt(&self.vp, &self.frames[i].view, 0, &streams);
+            let r = self
+                .vctx
+                .VideoProcessorBlt(&self.vp, &self.frames[i].view, 0, &streams);
             let [mut stream] = streams;
             ManuallyDrop::drop(&mut stream.pInputSurface);
             r?;
@@ -632,12 +773,17 @@ impl Worker {
     }
 
     fn repeat(&mut self, pts: u64) -> anyhow::Result<()> {
-        let Some(prev) = self.last_frame else { return Ok(()) };
+        let Some(prev) = self.last_frame else {
+            return Ok(());
+        };
         let i = (self.submitted % self.frames.len() as u64) as usize;
         self.make_room()?;
         if i != prev {
             // SAFETY: two NV12 textures of the same size on this device.
-            unsafe { self.context.CopyResource(&self.frames[i].tex, &self.frames[prev].tex) };
+            unsafe {
+                self.context
+                    .CopyResource(&self.frames[i].tex, &self.frames[prev].tex)
+            };
         }
         self.encode(i, pts)?;
         self.last_frame = Some(i);
@@ -655,7 +801,12 @@ impl Worker {
 
     fn encode(&mut self, i: usize, pts: u64) -> anyhow::Result<()> {
         let f = &self.enc.api.f;
-        let (map, encode) = (f.nvEncMapInputResource.ok_or_else(|| anyhow::anyhow!("no map entry"))?, f.nvEncEncodePicture.ok_or_else(|| anyhow::anyhow!("no encode entry"))?);
+        let (map, encode) = (
+            f.nvEncMapInputResource
+                .ok_or_else(|| anyhow::anyhow!("no map entry"))?,
+            f.nvEncEncodePicture
+                .ok_or_else(|| anyhow::anyhow!("no encode entry"))?,
+        );
         // SAFETY: the texture was registered with this session; the pool entry is free (collected).
         unsafe {
             let mut m: NV_ENC_MAP_INPUT_RESOURCE = std::mem::zeroed();
@@ -680,7 +831,8 @@ impl Worker {
             }
             let s = encode(self.enc.enc, &mut p);
             if s != _NVENCSTATUS_NV_ENC_SUCCESS && s != _NVENCSTATUS_NV_ENC_ERR_NEED_MORE_INPUT {
-                check("encode", s).map_err(|e| anyhow::anyhow!("{e}: {}", self.enc.last_error()))?;
+                check("encode", s)
+                    .map_err(|e| anyhow::anyhow!("{e}: {}", self.enc.last_error()))?;
             }
         }
         self.submitted += 1;
@@ -700,9 +852,12 @@ impl Worker {
         let i = (self.collected % self.frames.len() as u64) as usize;
         let f = &self.enc.api.f;
         let (lock, unlock, unmap) = (
-            f.nvEncLockBitstream.ok_or_else(|| anyhow::anyhow!("no lock entry"))?,
-            f.nvEncUnlockBitstream.ok_or_else(|| anyhow::anyhow!("no unlock entry"))?,
-            f.nvEncUnmapInputResource.ok_or_else(|| anyhow::anyhow!("no unmap entry"))?,
+            f.nvEncLockBitstream
+                .ok_or_else(|| anyhow::anyhow!("no lock entry"))?,
+            f.nvEncUnlockBitstream
+                .ok_or_else(|| anyhow::anyhow!("no unlock entry"))?,
+            f.nvEncUnmapInputResource
+                .ok_or_else(|| anyhow::anyhow!("no unmap entry"))?,
         );
         // SAFETY: the buffer belongs to a picture submitted to this session; locking waits for it.
         let keep_going = unsafe {
@@ -710,15 +865,30 @@ impl Worker {
             l.version = struct_ver(2) | (1 << 31);
             l.outputBitstream = self.frames[i].bitstream;
             check("lock bitstream", lock(self.enc.enc, &mut l))?;
-            let data = std::slice::from_raw_parts(l.bitstreamBufferPtr as *const u8, l.bitstreamSizeInBytes as usize);
-            self.stats.bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
+            let data = std::slice::from_raw_parts(
+                l.bitstreamBufferPtr as *const u8,
+                l.bitstreamSizeInBytes as usize,
+            );
+            self.stats
+                .bytes
+                .fetch_add(data.len() as u64, Ordering::Relaxed);
             let base = *self.first_pts.get_or_insert(l.outputTimeStamp);
             let pts = l.outputTimeStamp.saturating_sub(base);
             // Decode order count, held back by the reordering delay so dts never passes pts.
             let dts = self.collected as i64 - i64::from(self.bframes);
-            let keyframe = l.pictureType == _NV_ENC_PIC_TYPE_NV_ENC_PIC_TYPE_IDR || l.pictureType == _NV_ENC_PIC_TYPE_NV_ENC_PIC_TYPE_I;
-            let ok = data.is_empty() || (self.sink)(crate::Packet { data, pts, dts, keyframe });
-            check("unlock bitstream", unlock(self.enc.enc, self.frames[i].bitstream))?;
+            let keyframe = l.pictureType == _NV_ENC_PIC_TYPE_NV_ENC_PIC_TYPE_IDR
+                || l.pictureType == _NV_ENC_PIC_TYPE_NV_ENC_PIC_TYPE_I;
+            let ok = data.is_empty()
+                || (self.sink)(crate::Packet {
+                    data,
+                    pts,
+                    dts,
+                    keyframe,
+                });
+            check(
+                "unlock bitstream",
+                unlock(self.enc.enc, self.frames[i].bitstream),
+            )?;
             if !self.frames[i].mapped.is_null() {
                 check("unmap input", unmap(self.enc.enc, self.frames[i].mapped))?;
                 self.frames[i].mapped = std::ptr::null_mut();

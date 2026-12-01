@@ -34,7 +34,10 @@ pub fn tour(ctx: &egui::Context, step: &mut usize, progress: Progress) -> TourEv
         .resizable(false)
         .anchor(Align2::CENTER_BOTTOM, [0.0, -48.0])
         .fixed_size([440.0, 0.0])
-        .frame(egui::Frame::window(&ctx.global_style()).stroke(egui::Stroke::new(2.0, theme::accent())))
+        .frame(
+            egui::Frame::window(&ctx.global_style())
+                .stroke(egui::Stroke::new(2.0, theme::accent())),
+        )
         .show(ctx, |ui| {
             let (title, body) = STEPS[*step];
             let done = match *step {
@@ -52,7 +55,9 @@ pub fn tour(ctx: &egui::Context, step: &mut usize, progress: Progress) -> TourEv
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 for i in 0..STEPS.len() {
-                    ui.label(RichText::new(if i == *step { "●" } else { "○" }).color(theme::accent()));
+                    ui.label(
+                        RichText::new(if i == *step { "●" } else { "○" }).color(theme::accent()),
+                    );
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if *step + 1 == STEPS.len() {
@@ -90,27 +95,42 @@ pub const FAQ: &[(&str, &str)] = &[
 
 pub fn troubleshooting(ctx: &egui::Context, open: &mut bool, filter: &mut String) {
     let mut is_open = *open;
-    egui::Window::new("Troubleshooting").open(&mut is_open).default_size([560.0, 460.0]).show(ctx, |ui| {
-        ui.add(egui::TextEdit::singleline(filter).hint_text("🔍 Describe the problem…").desired_width(f32::INFINITY));
-        ui.add_space(4.0);
-        let words: Vec<String> = filter.split_whitespace().map(str::to_lowercase).collect();
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            let mut any = false;
-            for (q, a) in FAQ.iter().filter(|(q, a)| {
-                let hay = format!("{q} {a}").to_lowercase();
-                words.iter().all(|w| hay.contains(w.as_str()))
-            }) {
-                any = true;
-                egui::CollapsingHeader::new(RichText::new(*q).strong()).id_salt(q).default_open(!words.is_empty()).show(ui, |ui| {
-                    ui.label(*a);
-                    ui.add_space(4.0);
-                });
-            }
-            if !any {
-                ui.label(RichText::new("No match. Try fewer words, such as “black”, “audio” or “key”.").color(theme::muted()));
-            }
+    egui::Window::new("Troubleshooting")
+        .open(&mut is_open)
+        .default_size([560.0, 460.0])
+        .show(ctx, |ui| {
+            ui.add(
+                egui::TextEdit::singleline(filter)
+                    .hint_text("🔍 Describe the problem…")
+                    .desired_width(f32::INFINITY),
+            );
+            ui.add_space(4.0);
+            let words: Vec<String> = filter.split_whitespace().map(str::to_lowercase).collect();
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                let mut any = false;
+                for (q, a) in FAQ.iter().filter(|(q, a)| {
+                    let hay = format!("{q} {a}").to_lowercase();
+                    words.iter().all(|w| hay.contains(w.as_str()))
+                }) {
+                    any = true;
+                    egui::CollapsingHeader::new(RichText::new(*q).strong())
+                        .id_salt(q)
+                        .default_open(!words.is_empty())
+                        .show(ui, |ui| {
+                            ui.label(*a);
+                            ui.add_space(4.0);
+                        });
+                }
+                if !any {
+                    ui.label(
+                        RichText::new(
+                            "No match. Try fewer words, such as “black”, “audio” or “key”.",
+                        )
+                        .color(theme::muted()),
+                    );
+                }
+            });
         });
-    });
     *open = is_open;
 }
 
@@ -124,7 +144,10 @@ mod tests {
         for (q, a) in FAQ {
             assert!(q.len() > 10 && a.len() > 40, "{q}");
         }
-        let hit = |w: &str| FAQ.iter().any(|(q, a)| format!("{q} {a}").to_lowercase().contains(w));
+        let hit = |w: &str| {
+            FAQ.iter()
+                .any(|(q, a)| format!("{q} {a}").to_lowercase().contains(w))
+        };
         assert!(hit("black") && hit("stream key") && hit("ctrl+z"));
     }
 }

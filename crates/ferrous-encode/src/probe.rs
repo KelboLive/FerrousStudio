@@ -40,7 +40,9 @@ pub fn parse_encoder_list(text: &str) -> HashSet<String> {
             continue;
         }
         let mut parts = line.split_whitespace();
-        let (Some(flags), Some(name)) = (parts.next(), parts.next()) else { continue };
+        let (Some(flags), Some(name)) = (parts.next(), parts.next()) else {
+            continue;
+        };
         if flags.len() == 6 {
             names.insert(name.to_string());
         }
@@ -49,7 +51,11 @@ pub fn parse_encoder_list(text: &str) -> HashSet<String> {
 }
 
 fn test_encode(ffmpeg_path: &Path, enc: &EncoderInfo) -> Result<(), String> {
-    let pix_fmt = if enc.vendor.is_hardware() { "nv12" } else { "yuv420p" };
+    let pix_fmt = if enc.vendor.is_hardware() {
+        "nv12"
+    } else {
+        "yuv420p"
+    };
     let mut cmd = ffmpeg::command(ffmpeg_path);
     cmd.args(["-hide_banner", "-loglevel", "error"]);
     let hw = crate::args::hw_upload(enc.name);
@@ -72,7 +78,12 @@ fn test_encode(ffmpeg_path: &Path, enc: &EncoderInfo) -> Result<(), String> {
         Ok(())
     } else {
         let err = String::from_utf8_lossy(&out.stderr);
-        Err(err.lines().last().unwrap_or("encoder failed").trim().to_string())
+        Err(err
+            .lines()
+            .last()
+            .unwrap_or("encoder failed")
+            .trim()
+            .to_string())
     }
 }
 
@@ -86,8 +97,10 @@ pub fn probe(ffmpeg_path: &Path) -> anyhow::Result<ProbeResult> {
         .output()?;
     let listed = parse_encoder_list(&String::from_utf8_lossy(&out.stdout));
 
-    let candidates: Vec<&'static EncoderInfo> =
-        ENCODERS.iter().filter(|e| listed.contains(e.name)).collect();
+    let candidates: Vec<&'static EncoderInfo> = ENCODERS
+        .iter()
+        .filter(|e| listed.contains(e.name))
+        .collect();
 
     // Hardware sessions are limited on consumer GPUs, so run tests per vendor
     // in parallel but encoders of the same vendor sequentially.
@@ -103,11 +116,17 @@ pub fn probe(ffmpeg_path: &Path) -> anyhow::Result<ProbeResult> {
             .into_iter()
             .map(|group| {
                 s.spawn(move || {
-                    group.into_iter().map(|e| (e, test_encode(ffmpeg_path, e))).collect::<Vec<_>>()
+                    group
+                        .into_iter()
+                        .map(|e| (e, test_encode(ffmpeg_path, e)))
+                        .collect::<Vec<_>>()
                 })
             })
             .collect();
-        handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_default())
+            .collect()
     });
 
     let mut working = Vec::new();
@@ -125,7 +144,10 @@ pub fn probe(ffmpeg_path: &Path) -> anyhow::Result<ProbeResult> {
         ffmpeg_version,
         working,
         failed,
-        audio: AudioSupport { opus: listed.contains("libopus"), flac: listed.contains("flac") },
+        audio: AudioSupport {
+            opus: listed.contains("libopus"),
+            flac: listed.contains("flac"),
+        },
     })
 }
 

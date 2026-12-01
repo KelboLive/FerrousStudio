@@ -42,24 +42,49 @@ pub fn preview_menu(ui: &mut egui::Ui, settings: &mut UiSettings) {
 }
 
 /// Returns true when "Custom Browser Docks…" was chosen.
-pub fn view_menu(ui: &mut egui::Ui, l: &mut Layout, settings: &mut UiSettings, new_name: &mut String) -> bool {
+pub fn view_menu(
+    ui: &mut egui::Ui,
+    l: &mut Layout,
+    settings: &mut UiSettings,
+    new_name: &mut String,
+) -> bool {
     ui.set_min_width(260.0);
     ui.set_max_width(300.0);
-    let custom: Vec<(layout::Dock, String)> = settings.custom_docks.iter().map(|c| (layout::Dock::Custom(c.id), c.name.clone())).collect();
-    let all = layout::ALL.iter().map(|d| (*d, d.title().to_string())).chain(custom);
+    let custom: Vec<(layout::Dock, String)> = settings
+        .custom_docks
+        .iter()
+        .map(|c| (layout::Dock::Custom(c.id), c.name.clone()))
+        .collect();
+    let all = layout::ALL
+        .iter()
+        .map(|d| (*d, d.title().to_string()))
+        .chain(custom);
     for (d, title) in all {
         let open = l.is_open(d);
         ui.horizontal(|ui| {
             let mut shown = open;
             // Reopening is always allowed; closing only if `can_close` (a canvas needs the other open).
-            let r = ui.add_enabled(!open || l.can_close(d), egui::Checkbox::new(&mut shown, title));
+            let r = ui.add_enabled(
+                !open || l.can_close(d),
+                egui::Checkbox::new(&mut shown, title),
+            );
             if r.changed() {
-                if shown { l.open(d) } else { l.close(d) }
+                if shown {
+                    l.open(d)
+                } else {
+                    l.close(d)
+                }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if open {
                     let mut floating = l.is_floating(d);
-                    if ui.toggle_value(&mut floating, "float").on_hover_text("Show in its own window (or drag its tab out of the main window)").changed() {
+                    if ui
+                        .toggle_value(&mut floating, "float")
+                        .on_hover_text(
+                            "Show in its own window (or drag its tab out of the main window)",
+                        )
+                        .changed()
+                    {
                         if floating {
                             let at = ui.ctx().content_rect().center() - egui::vec2(170.0, 190.0);
                             l.float(d, at);
@@ -74,12 +99,16 @@ pub fn view_menu(ui: &mut egui::Ui, l: &mut Layout, settings: &mut UiSettings, n
     ui.separator();
     preview_menu(ui, settings);
     ui.separator();
-    let edit_custom = ui.button("🌐 Custom Browser Docks…").on_hover_text("Add docks that show a web page: chat, alerts, activity feeds").clicked();
+    let edit_custom = ui
+        .button("🌐 Custom Browser Docks…")
+        .on_hover_text("Add docks that show a web page: chat, alerts, activity feeds")
+        .clicked();
     if edit_custom {
         ui.close();
     }
     ui.separator();
-    ui.checkbox(&mut settings.lock_layout, "🔒 Lock layout").on_hover_text("Prevent docks from being dragged or closed by accident");
+    ui.checkbox(&mut settings.lock_layout, "🔒 Lock layout")
+        .on_hover_text("Prevent docks from being dragged or closed by accident");
     ui.separator();
     ui.menu_button("Layout presets", |ui| {
         for p in PRESETS {
@@ -91,7 +120,11 @@ pub fn view_menu(ui: &mut egui::Ui, l: &mut Layout, settings: &mut UiSettings, n
     });
     ui.menu_button("Saved layouts", |ui| {
         if settings.saved_layouts.is_empty() {
-            ui.label(RichText::new("No saved layouts yet").small().color(theme::muted()));
+            ui.label(
+                RichText::new("No saved layouts yet")
+                    .small()
+                    .color(theme::muted()),
+            );
         }
         let mut remove = None;
         for (name, data) in &settings.saved_layouts {
@@ -103,7 +136,11 @@ pub fn view_menu(ui: &mut egui::Ui, l: &mut Layout, settings: &mut UiSettings, n
                     }
                     ui.close();
                 }
-                if ui.small_button("🗑").on_hover_text("Delete this layout").clicked() {
+                if ui
+                    .small_button("🗑")
+                    .on_hover_text("Delete this layout")
+                    .clicked()
+                {
                     remove = Some(name.clone());
                 }
             });
@@ -113,9 +150,21 @@ pub fn view_menu(ui: &mut egui::Ui, l: &mut Layout, settings: &mut UiSettings, n
         }
         ui.separator();
         ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(new_name).hint_text("Layout name").desired_width(140.0));
-            if ui.add_enabled(!new_name.trim().is_empty(), egui::Button::new("Save current")).clicked() {
-                settings.saved_layouts.insert(new_name.trim().to_string(), layout::serialize(&l.tree));
+            ui.add(
+                egui::TextEdit::singleline(new_name)
+                    .hint_text("Layout name")
+                    .desired_width(140.0),
+            );
+            if ui
+                .add_enabled(
+                    !new_name.trim().is_empty(),
+                    egui::Button::new("Save current"),
+                )
+                .clicked()
+            {
+                settings
+                    .saved_layouts
+                    .insert(new_name.trim().to_string(), layout::serialize(&l.tree));
                 new_name.clear();
             }
         });
@@ -156,28 +205,43 @@ pub fn sparkline(ui: &mut egui::Ui, h: &History, max: f32, color: Color32, size:
         return;
     }
     // A quarter of headroom above the recent peak, so a busy line doesn't sit pinned at the top.
-    let max = (h.0.iter().cloned().fold(0.0, f32::max) * 1.25).max(max).max(1e-3);
+    let max = (h.0.iter().cloned().fold(0.0, f32::max) * 1.25)
+        .max(max)
+        .max(1e-3);
     let n = HISTORY_LEN as f32;
     let start = HISTORY_LEN - h.0.len();
-    let pts: Vec<Pos2> = h
-        .0
-        .iter()
-        .enumerate()
-        .map(|(i, v)| Pos2::new(rect.left() + (start + i) as f32 / (n - 1.0) * rect.width(), rect.bottom() - (v / max).clamp(0.0, 1.0) * (rect.height() - 2.0)))
-        .collect();
+    let pts: Vec<Pos2> =
+        h.0.iter()
+            .enumerate()
+            .map(|(i, v)| {
+                Pos2::new(
+                    rect.left() + (start + i) as f32 / (n - 1.0) * rect.width(),
+                    rect.bottom() - (v / max).clamp(0.0, 1.0) * (rect.height() - 2.0),
+                )
+            })
+            .collect();
     let mut fill = pts.clone();
     fill.push(Pos2::new(rect.right(), rect.bottom()));
     fill.push(Pos2::new(pts[0].x, rect.bottom()));
     // Convex fill isn't guaranteed; draw thin vertical bars for the area instead.
     for w in pts.windows(2) {
         p.add(Shape::convex_polygon(
-            vec![w[0], w[1], Pos2::new(w[1].x, rect.bottom()), Pos2::new(w[0].x, rect.bottom())],
+            vec![
+                w[0],
+                w[1],
+                Pos2::new(w[1].x, rect.bottom()),
+                Pos2::new(w[0].x, rect.bottom()),
+            ],
             color.linear_multiply(0.18),
             Stroke::NONE,
         ));
     }
     p.add(Shape::line(pts, Stroke::new(1.5, color)));
-    resp.on_hover_text(format!("now {:.1} · peak {:.1} (last 60 s)", h.last(), h.0.iter().cloned().fold(0.0, f32::max)));
+    resp.on_hover_text(format!(
+        "now {:.1} · peak {:.1} (last 60 s)",
+        h.last(),
+        h.0.iter().cloned().fold(0.0, f32::max)
+    ));
 }
 
 /// Eases displayed numbers toward their targets so readouts don't jitter.
@@ -214,7 +278,11 @@ impl Smooth {
 
 fn fmt_bytes(b: u64) -> String {
     let gb = b as f64 / 1_073_741_824.0;
-    if gb >= 1.0 { format!("{gb:.1} GB") } else { format!("{:.0} MB", b as f64 / 1_048_576.0) }
+    if gb >= 1.0 {
+        format!("{gb:.1} GB")
+    } else {
+        format!("{:.0} MB", b as f64 / 1_048_576.0)
+    }
 }
 
 // ---------------------------------------------------------------- stats
@@ -232,12 +300,44 @@ pub struct StatsInput<'a> {
 }
 
 const STAT_GROUPS: &[(&str, &[(&str, &str)])] = &[
-    ("Rendering", &[("fps", "Frame rate"), ("frame_time", "Average frame time"), ("max_frame", "Worst frame (1 s)"), ("lagged", "Frames missed by rendering"), ("renderer", "Compositor"), ("gpu_pass", "GPU compositing time")]),
-    ("System", &[("ember_cpu", "Ferrous Studio CPU"), ("ember_mem", "Ferrous Studio memory"), ("sys_cpu", "System CPU"), ("sys_mem", "System memory"), ("gpu", "GPU usage"), ("vram", "GPU memory (VRAM)")]),
-    ("Storage", &[("disk_free", "Free space (recordings drive)"), ("rec_left", "Recording time left")]),
+    (
+        "Rendering",
+        &[
+            ("fps", "Frame rate"),
+            ("frame_time", "Average frame time"),
+            ("max_frame", "Worst frame (1 s)"),
+            ("lagged", "Frames missed by rendering"),
+            ("renderer", "Compositor"),
+            ("gpu_pass", "GPU compositing time"),
+        ],
+    ),
+    (
+        "System",
+        &[
+            ("ember_cpu", "Ferrous Studio CPU"),
+            ("ember_mem", "Ferrous Studio memory"),
+            ("sys_cpu", "System CPU"),
+            ("sys_mem", "System memory"),
+            ("gpu", "GPU usage"),
+            ("vram", "GPU memory (VRAM)"),
+        ],
+    ),
+    (
+        "Storage",
+        &[
+            ("disk_free", "Free space (recordings drive)"),
+            ("rec_left", "Recording time left"),
+        ],
+    ),
     ("Outputs", &[("outputs", "Stream, destinations, recording")]),
     ("Audio", &[("audio_buffers", "Audio buffer per channel")]),
-    ("Network", &[("links", "Ferrous Link outputs"), ("remote", "Remote-control clients")]),
+    (
+        "Network",
+        &[
+            ("links", "Ferrous Link outputs"),
+            ("remote", "Remote-control clients"),
+        ],
+    ),
 ];
 
 /// One readout in the Stats dock.
@@ -271,7 +371,10 @@ impl Stat {
             }
             Stat::Bar(label, caption, frac, color) => {
                 ui.label(RichText::new(label).color(theme::text()));
-                let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 6.0), egui::Sense::hover());
+                let (rect, _) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), 6.0),
+                    egui::Sense::hover(),
+                );
                 let p = ui.painter();
                 p.rect_filled(rect, 3.0, theme::surface());
                 let mut fill = rect;
@@ -305,21 +408,47 @@ impl Stat {
 
 /// The normal colour, amber from `warn`, red from `bad` (all in percent).
 fn bar_color(v: f32, warn: f32, bad: f32, normal: Color32) -> Color32 {
-    if v >= bad { theme::live() } else if v >= warn { theme::warn() } else { normal }
+    if v >= bad {
+        theme::live()
+    } else if v >= warn {
+        theme::warn()
+    } else {
+        normal
+    }
 }
 
 /// A small rounded status label: tinted fill, text in the same hue.
 fn pill(ui: &mut egui::Ui, text: &str, tone: Color32) {
-    egui::Frame::new().fill(tone.linear_multiply(0.22)).corner_radius(99).inner_margin(egui::Margin::symmetric(9, 2)).show(ui, |ui| {
-        ui.label(RichText::new(text).small().strong().color(tone.lerp_to_gamma(Color32::WHITE, 0.35)));
-    });
+    egui::Frame::new()
+        .fill(tone.linear_multiply(0.22))
+        .corner_radius(99)
+        .inner_margin(egui::Margin::symmetric(9, 2))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(text)
+                    .small()
+                    .strong()
+                    .color(tone.lerp_to_gamma(Color32::WHITE, 0.35)),
+            );
+        });
 }
 
 fn level(v: f32, warn: f32, bad: f32) -> Color32 {
-    if v >= bad { theme::live() } else if v >= warn { theme::warn() } else { theme::text() }
+    if v >= bad {
+        theme::live()
+    } else if v >= warn {
+        theme::warn()
+    } else {
+        theme::text()
+    }
 }
 
-pub fn stats_dock(ui: &mut egui::Ui, s: &StatsInput<'_>, cfg: &mut UiSettings, smooth: &mut Smooth) {
+pub fn stats_dock(
+    ui: &mut egui::Ui,
+    s: &StatsInput<'_>,
+    cfg: &mut UiSettings,
+    smooth: &mut Smooth,
+) {
     ui.horizontal(|ui| {
         crate::widgets::dock_title(ui, "Stats");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -635,34 +764,71 @@ pub fn perf_dock(
     smooth: &mut Smooth,
 ) {
     // Sample histories at 4 Hz.
-    if st.last_sample.is_none_or(|t| t.elapsed() >= Duration::from_millis(250)) {
+    if st
+        .last_sample
+        .is_none_or(|t| t.elapsed() >= Duration::from_millis(250))
+    {
         st.last_sample = Some(Instant::now());
         for r in rows {
-            let helper: f32 = r.perf.pids.iter().filter_map(|p| sys.per_pid.get(p)).map(|p| p.cpu).sum();
-            st.cpu.entry(r.id).or_default().push(ms_to_core_pct(r.perf.source_ms + r.perf.composite_ms, fps) + helper);
-            let helper_gpu: f32 = r.perf.pids.iter().filter_map(|p| sys.per_pid.get(p)).filter_map(|p| p.gpu).sum();
-            st.gpu.entry(r.id).or_default().push(r.perf.gpu_ms.map(|g| g * fps / 10.0).unwrap_or(0.0) + helper_gpu);
+            let helper: f32 = r
+                .perf
+                .pids
+                .iter()
+                .filter_map(|p| sys.per_pid.get(p))
+                .map(|p| p.cpu)
+                .sum();
+            st.cpu
+                .entry(r.id)
+                .or_default()
+                .push(ms_to_core_pct(r.perf.source_ms + r.perf.composite_ms, fps) + helper);
+            let helper_gpu: f32 = r
+                .perf
+                .pids
+                .iter()
+                .filter_map(|p| sys.per_pid.get(p))
+                .filter_map(|p| p.gpu)
+                .sum();
+            st.gpu
+                .entry(r.id)
+                .or_default()
+                .push(r.perf.gpu_ms.map(|g| g * fps / 10.0).unwrap_or(0.0) + helper_gpu);
         }
         for (label, pid) in outputs {
-            st.proc_cpu.entry(label.clone()).or_default().push(sys.per_pid.get(pid).map(|p| p.cpu).unwrap_or(0.0));
+            st.proc_cpu
+                .entry(label.clone())
+                .or_default()
+                .push(sys.per_pid.get(pid).map(|p| p.cpu).unwrap_or(0.0));
         }
         // Drop the history of sources and outputs that no longer exist.
         st.cpu.retain(|id, _| rows.iter().any(|r| r.id == *id));
         st.gpu.retain(|id, _| rows.iter().any(|r| r.id == *id));
-        st.proc_cpu.retain(|label, _| outputs.iter().any(|(l, _)| l == label));
+        st.proc_cpu
+            .retain(|label, _| outputs.iter().any(|(l, _)| l == label));
         smooth.retain(|k| {
             if outputs.iter().any(|(l, _)| l == k) {
                 return true;
             }
             // Per-source keys are a letter plus the source id ("s12", "c12", "g12", "h12").
-            match k.strip_prefix(['s', 'c', 'g', 'h']).and_then(|n| n.parse::<u64>().ok()) {
+            match k
+                .strip_prefix(['s', 'c', 'g', 'h'])
+                .and_then(|n| n.parse::<u64>().ok())
+            {
                 Some(id) => rows.iter().any(|r| r.id == id),
                 None => true,
             }
         });
         // Lightly smoothed: raw 4 Hz samples of a whole process jitter more than they inform.
-        let ease = |h: &History, v: f32| if h.0.is_empty() { v } else { h.last() * 0.6 + v * 0.4 };
-        let (cpu, gpu) = (ease(&st.total_cpu, sys.own.cpu), ease(&st.total_gpu, sys.gpu.unwrap_or(0.0)));
+        let ease = |h: &History, v: f32| {
+            if h.0.is_empty() {
+                v
+            } else {
+                h.last() * 0.6 + v * 0.4
+            }
+        };
+        let (cpu, gpu) = (
+            ease(&st.total_cpu, sys.own.cpu),
+            ease(&st.total_gpu, sys.gpu.unwrap_or(0.0)),
+        );
         st.total_cpu.push(cpu);
         st.total_gpu.push(gpu);
     }
@@ -670,13 +836,23 @@ pub fn perf_dock(
     ui.horizontal_wrapped(|ui| {
         crate::widgets::dock_title(ui, "Performance Monitor");
         ui.toggle_value(&mut st.sort_by_cost, "Sort by cost");
-        crate::widgets::tip(ui.checkbox(&mut cfg.perf_current_scene_only, "Current scene only"), "Current scene only");
+        crate::widgets::tip(
+            ui.checkbox(&mut cfg.perf_current_scene_only, "Current scene only"),
+            "Current scene only",
+        );
     });
     let own = smooth.get("perf_own", sys.own.cpu);
     let own_pct = own / sys.cores.max(1) as f32;
     let gpu_now = sys.gpu.map(|g| smooth.get("perf_gpu", g));
     // One graph with both lines, a legend with the live numbers, labelled gridlines and time ends.
-    let r = labelled_graph(ui, &st.total_cpu, gpu_now.map(|_| &st.total_gpu), sys.cores.max(1) as f32, own_pct, gpu_now);
+    let r = labelled_graph(
+        ui,
+        &st.total_cpu,
+        gpu_now.map(|_| &st.total_gpu),
+        sys.cores.max(1) as f32,
+        own_pct,
+        gpu_now,
+    );
     r.on_hover_text("Task Manager and RTSS show the CPU figure as a share of all cores. A program using several cores can pass 100% of one core: 200% means two cores' worth of work.");
     ui.label(
         RichText::new(format!("CPU {own_pct:.1}% of all cores = {own:.0}% of one core. GPU is the busiest engine on this system."))
@@ -695,40 +871,77 @@ pub fn perf_dock(
 
 /// CPU and GPU history in one chart: gridlines labelled in percent, "60 s ago" and "now" under the
 /// ends, and the latest values written at the right edge of each line.
-fn labelled_graph(ui: &mut egui::Ui, cpu: &History, gpu: Option<&History>, cores: f32, cpu_now: f32, gpu_now: Option<f32>) -> egui::Response {
+fn labelled_graph(
+    ui: &mut egui::Ui,
+    cpu: &History,
+    gpu: Option<&History>,
+    cores: f32,
+    cpu_now: f32,
+    gpu_now: Option<f32>,
+) -> egui::Response {
     let cpu_col = theme::accent();
     let gpu_col = theme::ok();
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 14.0;
         let key = |ui: &mut egui::Ui, col: Color32, text: String| {
             let (r, _) = ui.allocate_exact_size(Vec2::new(14.0, 10.0), Sense::hover());
-            ui.painter().line_segment([r.left_center(), r.right_center()], Stroke::new(3.0, col));
+            ui.painter()
+                .line_segment([r.left_center(), r.right_center()], Stroke::new(3.0, col));
             ui.label(RichText::new(text).small().color(theme::text()));
         };
         key(ui, cpu_col, format!("Ferrous Studio CPU {cpu_now:.1}%"));
         match gpu_now {
             Some(g) => key(ui, gpu_col, format!("System GPU {g:.0}%")),
             None => {
-                ui.label(RichText::new("System GPU: n/a").small().color(theme::muted()));
+                ui.label(
+                    RichText::new("System GPU: n/a")
+                        .small()
+                        .color(theme::muted()),
+                );
             }
         }
     });
     let height = 92.0;
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width().max(80.0), height), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width().max(80.0), height),
+        Sense::hover(),
+    );
     let p = ui.painter_at(rect);
     let left = 34.0;
     let right = 62.0;
-    let plot = egui::Rect::from_min_max(egui::pos2(rect.left() + left, rect.top() + 6.0), egui::pos2(rect.right() - right, rect.bottom() - 18.0));
+    let plot = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + left, rect.top() + 6.0),
+        egui::pos2(rect.right() - right, rect.bottom() - 18.0),
+    );
     p.rect_filled(plot, 3, theme::bg());
     // Both lines on one percent scale: CPU as a share of all cores, GPU as reported.
     let cpu_pts: Vec<f32> = cpu.0.iter().map(|v| v / cores).collect();
-    let gpu_pts: Vec<f32> = gpu.map(|g| g.0.iter().copied().collect()).unwrap_or_default();
-    let peak = cpu_pts.iter().chain(gpu_pts.iter()).copied().fold(0.0, f32::max) * 1.2;
-    let top = [25.0_f32, 50.0, 100.0].into_iter().find(|t| *t >= peak).unwrap_or(100.0);
+    let gpu_pts: Vec<f32> = gpu
+        .map(|g| g.0.iter().copied().collect())
+        .unwrap_or_default();
+    let peak = cpu_pts
+        .iter()
+        .chain(gpu_pts.iter())
+        .copied()
+        .fold(0.0, f32::max)
+        * 1.2;
+    let top = [25.0_f32, 50.0, 100.0]
+        .into_iter()
+        .find(|t| *t >= peak)
+        .unwrap_or(100.0);
     for frac in [0.0, 0.5, 1.0] {
         let y = plot.bottom() - frac * plot.height();
-        p.line_segment([egui::pos2(plot.left(), y), egui::pos2(plot.right(), y)], Stroke::new(1.0, theme::border()));
-        p.text(egui::pos2(plot.left() - 5.0, y), egui::Align2::RIGHT_CENTER, format!("{:.0}%", top * frac), egui::FontId::proportional(10.5), theme::muted());
+        p.line_segment(
+            [egui::pos2(plot.left(), y), egui::pos2(plot.right(), y)],
+            Stroke::new(1.0, theme::border()),
+        );
+        p.text(
+            egui::pos2(plot.left() - 5.0, y),
+            egui::Align2::RIGHT_CENTER,
+            format!("{:.0}%", top * frac),
+            egui::FontId::proportional(10.5),
+            theme::muted(),
+        );
     }
     let n = HISTORY_LEN as f32;
     let line = |vals: &[f32], col: Color32| -> Option<Pos2> {
@@ -736,7 +949,16 @@ fn labelled_graph(ui: &mut egui::Ui, cpu: &History, gpu: Option<&History>, cores
             return None;
         }
         let start = HISTORY_LEN - vals.len();
-        let pts: Vec<Pos2> = vals.iter().enumerate().map(|(i, v)| egui::pos2(plot.left() + (start + i) as f32 / (n - 1.0) * plot.width(), plot.bottom() - (v / top).clamp(0.0, 1.0) * plot.height())).collect();
+        let pts: Vec<Pos2> = vals
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                egui::pos2(
+                    plot.left() + (start + i) as f32 / (n - 1.0) * plot.width(),
+                    plot.bottom() - (v / top).clamp(0.0, 1.0) * plot.height(),
+                )
+            })
+            .collect();
         let end = *pts.last()?;
         p.add(Shape::line(pts, Stroke::new(1.6, col)));
         p.circle_filled(end, 2.5, col);
@@ -750,17 +972,47 @@ fn labelled_graph(ui: &mut egui::Ui, cpu: &History, gpu: Option<&History>, cores
         if (a - b).abs() < 12.0 {
             let mid = (a + b) / 2.0;
             let (up, down) = (mid - 6.0, mid + 6.0);
-            if a < b { cy = Some(up); gy = Some(down) } else { cy = Some(down); gy = Some(up) }
+            if a < b {
+                cy = Some(up);
+                gy = Some(down)
+            } else {
+                cy = Some(down);
+                gy = Some(up)
+            }
         }
     }
     if let Some(y) = cy {
-        p.text(egui::pos2(plot.right() + 6.0, y), egui::Align2::LEFT_CENTER, format!("CPU {cpu_now:.0}%"), egui::FontId::proportional(10.5), cpu_col);
+        p.text(
+            egui::pos2(plot.right() + 6.0, y),
+            egui::Align2::LEFT_CENTER,
+            format!("CPU {cpu_now:.0}%"),
+            egui::FontId::proportional(10.5),
+            cpu_col,
+        );
     }
     if let (Some(y), Some(g)) = (gy, gpu_now) {
-        p.text(egui::pos2(plot.right() + 6.0, y), egui::Align2::LEFT_CENTER, format!("GPU {g:.0}%"), egui::FontId::proportional(10.5), gpu_col);
+        p.text(
+            egui::pos2(plot.right() + 6.0, y),
+            egui::Align2::LEFT_CENTER,
+            format!("GPU {g:.0}%"),
+            egui::FontId::proportional(10.5),
+            gpu_col,
+        );
     }
-    p.text(egui::pos2(plot.left(), rect.bottom() - 1.0), egui::Align2::LEFT_BOTTOM, "60 s ago", egui::FontId::proportional(10.5), theme::muted());
-    p.text(egui::pos2(plot.right(), rect.bottom() - 1.0), egui::Align2::RIGHT_BOTTOM, "now", egui::FontId::proportional(10.5), theme::muted());
+    p.text(
+        egui::pos2(plot.left(), rect.bottom() - 1.0),
+        egui::Align2::LEFT_BOTTOM,
+        "60 s ago",
+        egui::FontId::proportional(10.5),
+        theme::muted(),
+    );
+    p.text(
+        egui::pos2(plot.right(), rect.bottom() - 1.0),
+        egui::Align2::RIGHT_BOTTOM,
+        "now",
+        egui::FontId::proportional(10.5),
+        theme::muted(),
+    );
     resp
 }
 
@@ -768,13 +1020,33 @@ type Card<'a> = Box<dyn FnOnce(&mut egui::Ui, &mut Smooth) + 'a>;
 
 /// One card per source or output: name and total cost on top, then labelled figures in three
 /// columns, then its history graphs with their own captions. Cards flow into columns in a wide dock.
-fn perf_cards(ui: &mut egui::Ui, st: &PerfState, order: &[&PerfRow], outputs: &[(String, u32)], sys: &Snapshot, smooth: &mut Smooth, width: f32) {
+fn perf_cards(
+    ui: &mut egui::Ui,
+    st: &PerfState,
+    order: &[&PerfRow],
+    outputs: &[(String, u32)],
+    sys: &Snapshot,
+    smooth: &mut Smooth,
+    width: f32,
+) {
     let cols = ((width + 8.0) / 330.0).floor().clamp(1.0, 4.0) as usize;
     let card_w = (width - 8.0 * (cols as f32 - 1.0) - 14.0) / cols as f32;
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Per source, ms per frame").small().color(theme::muted()));
+        ui.label(
+            RichText::new("Per source, ms per frame")
+                .small()
+                .color(theme::muted()),
+        );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(RichText::new(if st.sort_by_cost { "sorted by cost" } else { "scene order" }).small().color(theme::muted()));
+            ui.label(
+                RichText::new(if st.sort_by_cost {
+                    "sorted by cost"
+                } else {
+                    "scene order"
+                })
+                .small()
+                .color(theme::muted()),
+            );
         });
     });
     let figure = |ui: &mut egui::Ui, label: &str, value: String, col: Color32| {
@@ -783,83 +1055,164 @@ fn perf_cards(ui: &mut egui::Ui, st: &PerfState, order: &[&PerfRow], outputs: &[
             ui.label(RichText::new(value).color(col));
         });
     };
-    let hist = |ui: &mut egui::Ui, caption: &str, h: Option<&History>, max: f32, col: Color32, w: f32| {
-        if let Some(h) = h {
-            ui.label(RichText::new(caption).small().color(theme::muted()));
-            sparkline(ui, h, max, col, Vec2::new(w, 18.0));
-        }
-    };
-    egui::ScrollArea::vertical().id_salt("perf_scroll").show(ui, |ui| {
-        let mut cards: Vec<Card<'_>> = Vec::new();
-        for r in order {
-            let r: &PerfRow = r;
-            cards.push(Box::new(move |ui, smooth| {
-                let src = smooth.get(&format!("s{}", r.id), r.perf.source_ms);
-                let comp = smooth.get(&format!("c{}", r.id), r.perf.composite_ms);
-                let total = src + comp;
-                ui.horizontal(|ui| {
-                    ui.add(egui::Label::new(RichText::new(&r.name).strong()).truncate());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(format!("{total:.2} ms total")).color(level(total, 6.0, 14.0)));
-                    });
-                });
-                ui.label(RichText::new(format!("{} · {}", r.kind, r.scene)).small().color(theme::muted()));
-                ui.columns(3, |c| {
-                    figure(&mut c[0], "Capture", format!("{src:.2}"), level(src, 4.0, 10.0));
-                    figure(&mut c[1], "Compositing", format!("{comp:.2}"), level(comp, 4.0, 10.0));
-                    match r.perf.gpu_ms {
-                        Some(ms) => figure(&mut c[2], "GPU est.", format!("{:.3}", smooth.get(&format!("g{}", r.id), ms)), theme::text()),
-                        None => figure(&mut c[2], "GPU", "CPU path".into(), theme::muted()),
-                    }
-                });
-                let helpers: Vec<_> = r.perf.pids.iter().filter_map(|p| sys.per_pid.get(p)).collect();
-                if !helpers.is_empty() {
-                    let c: f32 = helpers.iter().map(|p| p.cpu).sum();
-                    let m: u64 = helpers.iter().map(|p| p.mem_bytes).sum();
-                    ui.label(RichText::new(format!("Helper process: {:.0}% of a core · {}", smooth.get(&format!("h{}", r.id), c), fmt_bytes(m))).small().color(theme::muted()));
-                }
-                let w = ui.available_width();
-                hist(ui, "CPU, last 60 s (% of a core)", st.cpu.get(&r.id), 10.0, theme::accent(), w);
-                hist(ui, "GPU, last 60 s", st.gpu.get(&r.id), 10.0, theme::ok(), w);
-            }));
-        }
-        for (label, pid) in outputs {
-            let p = sys.per_pid.get(pid).copied().unwrap_or_default();
-            cards.push(Box::new(move |ui, smooth| {
-                ui.horizontal(|ui| {
-                    ui.add(egui::Label::new(RichText::new(label).strong()).truncate());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(format!("{:.0}% of a core", smooth.get(label, p.cpu))));
-                    });
-                });
-                ui.label(RichText::new("output · FFmpeg").small().color(theme::muted()));
-                ui.columns(3, |c| {
-                    figure(&mut c[0], "CPU", format!("{:.0}%", p.cpu), theme::text());
-                    figure(&mut c[1], "GPU", p.gpu.map(|g| format!("{g:.0}%")).unwrap_or_else(|| "-".into()), theme::text());
-                    figure(&mut c[2], "Memory", fmt_bytes(p.mem_bytes), theme::text());
-                });
-                let w = ui.available_width();
-                hist(ui, "CPU, last 60 s (% of a core)", st.proc_cpu.get(label), 100.0, theme::accent(), w);
-            }));
-        }
-        let mut it = cards.into_iter();
-        loop {
-            let row: Vec<_> = it.by_ref().take(cols).collect();
-            if row.is_empty() {
-                break;
+    let hist =
+        |ui: &mut egui::Ui, caption: &str, h: Option<&History>, max: f32, col: Color32, w: f32| {
+            if let Some(h) = h {
+                ui.label(RichText::new(caption).small().color(theme::muted()));
+                sparkline(ui, h, max, col, Vec2::new(w, 18.0));
             }
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                for card in row {
-                    ui.allocate_ui_with_layout(Vec2::new(card_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-                        egui::Frame::new().fill(theme::surface()).corner_radius(10).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
-                            ui.set_width(card_w - 20.0);
-                            card(ui, smooth);
+        };
+    egui::ScrollArea::vertical()
+        .id_salt("perf_scroll")
+        .show(ui, |ui| {
+            let mut cards: Vec<Card<'_>> = Vec::new();
+            for r in order {
+                let r: &PerfRow = r;
+                cards.push(Box::new(move |ui, smooth| {
+                    let src = smooth.get(&format!("s{}", r.id), r.perf.source_ms);
+                    let comp = smooth.get(&format!("c{}", r.id), r.perf.composite_ms);
+                    let total = src + comp;
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Label::new(RichText::new(&r.name).strong()).truncate());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("{total:.2} ms total"))
+                                    .color(level(total, 6.0, 14.0)),
+                            );
                         });
                     });
+                    ui.label(
+                        RichText::new(format!("{} · {}", r.kind, r.scene))
+                            .small()
+                            .color(theme::muted()),
+                    );
+                    ui.columns(3, |c| {
+                        figure(
+                            &mut c[0],
+                            "Capture",
+                            format!("{src:.2}"),
+                            level(src, 4.0, 10.0),
+                        );
+                        figure(
+                            &mut c[1],
+                            "Compositing",
+                            format!("{comp:.2}"),
+                            level(comp, 4.0, 10.0),
+                        );
+                        match r.perf.gpu_ms {
+                            Some(ms) => figure(
+                                &mut c[2],
+                                "GPU est.",
+                                format!("{:.3}", smooth.get(&format!("g{}", r.id), ms)),
+                                theme::text(),
+                            ),
+                            None => figure(&mut c[2], "GPU", "CPU path".into(), theme::muted()),
+                        }
+                    });
+                    let helpers: Vec<_> = r
+                        .perf
+                        .pids
+                        .iter()
+                        .filter_map(|p| sys.per_pid.get(p))
+                        .collect();
+                    if !helpers.is_empty() {
+                        let c: f32 = helpers.iter().map(|p| p.cpu).sum();
+                        let m: u64 = helpers.iter().map(|p| p.mem_bytes).sum();
+                        ui.label(
+                            RichText::new(format!(
+                                "Helper process: {:.0}% of a core · {}",
+                                smooth.get(&format!("h{}", r.id), c),
+                                fmt_bytes(m)
+                            ))
+                            .small()
+                            .color(theme::muted()),
+                        );
+                    }
+                    let w = ui.available_width();
+                    hist(
+                        ui,
+                        "CPU, last 60 s (% of a core)",
+                        st.cpu.get(&r.id),
+                        10.0,
+                        theme::accent(),
+                        w,
+                    );
+                    hist(
+                        ui,
+                        "GPU, last 60 s",
+                        st.gpu.get(&r.id),
+                        10.0,
+                        theme::ok(),
+                        w,
+                    );
+                }));
+            }
+            for (label, pid) in outputs {
+                let p = sys.per_pid.get(pid).copied().unwrap_or_default();
+                cards.push(Box::new(move |ui, smooth| {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Label::new(RichText::new(label).strong()).truncate());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(RichText::new(format!(
+                                "{:.0}% of a core",
+                                smooth.get(label, p.cpu)
+                            )));
+                        });
+                    });
+                    ui.label(
+                        RichText::new("output · FFmpeg")
+                            .small()
+                            .color(theme::muted()),
+                    );
+                    ui.columns(3, |c| {
+                        figure(&mut c[0], "CPU", format!("{:.0}%", p.cpu), theme::text());
+                        figure(
+                            &mut c[1],
+                            "GPU",
+                            p.gpu
+                                .map(|g| format!("{g:.0}%"))
+                                .unwrap_or_else(|| "-".into()),
+                            theme::text(),
+                        );
+                        figure(&mut c[2], "Memory", fmt_bytes(p.mem_bytes), theme::text());
+                    });
+                    let w = ui.available_width();
+                    hist(
+                        ui,
+                        "CPU, last 60 s (% of a core)",
+                        st.proc_cpu.get(label),
+                        100.0,
+                        theme::accent(),
+                        w,
+                    );
+                }));
+            }
+            let mut it = cards.into_iter();
+            loop {
+                let row: Vec<_> = it.by_ref().take(cols).collect();
+                if row.is_empty() {
+                    break;
                 }
-            });
-            ui.add_space(6.0);
-        }
-    });
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    for card in row {
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(card_w, 0.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                egui::Frame::new()
+                                    .fill(theme::surface())
+                                    .corner_radius(10)
+                                    .inner_margin(egui::Margin::symmetric(10, 8))
+                                    .show(ui, |ui| {
+                                        ui.set_width(card_w - 20.0);
+                                        card(ui, smooth);
+                                    });
+                            },
+                        );
+                    }
+                });
+                ui.add_space(6.0);
+            }
+        });
 }

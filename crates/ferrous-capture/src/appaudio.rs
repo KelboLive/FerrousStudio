@@ -37,13 +37,19 @@ impl AppAudioSource {
         let stop = Arc::new(AtomicBool::new(false));
         let alive = Arc::new(AtomicBool::new(true));
         let (s2, a2) = (stop.clone(), alive.clone());
-        let thread = std::thread::Builder::new().name("app-audio".into()).spawn(move || {
-            if let Err(e) = capture(pid, sink, &s2) {
-                log::warn!("application audio: {e}");
-            }
-            a2.store(false, Ordering::Relaxed);
-        })?;
-        Ok(Self { stop, alive, thread: Some(thread) })
+        let thread = std::thread::Builder::new()
+            .name("app-audio".into())
+            .spawn(move || {
+                if let Err(e) = capture(pid, sink, &s2) {
+                    log::warn!("application audio: {e}");
+                }
+                a2.store(false, Ordering::Relaxed);
+            })?;
+        Ok(Self {
+            stop,
+            alive,
+            thread: Some(thread),
+        })
     }
 }
 
@@ -52,7 +58,10 @@ fn capture(pid: u32, sink: AudioSink, stop: &AtomicBool) -> Result<(), Box<dyn s
     // 48 kHz stereo float: exactly what the mixer wants, converted by Windows.
     let format = WaveFormat::new(32, 32, SampleType::Float, 48_000, 2, None);
     let mut client = AudioClient::new_application_loopback_client(pid, true)?;
-    let mode = StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: 0 };
+    let mode = StreamMode::EventsShared {
+        autoconvert: true,
+        buffer_duration_hns: 0,
+    };
     client.initialize_client(&format, Direction::Capture, mode, None)?;
     let event = client.set_get_eventhandle()?;
     let capture = client.get_audiocaptureclient()?;
@@ -67,7 +76,9 @@ fn capture(pid: u32, sink: AudioSink, stop: &AtomicBool) -> Result<(), Box<dyn s
             let whole = bytes.len() / 4 * 4;
             let (a, b) = bytes.as_slices();
             let mut it = a.iter().chain(b.iter()).copied().take(whole);
-            while let (Some(b0), Some(b1), Some(b2), Some(b3)) = (it.next(), it.next(), it.next(), it.next()) {
+            while let (Some(b0), Some(b1), Some(b2), Some(b3)) =
+                (it.next(), it.next(), it.next(), it.next())
+            {
                 samples.push(f32::from_le_bytes([b0, b1, b2, b3]));
             }
             bytes.drain(..whole);

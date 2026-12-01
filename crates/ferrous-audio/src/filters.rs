@@ -24,10 +24,34 @@ fn coef(ms: f32) -> f32 {
 }
 
 enum State {
-    Gain { gain: f32 },
-    Suppress { l: Box<DenoiseState<'static>>, r: Box<DenoiseState<'static>>, inl: Vec<f32>, inr: Vec<f32>, out: Vec<f32> },
-    Gate { open: f32, close: f32, attack: f32, release: f32, hold: u32, held: u32, is_open: bool, level: f32 },
-    Comp { ratio: f32, thr: f32, attack: f32, release: f32, makeup: f32, env_db: f32 },
+    Gain {
+        gain: f32,
+    },
+    Suppress {
+        l: Box<DenoiseState<'static>>,
+        r: Box<DenoiseState<'static>>,
+        inl: Vec<f32>,
+        inr: Vec<f32>,
+        out: Vec<f32>,
+    },
+    Gate {
+        open: f32,
+        close: f32,
+        attack: f32,
+        release: f32,
+        hold: u32,
+        held: u32,
+        is_open: bool,
+        level: f32,
+    },
+    Comp {
+        ratio: f32,
+        thr: f32,
+        attack: f32,
+        release: f32,
+        makeup: f32,
+        env_db: f32,
+    },
     Plugin(Option<ferrous_plugins::Instance>),
     Vst3(Option<Box<ferrous_vst3::Plugin>>),
 }
@@ -35,18 +59,38 @@ enum State {
 impl State {
     fn new(f: &AudioFilter) -> Self {
         match *f {
-            AudioFilter::Plugin { ref plugin, ref settings } => State::Plugin(
-                ferrous_plugins::Instance::new(plugin, settings, ferrous_plugins::Kind::AudioFilter)
-                    .map_err(|e| log::warn!("audio plugin: {e}"))
-                    .ok(),
+            AudioFilter::Plugin {
+                ref plugin,
+                ref settings,
+            } => State::Plugin(
+                ferrous_plugins::Instance::new(
+                    plugin,
+                    settings,
+                    ferrous_plugins::Kind::AudioFilter,
+                )
+                .map_err(|e| log::warn!("audio plugin: {e}"))
+                .ok(),
             ),
-            AudioFilter::Vst3 { ref path, ref cid, ref name, ref state } => State::Vst3(
-                ferrous_vst3::Plugin::load(std::path::Path::new(path), cid, SAMPLE_RATE as f64, crate::CHUNK_FRAMES, (!state.is_empty()).then_some(state.as_str()))
-                    .map(Box::new)
-                    .map_err(|e| log::warn!("VST3 {name}: {e:#}"))
-                    .ok(),
+            AudioFilter::Vst3 {
+                ref path,
+                ref cid,
+                ref name,
+                ref state,
+            } => State::Vst3(
+                ferrous_vst3::Plugin::load(
+                    std::path::Path::new(path),
+                    cid,
+                    SAMPLE_RATE as f64,
+                    crate::CHUNK_FRAMES,
+                    (!state.is_empty()).then_some(state.as_str()),
+                )
+                .map(Box::new)
+                .map_err(|e| log::warn!("VST3 {name}: {e:#}"))
+                .ok(),
             ),
-            AudioFilter::Gain { db } => State::Gain { gain: db_to_lin(db) },
+            AudioFilter::Gain { db } => State::Gain {
+                gain: db_to_lin(db),
+            },
             AudioFilter::NoiseSuppression => State::Suppress {
                 l: DenoiseState::new(),
                 r: DenoiseState::new(),
@@ -54,7 +98,13 @@ impl State {
                 inr: Vec::new(),
                 out: Vec::new(),
             },
-            AudioFilter::NoiseGate { open_db, close_db, attack_ms, hold_ms, release_ms } => State::Gate {
+            AudioFilter::NoiseGate {
+                open_db,
+                close_db,
+                attack_ms,
+                hold_ms,
+                release_ms,
+            } => State::Gate {
                 open: db_to_lin(open_db),
                 close: db_to_lin(close_db.min(open_db)),
                 // Linear ramp per sample, like OBS.
@@ -65,7 +115,13 @@ impl State {
                 is_open: false,
                 level: 0.0,
             },
-            AudioFilter::Compressor { ratio, threshold_db, attack_ms, release_ms, makeup_db } => State::Comp {
+            AudioFilter::Compressor {
+                ratio,
+                threshold_db,
+                attack_ms,
+                release_ms,
+                makeup_db,
+            } => State::Comp {
                 ratio: ratio.max(1.0),
                 thr: threshold_db,
                 attack: coef(attack_ms),
@@ -75,7 +131,10 @@ impl State {
             },
             // A limiter is a compressor with an infinite ratio and a
             // near-instant attack, followed by a safety clip below.
-            AudioFilter::Limiter { threshold_db, release_ms } => State::Comp {
+            AudioFilter::Limiter {
+                threshold_db,
+                release_ms,
+            } => State::Comp {
                 ratio: f32::INFINITY,
                 thr: threshold_db,
                 attack: 0.0,
@@ -99,7 +158,13 @@ impl State {
                     p.process(buf);
                 }
             }
-            State::Suppress { l, r, inl, inr, out } => {
+            State::Suppress {
+                l,
+                r,
+                inl,
+                inr,
+                out,
+            } => {
                 // RNNoise works on 480-sample mono frames in 16-bit scale.
                 for fr in buf.chunks_exact(2) {
                     inl.push(fr[0] * 32768.0);
@@ -126,7 +191,16 @@ impl State {
                 buf[pad..].copy_from_slice(&out[..take]);
                 out.drain(..take);
             }
-            State::Gate { open, close, attack, release, hold, held, is_open, level } => {
+            State::Gate {
+                open,
+                close,
+                attack,
+                release,
+                hold,
+                held,
+                is_open,
+                level,
+            } => {
                 for fr in buf.chunks_exact_mut(2) {
                     let peak = fr[0].abs().max(fr[1].abs());
                     if peak >= *open {
@@ -147,14 +221,25 @@ impl State {
                     fr[1] *= *level;
                 }
             }
-            State::Comp { ratio, thr, attack, release, makeup, env_db } => {
+            State::Comp {
+                ratio,
+                thr,
+                attack,
+                release,
+                makeup,
+                env_db,
+            } => {
                 let limiter = ratio.is_infinite();
                 for fr in buf.chunks_exact_mut(2) {
                     let peak_db = lin_to_db(fr[0].abs().max(fr[1].abs()));
                     let c = if peak_db > *env_db { *attack } else { *release };
                     *env_db = c * *env_db + (1.0 - c) * peak_db;
                     let over = *env_db - *thr;
-                    let reduction = if over > 0.0 { over * (1.0 - 1.0 / *ratio) } else { 0.0 };
+                    let reduction = if over > 0.0 {
+                        over * (1.0 - 1.0 / *ratio)
+                    } else {
+                        0.0
+                    };
                     let g = db_to_lin(-reduction) * *makeup;
                     fr[0] *= g;
                     fr[1] *= g;
@@ -188,13 +273,21 @@ impl FilterChain {
         // Keep running instances whose filter is unchanged (a VST3 whose only
         // change is its saved state counts as unchanged), so editing one
         // filter doesn't restart, or reload, the others.
-        let mut old: Vec<(ferrous_core::filters::AudioFilter, Option<State>)> =
-            self.config.iter().filter(|f| f.enabled).map(|f| f.filter.clone()).zip(self.states.drain(..).map(Some)).collect();
+        let mut old: Vec<(ferrous_core::filters::AudioFilter, Option<State>)> = self
+            .config
+            .iter()
+            .filter(|f| f.enabled)
+            .map(|f| f.filter.clone())
+            .zip(self.states.drain(..).map(Some))
+            .collect();
         let states = config
             .iter()
             .filter(|f| f.enabled)
             .map(|f| {
-                let reuse = old.iter_mut().find(|(o, st)| st.is_some() && o.same_instance(&f.filter)).and_then(|(_, st)| st.take());
+                let reuse = old
+                    .iter_mut()
+                    .find(|(o, st)| st.is_some() && o.same_instance(&f.filter))
+                    .and_then(|(_, st)| st.take());
                 reuse.unwrap_or_else(|| State::new(&f.filter))
             })
             .collect();
@@ -258,7 +351,13 @@ mod tests {
 
     #[test]
     fn gate_closes_on_quiet_and_opens_on_loud() {
-        let mut c = chain(AudioFilter::NoiseGate { open_db: -26.0, close_db: -32.0, attack_ms: 5.0, hold_ms: 50.0, release_ms: 50.0 });
+        let mut c = chain(AudioFilter::NoiseGate {
+            open_db: -26.0,
+            close_db: -32.0,
+            attack_ms: 5.0,
+            hold_ms: 50.0,
+            release_ms: 50.0,
+        });
         let mut ph = 0.0;
         let mut quiet = Vec::new();
         for _ in 0..30 {
@@ -279,7 +378,13 @@ mod tests {
     #[test]
     fn compressor_reduces_by_ratio() {
         // 0 dBFS-ish sine into -20 dB threshold, 4:1 => about -15 dB out.
-        let mut c = chain(AudioFilter::Compressor { ratio: 4.0, threshold_db: -20.0, attack_ms: 1.0, release_ms: 50.0, makeup_db: 0.0 });
+        let mut c = chain(AudioFilter::Compressor {
+            ratio: 4.0,
+            threshold_db: -20.0,
+            attack_ms: 1.0,
+            release_ms: 50.0,
+            makeup_db: 0.0,
+        });
         let mut ph = 0.0;
         let mut last = Vec::new();
         for _ in 0..100 {
@@ -293,7 +398,10 @@ mod tests {
 
     #[test]
     fn limiter_holds_ceiling() {
-        let mut c = chain(AudioFilter::Limiter { threshold_db: -6.0, release_ms: 60.0 });
+        let mut c = chain(AudioFilter::Limiter {
+            threshold_db: -6.0,
+            release_ms: 60.0,
+        });
         let mut ph = 0.0;
         for _ in 0..20 {
             let mut b = sine(1.0, 480, &mut ph);

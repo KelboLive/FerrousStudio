@@ -54,7 +54,11 @@ impl OutputStats {
         let mut e = self.error.lock();
         if e.is_none() {
             let detail = self.last_error();
-            *e = Some(if detail.is_empty() { why.to_string() } else { format!("{why}: {detail}") });
+            *e = Some(if detail.is_empty() {
+                why.to_string()
+            } else {
+                format!("{why}: {detail}")
+            });
         }
         self.running.store(false, Ordering::Relaxed);
     }
@@ -72,7 +76,8 @@ impl OutputStats {
         if line.starts_with("frame=") || line.contains(" bitrate=") {
             if let Some(v) = field(line, "bitrate=") {
                 if let Ok(kbps) = v.trim_end_matches("kbits/s").parse::<f32>() {
-                    self.bitrate_kbps_bits.store(kbps.to_bits(), Ordering::Relaxed);
+                    self.bitrate_kbps_bits
+                        .store(kbps.to_bits(), Ordering::Relaxed);
                 }
             }
             if let Some(v) = field(line, "speed=") {

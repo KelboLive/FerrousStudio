@@ -44,7 +44,6 @@ pub struct EncoderSettings {
     pub custom_args: String,
 }
 
-
 impl Default for EncoderSettings {
     fn default() -> Self {
         Self::streaming_default()
@@ -107,8 +106,14 @@ pub enum RecordingFormat {
 }
 
 impl RecordingFormat {
-    pub const ALL: [RecordingFormat; 6] =
-        [Self::Mkv, Self::Mp4, Self::FragmentedMp4, Self::Mov, Self::MpegTs, Self::Flv];
+    pub const ALL: [RecordingFormat; 6] = [
+        Self::Mkv,
+        Self::Mp4,
+        Self::FragmentedMp4,
+        Self::Mov,
+        Self::MpegTs,
+        Self::Flv,
+    ];
     pub fn label(self) -> &'static str {
         match self {
             Self::Mkv => "Matroska (.mkv), crash-safe",
@@ -214,7 +219,10 @@ impl Default for VideoSettings {
             renderer: RendererMode::Auto,
             vertical: None,
             conversion: ConversionMode::Auto,
-            gpu_priority: true, zero_copy_encoding: true, gpu_preview: false, gpu_link_frames: false,
+            gpu_priority: true,
+            zero_copy_encoding: true,
+            gpu_preview: false,
+            gpu_link_frames: false,
         }
     }
 }
@@ -405,7 +413,11 @@ pub struct ReplaySettings {
 
 impl Default for ReplaySettings {
     fn default() -> Self {
-        Self { seconds: 30, format: RecordingFormat::Mp4, vertical_too: false }
+        Self {
+            seconds: 30,
+            format: RecordingFormat::Mp4,
+            vertical_too: false,
+        }
     }
 }
 
@@ -445,15 +457,24 @@ pub enum HotkeyAction {
     ToggleReplayBuffer,
     SaveReplay,
     /// Switch the program scene (or the preview scene in studio mode).
-    SwitchScene { scene: String },
+    SwitchScene {
+        scene: String,
+    },
     /// Studio mode: send preview to program.
     Transition,
-    ToggleSourceVisibility { scene: String, source: String },
+    ToggleSourceVisibility {
+        scene: String,
+        source: String,
+    },
     /// Mixer channel name, e.g. "Mic/Aux".
-    ToggleMute { channel: String },
+    ToggleMute {
+        channel: String,
+    },
     /// Plays one Soundboard pad (by id). Bound from the pad itself, in the Soundboard dock, not
     /// from the general hotkeys list, so it carries no entry in `all()`.
-    PlaySound { pad: String },
+    PlaySound {
+        pad: String,
+    },
     /// Stops every Soundboard pad that is currently playing.
     StopAllSounds,
 }
@@ -480,10 +501,17 @@ impl HotkeyAction {
             Self::ToggleStreaming,
             Self::ToggleReplayBuffer,
             Self::SaveReplay,
-            Self::SwitchScene { scene: String::new() },
+            Self::SwitchScene {
+                scene: String::new(),
+            },
             Self::Transition,
-            Self::ToggleSourceVisibility { scene: String::new(), source: String::new() },
-            Self::ToggleMute { channel: "Mic/Aux".into() },
+            Self::ToggleSourceVisibility {
+                scene: String::new(),
+                source: String::new(),
+            },
+            Self::ToggleMute {
+                channel: "Mic/Aux".into(),
+            },
             Self::StopAllSounds,
         ]
     }
@@ -512,9 +540,24 @@ pub struct RecordingPreset {
 
 impl RecordingPreset {
     /// Snapshot of the current recording settings under `name`.
-    pub fn from_record(name: impl Into<String>, r: &RecordSettings, fallback_encoder: &EncoderSettings) -> Self {
-        let encoder = if r.same_as_stream { fallback_encoder.clone() } else { r.encoder.clone() };
-        Self { name: name.into(), encoder, format: r.format, audio_codec: r.audio_codec, audio_bitrate_kbps: r.audio_bitrate_kbps, output_size: r.output_size }
+    pub fn from_record(
+        name: impl Into<String>,
+        r: &RecordSettings,
+        fallback_encoder: &EncoderSettings,
+    ) -> Self {
+        let encoder = if r.same_as_stream {
+            fallback_encoder.clone()
+        } else {
+            r.encoder.clone()
+        };
+        Self {
+            name: name.into(),
+            encoder,
+            format: r.format,
+            audio_codec: r.audio_codec,
+            audio_bitrate_kbps: r.audio_bitrate_kbps,
+            output_size: r.output_size,
+        }
     }
 
     /// Writes this preset into `r` (folder, file name and tracks are kept).
@@ -629,7 +672,12 @@ pub struct SoundboardSettings {
 
 impl Default for SoundboardSettings {
     fn default() -> Self {
-        Self { pads: Vec::new(), duck_db: 0.0, duck_channels: vec!["mic".into()], starters_added: false }
+        Self {
+            pads: Vec::new(),
+            duck_db: 0.0,
+            duck_channels: vec!["mic".into()],
+            starters_added: false,
+        }
     }
 }
 
@@ -732,10 +780,40 @@ pub struct CustomDock {
     pub url: String,
 }
 
-
 impl Default for UiSettings {
     fn default() -> Self {
-        Self { docks: Default::default(), hidden_stats: Vec::new(), recent_sources: Vec::new(), perf_current_scene_only: false, setup_done: false, layout: None, saved_layouts: Default::default(), lock_layout: false, mixer_vertical: false, custom_docks: Vec::new(), preview_enabled: true, preview_max_fps: 0, vertical_preview_detail: 0, preview_slow_when_inactive: true, layout_rev: 0, theme: "ember".into(), glass: 2, motion: 1, gore: 1, simple_mode: true, advanced_layout: None, ui_scale: 1.0, high_contrast: false, meter_patterns: false, reduce_motion: false, tour_done: false, preflight: true, max_fps: 60, mixer_collapsed_groups: Vec::new(), check_updates: true }
+        Self {
+            docks: Default::default(),
+            hidden_stats: Vec::new(),
+            recent_sources: Vec::new(),
+            perf_current_scene_only: false,
+            setup_done: false,
+            layout: None,
+            saved_layouts: Default::default(),
+            lock_layout: false,
+            mixer_vertical: false,
+            custom_docks: Vec::new(),
+            preview_enabled: true,
+            preview_max_fps: 0,
+            vertical_preview_detail: 0,
+            preview_slow_when_inactive: true,
+            layout_rev: 0,
+            theme: "ember".into(),
+            glass: 2,
+            motion: 1,
+            gore: 1,
+            simple_mode: true,
+            advanced_layout: None,
+            ui_scale: 1.0,
+            high_contrast: false,
+            meter_patterns: false,
+            reduce_motion: false,
+            tour_done: false,
+            preflight: true,
+            max_fps: 60,
+            mixer_collapsed_groups: Vec::new(),
+            check_updates: true,
+        }
     }
 }
 
@@ -801,7 +879,10 @@ impl Default for LinkOutputSettings {
             enabled: false,
             name: "Ferrous Link".into(),
             target: LinkSourceTarget::Program,
-            codec: LinkCodec::Jpeg { quality: 92, full_chroma: false },
+            codec: LinkCodec::Jpeg {
+                quality: 92,
+                full_chroma: false,
+            },
             width: 0,
             height: 0,
             fps: 0,
@@ -827,7 +908,12 @@ pub struct RemoteSettings {
 
 impl Default for RemoteSettings {
     fn default() -> Self {
-        Self { enabled: false, port: 4455, password: String::new(), allow_network: false }
+        Self {
+            enabled: false,
+            port: 4455,
+            password: String::new(),
+            allow_network: false,
+        }
     }
 }
 
@@ -842,7 +928,10 @@ impl Settings {
         let mut s = match std::fs::read_to_string(path) {
             Ok(text) => serde_json::from_str(&text).unwrap_or_else(|e| {
                 // The last good save, if there is one, beats starting from scratch.
-                if let Some(old) = std::fs::read_to_string(path.with_extension("json.bak")).ok().and_then(|t| serde_json::from_str::<Self>(&t).ok()) {
+                if let Some(old) = std::fs::read_to_string(path.with_extension("json.bak"))
+                    .ok()
+                    .and_then(|t| serde_json::from_str::<Self>(&t).ok())
+                {
                     let _ = std::fs::copy(path, path.with_extension("json.bad"));
                     log::warn!("settings file is invalid ({e}); restored the previous save");
                     return old;
@@ -851,7 +940,14 @@ impl Settings {
                 // with defaults the next time settings are saved.
                 let bad = path.with_extension("json.bad");
                 let kept = std::fs::copy(path, &bad).is_ok();
-                log::warn!("settings file is invalid ({e}); using defaults{}", if kept { format!(", the old file is kept as {}", bad.display()) } else { String::new() });
+                log::warn!(
+                    "settings file is invalid ({e}); using defaults{}",
+                    if kept {
+                        format!(", the old file is kept as {}", bad.display())
+                    } else {
+                        String::new()
+                    }
+                );
                 Self::default()
             }),
             Err(_) => Self::default(),
@@ -873,14 +969,22 @@ impl Settings {
         v.output_height = even(v.output_height);
         v.vertical = v.vertical.map(|(w, h)| (even(w), even(h)));
         let u = &mut self.ui;
-        u.ui_scale = if u.ui_scale.is_finite() { u.ui_scale.clamp(0.8, 2.0) } else { 1.0 };
+        u.ui_scale = if u.ui_scale.is_finite() {
+            u.ui_scale.clamp(0.8, 2.0)
+        } else {
+            1.0
+        };
         u.glass = u.glass.min(2);
         u.motion = u.motion.min(2);
         // "Reduce motion" was its own switch; it is now Animations: Off.
         if std::mem::take(&mut u.reduce_motion) {
             u.motion = 0;
         }
-        u.max_fps = if u.max_fps == 0 { 0 } else { u.max_fps.clamp(15, 480) };
+        u.max_fps = if u.max_fps == 0 {
+            0
+        } else {
+            u.max_fps.clamp(15, 480)
+        };
         for e in [&mut self.stream.encoder, &mut self.record.encoder] {
             e.bitrate_kbps = e.bitrate_kbps.clamp(100, 500_000);
             e.keyframe_interval_secs = e.keyframe_interval_secs.clamp(1, 20);
@@ -993,7 +1097,9 @@ mod tests {
     /// Old or hand-edited files with missing fields keep everything they do set.
     #[test]
     fn partial_settings_merge_with_defaults() {
-        let s: Settings = serde_json::from_str(r#"{"remote":{"enabled":true,"port":4460},"video":{"fps":30}}"#).unwrap();
+        let s: Settings =
+            serde_json::from_str(r#"{"remote":{"enabled":true,"port":4460},"video":{"fps":30}}"#)
+                .unwrap();
         assert!(s.remote.enabled);
         assert_eq!(s.remote.port, 4460);
         assert_eq!(s.video.fps, 30);

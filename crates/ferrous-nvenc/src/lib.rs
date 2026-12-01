@@ -6,9 +6,9 @@
 //! `nvEncodeAPI64.dll` comes with the NVIDIA driver and is loaded at run time, so Ferrous starts
 //! normally on PCs without it and keeps using the FFmpeg path there.
 
-pub mod sys;
 #[cfg(windows)]
 pub mod encoder;
+pub mod sys;
 
 use std::ffi::c_void;
 use std::ptr;
@@ -24,13 +24,33 @@ pub const fn struct_ver(v: u32) -> u32 {
 }
 
 const fn guid(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> GUID {
-    GUID { Data1: d1 as _, Data2: d2, Data3: d3, Data4: d4 }
+    GUID {
+        Data1: d1 as _,
+        Data2: d2,
+        Data3: d3,
+        Data4: d4,
+    }
 }
 
 // GUIDs are `static const` in the header (not exported by the DLL), so they are spelled out here.
-pub const CODEC_H264: GUID = guid(0x6bc82762, 0x4e63, 0x4ca4, [0xaa, 0x85, 0x1e, 0x50, 0xf3, 0x21, 0xf6, 0xbf]);
-pub const CODEC_HEVC: GUID = guid(0x790cdc88, 0x4522, 0x4d7b, [0x94, 0x25, 0xbd, 0xa9, 0x97, 0x5f, 0x76, 0x03]);
-pub const CODEC_AV1: GUID = guid(0x0a352289, 0x0aa7, 0x4759, [0x86, 0x2d, 0x5d, 0x15, 0xcd, 0x16, 0xd2, 0x54]);
+pub const CODEC_H264: GUID = guid(
+    0x6bc82762,
+    0x4e63,
+    0x4ca4,
+    [0xaa, 0x85, 0x1e, 0x50, 0xf3, 0x21, 0xf6, 0xbf],
+);
+pub const CODEC_HEVC: GUID = guid(
+    0x790cdc88,
+    0x4522,
+    0x4d7b,
+    [0x94, 0x25, 0xbd, 0xa9, 0x97, 0x5f, 0x76, 0x03],
+);
+pub const CODEC_AV1: GUID = guid(
+    0x0a352289,
+    0x0aa7,
+    0x4759,
+    [0x86, 0x2d, 0x5d, 0x15, 0xcd, 0x16, 0xd2, 0x54],
+);
 
 fn same(a: &GUID, b: &GUID) -> bool {
     a.Data1 == b.Data1 && a.Data2 == b.Data2 && a.Data3 == b.Data3 && a.Data4 == b.Data4
@@ -147,14 +167,22 @@ pub(crate) fn check(what: &str, s: NVENCSTATUS) -> anyhow::Result<()> {
 impl Api {
     /// Loads the driver's NVENC library, or explains why it can't be used.
     pub fn load() -> anyhow::Result<Self> {
-        let name = if cfg!(windows) { "nvEncodeAPI64.dll" } else { "libnvidia-encode.so.1" };
+        let name = if cfg!(windows) {
+            "nvEncodeAPI64.dll"
+        } else {
+            "libnvidia-encode.so.1"
+        };
         // SAFETY: loading the NVIDIA driver's own library; it has no initialisers we depend on.
-        let lib = unsafe { libloading::Library::new(name) }.map_err(|e| anyhow::anyhow!("no NVIDIA encoder driver ({name}): {e}"))?;
+        let lib = unsafe { libloading::Library::new(name) }
+            .map_err(|e| anyhow::anyhow!("no NVIDIA encoder driver ({name}): {e}"))?;
         type GetMax = unsafe extern "C" fn(*mut u32) -> NVENCSTATUS;
         type Create = unsafe extern "C" fn(*mut NV_ENCODE_API_FUNCTION_LIST) -> NVENCSTATUS;
         // SAFETY: symbol types match the header's declarations.
         let (get_max, create) = unsafe {
-            (*lib.get::<GetMax>(b"NvEncodeAPIGetMaxSupportedVersion\0")?, *lib.get::<Create>(b"NvEncodeAPICreateInstance\0")?)
+            (
+                *lib.get::<GetMax>(b"NvEncodeAPIGetMaxSupportedVersion\0")?,
+                *lib.get::<Create>(b"NvEncodeAPICreateInstance\0")?,
+            )
         };
         let mut v = 0u32;
         // SAFETY: writes one u32.
@@ -169,7 +197,11 @@ impl Api {
         f.version = struct_ver(2);
         // SAFETY: fills the function table.
         check("create instance", unsafe { create(&mut f) })?;
-        Ok(Self { _lib: lib, f, driver_version })
+        Ok(Self {
+            _lib: lib,
+            f,
+            driver_version,
+        })
     }
 
     /// Opens an encode session on a Direct3D 12 device (`ID3D12Device*`).
@@ -183,7 +215,10 @@ impl Api {
         p.device = device;
         p.apiVersion = NVENCAPI_VERSION;
         let mut enc = ptr::null_mut();
-        let open = self.f.nvEncOpenEncodeSessionEx.ok_or_else(|| anyhow::anyhow!("NVENC: no open-session entry"))?;
+        let open = self
+            .f
+            .nvEncOpenEncodeSessionEx
+            .ok_or_else(|| anyhow::anyhow!("NVENC: no open-session entry"))?;
         check("open session", open(&mut p, &mut enc))?;
         Ok(Session { api: self, enc })
     }
@@ -199,16 +234,26 @@ impl Session<'_> {
     /// Codecs this GPU can encode.
     pub fn codecs(&self) -> anyhow::Result<Vec<Codec>> {
         let f = &self.api.f;
-        let (count_fn, list_fn) = (f.nvEncGetEncodeGUIDCount.ok_or_else(|| anyhow::anyhow!("no GUID count"))?, f.nvEncGetEncodeGUIDs.ok_or_else(|| anyhow::anyhow!("no GUID list"))?);
+        let (count_fn, list_fn) = (
+            f.nvEncGetEncodeGUIDCount
+                .ok_or_else(|| anyhow::anyhow!("no GUID count"))?,
+            f.nvEncGetEncodeGUIDs
+                .ok_or_else(|| anyhow::anyhow!("no GUID list"))?,
+        );
         let mut n = 0u32;
         // SAFETY: valid session; writes one u32.
         check("codec count", unsafe { count_fn(self.enc, &mut n) })?;
         let mut guids = vec![guid(0, 0, 0, [0; 8]); n as usize];
         let mut got = 0u32;
         // SAFETY: the buffer holds `n` GUIDs.
-        check("codec list", unsafe { list_fn(self.enc, guids.as_mut_ptr(), n, &mut got) })?;
+        check("codec list", unsafe {
+            list_fn(self.enc, guids.as_mut_ptr(), n, &mut got)
+        })?;
         guids.truncate(got as usize);
-        Ok([Codec::H264, Codec::Hevc, Codec::Av1].into_iter().filter(|c| guids.iter().any(|g| same(g, &c.guid()))).collect())
+        Ok([Codec::H264, Codec::Hevc, Codec::Av1]
+            .into_iter()
+            .filter(|c| guids.iter().any(|g| same(g, &c.guid())))
+            .collect())
     }
 }
 
@@ -236,7 +281,12 @@ pub unsafe fn probe(device: *mut c_void) -> Option<Vec<Codec>> {
     let result = api.open(device).and_then(|s| s.codecs());
     match result {
         Ok(c) => {
-            log::info!("in-process NVENC ready on the compositor's GPU (driver API {}.{}): {:?}", api.driver_version.0, api.driver_version.1, c);
+            log::info!(
+                "in-process NVENC ready on the compositor's GPU (driver API {}.{}): {:?}",
+                api.driver_version.0,
+                api.driver_version.1,
+                c
+            );
             Some(c)
         }
         Err(e) => {

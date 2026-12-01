@@ -33,7 +33,11 @@ impl Viewer {
 
     /// The name to show: the nickname, or the @handle when there's none.
     pub fn display(&self) -> &str {
-        if self.nickname.trim().is_empty() { &self.handle } else { &self.nickname }
+        if self.nickname.trim().is_empty() {
+            &self.handle
+        } else {
+            &self.nickname
+        }
     }
 }
 
@@ -51,25 +55,52 @@ pub struct GiftInfo {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     /// Joined the room (it exists and is live).
-    Connected { room_id: String },
+    Connected {
+        room_id: String,
+    },
     /// The account isn't live yet; checking again shortly.
     Waiting,
     /// The connection dropped; trying again after `delay_secs`.
-    Reconnecting { attempt: u32, delay_secs: u64 },
+    Reconnecting {
+        attempt: u32,
+        delay_secs: u64,
+    },
     /// TikTok refused the connection (e.g. this network or device is blocked for now).
     Blocked(String),
     /// An error that ended this attempt.
     Error(String),
-    Chat { viewer: Viewer, text: String },
+    Chat {
+        viewer: Viewer,
+        text: String,
+    },
     /// A gift. Combo gifts arrive several times while the streak runs (`count` grows); `streak_done`
     /// marks the final message, and only then should totals count it.
-    Gift { viewer: Viewer, gift: GiftInfo, count: u32, streak_done: bool, group_id: u64 },
+    Gift {
+        viewer: Viewer,
+        gift: GiftInfo,
+        count: u32,
+        streak_done: bool,
+        group_id: u64,
+    },
     /// `count` taps by one viewer; `room_total` is the room's running total (when TikTok sends it).
-    Like { viewer: Viewer, count: u32, room_total: u64 },
-    Join { viewer: Viewer },
-    Follow { viewer: Viewer },
-    Share { viewer: Viewer },
-    Viewers { now: u64, total: u64 },
+    Like {
+        viewer: Viewer,
+        count: u32,
+        room_total: u64,
+    },
+    Join {
+        viewer: Viewer,
+    },
+    Follow {
+        viewer: Viewer,
+    },
+    Share {
+        viewer: Viewer,
+    },
+    Viewers {
+        now: u64,
+        total: u64,
+    },
     /// TikTok ended the LIVE.
     LiveEnded,
 }
@@ -79,17 +110,30 @@ pub fn decode(method: &str, payload: &[u8]) -> Option<Event> {
     let ev = match method {
         "WebcastChatMessage" => {
             let m = proto::Chat::decode(payload).ok()?;
-            Event::Chat { viewer: Viewer::from(m.user, m.identity), text: m.comment }
+            Event::Chat {
+                viewer: Viewer::from(m.user, m.identity),
+                text: m.comment,
+            }
         }
         "WebcastGiftMessage" => {
             let m = proto::Gift::decode(payload).ok()?;
             let d = m.details.unwrap_or_default();
             // Gift type 1 = streakable (combo); others are one-off and complete at once.
             let combo = d.gift_type == 1;
-            let image_url = [d.image, d.icon].into_iter().flatten().flat_map(|i| i.urls).find(|u| u.starts_with("https://")).unwrap_or_default();
+            let image_url = [d.image, d.icon]
+                .into_iter()
+                .flatten()
+                .flat_map(|i| i.urls)
+                .find(|u| u.starts_with("https://"))
+                .unwrap_or_default();
             Event::Gift {
                 viewer: Viewer::from(m.user, None),
-                gift: GiftInfo { id: m.gift_id, name: d.name, image_url, diamonds: d.diamonds.max(0) as u32 },
+                gift: GiftInfo {
+                    id: m.gift_id,
+                    name: d.name,
+                    image_url,
+                    diamonds: d.diamonds.max(0) as u32,
+                },
                 count: m.repeat_count.max(1) as u32,
                 streak_done: !combo || m.repeat_end == 1,
                 group_id: m.group_id,
@@ -97,14 +141,20 @@ pub fn decode(method: &str, payload: &[u8]) -> Option<Event> {
         }
         "WebcastLikeMessage" => {
             let m = proto::Like::decode(payload).ok()?;
-            Event::Like { viewer: Viewer::from(m.user, None), count: m.count.max(0) as u32, room_total: m.total.max(0) as u64 }
+            Event::Like {
+                viewer: Viewer::from(m.user, None),
+                count: m.count.max(0) as u32,
+                room_total: m.total.max(0) as u64,
+            }
         }
         "WebcastMemberMessage" => {
             let m = proto::Member::decode(payload).ok()?;
             if m.action != 1 {
                 return None;
             }
-            Event::Join { viewer: Viewer::from(m.user, None) }
+            Event::Join {
+                viewer: Viewer::from(m.user, None),
+            }
         }
         "WebcastSocialMessage" => {
             let m = proto::Social::decode(payload).ok()?;
@@ -117,7 +167,10 @@ pub fn decode(method: &str, payload: &[u8]) -> Option<Event> {
         }
         "WebcastRoomUserSeqMessage" => {
             let m = proto::RoomUserSeq::decode(payload).ok()?;
-            Event::Viewers { now: m.viewers.max(0) as u64, total: m.total_viewers.max(0) as u64 }
+            Event::Viewers {
+                now: m.viewers.max(0) as u64,
+                total: m.total_viewers.max(0) as u64,
+            }
         }
         "WebcastControlMessage" => {
             let m = proto::Control::decode(payload).ok()?;

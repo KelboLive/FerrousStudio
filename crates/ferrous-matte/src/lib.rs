@@ -26,7 +26,10 @@ impl Segmenter {
             .with_input_fact(0, f32::fact([1, 3, SIZE, SIZE]).into())?
             .into_optimized()?
             .into_runnable()?;
-        Ok(Self { plan, input: vec![0.0; 3 * SIZE * SIZE] })
+        Ok(Self {
+            plan,
+            input: vec![0.0; 3 * SIZE * SIZE],
+        })
     }
 
     /// Person probability (0–255) for each of `SIZE × SIZE` cells covering
@@ -39,7 +42,11 @@ impl Segmenter {
         let plane = SIZE * SIZE;
         let view = out[0].to_plain_array_view::<f32>()?;
         let flat: Vec<f32> = view.iter().copied().collect();
-        anyhow::ensure!(flat.len() >= 2 * plane, "unexpected output size {}", flat.len());
+        anyhow::ensure!(
+            flat.len() >= 2 * plane,
+            "unexpected output size {}",
+            flat.len()
+        );
         // Channel 0 = background, 1 = person; softmax of two logits.
         Ok((0..plane)
             .map(|i| {
@@ -83,7 +90,9 @@ mod tests {
     /// and the grass around them mostly not.
     #[test]
     fn finds_people_in_a_photo() {
-        let Ok(bytes) = std::fs::read("/tmp/messi.jpg") else { return };
+        let Ok(bytes) = std::fs::read("/tmp/messi.jpg") else {
+            return;
+        };
         let img = image::load_from_memory(&bytes).unwrap().to_rgba8();
         let (w, h) = (img.width() as usize, img.height() as usize);
         let mut bgra = img.into_raw();
@@ -102,7 +111,10 @@ mod tests {
             pv.put_pixel((i % SIZE) as u32, (i / SIZE) as u32, image::Luma([*m]));
         }
         let _ = pv.save("/tmp/mask.png");
-        assert!(on > 300 && on < mask.len() * 7 / 10, "implausible person area {on}");
+        assert!(
+            on > 300 && on < mask.len() * 7 / 10,
+            "implausible person area {on}"
+        );
     }
 
     #[test]

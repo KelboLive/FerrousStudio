@@ -3,13 +3,13 @@
 //! Every source exposes its most recent frame; the engine samples sources on
 //! its own clock, so capture rate and output rate are independent (as in OBS).
 
-mod basic;
-pub mod ffsource;
-pub mod text;
-pub mod obs;
-pub mod browser;
 #[cfg(windows)]
 mod appaudio;
+mod basic;
+pub mod browser;
+pub mod ffsource;
+pub mod obs;
+pub mod text;
 #[cfg(windows)]
 pub(crate) use ferrous_link::gpu_ring;
 #[cfg(windows)]
@@ -103,42 +103,75 @@ pub trait Source: Send {
     }
 }
 
-pub fn create_source(config: &SourceConfig, ctx: &SourceContext) -> anyhow::Result<Box<dyn Source>> {
+pub fn create_source(
+    config: &SourceConfig,
+    ctx: &SourceContext,
+) -> anyhow::Result<Box<dyn Source>> {
     Ok(match config {
-        SourceConfig::Text { text, from_file, font, size, bgra, outline, background, align, wrap_width } => {
-            Box::new(text::TextSource::new(
-                text,
-                from_file.clone(),
-                font,
-                text::TextStyleConfig {
-                    size: *size,
-                    bgra: *bgra,
-                    outline: *outline,
-                    background: *background,
-                    align: *align,
-                    wrap_width: *wrap_width,
-                },
-            )?)
-        }
-        SourceConfig::Browser { url, width, height, fps, css } => {
-            Box::new(browser::BrowserSource::start(url, *width, *height, *fps, css)?)
-        }
+        SourceConfig::Text {
+            text,
+            from_file,
+            font,
+            size,
+            bgra,
+            outline,
+            background,
+            align,
+            wrap_width,
+        } => Box::new(text::TextSource::new(
+            text,
+            from_file.clone(),
+            font,
+            text::TextStyleConfig {
+                size: *size,
+                bgra: *bgra,
+                outline: *outline,
+                background: *background,
+                align: *align,
+                wrap_width: *wrap_width,
+            },
+        )?),
+        SourceConfig::Browser {
+            url,
+            width,
+            height,
+            fps,
+            css,
+        } => Box::new(browser::BrowserSource::start(
+            url, *width, *height, *fps, css,
+        )?),
         SourceConfig::LinkReceiver { sender, pin } => {
             let sink: Option<ferrous_link::receiver::AudioSink> = ctx.audio.clone().map(|a| {
                 let f: ferrous_link::receiver::AudioSink = a;
                 f
             });
-            Box::new(LinkSource(ferrous_link::LinkReceiver::start(sender, pin, ctx.ffmpeg.clone(), sink)))
+            Box::new(LinkSource(ferrous_link::LinkReceiver::start(
+                sender,
+                pin,
+                ctx.ffmpeg.clone(),
+                sink,
+            )))
         }
-        SourceConfig::ObsPlugin { type_id, settings, .. } => Box::new(obs::ObsPluginSource::start(type_id, settings, ctx.audio.clone(), ctx.item_id)?),
-        SourceConfig::Plugin { plugin, settings } => Box::new(PluginSource(ferrous_plugins::Instance::new(
-            plugin,
+        SourceConfig::ObsPlugin {
+            type_id, settings, ..
+        } => Box::new(obs::ObsPluginSource::start(
+            type_id,
             settings,
-            ferrous_plugins::Kind::VideoSource,
-        )?)),
+            ctx.audio.clone(),
+            ctx.item_id,
+        )?),
+        SourceConfig::Plugin { plugin, settings } => Box::new(PluginSource(
+            ferrous_plugins::Instance::new(plugin, settings, ferrous_plugins::Kind::VideoSource)?,
+        )),
         // Nested scenes are composed by the engine, not created here.
-        SourceConfig::Scene { .. } | SourceConfig::Clone { .. } => anyhow::bail!("scene and clone sources are rendered by the engine"),
-        SourceConfig::Media { input, looping, hw_decode } => {
+        SourceConfig::Scene { .. } | SourceConfig::Clone { .. } => {
+            anyhow::bail!("scene and clone sources are rendered by the engine")
+        }
+        SourceConfig::Media {
+            input,
+            looping,
+            hw_decode,
+        } => {
             if input.trim().is_empty() {
                 anyhow::bail!("no media file selected");
             }
@@ -146,25 +179,42 @@ pub fn create_source(config: &SourceConfig, ctx: &SourceContext) -> anyhow::Resu
             // compositor's NV12 path); FFmpeg when it can't, or when FERROUS_FFMPEG_MEDIA is set.
             #[cfg(windows)]
             if std::env::var_os("FERROUS_FFMPEG_MEDIA").is_none() {
-                match mfmedia::MfMediaSource::start(input, *looping, *hw_decode, ctx.audio.clone()) {
+                match mfmedia::MfMediaSource::start(input, *looping, *hw_decode, ctx.audio.clone())
+                {
                     Ok(s) => return Ok(Box::new(s)),
-                    Err(e) => log::info!("media '{input}': in-process playback unavailable ({e:#}); using FFmpeg"),
+                    Err(e) => log::info!(
+                        "media '{input}': in-process playback unavailable ({e:#}); using FFmpeg"
+                    ),
                 }
             }
             Box::new(FfmpegSource::start(
                 &ctx.ffmpeg,
-                ffsource::Input::Media { input, looping: *looping, hw_decode: *hw_decode },
+                ffsource::Input::Media {
+                    input,
+                    looping: *looping,
+                    hw_decode: *hw_decode,
+                },
                 ctx.audio.clone(),
             )?)
         }
         #[cfg(windows)]
         SourceConfig::ApplicationAudio { process } => {
-            let sink = ctx.audio.clone().ok_or_else(|| anyhow::anyhow!("no audio mixer"))?;
+            let sink = ctx
+                .audio
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("no audio mixer"))?;
             Box::new(appaudio::AppAudioSource::start(process, sink)?)
         }
         #[cfg(not(windows))]
-        SourceConfig::ApplicationAudio { .. } => anyhow::bail!("application audio capture is only available on Windows"),
-        SourceConfig::VideoDevice { device, resolution, fps, audio_device } => {
+        SourceConfig::ApplicationAudio { .. } => {
+            anyhow::bail!("application audio capture is only available on Windows")
+        }
+        SourceConfig::VideoDevice {
+            device,
+            resolution,
+            fps,
+            audio_device,
+        } => {
             if device.trim().is_empty() {
                 anyhow::bail!("no device selected");
             }
@@ -174,7 +224,9 @@ pub fn create_source(config: &SourceConfig, ctx: &SourceContext) -> anyhow::Resu
             if audio_device.is_none() && std::env::var_os("FERROUS_FFMPEG_CAMERA").is_none() {
                 match mfcam::MfCamSource::start(device, *resolution, *fps) {
                     Ok(s) => return Ok(Box::new(s)),
-                    Err(e) => log::warn!("camera '{device}': in-process capture failed ({e:#}); using FFmpeg"),
+                    Err(e) => log::warn!(
+                        "camera '{device}': in-process capture failed ({e:#}); using FFmpeg"
+                    ),
                 }
             }
             Box::new(FfmpegSource::start(
@@ -188,21 +240,54 @@ pub fn create_source(config: &SourceConfig, ctx: &SourceContext) -> anyhow::Resu
                 ctx.audio.clone(),
             )?)
         }
-        SourceConfig::Color { bgra, width, height } => Box::new(ColorSource::new(*width, *height, *bgra)),
+        SourceConfig::Color {
+            bgra,
+            width,
+            height,
+        } => Box::new(ColorSource::new(*width, *height, *bgra)),
         SourceConfig::Image { path } => Box::new(ImageSource::open(path)?),
-        SourceConfig::TestPattern { width, height } => Box::new(TestPatternSource::new(*width, *height)),
-        #[cfg(windows)]
-        SourceConfig::DisplayCapture { monitor_index, capture_cursor, max_fps } => {
-            Box::new(wgc::WgcSource::monitor(*monitor_index, *capture_cursor, ctx.fps, *max_fps)?)
+        SourceConfig::TestPattern { width, height } => {
+            Box::new(TestPatternSource::new(*width, *height))
         }
         #[cfg(windows)]
-        SourceConfig::WindowCapture { title_contains, capture_cursor, max_fps } => {
-            Box::new(wgc::WgcSource::window(title_contains, *capture_cursor, ctx.fps, *max_fps)?)
-        }
+        SourceConfig::DisplayCapture {
+            monitor_index,
+            capture_cursor,
+            max_fps,
+        } => Box::new(wgc::WgcSource::monitor(
+            *monitor_index,
+            *capture_cursor,
+            ctx.fps,
+            *max_fps,
+        )?),
         #[cfg(windows)]
-        SourceConfig::GameCapture { program, capture_cursor, capture_audio, max_fps } => Box::new(wgc::GameSource::new(program, *capture_cursor, ctx.fps, *max_fps, capture_audio.then(|| ctx.audio.clone()).flatten())),
+        SourceConfig::WindowCapture {
+            title_contains,
+            capture_cursor,
+            max_fps,
+        } => Box::new(wgc::WgcSource::window(
+            title_contains,
+            *capture_cursor,
+            ctx.fps,
+            *max_fps,
+        )?),
+        #[cfg(windows)]
+        SourceConfig::GameCapture {
+            program,
+            capture_cursor,
+            capture_audio,
+            max_fps,
+        } => Box::new(wgc::GameSource::new(
+            program,
+            *capture_cursor,
+            ctx.fps,
+            *max_fps,
+            capture_audio.then(|| ctx.audio.clone()).flatten(),
+        )),
         #[cfg(not(windows))]
-        SourceConfig::DisplayCapture { .. } | SourceConfig::WindowCapture { .. } | SourceConfig::GameCapture { .. } => {
+        SourceConfig::DisplayCapture { .. }
+        | SourceConfig::WindowCapture { .. }
+        | SourceConfig::GameCapture { .. } => {
             anyhow::bail!("screen and window capture are only available on Windows")
         }
     })
@@ -235,7 +320,11 @@ pub fn list_monitors() -> Vec<MonitorInfo> {
 
 /// Process names of applications with windows, for Application Audio.
 pub fn list_audio_apps() -> Vec<String> {
-    let mut v: Vec<String> = list_windows().into_iter().map(|w| w.process).filter(|p| !p.is_empty()).collect();
+    let mut v: Vec<String> = list_windows()
+        .into_iter()
+        .map(|w| w.process)
+        .filter(|p| !p.is_empty())
+        .collect();
     v.sort();
     v.dedup();
     v

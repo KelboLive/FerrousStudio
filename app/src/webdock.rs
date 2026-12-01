@@ -25,7 +25,9 @@ pub fn covered(ctx: &egui::Context, f: &WebFrame) -> bool {
             if l == f.layer || l.order == egui::Order::Background {
                 return false;
             }
-            let Some(r) = m.area_rect(l.id) else { return false };
+            let Some(r) = m.area_rect(l.id) else {
+                return false;
+            };
             let overlap = r.intersect(f.rect);
             if !overlap.is_positive() {
                 return false;
@@ -49,19 +51,41 @@ pub fn is_sign_in_popup(url: &str) -> bool {
     if u.is_empty() || u.starts_with("about:") {
         return true;
     }
-    let host = u.split("://").nth(1).unwrap_or("").split(['/', '?', '#']).next().unwrap_or("");
+    let host = u
+        .split("://")
+        .nth(1)
+        .unwrap_or("")
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
     const PROVIDERS: [&str; 14] = [
-        "accounts.google.com", "appleid.apple.com", "facebook.com", "twitter.com", "x.com", "tiktok.com",
-        "tiktokv.com", "line.me", "kakao.com", "login.live.com", "login.microsoftonline.com", "discord.com", "twitch.tv", "streamlabs.com",
+        "accounts.google.com",
+        "appleid.apple.com",
+        "facebook.com",
+        "twitter.com",
+        "x.com",
+        "tiktok.com",
+        "tiktokv.com",
+        "line.me",
+        "kakao.com",
+        "login.live.com",
+        "login.microsoftonline.com",
+        "discord.com",
+        "twitch.tv",
+        "streamlabs.com",
     ];
-    PROVIDERS.iter().any(|p| host == *p || host.ends_with(&format!(".{p}")))
+    PROVIDERS
+        .iter()
+        .any(|p| host == *p || host.ends_with(&format!(".{p}")))
 }
 
 pub fn open_external(url: &str) {
     #[cfg(windows)]
     {
         // The URL handler (not Explorer, which mangles some long addresses).
-        let _ = std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", url]).spawn();
+        let _ = std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", url])
+            .spawn();
     }
     #[cfg(not(windows))]
     {
@@ -115,7 +139,13 @@ mod imp {
 
         /// Places, shows or hides every dock's page to match this frame.
         /// `configured` are the ids that still exist; others are destroyed.
-        pub fn sync(&mut self, ctx: &egui::Context, window: &eframe::Frame, frames: Vec<WebFrame>, configured: &[u32]) {
+        pub fn sync(
+            &mut self,
+            ctx: &egui::Context,
+            window: &eframe::Frame,
+            frames: Vec<WebFrame>,
+            configured: &[u32],
+        ) {
             self.views.retain(|id, _| configured.contains(id));
             self.errors.retain(|id, _| configured.contains(id));
             let ppp = ctx.pixels_per_point();
@@ -141,9 +171,9 @@ mod imp {
                     // One profile folder for all docks, beside the settings, so
                     // sign-ins (e.g. to chat) persist and nothing is written
                     // next to the exe (which may be read-only).
-                    let context = self
-                        .context
-                        .get_or_insert_with(|| WebContext::new(Some(ferrous_core::paths::config_dir().join("webview"))));
+                    let context = self.context.get_or_insert_with(|| {
+                        WebContext::new(Some(ferrous_core::paths::config_dir().join("webview")))
+                    });
                     let built = WebViewBuilder::new_with_web_context(context)
                         .with_url(&f.url)
                         .with_bounds(rect)
@@ -163,7 +193,15 @@ mod imp {
                         .build_as_child(window);
                     match built {
                         Ok(webview) => {
-                            self.views.insert(f.id, View { webview, url: f.url.clone(), visible: show, bounds });
+                            self.views.insert(
+                                f.id,
+                                View {
+                                    webview,
+                                    url: f.url.clone(),
+                                    visible: show,
+                                    bounds,
+                                },
+                            );
                         }
                         Err(e) => {
                             log::warn!("custom dock {}: {e}", f.id);
@@ -212,7 +250,14 @@ impl WebDocks {
         None
     }
 
-    pub fn sync(&mut self, _ctx: &egui::Context, _window: &eframe::Frame, _frames: Vec<WebFrame>, _configured: &[u32]) {}
+    pub fn sync(
+        &mut self,
+        _ctx: &egui::Context,
+        _window: &eframe::Frame,
+        _frames: Vec<WebFrame>,
+        _configured: &[u32],
+    ) {
+    }
 }
 
 #[cfg(test)]
@@ -221,8 +266,14 @@ mod tests {
 
     #[test]
     fn urls_get_a_scheme() {
-        assert_eq!(normalize_url("twitch.tv/popout/me/chat"), "https://twitch.tv/popout/me/chat");
-        assert_eq!(normalize_url(" http://localhost:8080/x "), "http://localhost:8080/x");
+        assert_eq!(
+            normalize_url("twitch.tv/popout/me/chat"),
+            "https://twitch.tv/popout/me/chat"
+        );
+        assert_eq!(
+            normalize_url(" http://localhost:8080/x "),
+            "http://localhost:8080/x"
+        );
         assert_eq!(normalize_url(""), "");
     }
 
@@ -234,16 +285,27 @@ mod tests {
         let mut result = false;
         for _ in 0..2 {
             let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
                 ..Default::default()
             };
             let mut out = ctx.run_ui(input, |ui| {
                 if let Some(r) = popup {
-                    egui::Area::new(egui::Id::new("popup")).order(egui::Order::Foreground).fixed_pos(r.min).show(ui.ctx(), |ui| {
-                        ui.allocate_space(r.size());
-                    });
+                    egui::Area::new(egui::Id::new("popup"))
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(r.min)
+                        .show(ui.ctx(), |ui| {
+                            ui.allocate_space(r.size());
+                        });
                 }
-                let f = WebFrame { id: 1, url: String::new(), rect: dock, layer: egui::LayerId::background() };
+                let f = WebFrame {
+                    id: 1,
+                    url: String::new(),
+                    rect: dock,
+                    layer: egui::LayerId::background(),
+                };
                 result = covered(ui.ctx(), &f);
             });
             out.textures_delta.clear(); // no renderer in tests
@@ -255,7 +317,10 @@ mod tests {
     fn pages_hide_only_under_overlapping_layers() {
         assert!(!covered_with(None), "nothing on top");
         let over = egui::Rect::from_min_size(egui::pos2(150.0, 150.0), egui::vec2(80.0, 60.0));
-        assert!(covered_with(Some(over)), "a menu over the dock hides the page");
+        assert!(
+            covered_with(Some(over)),
+            "a menu over the dock hides the page"
+        );
         let beside = egui::Rect::from_min_size(egui::pos2(500.0, 100.0), egui::vec2(80.0, 60.0));
         assert!(!covered_with(Some(beside)), "a menu elsewhere doesn't");
     }

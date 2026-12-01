@@ -35,7 +35,12 @@ pub struct MfMediaSource {
 
 impl MfMediaSource {
     /// Opens `input` (a path or URL). Fails, without side effects, when Windows can't play it.
-    pub fn start(input: &str, looping: bool, hw_decode: bool, audio: Option<AudioSink>) -> anyhow::Result<Self> {
+    pub fn start(
+        input: &str,
+        looping: bool,
+        hw_decode: bool,
+        audio: Option<AudioSink>,
+    ) -> anyhow::Result<Self> {
         let latest: Arc<Mutex<Option<VideoFrame>>> = Arc::default();
         let alive = Arc::new(AtomicBool::new(true));
         let stop = Arc::new(AtomicBool::new(false));
@@ -78,14 +83,22 @@ impl MfMediaSource {
                 return Err(anyhow!("the file didn't open in time"));
             }
         }
-        Ok(Self { latest, alive, stop, thread: Some(thread), bgra: None })
+        Ok(Self {
+            latest,
+            alive,
+            stop,
+            thread: Some(thread),
+            bgra: None,
+        })
     }
 }
 
 impl Source for MfMediaSource {
     fn latest_frame(&mut self) -> Option<VideoFrame> {
         let f = self.latest.lock().clone()?;
-        let Some(nv12) = f.src_nv12.clone() else { return Some(f) };
+        let Some(nv12) = f.src_nv12.clone() else {
+            return Some(f);
+        };
         if let Some((k, b)) = &self.bgra {
             if Arc::ptr_eq(k, &nv12) {
                 return Some(b.clone());
@@ -182,18 +195,26 @@ impl Player {
             } else {
                 attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)?;
             }
-            let reader = MFCreateSourceReaderFromURL(&HSTRING::from(input), &attrs).context("Windows can't open this file")?;
+            let reader = MFCreateSourceReaderFromURL(&HSTRING::from(input), &attrs)
+                .context("Windows can't open this file")?;
 
             // Video: NV12 at the file's size.
-            let native = reader.GetCurrentMediaType(VIDEO).context("the file has no video")?;
+            let native = reader
+                .GetCurrentMediaType(VIDEO)
+                .context("the file has no video")?;
             let (w, h) = ratio(native.GetUINT64(&MF_MT_FRAME_SIZE)?);
             let out = MFCreateMediaType()?;
             out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
             out.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
-            reader.SetCurrentMediaType(VIDEO, None, &out).context("Windows has no decoder for this video")?;
+            reader
+                .SetCurrentMediaType(VIDEO, None, &out)
+                .context("Windows has no decoder for this video")?;
             let _ = reader.SetStreamSelection(VIDEO, true);
             let got = reader.GetCurrentMediaType(VIDEO)?;
-            let (w, h) = got.GetUINT64(&MF_MT_FRAME_SIZE).map(ratio).unwrap_or((w, h));
+            let (w, h) = got
+                .GetUINT64(&MF_MT_FRAME_SIZE)
+                .map(ratio)
+                .unwrap_or((w, h));
 
             // Audio: 48 kHz stereo float, when the file has some and somebody wants it.
             let mut audio_index = None;
@@ -217,7 +238,9 @@ impl Player {
             // The reader reports samples by real stream number: find the ones the two selectors mean.
             let (mut video_real, mut audio_real) = (u32::MAX, u32::MAX);
             for i in 0..32u32 {
-                let Ok(t) = reader.GetCurrentMediaType(i) else { continue };
+                let Ok(t) = reader.GetCurrentMediaType(i) else {
+                    continue;
+                };
                 match t.GetGUID(&MF_MT_MAJOR_TYPE) {
                     Ok(g) if g == MFMediaType_Video && video_real == u32::MAX => video_real = i,
                     Ok(g) if g == MFMediaType_Audio && audio_real == u32::MAX => audio_real = i,
@@ -228,13 +251,32 @@ impl Player {
                 bail!("the file has no video");
             }
             let audio_index = audio_index.and(Some(audio_real).filter(|a| *a != u32::MAX));
-            log::info!("media '{input}' opened in process: {w}x{h}, {} decoding, audio {}", if manager.is_some() { "GPU" } else { "software" }, audio_index.is_some());
-            Ok(Self { reader, ctx, device, _manager: manager, video_index: video_real, audio_index, size: (w & !1, h & !1), staging: None })
+            log::info!(
+                "media '{input}' opened in process: {w}x{h}, {} decoding, audio {}",
+                if manager.is_some() { "GPU" } else { "software" },
+                audio_index.is_some()
+            );
+            Ok(Self {
+                reader,
+                ctx,
+                device,
+                _manager: manager,
+                video_index: video_real,
+                audio_index,
+                size: (w & !1, h & !1),
+                staging: None,
+            })
         }
     }
 
     /// Plays until stopped (or, for a file that doesn't loop, until it ends; the last picture stays).
-    fn run(mut self, looping: bool, latest: &Mutex<Option<VideoFrame>>, audio: Option<&AudioSink>, stop: &AtomicBool) -> anyhow::Result<()> {
+    fn run(
+        mut self,
+        looping: bool,
+        latest: &Mutex<Option<VideoFrame>>,
+        audio: Option<&AudioSink>,
+        stop: &AtomicBool,
+    ) -> anyhow::Result<()> {
         let started = Instant::now();
         // Where this pass of the file starts on the wall clock (100 ns units), and how long earlier passes were.
         let mut origin = Duration::ZERO;
@@ -242,17 +284,32 @@ impl Player {
         let mut pass_end: i64 = 0;
         let (mut video_done, mut audio_done) = (false, self.audio_index.is_none());
         let mut floats: Vec<f32> = Vec::new();
-        let any = if self.audio_index.is_some() { ANY } else { VIDEO };
+        let any = if self.audio_index.is_some() {
+            ANY
+        } else {
+            VIDEO
+        };
         while !stop.load(Ordering::Relaxed) {
             let mut stream = 0u32;
             let mut flags = 0u32;
             let mut time = 0i64;
             let mut sample: Option<IMFSample> = None;
-            unsafe { self.reader.ReadSample(any, 0, Some(&mut stream), Some(&mut flags), Some(&mut time), Some(&mut sample))? };
+            unsafe {
+                self.reader.ReadSample(
+                    any,
+                    0,
+                    Some(&mut stream),
+                    Some(&mut flags),
+                    Some(&mut time),
+                    Some(&mut sample),
+                )?
+            };
             if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
                 bail!("the file can't be read any further");
             }
-            if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 && stream == self.video_index {
+            if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0
+                && stream == self.video_index
+            {
                 if let Ok(t) = unsafe { self.reader.GetCurrentMediaType(self.video_index) } {
                     if let Ok(sz) = unsafe { t.GetUINT64(&MF_MT_FRAME_SIZE) } {
                         let (w, h) = ratio(sz);
@@ -276,7 +333,8 @@ impl Player {
                         return Ok(());
                     }
                     unsafe {
-                        let pos = windows::Win32::System::Com::StructuredStorage::PROPVARIANT::from(0i64);
+                        let pos =
+                            windows::Win32::System::Com::StructuredStorage::PROPVARIANT::from(0i64);
                         self.reader.SetCurrentPosition(&GUID::zeroed(), &pos)?;
                     }
                     base += pass_end.max(1);
@@ -313,7 +371,12 @@ impl Player {
                     }
                 }
             } else {
-                let spare = latest.lock().take().and_then(|f| f.src_nv12).and_then(|a| Arc::try_unwrap(a).ok()).unwrap_or_default();
+                let spare = latest
+                    .lock()
+                    .take()
+                    .and_then(|f| f.src_nv12)
+                    .and_then(|a| Arc::try_unwrap(a).ok())
+                    .unwrap_or_default();
                 match unsafe { self.picture(&sample, spare) } {
                     Ok(Some(buf)) => {
                         let (w, h) = self.size;
@@ -328,7 +391,11 @@ impl Player {
     }
 
     /// The sample's NV12 planes, packed without row padding.
-    unsafe fn picture(&mut self, sample: &IMFSample, mut out: Vec<u8>) -> anyhow::Result<Option<Vec<u8>>> {
+    unsafe fn picture(
+        &mut self,
+        sample: &IMFSample,
+        mut out: Vec<u8>,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
         let (w, h) = (self.size.0 as usize, self.size.1 as usize);
         let buffer = sample.GetBufferByIndex(0)?;
         // `out` is a recycled buffer; every byte of it is written before it is returned, so it is
@@ -337,15 +404,24 @@ impl Player {
         out.clear();
         out.reserve_exact(len);
         if let Ok(dxgi) = buffer.cast::<IMFDXGIBuffer>() {
-            let (Some(device), Some(ctx)) = (self.device.clone(), self.ctx.clone()) else { bail!("a GPU picture without a GPU device") };
+            let (Some(device), Some(ctx)) = (self.device.clone(), self.ctx.clone()) else {
+                bail!("a GPU picture without a GPU device")
+            };
             let mut raw = std::ptr::null_mut();
             dxgi.GetResource(&ID3D11Texture2D::IID, &mut raw)?;
             let tex = ID3D11Texture2D::from_raw(raw);
             let sub = dxgi.GetSubresourceIndex()?;
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             tex.GetDesc(&mut desc);
-            if desc.Format != DXGI_FORMAT_NV12 || (desc.Width as usize) < w || (desc.Height as usize) < h {
-                bail!("the decoded picture ({}x{}) is smaller than the video ({w}x{h})", desc.Width, desc.Height);
+            if desc.Format != DXGI_FORMAT_NV12
+                || (desc.Width as usize) < w
+                || (desc.Height as usize) < h
+            {
+                bail!(
+                    "the decoded picture ({}x{}) is smaller than the video ({w}x{h})",
+                    desc.Width,
+                    desc.Height
+                );
             }
             let staging = match &self.staging {
                 Some((t, sw, sh)) if (*sw, *sh) == (desc.Width, desc.Height) => t.clone(),
@@ -356,7 +432,10 @@ impl Player {
                         MipLevels: 1,
                         ArraySize: 1,
                         Format: DXGI_FORMAT_NV12,
-                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
                         Usage: D3D11_USAGE_STAGING,
                         BindFlags: 0,
                         CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
@@ -380,7 +459,11 @@ impl Player {
             // The chroma plane follows the luma plane in the texture's full (aligned) height.
             let uv = base.add(pitch * desc.Height as usize);
             for y in 0..h / 2 {
-                std::ptr::copy_nonoverlapping(uv.add(y * pitch), out.as_mut_ptr().add(w * h + y * w), w);
+                std::ptr::copy_nonoverlapping(
+                    uv.add(y * pitch),
+                    out.as_mut_ptr().add(w * h + y * w),
+                    w,
+                );
             }
             ctx.Unmap(&staging, 0);
             out.set_len(len);
@@ -393,13 +476,31 @@ impl Player {
             let mut pitch = 0i32;
             b2.Lock2D(&mut scan, &mut pitch)?;
             let p = pitch.unsigned_abs() as usize;
-            let row = |base: *const u8, r: usize| -> *const u8 { if pitch >= 0 { base.add(r * p) } else { base.sub(r * p) } };
-            let chroma = if pitch >= 0 { scan.add(p * h) } else { scan.sub(p * h) } as *const u8;
+            let row = |base: *const u8, r: usize| -> *const u8 {
+                if pitch >= 0 {
+                    base.add(r * p)
+                } else {
+                    base.sub(r * p)
+                }
+            };
+            let chroma = if pitch >= 0 {
+                scan.add(p * h)
+            } else {
+                scan.sub(p * h)
+            } as *const u8;
             for r in 0..h {
-                std::ptr::copy_nonoverlapping(row(scan as *const u8, r), out.as_mut_ptr().add(r * w), w);
+                std::ptr::copy_nonoverlapping(
+                    row(scan as *const u8, r),
+                    out.as_mut_ptr().add(r * w),
+                    w,
+                );
             }
             for r in 0..h / 2 {
-                std::ptr::copy_nonoverlapping(row(chroma, r), out.as_mut_ptr().add(w * h + r * w), w);
+                std::ptr::copy_nonoverlapping(
+                    row(chroma, r),
+                    out.as_mut_ptr().add(w * h + r * w),
+                    w,
+                );
             }
             let _ = b2.Unlock2D();
             out.set_len(len);
@@ -421,14 +522,19 @@ impl Player {
 /// An audio sample's 32-bit float data.
 unsafe fn read_floats(sample: &IMFSample, out: &mut Vec<f32>) {
     out.clear();
-    let Ok(buffer) = sample.ConvertToContiguousBuffer() else { return };
+    let Ok(buffer) = sample.ConvertToContiguousBuffer() else {
+        return;
+    };
     let mut data = std::ptr::null_mut();
     let mut len = 0u32;
     if buffer.Lock(&mut data, None, Some(&mut len)).is_err() {
         return;
     }
     let whole = len as usize / 8 * 8; // complete stereo frames
-    out.extend(std::slice::from_raw_parts(data as *const u8, whole).chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])));
+    out.extend(
+        std::slice::from_raw_parts(data as *const u8, whole)
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+    );
     let _ = buffer.Unlock();
 }
-

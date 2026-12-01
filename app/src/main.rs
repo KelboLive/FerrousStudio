@@ -4,16 +4,16 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod add_source;
-mod starter_sounds;
 mod app;
+mod brand;
 mod crash;
 mod diagnostics;
 mod docks;
 mod filters_ui;
-mod brand;
+mod fx;
+mod gore;
 mod help;
 mod history;
-mod presets_ui;
 mod hotkeys;
 mod layout;
 mod mixer;
@@ -21,11 +21,11 @@ mod obs_import;
 mod obs_ui;
 mod palette;
 mod preflight;
+mod presets_ui;
 mod remote;
 mod settings_ui;
 mod setup;
-mod fx;
-mod gore;
+mod starter_sounds;
 mod theme;
 mod tiktok;
 mod update;
@@ -50,7 +50,8 @@ fn main() -> eframe::Result {
         std::process::exit(0);
     }
     {
-        let mut logger = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
+        let mut logger =
+            env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
         // Release builds on Windows have no console, so stderr goes nowhere:
         // log to a file next to the settings instead (replaced each launch).
         // The previous session's log is kept as ferrous-studio.previous.log.
@@ -108,27 +109,39 @@ fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
     }
     if cfg!(windows) && std::env::var_os("WGPU_BACKEND").is_none() {
         if let WgpuSetup::CreateNew(create) = &mut config.wgpu_setup {
-            create.native_adapter_selector = Some(std::sync::Arc::new(|adapters: &[wgpu::Adapter], surface: Option<&wgpu::Surface<'_>>| {
-                let usable = |a: &&wgpu::Adapter| surface.is_none_or(|s| a.is_surface_supported(s));
-                let rank = |a: &&wgpu::Adapter| {
-                    let info = a.get_info();
-                    let gpu = match info.device_type {
-                        wgpu::DeviceType::DiscreteGpu => 0,
-                        wgpu::DeviceType::IntegratedGpu => 1,
-                        wgpu::DeviceType::VirtualGpu | wgpu::DeviceType::Other => 2,
-                        wgpu::DeviceType::Cpu => 3,
+            create.native_adapter_selector = Some(std::sync::Arc::new(
+                |adapters: &[wgpu::Adapter], surface: Option<&wgpu::Surface<'_>>| {
+                    let usable =
+                        |a: &&wgpu::Adapter| surface.is_none_or(|s| a.is_surface_supported(s));
+                    let rank = |a: &&wgpu::Adapter| {
+                        let info = a.get_info();
+                        let gpu = match info.device_type {
+                            wgpu::DeviceType::DiscreteGpu => 0,
+                            wgpu::DeviceType::IntegratedGpu => 1,
+                            wgpu::DeviceType::VirtualGpu | wgpu::DeviceType::Other => 2,
+                            wgpu::DeviceType::Cpu => 3,
+                        };
+                        let api = match info.backend {
+                            wgpu::Backend::Dx12 => 0,
+                            wgpu::Backend::Vulkan => 1,
+                            _ => 2,
+                        };
+                        (gpu, api)
                     };
-                    let api = match info.backend {
-                        wgpu::Backend::Dx12 => 0,
-                        wgpu::Backend::Vulkan => 1,
-                        _ => 2,
-                    };
-                    (gpu, api)
-                };
-                let pick = adapters.iter().filter(usable).min_by_key(rank).cloned().ok_or_else(|| "no graphics adapter can draw to this window".to_string())?;
-                log::info!("window drawn with {:?} on {}", pick.get_info().backend, pick.get_info().name);
-                Ok(pick)
-            }));
+                    let pick = adapters
+                        .iter()
+                        .filter(usable)
+                        .min_by_key(rank)
+                        .cloned()
+                        .ok_or_else(|| "no graphics adapter can draw to this window".to_string())?;
+                    log::info!(
+                        "window drawn with {:?} on {}",
+                        pick.get_info().backend,
+                        pick.get_info().name
+                    );
+                    Ok(pick)
+                },
+            ));
         }
     }
     config

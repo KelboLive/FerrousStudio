@@ -22,7 +22,12 @@ pub struct ObsPluginSource {
 }
 
 impl ObsPluginSource {
-    pub fn start(type_id: &str, settings: &str, audio: Option<AudioSink>, item_id: u64) -> anyhow::Result<Self> {
+    pub fn start(
+        type_id: &str,
+        settings: &str,
+        audio: Option<AudioSink>,
+        item_id: u64,
+    ) -> anyhow::Result<Self> {
         if ferrous_obs::obs_dir().is_none() {
             anyhow::bail!("OBS Studio isn't installed (OBS plugin sources run on its libobs)");
         }
@@ -41,7 +46,9 @@ impl ObsPluginSource {
                 match ObsSource::start(&type_id, &settings, sink) {
                     Ok(s) => {
                         if item_id != 0 {
-                            ferrous_obs::registry().lock().insert(item_id, Arc::downgrade(&s.host));
+                            ferrous_obs::registry()
+                                .lock()
+                                .insert(item_id, Arc::downgrade(&s.host));
                         }
                         *st.lock() = State::Running(s);
                     }
@@ -93,8 +100,16 @@ impl Source for ObsPluginSource {
     }
 
     fn update(&mut self, config: &SourceConfig) -> bool {
-        let SourceConfig::ObsPlugin { settings, .. } = config else { return false };
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(if settings.trim().is_empty() { "{}" } else { settings }) else { return true };
+        let SourceConfig::ObsPlugin { settings, .. } = config else {
+            return false;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(if settings.trim().is_empty() {
+            "{}"
+        } else {
+            settings
+        }) else {
+            return true;
+        };
         match &*self.state.lock() {
             State::Running(s) => {
                 let h = s.host.clone();

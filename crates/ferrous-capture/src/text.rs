@@ -33,7 +33,10 @@ pub fn resolve_font(font: &str) -> Option<PathBuf> {
             }
         }
     }
-    DEFAULT_FONTS.iter().map(PathBuf::from).find(|p| p.is_file())
+    DEFAULT_FONTS
+        .iter()
+        .map(PathBuf::from)
+        .find(|p| p.is_file())
 }
 
 pub struct TextStyleConfig {
@@ -63,7 +66,12 @@ pub fn render_text(font: &Font, text: &str, st: &TextStyleConfig) -> VideoFrame 
     let text = if text.is_empty() { " " } else { text };
     layout.append(&[font], &TextStyle::new(text, size, 0));
     let glyphs = layout.glyphs();
-    let content_w = max_width.unwrap_or_else(|| glyphs.iter().map(|g| g.x + g.width as f32).fold(0.0, f32::max));
+    let content_w = max_width.unwrap_or_else(|| {
+        glyphs
+            .iter()
+            .map(|g| g.x + g.width as f32)
+            .fold(0.0, f32::max)
+    });
     let w = (content_w.ceil() as i32 + pad * 2).max(1) as u32;
     let h = (layout.height().ceil() as i32 + pad * 2).max(1) as u32;
 
@@ -128,7 +136,12 @@ pub fn render_text(font: &Font, text: &str, st: &TextStyleConfig) -> VideoFrame 
     };
     let mut data = vec![0u8; (w * h * 4) as usize];
     for i in 0..(w * h) as usize {
-        let mut px = [st.background[0] as f32, st.background[1] as f32, st.background[2] as f32, st.background[3] as f32 / 255.0];
+        let mut px = [
+            st.background[0] as f32,
+            st.background[1] as f32,
+            st.background[2] as f32,
+            st.background[3] as f32 / 255.0,
+        ];
         if outline_px > 0 && outline_cov[i] > 0 {
             px = over(px, st.outline.0, outline_cov[i] as f32 / 255.0);
         }
@@ -153,16 +166,30 @@ pub struct TextSource {
 }
 
 impl TextSource {
-    pub fn new(text: &str, from_file: Option<PathBuf>, font: &str, style: TextStyleConfig) -> anyhow::Result<Self> {
-        let path = resolve_font(font).ok_or_else(|| anyhow::anyhow!("font \"{font}\" not found"))?;
+    pub fn new(
+        text: &str,
+        from_file: Option<PathBuf>,
+        font: &str,
+        style: TextStyleConfig,
+    ) -> anyhow::Result<Self> {
+        let path =
+            resolve_font(font).ok_or_else(|| anyhow::anyhow!("font \"{font}\" not found"))?;
         let bytes = std::fs::read(&path)?;
-        let font = Font::from_bytes(bytes, FontSettings::default()).map_err(|e| anyhow::anyhow!("bad font {}: {e}", path.display()))?;
+        let font = Font::from_bytes(bytes, FontSettings::default())
+            .map_err(|e| anyhow::anyhow!("bad font {}: {e}", path.display()))?;
         let text = match &from_file {
             Some(p) => std::fs::read_to_string(p).unwrap_or_default(),
             None => text.to_string(),
         };
         let frame = render_text(&font, &text, &style);
-        Ok(Self { font, style, text, from_file, last_check: Instant::now(), frame })
+        Ok(Self {
+            font,
+            style,
+            text,
+            from_file,
+            last_check: Instant::now(),
+            frame,
+        })
     }
 }
 
@@ -188,7 +215,14 @@ mod tests {
     use super::*;
 
     fn style() -> TextStyleConfig {
-        TextStyleConfig { size: 48.0, bgra: [255, 255, 255, 255], outline: ([0, 0, 0, 255], 0), background: [0; 4], align: TextAlign::Left, wrap_width: 0 }
+        TextStyleConfig {
+            size: 48.0,
+            bgra: [255, 255, 255, 255],
+            outline: ([0, 0, 0, 255], 0),
+            background: [0; 4],
+            align: TextAlign::Left,
+            wrap_width: 0,
+        }
     }
 
     #[test]
@@ -200,7 +234,11 @@ mod tests {
         let font = Font::from_bytes(std::fs::read(path).unwrap(), FontSettings::default()).unwrap();
         let f = render_text(&font, "Hello", &style());
         assert!(f.width > 80 && f.height > 30, "{f:?}");
-        let ink = f.data.chunks_exact(4).filter(|p| p[3] > 200 && p[0] > 200).count();
+        let ink = f
+            .data
+            .chunks_exact(4)
+            .filter(|p| p[3] > 200 && p[0] > 200)
+            .count();
         assert!(ink > 200, "only {ink} opaque white pixels");
         // Two lines are taller than one.
         let two = render_text(&font, "Hello\nWorld", &style());
@@ -209,7 +247,11 @@ mod tests {
         let mut st = style();
         st.outline = ([0, 0, 0, 255], 3);
         let o = render_text(&font, "Hello", &st);
-        let black = o.data.chunks_exact(4).filter(|p| p[3] > 200 && p[0] < 30).count();
+        let black = o
+            .data
+            .chunks_exact(4)
+            .filter(|p| p[3] > 200 && p[0] < 30)
+            .count();
         assert!(black > 100);
         // Wrapping narrows the frame.
         let mut st = style();

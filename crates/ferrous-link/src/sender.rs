@@ -192,7 +192,9 @@ fn broadcast_stream(clients: &Clients, stats: &SenderStats, all: Vec<u8>, join: 
             all.clone()
         };
         c.queued.fetch_add(body.len() as u64, Ordering::Relaxed);
-        stats.bytes_sent.fetch_add(body.len() as u64, Ordering::Relaxed);
+        stats
+            .bytes_sent
+            .fetch_add(body.len() as u64, Ordering::Relaxed);
         c.tx.send(body).is_ok()
     });
     stats.clients.store(cs.len() as u32, Ordering::Relaxed);
@@ -216,7 +218,11 @@ fn broadcast_video(clients: &Clients, stats: &SenderStats, body: Vec<u8>, kind: 
                 return true; // the pending frame already carries the picture
             }
             q.push_back(body.clone());
-            if q.len() > VIDEO_QUEUE { q.pop_front() } else { None }
+            if q.len() > VIDEO_QUEUE {
+                q.pop_front()
+            } else {
+                None
+            }
         };
         if replaced.is_some() {
             stats.frames_dropped.fetch_add(1, Ordering::Relaxed);
@@ -250,9 +256,18 @@ impl LinkSender {
         // receivers are looking for the same one, so wait for it briefly
         // rather than moving to another.
         let listener = {
-            let first = if cfg.port != 0 { cfg.port } else { crate::DEFAULT_PORT };
+            let first = if cfg.port != 0 {
+                cfg.port
+            } else {
+                crate::DEFAULT_PORT
+            };
             let mut l = None;
-            let released_lately = || released().lock().iter().any(|(p, t)| *p == first && t.elapsed() < Duration::from_secs(5));
+            let released_lately = || {
+                released()
+                    .lock()
+                    .iter()
+                    .any(|(p, t)| *p == first && t.elapsed() < Duration::from_secs(5))
+            };
             let give_up = Instant::now() + Duration::from_secs(3);
             loop {
                 match TcpListener::bind(("0.0.0.0", first)) {
@@ -261,7 +276,9 @@ impl LinkSender {
                         break;
                     }
                     // Only a port we just let go of is worth waiting for.
-                    Err(_) if released_lately() && Instant::now() < give_up => thread::sleep(Duration::from_millis(50)),
+                    Err(_) if released_lately() && Instant::now() < give_up => {
+                        thread::sleep(Duration::from_millis(50))
+                    }
                     Err(_) => break,
                 }
             }
@@ -296,10 +313,16 @@ impl LinkSender {
 
         // Accept + handshake.
         {
-            let (clients, stop, force_key, stats) = (clients.clone(), stop.clone(), force_key.clone(), stats.clone());
+            let (clients, stop, force_key, stats) = (
+                clients.clone(),
+                stop.clone(),
+                force_key.clone(),
+                stats.clone(),
+            );
             let hello = Arc::new(hello);
             let pending = Arc::new(AtomicUsize::new(0));
-            let last_warned: Arc<Mutex<std::collections::HashMap<std::net::IpAddr, Instant>>> = Arc::default();
+            let last_warned: Arc<Mutex<std::collections::HashMap<std::net::IpAddr, Instant>>> =
+                Arc::default();
             threads.push(thread::Builder::new().name("link-accept".into()).spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
                     match listener.accept() {
@@ -372,41 +395,53 @@ impl LinkSender {
                 host: String::new(),
                 computer: discovery::computer_name(),
             };
-            threads.push(thread::Builder::new().name("link-beacon".into()).spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
-                    discovery::announce(&ann);
-                    for _ in 0..10 {
-                        if stop.load(Ordering::Relaxed) {
-                            return;
+            threads.push(
+                thread::Builder::new()
+                    .name("link-beacon".into())
+                    .spawn(move || {
+                        while !stop.load(Ordering::Relaxed) {
+                            discovery::announce(&ann);
+                            for _ in 0..10 {
+                                if stop.load(Ordering::Relaxed) {
+                                    return;
+                                }
+                                thread::sleep(Duration::from_millis(100));
+                            }
                         }
-                        thread::sleep(Duration::from_millis(100));
-                    }
-                }
-            })?);
+                    })?,
+            );
         }
 
         // Encoder.
         let (frames_tx, frames_rx) = crossbeam_channel::bounded::<VideoFrame>(1);
         let mut encoder_proc = None;
-        let (external, mut external_rx) = if cfg.external_stream && matches!(cfg.codec, LinkCodec::Hardware { .. }) {
-            let (t, r) = crossbeam_channel::bounded::<Vec<u8>>(256);
-            (Some(t), Some(r))
-        } else {
-            (None, None)
-        };
+        let (external, mut external_rx) =
+            if cfg.external_stream && matches!(cfg.codec, LinkCodec::Hardware { .. }) {
+                let (t, r) = crossbeam_channel::bounded::<Vec<u8>>(256);
+                (Some(t), Some(r))
+            } else {
+                (None, None)
+            };
         match cfg.codec.clone() {
-            LinkCodec::Jpeg { quality, full_chroma } => {
+            LinkCodec::Jpeg {
+                quality,
+                full_chroma,
+            } => {
                 // obs-teleport's design: several workers each encode a whole
                 // frame, so throughput scales with cores while every frame
                 // is one simple JPEG; an orderer sends them strictly in order.
                 // Like obs-teleport (a goroutine per frame on every core): all cores but one, and room for a
                 // short burst to queue instead of frames being skipped while every worker is busy.
-                let workers = thread::available_parallelism().map_or(4, |n| n.get().saturating_sub(1)).clamp(2, 16);
-                let (job_tx, job_rx) = crossbeam_channel::bounded::<(u64, u64, VideoFrame, u8)>(workers * 2);
+                let workers = thread::available_parallelism()
+                    .map_or(4, |n| n.get().saturating_sub(1))
+                    .clamp(2, 16);
+                let (job_tx, job_rx) =
+                    crossbeam_channel::bounded::<(u64, u64, VideoFrame, u8)>(workers * 2);
                 let (done_tx, done_rx) = crossbeam_channel::unbounded::<(u64, Vec<u8>, Video)>();
                 let (w, h) = (cfg.width, cfg.height);
                 for i in 0..workers {
-                    let (job_rx, done_tx, wstats) = (job_rx.clone(), done_tx.clone(), stats.clone());
+                    let (job_rx, done_tx, wstats) =
+                        (job_rx.clone(), done_tx.clone(), stats.clone());
                     threads.push(thread::Builder::new().name(format!("link-jpeg-{i}")).spawn(move || {
                         let mut enc = match codec::JpegEncoder::with_chroma(full_chroma) {
                             Ok(e) => e,
@@ -440,75 +475,107 @@ impl LinkSender {
                 }
                 {
                     let (clients, stats) = (clients.clone(), stats.clone());
-                    threads.push(thread::Builder::new().name("link-order".into()).spawn(move || {
-                        let mut pending = std::collections::BTreeMap::new();
-                        let mut next = 0u64;
-                        for (seq, body, kind) in done_rx {
-                            pending.insert(seq, (body, kind));
-                            while let Some((body, kind)) = pending.remove(&next) {
-                                next += 1;
-                                if !body.is_empty() {
-                                    broadcast_video(&clients, &stats, body, kind);
-                                    stats.frames_sent.fetch_add(1, Ordering::Relaxed);
+                    threads.push(thread::Builder::new().name("link-order".into()).spawn(
+                        move || {
+                            let mut pending = std::collections::BTreeMap::new();
+                            let mut next = 0u64;
+                            for (seq, body, kind) in done_rx {
+                                pending.insert(seq, (body, kind));
+                                while let Some((body, kind)) = pending.remove(&next) {
+                                    next += 1;
+                                    if !body.is_empty() {
+                                        broadcast_video(&clients, &stats, body, kind);
+                                        stats.frames_sent.fetch_add(1, Ordering::Relaxed);
+                                    }
                                 }
                             }
-                        }
-                    })?);
+                        },
+                    )?);
                 }
                 let (stats, force_key) = (stats.clone(), force_key.clone());
                 stats.quality.store(quality as u32, Ordering::Relaxed);
-                threads.push(thread::Builder::new().name("link-dispatch".into()).spawn(move || {
-                    let q = quality;
-                    let mut last: Option<Arc<Vec<u8>>> = None;
-                    for (seq, f) in frames_rx.into_iter().enumerate() {
-                        let (seq, ts) = (seq as u64, protocol::now_us());
-                        // Unchanged picture (a static scene): a tiny repeat
-                        // instead of a new JPEG. A receiver that just joined
-                        // needs a real picture first.
-                        let joined = force_key.swap(false, Ordering::Relaxed);
-                        // (A frame with only GPU-made YCbCr is identified by that buffer.)
-                        let pixels = if f.data.is_empty() { f.nv12.clone().unwrap_or_else(|| f.data.clone()) } else { f.data.clone() };
-                        if !joined && last.as_ref().is_some_and(|l| Arc::ptr_eq(l, &pixels)) {
-                            let _ = done_tx.send((seq, protocol::frame(kind::REPEAT, &ts.to_be_bytes()), Video::Repeat));
-                        } else {
-                            last = Some(pixels);
-                            // Blocks while every worker is busy; meanwhile new
-                            // frames are skipped at push_frame (and counted).
-                            if job_tx.send((seq, ts, f, q)).is_err() {
-                                break;
+                threads.push(thread::Builder::new().name("link-dispatch".into()).spawn(
+                    move || {
+                        let q = quality;
+                        let mut last: Option<Arc<Vec<u8>>> = None;
+                        for (seq, f) in frames_rx.into_iter().enumerate() {
+                            let (seq, ts) = (seq as u64, protocol::now_us());
+                            // Unchanged picture (a static scene): a tiny repeat
+                            // instead of a new JPEG. A receiver that just joined
+                            // needs a real picture first.
+                            let joined = force_key.swap(false, Ordering::Relaxed);
+                            // (A frame with only GPU-made YCbCr is identified by that buffer.)
+                            let pixels = if f.data.is_empty() {
+                                f.nv12.clone().unwrap_or_else(|| f.data.clone())
+                            } else {
+                                f.data.clone()
+                            };
+                            if !joined && last.as_ref().is_some_and(|l| Arc::ptr_eq(l, &pixels)) {
+                                let _ = done_tx.send((
+                                    seq,
+                                    protocol::frame(kind::REPEAT, &ts.to_be_bytes()),
+                                    Video::Repeat,
+                                ));
+                            } else {
+                                last = Some(pixels);
+                                // Blocks while every worker is busy; meanwhile new
+                                // frames are skipped at push_frame (and counted).
+                                if job_tx.send((seq, ts, f, q)).is_err() {
+                                    break;
+                                }
                             }
                         }
-                    }
-                })?);
+                    },
+                )?);
             }
             LinkCodec::Lossless => {
-                let (clients, stats, force_key) = (clients.clone(), stats.clone(), force_key.clone());
+                let (clients, stats, force_key) =
+                    (clients.clone(), stats.clone(), force_key.clone());
                 let (w, h) = (cfg.width, cfg.height);
-                threads.push(thread::Builder::new().name("link-encode".into()).spawn(move || {
-                    let mut enc = LosslessEncoder::default();
-                    let mut last: Option<Arc<Vec<u8>>> = None;
-                    for f in frames_rx {
-                        let unchanged = last.as_ref().is_some_and(|l| Arc::ptr_eq(l, &f.data));
-                        if unchanged && !force_key.load(Ordering::Relaxed) {
-                            // Unchanged picture: a repeat (which never displaces a
-                            // pending delta, so the chain stays intact).
-                            broadcast_video(&clients, &stats, protocol::frame(kind::REPEAT, &protocol::now_us().to_be_bytes()), Video::Repeat);
+                threads.push(thread::Builder::new().name("link-encode".into()).spawn(
+                    move || {
+                        let mut enc = LosslessEncoder::default();
+                        let mut last: Option<Arc<Vec<u8>>> = None;
+                        for f in frames_rx {
+                            let unchanged = last.as_ref().is_some_and(|l| Arc::ptr_eq(l, &f.data));
+                            if unchanged && !force_key.load(Ordering::Relaxed) {
+                                // Unchanged picture: a repeat (which never displaces a
+                                // pending delta, so the chain stays intact).
+                                broadcast_video(
+                                    &clients,
+                                    &stats,
+                                    protocol::frame(
+                                        kind::REPEAT,
+                                        &protocol::now_us().to_be_bytes(),
+                                    ),
+                                    Video::Repeat,
+                                );
+                                stats.frames_sent.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            }
+                            last = Some(f.data.clone());
+                            let f = codec::scale(&f, w, h);
+                            let want = force_key.swap(false, Ordering::Relaxed);
+                            let (payload, key) = enc.encode(&f, protocol::now_us(), want);
+                            let body = protocol::frame(kind::VIDEO, &payload);
+                            if broadcast_video(
+                                &clients,
+                                &stats,
+                                body,
+                                if key { Video::Key } else { Video::Delta },
+                            ) {
+                                force_key.store(true, Ordering::Relaxed);
+                            }
                             stats.frames_sent.fetch_add(1, Ordering::Relaxed);
-                            continue;
                         }
-                        last = Some(f.data.clone());
-                        let f = codec::scale(&f, w, h);
-                        let want = force_key.swap(false, Ordering::Relaxed);
-                        let (payload, key) = enc.encode(&f, protocol::now_us(), want);
-                        let body = protocol::frame(kind::VIDEO, &payload);
-                        if broadcast_video(&clients, &stats, body, if key { Video::Key } else { Video::Delta }) {
-                            force_key.store(true, Ordering::Relaxed);
-                        }
-                        stats.frames_sent.fetch_add(1, Ordering::Relaxed);
-                    }
-                })?);
+                    },
+                )?);
             }
-            LinkCodec::Hardware { encoder, bitrate_kbps, preset } => {
+            LinkCodec::Hardware {
+                encoder,
+                bitrate_kbps,
+                preset,
+            } => {
                 let fps = cfg.fps.max(1);
                 let es = EncoderSettings {
                     encoder: encoder.clone(),
@@ -516,7 +583,11 @@ impl LinkSender {
                     rate_control: RateControl::Vbr,
                     bitrate_kbps,
                     quality: 23,
-                    preset: if encoder.contains("nvenc") { format!("p{}", preset.clamp(1, 7)) } else { String::new() },
+                    preset: if encoder.contains("nvenc") {
+                        format!("p{}", preset.clamp(1, 7))
+                    } else {
+                        String::new()
+                    },
                     keyframe_interval_secs: 1,
                     b_frames: 0,
                     custom_args: String::new(),
@@ -527,116 +598,189 @@ impl LinkSender {
                 // take NV12 as it is.
                 let mut stdout: Box<dyn Read + Send> = if let Some(rx) = external_rx.take() {
                     let _ = (&es, &frames_rx);
-                    Box::new(ChanReader { rx, buf: Vec::new(), pos: 0, stop: stop.clone() })
+                    Box::new(ChanReader {
+                        rx,
+                        buf: Vec::new(),
+                        pos: 0,
+                        stop: stop.clone(),
+                    })
                 } else {
-                let (w, h) = ((cfg.width & !1).max(2), (cfg.height & !1).max(2));
-                let mut args: Vec<String> = ["-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "nv12"].iter().map(|s| s.to_string()).collect();
-                args.extend(["-s".into(), format!("{w}x{h}"), "-r".into(), fps.to_string(), "-i".into(), "pipe:0".into()]);
-                let want = ferrous_encode::args::encoder_pix_fmt(&encoder);
-                if want != "nv12" {
-                    args.extend(["-vf".into(), format!("format={want}")]);
-                }
-                args.extend(ferrous_encode::args::video_args(&es, fps));
-                // Low-latency tuning per encoder family (later options win).
-                if encoder == "libx264" || encoder == "libx265" {
-                    args.extend(["-tune".into(), "zerolatency".into()]);
-                } else if encoder.ends_with("_nvenc") {
-                    // The recording settings above add a 20-frame lookahead, which holds frames back and
-                    // releases them in bursts (stutter on the receiver); `-delay 0` makes NVENC hand each
-                    // frame out as soon as it is encoded. "hq" with no B-frames or lookahead keeps the latency
-                    // low and looks clearly better than the "ll" tune at the same bitrate.
-                    args.extend(
-                        ["-tune", "hq", "-zerolatency", "1", "-delay", "0", "-rc-lookahead", "0", "-temporal-aq", "0", "-bf", "0"]
+                    let (w, h) = ((cfg.width & !1).max(2), (cfg.height & !1).max(2));
+                    let mut args: Vec<String> = [
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-f",
+                        "rawvideo",
+                        "-pix_fmt",
+                        "nv12",
+                    ]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect();
+                    args.extend([
+                        "-s".into(),
+                        format!("{w}x{h}"),
+                        "-r".into(),
+                        fps.to_string(),
+                        "-i".into(),
+                        "pipe:0".into(),
+                    ]);
+                    let want = ferrous_encode::args::encoder_pix_fmt(&encoder);
+                    if want != "nv12" {
+                        args.extend(["-vf".into(), format!("format={want}")]);
+                    }
+                    args.extend(ferrous_encode::args::video_args(&es, fps));
+                    // Low-latency tuning per encoder family (later options win).
+                    if encoder == "libx264" || encoder == "libx265" {
+                        args.extend(["-tune".into(), "zerolatency".into()]);
+                    } else if encoder.ends_with("_nvenc") {
+                        // The recording settings above add a 20-frame lookahead, which holds frames back and
+                        // releases them in bursts (stutter on the receiver); `-delay 0` makes NVENC hand each
+                        // frame out as soon as it is encoded. "hq" with no B-frames or lookahead keeps the latency
+                        // low and looks clearly better than the "ll" tune at the same bitrate.
+                        args.extend(
+                            [
+                                "-tune",
+                                "hq",
+                                "-zerolatency",
+                                "1",
+                                "-delay",
+                                "0",
+                                "-rc-lookahead",
+                                "0",
+                                "-temporal-aq",
+                                "0",
+                                "-bf",
+                                "0",
+                            ]
                             .iter()
                             .map(|s| s.to_string()),
-                    );
-                } else if encoder.ends_with("_qsv") || encoder.ends_with("_amf") {
-                    args.extend(["-bf", "0"].iter().map(|s| s.to_string()));
-                }
-                args.extend(["-f", "mpegts", "-flush_packets", "1", "-muxdelay", "0", "pipe:1"].iter().map(|s| s.to_string()));
-                let mut child = ferrous_encode::ffmpeg::command(&cfg.ffmpeg)
-                    .args(&args)
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .map_err(|e| anyhow::anyhow!("couldn't start FFmpeg for Ferrous Link: {e}"))?;
-                let mut stdin = child.stdin.take().unwrap();
-                let stdout = child.stdout.take().unwrap();
-                let child = Arc::new(Mutex::new(child));
-                encoder_proc = Some(child);
-                let stats2 = stats.clone();
-                threads.push(thread::Builder::new().name("link-encode".into()).spawn(move || {
-                    let mut conv: Option<ferrous_output::convert::Converter> = None;
-                    let mut nv12 = Vec::new();
-                    let mut last: Option<Arc<Vec<u8>>> = None;
-                    for f in frames_rx {
-                        // The GPU compositor may have converted it already.
-                        if let Some(ready) = f.nv12.as_ref().filter(|n| !f.nv12_jfif && (f.width, f.height) == (w, h) && n.len() == ferrous_output::convert::frame_bytes(w, h)) {
-                            if stdin.write_all(ready).is_err() {
-                                break;
-                            }
-                            last = None;
-                            nv12.clear();
-                            stats2.frames_sent.fetch_add(1, Ordering::Relaxed);
-                            continue;
-                        }
-                        // An unchanged frame still has to be fed (the encoder
-                        // runs at a constant rate), but needn't be converted.
-                        if !last.as_ref().is_some_and(|l| Arc::ptr_eq(l, &f.data)) || nv12.is_empty() {
-                            if conv.as_ref().is_none_or(|c| c.output_size() != (w, h) || c.input_size() != (f.width, f.height)) {
-                                conv = Some(ferrous_output::convert::Converter::new((f.width, f.height), (w, h), ferrous_output::convert::YuvLayout::Nv12));
-                            }
-                            conv.as_ref().unwrap().convert(&f.data, &mut nv12);
-                            last = Some(f.data.clone());
-                        }
-                        if stdin.write_all(&nv12).is_err() {
-                            break;
-                        }
-                        stats2.frames_sent.fetch_add(1, Ordering::Relaxed);
+                        );
+                    } else if encoder.ends_with("_qsv") || encoder.ends_with("_amf") {
+                        args.extend(["-bf", "0"].iter().map(|s| s.to_string()));
                     }
-                })?);
-                Box::new(stdout)
-                };
-                let (clients, stats) = (clients.clone(), stats.clone());
-                threads.push(thread::Builder::new().name("link-stream".into()).spawn(move || {
-                    let mut buf = vec![0u8; 64 * 1024];
-                    let mut scan = crate::ts::Scanner::default();
-                    loop {
-                        match stdout.read(&mut buf) {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => {
-                                let packets = scan.feed(&buf[..n]);
-                                if packets.is_empty() {
+                    args.extend(
+                        [
+                            "-f",
+                            "mpegts",
+                            "-flush_packets",
+                            "1",
+                            "-muxdelay",
+                            "0",
+                            "pipe:1",
+                        ]
+                        .iter()
+                        .map(|s| s.to_string()),
+                    );
+                    let mut child = ferrous_encode::ffmpeg::command(&cfg.ffmpeg)
+                        .args(&args)
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::null())
+                        .spawn()
+                        .map_err(|e| {
+                            anyhow::anyhow!("couldn't start FFmpeg for Ferrous Link: {e}")
+                        })?;
+                    let mut stdin = child.stdin.take().unwrap();
+                    let stdout = child.stdout.take().unwrap();
+                    let child = Arc::new(Mutex::new(child));
+                    encoder_proc = Some(child);
+                    let stats2 = stats.clone();
+                    threads.push(thread::Builder::new().name("link-encode".into()).spawn(
+                        move || {
+                            let mut conv: Option<ferrous_output::convert::Converter> = None;
+                            let mut nv12 = Vec::new();
+                            let mut last: Option<Arc<Vec<u8>>> = None;
+                            for f in frames_rx {
+                                // The GPU compositor may have converted it already.
+                                if let Some(ready) = f.nv12.as_ref().filter(|n| {
+                                    !f.nv12_jfif
+                                        && (f.width, f.height) == (w, h)
+                                        && n.len() == ferrous_output::convert::frame_bytes(w, h)
+                                }) {
+                                    if stdin.write_all(ready).is_err() {
+                                        break;
+                                    }
+                                    last = None;
+                                    nv12.clear();
+                                    stats2.frames_sent.fetch_add(1, Ordering::Relaxed);
                                     continue;
                                 }
-                                // Where a keyframe starts in this chunk, a new
-                                // receiver can join: tables first, then from there.
-                                let join = packets.iter().position(|p| p.1 == crate::ts::Packet::Keyframe).and_then(|at| {
-                                    let (pat, pmt) = (scan.pat?, scan.pmt?);
-                                    let mut j = Vec::with_capacity(crate::ts::PACKET * (packets.len() - at + 2));
-                                    j.extend_from_slice(&pat);
-                                    j.extend_from_slice(&pmt);
-                                    for p in &packets[at..] {
-                                        j.extend_from_slice(&p.0);
+                                // An unchanged frame still has to be fed (the encoder
+                                // runs at a constant rate), but needn't be converted.
+                                if !last.as_ref().is_some_and(|l| Arc::ptr_eq(l, &f.data))
+                                    || nv12.is_empty()
+                                {
+                                    if conv.as_ref().is_none_or(|c| {
+                                        c.output_size() != (w, h)
+                                            || c.input_size() != (f.width, f.height)
+                                    }) {
+                                        conv = Some(ferrous_output::convert::Converter::new(
+                                            (f.width, f.height),
+                                            (w, h),
+                                            ferrous_output::convert::YuvLayout::Nv12,
+                                        ));
                                     }
-                                    Some(j)
-                                });
-                                let mut all = Vec::with_capacity(packets.len() * crate::ts::PACKET + 8);
-                                all.extend_from_slice(&protocol::now_us().to_be_bytes());
-                                for p in &packets {
-                                    all.extend_from_slice(&p.0);
+                                    conv.as_ref().unwrap().convert(&f.data, &mut nv12);
+                                    last = Some(f.data.clone());
                                 }
-                                let join = join.map(|mut j| {
-                                    let mut v = protocol::now_us().to_be_bytes().to_vec();
-                                    v.append(&mut j);
-                                    v
-                                });
-                                broadcast_stream(&clients, &stats, all, join);
+                                if stdin.write_all(&nv12).is_err() {
+                                    break;
+                                }
+                                stats2.frames_sent.fetch_add(1, Ordering::Relaxed);
+                            }
+                        },
+                    )?);
+                    Box::new(stdout)
+                };
+                let (clients, stats) = (clients.clone(), stats.clone());
+                threads.push(thread::Builder::new().name("link-stream".into()).spawn(
+                    move || {
+                        let mut buf = vec![0u8; 64 * 1024];
+                        let mut scan = crate::ts::Scanner::default();
+                        loop {
+                            match stdout.read(&mut buf) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    let packets = scan.feed(&buf[..n]);
+                                    if packets.is_empty() {
+                                        continue;
+                                    }
+                                    // Where a keyframe starts in this chunk, a new
+                                    // receiver can join: tables first, then from there.
+                                    let join = packets
+                                        .iter()
+                                        .position(|p| p.1 == crate::ts::Packet::Keyframe)
+                                        .and_then(|at| {
+                                            let (pat, pmt) = (scan.pat?, scan.pmt?);
+                                            let mut j = Vec::with_capacity(
+                                                crate::ts::PACKET * (packets.len() - at + 2),
+                                            );
+                                            j.extend_from_slice(&pat);
+                                            j.extend_from_slice(&pmt);
+                                            for p in &packets[at..] {
+                                                j.extend_from_slice(&p.0);
+                                            }
+                                            Some(j)
+                                        });
+                                    let mut all =
+                                        Vec::with_capacity(packets.len() * crate::ts::PACKET + 8);
+                                    all.extend_from_slice(&protocol::now_us().to_be_bytes());
+                                    for p in &packets {
+                                        all.extend_from_slice(&p.0);
+                                    }
+                                    let join = join.map(|mut j| {
+                                        let mut v = protocol::now_us().to_be_bytes().to_vec();
+                                        v.append(&mut j);
+                                        v
+                                    });
+                                    broadcast_stream(&clients, &stats, all, join);
+                                }
                             }
                         }
-                    }
-                })?);
+                    },
+                )?);
             }
         }
 
@@ -648,13 +792,24 @@ impl LinkSender {
                 while !stop.load(Ordering::Relaxed) {
                     thread::sleep(Duration::from_secs(1));
                     let now = stats.bytes_sent.load(Ordering::Relaxed);
-                    stats.kbps.store(((now - last) * 8 / 1000) as u32, Ordering::Relaxed);
+                    stats
+                        .kbps
+                        .store(((now - last) * 8 / 1000) as u32, Ordering::Relaxed);
                     last = now;
                 }
             }));
         }
 
-        Ok(Self { port, stats, frames: frames_tx, clients, stop, threads, encoder_proc, external })
+        Ok(Self {
+            port,
+            stats,
+            frames: frames_tx,
+            clients,
+            stop,
+            threads,
+            encoder_proc,
+            external,
+        })
     }
 
     /// Where the in-process encoder's MPEG-TS goes ([`SenderConfig::external_stream`]).
@@ -694,7 +849,11 @@ impl LinkSender {
         for s in samples {
             payload.extend_from_slice(&((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
         }
-        broadcast(&self.clients, &self.stats, protocol::frame(kind::AUDIO, &payload));
+        broadcast(
+            &self.clients,
+            &self.stats,
+            protocol::frame(kind::AUDIO, &payload),
+        );
     }
 }
 
@@ -726,7 +885,11 @@ const MAX_PENDING_HANDSHAKES: usize = 8;
 
 /// Sends the Hello, runs the PAKE when a PIN is set, and verifies both confirmations. Fails after
 /// 5 s of silence.
-fn handshake(mut stream: TcpStream, hello: &Hello, pin: &str) -> anyhow::Result<(TcpStream, Cipher, Cipher)> {
+fn handshake(
+    mut stream: TcpStream,
+    hello: &Hello,
+    pin: &str,
+) -> anyhow::Result<(TcpStream, Cipher, Cipher)> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let hello_bytes = serde_json::to_vec(hello)?;
@@ -734,7 +897,10 @@ fn handshake(mut stream: TcpStream, hello: &Hello, pin: &str) -> anyhow::Result<
     if pin.is_empty() {
         // Open link: the receiver's plaintext AUTH is the only handshake message.
         let mut rx = Cipher::new(None, 2);
-        let auth = rx.open(protocol::read_raw_limited(&mut stream, protocol::MAX_HANDSHAKE)?)?;
+        let auth = rx.open(protocol::read_raw_limited(
+            &mut stream,
+            protocol::MAX_HANDSHAKE,
+        )?)?;
         if auth.first() != Some(&kind::AUTH) {
             anyhow::bail!("bad handshake");
         }
@@ -760,14 +926,24 @@ fn handshake(mut stream: TcpStream, hello: &Hello, pin: &str) -> anyhow::Result<
     Ok((stream, rx, tx))
 }
 
-fn add_client(clients: &Clients, stream: TcpStream, mut rx_cipher: Cipher, mut tx_cipher: Cipher, stats: Arc<SenderStats>) {
+fn add_client(
+    clients: &Clients,
+    stream: TcpStream,
+    mut rx_cipher: Cipher,
+    mut tx_cipher: Cipher,
+    stats: Arc<SenderStats>,
+) {
     protocol::tune_socket(&stream);
     let (tx, rx) = crossbeam_channel::unbounded::<Arc<Vec<u8>>>();
     let (wake, woken) = crossbeam_channel::bounded::<()>(1);
     let queued = Arc::new(AtomicU64::new(0));
     let video: Arc<Mutex<std::collections::VecDeque<Arc<Vec<u8>>>>> = Arc::default();
-    let Ok(writer) = stream.try_clone() else { return };
-    let Ok(reader) = stream.try_clone() else { return };
+    let Ok(writer) = stream.try_clone() else {
+        return;
+    };
+    let Ok(reader) = stream.try_clone() else {
+        return;
+    };
     {
         let (queued, video, wake_self) = (queued.clone(), video.clone(), wake.clone());
         thread::Builder::new()
@@ -828,6 +1004,14 @@ fn add_client(clients: &Clients, stream: TcpStream, mut rx_cipher: Cipher, mut t
         }
     });
     let mut cs = clients.lock();
-    cs.push(Client { tx, queued, video, wake, needs_key: false, stream_wait: true, stream });
+    cs.push(Client {
+        tx,
+        queued,
+        video,
+        wake,
+        needs_key: false,
+        stream_wait: true,
+        stream,
+    });
     stats.clients.store(cs.len() as u32, Ordering::Relaxed);
 }

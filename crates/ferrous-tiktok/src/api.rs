@@ -44,7 +44,10 @@ pub struct Category {
 impl Category {
     /// The "no category" choice the official client offers.
     pub fn other() -> Self {
-        Self { full_name: "Other".into(), game_mask_id: String::new() }
+        Self {
+            full_name: "Other".into(),
+            game_mask_id: String::new(),
+        }
     }
 }
 
@@ -126,11 +129,18 @@ impl StreamlabsClient {
             .timeout(std::time::Duration::from_secs(30))
             .build()?;
 
-        Ok(Self { http, base: base.into().trim_end_matches('/').to_owned() })
+        Ok(Self {
+            http,
+            base: base.into().trim_end_matches('/').to_owned(),
+        })
     }
 
     pub async fn account_info(&self) -> Result<AccountInfo> {
-        let resp = self.http.get(format!("{}/tiktok/info", self.base)).send().await?;
+        let resp = self
+            .http
+            .get(format!("{}/tiktok/info", self.base))
+            .send()
+            .await?;
         read_json(resp).await
     }
 
@@ -184,7 +194,9 @@ impl StreamlabsClient {
         if read_json::<EndResponse>(resp).await?.success {
             Ok(())
         } else {
-            Err(Error::Unexpected("Streamlabs reported the stream was not ended".into()))
+            Err(Error::Unexpected(
+                "Streamlabs reported the stream was not ended".into(),
+            ))
         }
     }
 }
@@ -194,7 +206,10 @@ async fn read_json<T: DeserializeOwned>(resp: reqwest::Response) -> Result<T> {
     let status = resp.status();
     let body = resp.text().await?;
     if !status.is_success() {
-        return Err(Error::Api { status: status.as_u16(), body });
+        return Err(Error::Api {
+            status: status.as_u16(),
+            body,
+        });
     }
     serde_json::from_str(&body).map_err(|e| Error::Unexpected(format!("{e}: {body}")))
 }

@@ -11,7 +11,9 @@
 //! codec fails the confirmation.
 
 use pakery_core::crypto::{CpaceGroup, Hash};
-use pakery_crypto::{HkdfSha512, HmacSha512, Ristretto255Group, Sha512Hash, SPAKE2_M_COMPRESSED, SPAKE2_N_COMPRESSED};
+use pakery_crypto::{
+    HkdfSha512, HmacSha512, Ristretto255Group, Sha512Hash, SPAKE2_M_COMPRESSED, SPAKE2_N_COMPRESSED,
+};
 use pakery_spake2::{PartyA, PartyAState, PartyB, PartyBState, Spake2Ciphersuite, Spake2Output};
 
 pub const ID_A: &[u8] = b"ferrous-sender";
@@ -43,13 +45,16 @@ pub struct Output {
 
 impl Output {
     pub fn verify_peer(&self, mac: &[u8]) -> anyhow::Result<()> {
-        self.inner.verify_peer_confirmation(mac).map_err(|e| anyhow::anyhow!("pairing confirmation failed: {e}"))
+        self.inner
+            .verify_peer_confirmation(mac)
+            .map_err(|e| anyhow::anyhow!("pairing confirmation failed: {e}"))
     }
 }
 
 fn password_scalar(pin: &str) -> anyhow::Result<<Ristretto255Group as CpaceGroup>::Scalar> {
     let hash = Sha512Hash::digest(pin.as_bytes());
-    Ristretto255Group::scalar_from_wide_bytes(&hash).map_err(|e| anyhow::anyhow!("pairing code could not be used: {e:?}"))
+    Ristretto255Group::scalar_from_wide_bytes(&hash)
+        .map_err(|e| anyhow::anyhow!("pairing code could not be used: {e:?}"))
 }
 
 fn rng() -> rand_core::UnwrapErr<getrandom::SysRng> {
@@ -57,7 +62,11 @@ fn rng() -> rand_core::UnwrapErr<getrandom::SysRng> {
 }
 
 fn output(inner: Spake2Output) -> Output {
-    Output { session_key: inner.session_key.as_bytes().to_vec(), confirmation: inner.confirmation_mac.clone(), inner }
+    Output {
+        session_key: inner.session_key.as_bytes().to_vec(),
+        confirmation: inner.confirmation_mac.clone(),
+        inner,
+    }
 }
 
 /// Sender side: returns the message to send and the state to finish with the receiver's message.
@@ -112,8 +121,10 @@ mod tests {
     /// is not transcript-bound.)
     #[test]
     fn a_tampered_transcript_fails_confirmation() {
-        let (pa, a) = start_sender("1234", br#"{"name":"Gaming PC","width":1920}"#).expect("sender start");
-        let (pb, b) = start_receiver("1234", br#"{"name":"Tampered","width":1920}"#).expect("receiver start");
+        let (pa, a) =
+            start_sender("1234", br#"{"name":"Gaming PC","width":1920}"#).expect("sender start");
+        let (pb, b) =
+            start_receiver("1234", br#"{"name":"Tampered","width":1920}"#).expect("receiver start");
         let a = finish_sender(a, &pb).expect("sender finish");
         let b = finish_receiver(b, &pa).expect("receiver finish");
         assert!(a.verify_peer(&b.confirmation).is_err());
@@ -134,9 +145,15 @@ mod tests {
         let b = finish_receiver(b_state, &px).expect("receiver finish");
         let x = finish_sender(x_state, &pb).expect("attacker sender finish");
         let y = finish_receiver(y_state, &pa).expect("attacker receiver finish");
-        assert!(a.verify_peer(&y.confirmation).is_err(), "sender accepted the attacker");
+        assert!(
+            a.verify_peer(&y.confirmation).is_err(),
+            "sender accepted the attacker"
+        );
         assert!(y.verify_peer(&a.confirmation).is_err());
-        assert!(b.verify_peer(&x.confirmation).is_err(), "receiver accepted the attacker");
+        assert!(
+            b.verify_peer(&x.confirmation).is_err(),
+            "receiver accepted the attacker"
+        );
         assert!(x.verify_peer(&b.confirmation).is_err());
     }
 }

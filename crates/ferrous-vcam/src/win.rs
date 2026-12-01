@@ -2,9 +2,11 @@
 
 use anyhow::{anyhow, Context};
 use windows::core::{HSTRING, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree, INVALID_HANDLE_VALUE};
+use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL, INVALID_HANDLE_VALUE};
 use windows::Win32::Media::MediaFoundation::*;
-use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
+use windows::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
 use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows::Win32::System::Memory::*;
 
@@ -22,7 +24,8 @@ impl Mapping {
     /// Opens an existing mapping for writing (Ferrous's side).
     pub fn open(name: &str) -> anyhow::Result<Mapping> {
         unsafe {
-            let handle = OpenFileMappingW(FILE_MAP_ALL_ACCESS.0, false, &HSTRING::from(name)).with_context(|| format!("opening {name}"))?;
+            let handle = OpenFileMappingW(FILE_MAP_ALL_ACCESS.0, false, &HSTRING::from(name))
+                .with_context(|| format!("opening {name}"))?;
             Self::map(handle)
         }
     }
@@ -35,10 +38,26 @@ impl Mapping {
             let mut sd = PSECURITY_DESCRIPTOR::default();
             // Generic all to Everyone, and a low mandatory label so
             // processes of any integrity level can open it.
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(&HSTRING::from("D:(A;;GA;;;WD)S:(ML;;NW;;;LW)"), SDDL_REVISION_1, &mut sd, None)
-                .context("security descriptor")?;
-            let sa = SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd.0, bInheritHandle: false.into() };
-            let handle = CreateFileMappingW(INVALID_HANDLE_VALUE, Some(&sa), PAGE_READWRITE, (size as u64 >> 32) as u32, size as u32, &HSTRING::from(name));
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                &HSTRING::from("D:(A;;GA;;;WD)S:(ML;;NW;;;LW)"),
+                SDDL_REVISION_1,
+                &mut sd,
+                None,
+            )
+            .context("security descriptor")?;
+            let sa = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: sd.0,
+                bInheritHandle: false.into(),
+            };
+            let handle = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                Some(&sa),
+                PAGE_READWRITE,
+                (size as u64 >> 32) as u32,
+                size as u32,
+                &HSTRING::from(name),
+            );
             let _ = LocalFree(Some(HLOCAL(sd.0)));
             Self::map(handle.with_context(|| format!("creating {name}"))?)
         }
@@ -50,7 +69,11 @@ impl Mapping {
             let _ = CloseHandle(handle);
             return Err(anyhow!("mapping the camera's shared memory failed"));
         }
-        Ok(Mapping { handle, ptr: view.Value as *mut u8, view })
+        Ok(Mapping {
+            handle,
+            ptr: view.Value as *mut u8,
+            view,
+        })
     }
 }
 
@@ -85,7 +108,8 @@ impl Camera {
                 None,
             )
             .map_err(|e| anyhow!("Windows refused to create the virtual camera (it needs Windows 11 and the camera installed): {e}"))?;
-            cam.Start(None).map_err(|e| anyhow!("starting the virtual camera: {e}"))?;
+            cam.Start(None)
+                .map_err(|e| anyhow!("starting the virtual camera: {e}"))?;
             Ok(Camera { cam })
         }
     }
@@ -126,8 +150,21 @@ pub fn uninstall(dll: &std::path::Path) -> anyhow::Result<()> {
 fn run_regsvr(dll: &std::path::Path, remove: bool) -> anyhow::Result<()> {
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
-    let params = format!("/s {}\"{}\"", if remove { "/u " } else { "" }, dll.display());
-    let r = unsafe { ShellExecuteW(None, &HSTRING::from("runas"), &HSTRING::from("regsvr32.exe"), &HSTRING::from(params), PCWSTR::null(), SW_HIDE) };
+    let params = format!(
+        "/s {}\"{}\"",
+        if remove { "/u " } else { "" },
+        dll.display()
+    );
+    let r = unsafe {
+        ShellExecuteW(
+            None,
+            &HSTRING::from("runas"),
+            &HSTRING::from("regsvr32.exe"),
+            &HSTRING::from(params),
+            PCWSTR::null(),
+            SW_HIDE,
+        )
+    };
     if r.0 as usize <= 32 {
         return Err(anyhow!("couldn't run regsvr32 (code {})", r.0 as usize));
     }

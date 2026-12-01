@@ -71,7 +71,12 @@ impl TestPatternSource {
                 bars[i..i + 4].copy_from_slice(&c);
             }
         }
-        Self { width, height, start: Instant::now(), bars }
+        Self {
+            width,
+            height,
+            start: Instant::now(),
+            bars,
+        }
     }
 }
 

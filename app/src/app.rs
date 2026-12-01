@@ -3,16 +3,19 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align, Align2, Color32, ColorImage, CornerRadius, Layout, Pos2, Rect, RichText, Sense, Stroke,
-    StrokeKind, TextureHandle, TextureOptions, Vec2,
+    self, Align, Align2, Color32, ColorImage, CornerRadius, Layout, Pos2, Rect, RichText, Sense,
+    Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2,
 };
 use ferrous_capture::{MonitorInfo, WindowInfo};
-use ferrous_core::{HotkeyAction, SceneCollection, Settings, SourceConfig, TextAlign, Transform, TransitionDirection, TransitionKind};
+use ferrous_core::{
+    HotkeyAction, SceneCollection, Settings, SourceConfig, TextAlign, Transform,
+    TransitionDirection, TransitionKind,
+};
 use ferrous_engine::{Engine, EngineEvent};
 
 use crate::settings_ui::{self, ProbeState, SettingsAction, SettingsWindow, SharedProbe};
-use crate::{fx, theme};
 use crate::widgets::{self, fmt_duration};
+use crate::{fx, theme};
 
 struct Toast {
     text: String,
@@ -54,7 +57,13 @@ enum Template {
 }
 
 impl Template {
-    const ALL: [Template; 5] = [Template::Screen, Template::Chatting, Template::Gameplay, Template::Tutorial, Template::StartingSoon];
+    const ALL: [Template; 5] = [
+        Template::Screen,
+        Template::Chatting,
+        Template::Gameplay,
+        Template::Tutorial,
+        Template::StartingSoon,
+    ];
 
     fn name(self) -> &'static str {
         match self {
@@ -88,7 +97,16 @@ enum DragMode {
 }
 
 /// The eight resize/crop handles, in the box's frame (corners, then edges).
-const HANDLES: [(f32, f32); 8] = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.5, 0.0), (1.0, 0.5), (0.5, 1.0), (0.0, 0.5)];
+const HANDLES: [(f32, f32); 8] = [
+    (0.0, 0.0),
+    (1.0, 0.0),
+    (1.0, 1.0),
+    (0.0, 1.0),
+    (0.5, 0.0),
+    (1.0, 0.5),
+    (0.5, 1.0),
+    (0.0, 0.5),
+];
 
 /// Pointer for a handle: diagonal for corners, straight for edges (by its
 /// unrotated direction), or a crosshair while Alt (crop) is held.
@@ -158,7 +176,10 @@ pub struct FerrousApp {
     mixer_rename: Option<(String, String)>,
     /// Source right-click Copy / Copy Filters.
     clip_item: Option<ferrous_core::SceneItem>,
-    clip_filters: Option<(ferrous_core::filters::VideoFilters, ferrous_core::filters::AudioFilters)>,
+    clip_filters: Option<(
+        ferrous_core::filters::VideoFilters,
+        ferrous_core::filters::AudioFilters,
+    )>,
     /// The item shown in the source projector window, and its latest picture.
     source_projector: Option<u64>,
     source_tex: Option<(u64, TextureHandle)>,
@@ -248,7 +269,13 @@ pub struct FerrousApp {
 
 /// A fresh, unique Soundboard pad id. Not shown to the user.
 fn new_pad_id() -> String {
-    format!("pad-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default())
+    format!(
+        "pad-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default()
+    )
 }
 
 fn hex_to_color(s: &str) -> Option<Color32> {
@@ -397,11 +424,23 @@ impl FerrousApp {
             log::error!("{text}");
             // Say what to do about it, not what the encoder said.
             if let Some((plain, fix)) = crate::preflight::friendly(&text) {
-                self.toasts.push(Toast { text: plain, detail: Some(text), error, action: fix.map(ToastAction::Fix), at: Instant::now() });
+                self.toasts.push(Toast {
+                    text: plain,
+                    detail: Some(text),
+                    error,
+                    action: fix.map(ToastAction::Fix),
+                    at: Instant::now(),
+                });
                 return;
             }
         }
-        self.toasts.push(Toast { text, detail: None, error, action: None, at: Instant::now() });
+        self.toasts.push(Toast {
+            text,
+            detail: None,
+            error,
+            action: None,
+            at: Instant::now(),
+        });
         let extra = self.toasts.len().saturating_sub(5);
         self.toasts.drain(..extra);
     }
@@ -410,21 +449,36 @@ impl FerrousApp {
     fn toast_undo(&mut self, text: impl Into<String>) {
         // One Undo at a time is enough; older ones would undo the wrong thing.
         self.toasts.retain(|t| t.action != Some(ToastAction::Undo));
-        self.toasts.push(Toast { text: text.into(), detail: None, error: false, action: Some(ToastAction::Undo), at: Instant::now() });
+        self.toasts.push(Toast {
+            text: text.into(),
+            detail: None,
+            error: false,
+            action: Some(ToastAction::Undo),
+            at: Instant::now(),
+        });
     }
 
     /// A message with a button that opens a page (the update check).
     fn toast_open(&mut self, text: impl Into<String>, label: String, url: String) {
         let text = text.into();
         self.toasts.retain(|t| t.text != text || t.action.is_some());
-        self.toasts.push(Toast { text, detail: None, error: false, action: Some(ToastAction::Open { label, url }), at: Instant::now() });
+        self.toasts.push(Toast {
+            text,
+            detail: None,
+            error: false,
+            action: Some(ToastAction::Open { label, url }),
+            at: Instant::now(),
+        });
         let extra = self.toasts.len().saturating_sub(5);
         self.toasts.drain(..extra);
     }
 
     /// Help → Save diagnostics: asks where to put the zip, then writes it.
     fn save_diagnostics(&mut self) {
-        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
         let Some(path) = rfd::FileDialog::new()
             .set_title("Save Ferrous Studio diagnostics")
             .set_file_name(format!("ferrous-diagnostics-{stamp}.zip"))
@@ -464,7 +518,11 @@ impl FerrousApp {
     /// otherwise the program scene.
     fn edit_index(&self) -> usize {
         let n = self.scenes.scenes.len();
-        if self.studio_mode { self.studio_scene.min(n - 1) } else { self.scenes.current.min(n - 1) }
+        if self.studio_mode {
+            self.studio_scene.min(n - 1)
+        } else {
+            self.scenes.current.min(n - 1)
+        }
     }
 
     /// Items a clone can show: every capturable item in any scene, as
@@ -474,7 +532,12 @@ impl FerrousApp {
             .scenes
             .iter()
             .flat_map(|s| s.items.iter().map(move |i| (s, i)))
-            .filter(|(_, i)| !matches!(i.source, SourceConfig::Scene { .. } | SourceConfig::Clone { .. }))
+            .filter(|(_, i)| {
+                !matches!(
+                    i.source,
+                    SourceConfig::Scene { .. } | SourceConfig::Clone { .. }
+                )
+            })
             .map(|(s, i)| (i.id, format!("{} › {}", s.name, i.name)))
             .collect()
     }
@@ -489,12 +552,21 @@ impl FerrousApp {
     }
 
     fn item_mut(&mut self, id: u64) -> Option<&mut ferrous_core::SceneItem> {
-        self.scenes.scenes.iter_mut().flat_map(|s| s.items.iter_mut()).find(|i| i.id == id)
+        self.scenes
+            .scenes
+            .iter_mut()
+            .flat_map(|s| s.items.iter_mut())
+            .find(|i| i.id == id)
     }
 
     fn save_scenes_if_changed(&mut self, force: bool) {
-        if self.scenes != self.saved_scenes && (force || self.last_scene_save.elapsed() > Duration::from_secs(2)) {
-            if let Err(e) = self.library.save_collection(&self.active.collection, &self.scenes) {
+        if self.scenes != self.saved_scenes
+            && (force || self.last_scene_save.elapsed() > Duration::from_secs(2))
+        {
+            if let Err(e) = self
+                .library
+                .save_collection(&self.active.collection, &self.scenes)
+            {
                 log::warn!("saving scenes: {e}");
             }
             self.saved_scenes = self.scenes.clone();
@@ -527,7 +599,12 @@ impl FerrousApp {
                     }
                 }
                 other => {
-                    let Some(id) = other.strip_prefix("source-").and_then(|n| n.parse::<u64>().ok()) else { continue };
+                    let Some(id) = other
+                        .strip_prefix("source-")
+                        .and_then(|n| n.parse::<u64>().ok())
+                    else {
+                        continue;
+                    };
                     if let Some(item) = self.item_mut(id) {
                         if differs(item.audio_volume, v) || item.audio_muted != m {
                             item.audio_volume = v;
@@ -557,11 +634,21 @@ impl FerrousApp {
         if let Some(outcome) = self.update_check.poll() {
             match outcome.result {
                 Ok(Some(release)) => {
-                    let text = format!("Ferrous Studio {} is available. You have {}.", release.version, crate::update::CURRENT);
+                    let text = format!(
+                        "Ferrous Studio {} is available. You have {}.",
+                        release.version,
+                        crate::update::CURRENT
+                    );
                     self.toast_open(text, format!("Get {}", release.version), release.url);
                 }
                 Ok(None) if outcome.manual => {
-                    self.toast(format!("Ferrous Studio {} is the latest version.", crate::update::CURRENT), false);
+                    self.toast(
+                        format!(
+                            "Ferrous Studio {} is the latest version.",
+                            crate::update::CURRENT
+                        ),
+                        false,
+                    );
                 }
                 Ok(None) => {}
                 Err(e) => {
@@ -600,10 +687,18 @@ impl FerrousApp {
         // pay for building the merged list on frames where a pad actually has a hotkey bound —
         // most users never touch Soundboard hotkeys, and this runs every repaint, not just while
         // a dock is visible.
-        let pad_keys = self.settings.soundboard.pads.iter().filter(|p| !p.hotkey.trim().is_empty());
+        let pad_keys = self
+            .settings
+            .soundboard
+            .pads
+            .iter()
+            .filter(|p| !p.hotkey.trim().is_empty());
         let problems = if pad_keys.clone().next().is_some() {
             let mut all_hotkeys = self.settings.hotkeys.clone();
-            all_hotkeys.extend(pad_keys.map(|p| ferrous_core::Hotkey { keys: p.hotkey.clone(), action: HotkeyAction::PlaySound { pad: p.id.clone() } }));
+            all_hotkeys.extend(pad_keys.map(|p| ferrous_core::Hotkey {
+                keys: p.hotkey.clone(),
+                action: HotkeyAction::PlaySound { pad: p.id.clone() },
+            }));
             self.hotkeys.sync(&all_hotkeys)
         } else {
             self.hotkeys.sync(&self.settings.hotkeys)
@@ -622,7 +717,14 @@ impl FerrousApp {
         }
         self.tick_remote(ctx);
         // Resolve OBS-imported layouts once each source's size is known.
-        let pending: Vec<u64> = self.scenes.scenes.iter().flat_map(|s| &s.items).filter(|i| i.pending_layout.is_some()).map(|i| i.id).collect();
+        let pending: Vec<u64> = self
+            .scenes
+            .scenes
+            .iter()
+            .flat_map(|s| &s.items)
+            .filter(|i| i.pending_layout.is_some())
+            .map(|i| i.id)
+            .collect();
         for id in pending {
             if let Some(((w, h), _)) = self.engine.source_info(id) {
                 if w > 0 && h > 0 {
@@ -641,60 +743,103 @@ impl FerrousApp {
         // The compositor draws on this window's device: show its textures as they are.
         if let Some(rs) = &self.render_state {
             register_window_preview(rs, self.engine.window_preview(), &mut self.window_preview);
-            register_window_preview(rs, self.engine.window_vertical_preview(), &mut self.window_vertical);
+            register_window_preview(
+                rs,
+                self.engine.window_vertical_preview(),
+                &mut self.window_vertical,
+            );
         }
         if let Some(p) = self.engine.preview() {
             if p.serial != self.preview_serial {
                 self.preview_serial = p.serial;
-                let img = ColorImage::from_rgba_premultiplied([p.width as usize, p.height as usize], &p.rgba);
+                let img = ColorImage::from_rgba_premultiplied(
+                    [p.width as usize, p.height as usize],
+                    &p.rgba,
+                );
                 match &mut self.preview_tex {
                     Some(t) if t.size() == [p.width as usize, p.height as usize] => {
                         t.set(img, TextureOptions::LINEAR)
                     }
-                    _ => self.preview_tex = Some(ctx.load_texture("preview", img, TextureOptions::LINEAR)),
+                    _ => {
+                        self.preview_tex =
+                            Some(ctx.load_texture("preview", img, TextureOptions::LINEAR))
+                    }
                 }
             }
         }
-        if let Some(p) = self.engine.vertical_preview().filter(|_| self.vertical_size().is_some()) {
+        if let Some(p) = self
+            .engine
+            .vertical_preview()
+            .filter(|_| self.vertical_size().is_some())
+        {
             if p.serial != self.vertical_serial {
                 self.vertical_serial = p.serial;
-                let img = ColorImage::from_rgba_premultiplied([p.width as usize, p.height as usize], &p.rgba);
+                let img = ColorImage::from_rgba_premultiplied(
+                    [p.width as usize, p.height as usize],
+                    &p.rgba,
+                );
                 match &mut self.vertical_tex {
-                    Some(t) if t.size() == [p.width as usize, p.height as usize] => t.set(img, TextureOptions::LINEAR),
-                    _ => self.vertical_tex = Some(ctx.load_texture("vertical", img, TextureOptions::LINEAR)),
+                    Some(t) if t.size() == [p.width as usize, p.height as usize] => {
+                        t.set(img, TextureOptions::LINEAR)
+                    }
+                    _ => {
+                        self.vertical_tex =
+                            Some(ctx.load_texture("vertical", img, TextureOptions::LINEAR))
+                    }
                 }
             }
         }
-        self.engine.set_studio_scene(self.studio_mode.then(|| self.edit_index()));
+        self.engine
+            .set_studio_scene(self.studio_mode.then(|| self.edit_index()));
         self.engine.set_multiview(self.multiview_open);
         self.tick_source_view(ctx);
-        let thumbs = if self.multiview_open { self.engine.multiview_thumbs() } else { Vec::new() };
+        let thumbs = if self.multiview_open {
+            self.engine.multiview_thumbs()
+        } else {
+            Vec::new()
+        };
         self.multiview_tex.resize_with(thumbs.len(), || None);
         for (slot, thumb) in self.multiview_tex.iter_mut().zip(&thumbs) {
             let Some(p) = thumb else { continue };
             if slot.as_ref().is_some_and(|(serial, _)| *serial == p.serial) {
                 continue;
             }
-            let img = ColorImage::from_rgba_premultiplied([p.width as usize, p.height as usize], &p.rgba);
+            let img =
+                ColorImage::from_rgba_premultiplied([p.width as usize, p.height as usize], &p.rgba);
             match slot {
                 Some((s, t)) if t.size() == [p.width as usize, p.height as usize] => {
                     t.set(img, TextureOptions::LINEAR);
                     *s = p.serial;
                 }
-                _ => *slot = Some((p.serial, ctx.load_texture("multiview", img, TextureOptions::LINEAR))),
+                _ => {
+                    *slot = Some((
+                        p.serial,
+                        ctx.load_texture("multiview", img, TextureOptions::LINEAR),
+                    ))
+                }
             }
         }
         if let Some(p) = self.engine.studio_preview().filter(|_| self.studio_mode) {
             if p.serial != self.studio_serial {
                 self.studio_serial = p.serial;
-                let img = ColorImage::from_rgba_premultiplied([p.width as usize, p.height as usize], &p.rgba);
+                let img = ColorImage::from_rgba_premultiplied(
+                    [p.width as usize, p.height as usize],
+                    &p.rgba,
+                );
                 match &mut self.studio_tex {
-                    Some(t) if t.size() == [p.width as usize, p.height as usize] => t.set(img, TextureOptions::LINEAR),
-                    _ => self.studio_tex = Some(ctx.load_texture("studio", img, TextureOptions::LINEAR)),
+                    Some(t) if t.size() == [p.width as usize, p.height as usize] => {
+                        t.set(img, TextureOptions::LINEAR)
+                    }
+                    _ => {
+                        self.studio_tex =
+                            Some(ctx.load_texture("studio", img, TextureOptions::LINEAR))
+                    }
                 }
             }
         }
-        self.toasts.retain(|t| t.at.elapsed() < Duration::from_secs(if t.error || t.action.is_some() { 10 } else { 5 }));
+        self.toasts.retain(|t| {
+            t.at.elapsed() < Duration::from_secs(if t.error || t.action.is_some() { 10 } else { 5 })
+        });
         // New previews, hotkeys, remote commands and input all wake the UI
         // themselves, and docks that animate schedule their own repaints;
         // this slow tick only keeps clocks and status text current.
@@ -711,14 +856,26 @@ impl FerrousApp {
         if self.window_checked {
             return;
         }
-        let (inner, monitor, minimized) = ctx.input(|i| (i.viewport().inner_rect, i.viewport().monitor_size, i.viewport().minimized));
+        let (inner, monitor, minimized) = ctx.input(|i| {
+            (
+                i.viewport().inner_rect,
+                i.viewport().monitor_size,
+                i.viewport().minimized,
+            )
+        });
         let Some(r) = inner else { return };
         self.window_checked = true;
         if minimized == Some(true) || (r.width() >= 960.0 && r.height() >= 600.0) {
             return;
         }
         let size = egui::vec2(1440.0, 860.0);
-        log::info!("window restored at {:.0}x{:.0}; resetting it to {:.0}x{:.0}", r.width(), r.height(), size.x, size.y);
+        log::info!(
+            "window restored at {:.0}x{:.0}; resetting it to {:.0}x{:.0}",
+            r.width(),
+            r.height(),
+            size.x,
+            size.y
+        );
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
         if let Some(m) = monitor {
             let pos = ((m - size) / 2.0).max(egui::Vec2::ZERO);
@@ -758,6 +915,11 @@ impl FerrousApp {
                     ui.close();
                 }
                 ui.separator();
+                if ui.button("Settings…   Ctrl+,").clicked() {
+                    self.settings_win.open_with(&self.settings, &self.scenes);
+                    ui.close();
+                }
+                ui.separator();
                 if ui.button("Open recordings folder").clicked() {
                     open_folder(&self.engine.settings().record.folder);
                     ui.close();
@@ -773,14 +935,32 @@ impl FerrousApp {
             });
             let simple = self.settings.ui.simple_mode;
             if !simple {
-                ui.menu_button("Profile", |ui| self.library_menu(ui, ferrous_core::library::Kind::Profile));
-                ui.menu_button("Scene Collection", |ui| self.library_menu(ui, ferrous_core::library::Kind::Collection));
+                ui.menu_button("Project", |ui| {
+                    ui.menu_button("Profile", |ui| self.library_menu(ui, ferrous_core::library::Kind::Profile));
+                    ui.menu_button("Scene collection", |ui| self.library_menu(ui, ferrous_core::library::Kind::Collection));
+                });
             }
             if !simple {
             ui.menu_button("View", |ui| {
                 ui.label(RichText::new("Docks").strong());
                 if crate::docks::view_menu(ui, &mut self.layout, &mut self.settings.ui, &mut self.layout_name) {
                     self.dock_editor = Some(self.settings.ui.custom_docks.clone());
+                }
+                ui.separator();
+                if ui
+                    .button("Focus mode: preview + controls")
+                    .on_hover_text("Closes every other dock so the picture and the record/stream buttons have the window. Reopen panels from this menu when you need them.")
+                    .clicked()
+                {
+                    self.layout.open(crate::layout::Dock::Preview);
+                    self.layout.open(crate::layout::Dock::Controls);
+                    for d in crate::layout::ALL {
+                        if d != crate::layout::Dock::Preview && d != crate::layout::Dock::Controls {
+                            self.layout.close(d);
+                        }
+                    }
+                    self.toast("Focus mode: reopen panels from View → Docks.", false);
+                    ui.close();
                 }
                 ui.separator();
                 ui.label(RichText::new("Monitoring windows").strong());
@@ -827,63 +1007,12 @@ impl FerrousApp {
                     ui.close();
                 }
             });
-            ui.menu_button("Edit", |ui| {
-                ui.add_enabled_ui(self.selected.is_some(), |ui| {
-                    ui.menu_button("Transform", |ui| {
-                        let mut act: Option<fn(&mut Transform)> = None;
-                        if ui.button("Rotate 90° clockwise").clicked() {
-                            act = Some(|t| t.rotation = (t.rotation + 90.0).rem_euclid(360.0));
-                        }
-                        if ui.button("Rotate 90° counter-clockwise").clicked() {
-                            act = Some(|t| t.rotation = (t.rotation - 90.0).rem_euclid(360.0));
-                        }
-                        if ui.button("Rotate 180°").clicked() {
-                            act = Some(|t| t.rotation = (t.rotation + 180.0).rem_euclid(360.0));
-                        }
-                        if widgets::tip(ui.button("Reset rotation"), "Reset rotation").clicked() {
-                            act = Some(|t| t.rotation = 0.0);
-                        }
-                        ui.separator();
-                        let fit = widgets::tip(ui.button("Fit to screen"), "Fit to screen").clicked();
-                        let center = widgets::tip(ui.button("Center on screen"), "Center on screen").clicked();
-                        let center_h = ui.button("Center horizontally").clicked();
-                        let center_v = ui.button("Center vertically").clicked();
-                        if let Some(id) = self.selected {
-                            let size = self.engine.source_info(id).map(|i| i.0).filter(|s| s.0 > 0);
-                            let (cw, ch) = self.canvas_size();
-                            if let Some(it) = self.item_mut(id).filter(|it| !it.locked) {
-                                let t = &mut it.transform;
-                                if let Some(f) = act {
-                                    f(t);
-                                }
-                                if let Some((w, h)) = size {
-                                    if fit {
-                                        *t = fit_rotated(t, w, h, cw, ch);
-                                    }
-                                    if center || center_h || center_v {
-                                        let (ow, oh) = t.output_size(w, h);
-                                        if center || center_h {
-                                            t.x = ((cw - ow) / 2.0).round();
-                                        }
-                                        if center || center_v {
-                                            t.y = ((ch - oh) / 2.0).round();
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if act.is_some() || fit || center || center_h || center_v {
-                            ui.close();
-                        }
-                    });
-                });
-                ui.separator();
-                if ui.button("Settings…").clicked() {
-                    self.settings_win.open_with(&self.settings, &self.scenes);
+            ui.menu_button("Help", |ui| {
+                if ui.button("User guide").clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab("https://github.com/KelboLive/FerrousStudio/blob/main/docs/GUIDE.md"));
                     ui.close();
                 }
-            });
-            ui.menu_button("Help", |ui| {
+                ui.separator();
                 if ui.button("Search everything…   Ctrl+K").clicked() {
                     self.palette.toggle();
                     ui.close();
@@ -954,20 +1083,34 @@ impl FerrousApp {
                 ui.separator();
                 ui.label(small(format!("lagged {}", st.lagged_frames)));
             } else if st.lagged_frames > 0 {
-                ui.label(RichText::new(format!("{} late frames", st.lagged_frames)).small().color(theme::warn()));
+                ui.label(
+                    RichText::new(format!("{} late frames", st.lagged_frames))
+                        .small()
+                        .color(theme::warn()),
+                );
             }
             for (name, o) in [("stream", &st.streaming), ("rec", &st.recording)] {
                 if o.active {
                     ui.separator();
                     let total = (o.frames_written + o.frames_skipped).max(1);
                     let pct = o.frames_skipped as f32 * 100.0 / total as f32;
-                    let speed_color = if o.speed > 0.0 && o.speed < 0.97 { theme::warn() } else { theme::muted() };
+                    let speed_color = if o.speed > 0.0 && o.speed < 0.97 {
+                        theme::warn()
+                    } else {
+                        theme::muted()
+                    };
                     ui.label(small(format!(
                         "{name}: {:.0} kb/s · skipped {} ({pct:.1}%)",
                         o.bitrate_kbps, o.frames_skipped
                     )));
-                    ui.label(RichText::new(format!("{:.2}x", o.speed)).small().color(speed_color))
-                        .on_hover_text("Encoder speed vs real time. Below 1.0x means the encoder is overloaded.");
+                    ui.label(
+                        RichText::new(format!("{:.2}x", o.speed))
+                            .small()
+                            .color(speed_color),
+                    )
+                    .on_hover_text(
+                        "Encoder speed vs real time. Below 1.0x means the encoder is overloaded.",
+                    );
                 }
             }
         });
@@ -1140,151 +1283,269 @@ impl FerrousApp {
             widgets::dock_title(ui, "Sources");
             ui.set_min_height(ui.available_height());
             let list_h = (ui.available_height() - widgets::TOOLBAR_HEIGHT).max(30.0);
-            egui::ScrollArea::vertical().id_salt("sources_list").max_height(list_h).min_scrolled_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
-                let ids: Vec<u64> = self.edit_scene().items.iter().rev().map(|i| i.id).collect();
-                if ids.is_empty() {
-                    self.empty_sources(ui);
-                }
-                for id in ids {
-                    let errored = self.engine.source_info(id).and_then(|(_, e)| e).is_some();
-                    let selected = self.selected == Some(id);
-                    let mut rename_done = None;
-                    let mut toggle_vertical = None;
-                    let mut open_props = false;
-                    let mut menu_action = None;
-                    let vertical_on = self.vertical_size().is_some();
-                    let (clip_item, clip_filters) = (self.clip_item.is_some(), self.clip_filters.is_some());
-                    let has_size = self.engine.source_info(id).is_some_and(|((w, h), _)| w > 0 && h > 0);
-                    let vertical_vis: Vec<(u64, bool)> = self.edit_scene().vertical.iter().map(|p| (p.item_id, p.visible)).collect();
-                    let cur = self.edit_index();
-                    let rename = &mut self.rename;
-                    let selected_slot = &mut self.selected;
-                    let Some(item) = self.scenes.scenes[cur].items.iter_mut().find(|i| i.id == id) else { continue };
-                    // OBS-style row: name on the left, fixed-size eye and lock
-                    // toggles on the right (so they line up in every row whatever
-                    // their state), right-click for the source menu.
-                    let row = ui.allocate_space(Vec2::new(ui.available_width(), 26.0)).1;
-                    let resp = ui.interact(row, egui::Id::new(("source_row", id)), Sense::click());
-                    let tint = item.color.map(|c| Color32::from_rgb(c[0], c[1], c[2]));
-                    let fill = if selected {
-                        Some(theme::accent().linear_multiply(0.35))
-                    } else if resp.hovered() {
-                        Some(theme::surface())
-                    } else {
-                        tint.map(|c| c.linear_multiply(0.22))
-                    };
-                    if let Some(f) = fill {
-                        ui.painter().rect_filled(row, 4.0, f);
+            egui::ScrollArea::vertical()
+                .id_salt("sources_list")
+                .max_height(list_h)
+                .min_scrolled_height(list_h)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let ids: Vec<u64> =
+                        self.edit_scene().items.iter().rev().map(|i| i.id).collect();
+                    if ids.is_empty() {
+                        self.empty_sources(ui);
                     }
-                    if resp.clicked() || resp.secondary_clicked() {
-                        *selected_slot = Some(id);
-                    }
-                    if resp.double_clicked() {
-                        open_props = true;
-                    }
-                    ui.scope_builder(egui::UiBuilder::new().max_rect(row.shrink2(Vec2::new(6.0, 0.0))).layout(Layout::right_to_left(Align::Center)), |ui| {
-                        let icon = |ui: &mut egui::Ui, glyph: &str, on: bool, tip: &str| -> bool {
-                            let text = RichText::new(glyph).color(if on { theme::text() } else { theme::muted().linear_multiply(0.6) });
-                            ui.add_sized([24.0, 22.0], egui::Button::new(text).frame(false)).on_hover_text(tip).clicked()
+                    for (row_idx, id) in ids.iter().copied().enumerate() {
+                        let errored = self.engine.source_info(id).and_then(|(_, e)| e).is_some();
+                        let selected = self.selected == Some(id);
+                        let mut rename_done = None;
+                        let mut toggle_vertical = None;
+                        let mut open_props = false;
+                        let mut menu_action = None;
+                        let vertical_on = self.vertical_size().is_some();
+                        let (clip_item, clip_filters) =
+                            (self.clip_item.is_some(), self.clip_filters.is_some());
+                        let has_size = self
+                            .engine
+                            .source_info(id)
+                            .is_some_and(|((w, h), _)| w > 0 && h > 0);
+                        let vertical_vis: Vec<(u64, bool)> = self
+                            .edit_scene()
+                            .vertical
+                            .iter()
+                            .map(|p| (p.item_id, p.visible))
+                            .collect();
+                        let cur = self.edit_index();
+                        let rename = &mut self.rename;
+                        let selected_slot = &mut self.selected;
+                        let Some(item) = self.scenes.scenes[cur]
+                            .items
+                            .iter_mut()
+                            .find(|i| i.id == id)
+                        else {
+                            continue;
                         };
-                        if icon(ui, if item.locked { "🔒" } else { "🔓" }, item.locked, "Lock position") {
-                            item.locked = !item.locked;
+                        // OBS-style row: name on the left, fixed-size eye and lock
+                        // toggles on the right (so they line up in every row whatever
+                        // their state), right-click for the source menu.
+                        let row = ui.allocate_space(Vec2::new(ui.available_width(), 26.0)).1;
+                        let resp =
+                            ui.interact(row, egui::Id::new(("source_row", id)), Sense::click());
+                        let (row_name, row_visible) = (item.name.clone(), item.visible);
+                        resp.widget_info(|| {
+                            let mut info = egui::WidgetInfo::selected(
+                                egui::Role::Button,
+                                true,
+                                selected,
+                                &row_name,
+                            );
+                            if !row_visible {
+                                info.label = Some(format!("{row_name} (hidden)"));
+                            }
+                            info
+                        });
+                        let tint = item.color.map(|c| Color32::from_rgb(c[0], c[1], c[2]));
+                        let fill = if selected {
+                            Some(theme::accent().linear_multiply(0.35))
+                        } else if resp.hovered() {
+                            Some(theme::surface())
+                        } else {
+                            tint.map(|c| c.linear_multiply(0.22))
+                        };
+                        if let Some(f) = fill {
+                            ui.painter().rect_filled(row, 4.0, f);
                         }
-                        if icon(ui, "👁", item.visible, "Show / hide") {
-                            item.visible = !item.visible;
+                        if resp.has_focus() {
+                            ui.painter().rect_stroke(
+                                row,
+                                4.0,
+                                widgets::focus_stroke(),
+                                StrokeKind::Inside,
+                            );
                         }
-                        if vertical_on {
-                            let vis = vertical_vis.iter().find(|(i, _)| *i == id).map(|(_, v)| *v).unwrap_or(item.visible);
-                            if icon(ui, "📱", vis, "Show / hide on the vertical canvas") {
-                                toggle_vertical = Some(id);
+                        if resp.clicked() || resp.secondary_clicked() {
+                            *selected_slot = Some(id);
+                        }
+                        if resp.double_clicked() {
+                            open_props = true;
+                        }
+                        // The rows are painted by hand, so keyboard activation is handled here: Enter
+                        // selects and opens Properties, Space toggles visibility, and the arrows move
+                        // between sources.
+                        if resp.has_focus() {
+                            if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                *selected_slot = Some(id);
+                                open_props = true;
+                            }
+                            if ui.input(|i| i.key_pressed(egui::Key::Space)) {
+                                *selected_slot = Some(id);
+                                item.visible = !item.visible;
+                            }
+                            let target = if ui.input_mut(|i| {
+                                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)
+                            }) {
+                                row_idx.checked_sub(1)
+                            } else if ui.input_mut(|i| {
+                                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)
+                            }) {
+                                (row_idx + 1 < ids.len()).then_some(row_idx + 1)
+                            } else {
+                                None
+                            };
+                            if let Some(t) = target {
+                                *selected_slot = Some(ids[t]);
+                                ui.memory_mut(|m| {
+                                    m.request_focus(egui::Id::new(("source_row", ids[t])))
+                                });
                             }
                         }
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            if let Some(Rename::Item(rid, buf)) = rename {
-                                if *rid == id {
-                                    let r = ui.add(egui::TextEdit::singleline(buf).desired_width(ui.available_width()));
-                                    if !r.has_focus() && !r.lost_focus() {
-                                        r.request_focus();
+                        ui.scope_builder(
+                            egui::UiBuilder::new()
+                                .max_rect(row.shrink2(Vec2::new(6.0, 0.0)))
+                                .layout(Layout::right_to_left(Align::Center)),
+                            |ui| {
+                                let icon = |ui: &mut egui::Ui,
+                                            glyph: &str,
+                                            on: bool,
+                                            tip: &str|
+                                 -> bool {
+                                    let text = RichText::new(glyph).color(if on {
+                                        theme::text()
+                                    } else {
+                                        theme::muted().linear_multiply(0.6)
+                                    });
+                                    ui.add_sized([24.0, 22.0], egui::Button::new(text).frame(false))
+                                        .on_hover_text(tip)
+                                        .clicked()
+                                };
+                                // Only the eye is always shown: it is the source's state. The lock and the
+                                // vertical toggle appear on the selected or hovered row, or when they are
+                                // switched off, so a list of sources stays readable. The right-click menu
+                                // also has Show/Hide and Lock.
+                                let row_active = selected || resp.hovered();
+                                if (row_active || item.locked)
+                                    && icon(
+                                        ui,
+                                        if item.locked { "🔒" } else { "🔓" },
+                                        item.locked,
+                                        "Lock position",
+                                    )
+                                {
+                                    item.locked = !item.locked;
+                                }
+                                if icon(ui, "👁", item.visible, "Show / hide") {
+                                    item.visible = !item.visible;
+                                }
+                                if vertical_on {
+                                    let vis = vertical_vis
+                                        .iter()
+                                        .find(|(i, _)| *i == id)
+                                        .map(|(_, v)| *v)
+                                        .unwrap_or(item.visible);
+                                    if (row_active || !vis)
+                                        && icon(ui, "📱", vis, "Show / hide on the vertical canvas")
+                                    {
+                                        toggle_vertical = Some(id);
                                     }
-                                    if r.lost_focus() {
-                                        let cancelled = ui.input(|i| i.key_pressed(egui::Key::Escape));
-                                        rename_done = Some(if cancelled { String::new() } else { buf.trim().to_string() });
+                                }
+                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                    if let Some(Rename::Item(rid, buf)) = rename {
+                                        if *rid == id {
+                                            let r = ui.add(
+                                                egui::TextEdit::singleline(buf)
+                                                    .desired_width(ui.available_width()),
+                                            );
+                                            if !r.has_focus() && !r.lost_focus() {
+                                                r.request_focus();
+                                            }
+                                            if r.lost_focus() {
+                                                let cancelled =
+                                                    ui.input(|i| i.key_pressed(egui::Key::Escape));
+                                                rename_done = Some(if cancelled {
+                                                    String::new()
+                                                } else {
+                                                    buf.trim().to_string()
+                                                });
+                                            }
+                                            return;
+                                        }
                                     }
-                                    return;
+                                    let mut text = RichText::new(&item.name);
+                                    if !item.visible {
+                                        text = text.color(theme::muted());
+                                    }
+                                    if errored {
+                                        text = text.color(theme::warn());
+                                    }
+                                    ui.add(egui::Label::new(text).truncate().selectable(false));
+                                });
+                            },
+                        );
+                        let state = MenuState {
+                            visible: item.visible,
+                            locked: item.locked,
+                            keep_running: item.keep_running,
+                            color: item.color,
+                            filter: item.transform.scale_filter,
+                            blend: item.transform.blend,
+                            show: item.show_transition,
+                            hide: item.hide_transition,
+                            can_paste: clip_item,
+                            can_paste_filters: clip_filters,
+                            has_size,
+                        };
+                        resp.context_menu(|ui| menu_action = source_menu(ui, state));
+                        if let Some(id) = toggle_vertical {
+                            if let Some((w, h)) = self.vertical_size() {
+                                let (mw, mh) = self.canvas_size();
+                                if let Some(p) = self.edit_scene_mut().vertical_placement_mut(
+                                    id,
+                                    (w as u32, h as u32),
+                                    (mw as u32, mh as u32),
+                                ) {
+                                    p.visible = !p.visible;
                                 }
                             }
-                            let mut text = RichText::new(&item.name);
-                            if !item.visible {
-                                text = text.color(theme::muted());
+                        }
+                        if let Some(name) = rename_done {
+                            if !name.is_empty() {
+                                if let Some(item) = self.item_mut(id) {
+                                    item.name = name;
+                                }
                             }
-                            if errored {
-                                text = text.color(theme::warn());
-                            }
-                            ui.add(egui::Label::new(text).truncate().selectable(false));
+                            self.rename = None;
+                        }
+                        if open_props {
+                            menu_action = Some(SourceAction::Properties);
+                        }
+                        if let Some(a) = menu_action {
+                            self.source_action(id, a, false);
+                        }
+                    }
+                    // OBS's keys: F2 renames, Del removes, Ctrl+C / Ctrl+V copy and paste (as a reference).
+                    if self.rename.is_none() && !ui.ctx().egui_wants_keyboard_input() {
+                        let (f2, del, copy, paste) = ui.input(|i| {
+                            (
+                                i.key_pressed(egui::Key::F2),
+                                i.key_pressed(egui::Key::Delete),
+                                i.events.iter().any(|e| matches!(e, egui::Event::Copy)),
+                                i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))),
+                            )
                         });
-                    });
-                    let state = MenuState {
-                        visible: item.visible,
-                        locked: item.locked,
-                        keep_running: item.keep_running,
-                        color: item.color,
-                        filter: item.transform.scale_filter,
-                        blend: item.transform.blend,
-                        show: item.show_transition,
-                        hide: item.hide_transition,
-                        can_paste: clip_item,
-                        can_paste_filters: clip_filters,
-                        has_size,
-                    };
-                    resp.context_menu(|ui| menu_action = source_menu(ui, state));
-                    if let Some(id) = toggle_vertical {
-                        if let Some((w, h)) = self.vertical_size() {
-                            let (mw, mh) = self.canvas_size();
-                            if let Some(p) = self.edit_scene_mut().vertical_placement_mut(id, (w as u32, h as u32), (mw as u32, mh as u32)) {
-                                p.visible = !p.visible;
+                        if let Some(id) = self.selected {
+                            if f2 {
+                                self.source_action(id, SourceAction::Rename, false);
+                            } else if del {
+                                self.source_action(id, SourceAction::Remove, false);
+                            } else if copy {
+                                self.source_action(id, SourceAction::Copy, false);
                             }
                         }
-                    }
-                    if let Some(name) = rename_done {
-                        if !name.is_empty() {
-                            if let Some(item) = self.item_mut(id) {
-                                item.name = name;
-                            }
-                        }
-                        self.rename = None;
-                    }
-                    if open_props {
-                        menu_action = Some(SourceAction::Properties);
-                    }
-                    if let Some(a) = menu_action {
-                        self.source_action(id, a, false);
-                    }
-                }
-                // OBS's keys: F2 renames, Del removes, Ctrl+C / Ctrl+V copy and paste (as a reference).
-                if self.rename.is_none() && !ui.ctx().egui_wants_keyboard_input() {
-                    let (f2, del, copy, paste) = ui.input(|i| {
-                        (
-                            i.key_pressed(egui::Key::F2),
-                            i.key_pressed(egui::Key::Delete),
-                            i.events.iter().any(|e| matches!(e, egui::Event::Copy)),
-                            i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))),
-                        )
-                    });
-                    if let Some(id) = self.selected {
-                        if f2 {
-                            self.source_action(id, SourceAction::Rename, false);
-                        } else if del {
-                            self.source_action(id, SourceAction::Remove, false);
-                        } else if copy {
-                            self.source_action(id, SourceAction::Copy, false);
+                        if paste && self.clip_item.is_some() {
+                            let id = self.selected.unwrap_or(0);
+                            self.source_action(id, SourceAction::PasteReference, false);
                         }
                     }
-                    if paste && self.clip_item.is_some() {
-                        let id = self.selected.unwrap_or(0);
-                        self.source_action(id, SourceAction::PasteReference, false);
-                    }
-                }
-            });
+                });
             let sel = self.selected;
             let (can_undo, can_redo) = (self.history.can_undo(), self.history.can_redo());
             widgets::toolbar(ui, 6, |ui, tb| {
@@ -1305,7 +1566,10 @@ impl FerrousApp {
                 if tb.button(ui, "↶", "Undo (Ctrl+Z)", can_undo).clicked() {
                     self.undo_edit();
                 }
-                if tb.button(ui, "↷", "Redo (Ctrl+Shift+Z)", can_redo).clicked() {
+                if tb
+                    .button(ui, "↷", "Redo (Ctrl+Shift+Z)", can_redo)
+                    .clicked()
+                {
                     self.redo_edit();
                 }
             });
@@ -1318,55 +1582,169 @@ impl FerrousApp {
         use crate::add_source::Kind;
         let (cw, ch) = self.canvas_size();
         Some(match kind {
-            Kind::Display => ("Display Capture".into(), SourceConfig::DisplayCapture { monitor_index: 0, capture_cursor: true, max_fps: 0 }),
-            Kind::Game => ("Game Capture".into(), SourceConfig::GameCapture { program: String::new(), capture_cursor: true, capture_audio: false, max_fps: 0 }),
+            Kind::Display => (
+                "Display Capture".into(),
+                SourceConfig::DisplayCapture {
+                    monitor_index: 0,
+                    capture_cursor: true,
+                    max_fps: 0,
+                },
+            ),
+            Kind::Game => (
+                "Game Capture".into(),
+                SourceConfig::GameCapture {
+                    program: String::new(),
+                    capture_cursor: true,
+                    capture_audio: false,
+                    max_fps: 0,
+                },
+            ),
             Kind::Window => {
                 self.windows = ferrous_capture::list_windows();
-                let title = self.windows.first().map(|w| w.title.clone()).unwrap_or_default();
-                ("Window Capture".into(), SourceConfig::WindowCapture { title_contains: title, capture_cursor: true, max_fps: 0 })
+                let title = self
+                    .windows
+                    .first()
+                    .map(|w| w.title.clone())
+                    .unwrap_or_default();
+                (
+                    "Window Capture".into(),
+                    SourceConfig::WindowCapture {
+                        title_contains: title,
+                        capture_cursor: true,
+                        max_fps: 0,
+                    },
+                )
             }
             Kind::Image => {
-                let path = rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "bmp", "gif", "webp"]).pick_file()?;
-                (path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or("Image".into()), SourceConfig::Image { path })
+                let path = rfd::FileDialog::new()
+                    .add_filter("Images", &["png", "jpg", "jpeg", "bmp", "gif", "webp"])
+                    .pick_file()?;
+                (
+                    path.file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or("Image".into()),
+                    SourceConfig::Image { path },
+                )
             }
             Kind::Camera => {
                 self.refresh_devices();
                 let device = self.video_devices.first().cloned().unwrap_or_default();
-                ("Video Capture Device".into(), SourceConfig::VideoDevice { device, resolution: None, fps: None, audio_device: None })
+                (
+                    "Video Capture Device".into(),
+                    SourceConfig::VideoDevice {
+                        device,
+                        resolution: None,
+                        fps: None,
+                        audio_device: None,
+                    },
+                )
             }
             Kind::Media => {
                 let path = rfd::FileDialog::new()
-                    .add_filter("Media", &["mp4", "mkv", "mov", "webm", "avi", "flv", "ts", "mp3", "wav", "ogg", "flac", "gif"])
+                    .add_filter(
+                        "Media",
+                        &[
+                            "mp4", "mkv", "mov", "webm", "avi", "flv", "ts", "mp3", "wav", "ogg",
+                            "flac", "gif",
+                        ],
+                    )
                     .pick_file()?;
-                (path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or("Media".into()), SourceConfig::Media { input: path.display().to_string(), looping: true, hw_decode: true })
+                (
+                    path.file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or("Media".into()),
+                    SourceConfig::Media {
+                        input: path.display().to_string(),
+                        looping: true,
+                        hw_decode: true,
+                    },
+                )
             }
             Kind::AppAudio => {
                 self.audio_apps = ferrous_capture::list_audio_apps();
                 let process = self.audio_apps.first().cloned().unwrap_or_default();
-                ("Application Audio".into(), SourceConfig::ApplicationAudio { process })
+                (
+                    "Application Audio".into(),
+                    SourceConfig::ApplicationAudio { process },
+                )
             }
             Kind::Text => (
                 "Text".into(),
                 SourceConfig::Text {
-                    text: "Hello!".into(), from_file: None, font: String::new(), size: 72.0,
-                    bgra: [255, 255, 255, 255], outline: ([0, 0, 0, 255], 0), background: [0, 0, 0, 0],
-                    align: TextAlign::Left, wrap_width: 0,
+                    text: "Hello!".into(),
+                    from_file: None,
+                    font: String::new(),
+                    size: 72.0,
+                    bgra: [255, 255, 255, 255],
+                    outline: ([0, 0, 0, 255], 0),
+                    background: [0, 0, 0, 0],
+                    align: TextAlign::Left,
+                    wrap_width: 0,
                 },
             ),
-            Kind::Browser => ("Browser".into(), SourceConfig::Browser { url: "https://example.com".into(), width: 800, height: 600, fps: 30, css: String::new() }),
+            Kind::Browser => (
+                "Browser".into(),
+                SourceConfig::Browser {
+                    url: "https://example.com".into(),
+                    width: 800,
+                    height: 600,
+                    fps: 30,
+                    css: String::new(),
+                },
+            ),
             Kind::Scene => {
                 let own = self.edit_scene().name.clone();
-                let other = self.scenes.scenes.iter().map(|s| s.name.clone()).find(|n| *n != own)?;
+                let other = self
+                    .scenes
+                    .scenes
+                    .iter()
+                    .map(|s| s.name.clone())
+                    .find(|n| *n != own)?;
                 (other.clone(), SourceConfig::Scene { name: other })
             }
             Kind::Link => {
-                let first = ferrous_link::discovered().first().map(|a| a.name.clone()).unwrap_or_default();
-                ("Ferrous Link".into(), SourceConfig::LinkReceiver { sender: first, pin: String::new() })
+                let first = ferrous_link::discovered()
+                    .first()
+                    .map(|a| a.name.clone())
+                    .unwrap_or_default();
+                (
+                    "Ferrous Link".into(),
+                    SourceConfig::LinkReceiver {
+                        sender: first,
+                        pin: String::new(),
+                    },
+                )
             }
-            Kind::Color => ("Color".into(), SourceConfig::Color { bgra: [0x3d, 0x7a, 0xff, 255], width: 400, height: 300 }),
-            Kind::Pattern => ("Test Pattern".into(), SourceConfig::TestPattern { width: cw as u32, height: ch as u32 }),
-            Kind::Plugin(id, name) => (name.clone(), SourceConfig::Plugin { plugin: id.clone(), settings: String::new() }),
-            Kind::Obs(id, name) => (name.clone(), SourceConfig::ObsPlugin { type_id: id.clone(), name: name.clone(), settings: String::new() }),
+            Kind::Color => (
+                "Color".into(),
+                SourceConfig::Color {
+                    bgra: [0x3d, 0x7a, 0xff, 255],
+                    width: 400,
+                    height: 300,
+                },
+            ),
+            Kind::Pattern => (
+                "Test Pattern".into(),
+                SourceConfig::TestPattern {
+                    width: cw as u32,
+                    height: ch as u32,
+                },
+            ),
+            Kind::Plugin(id, name) => (
+                name.clone(),
+                SourceConfig::Plugin {
+                    plugin: id.clone(),
+                    settings: String::new(),
+                },
+            ),
+            Kind::Obs(id, name) => (
+                name.clone(),
+                SourceConfig::ObsPlugin {
+                    type_id: id.clone(),
+                    name: name.clone(),
+                    settings: String::new(),
+                },
+            ),
         })
     }
 
@@ -1382,7 +1760,14 @@ impl FerrousApp {
             .scenes
             .iter()
             .flat_map(|s| s.items.iter().map(move |i| (s, i)))
-            .filter_map(|(s, i)| Some(Existing { id: i.id, name: i.name.clone(), scene: s.name.clone(), kind: Kind::of(&i.source)? }))
+            .filter_map(|(s, i)| {
+                Some(Existing {
+                    id: i.id,
+                    name: i.name.clone(),
+                    scene: s.name.clone(),
+                    kind: Kind::of(&i.source)?,
+                })
+            })
             .collect();
         let plugins: Vec<(String, String)> = ferrous_plugins::list()
             .into_iter()
@@ -1392,7 +1777,13 @@ impl FerrousApp {
         let obs = crate::obs_ui::types();
         let other_scenes = self.scenes.scenes.iter().any(|s| s.name != own);
         let recent = self.settings.ui.recent_sources.clone();
-        let cat = Catalog { recent: &recent, existing: &existing, plugins: &plugins, obs: obs.as_deref(), other_scenes };
+        let cat = Catalog {
+            recent: &recent,
+            existing: &existing,
+            plugins: &plugins,
+            obs: obs.as_deref(),
+            other_scenes,
+        };
         let outcome = crate::add_source::show(ctx, &mut self.add_source, &cat);
         let visible = self.add_source.visible;
         let added = match outcome {
@@ -1409,7 +1800,13 @@ impl FerrousApp {
             }
             Outcome::Existing(id) => {
                 // A source already in a scene is shown again as a clone of it.
-                let original = self.scenes.scenes.iter().flat_map(|s| &s.items).find(|i| i.id == id).map(|i| i.name.clone());
+                let original = self
+                    .scenes
+                    .scenes
+                    .iter()
+                    .flat_map(|s| &s.items)
+                    .find(|i| i.id == id)
+                    .map(|i| i.name.clone());
                 original.map(|n| (format!("{n} (clone)"), SourceConfig::Clone { source: id }))
             }
         };
@@ -1433,31 +1830,44 @@ impl FerrousApp {
         let mut close = false;
         ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of("ferrous-projector"),
-            egui::ViewportBuilder::default().with_title("Ferrous Studio Projector").with_inner_size([960.0, 540.0]).with_min_inner_size([320.0, 180.0]),
+            egui::ViewportBuilder::default()
+                .with_title("Ferrous Studio Projector")
+                .with_inner_size([960.0, 540.0])
+                .with_min_inner_size([320.0, 180.0]),
             |root, _| {
                 let ctx = root.ctx().clone();
                 if ctx.input(|i| i.viewport().close_requested()) {
                     close = true;
                 }
                 let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-                egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::BLACK)).show_inside(root, |ui| {
-                    let (cw, ch) = self.canvas_size();
-                    let avail = ui.max_rect();
-                    let scale = (avail.width() / cw).min(avail.height() / ch).max(0.01);
-                    let rect = Rect::from_center_size(avail.center(), Vec2::new(cw * scale, ch * scale));
-                    // Ask the engine for a picture as big as this window shows it.
-                    self.note_preview_drawn(ui, rect, false);
-                    if let Some(id) = self.program_texture() {
-                        ui.painter().image(id, rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
-                    }
-                    let r = ui.interact(avail, egui::Id::new("projector_area"), Sense::click());
-                    if r.double_clicked() {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!full));
-                    }
-                    if full {
-                        ctx.set_cursor_icon(egui::CursorIcon::None);
-                    }
-                });
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE.fill(Color32::BLACK))
+                    .show_inside(root, |ui| {
+                        let (cw, ch) = self.canvas_size();
+                        let avail = ui.max_rect();
+                        let scale = (avail.width() / cw).min(avail.height() / ch).max(0.01);
+                        let rect = Rect::from_center_size(
+                            avail.center(),
+                            Vec2::new(cw * scale, ch * scale),
+                        );
+                        // Ask the engine for a picture as big as this window shows it.
+                        self.note_preview_drawn(ui, rect, false);
+                        if let Some(id) = self.program_texture() {
+                            ui.painter().image(
+                                id,
+                                rect,
+                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
+                        }
+                        let r = ui.interact(avail, egui::Id::new("projector_area"), Sense::click());
+                        if r.double_clicked() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!full));
+                        }
+                        if full {
+                            ctx.set_cursor_icon(egui::CursorIcon::None);
+                        }
+                    });
                 if full && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
                 }
@@ -1470,7 +1880,9 @@ impl FerrousApp {
 
     /// "Resize output (source size)": changes the canvas, which restarts the picture pipeline, so ask first.
     fn resize_confirm_window(&mut self, ctx: &egui::Context) {
-        let Some((w, h)) = self.confirm_resize else { return };
+        let Some((w, h)) = self.confirm_resize else {
+            return;
+        };
         let mut done = false;
         egui::Window::new("Resize output").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
             ui.label(format!("Set the canvas (base resolution) to {w} × {h}?"));
@@ -1509,7 +1921,10 @@ impl FerrousApp {
             hide: it.hide_transition,
             can_paste: self.clip_item.is_some(),
             can_paste_filters: self.clip_filters.is_some(),
-            has_size: self.engine.source_info(it.id).is_some_and(|((w, h), _)| w > 0 && h > 0),
+            has_size: self
+                .engine
+                .source_info(it.id)
+                .is_some_and(|((w, h), _)| w > 0 && h > 0),
         }
     }
 
@@ -1518,10 +1933,15 @@ impl FerrousApp {
         if let Some((_, at)) = self.pending_shot {
             if at.elapsed() > Duration::from_secs(4) {
                 self.pending_shot = None;
-                self.toast("That source has no picture to save right now.".to_string(), true);
+                self.toast(
+                    "That source has no picture to save right now.".to_string(),
+                    true,
+                );
             }
         }
-        let watch = self.source_projector.or(self.pending_shot.map(|(id, _)| id));
+        let watch = self
+            .source_projector
+            .or(self.pending_shot.map(|(id, _)| id));
         self.engine.watch_source(watch);
         let Some(p) = watch.and_then(|_| self.engine.source_view()) else {
             if watch.is_none() {
@@ -1534,32 +1954,62 @@ impl FerrousApp {
                 self.pending_shot = None;
                 let dir = ferrous_core::paths::config_dir().join("screenshots");
                 let _ = std::fs::create_dir_all(&dir);
-                let name = self.item_mut(id).map(|i| i.name.clone()).unwrap_or_else(|| "Source".into());
-                let safe: String = name.chars().map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' { c } else { '_' }).collect();
-                let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                let name = self
+                    .item_mut(id)
+                    .map(|i| i.name.clone())
+                    .unwrap_or_else(|| "Source".into());
+                let safe: String = name
+                    .chars()
+                    .map(|c| {
+                        if c.is_alphanumeric() || c == ' ' || c == '-' {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
                 let path = dir.join(format!("{safe} {stamp}.png"));
-                let msg = match image::RgbaImage::from_raw(p.width, p.height, p.rgba.clone()).map(|i| i.save(&path)) {
-                    Some(Ok(())) => (format!("Source screenshot saved to {}", path.display()), false),
+                let msg = match image::RgbaImage::from_raw(p.width, p.height, p.rgba.clone())
+                    .map(|i| i.save(&path))
+                {
+                    Some(Ok(())) => (
+                        format!("Source screenshot saved to {}", path.display()),
+                        false,
+                    ),
                     _ => ("Couldn't save the source screenshot.".to_string(), true),
                 };
                 self.toast(msg.0, msg.1);
             }
         }
-        if self.source_projector.is_some() && self.source_tex.as_ref().is_none_or(|(s, _)| *s != p.serial) {
-            let img = ColorImage::from_rgba_premultiplied([p.width as usize, p.height as usize], &p.rgba);
+        if self.source_projector.is_some()
+            && self.source_tex.as_ref().is_none_or(|(s, _)| *s != p.serial)
+        {
+            let img =
+                ColorImage::from_rgba_premultiplied([p.width as usize, p.height as usize], &p.rgba);
             match &mut self.source_tex {
                 Some((s, t)) if t.size() == [p.width as usize, p.height as usize] => {
                     t.set(img, TextureOptions::LINEAR);
                     *s = p.serial;
                 }
-                _ => self.source_tex = Some((p.serial, ctx.load_texture("source-projector", img, TextureOptions::LINEAR))),
+                _ => {
+                    self.source_tex = Some((
+                        p.serial,
+                        ctx.load_texture("source-projector", img, TextureOptions::LINEAR),
+                    ))
+                }
             }
         }
     }
 
     /// A window showing one source on its own. Double-click for full screen.
     fn source_projector_window(&mut self, ctx: &egui::Context) {
-        let Some(id) = self.source_projector else { return };
+        let Some(id) = self.source_projector else {
+            return;
+        };
         let Some(name) = self.item_mut(id).map(|i| i.name.clone()) else {
             self.source_projector = None;
             return;
@@ -1567,31 +2017,54 @@ impl FerrousApp {
         let mut close = false;
         ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of("ferrous-source-projector"),
-            egui::ViewportBuilder::default().with_title(format!("Ferrous Studio: {name}")).with_inner_size([800.0, 450.0]).with_min_inner_size([240.0, 135.0]),
+            egui::ViewportBuilder::default()
+                .with_title(format!("Ferrous Studio: {name}"))
+                .with_inner_size([800.0, 450.0])
+                .with_min_inner_size([240.0, 135.0]),
             |root, _| {
                 let ctx = root.ctx().clone();
                 if ctx.input(|i| i.viewport().close_requested()) {
                     close = true;
                 }
                 let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-                egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::BLACK)).show_inside(root, |ui| {
-                    let avail = ui.max_rect();
-                    if let Some((_, tex)) = &self.source_tex {
-                        let [w, h] = tex.size();
-                        let scale = (avail.width() / w as f32).min(avail.height() / h as f32).max(0.01);
-                        let rect = Rect::from_center_size(avail.center(), Vec2::new(w as f32 * scale, h as f32 * scale));
-                        ui.painter().image(tex.id(), rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
-                    } else {
-                        ui.centered_and_justified(|ui| ui.label(RichText::new("Waiting for the source…").color(Color32::GRAY)));
-                    }
-                    let r = ui.interact(avail, egui::Id::new("source_projector_area"), Sense::click());
-                    if r.double_clicked() {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!full));
-                    }
-                    if full {
-                        ctx.set_cursor_icon(egui::CursorIcon::None);
-                    }
-                });
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE.fill(Color32::BLACK))
+                    .show_inside(root, |ui| {
+                        let avail = ui.max_rect();
+                        if let Some((_, tex)) = &self.source_tex {
+                            let [w, h] = tex.size();
+                            let scale = (avail.width() / w as f32)
+                                .min(avail.height() / h as f32)
+                                .max(0.01);
+                            let rect = Rect::from_center_size(
+                                avail.center(),
+                                Vec2::new(w as f32 * scale, h as f32 * scale),
+                            );
+                            ui.painter().image(
+                                tex.id(),
+                                rect,
+                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
+                        } else {
+                            ui.centered_and_justified(|ui| {
+                                ui.label(
+                                    RichText::new("Waiting for the source…").color(Color32::GRAY),
+                                )
+                            });
+                        }
+                        let r = ui.interact(
+                            avail,
+                            egui::Id::new("source_projector_area"),
+                            Sense::click(),
+                        );
+                        if r.double_clicked() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!full));
+                        }
+                        if full {
+                            ctx.set_cursor_icon(egui::CursorIcon::None);
+                        }
+                    });
                 if full && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
                 }
@@ -1612,51 +2085,103 @@ impl FerrousApp {
         let mut go = None;
         ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of("ferrous-multiview"),
-            egui::ViewportBuilder::default().with_title("Ferrous Studio Multiview").with_inner_size([1000.0, 640.0]).with_min_inner_size([480.0, 320.0]),
+            egui::ViewportBuilder::default()
+                .with_title("Ferrous Studio Multiview")
+                .with_inner_size([1000.0, 640.0])
+                .with_min_inner_size([480.0, 320.0]),
             |root, _| {
                 if root.ctx().input(|i| i.viewport().close_requested()) {
                     close = true;
                 }
-                egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::from_rgb(8, 8, 10)).inner_margin(8.0)).show_inside(root, |ui| {
-                    let (cw, ch) = self.canvas_size();
-                    let aspect = cw / ch;
-                    let n = self.scenes.scenes.len();
-                    let cols = if n <= 4 { 2 } else if n <= 9 { 3 } else { 4 };
-                    let gap = 8.0;
-                    let cell_w = ((ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32).max(60.0);
-                    let cell = Vec2::new(cell_w, cell_w / aspect);
-                    let live = self.scenes.current;
-                    let preview = self.studio_mode.then_some(self.studio_scene);
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        ui.spacing_mut().item_spacing = Vec2::splat(gap);
-                        egui::Grid::new("multiview_grid").spacing(Vec2::splat(gap)).show(ui, |ui| {
-                            for i in 0..n {
-                                let (rect, resp) = ui.allocate_exact_size(cell, Sense::click());
-                                let p = ui.painter();
-                                p.rect_filled(rect, 2.0, Color32::BLACK);
-                                if let Some(Some((_, tex))) = self.multiview_tex.get(i) {
-                                    p.image(tex.id(), rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
-                                }
-                                let colour = if i == live { Some(theme::live()) } else if preview == Some(i) { Some(theme::ok()) } else { None };
-                                if let Some(c) = colour {
-                                    p.rect_stroke(rect, 2.0, Stroke::new(3.0, c), StrokeKind::Inside);
-                                } else if resp.hovered() {
-                                    p.rect_stroke(rect, 2.0, Stroke::new(2.0, theme::accent()), StrokeKind::Inside);
-                                }
-                                let label = p.layout_no_wrap(format!("{}  {}", i + 1, self.scenes.scenes[i].name), egui::FontId::proportional(13.0), Color32::WHITE);
-                                let tag = Rect::from_min_size(rect.min, label.size() + Vec2::new(12.0, 6.0));
-                                p.rect_filled(tag, 2.0, Color32::from_black_alpha(170));
-                                p.galley(tag.min + Vec2::new(6.0, 3.0), label, Color32::WHITE);
-                                if resp.clicked() {
-                                    go = Some(i);
-                                }
-                                if (i + 1) % cols == 0 {
-                                    ui.end_row();
-                                }
-                            }
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::NONE
+                            .fill(Color32::from_rgb(8, 8, 10))
+                            .inner_margin(8.0),
+                    )
+                    .show_inside(root, |ui| {
+                        let (cw, ch) = self.canvas_size();
+                        let aspect = cw / ch;
+                        let n = self.scenes.scenes.len();
+                        let cols = if n <= 4 {
+                            2
+                        } else if n <= 9 {
+                            3
+                        } else {
+                            4
+                        };
+                        let gap = 8.0;
+                        let cell_w = ((ui.available_width() - gap * (cols as f32 - 1.0))
+                            / cols as f32)
+                            .max(60.0);
+                        let cell = Vec2::new(cell_w, cell_w / aspect);
+                        let live = self.scenes.current;
+                        let preview = self.studio_mode.then_some(self.studio_scene);
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            ui.spacing_mut().item_spacing = Vec2::splat(gap);
+                            egui::Grid::new("multiview_grid")
+                                .spacing(Vec2::splat(gap))
+                                .show(ui, |ui| {
+                                    for i in 0..n {
+                                        let (rect, resp) =
+                                            ui.allocate_exact_size(cell, Sense::click());
+                                        let p = ui.painter();
+                                        p.rect_filled(rect, 2.0, Color32::BLACK);
+                                        if let Some(Some((_, tex))) = self.multiview_tex.get(i) {
+                                            p.image(
+                                                tex.id(),
+                                                rect,
+                                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                                Color32::WHITE,
+                                            );
+                                        }
+                                        let colour = if i == live {
+                                            Some(theme::live())
+                                        } else if preview == Some(i) {
+                                            Some(theme::ok())
+                                        } else {
+                                            None
+                                        };
+                                        if let Some(c) = colour {
+                                            p.rect_stroke(
+                                                rect,
+                                                2.0,
+                                                Stroke::new(3.0, c),
+                                                StrokeKind::Inside,
+                                            );
+                                        } else if resp.hovered() {
+                                            p.rect_stroke(
+                                                rect,
+                                                2.0,
+                                                Stroke::new(2.0, theme::accent()),
+                                                StrokeKind::Inside,
+                                            );
+                                        }
+                                        let label = p.layout_no_wrap(
+                                            format!("{}  {}", i + 1, self.scenes.scenes[i].name),
+                                            egui::FontId::proportional(13.0),
+                                            Color32::WHITE,
+                                        );
+                                        let tag = Rect::from_min_size(
+                                            rect.min,
+                                            label.size() + Vec2::new(12.0, 6.0),
+                                        );
+                                        p.rect_filled(tag, 2.0, Color32::from_black_alpha(170));
+                                        p.galley(
+                                            tag.min + Vec2::new(6.0, 3.0),
+                                            label,
+                                            Color32::WHITE,
+                                        );
+                                        if resp.clicked() {
+                                            go = Some(i);
+                                        }
+                                        if (i + 1) % cols == 0 {
+                                            ui.end_row();
+                                        }
+                                    }
+                                });
                         });
                     });
-                });
             },
         );
         if close {
@@ -1685,7 +2210,13 @@ impl FerrousApp {
     }
 
     fn after_history(&mut self, what: &str) {
-        if self.selected.is_some_and(|id| !self.scenes.scenes.iter().any(|s| s.items.iter().any(|i| i.id == id))) {
+        if self.selected.is_some_and(|id| {
+            !self
+                .scenes
+                .scenes
+                .iter()
+                .any(|s| s.items.iter().any(|i| i.id == id))
+        }) {
             self.selected = None;
         }
         self.toast(what, false);
@@ -1697,8 +2228,14 @@ impl FerrousApp {
         let typing = ctx.egui_wants_keyboard_input();
         if !typing {
             let (undo, redo) = ctx.input_mut(|i| {
-                let redo = i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Z) || i.consume_key(egui::Modifiers::COMMAND, egui::Key::Y);
-                (!redo && i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z), redo)
+                let redo = i.consume_key(
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                    egui::Key::Z,
+                ) || i.consume_key(egui::Modifiers::COMMAND, egui::Key::Y);
+                (
+                    !redo && i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z),
+                    redo,
+                )
             });
             if undo {
                 self.undo_edit();
@@ -1717,24 +2254,36 @@ impl FerrousApp {
     }
 
     fn tick_remote(&mut self, ctx: &egui::Context) {
-        let want = self.settings.remote.enabled.then(|| self.settings.remote.clone());
+        let want = self
+            .settings
+            .remote
+            .enabled
+            .then(|| self.settings.remote.clone());
         let have = self.remote.as_ref().map(|r| r.config.clone());
         if want != have {
             self.remote = None;
             if let Some(cfg) = want {
                 match crate::remote::start(&cfg, ctx) {
                     Ok(r) => {
-                        self.toast(format!("Remote control listening on port {}", r.server.port()), false);
+                        self.toast(
+                            format!("Remote control listening on port {}", r.server.port()),
+                            false,
+                        );
                         self.remote = Some(r);
                     }
                     Err(e) => {
-                        self.toast(format!("Remote control couldn't start on port {}: {e}", cfg.port), true);
+                        self.toast(
+                            format!("Remote control couldn't start on port {}: {e}", cfg.port),
+                            true,
+                        );
                         self.settings.remote.enabled = false;
                     }
                 }
             }
         }
-        let Some(calls) = self.remote.as_ref().map(|r| r.calls.clone()) else { return };
+        let Some(calls) = self.remote.as_ref().map(|r| r.calls.clone()) else {
+            return;
+        };
         for call in calls.try_iter() {
             let reply = self.handle_remote(&call.request_type, &call.data);
             let _ = call.reply.send(reply);
@@ -1742,7 +2291,12 @@ impl FerrousApp {
         // Change events.
         let program = self.scenes.current;
         let st = self.engine.status();
-        let now = (program, st.recording.active, st.streaming.active, self.studio_mode);
+        let now = (
+            program,
+            st.recording.active,
+            st.streaming.active,
+            self.studio_mode,
+        );
         if now != self.remote_seen {
             let before = self.remote_seen;
             self.remote_seen = now;
@@ -1753,19 +2307,44 @@ impl FerrousApp {
             use ferrous_remote::intent;
             use serde_json::json;
             if before.0 != now.0 {
-                let name = self.scenes.scenes.get(program).map(|s| s.name.clone()).unwrap_or_default();
-                r.server.emit("CurrentProgramSceneChanged", intent::SCENES, json!({ "sceneName": name }));
+                let name = self
+                    .scenes
+                    .scenes
+                    .get(program)
+                    .map(|s| s.name.clone())
+                    .unwrap_or_default();
+                r.server.emit(
+                    "CurrentProgramSceneChanged",
+                    intent::SCENES,
+                    json!({ "sceneName": name }),
+                );
             }
             if before.1 != now.1 {
-                let state = if now.1 { "OBS_WEBSOCKET_OUTPUT_STARTED" } else { "OBS_WEBSOCKET_OUTPUT_STOPPED" };
+                let state = if now.1 {
+                    "OBS_WEBSOCKET_OUTPUT_STARTED"
+                } else {
+                    "OBS_WEBSOCKET_OUTPUT_STOPPED"
+                };
                 r.server.emit("RecordStateChanged", intent::OUTPUTS, json!({ "outputActive": now.1, "outputState": state, "outputPath": st.recording_path.map(|p| p.display().to_string()) }));
             }
             if before.2 != now.2 {
-                let state = if now.2 { "OBS_WEBSOCKET_OUTPUT_STARTED" } else { "OBS_WEBSOCKET_OUTPUT_STOPPED" };
-                r.server.emit("StreamStateChanged", intent::OUTPUTS, json!({ "outputActive": now.2, "outputState": state }));
+                let state = if now.2 {
+                    "OBS_WEBSOCKET_OUTPUT_STARTED"
+                } else {
+                    "OBS_WEBSOCKET_OUTPUT_STOPPED"
+                };
+                r.server.emit(
+                    "StreamStateChanged",
+                    intent::OUTPUTS,
+                    json!({ "outputActive": now.2, "outputState": state }),
+                );
             }
             if before.3 != now.3 {
-                r.server.emit("StudioModeStateChanged", intent::UI, json!({ "studioModeEnabled": now.3 }));
+                r.server.emit(
+                    "StudioModeStateChanged",
+                    intent::UI,
+                    json!({ "studioModeEnabled": now.3 }),
+                );
             }
         }
     }
@@ -1785,10 +2364,23 @@ impl FerrousApp {
         }
         ui.separator();
         if ui.button("New").clicked() {
-            let name = self.library.unique_name(kind, if kind == Kind::Profile { "Profile" } else { "Scenes" });
+            let name = self.library.unique_name(
+                kind,
+                if kind == Kind::Profile {
+                    "Profile"
+                } else {
+                    "Scenes"
+                },
+            );
             match kind {
-                Kind::Profile => { let _ = self.library.save_profile(&name, &Settings::default()); }
-                Kind::Collection => { let _ = self.library.save_collection(&name, &SceneCollection::default()); }
+                Kind::Profile => {
+                    let _ = self.library.save_profile(&name, &Settings::default());
+                }
+                Kind::Collection => {
+                    let _ = self
+                        .library
+                        .save_collection(&name, &SceneCollection::default());
+                }
             }
             self.switch_library(kind, name);
             ui.close();
@@ -1796,18 +2388,26 @@ impl FerrousApp {
         if widgets::tip(ui.button("Duplicate"), "Duplicate").clicked() {
             let name = self.library.unique_name(kind, &format!("{current} copy"));
             match kind {
-                Kind::Profile => { let _ = self.library.save_profile(&name, &self.settings); }
-                Kind::Collection => { let _ = self.library.save_collection(&name, &self.scenes); }
+                Kind::Profile => {
+                    let _ = self.library.save_profile(&name, &self.settings);
+                }
+                Kind::Collection => {
+                    let _ = self.library.save_collection(&name, &self.scenes);
+                }
             }
             self.switch_library(kind, name);
             ui.close();
         }
         ui.menu_button("Rename", |ui| {
             let id = egui::Id::new(("rename_lib", kind == Kind::Profile));
-            let mut buf = ui.data_mut(|d| d.get_temp::<String>(id)).unwrap_or_else(|| current.clone());
+            let mut buf = ui
+                .data_mut(|d| d.get_temp::<String>(id))
+                .unwrap_or_else(|| current.clone());
             let r = ui.text_edit_singleline(&mut buf);
             ui.data_mut(|d| d.insert_temp(id, buf.clone()));
-            if (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) || widgets::tip(ui.button("Rename"), "Rename").clicked() {
+            if (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                || widgets::tip(ui.button("Rename"), "Rename").clicked()
+            {
                 self.save_scenes_if_changed(true);
                 match self.library.rename(kind, &current, &buf) {
                     Ok(new) => {
@@ -1823,11 +2423,18 @@ impl FerrousApp {
                 ui.close();
             }
         });
-        if ui.add_enabled(names.len() > 1, egui::Button::new("Remove")).clicked() {
+        if ui
+            .add_enabled(names.len() > 1, egui::Button::new("Remove"))
+            .clicked()
+        {
             if let Err(e) = self.library.remove(kind, &current) {
                 self.toast(e.to_string(), true);
             } else {
-                let next = names.iter().find(|n| **n != current).cloned().unwrap_or_default();
+                let next = names
+                    .iter()
+                    .find(|n| **n != current)
+                    .cloned()
+                    .unwrap_or_default();
                 self.switch_library_unsaved(kind, next);
             }
             ui.close();
@@ -1845,7 +2452,9 @@ impl FerrousApp {
         // Save the one we're leaving first.
         match kind {
             ferrous_core::library::Kind::Profile => {
-                let _ = self.library.save_profile(&self.active.profile, &self.settings);
+                let _ = self
+                    .library
+                    .save_profile(&self.active.profile, &self.settings);
             }
             ferrous_core::library::Kind::Collection => self.save_scenes_if_changed(true),
         }
@@ -1884,7 +2493,9 @@ impl FerrousApp {
     fn session_prompt_window(&mut self, ctx: &egui::Context) {
         let tiktok_pending = self.tiktok.as_ref().is_some_and(|t| t.pending);
         let tiktok_on = self.tiktok.as_ref().is_some_and(|t| t.enabled());
-        let Some(entries) = &mut self.session_prompt else { return };
+        let Some(entries) = &mut self.session_prompt else {
+            return;
+        };
         let mut go = false;
         let mut cancel = false;
         egui::Window::new("Go live").collapsible(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).default_width(460.0).show(ctx, |ui| {
@@ -1921,16 +2532,20 @@ impl FerrousApp {
             });
         });
         if go {
-            let keys: std::collections::HashMap<String, (String, String)> =
-                entries.iter().map(|(n, s, k)| (n.clone(), (s.trim().to_string(), k.trim().to_string()))).collect();
+            let keys: std::collections::HashMap<String, (String, String)> = entries
+                .iter()
+                .map(|(n, s, k)| (n.clone(), (s.trim().to_string(), k.trim().to_string())))
+                .collect();
             self.session_prompt = None;
             if let Some(t) = &mut self.tiktok {
                 t.fill = None;
             }
             let (keys, main) = crate::tiktok::split_keys(keys);
-            self.start_in_background(StartKind::Stream, move |c| match c.start_streaming_as(&keys, main) {
-                Ok(()) => ("Going live…".into(), false),
-                Err(e) => (format!("Couldn't start stream: {e}"), true),
+            self.start_in_background(StartKind::Stream, move |c| {
+                match c.start_streaming_as(&keys, main) {
+                    Ok(()) => ("Going live…".into(), false),
+                    Err(e) => (format!("Couldn't start stream: {e}"), true),
+                }
             });
         } else if cancel {
             self.session_prompt = None;
@@ -1944,28 +2559,44 @@ impl FerrousApp {
 
     fn obs_wizard_window(&mut self, ctx: &egui::Context) {
         use crate::obs_import::{Done, Outcome};
-        let Some(w) = &mut self.obs_wizard else { return };
+        let Some(w) = &mut self.obs_wizard else {
+            return;
+        };
         match w.ui(ctx) {
             Outcome::None => {}
             Outcome::Close => self.obs_wizard = None,
-            Outcome::Run { collections, profile } => {
+            Outcome::Run {
+                collections,
+                profile,
+            } => {
                 use ferrous_core::library::Kind;
                 let mut results = Vec::new();
                 let mut first = None;
                 for path in collections {
-                    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or("Imported".into());
+                    let stem = path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or("Imported".into());
                     match ferrous_core::import_obs::import_file(&path) {
                         Ok((coll, report)) => {
-                            let name = self.library.unique_name(Kind::Collection, &format!("{stem} (from OBS)"));
+                            let name = self
+                                .library
+                                .unique_name(Kind::Collection, &format!("{stem} (from OBS)"));
                             match self.library.save_collection(&name, &coll) {
                                 Ok(()) => {
                                     first.get_or_insert(name.clone());
                                     results.push(Done::Collection { name, report });
                                 }
-                                Err(e) => results.push(Done::Failed { file: stem, why: e.to_string() }),
+                                Err(e) => results.push(Done::Failed {
+                                    file: stem,
+                                    why: e.to_string(),
+                                }),
                             }
                         }
-                        Err(e) => results.push(Done::Failed { file: stem, why: e.to_string() }),
+                        Err(e) => results.push(Done::Failed {
+                            file: stem,
+                            why: e.to_string(),
+                        }),
                     }
                 }
                 let mut profile_done = None;
@@ -1974,16 +2605,24 @@ impl FerrousApp {
                     let mut s = self.settings.clone();
                     match ferrous_core::import_obs::apply_profile(&dir, &mut s) {
                         Ok(notes) => {
-                            let name = self.library.unique_name(Kind::Profile, &format!("{obs_name} (from OBS)"));
+                            let name = self
+                                .library
+                                .unique_name(Kind::Profile, &format!("{obs_name} (from OBS)"));
                             match self.library.save_profile(&name, &s) {
                                 Ok(()) => {
                                     new_profile = Some(name.clone());
                                     profile_done = Some((name, notes));
                                 }
-                                Err(e) => results.push(Done::Failed { file: format!("profile {obs_name}"), why: e.to_string() }),
+                                Err(e) => results.push(Done::Failed {
+                                    file: format!("profile {obs_name}"),
+                                    why: e.to_string(),
+                                }),
                             }
                         }
-                        Err(e) => results.push(Done::Failed { file: format!("profile {obs_name}"), why: e.to_string() }),
+                        Err(e) => results.push(Done::Failed {
+                            file: format!("profile {obs_name}"),
+                            why: e.to_string(),
+                        }),
                     }
                 }
                 if let Some(name) = first {
@@ -2000,21 +2639,31 @@ impl FerrousApp {
     }
 
     fn import_report_window(&mut self, ctx: &egui::Context) {
-        let Some((name, r)) = &self.import_report else { return };
+        let Some((name, r)) = &self.import_report else {
+            return;
+        };
         let mut open = true;
-        egui::Window::new("Imported from OBS").open(&mut open).default_width(460.0).show(ctx, |ui| {
-            ui.label(format!("Created scene collection \"{name}\": {} scenes, {} sources, {} filters.", r.scenes, r.items, r.filters));
-            if r.skipped.is_empty() {
-                ui.colored_label(theme::ok(), "Everything was imported.");
-            } else {
-                ui.label(RichText::new("Needs attention:").strong());
-                egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-                    for s in &r.skipped {
-                        ui.label(RichText::new(format!("• {s}")).small());
-                    }
-                });
-            }
-        });
+        egui::Window::new("Imported from OBS")
+            .open(&mut open)
+            .default_width(460.0)
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "Created scene collection \"{name}\": {} scenes, {} sources, {} filters.",
+                    r.scenes, r.items, r.filters
+                ));
+                if r.skipped.is_empty() {
+                    ui.colored_label(theme::ok(), "Everything was imported.");
+                } else {
+                    ui.label(RichText::new("Needs attention:").strong());
+                    egui::ScrollArea::vertical()
+                        .max_height(260.0)
+                        .show(ui, |ui| {
+                            for s in &r.skipped {
+                                ui.label(RichText::new(format!("• {s}")).small());
+                            }
+                        });
+                }
+            });
         if !open {
             self.import_report = None;
         }
@@ -2034,7 +2683,9 @@ impl FerrousApp {
                 Some(t) => {
                     let streaming = self.engine.is_streaming();
                     let host = ferrous_tiktok::PanelHost {
-                        streaming: streaming || self.starting.iter().any(|(k, _)| *k == StartKind::Stream) || self.session_prompt.is_some(),
+                        streaming: streaming
+                            || self.starting.iter().any(|(k, _)| *k == StartKind::Stream)
+                            || self.session_prompt.is_some(),
                         stream_connected: streaming,
                         chat_connected: t.chat.is_live(),
                         live_since: t.live_since(streaming),
@@ -2043,13 +2694,19 @@ impl FerrousApp {
                     theme::card().show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         widgets::dock_title(ui, "TikTok LIVE");
-                        egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
-                            action = t.dock.ui(ui, &host);
-                        });
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                action = t.dock.ui(ui, &host);
+                            });
                     });
                     match action {
-                        ferrous_tiktok::PanelAction::GoLive => self.request_start(crate::preflight::Kind::Stream),
-                        ferrous_tiktok::PanelAction::EndLive if streaming => self.perform(HotkeyAction::ToggleStreaming),
+                        ferrous_tiktok::PanelAction::GoLive => {
+                            self.request_start(crate::preflight::Kind::Stream)
+                        }
+                        ferrous_tiktok::PanelAction::EndLive if streaming => {
+                            self.perform(HotkeyAction::ToggleStreaming)
+                        }
                         _ => {}
                     }
                 }
@@ -2076,7 +2733,11 @@ impl FerrousApp {
                     theme::card().show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         widgets::dock_title(ui, "Properties");
-                        ui.label(RichText::new("Select a source to edit it.").small().color(theme::muted()));
+                        ui.label(
+                            RichText::new("Select a source to edit it.")
+                                .small()
+                                .color(theme::muted()),
+                        );
                     });
                 }
                 self.properties_dock(ui)
@@ -2090,18 +2751,26 @@ impl FerrousApp {
                     status: &status,
                     sys: &sys,
                     destinations: &destinations,
-                    record_kbps_setting: match self.settings.effective_record_encoder().rate_control {
-                        ferrous_core::RateControl::Cbr | ferrous_core::RateControl::Vbr => self.settings.effective_record_encoder().bitrate_kbps,
+                    record_kbps_setting: match self.settings.effective_record_encoder().rate_control
+                    {
+                        ferrous_core::RateControl::Cbr | ferrous_core::RateControl::Vbr => {
+                            self.settings.effective_record_encoder().bitrate_kbps
+                        }
                         _ => 40_000,
                     },
                     replay_active: self.engine.is_replay_active(),
-                    channels: mixer.channels().iter().map(|c| (c.name.lock().clone(), c.buffered_ms(), c.active())).collect(),
+                    channels: mixer
+                        .channels()
+                        .iter()
+                        .map(|c| (c.name.lock().clone(), c.buffered_ms(), c.active()))
+                        .collect(),
                     links: self.engine.link_stats(),
                     remote_clients: self.remote.as_ref().map(|r| r.server.client_count()),
                     fps_target: self.settings.video.fps,
                 };
                 crate::docks::stats_dock(ui, &input, &mut self.settings.ui, &mut self.smooth);
-                ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(250));
             }
             Dock::Performance => {
                 let perf = self.engine.perf();
@@ -2114,14 +2783,29 @@ impl FerrousApp {
                     }
                     for it in &sc.items {
                         if let Some(p) = perf.get(&it.id) {
-                            rows.push(crate::docks::PerfRow { id: it.id, scene: sc.name.clone(), name: it.name.clone(), kind: it.source.kind_label(), perf: p.clone() });
+                            rows.push(crate::docks::PerfRow {
+                                id: it.id,
+                                scene: sc.name.clone(),
+                                name: it.name.clone(),
+                                kind: it.source.kind_label(),
+                                perf: p.clone(),
+                            });
                         }
                     }
                 }
                 let sys = self.engine.system();
                 let outputs = self.engine.output_pids();
                 let fps = self.engine.status().fps.max(1.0);
-                crate::docks::perf_dock(ui, &mut self.perf_state, &rows, &outputs, &sys, fps, &mut self.settings.ui, &mut self.smooth);
+                crate::docks::perf_dock(
+                    ui,
+                    &mut self.perf_state,
+                    &rows,
+                    &outputs,
+                    &sys,
+                    fps,
+                    &mut self.settings.ui,
+                    &mut self.smooth,
+                );
             }
         }
     }
@@ -2129,7 +2813,9 @@ impl FerrousApp {
     /// The program preview to draw: the compositor's own texture when it shares this window's device,
     /// else the uploaded copy.
     fn program_texture(&self) -> Option<egui::TextureId> {
-        self.window_preview.map(|(_, id)| id).or_else(|| self.preview_tex.as_ref().map(|t| t.id()))
+        self.window_preview
+            .map(|(_, id)| id)
+            .or_else(|| self.preview_tex.as_ref().map(|t| t.id()))
     }
 
     /// Each mixer channel's monitoring mode (0 off, 1 monitor only, 2 monitor and output), from
@@ -2142,7 +2828,8 @@ impl FerrousApp {
             m.insert(e.id.clone(), e.monitor);
         }
         for it in self.scenes.scenes.iter().flat_map(|s| &s.items) {
-            m.entry(format!("source-{}", it.id)).or_insert(it.audio_monitor);
+            m.entry(format!("source-{}", it.id))
+                .or_insert(it.audio_monitor);
         }
         m
     }
@@ -2154,7 +2841,10 @@ impl FerrousApp {
                 if id == "desktop" {
                     self.settings.audio.desktop_monitor = mode;
                     if mode != 0 {
-                        self.toast("Monitoring desktop audio on the same device you hear it on will echo.", false);
+                        self.toast(
+                            "Monitoring desktop audio on the same device you hear it on will echo.",
+                            false,
+                        );
                     }
                 } else {
                     self.settings.audio.mic_monitor = mode;
@@ -2163,8 +2853,21 @@ impl FerrousApp {
                     self.toast(e.to_string(), true);
                 }
             }
-            other if self.settings.audio.extra_inputs.iter().any(|e| e.id == other) => {
-                if let Some(e) = self.settings.audio.extra_inputs.iter_mut().find(|e| e.id == other) {
+            other
+                if self
+                    .settings
+                    .audio
+                    .extra_inputs
+                    .iter()
+                    .any(|e| e.id == other) =>
+            {
+                if let Some(e) = self
+                    .settings
+                    .audio
+                    .extra_inputs
+                    .iter_mut()
+                    .find(|e| e.id == other)
+                {
                     e.monitor = mode;
                 }
                 if let Err(e) = self.engine.apply_settings(self.settings.clone()) {
@@ -2172,7 +2875,8 @@ impl FerrousApp {
                 }
             }
             other => {
-                let item_id: Option<u64> = other.strip_prefix("source-").and_then(|n| n.parse().ok());
+                let item_id: Option<u64> =
+                    other.strip_prefix("source-").and_then(|n| n.parse().ok());
                 if let Some(it) = item_id.and_then(|i| self.item_mut(i)) {
                     it.audio_monitor = mode;
                 }
@@ -2181,12 +2885,18 @@ impl FerrousApp {
     }
 
     /// Starts an output on a helper thread; its message is shown when it's done (see `poll_starts`).
-    fn start_in_background(&mut self, kind: StartKind, start: impl FnOnce(ferrous_engine::Control) -> (String, bool) + Send + 'static) {
+    fn start_in_background(
+        &mut self,
+        kind: StartKind,
+        start: impl FnOnce(ferrous_engine::Control) -> (String, bool) + Send + 'static,
+    ) {
         let control = self.engine.control();
         let (tx, rx) = std::sync::mpsc::channel();
-        let spawned = std::thread::Builder::new().name(format!("start {kind:?}")).spawn(move || {
-            let _ = tx.send(start(control));
-        });
+        let spawned = std::thread::Builder::new()
+            .name(format!("start {kind:?}"))
+            .spawn(move || {
+                let _ = tx.send(start(control));
+            });
         match spawned {
             Ok(_) => self.starting.push((kind, rx)),
             Err(e) => self.toast(format!("Couldn't start: {e}"), true),
@@ -2232,12 +2942,23 @@ impl FerrousApp {
                             t.request_start(fill);
                         }
                     }
-                } else if self.settings.destinations.iter().any(|d| d.enabled && d.ask_each_time) {
+                } else if self
+                    .settings
+                    .destinations
+                    .iter()
+                    .any(|d| d.enabled && d.ask_each_time)
+                {
                     self.session_prompt = Some(
-                        self.settings.destinations.iter().filter(|d| d.enabled && d.ask_each_time)
-                            .map(|d| (d.name.clone(), String::new(), String::new())).collect(),
+                        self.settings
+                            .destinations
+                            .iter()
+                            .filter(|d| d.enabled && d.ask_each_time)
+                            .map(|d| (d.name.clone(), String::new(), String::new()))
+                            .collect(),
                     );
-                } else if self.settings.stream.key.trim().is_empty() && self.settings.stream.server.starts_with("rtmp") {
+                } else if self.settings.stream.key.trim().is_empty()
+                    && self.settings.stream.server.starts_with("rtmp")
+                {
                     self.toast("Add your stream key in Settings > Stream first.", true);
                     self.settings_win.open_with(&self.settings, &self.scenes);
                 } else {
@@ -2298,7 +3019,13 @@ impl FerrousApp {
                 }
             }
             HotkeyAction::ToggleMute { channel } => {
-                if let Some(ch) = self.engine.mixer().channels().into_iter().find(|c| *c.name.lock() == channel) {
+                if let Some(ch) = self
+                    .engine
+                    .mixer()
+                    .channels()
+                    .into_iter()
+                    .find(|c| *c.name.lock() == channel)
+                {
                     ch.set_muted(!ch.muted());
                 }
             }
@@ -2317,24 +3044,37 @@ impl FerrousApp {
     /// transform commands apply to that canvas's own layout.
     fn source_action(&mut self, id: u64, action: SourceAction, vert: bool) {
         self.selected = Some(id);
-        let (cw, ch) = if vert { self.vertical_size().unwrap_or_else(|| self.canvas_size()) } else { self.canvas_size() };
+        let (cw, ch) = if vert {
+            self.vertical_size().unwrap_or_else(|| self.canvas_size())
+        } else {
+            self.canvas_size()
+        };
         let size = self.engine.source_info(id).map(|(s, _)| s);
         match action {
             SourceAction::Properties => self.props_win = Some(id),
             SourceAction::Filters => self.filters_win = Some(id),
             SourceAction::Rename => {
-                let name = self.item_mut(id).map(|i| i.name.clone()).unwrap_or_default();
+                let name = self
+                    .item_mut(id)
+                    .map(|i| i.name.clone())
+                    .unwrap_or_default();
                 self.rename = Some(Rename::Item(id, name));
             }
             SourceAction::Duplicate => {
                 let scene = self.edit_index();
                 if let Some(new) = self.scenes.duplicate_item(scene, id) {
                     self.selected = Some(new);
-                    self.toast("Duplicated as a clone of the same source (no second capture).".to_string(), false);
+                    self.toast(
+                        "Duplicated as a clone of the same source (no second capture).".to_string(),
+                        false,
+                    );
                 }
             }
             SourceAction::Remove => {
-                let name = self.item_mut(id).map(|i| i.name.clone()).unwrap_or_default();
+                let name = self
+                    .item_mut(id)
+                    .map(|i| i.name.clone())
+                    .unwrap_or_default();
                 self.edit_scene_mut().items.retain(|i| i.id != id);
                 self.selected = None;
                 self.toast_undo(format!("Removed “{name}”"));
@@ -2352,13 +3092,21 @@ impl FerrousApp {
                 if let Some(i) = items.iter().position(|it| it.id == id) {
                     let it = items.remove(i);
                     // Items are drawn bottom-up: the top of the list is the end.
-                    if action == SourceAction::MoveTop { items.push(it) } else { items.insert(0, it) }
+                    if action == SourceAction::MoveTop {
+                        items.push(it)
+                    } else {
+                        items.insert(0, it)
+                    }
                 }
             }
             SourceAction::ToggleVisible if vert => {
                 if let Some((w, h)) = self.vertical_size() {
                     let (mw, mh) = self.canvas_size();
-                    if let Some(p) = self.edit_scene_mut().vertical_placement_mut(id, (w as u32, h as u32), (mw as u32, mh as u32)) {
+                    if let Some(p) = self.edit_scene_mut().vertical_placement_mut(
+                        id,
+                        (w as u32, h as u32),
+                        (mw as u32, mh as u32),
+                    ) {
                         p.visible = !p.visible;
                     }
                 }
@@ -2418,12 +3166,18 @@ impl FerrousApp {
             SourceAction::PasteReference | SourceAction::PasteDuplicate => {
                 if let Some(copied) = self.clip_item.clone() {
                     let scene = self.edit_index();
-                    let new = self.scenes.paste_item(scene, &copied, action == SourceAction::PasteReference);
+                    let new = self.scenes.paste_item(
+                        scene,
+                        &copied,
+                        action == SourceAction::PasteReference,
+                    );
                     self.selected = Some(new);
                 }
             }
             SourceAction::CopyFilters => {
-                self.clip_filters = self.item_mut(id).map(|i| (i.video_filters.clone(), i.audio_filters.clone()));
+                self.clip_filters = self
+                    .item_mut(id)
+                    .map(|i| (i.video_filters.clone(), i.audio_filters.clone()));
                 self.toast("Filters copied.".to_string(), false);
             }
             SourceAction::PasteFilters => {
@@ -2440,13 +3194,31 @@ impl FerrousApp {
                 }
             }
             SourceAction::RotateCw | SourceAction::RotateCcw => {
-                let step = if action == SourceAction::RotateCw { 90.0 } else { -90.0 };
-                self.set_layout(vert, id, size.unwrap_or((0, 0)), |t| t.rotation = (t.rotation + step).rem_euclid(360.0));
+                let step = if action == SourceAction::RotateCw {
+                    90.0
+                } else {
+                    -90.0
+                };
+                self.set_layout(vert, id, size.unwrap_or((0, 0)), |t| {
+                    t.rotation = (t.rotation + step).rem_euclid(360.0)
+                });
             }
-            SourceAction::ResetCrop => self.set_layout(vert, id, size.unwrap_or((0, 0)), |t| t.crop = [0; 4]),
-            SourceAction::ResetTransform => self.set_layout(vert, id, size.unwrap_or((0, 0)), |t| *t = Transform::default()),
-            SourceAction::FitToScreen | SourceAction::StretchToScreen | SourceAction::CenterOnScreen | SourceAction::CenterHorizontally | SourceAction::CenterVertically => {
-                let Some((w, h)) = size.filter(|(w, _)| *w > 0) else { return };
+            SourceAction::ResetCrop => {
+                self.set_layout(vert, id, size.unwrap_or((0, 0)), |t| t.crop = [0; 4])
+            }
+            SourceAction::ResetTransform => {
+                self.set_layout(vert, id, size.unwrap_or((0, 0)), |t| {
+                    *t = Transform::default()
+                })
+            }
+            SourceAction::FitToScreen
+            | SourceAction::StretchToScreen
+            | SourceAction::CenterOnScreen
+            | SourceAction::CenterHorizontally
+            | SourceAction::CenterVertically => {
+                let Some((w, h)) = size.filter(|(w, _)| *w > 0) else {
+                    return;
+                };
                 self.set_layout(vert, id, (w, h), |t| match action {
                     SourceAction::FitToScreen => *t = fit_rotated(t, w, h, cw, ch),
                     SourceAction::StretchToScreen => {
@@ -2473,7 +3245,9 @@ impl FerrousApp {
     /// themselves show nothing.
     fn scene_shows_nothing(&self, name: &str, depth: u8) -> bool {
         use ferrous_core::SourceConfig;
-        let Some(scene) = self.scenes.scenes.iter().find(|s| s.name == name) else { return false };
+        let Some(scene) = self.scenes.scenes.iter().find(|s| s.name == name) else {
+            return false;
+        };
         depth < 4
             && scene.items.iter().all(|i| match &i.source {
                 SourceConfig::ApplicationAudio { .. } => true,
@@ -2487,10 +3261,18 @@ impl FerrousApp {
         for (filters, slot) in [(false, self.props_win), (true, self.filters_win)] {
             let Some(id) = slot else { continue };
             let Some(name) = self.item_mut(id).map(|i| i.name.clone()) else {
-                if filters { self.filters_win = None } else { self.props_win = None }
+                if filters {
+                    self.filters_win = None
+                } else {
+                    self.props_win = None
+                }
                 continue;
             };
-            let title = if filters { format!("Filters for '{name}'") } else { format!("Properties for '{name}'") };
+            let title = if filters {
+                format!("Filters for '{name}'")
+            } else {
+                format!("Properties for '{name}'")
+            };
             let mut open = true;
             let mut done = false;
             egui::Window::new(title)
@@ -2502,17 +3284,32 @@ impl FerrousApp {
                 .show(ctx, |ui| {
                     // Sized to its contents; scrolls only when very tall.
                     let max_h = ctx.content_rect().height() * 0.75;
-                    egui::ScrollArea::vertical().max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
-                        ui.set_width(440.0);
-                        self.properties_contents(ui, id, if filters { PropsPart::Filters } else { PropsPart::Settings });
-                    });
+                    egui::ScrollArea::vertical()
+                        .max_height(max_h)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.set_width(440.0);
+                            self.properties_contents(
+                                ui,
+                                id,
+                                if filters {
+                                    PropsPart::Filters
+                                } else {
+                                    PropsPart::Settings
+                                },
+                            );
+                        });
                     ui.add_space(6.0);
                     ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                         done = ui.button("Close").clicked();
                     });
                 });
             if !open || done {
-                if filters { self.filters_win = None } else { self.props_win = None }
+                if filters {
+                    self.filters_win = None
+                } else {
+                    self.props_win = None
+                }
             }
         }
     }
@@ -2536,49 +3333,68 @@ impl FerrousApp {
         }
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            // Fit the dock instead of scrolling: what everything needs at full size, against the room
-            // there is. Short on room, buttons get shorter and Settings/Recordings move up beside the
-            // title (where they can't be pushed out of view).
+            // Two primary buttons, Settings/Recordings, then one collapsed "More" row for replay,
+            // the virtual camera and Studio Mode. The dock no longer has to fit seven rows, so the
+            // buttons keep their size on small windows.
             let gap = ui.spacing().item_spacing.y;
-            let replay_rows = if ui.available_width() >= 300.0 { 1.0 } else { 2.0 };
-            let full = 2.0 * 38.0 + (replay_rows + 3.0) * 28.0 + (replay_rows + 6.0) * gap + 12.0;
+            let full = 2.0 * 40.0 + 28.0 + 20.0 + 22.0 + 5.0 * gap + 12.0;
             self.controls_compact = ui.available_height() < full;
-            let (action_h, row_h) = if self.controls_compact { (30.0, 24.0) } else { (38.0, 28.0) };
-            if self.controls_compact {
-                ui.horizontal(|ui| {
-                    widgets::dock_title(ui, "Controls");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("📁").on_hover_text("Recordings: open the folder").clicked() {
-                            open_folder(&self.settings.record.folder);
-                        }
-                        if ui.small_button("⚙").on_hover_text("Settings").clicked() {
-                            self.settings_win.open_with(&self.settings, &self.scenes);
-                        }
-                    });
-                });
-            } else {
+            let action_h = if self.controls_compact { 32.0 } else { 40.0 };
+            ui.horizontal(|ui| {
                 widgets::dock_title(ui, "Controls");
-            }
-            let streaming = self.engine.is_streaming();
-            let label = if self.is_starting(StartKind::Stream) { "Starting…" } else if streaming { "Stop Streaming" } else { "Start Streaming" };
-            if widgets::action_button_h(ui, label, streaming, action_h).clicked() {
-                self.request_start(crate::preflight::Kind::Stream);
-            }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("📁").on_hover_text("Recordings: open the folder").clicked() {
+                        open_folder(&self.settings.record.folder);
+                    }
+                    if ui.small_button("⚙").on_hover_text("Settings").clicked() {
+                        self.settings_win.open_with(&self.settings, &self.scenes);
+                    }
+                });
+            });
             let recording = self.engine.is_recording();
-            let label = if self.is_starting(StartKind::Record) { "Starting…" } else if recording { "Stop Recording" } else { "Start Recording" };
+            let label = if self.is_starting(StartKind::Record) {
+                "Starting…"
+            } else if recording {
+                "Stop Recording"
+            } else {
+                "Start Recording"
+            };
             if widgets::action_button_h(ui, label, recording, action_h).clicked() {
                 self.request_start(crate::preflight::Kind::Record);
             }
-            self.replay_and_vcam(ui);
-            let label = if self.studio_mode { "Exit Studio Mode" } else { "Studio Mode" };
-            if ui.add_sized([ui.available_width(), row_h], egui::Button::selectable(self.studio_mode, label)).on_hover_text("Edit the next scene privately in a second preview, then push it live with Transition.").clicked() {
-                self.studio_mode = !self.studio_mode;
-                self.studio_scene = self.scenes.current;
-                self.selected = None;
+            let streaming = self.engine.is_streaming();
+            let label = if self.is_starting(StartKind::Stream) {
+                "Starting…"
+            } else if streaming {
+                "Stop Streaming"
+            } else {
+                "Start Streaming"
+            };
+            if widgets::action_button_h(ui, label, streaming, action_h).clicked() {
+                self.request_start(crate::preflight::Kind::Stream);
             }
-            if !self.controls_compact {
-                self.settings_and_recordings(ui);
+            self.settings_and_recordings(ui);
+            // Keep the secondary controls visible whenever one of them is running, so Stop is never
+            // hidden behind a collapsed row.
+            let secondary_active = self.engine.is_replay_active() || self.engine.virtual_camera_status().is_some() || self.studio_mode;
+            let mut more = egui::CollapsingHeader::new(RichText::new("More").small().color(theme::muted())).id_salt("controls_more");
+            if secondary_active {
+                more = more.open(Some(true));
             }
+            more.show(ui, |ui| {
+                self.replay_and_vcam(ui);
+                let label = if self.studio_mode { "Exit Studio Mode" } else { "Studio Mode" };
+                let row_h = if self.controls_compact { 24.0 } else { 28.0 };
+                if ui
+                    .add_sized([ui.available_width(), row_h], egui::Button::selectable(self.studio_mode, label))
+                    .on_hover_text("Edit the next scene privately in a second preview, then push it live with Transition.")
+                    .clicked()
+                {
+                    self.studio_mode = !self.studio_mode;
+                    self.studio_scene = self.scenes.current;
+                    self.selected = None;
+                }
+            });
         });
     }
 
@@ -2591,30 +3407,72 @@ impl FerrousApp {
             ui.set_width(ui.available_width());
             widgets::dock_title(ui, "Controls");
             let big = |ui: &mut egui::Ui, text: &str, active: bool| -> egui::Response {
-                let base = if active { theme::live() } else { theme::accent().linear_multiply(0.75) };
-                ui.add_sized([ui.available_width(), 52.0], egui::Button::new(RichText::new(text).size(18.0).strong().color(Color32::WHITE)).fill(base).corner_radius(10))
+                let base = if active {
+                    theme::live()
+                } else {
+                    theme::accent().linear_multiply(0.75)
+                };
+                ui.add_sized(
+                    [ui.available_width(), 52.0],
+                    egui::Button::new(
+                        RichText::new(text)
+                            .size(18.0)
+                            .strong()
+                            .color(Color32::WHITE),
+                    )
+                    .fill(base)
+                    .corner_radius(10),
+                )
             };
             let recording = self.engine.is_recording();
-            let label = if self.is_starting(Start2::Record) { "…  Starting" } else if recording { "■  Stop Recording" } else { "●  Start Recording" };
-            if big(ui, label, recording).on_hover_text("Saves a video of what's in the preview.").clicked() {
+            let label = if self.is_starting(Start2::Record) {
+                "…  Starting"
+            } else if recording {
+                "■  Stop Recording"
+            } else {
+                "●  Start Recording"
+            };
+            if big(ui, label, recording)
+                .on_hover_text("Saves a video of what's in the preview.")
+                .clicked()
+            {
                 self.request_start(Start::Record);
             }
             let st = self.engine.status();
-            let hint = if recording { format!("Recording… {}", fmt_duration(st.recording.elapsed)) } else { format!("Saves to {}", self.settings.record.folder.display()) };
+            let hint = if recording {
+                format!("Recording… {}", fmt_duration(st.recording.elapsed))
+            } else {
+                format!("Saves to {}", self.settings.record.folder.display())
+            };
             ui.label(RichText::new(hint).small().color(theme::muted()));
             ui.add_space(6.0);
             let streaming = self.engine.is_streaming();
-            let label = if self.is_starting(Start2::Stream) { "…  Starting" } else if streaming { "■  Stop Streaming" } else { "📡  Go Live" };
-            if big(ui, label, streaming).on_hover_text("Streams the preview to your streaming service.").clicked() {
+            let label = if self.is_starting(Start2::Stream) {
+                "…  Starting"
+            } else if streaming {
+                "■  Stop Streaming"
+            } else {
+                "📡  Go Live"
+            };
+            if big(ui, label, streaming)
+                .on_hover_text("Streams the preview to your streaming service.")
+                .clicked()
+            {
                 self.request_start(Start::Stream);
             }
-            let hint = if streaming { format!("Live… {}", fmt_duration(st.streaming.elapsed)) } else { format!("To {}", self.settings.stream.service) };
+            let hint = if streaming {
+                format!("Live… {}", fmt_duration(st.streaming.elapsed))
+            } else {
+                format!("To {}", self.settings.stream.service)
+            };
             ui.label(RichText::new(hint).small().color(theme::muted()));
             ui.add_space(8.0);
             self.settings_and_recordings(ui);
-            egui::CollapsingHeader::new(RichText::new("More").small().color(theme::muted())).id_salt("simple_more").show(ui, |ui| {
-                self.replay_and_vcam(ui);
-            });
+            egui::CollapsingHeader::new(RichText::new("More").small().color(theme::muted()))
+                .id_salt("simple_more")
+                .show(ui, |ui| {
+                    self.replay_and_vcam(ui);
+                });
         });
     }
 
@@ -2625,9 +3483,22 @@ impl FerrousApp {
         let gap = ui.spacing().item_spacing.x;
         let (settings, recordings) = if full >= 220.0 {
             let w = (full - gap) / 2.0;
-            ui.horizontal(|ui| (ui.add_sized([w, 28.0], egui::Button::new("⚙ Settings")).clicked(), ui.add_sized([w, 28.0], egui::Button::new("📁 Recordings")).clicked())).inner
+            ui.horizontal(|ui| {
+                (
+                    ui.add_sized([w, 28.0], egui::Button::new("⚙ Settings"))
+                        .clicked(),
+                    ui.add_sized([w, 28.0], egui::Button::new("📁 Recordings"))
+                        .clicked(),
+                )
+            })
+            .inner
         } else {
-            (ui.add_sized([full, 28.0], egui::Button::new("⚙ Settings")).clicked(), ui.add_sized([full, 28.0], egui::Button::new("📁 Recordings")).clicked())
+            (
+                ui.add_sized([full, 28.0], egui::Button::new("⚙ Settings"))
+                    .clicked(),
+                ui.add_sized([full, 28.0], egui::Button::new("📁 Recordings"))
+                    .clicked(),
+            )
         };
         if settings {
             self.settings_win.open_with(&self.settings, &self.scenes);
@@ -2643,7 +3514,13 @@ impl FerrousApp {
         let replay = self.engine.is_replay_active();
         // Side by side when both labels fit, stacked full-width when the
         // dock is narrow (a fixed minimum width ran past the dock edge).
-        let label = if self.is_starting(StartKind::Replay) { "Starting…" } else if replay { "Stop Replay Buffer" } else { "Start Replay Buffer" };
+        let label = if self.is_starting(StartKind::Replay) {
+            "Starting…"
+        } else if replay {
+            "Stop Replay Buffer"
+        } else {
+            "Start Replay Buffer"
+        };
         let (mut toggle, mut save) = (false, false);
         let full = ui.available_width();
         if full >= 300.0 {
@@ -2679,7 +3556,8 @@ impl FerrousApp {
             }
         }
         if vcam.is_some() {
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(500));
         }
     }
 
@@ -2690,13 +3568,27 @@ impl FerrousApp {
             .channels()
             .into_iter()
             .filter(|ch| {
-                ch.id == "desktop" || ch.id == "mic" || ch.id == "soundboard" || self.settings.audio.extra_inputs.iter().any(|e| e.id == ch.id) || ch.active()
+                ch.id == "desktop"
+                    || ch.id == "mic"
+                    || ch.id == "soundboard"
+                    || self
+                        .settings
+                        .audio
+                        .extra_inputs
+                        .iter()
+                        .any(|e| e.id == ch.id)
+                    || ch.active()
             })
             .collect();
         // Which group (if any) a channel belongs to, and whether that group is collapsed into one
         // row. A channel not in any group is always shown on its own.
-        let group_of: std::collections::HashMap<String, String> =
-            self.settings.audio.extra_inputs.iter().filter_map(|e| e.group.clone().map(|g| (e.id.clone(), g))).collect();
+        let group_of: std::collections::HashMap<String, String> = self
+            .settings
+            .audio
+            .extra_inputs
+            .iter()
+            .filter_map(|e| e.group.clone().map(|g| (e.id.clone(), g)))
+            .collect();
         let collapsed_groups = self.settings.ui.mixer_collapsed_groups.clone();
         // Channels in display order, grouped: `None` is a standalone channel, `Some(name)` is the
         // first appearance of that group (carrying every member, in their original order).
@@ -2705,7 +3597,11 @@ impl FerrousApp {
             .iter()
             .filter_map(|ch| match group_of.get(&ch.id) {
                 Some(g) if seen_groups.insert(g.clone()) => {
-                    let members: Vec<_> = channels.iter().filter(|c| group_of.get(&c.id) == Some(g)).cloned().collect();
+                    let members: Vec<_> = channels
+                        .iter()
+                        .filter(|c| group_of.get(&c.id) == Some(g))
+                        .cloned()
+                        .collect();
                     Some((Some(g.clone()), members))
                 }
                 Some(_) => None,
@@ -2716,9 +3612,23 @@ impl FerrousApp {
         // extra channels, e.g. GoXLR's, just carry their own name).
         for ch in &channels {
             let wanted = match ch.id.as_str() {
-                "desktop" => Some(if self.settings.audio.desktop_name.trim().is_empty() { "Desktop Audio".to_string() } else { self.settings.audio.desktop_name.trim().to_string() }),
-                "mic" => Some(if self.settings.audio.mic_name.trim().is_empty() { "Mic/Aux".to_string() } else { self.settings.audio.mic_name.trim().to_string() }),
-                id => self.settings.audio.extra_inputs.iter().find(|e| e.id == id).map(|e| e.name.clone()),
+                "desktop" => Some(if self.settings.audio.desktop_name.trim().is_empty() {
+                    "Desktop Audio".to_string()
+                } else {
+                    self.settings.audio.desktop_name.trim().to_string()
+                }),
+                "mic" => Some(if self.settings.audio.mic_name.trim().is_empty() {
+                    "Mic/Aux".to_string()
+                } else {
+                    self.settings.audio.mic_name.trim().to_string()
+                }),
+                id => self
+                    .settings
+                    .audio
+                    .extra_inputs
+                    .iter()
+                    .find(|e| e.id == id)
+                    .map(|e| e.name.clone()),
             };
             if let Some(want) = wanted {
                 if *ch.name.lock() != want {
@@ -2733,14 +3643,24 @@ impl FerrousApp {
             st.tick(ch.levels.take(), ch.volume());
             animating |= st.animating(ch.volume());
         }
-        self.strips.retain(|id, _| channels.iter().any(|c| &c.id == id));
+        self.strips
+            .retain(|id, _| channels.iter().any(|c| &c.id == id));
         // Behind a game (or minimised) the meters are only glanced at, and every repaint redraws the
         // whole window out of the game's GPU time: slow them right down.
-        let (minimised, inactive) = ui.ctx().input(|i| (i.viewport().minimized.unwrap_or(false), i.viewport().focused == Some(false)));
+        let (minimised, inactive) = ui.ctx().input(|i| {
+            (
+                i.viewport().minimized.unwrap_or(false),
+                i.viewport().focused == Some(false),
+            )
+        });
         let every = if minimised {
             500
         } else if inactive {
-            if animating { 50 } else { 250 }
+            if animating {
+                50
+            } else {
+                250
+            }
         } else if animating {
             // ~60 fps while meters or faders move; an unthrottled repaint
             // spins as fast as the GPU allows when vsync is off.
@@ -2748,7 +3668,8 @@ impl FerrousApp {
         } else {
             100
         };
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(every));
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(every));
         let vertical = self.settings.ui.mixer_vertical;
         let mut set_volume: Vec<(String, f32)> = Vec::new();
         let mut open_props = None;
@@ -2761,8 +3682,16 @@ impl FerrousApp {
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             widgets::dock_title(ui, "Audio Mixer");
-            let strip_menu = |ui: &mut egui::Ui, ch: &ferrous_audio::AudioChannel, set_volume: &mut Vec<(String, f32)>, open_props: &mut Option<String>, toggle_layout: &mut bool, start_rename: &mut Option<String>| {
-                if ui.button(if ch.muted() { "Unmute" } else { "Mute" }).clicked() {
+            let strip_menu = |ui: &mut egui::Ui,
+                              ch: &ferrous_audio::AudioChannel,
+                              set_volume: &mut Vec<(String, f32)>,
+                              open_props: &mut Option<String>,
+                              toggle_layout: &mut bool,
+                              start_rename: &mut Option<String>| {
+                if ui
+                    .button(if ch.muted() { "Unmute" } else { "Mute" })
+                    .clicked()
+                {
                     ch.set_muted(!ch.muted());
                     ui.close();
                 }
@@ -2779,7 +3708,14 @@ impl FerrousApp {
                     ui.close();
                 }
                 ui.separator();
-                if ui.button(if vertical { "Horizontal layout" } else { "Vertical layout" }).clicked() {
+                if ui
+                    .button(if vertical {
+                        "Horizontal layout"
+                    } else {
+                        "Vertical layout"
+                    })
+                    .clicked()
+                {
                     *toggle_layout = true;
                     ui.close();
                 }
@@ -2791,47 +3727,126 @@ impl FerrousApp {
                         for (group, members) in &rows {
                             if let Some(name) = group {
                                 let collapsed = collapsed_groups.iter().any(|g| g == name);
-                                let (rect, _) = ui.allocate_exact_size(Vec2::new(if collapsed { 40.0 } else { 10.0 }, h), egui::Sense::hover());
-                                group_header_vertical(ui, rect, name, members, collapsed, &mut toggle_group);
+                                let (rect, _) = ui.allocate_exact_size(
+                                    Vec2::new(if collapsed { 40.0 } else { 10.0 }, h),
+                                    egui::Sense::hover(),
+                                );
+                                group_header_vertical(
+                                    ui,
+                                    rect,
+                                    name,
+                                    members,
+                                    collapsed,
+                                    &mut toggle_group,
+                                );
                                 if collapsed {
                                     continue;
                                 }
                             }
                             for ch in members {
-                            let st = self.strips.get_mut(&ch.id).unwrap();
-                            let (rect, resp) = ui.allocate_exact_size(Vec2::new(86.0, h), egui::Sense::click());
-                            resp.context_menu(|ui| strip_menu(ui, ch, &mut set_volume, &mut open_props, &mut toggle_layout, &mut start_rename));
-                            let mute_t = ui.ctx().animate_bool_with_time(egui::Id::new(("mute", &ch.id)), ch.muted(), 0.2);
-                            let p = ui.painter_at(rect);
-                            p.rect_filled(rect.shrink(1.0), 6, theme::surface().linear_multiply(0.35));
-                            let name = ch.name.lock().clone();
-                            p.text(rect.center_top() + Vec2::new(0.0, 10.0), Align2::CENTER_CENTER, &name, egui::FontId::proportional(11.5), theme::text());
-                            p.text(rect.center_top() + Vec2::new(0.0, 25.0), Align2::CENTER_CENTER, mixer::fmt_db(ch.volume()), egui::FontId::proportional(9.5), if ch.active() { theme::muted() } else { theme::muted().linear_multiply(0.5) });
-                            let body = Rect::from_min_max(rect.min + Vec2::new(8.0, 36.0), rect.max - Vec2::new(8.0, 34.0));
-                            let meter_rect = Rect::from_min_size(body.min, Vec2::new(34.0, body.height()));
-                            let fader_rect = Rect::from_min_max(Pos2::new(meter_rect.right() + 6.0, body.top() + 9.0), Pos2::new(body.right(), body.bottom()));
-                            mixer::meter(ui, meter_rect, st, true, mute_t, ch.active());
-                            let f = mixer::fader(ui, fader_rect, egui::Id::new(("fader", &ch.id)), st, ch.volume(), true, mute_t);
-                            if let Some(g) = f.new_gain {
-                                set_volume.push((ch.id.clone(), g));
-                            }
-                            f.response.context_menu(|ui| strip_menu(ui, ch, &mut set_volume, &mut open_props, &mut toggle_layout, &mut start_rename));
-                            let btn_row = Rect::from_min_max(Pos2::new(rect.left() + 6.0, rect.bottom() - 30.0), Pos2::new(rect.right() - 6.0, rect.bottom() - 6.0));
-                            ui.scope_builder(egui::UiBuilder::new().max_rect(btn_row), |ui| {
-                                ui.horizontal_centered(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 3.0;
-                                    if mute_button(ui, ch.muted(), mute_t).clicked() {
-                                        ch.set_muted(!ch.muted());
-                                    }
-                                    if monitor_button(ui, monitors.get(&ch.id).copied().unwrap_or(0)).clicked() {
-                                        toggle_monitor = Some(ch.id.clone());
-                                    }
-                                    if icon_button(ui, "⚙", false).on_hover_text("Filters, tracks, monitoring").clicked() {
-                                        open_props = Some(ch.id.clone());
-                                    }
+                                let st = self.strips.get_mut(&ch.id).unwrap();
+                                let (rect, resp) = ui
+                                    .allocate_exact_size(Vec2::new(86.0, h), egui::Sense::click());
+                                resp.context_menu(|ui| {
+                                    strip_menu(
+                                        ui,
+                                        ch,
+                                        &mut set_volume,
+                                        &mut open_props,
+                                        &mut toggle_layout,
+                                        &mut start_rename,
+                                    )
                                 });
-                            });
-                            ui.add_space(4.0);
+                                let mute_t = ui.ctx().animate_bool_with_time(
+                                    egui::Id::new(("mute", &ch.id)),
+                                    ch.muted(),
+                                    0.2,
+                                );
+                                let p = ui.painter_at(rect);
+                                p.rect_filled(
+                                    rect.shrink(1.0),
+                                    6,
+                                    theme::surface().linear_multiply(0.35),
+                                );
+                                let name = ch.name.lock().clone();
+                                p.text(
+                                    rect.center_top() + Vec2::new(0.0, 10.0),
+                                    Align2::CENTER_CENTER,
+                                    &name,
+                                    egui::FontId::proportional(11.5),
+                                    theme::text(),
+                                );
+                                p.text(
+                                    rect.center_top() + Vec2::new(0.0, 25.0),
+                                    Align2::CENTER_CENTER,
+                                    mixer::fmt_db(ch.volume()),
+                                    egui::FontId::proportional(9.5),
+                                    if ch.active() {
+                                        theme::muted()
+                                    } else {
+                                        theme::muted().linear_multiply(0.5)
+                                    },
+                                );
+                                let body = Rect::from_min_max(
+                                    rect.min + Vec2::new(8.0, 36.0),
+                                    rect.max - Vec2::new(8.0, 34.0),
+                                );
+                                let meter_rect =
+                                    Rect::from_min_size(body.min, Vec2::new(34.0, body.height()));
+                                let fader_rect = Rect::from_min_max(
+                                    Pos2::new(meter_rect.right() + 6.0, body.top() + 9.0),
+                                    Pos2::new(body.right(), body.bottom()),
+                                );
+                                mixer::meter(ui, meter_rect, st, true, mute_t, ch.active());
+                                let f = mixer::fader(
+                                    ui,
+                                    fader_rect,
+                                    egui::Id::new(("fader", &ch.id)),
+                                    st,
+                                    ch.volume(),
+                                    true,
+                                    mute_t,
+                                );
+                                if let Some(g) = f.new_gain {
+                                    set_volume.push((ch.id.clone(), g));
+                                }
+                                f.response.context_menu(|ui| {
+                                    strip_menu(
+                                        ui,
+                                        ch,
+                                        &mut set_volume,
+                                        &mut open_props,
+                                        &mut toggle_layout,
+                                        &mut start_rename,
+                                    )
+                                });
+                                let btn_row = Rect::from_min_max(
+                                    Pos2::new(rect.left() + 6.0, rect.bottom() - 30.0),
+                                    Pos2::new(rect.right() - 6.0, rect.bottom() - 6.0),
+                                );
+                                ui.scope_builder(egui::UiBuilder::new().max_rect(btn_row), |ui| {
+                                    ui.horizontal_centered(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 3.0;
+                                        if mute_button(ui, ch.muted(), mute_t).clicked() {
+                                            ch.set_muted(!ch.muted());
+                                        }
+                                        if monitor_button(
+                                            ui,
+                                            monitors.get(&ch.id).copied().unwrap_or(0),
+                                        )
+                                        .clicked()
+                                        {
+                                            toggle_monitor = Some(ch.id.clone());
+                                        }
+                                        if icon_button(ui, "⚙", false)
+                                            .on_hover_text("Filters, tracks, monitoring")
+                                            .clicked()
+                                        {
+                                            open_props = Some(ch.id.clone());
+                                        }
+                                    });
+                                });
+                                ui.add_space(4.0);
                             }
                         }
                     });
@@ -2841,59 +3856,130 @@ impl FerrousApp {
                     if let Some(name) = group {
                         let collapsed = collapsed_groups.iter().any(|g| g == name);
                         ui.push_id(("group", name), |ui| {
-                            group_header_horizontal(ui, name, members, collapsed, &mut toggle_group);
+                            group_header_horizontal(
+                                ui,
+                                name,
+                                members,
+                                collapsed,
+                                &mut toggle_group,
+                            );
                         });
                         if collapsed {
                             continue;
                         }
                     }
                     for ch in members {
-                    let st = self.strips.get_mut(&ch.id).unwrap();
-                    ui.push_id(&ch.id, |ui| {
-                        let mute_t = ui.ctx().animate_bool_with_time(egui::Id::new(("mute", &ch.id)), ch.muted(), 0.2);
-                        let head = ui.horizontal(|ui| {
-                            if mute_button(ui, ch.muted(), mute_t).clicked() {
-                                ch.set_muted(!ch.muted());
-                            }
-                            // Right-hand items first, then the name gets what's
-                            // left (truncated), so nothing overprints when narrow.
-                            let name = ch.name.lock().clone();
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if icon_button(ui, "⚙", false).on_hover_text("Filters, tracks, monitoring").clicked() {
-                                    open_props = Some(ch.id.clone());
+                        let st = self.strips.get_mut(&ch.id).unwrap();
+                        ui.push_id(&ch.id, |ui| {
+                            let mute_t = ui.ctx().animate_bool_with_time(
+                                egui::Id::new(("mute", &ch.id)),
+                                ch.muted(),
+                                0.2,
+                            );
+                            let head = ui.horizontal(|ui| {
+                                if mute_button(ui, ch.muted(), mute_t).clicked() {
+                                    ch.set_muted(!ch.muted());
                                 }
-                                if monitor_button(ui, monitors.get(&ch.id).copied().unwrap_or(0)).clicked() {
-                                    toggle_monitor = Some(ch.id.clone());
-                                }
-                                ui.label(RichText::new(mixer::fmt_db(ch.volume())).small().color(theme::muted()));
-                                let name_w = ui.fonts_mut(|f| f.layout_no_wrap(name.clone(), egui::FontId::proportional(14.0), theme::text()).size().x);
-                                if !ch.active() && ui.available_width() > name_w + 70.0 {
-                                    ui.label(RichText::new("no device").small().color(theme::muted().linear_multiply(0.7)));
-                                }
-                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                    let r = ui.add(egui::Label::new(RichText::new(&name).strong()).truncate());
-                                    if !ch.active() {
-                                        r.on_hover_text(format!("{name}: no device"));
+                                // Right-hand items first, then the name gets what's
+                                // left (truncated), so nothing overprints when narrow.
+                                let name = ch.name.lock().clone();
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if icon_button(ui, "⚙", false)
+                                        .on_hover_text("Filters, tracks, monitoring")
+                                        .clicked()
+                                    {
+                                        open_props = Some(ch.id.clone());
                                     }
+                                    if monitor_button(
+                                        ui,
+                                        monitors.get(&ch.id).copied().unwrap_or(0),
+                                    )
+                                    .clicked()
+                                    {
+                                        toggle_monitor = Some(ch.id.clone());
+                                    }
+                                    ui.label(
+                                        RichText::new(mixer::fmt_db(ch.volume()))
+                                            .small()
+                                            .color(theme::muted()),
+                                    );
+                                    let name_w = ui.fonts_mut(|f| {
+                                        f.layout_no_wrap(
+                                            name.clone(),
+                                            egui::FontId::proportional(14.0),
+                                            theme::text(),
+                                        )
+                                        .size()
+                                        .x
+                                    });
+                                    if !ch.active() && ui.available_width() > name_w + 70.0 {
+                                        ui.label(
+                                            RichText::new("no device")
+                                                .small()
+                                                .color(theme::muted().linear_multiply(0.7)),
+                                        );
+                                    }
+                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                        let r = ui.add(
+                                            egui::Label::new(RichText::new(&name).strong())
+                                                .truncate(),
+                                        );
+                                        if !ch.active() {
+                                            r.on_hover_text(format!("{name}: no device"));
+                                        }
+                                    });
                                 });
                             });
+                            let head_resp = ui.interact(
+                                head.response.rect,
+                                egui::Id::new(("strip_head", &ch.id)),
+                                egui::Sense::click(),
+                            );
+                            if head_resp.double_clicked() {
+                                start_rename = Some(ch.id.clone());
+                            }
+                            head_resp.context_menu(|ui| {
+                                strip_menu(
+                                    ui,
+                                    ch,
+                                    &mut set_volume,
+                                    &mut open_props,
+                                    &mut toggle_layout,
+                                    &mut start_rename,
+                                )
+                            });
+                            let w = ui.available_width();
+                            let (meter_rect, _) =
+                                ui.allocate_exact_size(Vec2::new(w, 26.0), egui::Sense::hover());
+                            mixer::meter(ui, meter_rect, st, false, mute_t, ch.active());
+                            let (fader_rect, _) = ui.allocate_exact_size(
+                                Vec2::new(w - 10.0, 20.0),
+                                egui::Sense::hover(),
+                            );
+                            let f = mixer::fader(
+                                ui,
+                                fader_rect,
+                                egui::Id::new(("fader", &ch.id)),
+                                st,
+                                ch.volume(),
+                                false,
+                                mute_t,
+                            );
+                            if let Some(g) = f.new_gain {
+                                set_volume.push((ch.id.clone(), g));
+                            }
+                            f.response.context_menu(|ui| {
+                                strip_menu(
+                                    ui,
+                                    ch,
+                                    &mut set_volume,
+                                    &mut open_props,
+                                    &mut toggle_layout,
+                                    &mut start_rename,
+                                )
+                            });
+                            ui.add_space(8.0);
                         });
-                        let head_resp = ui.interact(head.response.rect, egui::Id::new(("strip_head", &ch.id)), egui::Sense::click());
-                        if head_resp.double_clicked() {
-                            start_rename = Some(ch.id.clone());
-                        }
-                        head_resp.context_menu(|ui| strip_menu(ui, ch, &mut set_volume, &mut open_props, &mut toggle_layout, &mut start_rename));
-                        let w = ui.available_width();
-                        let (meter_rect, _) = ui.allocate_exact_size(Vec2::new(w, 26.0), egui::Sense::hover());
-                        mixer::meter(ui, meter_rect, st, false, mute_t, ch.active());
-                        let (fader_rect, _) = ui.allocate_exact_size(Vec2::new(w - 10.0, 20.0), egui::Sense::hover());
-                        let f = mixer::fader(ui, fader_rect, egui::Id::new(("fader", &ch.id)), st, ch.volume(), false, mute_t);
-                        if let Some(g) = f.new_gain {
-                            set_volume.push((ch.id.clone(), g));
-                        }
-                        f.response.context_menu(|ui| strip_menu(ui, ch, &mut set_volume, &mut open_props, &mut toggle_layout, &mut start_rename));
-                        ui.add_space(8.0);
-                    });
                     }
                 }
             }
@@ -2906,14 +3992,24 @@ impl FerrousApp {
                 "desktop" => self.settings.audio.desktop_volume = g,
                 "mic" => self.settings.audio.mic_volume = g,
                 _ => {
-                    if let Some(e) = self.settings.audio.extra_inputs.iter_mut().find(|e| e.id == id) {
+                    if let Some(e) = self
+                        .settings
+                        .audio
+                        .extra_inputs
+                        .iter_mut()
+                        .find(|e| e.id == id)
+                    {
                         e.volume = g;
                     }
                 }
             }
         }
         if let Some(id) = toggle_monitor {
-            let next = if monitors.get(&id).copied().unwrap_or(0) == 0 { 2 } else { 0 };
+            let next = if monitors.get(&id).copied().unwrap_or(0) == 0 {
+                2
+            } else {
+                0
+            };
             self.set_channel_monitor(&id, next);
         }
         if let Some(id) = open_props {
@@ -2931,7 +4027,11 @@ impl FerrousApp {
             }
         }
         if let Some(id) = start_rename {
-            let current = channels.iter().find(|c| c.id == id).map(|c| c.name.lock().clone()).unwrap_or_default();
+            let current = channels
+                .iter()
+                .find(|c| c.id == id)
+                .map(|c| c.name.lock().clone())
+                .unwrap_or_default();
             self.mixer_rename = Some((id, current));
         }
         self.mixer_rename_window(ui.ctx());
@@ -2940,22 +4040,32 @@ impl FerrousApp {
     /// The little window for renaming a mixer channel. A source's channel carries the source's own name, so
     /// renaming it renames the source; Desktop Audio and Mic/Aux keep their names in the settings.
     fn mixer_rename_window(&mut self, ctx: &egui::Context) {
-        let Some((id, buf)) = &mut self.mixer_rename else { return };
+        let Some((id, buf)) = &mut self.mixer_rename else {
+            return;
+        };
         let mut done: Option<bool> = None;
-        egui::Window::new("Rename audio source").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-            let r = ui.add(egui::TextEdit::singleline(buf).desired_width(260.0));
-            if !r.has_focus() && !r.lost_focus() {
-                r.request_focus();
-            }
-            ui.horizontal(|ui| {
-                if ui.button("Rename").clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
-                    done = Some(true);
+        egui::Window::new("Rename audio source")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                let r = ui.add(egui::TextEdit::singleline(buf).desired_width(260.0));
+                if !r.has_focus() && !r.lost_focus() {
+                    r.request_focus();
                 }
-                if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                    done = Some(false);
-                }
+                ui.horizontal(|ui| {
+                    if ui.button("Rename").clicked()
+                        || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                    {
+                        done = Some(true);
+                    }
+                    if ui.button("Cancel").clicked()
+                        || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                    {
+                        done = Some(false);
+                    }
+                });
             });
-        });
         let Some(apply) = done else { return };
         let (id, name) = (id.clone(), buf.trim().to_string());
         self.mixer_rename = None;
@@ -2967,9 +4077,18 @@ impl FerrousApp {
             "mic" => self.settings.audio.mic_name = name,
             _ => {
                 if !name.is_empty() {
-                    if let Some(e) = self.settings.audio.extra_inputs.iter_mut().find(|e| e.id == id) {
+                    if let Some(e) = self
+                        .settings
+                        .audio
+                        .extra_inputs
+                        .iter_mut()
+                        .find(|e| e.id == id)
+                    {
                         e.name = name.clone();
-                    } else if let Some(item_id) = id.strip_prefix("source-").and_then(|n| n.parse::<u64>().ok()) {
+                    } else if let Some(item_id) = id
+                        .strip_prefix("source-")
+                        .and_then(|n| n.parse::<u64>().ok())
+                    {
                         if let Some(item) = self.item_mut(item_id) {
                             item.name = name;
                         }
@@ -2984,7 +4103,8 @@ impl FerrousApp {
     /// the selected pad's settings open inline underneath the grid.
     fn soundboard_dock(&mut self, ui: &mut egui::Ui) {
         crate::starter_sounds::seed_once(&mut self.settings.soundboard);
-        let playing: std::collections::HashSet<String> = self.engine.soundboard().playing().into_iter().collect();
+        let playing: std::collections::HashSet<String> =
+            self.engine.soundboard().playing().into_iter().collect();
         let mut play_now: Vec<usize> = Vec::new();
         let mut release_now: Vec<String> = Vec::new();
         let mut remove_pad: Option<usize> = None;
@@ -2994,87 +4114,132 @@ impl FerrousApp {
             widgets::dock_title(ui, "Soundboard");
             ui.set_min_height(ui.available_height());
             let list_h = (ui.available_height() - widgets::TOOLBAR_HEIGHT).max(30.0);
-            egui::ScrollArea::vertical().id_salt("soundboard_list").max_height(list_h).min_scrolled_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
-                let gap = 6.0;
-                let avail = ui.available_width();
-                let cols = ((avail + gap) / (96.0 + gap)).floor().max(1.0) as usize;
-                let w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).floor();
-                let h = (w * 0.62).clamp(44.0, 64.0);
-                ui.spacing_mut().item_spacing = Vec2::new(gap, gap);
-                let n = self.settings.soundboard.pads.len();
-                if n == 0 {
-                    ui.label(RichText::new("No sounds yet. Use + below to add one.").small().color(theme::muted()));
-                }
-                for row_start in (0..n).step_by(cols) {
-                    ui.horizontal(|ui| {
-                        for i in row_start..(row_start + cols).min(n) {
-                            let pad = &self.settings.soundboard.pads[i];
-                            let is_playing = playing.contains(&pad.id);
-                            let selected = self.pad_editor.as_deref() == Some(pad.id.as_str());
-                            let base = hex_to_color(&pad.color).map(|c| c.linear_multiply(0.55)).unwrap_or_else(theme::surface);
-                            let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), egui::Sense::click());
-                            let bg = if is_playing {
-                                base.lerp_to_gamma(Color32::WHITE, 0.25)
-                            } else if resp.hovered() {
-                                base.lerp_to_gamma(Color32::WHITE, 0.10)
-                            } else {
-                                base
-                            };
-                            let p = ui.painter_at(rect);
-                            p.rect_filled(rect, 6.0, bg);
-                            let stroke = if is_playing {
-                                Stroke::new(2.0, theme::ok())
-                            } else if selected {
-                                Stroke::new(1.5, theme::text())
-                            } else {
-                                Stroke::new(1.0, theme::border())
-                            };
-                            p.rect_stroke(rect, 6.0, stroke, egui::StrokeKind::Inside);
-                            let sub = if pad.file.trim().is_empty() { Some("no sound set") } else if !pad.hotkey.trim().is_empty() { Some(pad.hotkey.as_str()) } else { None };
-                            let name_pos = if sub.is_some() { rect.center() - Vec2::new(0.0, 7.0) } else { rect.center() };
-                            p.text(name_pos, Align2::CENTER_CENTER, &pad.name, egui::FontId::proportional(12.5), theme::text());
-                            if let Some(sub) = sub {
-                                p.text(rect.center() + Vec2::new(0.0, 10.0), Align2::CENTER_CENTER, sub, egui::FontId::proportional(9.5), theme::muted());
-                            }
-                            let holding_now = resp.is_pointer_button_down_on();
-                            if pad.mode == ferrous_core::PlayMode::Hold {
-                                if holding_now {
+            egui::ScrollArea::vertical()
+                .id_salt("soundboard_list")
+                .max_height(list_h)
+                .min_scrolled_height(list_h)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let gap = 6.0;
+                    let avail = ui.available_width();
+                    let cols = ((avail + gap) / (96.0 + gap)).floor().max(1.0) as usize;
+                    let w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).floor();
+                    let h = (w * 0.62).clamp(44.0, 64.0);
+                    ui.spacing_mut().item_spacing = Vec2::new(gap, gap);
+                    let n = self.settings.soundboard.pads.len();
+                    if n == 0 {
+                        ui.label(
+                            RichText::new("No sounds yet. Use + below to add one.")
+                                .small()
+                                .color(theme::muted()),
+                        );
+                    }
+                    for row_start in (0..n).step_by(cols) {
+                        ui.horizontal(|ui| {
+                            for i in row_start..(row_start + cols).min(n) {
+                                let pad = &self.settings.soundboard.pads[i];
+                                let is_playing = playing.contains(&pad.id);
+                                let selected = self.pad_editor.as_deref() == Some(pad.id.as_str());
+                                let base = hex_to_color(&pad.color)
+                                    .map(|c| c.linear_multiply(0.55))
+                                    .unwrap_or_else(theme::surface);
+                                let (rect, resp) =
+                                    ui.allocate_exact_size(Vec2::new(w, h), egui::Sense::click());
+                                let bg = if is_playing {
+                                    base.lerp_to_gamma(Color32::WHITE, 0.25)
+                                } else if resp.hovered() {
+                                    base.lerp_to_gamma(Color32::WHITE, 0.10)
+                                } else {
+                                    base
+                                };
+                                let p = ui.painter_at(rect);
+                                p.rect_filled(rect, 6.0, bg);
+                                let stroke = if is_playing {
+                                    Stroke::new(2.0, theme::ok())
+                                } else if selected {
+                                    Stroke::new(1.5, theme::text())
+                                } else {
+                                    Stroke::new(1.0, theme::border())
+                                };
+                                p.rect_stroke(rect, 6.0, stroke, egui::StrokeKind::Inside);
+                                let sub = if pad.file.trim().is_empty() {
+                                    Some("no sound set")
+                                } else if !pad.hotkey.trim().is_empty() {
+                                    Some(pad.hotkey.as_str())
+                                } else {
+                                    None
+                                };
+                                let name_pos = if sub.is_some() {
+                                    rect.center() - Vec2::new(0.0, 7.0)
+                                } else {
+                                    rect.center()
+                                };
+                                p.text(
+                                    name_pos,
+                                    Align2::CENTER_CENTER,
+                                    &pad.name,
+                                    egui::FontId::proportional(12.5),
+                                    theme::text(),
+                                );
+                                if let Some(sub) = sub {
+                                    p.text(
+                                        rect.center() + Vec2::new(0.0, 10.0),
+                                        Align2::CENTER_CENTER,
+                                        sub,
+                                        egui::FontId::proportional(9.5),
+                                        theme::muted(),
+                                    );
+                                }
+                                let holding_now = resp.is_pointer_button_down_on();
+                                if pad.mode == ferrous_core::PlayMode::Hold {
+                                    if holding_now {
+                                        play_now.push(i);
+                                    } else if self.pads_holding.contains(&pad.id) {
+                                        release_now.push(pad.id.clone());
+                                    }
+                                } else if resp.clicked() {
                                     play_now.push(i);
-                                } else if self.pads_holding.contains(&pad.id) {
-                                    release_now.push(pad.id.clone());
                                 }
-                            } else if resp.clicked() {
-                                play_now.push(i);
+                                if holding_now {
+                                    self.pads_holding.insert(pad.id.clone());
+                                } else {
+                                    self.pads_holding.remove(&pad.id);
+                                }
+                                resp.context_menu(|ui| {
+                                    if ui.button("✏  Edit").clicked() {
+                                        self.pad_editor = Some(pad.id.clone());
+                                        ui.close();
+                                    }
+                                    if ui.button("🗑  Remove").clicked() {
+                                        remove_pad = Some(i);
+                                        ui.close();
+                                    }
+                                });
                             }
-                            if holding_now {
-                                self.pads_holding.insert(pad.id.clone());
-                            } else {
-                                self.pads_holding.remove(&pad.id);
-                            }
-                            resp.context_menu(|ui| {
-                                if ui.button("✏  Edit").clicked() {
-                                    self.pad_editor = Some(pad.id.clone());
-                                    ui.close();
-                                }
-                                if ui.button("🗑  Remove").clicked() {
-                                    remove_pad = Some(i);
-                                    ui.close();
-                                }
-                            });
-                        }
-                    });
-                }
-                ui.add_space(6.0);
-                self.pad_editor_inline(ui);
-            });
+                        });
+                    }
+                    ui.add_space(6.0);
+                    self.pad_editor_inline(ui);
+                });
             widgets::toolbar(ui, 3, |ui, tb| {
-                if tb.button(ui, "+", "Add a sound from a file", true).clicked() {
+                if tb
+                    .button(ui, "+", "Add a sound from a file", true)
+                    .clicked()
+                {
                     add_pad = true;
                 }
                 let sel = self.pad_editor.clone();
-                if tb.button(ui, "−", "Remove the selected pad", sel.is_some()).clicked() {
+                if tb
+                    .button(ui, "−", "Remove the selected pad", sel.is_some())
+                    .clicked()
+                {
                     if let Some(id) = sel {
-                        remove_pad = self.settings.soundboard.pads.iter().position(|p| p.id == id);
+                        remove_pad = self
+                            .settings
+                            .soundboard
+                            .pads
+                            .iter()
+                            .position(|p| p.id == id);
                     }
                 }
                 if tb.button(ui, "■", "Stop all sounds", true).clicked() {
@@ -3097,10 +4262,21 @@ impl FerrousApp {
             }
         }
         if add_pad {
-            if let Some(path) = rfd::FileDialog::new().add_filter("Sound", &["wav", "mp3", "m4a", "aac", "flac", "wma", "ogg"]).pick_file() {
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("Sound", &["wav", "mp3", "m4a", "aac", "flac", "wma", "ogg"])
+                .pick_file()
+            {
                 let id = new_pad_id();
-                let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "New sound".into());
-                self.settings.soundboard.pads.push(ferrous_core::SoundPad { id: id.clone(), name, file: path.display().to_string(), ..Default::default() });
+                let name = path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "New sound".into());
+                self.settings.soundboard.pads.push(ferrous_core::SoundPad {
+                    id: id.clone(),
+                    name,
+                    file: path.display().to_string(),
+                    ..Default::default()
+                });
                 self.pad_editor = Some(id);
             }
         }
@@ -3108,8 +4284,16 @@ impl FerrousApp {
 
     /// The selected pad's settings, shown inline under the grid (not in a floating window).
     fn pad_editor_inline(&mut self, ui: &mut egui::Ui) {
-        let Some(id) = self.pad_editor.clone() else { return };
-        let Some(idx) = self.settings.soundboard.pads.iter().position(|p| p.id == id) else {
+        let Some(id) = self.pad_editor.clone() else {
+            return;
+        };
+        let Some(idx) = self
+            .settings
+            .soundboard
+            .pads
+            .iter()
+            .position(|p| p.id == id)
+        else {
             self.pad_editor = None;
             return;
         };
@@ -3123,82 +4307,130 @@ impl FerrousApp {
                 if ui.small_button("✖").on_hover_text("Close").clicked() {
                     close = true;
                 }
-                if ui.small_button("▶").on_hover_text("Preview this sound").clicked() {
+                if ui
+                    .small_button("▶")
+                    .on_hover_text("Preview this sound")
+                    .clicked()
+                {
                     preview = true;
                 }
             });
         });
-        egui::Grid::new(("pad_editor_grid", &id)).num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-            let pad = &mut self.settings.soundboard.pads[idx];
-            widgets::row_label(ui, "Name");
-            ui.add(egui::TextEdit::singleline(&mut pad.name).desired_width(f32::INFINITY));
-            ui.end_row();
-            widgets::row_label(ui, "File");
-            ui.horizontal(|ui| {
-                let short = std::path::Path::new(&pad.file).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "(none)".into());
-                if ui.small_button("Browse…").clicked() {
-                    browse = true;
-                }
-                ui.add(egui::Label::new(RichText::new(short).small().color(theme::muted())).truncate());
-            });
-            ui.end_row();
-            widgets::row_label(ui, "Hotkey");
-            ui.horizontal(|ui| {
-                let valid = pad.hotkey.trim().is_empty() || crate::hotkeys::parse(&pad.hotkey).is_ok();
-                ui.add(egui::TextEdit::singleline(&mut pad.hotkey).desired_width(110.0).hint_text("Ctrl+Shift+1"));
-                ui.label(if valid { RichText::new("✔").color(theme::ok()) } else { RichText::new("✖").color(theme::live()) });
-            });
-            ui.end_row();
-            widgets::row_label(ui, "Plays");
-            egui::ComboBox::from_id_salt("pad_mode")
-                .selected_text(match pad.mode {
-                    ferrous_core::PlayMode::OneShot => "One-shot",
-                    ferrous_core::PlayMode::Loop => "Loop",
-                    ferrous_core::PlayMode::Hold => "While held",
-                })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut pad.mode, ferrous_core::PlayMode::OneShot, "One-shot");
-                    ui.selectable_value(&mut pad.mode, ferrous_core::PlayMode::Loop, "Loop");
-                    ui.selectable_value(&mut pad.mode, ferrous_core::PlayMode::Hold, "While held");
+        egui::Grid::new(("pad_editor_grid", &id))
+            .num_columns(2)
+            .spacing([8.0, 6.0])
+            .show(ui, |ui| {
+                let pad = &mut self.settings.soundboard.pads[idx];
+                widgets::row_label(ui, "Name");
+                ui.add(egui::TextEdit::singleline(&mut pad.name).desired_width(f32::INFINITY));
+                ui.end_row();
+                widgets::row_label(ui, "File");
+                ui.horizontal(|ui| {
+                    let short = std::path::Path::new(&pad.file)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "(none)".into());
+                    if ui.small_button("Browse…").clicked() {
+                        browse = true;
+                    }
+                    ui.add(
+                        egui::Label::new(RichText::new(short).small().color(theme::muted()))
+                            .truncate(),
+                    );
                 });
-            ui.end_row();
-            if pad.mode != ferrous_core::PlayMode::Hold {
-                widgets::row_label(ui, "Pressed again");
-                egui::ComboBox::from_id_salt("pad_retrigger")
-                    .selected_text(match pad.retrigger {
-                        ferrous_core::Retrigger::Restart => "Restarts it",
-                        ferrous_core::Retrigger::Overlap => "Plays another copy",
-                        ferrous_core::Retrigger::StopIfPlaying => "Stops it",
+                ui.end_row();
+                widgets::row_label(ui, "Hotkey");
+                ui.horizontal(|ui| {
+                    let valid =
+                        pad.hotkey.trim().is_empty() || crate::hotkeys::parse(&pad.hotkey).is_ok();
+                    ui.add(
+                        egui::TextEdit::singleline(&mut pad.hotkey)
+                            .desired_width(110.0)
+                            .hint_text("Ctrl+Shift+1"),
+                    );
+                    ui.label(if valid {
+                        RichText::new("✔").color(theme::ok())
+                    } else {
+                        RichText::new("✖").color(theme::live())
+                    });
+                });
+                ui.end_row();
+                widgets::row_label(ui, "Plays");
+                egui::ComboBox::from_id_salt("pad_mode")
+                    .selected_text(match pad.mode {
+                        ferrous_core::PlayMode::OneShot => "One-shot",
+                        ferrous_core::PlayMode::Loop => "Loop",
+                        ferrous_core::PlayMode::Hold => "While held",
                     })
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut pad.retrigger, ferrous_core::Retrigger::Restart, "Restarts it");
-                        ui.selectable_value(&mut pad.retrigger, ferrous_core::Retrigger::Overlap, "Plays another copy");
-                        ui.selectable_value(&mut pad.retrigger, ferrous_core::Retrigger::StopIfPlaying, "Stops it");
+                        ui.selectable_value(
+                            &mut pad.mode,
+                            ferrous_core::PlayMode::OneShot,
+                            "One-shot",
+                        );
+                        ui.selectable_value(&mut pad.mode, ferrous_core::PlayMode::Loop, "Loop");
+                        ui.selectable_value(
+                            &mut pad.mode,
+                            ferrous_core::PlayMode::Hold,
+                            "While held",
+                        );
                     });
                 ui.end_row();
-            }
-            widgets::row_label(ui, "Volume");
-            ui.add(egui::Slider::new(&mut pad.volume, 0.0..=2.0).custom_formatter(|v, _| crate::mixer::fmt_db(v as f32)));
-            ui.end_row();
-            widgets::row_label(ui, "Color");
-            ui.horizontal(|ui| {
-                let c = hex_to_color(&pad.color).unwrap_or(Color32::GRAY);
-                let mut rgb = [c.r(), c.g(), c.b()];
-                if ui.color_edit_button_srgb(&mut rgb).changed() {
-                    pad.color = color_to_hex(rgb);
+                if pad.mode != ferrous_core::PlayMode::Hold {
+                    widgets::row_label(ui, "Pressed again");
+                    egui::ComboBox::from_id_salt("pad_retrigger")
+                        .selected_text(match pad.retrigger {
+                            ferrous_core::Retrigger::Restart => "Restarts it",
+                            ferrous_core::Retrigger::Overlap => "Plays another copy",
+                            ferrous_core::Retrigger::StopIfPlaying => "Stops it",
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut pad.retrigger,
+                                ferrous_core::Retrigger::Restart,
+                                "Restarts it",
+                            );
+                            ui.selectable_value(
+                                &mut pad.retrigger,
+                                ferrous_core::Retrigger::Overlap,
+                                "Plays another copy",
+                            );
+                            ui.selectable_value(
+                                &mut pad.retrigger,
+                                ferrous_core::Retrigger::StopIfPlaying,
+                                "Stops it",
+                            );
+                        });
+                    ui.end_row();
                 }
-                if ui.small_button("Default").clicked() {
-                    pad.color.clear();
-                }
+                widgets::row_label(ui, "Volume");
+                ui.add(
+                    egui::Slider::new(&mut pad.volume, 0.0..=2.0)
+                        .custom_formatter(|v, _| crate::mixer::fmt_db(v as f32)),
+                );
+                ui.end_row();
+                widgets::row_label(ui, "Color");
+                ui.horizontal(|ui| {
+                    let c = hex_to_color(&pad.color).unwrap_or(Color32::GRAY);
+                    let mut rgb = [c.r(), c.g(), c.b()];
+                    if ui.color_edit_button_srgb(&mut rgb).changed() {
+                        pad.color = color_to_hex(rgb);
+                    }
+                    if ui.small_button("Default").clicked() {
+                        pad.color.clear();
+                    }
+                });
+                ui.end_row();
             });
-            ui.end_row();
-        });
         if preview {
             let pad = self.settings.soundboard.pads[idx].clone();
             self.engine.soundboard().play(&pad);
         }
         if browse {
-            if let Some(path) = rfd::FileDialog::new().add_filter("Sound", &["wav", "mp3", "m4a", "aac", "flac", "wma", "ogg"]).pick_file() {
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("Sound", &["wav", "mp3", "m4a", "aac", "flac", "wma", "ogg"])
+                .pick_file()
+            {
                 self.settings.soundboard.pads[idx].file = path.display().to_string();
             }
         }
@@ -3225,15 +4457,26 @@ impl FerrousApp {
         let audio_apps = self.audio_apps.clone();
         let scene_names: Vec<String> = {
             let own = self.edit_scene().name.clone();
-            self.scenes.scenes.iter().map(|s| s.name.clone()).filter(|n| *n != own).collect()
+            self.scenes
+                .scenes
+                .iter()
+                .map(|s| s.name.clone())
+                .filter(|n| *n != own)
+                .collect()
         };
-        let clone_targets: Vec<(u64, String)> = self.clonable_items().into_iter().filter(|(i, _)| *i != id).collect();
+        let clone_targets: Vec<(u64, String)> = self
+            .clonable_items()
+            .into_iter()
+            .filter(|(i, _)| *i != id)
+            .collect();
         let video_devices = self.video_devices.clone();
         let dshow_audio = self.dshow_audio_devices.clone();
         let monitors = self.monitors.clone();
         let windows = self.windows.clone();
         let live_chain = self.engine.mixer().channel(&format!("source-{id}"));
-        let Some(item) = self.item_mut(id) else { return };
+        let Some(item) = self.item_mut(id) else {
+            return;
+        };
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             if part == PropsPart::All {
@@ -3564,7 +4807,13 @@ impl FerrousApp {
         if refresh_apps {
             self.audio_apps = ferrous_capture::list_audio_apps();
         }
-        if refresh_windows || (self.windows.is_empty() && matches!(self.item_mut(id).map(|i| &i.source), Some(SourceConfig::WindowCapture { .. } | SourceConfig::GameCapture { .. }))) {
+        if refresh_windows
+            || (self.windows.is_empty()
+                && matches!(
+                    self.item_mut(id).map(|i| &i.source),
+                    Some(SourceConfig::WindowCapture { .. } | SourceConfig::GameCapture { .. })
+                ))
+        {
             self.windows = ferrous_capture::list_windows();
         }
     }
@@ -3576,7 +4825,8 @@ impl FerrousApp {
     /// not roll them back.
     fn with_mixer_state(&self, mut new: Settings) -> Settings {
         let (a, b) = (&self.settings.audio, &mut new.audio);
-        (b.desktop_volume, b.mic_volume, b.desktop_muted, b.mic_muted) = (a.desktop_volume, a.mic_volume, a.desktop_muted, a.mic_muted);
+        (b.desktop_volume, b.mic_volume, b.desktop_muted, b.mic_muted) =
+            (a.desktop_volume, a.mic_volume, a.desktop_muted, a.mic_muted);
         b.desktop_filters = a.desktop_filters.clone();
         b.mic_filters = a.mic_filters.clone();
         new
@@ -3600,7 +4850,10 @@ impl FerrousApp {
         let style = crate::layout::style(ui.style().as_ref());
         let locked = self.settings.ui.lock_layout || self.settings.ui.simple_mode;
         let mates = self.layout.mates();
-        let mut tree = std::mem::replace(&mut self.layout.tree, egui_stack::DockState::new(Vec::new()));
+        let mut tree = std::mem::replace(
+            &mut self.layout.tree,
+            egui_stack::DockState::new(Vec::new()),
+        );
         // A tile holding one dock shows no tab bar, just a small title in its corner (the strip it
         // sits in is the drag handle); a tile holding several keeps its tabs to switch between.
         let mut solo = std::collections::HashSet::new();
@@ -3611,7 +4864,14 @@ impl FerrousApp {
                 solo.insert(leaf.tabs[0]);
             }
         }
-        let mut viewer = DockViewer { app: self, mates, closed: Vec::new(), locked, solo, close: Vec::new() };
+        let mut viewer = DockViewer {
+            app: self,
+            mates,
+            closed: Vec::new(),
+            locked,
+            solo,
+            close: Vec::new(),
+        };
         egui_stack::DockArea::new(&mut tree)
             .id(egui::Id::new("ember_docks"))
             .style(style)
@@ -3646,8 +4906,18 @@ impl FerrousApp {
         let rect = ui.available_rect_before_wrap();
         ui.allocate_rect(rect, egui::Sense::hover());
         ui.painter().rect_filled(rect, 0.0, theme::bg());
-        let Some(cfg) = self.settings.ui.custom_docks.iter().find(|c| c.id == id).cloned() else {
-            ui.put(rect, egui::Label::new(RichText::new("This dock was removed.").color(theme::muted())));
+        let Some(cfg) = self
+            .settings
+            .ui
+            .custom_docks
+            .iter()
+            .find(|c| c.id == id)
+            .cloned()
+        else {
+            ui.put(
+                rect,
+                egui::Label::new(RichText::new("This dock was removed.").color(theme::muted())),
+            );
             return;
         };
         let url = crate::webdock::normalize_url(&cfg.url);
@@ -3657,7 +4927,11 @@ impl FerrousApp {
                 ui.add_space((rect.height() / 2.0 - 50.0).max(0.0));
                 if url.is_empty() {
                     ui.label(RichText::new("No address set").strong());
-                    ui.label(RichText::new("View → Docks → Custom Browser Docks…").small().color(theme::muted()));
+                    ui.label(
+                        RichText::new("View → Docks → Custom Browser Docks…")
+                            .small()
+                            .color(theme::muted()),
+                    );
                     return;
                 }
                 match &error {
@@ -3668,22 +4942,39 @@ impl FerrousApp {
                         ui.label(RichText::new("Loading…").color(theme::muted()));
                     }
                     None => {
-                        ui.label(RichText::new("Live pages in docks need Windows (WebView2).").small().color(theme::muted()));
+                        ui.label(
+                            RichText::new("Live pages in docks need Windows (WebView2).")
+                                .small()
+                                .color(theme::muted()),
+                        );
                     }
                 }
-                ui.label(RichText::new(&url).small().monospace().color(theme::muted()));
-                if (error.is_some() || cfg!(not(windows))) && ui.button("Open in browser").clicked() {
+                ui.label(
+                    RichText::new(&url)
+                        .small()
+                        .monospace()
+                        .color(theme::muted()),
+                );
+                if (error.is_some() || cfg!(not(windows))) && ui.button("Open in browser").clicked()
+                {
                     crate::webdock::open_external(&url);
                 }
             });
         });
-        self.web_frames.push(crate::webdock::WebFrame { id, url, rect: rect.intersect(ui.clip_rect()), layer: ui.layer_id() });
+        self.web_frames.push(crate::webdock::WebFrame {
+            id,
+            url,
+            rect: rect.intersect(ui.clip_rect()),
+            layer: ui.layer_id(),
+        });
     }
 
     /// View → Docks → Custom Browser Docks…: add, rename, re-point or
     /// remove docks that show a web page.
     fn custom_docks_window(&mut self, ctx: &egui::Context) {
-        let Some(draft) = self.dock_editor.as_mut() else { return };
+        let Some(draft) = self.dock_editor.as_mut() else {
+            return;
+        };
         let mut open = true;
         let (mut apply, mut cancel) = (false, false);
         egui::Window::new("Custom Browser Docks").open(&mut open).collapsible(false).show(ctx, |ui| {
@@ -3759,7 +5050,9 @@ impl FerrousApp {
                 self.layout.open(crate::layout::Dock::Custom(d.id));
             }
             self.settings.ui.custom_docks = new;
-            let _ = self.library.save_profile(&self.active.profile, &self.settings);
+            let _ = self
+                .library
+                .save_profile(&self.active.profile, &self.settings);
         } else if cancel || !open {
             self.dock_editor = None;
         }
@@ -3804,31 +5097,77 @@ impl FerrousApp {
             self.preview(ui, full);
             if self.edit_scene().items.is_empty() && self.settings.ui.preview_enabled {
                 let p = ui.painter_at(full);
-                p.text(full.center() - Vec2::new(0.0, 12.0), Align2::CENTER_CENTER, "This scene is empty", egui::FontId::proportional(22.0), theme::text());
-                p.text(full.center() + Vec2::new(0.0, 18.0), Align2::CENTER_CENTER, "Add your screen, a game or a camera from the Sources panel", egui::FontId::proportional(14.0), theme::muted());
+                p.text(
+                    full.center() - Vec2::new(0.0, 12.0),
+                    Align2::CENTER_CENTER,
+                    "This scene is empty",
+                    egui::FontId::proportional(22.0),
+                    theme::text(),
+                );
+                p.text(
+                    full.center() + Vec2::new(0.0, 18.0),
+                    Align2::CENTER_CENTER,
+                    "Add your screen, a game or a camera from the Sources panel",
+                    egui::FontId::proportional(14.0),
+                    theme::muted(),
+                );
             }
             return;
         }
         // Studio mode: editable Preview | transition controls | live Program.
         let mid_w = 150.0;
         let half = (full.width() - mid_w) / 2.0;
-        let left = Rect::from_min_size(full.min + Vec2::new(0.0, 22.0), Vec2::new(half, full.height() - 22.0));
-        let mid = Rect::from_min_size(full.min + Vec2::new(half, 0.0), Vec2::new(mid_w, full.height()));
-        let right = Rect::from_min_size(full.min + Vec2::new(half + mid_w, 22.0), Vec2::new(half, full.height() - 22.0));
+        let left = Rect::from_min_size(
+            full.min + Vec2::new(0.0, 22.0),
+            Vec2::new(half, full.height() - 22.0),
+        );
+        let mid = Rect::from_min_size(
+            full.min + Vec2::new(half, 0.0),
+            Vec2::new(mid_w, full.height()),
+        );
+        let right = Rect::from_min_size(
+            full.min + Vec2::new(half + mid_w, 22.0),
+            Vec2::new(half, full.height() - 22.0),
+        );
         let p = ui.painter();
-        p.text(left.center_top() - Vec2::new(0.0, 12.0), Align2::CENTER_CENTER, "PREVIEW", egui::FontId::proportional(12.0), theme::muted());
-        p.text(right.center_top() - Vec2::new(0.0, 12.0), Align2::CENTER_CENTER, "PROGRAM", egui::FontId::proportional(12.0), theme::live());
+        p.text(
+            left.center_top() - Vec2::new(0.0, 12.0),
+            Align2::CENTER_CENTER,
+            "PREVIEW",
+            egui::FontId::proportional(12.0),
+            theme::muted(),
+        );
+        p.text(
+            right.center_top() - Vec2::new(0.0, 12.0),
+            Align2::CENTER_CENTER,
+            "PROGRAM",
+            egui::FontId::proportional(12.0),
+            theme::live(),
+        );
         self.preview(ui, left);
         self.program_view(ui, right);
-        ui.scope_builder(egui::UiBuilder::new().max_rect(mid.shrink2(Vec2::new(10.0, 0.0))), |ui| {
-            ui.add_space(full.height() / 2.0 - 70.0);
-            let t = &mut self.scenes.transition;
-            if ui.add_sized([ui.available_width(), 34.0], egui::Button::new(RichText::new("Transition ▶").strong()).fill(theme::accent().linear_multiply(0.5))).on_hover_text("Sends the preview scene to the live output using the chosen transition.").clicked() {
-                self.scenes.current = self.studio_scene.min(self.scenes.scenes.len() - 1);
-            }
-            ui.add_space(6.0);
-            transition_editor(ui, "tkind", t);
-        });
+        ui.scope_builder(
+            egui::UiBuilder::new().max_rect(mid.shrink2(Vec2::new(10.0, 0.0))),
+            |ui| {
+                ui.add_space(full.height() / 2.0 - 70.0);
+                let t = &mut self.scenes.transition;
+                if ui
+                    .add_sized(
+                        [ui.available_width(), 34.0],
+                        egui::Button::new(RichText::new("Transition ▶").strong())
+                            .fill(theme::accent().linear_multiply(0.5)),
+                    )
+                    .on_hover_text(
+                        "Sends the preview scene to the live output using the chosen transition.",
+                    )
+                    .clicked()
+                {
+                    self.scenes.current = self.studio_scene.min(self.scenes.scenes.len() - 1);
+                }
+                ui.add_space(6.0);
+                transition_editor(ui, "tkind", t);
+            },
+        );
     }
 
     fn program_view(&mut self, ui: &mut egui::Ui, avail: Rect) {
@@ -3841,16 +5180,30 @@ impl FerrousApp {
         if !self.settings.ui.preview_enabled {
             self.preview_disabled_overlay(ui, rect);
         } else if let Some(id) = self.program_texture() {
-            painter.image(id, rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+            painter.image(
+                id,
+                rect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
         }
-        painter.rect_stroke(rect, 0, Stroke::new(1.5, theme::live()), StrokeKind::Outside);
+        painter.rect_stroke(
+            rect,
+            0,
+            Stroke::new(1.5, theme::live()),
+            StrokeKind::Outside,
+        );
     }
 
     /// Remembers how many pixels wide a preview was drawn this frame, so the
     /// engine renders it at exactly that size (and only while it's shown).
     fn note_preview_drawn(&mut self, ui: &egui::Ui, rect: Rect, vert: bool) {
         let px = (rect.width() * ui.ctx().pixels_per_point()).round() as u32;
-        let slot = if vert { &mut self.preview_px.1 } else { &mut self.preview_px.0 };
+        let slot = if vert {
+            &mut self.preview_px.1
+        } else {
+            &mut self.preview_px.0
+        };
         *slot = (*slot).max(px.max(1));
         // It just became visible: apply that next frame rather than waiting
         // for the slow UI tick, since no preview frames are coming to wake us.
@@ -3861,8 +5214,15 @@ impl FerrousApp {
 
     fn preview_disabled_overlay(&mut self, ui: &mut egui::Ui, rect: Rect) {
         let painter = ui.painter_at(rect);
-        painter.text(rect.center() - Vec2::new(0.0, 14.0), Align2::CENTER_CENTER, "Preview disabled", egui::FontId::proportional(16.0), theme::muted());
-        let b = Rect::from_center_size(rect.center() + Vec2::new(0.0, 16.0), Vec2::new(130.0, 26.0));
+        painter.text(
+            rect.center() - Vec2::new(0.0, 14.0),
+            Align2::CENTER_CENTER,
+            "Preview disabled",
+            egui::FontId::proportional(16.0),
+            theme::muted(),
+        );
+        let b =
+            Rect::from_center_size(rect.center() + Vec2::new(0.0, 16.0), Vec2::new(130.0, 26.0));
         if ui.put(b, egui::Button::new("Enable preview")).clicked() {
             self.settings.ui.preview_enabled = true;
         }
@@ -3872,26 +5232,48 @@ impl FerrousApp {
     /// disabled, minimised or with no preview dock on screen; otherwise at
     /// the size it was drawn last frame and at the chosen rate.
     fn sync_preview_config(&mut self, ctx: &egui::Context) {
-        let (minimised, inactive) = ctx.input(|i| (i.viewport().minimized.unwrap_or(false), i.viewport().focused == Some(false)));
+        let (minimised, inactive) = ctx.input(|i| {
+            (
+                i.viewport().minimized.unwrap_or(false),
+                i.viewport().focused == Some(false),
+            )
+        });
         let (main_px, vert_px) = std::mem::take(&mut self.preview_px);
         let (cw, _) = self.canvas_size();
         let vw = self.vertical_size().map(|(w, _)| w).unwrap_or(1080.0);
         // Rounded up to 64 px so resizing a dock doesn't change it every frame.
-        let fit = |px: u32, max: f32| -> u32 { (px.div_ceil(64) * 64).clamp(160, (max as u32).max(160)) };
+        let fit =
+            |px: u32, max: f32| -> u32 { (px.div_ceil(64) * 64).clamp(160, (max as u32).max(160)) };
         let cfg = ferrous_engine::PreviewConfig {
-            enabled: self.settings.ui.preview_enabled && (!minimised || self.projector_open) && (main_px > 0 || vert_px > 0 || self.projector_open),
+            enabled: self.settings.ui.preview_enabled
+                && (!minimised || self.projector_open)
+                && (main_px > 0 || vert_px > 0 || self.projector_open),
             // Nothing on screen shows the main canvas (its Preview dock closed, vertical-only): don't
             // draw its preview at all.
             main: main_px > 0 || self.projector_open,
             vertical: vert_px > 0,
             // Behind a game the preview is rarely looked at: 30 fps at most (a lower cap of the user's stays).
-            max_fps: match (inactive && self.settings.ui.preview_slow_when_inactive, self.settings.ui.preview_max_fps) {
+            max_fps: match (
+                inactive && self.settings.ui.preview_slow_when_inactive,
+                self.settings.ui.preview_max_fps,
+            ) {
                 (true, 0) => 30,
                 (true, n) => n.min(30),
                 (false, n) => n,
             },
-            width: if main_px > 0 { fit(main_px, cw) } else { self.preview_sent.map_or(1280, |c| c.width) },
-            vertical_width: if vert_px > 0 { fit(vert_px >> self.settings.ui.vertical_preview_detail.min(2), vw) } else { self.preview_sent.map_or(720, |c| c.vertical_width) },
+            width: if main_px > 0 {
+                fit(main_px, cw)
+            } else {
+                self.preview_sent.map_or(1280, |c| c.width)
+            },
+            vertical_width: if vert_px > 0 {
+                fit(
+                    vert_px >> self.settings.ui.vertical_preview_detail.min(2),
+                    vw,
+                )
+            } else {
+                self.preview_sent.map_or(720, |c| c.vertical_width)
+            },
         };
         if self.preview_sent != Some(cfg) {
             self.engine.set_preview_config(cfg);
@@ -3900,27 +5282,50 @@ impl FerrousApp {
     }
 
     fn vertical_size(&self) -> Option<(f32, f32)> {
-        self.engine.settings().video.vertical.map(|(w, h)| ((w & !1) as f32, (h & !1) as f32))
+        self.engine
+            .settings()
+            .video
+            .vertical
+            .map(|(w, h)| ((w & !1) as f32, (h & !1) as f32))
     }
 
     /// An item's transform and visibility on the main or vertical canvas.
-    fn layout_of(&self, vert: bool, item: &ferrous_core::SceneItem, size: (u32, u32)) -> (Transform, bool) {
+    fn layout_of(
+        &self,
+        vert: bool,
+        item: &ferrous_core::SceneItem,
+        size: (u32, u32),
+    ) -> (Transform, bool) {
         match (vert, self.vertical_size()) {
             (true, Some((w, h))) => {
                 let _ = size;
                 let (mw, mh) = self.canvas_size();
-                self.edit_scene().vertical_layout(item, (w as u32, h as u32), (mw as u32, mh as u32))
+                self.edit_scene().vertical_layout(
+                    item,
+                    (w as u32, h as u32),
+                    (mw as u32, mh as u32),
+                )
             }
             _ => (item.transform, item.visible),
         }
     }
 
-    fn set_layout(&mut self, vert: bool, id: u64, size: (u32, u32), f: impl FnOnce(&mut Transform)) {
+    fn set_layout(
+        &mut self,
+        vert: bool,
+        id: u64,
+        size: (u32, u32),
+        f: impl FnOnce(&mut Transform),
+    ) {
         if vert {
             if let Some((w, h)) = self.vertical_size() {
                 let _ = size;
                 let (mw, mh) = self.canvas_size();
-                if let Some(p) = self.edit_scene_mut().vertical_placement_mut(id, (w as u32, h as u32), (mw as u32, mh as u32)) {
+                if let Some(p) = self.edit_scene_mut().vertical_placement_mut(
+                    id,
+                    (w as u32, h as u32),
+                    (mw as u32, mh as u32),
+                ) {
                     f(&mut p.transform);
                 }
             }
@@ -3934,30 +5339,63 @@ impl FerrousApp {
     }
 
     fn canvas_pane(&mut self, ui: &mut egui::Ui, avail: Rect, vert: bool) {
-        let (cw, ch) = if vert { self.vertical_size().unwrap_or((1080.0, 1920.0)) } else { self.canvas_size() };
+        let (cw, ch) = if vert {
+            self.vertical_size().unwrap_or((1080.0, 1920.0))
+        } else {
+            self.canvas_size()
+        };
         let scale = (avail.width() / cw).min(avail.height() / ch).max(0.01);
         let size = Vec2::new(cw * scale, ch * scale);
         let rect = Rect::from_center_size(avail.center(), size);
         // Interact over the whole pane so handles that stick out past the
         // canvas (the rotation knob of an item at the top edge) still work.
         ui.allocate_rect(rect, Sense::hover());
-        let resp = ui.interact(avail.intersect(ui.clip_rect()), ui.id().with(("canvas", vert)), Sense::click_and_drag());
+        let resp = ui.interact(
+            avail.intersect(ui.clip_rect()),
+            ui.id().with(("canvas", vert)),
+            Sense::click_and_drag(),
+        );
         let painter = ui.painter_at(avail);
 
         painter.rect_filled(rect, 0, Color32::BLACK);
         self.note_preview_drawn(ui, rect, vert);
-        let tex = if vert { self.window_vertical.map(|(_, id)| id).or_else(|| self.vertical_tex.as_ref().map(|t| t.id())) } else if self.studio_mode { self.studio_tex.as_ref().map(|t| t.id()) } else { self.program_texture() };
+        let tex = if vert {
+            self.window_vertical
+                .map(|(_, id)| id)
+                .or_else(|| self.vertical_tex.as_ref().map(|t| t.id()))
+        } else if self.studio_mode {
+            self.studio_tex.as_ref().map(|t| t.id())
+        } else {
+            self.program_texture()
+        };
         if !self.settings.ui.preview_enabled {
             self.preview_disabled_overlay(ui, rect);
         } else if let Some(tex) = tex {
-            painter.image(tex, rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+            painter.image(
+                tex,
+                rect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
         } else {
-            painter.text(rect.center(), Align2::CENTER_CENTER, "Starting…", egui::FontId::proportional(16.0), theme::muted());
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                "Starting…",
+                egui::FontId::proportional(16.0),
+                theme::muted(),
+            );
         }
-        painter.rect_stroke(rect, 0, Stroke::new(1.0, theme::border()), StrokeKind::Outside);
+        painter.rect_stroke(
+            rect,
+            0,
+            Stroke::new(1.0, theme::border()),
+            StrokeKind::Outside,
+        );
 
         let to_screen = |x: f32, y: f32| Pos2::new(rect.left() + x * scale, rect.top() + y * scale);
-        let to_canvas = |p: Pos2| Pos2::new((p.x - rect.left()) / scale, (p.y - rect.top()) / scale);
+        let to_canvas =
+            |p: Pos2| Pos2::new((p.x - rect.left()) / scale, (p.y - rect.top()) / scale);
 
         // Visible items, topmost first, for hit testing.
         let items: Vec<(u64, bool, (u32, u32), Transform)> = self
@@ -3984,17 +5422,28 @@ impl FerrousApp {
                 Some((i.id, i.locked, (w, h), t))
             })
             .collect();
-        let hit = |cp: Pos2| items.iter().find(|i| i.3.contains(i.2 .0, i.2 .1, cp.x, cp.y));
+        let hit = |cp: Pos2| {
+            items
+                .iter()
+                .find(|i| i.3.contains(i.2 .0, i.2 .1, cp.x, cp.y))
+        };
 
         // Right-click: select what's under the pointer and show its menu
         // (as in OBS), followed by the preview options.
         if resp.secondary_clicked() {
-            self.selected = resp.interact_pointer_pos().and_then(|p| hit(to_canvas(p))).map(|i| i.0);
+            self.selected = resp
+                .interact_pointer_pos()
+                .and_then(|p| hit(to_canvas(p)))
+                .map(|i| i.0);
         }
         // On the vertical canvas "Hide" means hidden there only.
         let target = self.selected.and_then(|id| {
             let it = self.edit_scene().items.iter().find(|i| i.id == id)?;
-            let visible = if vert { self.layout_of(true, it, (0, 0)).1 } else { it.visible };
+            let visible = if vert {
+                self.layout_of(true, it, (0, 0)).1
+            } else {
+                it.visible
+            };
             Some((id, self.menu_state(it, visible)))
         });
         let mut menu_action = None;
@@ -4011,9 +5460,9 @@ impl FerrousApp {
 
         let handle_size = 10.0;
         let rot_arm = 26.0; // screen px from the top edge to the rotation knob
-        // Screen positions of the selected item's resize and rotate handles.
-        // Screen positions of the eight handles, the top-middle point and the
-        // rotation knob above it.
+                            // Screen positions of the selected item's resize and rotate handles.
+                            // Screen positions of the eight handles, the top-middle point and the
+                            // rotation knob above it.
         let handles = |t: &Transform, src: (u32, u32)| -> ([Pos2; 8], Pos2, Pos2) {
             let pts = HANDLES.map(|(fx, fy)| {
                 let (x, y) = t.point(src.0, src.1, fx, fy);
@@ -4027,15 +5476,25 @@ impl FerrousApp {
         };
         let handle_at = |t: &Transform, src: (u32, u32), p: Pos2| -> Option<(f32, f32)> {
             let (pts, ..) = handles(t, src);
-            HANDLES.iter().zip(pts).find(|(_, hp)| (p - *hp).length() <= handle_size).map(|(h, _)| *h)
+            HANDLES
+                .iter()
+                .zip(pts)
+                .find(|(_, hp)| (p - *hp).length() <= handle_size)
+                .map(|(h, _)| *h)
         };
-        let selected_item = self.selected.and_then(|id| items.iter().find(|i| i.0 == id)).copied();
+        let selected_item = self
+            .selected
+            .and_then(|id| items.iter().find(|i| i.0 == id))
+            .copied();
 
         if resp.drag_started() {
             // Hit-test where the button went down, not where the pointer is
             // once egui has decided it's a drag (a few pixels later), so a
             // quick grab of a small handle still gets the handle.
-            if let Some(p) = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos()) {
+            if let Some(p) = ui
+                .input(|i| i.pointer.press_origin())
+                .or(resp.interact_pointer_pos())
+            {
                 let cp = to_canvas(p);
                 let mut started = false;
                 if let Some((id, locked, src, t)) = selected_item.filter(|(id, _, src, t)| {
@@ -4046,10 +5505,24 @@ impl FerrousApp {
                 }) {
                     let (_, _, knob) = handles(&t, src);
                     if !locked && (p - knob).length() <= handle_size {
-                        self.drag = Some(Drag { id, mode: DragMode::Rotate, start_pointer: cp, start: t, src_size: src, vert });
+                        self.drag = Some(Drag {
+                            id,
+                            mode: DragMode::Rotate,
+                            start_pointer: cp,
+                            start: t,
+                            src_size: src,
+                            vert,
+                        });
                         started = true;
                     } else if let Some(h) = handle_at(&t, src, p).filter(|_| !locked) {
-                        self.drag = Some(Drag { id, mode: DragMode::Handle(h), start_pointer: cp, start: t, src_size: src, vert });
+                        self.drag = Some(Drag {
+                            id,
+                            mode: DragMode::Handle(h),
+                            start_pointer: cp,
+                            start: t,
+                            src_size: src,
+                            vert,
+                        });
                         started = true;
                     }
                 }
@@ -4057,7 +5530,14 @@ impl FerrousApp {
                     if let Some(it) = hit(cp) {
                         self.selected = Some(it.0);
                         if !it.1 {
-                            self.drag = Some(Drag { id: it.0, mode: DragMode::Move, start_pointer: cp, start: it.3, src_size: it.2, vert });
+                            self.drag = Some(Drag {
+                                id: it.0,
+                                mode: DragMode::Move,
+                                start_pointer: cp,
+                                start: it.3,
+                                src_size: it.2,
+                                vert,
+                            });
                         }
                     }
                 }
@@ -4065,13 +5545,20 @@ impl FerrousApp {
         }
         if resp.clicked() {
             if let Some(p) = resp.interact_pointer_pos() {
-                let on_knob = selected_item.is_some_and(|(id, _, src, t)| (p - handles(&t, src).2).length() <= handle_size && (t.contains(src.0, src.1, to_canvas(p).x, to_canvas(p).y) || hit(to_canvas(p)).is_none_or(|o| o.0 == id)));
+                let on_knob = selected_item.is_some_and(|(id, _, src, t)| {
+                    (p - handles(&t, src).2).length() <= handle_size
+                        && (t.contains(src.0, src.1, to_canvas(p).x, to_canvas(p).y)
+                            || hit(to_canvas(p)).is_none_or(|o| o.0 == id))
+                });
                 if !on_knob {
                     self.selected = hit(to_canvas(p)).map(|i| i.0);
                 }
             }
         }
-        if let (Some(drag), Some(p)) = (self.drag.as_ref().filter(|d| d.vert == vert), resp.interact_pointer_pos()) {
+        if let (Some(drag), Some(p)) = (
+            self.drag.as_ref().filter(|d| d.vert == vert),
+            resp.interact_pointer_pos(),
+        ) {
             let cp = to_canvas(p);
             let d = cp - drag.start_pointer;
             let (id, mode, start, src) = (drag.id, drag.mode, drag.start, drag.src_size);
@@ -4104,7 +5591,11 @@ impl FerrousApp {
                     DragMode::Handle(h) => {
                         // Corners keep the shape (Shift: free), edges stretch,
                         // Alt crops instead; the opposite side stays put.
-                        let how = if !snap { ferrous_core::HandleDrag::Crop } else { ferrous_core::HandleDrag::Scale { free: shift } };
+                        let how = if !snap {
+                            ferrous_core::HandleDrag::Crop
+                        } else {
+                            ferrous_core::HandleDrag::Scale { free: shift }
+                        };
                         *tf = start.drag_handle(src.0, src.1, h, (d.x, d.y), how);
                     }
                     DragMode::Rotate => {
@@ -4121,7 +5612,11 @@ impl FerrousApp {
                                 }
                             }
                         }
-                        tf.rotation = if deg >= 359.95 { 0.0 } else { (deg * 10.0).round() / 10.0 };
+                        tf.rotation = if deg >= 359.95 {
+                            0.0
+                        } else {
+                            (deg * 10.0).round() / 10.0
+                        };
                     }
                 }
             });
@@ -4132,39 +5627,80 @@ impl FerrousApp {
 
         // Selection outline, resize handle and rotation knob.
         if let Some((t, src, locked)) = self.selected.and_then(|id| {
-            self.edit_scene().items.iter().find(|i| i.id == id).and_then(|i| {
-                let ((w, h), _) = self.engine.source_info(id)?;
-                let (t, _) = self.layout_of(vert, i, (w, h));
-                Some((t, (w, h), i.locked))
-            })
+            self.edit_scene()
+                .items
+                .iter()
+                .find(|i| i.id == id)
+                .and_then(|i| {
+                    let ((w, h), _) = self.engine.source_info(id)?;
+                    let (t, _) = self.layout_of(vert, i, (w, h));
+                    Some((t, (w, h), i.locked))
+                })
         }) {
             let color = theme::accent();
             // A locked source shows no outline at all (as in OBS): it's out of the way until unlocked.
             if !locked {
                 let k = t.corners(src.0, src.1).map(|(x, y)| to_screen(x, y));
-                painter.add(egui::Shape::closed_line(k.to_vec(), Stroke::new(1.5, color)));
+                painter.add(egui::Shape::closed_line(
+                    k.to_vec(),
+                    Stroke::new(1.5, color),
+                ));
             }
             if !locked {
                 let (pts, top_mid, knob) = handles(&t, src);
                 for hp in pts {
                     let r = Rect::from_center_size(hp, Vec2::splat(handle_size - 2.0));
                     painter.rect_filled(r, CornerRadius::same(2), color);
-                    painter.rect_stroke(r, CornerRadius::same(2), Stroke::new(1.0, theme::bg()), StrokeKind::Outside);
+                    painter.rect_stroke(
+                        r,
+                        CornerRadius::same(2),
+                        Stroke::new(1.0, theme::bg()),
+                        StrokeKind::Outside,
+                    );
                 }
                 let alt = ui.input(|i| i.modifiers.alt);
-                let active = self.drag.as_ref().and_then(|d| if let DragMode::Handle(h) = d.mode { Some(h) } else { None });
-                if let Some(h) = active.or_else(|| resp.hover_pos().and_then(|p| handle_at(&t, src, p))) {
+                let active = self.drag.as_ref().and_then(|d| {
+                    if let DragMode::Handle(h) = d.mode {
+                        Some(h)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(h) =
+                    active.or_else(|| resp.hover_pos().and_then(|p| handle_at(&t, src, p)))
+                {
                     ui.ctx().set_cursor_icon(handle_cursor(h, alt));
                 }
                 painter.line_segment([top_mid, knob], Stroke::new(1.0, color));
-                let hot = resp.hover_pos().is_some_and(|p| (p - knob).length() <= handle_size) || self.drag.as_ref().is_some_and(|d| matches!(d.mode, DragMode::Rotate));
+                let hot = resp
+                    .hover_pos()
+                    .is_some_and(|p| (p - knob).length() <= handle_size)
+                    || self
+                        .drag
+                        .as_ref()
+                        .is_some_and(|d| matches!(d.mode, DragMode::Rotate));
                 painter.circle_filled(knob, if hot { 6.5 } else { 5.0 }, color);
-                painter.circle_stroke(knob, if hot { 6.5 } else { 5.0 }, Stroke::new(1.0, theme::bg()));
+                painter.circle_stroke(
+                    knob,
+                    if hot { 6.5 } else { 5.0 },
+                    Stroke::new(1.0, theme::bg()),
+                );
                 if hot {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::Alias);
                 }
-                if t.is_rotated() || self.drag.as_ref().is_some_and(|d| matches!(d.mode, DragMode::Rotate)) {
-                    painter.text(knob + Vec2::new(10.0, -10.0), Align2::LEFT_BOTTOM, format!("{:.1}°", t.rotation), egui::FontId::proportional(11.0), color);
+                if t.is_rotated()
+                    || self
+                        .drag
+                        .as_ref()
+                        .is_some_and(|d| matches!(d.mode, DragMode::Rotate))
+                {
+                    painter.text(
+                        knob + Vec2::new(10.0, -10.0),
+                        Align2::LEFT_BOTTOM,
+                        format!("{:.1}°", t.rotation),
+                        egui::FontId::proportional(11.0),
+                        color,
+                    );
                 }
             }
         }
@@ -4173,7 +5709,9 @@ impl FerrousApp {
     /// Per-channel window: filters (and, for devices, persisted settings).
     #[allow(deprecated)]
     fn audio_props_window(&mut self, ctx: &egui::Context) {
-        let Some(id) = self.audio_props.clone() else { return };
+        let Some(id) = self.audio_props.clone() else {
+            return;
+        };
         let Some(ch) = self.engine.mixer().channel(&id) else {
             self.audio_props = None;
             return;
@@ -4181,126 +5719,200 @@ impl FerrousApp {
         let mut open = true;
         let mut settings_changed = false;
         let title = format!("Audio: {}", ch.name.lock());
-        egui::Window::new(title).id(egui::Id::new(("audio_props", &id))).open(&mut open).default_width(380.0).show(ctx, |ui| {
-            // Tracks and monitoring live on the channel; persist them where the channel's settings live.
-            let item_id: Option<u64> = id.strip_prefix("source-").and_then(|n| n.parse().ok());
-            let extra = self.settings.audio.extra_inputs.iter().find(|e| e.id == id).cloned();
-            let (mut tracks, mut monitor) = match (id.as_str(), &extra) {
-                ("desktop", _) => (self.settings.audio.desktop_tracks, self.settings.audio.desktop_monitor),
-                ("mic", _) => (self.settings.audio.mic_tracks, self.settings.audio.mic_monitor),
-                (_, Some(e)) => (e.tracks, e.monitor),
-                _ => item_id.and_then(|i| self.item_mut(i)).map(|it| (it.audio_tracks, it.audio_monitor)).unwrap_or((1, 0)),
-            };
-            let mut delay = match (id.as_str(), &extra) {
-                ("desktop", _) => self.settings.audio.desktop_delay_ms,
-                ("mic", _) => self.settings.audio.mic_delay_ms,
-                (_, Some(e)) => e.delay_ms,
-                _ => item_id.and_then(|i| self.item_mut(i)).map(|it| it.audio_sync_ms).unwrap_or(0),
-            };
-            let d0 = delay;
-            let (t0, m0) = (tracks, monitor);
-            widgets::section_title(ui, "Tracks");
-            ui.horizontal(|ui| {
-                for t in 0..6 {
-                    let mut on = tracks & (1 << t) != 0;
-                    if ui.checkbox(&mut on, format!("{}", t + 1)).changed() {
-                        tracks ^= 1 << t;
+        egui::Window::new(title)
+            .id(egui::Id::new(("audio_props", &id)))
+            .open(&mut open)
+            .default_width(380.0)
+            .show(ctx, |ui| {
+                // Tracks and monitoring live on the channel; persist them where the channel's settings live.
+                let item_id: Option<u64> = id.strip_prefix("source-").and_then(|n| n.parse().ok());
+                let extra = self
+                    .settings
+                    .audio
+                    .extra_inputs
+                    .iter()
+                    .find(|e| e.id == id)
+                    .cloned();
+                let (mut tracks, mut monitor) = match (id.as_str(), &extra) {
+                    ("desktop", _) => (
+                        self.settings.audio.desktop_tracks,
+                        self.settings.audio.desktop_monitor,
+                    ),
+                    ("mic", _) => (
+                        self.settings.audio.mic_tracks,
+                        self.settings.audio.mic_monitor,
+                    ),
+                    (_, Some(e)) => (e.tracks, e.monitor),
+                    _ => item_id
+                        .and_then(|i| self.item_mut(i))
+                        .map(|it| (it.audio_tracks, it.audio_monitor))
+                        .unwrap_or((1, 0)),
+                };
+                let mut delay = match (id.as_str(), &extra) {
+                    ("desktop", _) => self.settings.audio.desktop_delay_ms,
+                    ("mic", _) => self.settings.audio.mic_delay_ms,
+                    (_, Some(e)) => e.delay_ms,
+                    _ => item_id
+                        .and_then(|i| self.item_mut(i))
+                        .map(|it| it.audio_sync_ms)
+                        .unwrap_or(0),
+                };
+                let d0 = delay;
+                let (t0, m0) = (tracks, monitor);
+                widgets::section_title(ui, "Tracks");
+                ui.horizontal(|ui| {
+                    for t in 0..6 {
+                        let mut on = tracks & (1 << t) != 0;
+                        if ui.checkbox(&mut on, format!("{}", t + 1)).changed() {
+                            tracks ^= 1 << t;
+                        }
+                    }
+                });
+                widgets::section_title(ui, "Sync offset");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut delay)
+                            .range(0..=ferrous_audio::MAX_DELAY_MS)
+                            .speed(5)
+                            .suffix(" ms"),
+                    );
+                    ui.label(
+                        RichText::new("Holds this audio back to line it up with the picture.")
+                            .small()
+                            .color(theme::muted()),
+                    );
+                });
+                widgets::section_title(ui, "Monitoring");
+                egui::ComboBox::from_id_salt("mon")
+                    .selected_text(
+                        ["Off", "Monitor only (mute output)", "Monitor and output"]
+                            [monitor.min(2) as usize],
+                    )
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut monitor, 0, "Off");
+                        ui.selectable_value(&mut monitor, 1, "Monitor only (mute output)");
+                        ui.selectable_value(&mut monitor, 2, "Monitor and output");
+                    });
+                if monitor != 0 && id == "desktop" {
+                    ui.colored_label(
+                        theme::warn(),
+                        "Monitoring desktop audio on the same device will echo.",
+                    );
+                }
+                if (tracks, monitor) != (t0, m0) {
+                    match id.as_str() {
+                        "desktop" => {
+                            self.settings.audio.desktop_tracks = tracks;
+                            self.settings.audio.desktop_monitor = monitor;
+                            settings_changed = true;
+                        }
+                        "mic" => {
+                            self.settings.audio.mic_tracks = tracks;
+                            self.settings.audio.mic_monitor = monitor;
+                            settings_changed = true;
+                        }
+                        _ if extra.is_some() => {
+                            if let Some(e) = self
+                                .settings
+                                .audio
+                                .extra_inputs
+                                .iter_mut()
+                                .find(|e| e.id == id)
+                            {
+                                e.tracks = tracks;
+                                e.monitor = monitor;
+                            }
+                            settings_changed = true;
+                        }
+                        _ => {
+                            if let Some(it) = item_id.and_then(|i| self.item_mut(i)) {
+                                it.audio_tracks = tracks;
+                                it.audio_monitor = monitor;
+                            }
+                        }
                     }
                 }
-            });
-            widgets::section_title(ui, "Sync offset");
-            ui.horizontal(|ui| {
-                ui.add(egui::DragValue::new(&mut delay).range(0..=ferrous_audio::MAX_DELAY_MS).speed(5).suffix(" ms"));
-                ui.label(RichText::new("Holds this audio back to line it up with the picture.").small().color(theme::muted()));
-            });
-            widgets::section_title(ui, "Monitoring");
-            egui::ComboBox::from_id_salt("mon").selected_text(["Off", "Monitor only (mute output)", "Monitor and output"][monitor.min(2) as usize]).show_ui(ui, |ui| {
-                ui.selectable_value(&mut monitor, 0, "Off");
-                ui.selectable_value(&mut monitor, 1, "Monitor only (mute output)");
-                ui.selectable_value(&mut monitor, 2, "Monitor and output");
-            });
-            if monitor != 0 && id == "desktop" {
-                ui.colored_label(theme::warn(), "Monitoring desktop audio on the same device will echo.");
-            }
-            if (tracks, monitor) != (t0, m0) {
+                if delay != d0 {
+                    match id.as_str() {
+                        "desktop" => {
+                            self.settings.audio.desktop_delay_ms = delay;
+                            settings_changed = true;
+                        }
+                        "mic" => {
+                            self.settings.audio.mic_delay_ms = delay;
+                            settings_changed = true;
+                        }
+                        _ if extra.is_some() => {
+                            if let Some(e) = self
+                                .settings
+                                .audio
+                                .extra_inputs
+                                .iter_mut()
+                                .find(|e| e.id == id)
+                            {
+                                e.delay_ms = delay;
+                            }
+                            settings_changed = true;
+                        }
+                        _ => {
+                            if let Some(it) = item_id.and_then(|i| self.item_mut(i)) {
+                                it.audio_sync_ms = delay;
+                            }
+                        }
+                    }
+                }
+                ui.separator();
+                widgets::section_title(ui, "Filters");
                 match id.as_str() {
-                    "desktop" => {
-                        self.settings.audio.desktop_tracks = tracks;
-                        self.settings.audio.desktop_monitor = monitor;
-                        settings_changed = true;
+                    "desktop" | "mic" => {
+                        let list = if id == "desktop" {
+                            &mut self.settings.audio.desktop_filters
+                        } else {
+                            &mut self.settings.audio.mic_filters
+                        };
+                        let before = list.clone();
+                        crate::filters_ui::audio_filters(ui, &id, list, Some(&ch.filters));
+                        settings_changed |= *list != before;
                     }
-                    "mic" => {
-                        self.settings.audio.mic_tracks = tracks;
-                        self.settings.audio.mic_monitor = monitor;
-                        settings_changed = true;
-                    }
-                    _ if extra.is_some() => {
-                        if let Some(e) = self.settings.audio.extra_inputs.iter_mut().find(|e| e.id == id) {
-                            e.tracks = tracks;
-                            e.monitor = monitor;
+                    other if extra.is_some() => {
+                        if let Some(e) = self
+                            .settings
+                            .audio
+                            .extra_inputs
+                            .iter_mut()
+                            .find(|e| e.id == other)
+                        {
+                            let before = e.filters.clone();
+                            crate::filters_ui::audio_filters(
+                                ui,
+                                other,
+                                &mut e.filters,
+                                Some(&ch.filters),
+                            );
+                            settings_changed |= e.filters != before;
                         }
-                        settings_changed = true;
                     }
-                    _ => {
-                        if let Some(it) = item_id.and_then(|i| self.item_mut(i)) {
-                            it.audio_tracks = tracks;
-                            it.audio_monitor = monitor;
-                        }
-                    }
-                }
-            }
-            if delay != d0 {
-                match id.as_str() {
-                    "desktop" => {
-                        self.settings.audio.desktop_delay_ms = delay;
-                        settings_changed = true;
-                    }
-                    "mic" => {
-                        self.settings.audio.mic_delay_ms = delay;
-                        settings_changed = true;
-                    }
-                    _ if extra.is_some() => {
-                        if let Some(e) = self.settings.audio.extra_inputs.iter_mut().find(|e| e.id == id) {
-                            e.delay_ms = delay;
-                        }
-                        settings_changed = true;
-                    }
-                    _ => {
-                        if let Some(it) = item_id.and_then(|i| self.item_mut(i)) {
-                            it.audio_sync_ms = delay;
+                    other => {
+                        let item_id: Option<u64> =
+                            other.strip_prefix("source-").and_then(|n| n.parse().ok());
+                        if let Some(item) = item_id.and_then(|i| self.item_mut(i)) {
+                            crate::filters_ui::audio_filters(
+                                ui,
+                                other,
+                                &mut item.audio_filters,
+                                Some(&ch.filters),
+                            );
                         }
                     }
                 }
-            }
-            ui.separator();
-            widgets::section_title(ui, "Filters");
-            match id.as_str() {
-                "desktop" | "mic" => {
-                    let list = if id == "desktop" { &mut self.settings.audio.desktop_filters } else { &mut self.settings.audio.mic_filters };
-                    let before = list.clone();
-                    crate::filters_ui::audio_filters(ui, &id, list, Some(&ch.filters));
-                    settings_changed |= *list != before;
-                }
-                other if extra.is_some() => {
-                    if let Some(e) = self.settings.audio.extra_inputs.iter_mut().find(|e| e.id == other) {
-                        let before = e.filters.clone();
-                        crate::filters_ui::audio_filters(ui, other, &mut e.filters, Some(&ch.filters));
-                        settings_changed |= e.filters != before;
-                    }
-                }
-                other => {
-                    let item_id: Option<u64> = other.strip_prefix("source-").and_then(|n| n.parse().ok());
-                    if let Some(item) = item_id.and_then(|i| self.item_mut(i)) {
-                        crate::filters_ui::audio_filters(ui, other, &mut item.audio_filters, Some(&ch.filters));
-                    }
-                }
-            }
-        });
+            });
         if settings_changed {
             if let Err(e) = self.engine.apply_settings(self.settings.clone()) {
                 self.toast(e.to_string(), true);
             }
-            let _ = self.library.save_profile(&self.active.profile, &self.settings);
+            let _ = self
+                .library
+                .save_profile(&self.active.profile, &self.settings);
         }
         if !open {
             self.audio_props = None;
@@ -4367,7 +5979,14 @@ impl FerrousApp {
         if simple {
             self.studio_mode = false;
         }
-        self.toast(if simple { "Simple mode: just the essentials." } else { "Advanced mode: every panel and menu." }, false);
+        self.toast(
+            if simple {
+                "Simple mode: just the essentials."
+            } else {
+                "Advanced mode: every panel and menu."
+            },
+            false,
+        );
     }
 
     /// Start (or stop) recording / streaming from a button: when starting,
@@ -4378,7 +5997,11 @@ impl FerrousApp {
             Kind::Record => (self.engine.is_recording(), HotkeyAction::ToggleRecording),
             Kind::Stream => (self.engine.is_streaming(), HotkeyAction::ToggleStreaming),
         };
-        if self.is_starting(if kind == Kind::Record { StartKind::Record } else { StartKind::Stream }) {
+        if self.is_starting(if kind == Kind::Record {
+            StartKind::Record
+        } else {
+            StartKind::Stream
+        }) {
             return; // already on its way
         }
         if active || !self.settings.ui.preflight {
@@ -4412,9 +6035,17 @@ impl FerrousApp {
             })
             .collect();
         let channels = self.engine.mixer().channels();
-        let muted = |id: &str| channels.iter().find(|c| c.id == id && c.active()).map(|c| c.muted());
+        let muted = |id: &str| {
+            channels
+                .iter()
+                .find(|c| c.id == id && c.active())
+                .map(|c| c.muted())
+        };
         let (working, found) = match &*self.probe.lock() {
-            ProbeState::Done(p) => (Some(p.working.iter().map(|e| e.name.to_string()).collect()), true),
+            ProbeState::Done(p) => (
+                Some(p.working.iter().map(|e| e.name.to_string()).collect()),
+                true,
+            ),
             ProbeState::Failed(_) => (None, false),
             ProbeState::Running => (None, true),
         };
@@ -4439,7 +6070,13 @@ impl FerrousApp {
             Fix::Settings(tab) => self.settings_win.open_at(&self.settings, &self.scenes, tab),
             Fix::Source(id) => self.source_action(id, SourceAction::Properties, false),
             Fix::Unmute(id) => {
-                if let Some(c) = self.engine.mixer().channels().into_iter().find(|c| c.id == id) {
+                if let Some(c) = self
+                    .engine
+                    .mixer()
+                    .channels()
+                    .into_iter()
+                    .find(|c| c.id == id)
+                {
                     c.set_muted(false);
                 }
             }
@@ -4449,58 +6086,91 @@ impl FerrousApp {
 
     fn preflight_window(&mut self, ctx: &egui::Context) {
         use crate::preflight::{Kind, Severity};
-        let Some((kind, checks)) = &self.preflight else { return };
+        let Some((kind, checks)) = &self.preflight else {
+            return;
+        };
         let kind = *kind;
         let checks = checks.clone();
         let (mut go, mut cancel, mut fix) = (false, false, None);
         let blocked = checks.iter().any(|c| c.severity == Severity::Error);
-        egui::Window::new(if kind == Kind::Stream { "Before you go live" } else { "Before you record" })
-            .collapsible(false)
-            .resizable(false)
-            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-            .fixed_size([460.0, 0.0])
-            .show(ctx, |ui| {
-                ui.label(RichText::new(if blocked { "Something needs fixing first:" } else { "Worth a look before you start:" }).strong());
-                ui.add_space(4.0);
-                for c in &checks {
-                    let (icon, color) = if c.severity == Severity::Error { ("⛔", theme::live()) } else { ("⚠", theme::warn()) };
-                    ui.horizontal_top(|ui| {
-                        ui.label(RichText::new(icon).color(color).size(18.0));
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new(&c.title).strong());
-                            ui.label(RichText::new(&c.detail).small().color(theme::muted()));
-                            if let Some(f) = &c.fix {
-                                if ui.button(f.label()).clicked() {
-                                    fix = Some(f.clone());
-                                }
+        egui::Window::new(if kind == Kind::Stream {
+            "Before you go live"
+        } else {
+            "Before you record"
+        })
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .fixed_size([460.0, 0.0])
+        .show(ctx, |ui| {
+            ui.label(
+                RichText::new(if blocked {
+                    "Something needs fixing first:"
+                } else {
+                    "Worth a look before you start:"
+                })
+                .strong(),
+            );
+            ui.add_space(4.0);
+            for c in &checks {
+                let (icon, color) = if c.severity == Severity::Error {
+                    ("⛔", theme::live())
+                } else {
+                    ("⚠", theme::warn())
+                };
+                ui.horizontal_top(|ui| {
+                    ui.label(RichText::new(icon).color(color).size(18.0));
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(&c.title).strong());
+                        ui.label(RichText::new(&c.detail).small().color(theme::muted()));
+                        if let Some(f) = &c.fix {
+                            if ui.button(f.label()).clicked() {
+                                fix = Some(f.clone());
                             }
-                        });
-                    });
-                    ui.add_space(6.0);
-                }
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button("Cancel").clicked() {
-                        cancel = true;
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let label = if kind == Kind::Stream { "Go live anyway" } else { "Record anyway" };
-                        if ui.add_enabled(!blocked, egui::Button::new(label)).on_disabled_hover_text("Fix the ⛔ items first.").clicked() {
-                            go = true;
                         }
                     });
                 });
+                ui.add_space(6.0);
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let label = if kind == Kind::Stream {
+                        "Go live anyway"
+                    } else {
+                        "Record anyway"
+                    };
+                    if ui
+                        .add_enabled(!blocked, egui::Button::new(label))
+                        .on_disabled_hover_text("Fix the ⛔ items first.")
+                        .clicked()
+                    {
+                        go = true;
+                    }
+                });
             });
+        });
         if cancel {
             self.preflight = None;
         } else if go {
             self.preflight = None;
-            self.perform(if kind == Kind::Stream { HotkeyAction::ToggleStreaming } else { HotkeyAction::ToggleRecording });
+            self.perform(if kind == Kind::Stream {
+                HotkeyAction::ToggleStreaming
+            } else {
+                HotkeyAction::ToggleRecording
+            });
         } else if let Some(f) = fix {
             self.apply_fix(f);
             // Look again, so a fixed problem disappears from the list.
             let again = self.run_preflight(kind);
-            self.preflight = if again.is_empty() { None } else { Some((kind, again)) };
+            self.preflight = if again.is_empty() {
+                None
+            } else {
+                Some((kind, again))
+            };
         }
     }
 
@@ -4524,9 +6194,19 @@ impl FerrousApp {
         use crate::add_source::Kind;
         ui.label(RichText::new("What do you want to show?").strong());
         let tiles: [(&str, &str, Kind, &str); 6] = [
-            ("🖥", "My screen", Kind::Display, "Everything on your monitor."),
+            (
+                "🖥",
+                "My screen",
+                Kind::Display,
+                "Everything on your monitor.",
+            ),
             ("🪟", "A window", Kind::Window, "One program's window."),
-            ("🎮", "A game", Kind::Game, "A game that's running (best quality for games)."),
+            (
+                "🎮",
+                "A game",
+                Kind::Game,
+                "A game that's running (best quality for games).",
+            ),
             ("📷", "Camera", Kind::Camera, "A webcam or capture card."),
             ("🔤", "Text", Kind::Text, "A caption or title."),
             ("🖼", "Picture", Kind::Image, "A logo or any image file."),
@@ -4539,14 +6219,43 @@ impl FerrousApp {
                     // Painted by hand so the icon and the label are each centred.
                     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 56.0), Sense::click());
                     let resp = resp.on_hover_text(*tip);
-                    let fill = if resp.is_pointer_button_down_on() { theme::surface().gamma_multiply(0.8) } else if resp.hovered() { theme::surface().lerp_to_gamma(Color32::WHITE, 0.1) } else { theme::surface() };
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::Role::Button, true, *label)
+                    });
+                    let fill = if resp.is_pointer_button_down_on() {
+                        theme::surface().gamma_multiply(0.8)
+                    } else if resp.hovered() {
+                        theme::surface().lerp_to_gamma(Color32::WHITE, 0.1)
+                    } else {
+                        theme::surface()
+                    };
                     let p = ui.painter();
                     p.rect_filled(rect, 8.0, fill);
                     if resp.hovered() {
-                        p.rect_stroke(rect, 8.0, Stroke::new(1.0, theme::accent()), StrokeKind::Inside);
+                        p.rect_stroke(
+                            rect,
+                            8.0,
+                            Stroke::new(1.0, theme::accent()),
+                            StrokeKind::Inside,
+                        );
                     }
-                    p.text(rect.center() - Vec2::new(0.0, 10.0), Align2::CENTER_CENTER, icon, egui::FontId::proportional(20.0), theme::text());
-                    p.text(rect.center() + Vec2::new(0.0, 16.0), Align2::CENTER_CENTER, label, egui::FontId::proportional(13.0), theme::text());
+                    if resp.has_focus() {
+                        p.rect_stroke(rect, 8.0, widgets::focus_stroke(), StrokeKind::Inside);
+                    }
+                    p.text(
+                        rect.center() - Vec2::new(0.0, 10.0),
+                        Align2::CENTER_CENTER,
+                        icon,
+                        egui::FontId::proportional(20.0),
+                        theme::text(),
+                    );
+                    p.text(
+                        rect.center() + Vec2::new(0.0, 16.0),
+                        Align2::CENTER_CENTER,
+                        label,
+                        egui::FontId::proportional(13.0),
+                        theme::text(),
+                    );
                     if resp.clicked() {
                         pick = Some(kind.clone());
                     }
@@ -4628,7 +6337,9 @@ impl FerrousApp {
                 self.pending_place.remove(&id);
                 continue;
             }
-            let Some(((w, h), _)) = self.engine.source_info(id) else { continue };
+            let Some(((w, h), _)) = self.engine.source_info(id) else {
+                continue;
+            };
             if w == 0 || h == 0 {
                 continue;
             }
@@ -4638,9 +6349,19 @@ impl FerrousApp {
                 Place::Corner(frac) => {
                     let s = cw * frac / w as f32;
                     let margin = cw * 0.02;
-                    Transform { x: cw - w as f32 * s - margin, y: ch - h as f32 * s - margin, scale_x: s, scale_y: s, ..Transform::default() }
+                    Transform {
+                        x: cw - w as f32 * s - margin,
+                        y: ch - h as f32 * s - margin,
+                        scale_x: s,
+                        scale_y: s,
+                        ..Transform::default()
+                    }
                 }
-                Place::Center => Transform { x: (cw - w as f32) / 2.0, y: (ch - h as f32) / 2.0, ..Transform::default() },
+                Place::Center => Transform {
+                    x: (cw - w as f32) / 2.0,
+                    y: (ch - h as f32) / 2.0,
+                    ..Transform::default()
+                },
             };
             if let Some(it) = self.item_mut(id) {
                 it.transform = t;
@@ -4655,25 +6376,97 @@ impl FerrousApp {
         let rec = self.engine.is_recording();
         let live = self.engine.is_streaming();
         let mut v = vec![
-            Item::new(Cmd::ToggleRecording, if rec { "Stop recording" } else { "Start recording" }, "Action", "record capture save video"),
-            Item::new(Cmd::ToggleStreaming, if live { "Stop streaming" } else { "Go live (start streaming)" }, "Action", "stream broadcast twitch youtube"),
-            Item::new(Cmd::OpenSettings, "Open settings", "Action", "preferences options"),
-            Item::new(Cmd::OpenRecordings, "Open the recordings folder", "Action", "videos files saved"),
-            Item::new(Cmd::ToggleMode, if self.settings.ui.simple_mode { "Switch to Advanced mode" } else { "Switch to Simple mode" }, "Action", "layout panels easy more controls"),
+            Item::new(
+                Cmd::ToggleRecording,
+                if rec {
+                    "Stop recording"
+                } else {
+                    "Start recording"
+                },
+                "Action",
+                "record capture save video",
+            ),
+            Item::new(
+                Cmd::ToggleStreaming,
+                if live {
+                    "Stop streaming"
+                } else {
+                    "Go live (start streaming)"
+                },
+                "Action",
+                "stream broadcast twitch youtube",
+            ),
+            Item::new(
+                Cmd::OpenSettings,
+                "Open settings",
+                "Action",
+                "preferences options",
+            ),
+            Item::new(
+                Cmd::OpenRecordings,
+                "Open the recordings folder",
+                "Action",
+                "videos files saved",
+            ),
+            Item::new(
+                Cmd::ToggleMode,
+                if self.settings.ui.simple_mode {
+                    "Switch to Advanced mode"
+                } else {
+                    "Switch to Simple mode"
+                },
+                "Action",
+                "layout panels easy more controls",
+            ),
             Item::new(Cmd::Undo, "Undo", "Action", "back revert ctrl+z"),
             Item::new(Cmd::Redo, "Redo", "Action", "forward ctrl+y"),
             Item::new(Cmd::NewScene, "New scene", "Scene", "add create"),
-            Item::new(Cmd::ToggleReplay, "Start / stop the replay buffer", "Action", "instant replay clip"),
-            Item::new(Cmd::SaveReplay, "Save a replay clip", "Action", "instant replay"),
-            Item::new(Cmd::Tour, "Take the quick tour", "Help", "guide start learn"),
-            Item::new(Cmd::Troubleshooting, "Troubleshooting: something isn't working", "Help", "help problem fix black screen no sound lag"),
-            Item::new(Cmd::Presets, "Recording presets and benchmark", "Action", "quality compare test speed"),
+            Item::new(
+                Cmd::ToggleReplay,
+                "Start / stop the replay buffer",
+                "Action",
+                "instant replay clip",
+            ),
+            Item::new(
+                Cmd::SaveReplay,
+                "Save a replay clip",
+                "Action",
+                "instant replay",
+            ),
+            Item::new(
+                Cmd::Tour,
+                "Take the quick tour",
+                "Help",
+                "guide start learn",
+            ),
+            Item::new(
+                Cmd::Troubleshooting,
+                "Troubleshooting: something isn't working",
+                "Help",
+                "help problem fix black screen no sound lag",
+            ),
+            Item::new(
+                Cmd::Presets,
+                "Recording presets and benchmark",
+                "Action",
+                "quality compare test speed",
+            ),
         ];
         if !self.settings.ui.simple_mode {
-            v.push(Item::new(Cmd::StudioMode, "Studio mode on / off", "Action", "preview transition"));
+            v.push(Item::new(
+                Cmd::StudioMode,
+                "Studio mode on / off",
+                "Action",
+                "preview transition",
+            ));
         }
         for (i, sc) in self.scenes.scenes.iter().enumerate() {
-            v.push(Item::new(Cmd::SwitchScene(i), format!("Switch to scene: {}", sc.name), "Scene", "go show"));
+            v.push(Item::new(
+                Cmd::SwitchScene(i),
+                format!("Switch to scene: {}", sc.name),
+                "Scene",
+                "go show",
+            ));
         }
         for k in Kind::BUILTIN {
             let words = match k {
@@ -4689,17 +6482,42 @@ impl FerrousApp {
                 Kind::Color => "background solid",
                 _ => "",
             };
-            v.push(Item::new(Cmd::AddSource(k.clone()), format!("Add source: {}", k.title()), "Source", words));
+            v.push(Item::new(
+                Cmd::AddSource(k.clone()),
+                format!("Add source: {}", k.title()),
+                "Source",
+                words,
+            ));
         }
         if let Some(id) = self.selected {
             if let Some(it) = self.edit_scene().items.iter().find(|i| i.id == id) {
-                v.push(Item::new(Cmd::DuplicateSource, format!("Duplicate “{}”", it.name), "Source", "copy clone"));
-                v.push(Item::new(Cmd::ToggleSourceVisible, format!("{} “{}”", if it.visible { "Hide" } else { "Show" }, it.name), "Source", "eye visible"));
-                v.push(Item::new(Cmd::RemoveSource, format!("Remove “{}”", it.name), "Source", "delete"));
+                v.push(Item::new(
+                    Cmd::DuplicateSource,
+                    format!("Duplicate “{}”", it.name),
+                    "Source",
+                    "copy clone",
+                ));
+                v.push(Item::new(
+                    Cmd::ToggleSourceVisible,
+                    format!("{} “{}”", if it.visible { "Hide" } else { "Show" }, it.name),
+                    "Source",
+                    "eye visible",
+                ));
+                v.push(Item::new(
+                    Cmd::RemoveSource,
+                    format!("Remove “{}”", it.name),
+                    "Source",
+                    "delete",
+                ));
             }
         }
         for (name, tab, words) in settings_ui::index() {
-            v.push(Item::new(Cmd::SettingsTab(tab), format!("Setting: {name}"), "Settings", words));
+            v.push(Item::new(
+                Cmd::SettingsTab(tab),
+                format!("Setting: {name}"),
+                "Settings",
+                words,
+            ));
         }
         v
     }
@@ -4752,7 +6570,9 @@ impl FerrousApp {
                 self.studio_scene = self.scenes.current;
                 self.selected = None;
             }
-            Cmd::Presets => self.settings_win.open_at(&self.settings, &self.scenes, "recording"),
+            Cmd::Presets => self
+                .settings_win
+                .open_at(&self.settings, &self.scenes, "recording"),
         }
     }
 
@@ -4770,10 +6590,18 @@ impl FerrousApp {
             self.scale_applied = want;
         }
         // Animations Off also stops fades and sliding (it used to be a separate "Reduce motion").
-        theme::sync_access(ctx, self.settings.ui.high_contrast, self.settings.ui.meter_patterns, self.settings.ui.motion == 0);
+        theme::sync_access(
+            ctx,
+            self.settings.ui.high_contrast,
+            self.settings.ui.meter_patterns,
+            self.settings.ui.motion == 0,
+        );
 
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {
             self.palette.toggle();
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma)) {
+            self.settings_win.open_with(&self.settings, &self.scenes);
         }
         if self.palette.open {
             let items = self.palette_items();
@@ -4782,14 +6610,29 @@ impl FerrousApp {
             }
         }
         self.preflight_window(ctx);
-        crate::help::troubleshooting(ctx, &mut self.troubleshooting, &mut self.troubleshooting_filter);
+        crate::help::troubleshooting(
+            ctx,
+            &mut self.troubleshooting,
+            &mut self.troubleshooting_filter,
+        );
 
         let first_run_over = self.settings.ui.setup_done || self.setup_dismissed;
-        if !self.settings.ui.tour_done && first_run_over && self.setup.is_none() && self.wizard.is_none() {
-            let progress = crate::help::Progress { has_source: self.scenes.scenes.iter().any(|s| !s.items.is_empty()), recording: self.engine.is_recording() };
-            if let crate::help::TourEvent::Done = crate::help::tour(ctx, &mut self.tour_step, progress) {
+        if !self.settings.ui.tour_done
+            && first_run_over
+            && self.setup.is_none()
+            && self.wizard.is_none()
+        {
+            let progress = crate::help::Progress {
+                has_source: self.scenes.scenes.iter().any(|s| !s.items.is_empty()),
+                recording: self.engine.is_recording(),
+            };
+            if let crate::help::TourEvent::Done =
+                crate::help::tour(ctx, &mut self.tour_step, progress)
+            {
                 self.settings.ui.tour_done = true;
-                let _ = self.library.save_profile(&self.active.profile, &self.settings);
+                let _ = self
+                    .library
+                    .save_profile(&self.active.profile, &self.settings);
             }
         }
     }
@@ -4799,7 +6642,9 @@ impl FerrousApp {
     /// Once a frame: start the stream when its TikTok LIVE room is ready, end the room when the stream
     /// stops, and keep the dock's settings saved.
     fn tiktok_tick(&mut self) {
-        let streaming = self.engine.is_streaming() || self.is_starting(StartKind::Stream) || self.session_prompt.is_some();
+        let streaming = self.engine.is_streaming()
+            || self.is_starting(StartKind::Stream)
+            || self.session_prompt.is_some();
         let Some(t) = &mut self.tiktok else { return };
         t.watch_stream(streaming);
         t.chat.animate = self.settings.ui.motion > 0;
@@ -4817,7 +6662,12 @@ impl FerrousApp {
             },
             Err(e) => {
                 t.fill = None;
-                self.toast(format!("TikTok LIVE: {e}. Paste the server URL and key yourself, or try again."), true);
+                self.toast(
+                    format!(
+                        "TikTok LIVE: {e}. Paste the server URL and key yourself, or try again."
+                    ),
+                    true,
+                );
             }
         }
     }
@@ -4833,7 +6683,9 @@ impl eframe::App for FerrousApp {
     /// egui's own layout state (panel sizes, floating windows) is saved by
     /// eframe; we also save settings so dock visibility survives a crash.
     fn save(&mut self, _storage: &mut dyn eframe::Storage) {
-        let _ = self.library.save_profile(&self.active.profile, &self.settings);
+        let _ = self
+            .library
+            .save_profile(&self.active.profile, &self.settings);
     }
 
     fn auto_save_interval(&self) -> std::time::Duration {
@@ -4859,11 +6711,16 @@ impl eframe::App for FerrousApp {
             ctx.request_screenshot(move |img| {
                 let dir = ferrous_core::paths::config_dir().join("screenshots");
                 let _ = std::fs::create_dir_all(&dir);
-                let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
                 let path = dir.join(format!("Ferrous Studio {stamp}.png"));
                 let [w, h] = img.size;
                 let rgba: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
-                let msg = match image::RgbaImage::from_raw(w as u32, h as u32, rgba).map(|i| i.save(&path)) {
+                let msg = match image::RgbaImage::from_raw(w as u32, h as u32, rgba)
+                    .map(|i| i.save(&path))
+                {
                     Some(Ok(())) => format!("Screenshot saved to {}", path.display()),
                     Some(Err(e)) => format!("Couldn't save the screenshot: {e}"),
                     None => "Couldn't save the screenshot".to_string(),
@@ -4873,25 +6730,47 @@ impl eframe::App for FerrousApp {
         }
         let (tid, tglass, tmotion) = match self.settings_win.theme_preview() {
             Some((i, g, m)) => (i.to_string(), g, m),
-            None => (self.settings.ui.theme.clone(), self.settings.ui.glass, self.settings.ui.motion),
+            None => (
+                self.settings.ui.theme.clone(),
+                self.settings.ui.glass,
+                self.settings.ui.motion,
+            ),
         };
-        theme::set_active(ctx.input(|i| i.viewport().focused.unwrap_or(true) && !i.viewport().minimized.unwrap_or(false)));
+        theme::set_active(ctx.input(|i| {
+            i.viewport().focused.unwrap_or(true) && !i.viewport().minimized.unwrap_or(false)
+        }));
         theme::sync(&ctx, &tid, tglass, tmotion);
-        crate::gore::set_level(self.settings_win.gore_preview().unwrap_or(self.settings.ui.gore));
+        crate::gore::set_level(
+            self.settings_win
+                .gore_preview()
+                .unwrap_or(self.settings.ui.gore),
+        );
         theme::paint_backdrop(&ctx);
         let weather = theme::weather();
         if let Some((level, storm)) = weather {
             fx::step(&ctx, level, storm);
         } else if theme::glassy() && tmotion > 0 && theme::animated() && theme::is_moving() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(if tmotion >= 2 { 16 } else { 33 }));
+            ctx.request_repaint_after(std::time::Duration::from_millis(if tmotion >= 2 {
+                16
+            } else {
+                33
+            }));
         }
         self.tick(&ctx);
 
         egui::Panel::top("top")
-            .frame(egui::Frame::new().fill(theme::chrome()).inner_margin(egui::Margin::symmetric(12, 8)))
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::chrome())
+                    .inner_margin(egui::Margin::symmetric(12, 8)),
+            )
             .show(ui, |ui| self.top_bar(ui));
         egui::Panel::bottom("status")
-            .frame(egui::Frame::new().fill(theme::chrome()).inner_margin(egui::Margin::symmetric(12, 4)))
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::chrome())
+                    .inner_margin(egui::Margin::symmetric(12, 4)),
+            )
             .show(ui, |ui| self.status_bar(ui));
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme::chrome()))
@@ -4905,7 +6784,12 @@ impl eframe::App for FerrousApp {
 
         let probe = self.probe.lock().clone();
         if self.settings_win.open {
-            self.settings_win.link_ports = self.engine.link_stats().into_iter().map(|(n, p, _)| (n, p)).collect();
+            self.settings_win.link_ports = self
+                .engine
+                .link_stats()
+                .into_iter()
+                .map(|(n, p, _)| (n, p))
+                .collect();
             self.settings_win.goxlr = self.goxlr.clone();
         }
         match self.settings_win.show(&ctx, &probe) {
@@ -4920,11 +6804,15 @@ impl eframe::App for FerrousApp {
                 match self.engine.apply_settings(new.clone()) {
                     Ok(()) => {
                         self.adopt_settings(new);
-                        if let Err(e) = self.library.save_profile(&self.active.profile, &self.settings) {
+                        if let Err(e) = self
+                            .library
+                            .save_profile(&self.active.profile, &self.settings)
+                        {
                             self.toast(format!("Couldn't save settings: {e}"), true);
                         }
                         if ffmpeg_changed {
-                            self.probe = settings_ui::start_probe(&self.settings.ffmpeg_path, ctx.clone());
+                            self.probe =
+                                settings_ui::start_probe(&self.settings.ffmpeg_path, ctx.clone());
                         }
                     }
                     Err(e) => self.toast(e.to_string(), true),
@@ -4947,17 +6835,29 @@ impl eframe::App for FerrousApp {
         if !self.settings.ui.setup_done && self.setup.is_none() && !self.setup_dismissed {
             self.setup = Some(crate::setup::Setup::new(&self.settings));
         }
-        let display = self.monitors.first().map(|m| (m.width, m.height)).filter(|(w, h)| *w > 0 && *h > 0)
-            .unwrap_or((self.settings.video.base_width, self.settings.video.base_height));
+        let display = self
+            .monitors
+            .first()
+            .map(|m| (m.width, m.height))
+            .filter(|(w, h)| *w > 0 && *h > 0)
+            .unwrap_or((
+                self.settings.video.base_width,
+                self.settings.video.base_height,
+            ));
         let ffmpeg = ferrous_encode::ffmpeg::locate(&self.settings.ffmpeg_path);
-        let setup_out = self.setup.as_mut().map(|s| s.show(&ctx, &probe_state, display, ffmpeg));
+        let setup_out = self
+            .setup
+            .as_mut()
+            .map(|s| s.show(&ctx, &probe_state, display, ffmpeg));
         match setup_out {
             Some(crate::setup::Outcome::Close { completed }) => {
                 self.setup = None;
                 self.setup_dismissed = true;
                 if completed {
                     self.settings.ui.setup_done = true;
-                    let _ = self.library.save_profile(&self.active.profile, &self.settings);
+                    let _ = self
+                        .library
+                        .save_profile(&self.active.profile, &self.settings);
                 }
             }
             Some(crate::setup::Outcome::Apply(new)) => {
@@ -4968,7 +6868,9 @@ impl eframe::App for FerrousApp {
                 match self.engine.apply_settings(new.clone()) {
                     Ok(()) => {
                         self.adopt_settings(new);
-                        let _ = self.library.save_profile(&self.active.profile, &self.settings);
+                        let _ = self
+                            .library
+                            .save_profile(&self.active.profile, &self.settings);
                         self.toast("Benchmark recommendations applied", false);
                     }
                     Err(e) => self.toast(e.to_string(), true),
@@ -4976,19 +6878,24 @@ impl eframe::App for FerrousApp {
             }
             _ => {}
         }
-        let outcome = self.wizard.as_mut().map(|w| w.show(&ctx, &probe_state, &self.monitors));
+        let outcome = self
+            .wizard
+            .as_mut()
+            .map(|w| w.show(&ctx, &probe_state, &self.monitors));
         if let Some(outcome) = outcome {
             match outcome {
                 crate::wizard::Outcome::Open => {}
                 crate::wizard::Outcome::Cancel => self.wizard = None,
                 crate::wizard::Outcome::Apply(new) => {
-                let new = *new;
+                    let new = *new;
                     self.wizard = None;
                     let new = self.with_mixer_state(new);
                     match self.engine.apply_settings(new.clone()) {
                         Ok(()) => {
                             self.adopt_settings(new);
-                            let _ = self.library.save_profile(&self.active.profile, &self.settings);
+                            let _ = self
+                                .library
+                                .save_profile(&self.active.profile, &self.settings);
                             self.toast("Auto-configuration applied", false);
                         }
                         Err(e) => self.toast(e.to_string(), true),
@@ -5016,21 +6923,32 @@ impl Drop for FerrousApp {
     fn drop(&mut self) {
         self.save_scenes_if_changed(true);
         // Persist mixer volumes.
-        let _ = self.library.save_profile(&self.active.profile, &self.settings);
+        let _ = self
+            .library
+            .save_profile(&self.active.profile, &self.settings);
     }
 }
 
 /// Kind, duration and the kind's own options.
 fn transition_editor(ui: &mut egui::Ui, salt: &str, t: &mut ferrous_core::Transition) {
-    egui::ComboBox::from_id_salt(salt).selected_text(t.kind.label()).width(ui.available_width()).height(400.0).show_ui(ui, |ui| {
-        for k in TransitionKind::all() {
-            let same = std::mem::discriminant(&k) == std::mem::discriminant(&t.kind);
-            if ui.selectable_label(same, k.label()).clicked() && !same {
-                t.kind = k;
+    egui::ComboBox::from_id_salt(salt)
+        .selected_text(t.kind.label())
+        .width(ui.available_width())
+        .height(400.0)
+        .show_ui(ui, |ui| {
+            for k in TransitionKind::all() {
+                let same = std::mem::discriminant(&k) == std::mem::discriminant(&t.kind);
+                if ui.selectable_label(same, k.label()).clicked() && !same {
+                    t.kind = k;
+                }
             }
-        }
-    });
-    ui.add(egui::DragValue::new(&mut t.duration_ms).range(0..=10_000).speed(10).suffix(" ms"));
+        });
+    ui.add(
+        egui::DragValue::new(&mut t.duration_ms)
+            .range(0..=10_000)
+            .speed(10)
+            .suffix(" ms"),
+    );
     transition_options(ui, &mut t.kind);
 }
 
@@ -5043,23 +6961,46 @@ fn transition_options(ui: &mut egui::Ui, kind: &mut TransitionKind) {
             }
         }
         TransitionKind::Swipe { direction } | TransitionKind::Slide { direction } => {
-            egui::ComboBox::from_id_salt("tdir").selected_text(format!("{direction:?}")).show_ui(ui, |ui| {
-                for d in [TransitionDirection::Left, TransitionDirection::Right, TransitionDirection::Up, TransitionDirection::Down] {
-                    ui.selectable_value(direction, d, format!("{d:?}"));
-                }
-            });
+            egui::ComboBox::from_id_salt("tdir")
+                .selected_text(format!("{direction:?}"))
+                .show_ui(ui, |ui| {
+                    for d in [
+                        TransitionDirection::Left,
+                        TransitionDirection::Right,
+                        TransitionDirection::Up,
+                        TransitionDirection::Down,
+                    ] {
+                        ui.selectable_value(direction, d, format!("{d:?}"));
+                    }
+                });
         }
-        TransitionKind::Luma { wipe, image, softness, invert } => {
-            let current = image.as_ref().and_then(|p| p.file_name()).map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| wipe.clone());
+        TransitionKind::Luma {
+            wipe,
+            image,
+            softness,
+            invert,
+        } => {
+            let current = image
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|f| f.to_string_lossy().into_owned())
+                .unwrap_or_else(|| wipe.clone());
             ui.horizontal(|ui| {
-                ui.image(egui::load::SizedTexture::new(wipe_thumb(ui.ctx(), wipe, image.as_deref()).id(), Vec2::new(48.0, 27.0)));
+                ui.image(egui::load::SizedTexture::new(
+                    wipe_thumb(ui.ctx(), wipe, image.as_deref()).id(),
+                    Vec2::new(48.0, 27.0),
+                ));
                 ui.menu_button(RichText::new(current).small(), |ui| {
                     ui.set_max_width(6.0 * 70.0);
                     egui::Grid::new("wipes").spacing([6.0, 6.0]).show(ui, |ui| {
                         for (i, name) in ferrous_core::import_obs::LUMA_WIPES.iter().enumerate() {
                             let tex = wipe_thumb(ui.ctx(), name, None);
                             let selected = image.is_none() && wipe == name;
-                            let b = egui::Button::image(egui::load::SizedTexture::new(tex.id(), Vec2::new(64.0, 36.0))).selected(selected);
+                            let b = egui::Button::image(egui::load::SizedTexture::new(
+                                tex.id(),
+                                Vec2::new(64.0, 36.0),
+                            ))
+                            .selected(selected);
                             if ui.add(b).on_hover_text(*name).clicked() {
                                 *wipe = name.to_string();
                                 *image = None;
@@ -5072,7 +7013,10 @@ fn transition_options(ui: &mut egui::Ui, kind: &mut TransitionKind) {
                     });
                     ui.separator();
                     if ui.button("Custom image…").clicked() {
-                        if let Some(p) = rfd::FileDialog::new().add_filter("Image", &["png", "jpg", "jpeg", "bmp", "webp"]).pick_file() {
+                        if let Some(p) = rfd::FileDialog::new()
+                            .add_filter("Image", &["png", "jpg", "jpeg", "bmp", "webp"])
+                            .pick_file()
+                        {
                             *image = Some(p);
                         }
                         ui.close();
@@ -5086,25 +7030,56 @@ fn transition_options(ui: &mut egui::Ui, kind: &mut TransitionKind) {
         }
         TransitionKind::Stinger { path, cut_point_ms } => {
             if ui.small_button("Choose video…").clicked() {
-                if let Some(p) = rfd::FileDialog::new().add_filter("Video", &["webm", "mov", "mp4", "mkv"]).pick_file() {
+                if let Some(p) = rfd::FileDialog::new()
+                    .add_filter("Video", &["webm", "mov", "mp4", "mkv"])
+                    .pick_file()
+                {
                     *path = p;
                 }
             }
-            ui.label(RichText::new(path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()).small());
-            ui.add(egui::DragValue::new(cut_point_ms).range(0..=10_000).prefix("cut at ").suffix(" ms"));
+            ui.label(
+                RichText::new(
+                    path.file_name()
+                        .map(|f| f.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                )
+                .small(),
+            );
+            ui.add(
+                egui::DragValue::new(cut_point_ms)
+                    .range(0..=10_000)
+                    .prefix("cut at ")
+                    .suffix(" ms"),
+            );
         }
-        TransitionKind::Matte { path, layout, invert } => {
+        TransitionKind::Matte {
+            path,
+            layout,
+            invert,
+        } => {
             if ui.small_button("Choose matte video…").clicked() {
-                if let Some(p) = rfd::FileDialog::new().add_filter("Video", &["webm", "mov", "mp4", "mkv"]).pick_file() {
+                if let Some(p) = rfd::FileDialog::new()
+                    .add_filter("Video", &["webm", "mov", "mp4", "mkv"])
+                    .pick_file()
+                {
                     *path = p;
                 }
             }
-            ui.label(RichText::new(path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()).small());
-            egui::ComboBox::from_id_salt("matte_layout").selected_text(layout.label()).show_ui(ui, |ui| {
-                for l in ferrous_core::scene::MatteLayout::ALL {
-                    ui.selectable_value(layout, l, l.label());
-                }
-            });
+            ui.label(
+                RichText::new(
+                    path.file_name()
+                        .map(|f| f.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                )
+                .small(),
+            );
+            egui::ComboBox::from_id_salt("matte_layout")
+                .selected_text(layout.label())
+                .show_ui(ui, |ui| {
+                    for l in ferrous_core::scene::MatteLayout::ALL {
+                        ui.selectable_value(layout, l, l.label());
+                    }
+                });
             ui.checkbox(invert, "Invert (white = outgoing)");
             ui.label(RichText::new("White parts of the video show the new scene, black parts the old one. Set the duration to the video's length.").small().color(theme::muted()));
         }
@@ -5113,7 +7088,11 @@ fn transition_options(ui: &mut egui::Ui, kind: &mut TransitionKind) {
 }
 
 /// A small preview of a luma wipe (cached in egui's memory).
-fn wipe_thumb(ctx: &egui::Context, wipe: &str, image: Option<&std::path::Path>) -> egui::TextureHandle {
+fn wipe_thumb(
+    ctx: &egui::Context,
+    wipe: &str,
+    image: Option<&std::path::Path>,
+) -> egui::TextureHandle {
     let id = egui::Id::new(("wipe_thumb", wipe, image));
     if let Some(t) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
         return t;
@@ -5126,7 +7105,12 @@ fn wipe_thumb(ctx: &egui::Context, wipe: &str, image: Option<&std::path::Path>) 
         .flat_map(|l| {
             let v = *l as f32 / 255.0;
             let k = 0.12 + 0.88 * (1.0 - v);
-            [(theme::accent().r() as f32 * k) as u8, (theme::accent().g() as f32 * k) as u8, (theme::accent().b() as f32 * k) as u8, 255]
+            [
+                (theme::accent().r() as f32 * k) as u8,
+                (theme::accent().g() as f32 * k) as u8,
+                (theme::accent().b() as f32 * k) as u8,
+                255,
+            ]
         })
         .collect();
     let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
@@ -5161,25 +7145,41 @@ impl DockViewer<'_> {
     fn corner_title(&mut self, ui: &mut egui::Ui, tab: &mut crate::layout::Dock) {
         use egui_stack::TabViewer as _;
         let title = self.title(tab).text().to_string();
-        let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), CORNER_TITLE_H), Sense::hover());
+        let (row, _) = ui.allocate_exact_size(
+            Vec2::new(ui.available_width(), CORNER_TITLE_H),
+            Sense::hover(),
+        );
         // On a near-solid chip, so it reads on every theme (glass themes put the tile over bright glows).
-        let galley = ui.painter().layout_no_wrap(title, egui::FontId::proportional(11.0), theme::muted());
+        let galley =
+            ui.painter()
+                .layout_no_wrap(title, egui::FontId::proportional(11.0), theme::muted());
         let text_pos = row.left_center() + Vec2::new(5.0, -galley.size().y / 2.0);
         let chip = Rect::from_min_size(text_pos, galley.size()).expand2(Vec2::new(4.0, 1.0));
-        ui.painter().rect_filled(chip, 3, theme::panel().gamma_multiply(0.9));
+        ui.painter()
+            .rect_filled(chip, 3, theme::panel().gamma_multiply(0.9));
         ui.painter().galley(text_pos, galley, theme::muted());
         let tile = ui.max_rect().union(row);
         // The raw pointer position, not `rect_contains_pointer`: once the ✕ (its own layer) is under the
         // pointer the tile no longer counts as hovered, so the ✕ vanished, came back the next frame and
         // flickered with the drag cursor instead of taking the click.
-        let over = ui.ctx().pointer_latest_pos().is_some_and(|p| tile.contains(p) && ui.clip_rect().contains(p));
+        let over = ui
+            .ctx()
+            .pointer_latest_pos()
+            .is_some_and(|p| tile.contains(p) && ui.clip_rect().contains(p));
         if self.is_closeable(tab) && over {
             // Its own layer above the tile: the drag handle under it would otherwise take the click.
             let pos = row.right_top() - Vec2::new(20.0, 0.0);
             let clicked = egui::Area::new(egui::Id::new(("dock_close", tab.id(), ui.id())))
                 .order(egui::Order::Middle)
                 .fixed_pos(pos)
-                .show(ui.ctx(), |ui| ui.add_sized([18.0, CORNER_TITLE_H], egui::Button::new(RichText::new("✕").size(10.0).color(theme::muted())).frame(false)).on_hover_text("Close"))
+                .show(ui.ctx(), |ui| {
+                    ui.add_sized(
+                        [18.0, CORNER_TITLE_H],
+                        egui::Button::new(RichText::new("✕").size(10.0).color(theme::muted()))
+                            .frame(false),
+                    )
+                    .on_hover_text("Close")
+                })
                 .inner
                 .clicked();
             if clicked {
@@ -5204,7 +7204,11 @@ impl egui_stack::TabViewer for DockViewer<'_> {
         use crate::layout::Dock;
         match tab {
             Dock::Preview if self.app.studio_mode => "Preview  ·  Program".into(),
-            Dock::Properties => match self.app.selected.and_then(|id| self.app.item_mut(id).map(|i| i.source.kind_label().to_string())) {
+            Dock::Properties => match self.app.selected.and_then(|id| {
+                self.app
+                    .item_mut(id)
+                    .map(|i| i.source.kind_label().to_string())
+            }) {
                 Some(kind) => format!("Properties · {kind}").into(),
                 None => "Properties".into(),
             },
@@ -5212,7 +7216,14 @@ impl egui_stack::TabViewer for DockViewer<'_> {
                 Some((w, h)) => format!("Vertical Canvas · {}×{}", w as u32, h as u32).into(),
                 None => "Vertical Canvas".into(),
             },
-            Dock::Custom(id) => match self.app.settings.ui.custom_docks.iter().find(|c| c.id == *id) {
+            Dock::Custom(id) => match self
+                .app
+                .settings
+                .ui
+                .custom_docks
+                .iter()
+                .find(|c| c.id == *id)
+            {
                 Some(c) => c.name.clone().into(),
                 None => "Custom Dock".into(),
             },
@@ -5250,7 +7261,16 @@ impl egui_stack::TabViewer for DockViewer<'_> {
 
     fn scroll_bars(&self, tab: &Self::Tab) -> [bool; 2] {
         // Scenes and Sources scroll their own lists, so their toolbars stay pinned at the bottom.
-        if tab.is_canvas() || matches!(tab, crate::layout::Dock::Scenes | crate::layout::Dock::Sources) { [false, false] } else { [false, true] }
+        if tab.is_canvas()
+            || matches!(
+                tab,
+                crate::layout::Dock::Scenes | crate::layout::Dock::Sources
+            )
+        {
+            [false, false]
+        } else {
+            [false, true]
+        }
     }
 }
 
@@ -5341,7 +7361,11 @@ fn source_menu(ui: &mut egui::Ui, m: MenuState) -> Option<SourceAction> {
     });
     ui.menu_button("Open Source Projector", |ui| {
         item(ui, "Windowed", SourceAction::Projector);
-        ui.label(RichText::new("Double-click the window for full screen on its monitor.").small().color(theme::muted()));
+        ui.label(
+            RichText::new("Double-click the window for full screen on its monitor.")
+                .small()
+                .color(theme::muted()),
+        );
     });
     item(ui, "Save Source Screenshot", SourceAction::Screenshot);
     ui.separator();
@@ -5349,7 +7373,11 @@ fn source_menu(ui: &mut egui::Ui, m: MenuState) -> Option<SourceAction> {
         ui.horizontal(|ui| {
             for (c, name) in ROW_COLORS {
                 let col = Color32::from_rgb(c[0], c[1], c[2]);
-                let b = egui::Button::new("").fill(col).min_size(Vec2::splat(20.0)).corner_radius(4).selected(m.color == Some(c));
+                let b = egui::Button::new("")
+                    .fill(col)
+                    .min_size(Vec2::splat(20.0))
+                    .corner_radius(4)
+                    .selected(m.color == Some(c));
                 if ui.add(b).on_hover_text(name).clicked() {
                     pick.set(Some(SourceAction::SetColor(Some(c))));
                     ui.close();
@@ -5363,7 +7391,10 @@ fn source_menu(ui: &mut egui::Ui, m: MenuState) -> Option<SourceAction> {
                 pick.set(Some(SourceAction::SetColor(Some(custom))));
             }
         });
-        if ui.add_enabled(m.color.is_some(), egui::Button::new("Reset")).clicked() {
+        if ui
+            .add_enabled(m.color.is_some(), egui::Button::new("Reset"))
+            .clicked()
+        {
             pick.set(Some(SourceAction::SetColor(None)));
             ui.close();
         }
@@ -5384,39 +7415,53 @@ fn source_menu(ui: &mut egui::Ui, m: MenuState) -> Option<SourceAction> {
             }
         }
     });
-    let transition_menu = |ui: &mut egui::Ui, title: &str, cur: Option<ItemTransition>, make: fn(Option<ItemTransition>) -> SourceAction| {
-        ui.menu_button(title, |ui| {
-            if ui.radio(cur.is_none(), "None (cut)").clicked() {
-                pick.set(Some(make(None)));
-                ui.close();
-            }
-            let ms = cur.map(|t| t.ms).unwrap_or(500);
-            for k in ItemTransitionKind::ALL {
-                if ui.radio(cur.is_some_and(|t| t.kind == k), k.label()).clicked() {
-                    pick.set(Some(make(Some(ItemTransition { kind: k, ms }))));
+    let transition_menu =
+        |ui: &mut egui::Ui,
+         title: &str,
+         cur: Option<ItemTransition>,
+         make: fn(Option<ItemTransition>) -> SourceAction| {
+            ui.menu_button(title, |ui| {
+                if ui.radio(cur.is_none(), "None (cut)").clicked() {
+                    pick.set(Some(make(None)));
                     ui.close();
                 }
-            }
-            ui.separator();
-            ui.add_enabled_ui(cur.is_some(), |ui| {
-                ui.label(RichText::new("Duration").small().color(theme::muted()));
-                ui.horizontal(|ui| {
-                    for d in [250u32, 500, 800, 1200] {
-                        if ui.selectable_label(cur.is_some_and(|t| t.ms == d), format!("{d} ms")).clicked() {
-                            if let Some(t) = cur {
-                                pick.set(Some(make(Some(ItemTransition { ms: d, ..t }))));
-                            }
-                            ui.close();
-                        }
+                let ms = cur.map(|t| t.ms).unwrap_or(500);
+                for k in ItemTransitionKind::ALL {
+                    if ui
+                        .radio(cur.is_some_and(|t| t.kind == k), k.label())
+                        .clicked()
+                    {
+                        pick.set(Some(make(Some(ItemTransition { kind: k, ms }))));
+                        ui.close();
                     }
+                }
+                ui.separator();
+                ui.add_enabled_ui(cur.is_some(), |ui| {
+                    ui.label(RichText::new("Duration").small().color(theme::muted()));
+                    ui.horizontal(|ui| {
+                        for d in [250u32, 500, 800, 1200] {
+                            if ui
+                                .selectable_label(cur.is_some_and(|t| t.ms == d), format!("{d} ms"))
+                                .clicked()
+                            {
+                                if let Some(t) = cur {
+                                    pick.set(Some(make(Some(ItemTransition { ms: d, ..t }))));
+                                }
+                                ui.close();
+                            }
+                        }
+                    });
                 });
             });
-        });
-    };
+        };
     transition_menu(ui, "Show Transition", m.show, SourceAction::ShowTransition);
     transition_menu(ui, "Hide Transition", m.hide, SourceAction::HideTransition);
     ui.separator();
-    if ui.add_enabled(m.has_size, egui::Button::new("Resize output (source size)")).on_hover_text("Sets the canvas to this source's size.").clicked() {
+    if ui
+        .add_enabled(m.has_size, egui::Button::new("Resize output (source size)"))
+        .on_hover_text("Sets the canvas to this source's size.")
+        .clicked()
+    {
         pick.set(Some(SourceAction::ResizeOutput));
         ui.close();
     }
@@ -5441,29 +7486,75 @@ fn source_menu(ui: &mut egui::Ui, m: MenuState) -> Option<SourceAction> {
         item(ui, "Reset Transform", SourceAction::ResetTransform);
     });
     ui.separator();
-    item(ui, "Copy                         Ctrl+C", SourceAction::Copy);
+    item(
+        ui,
+        "Copy                         Ctrl+C",
+        SourceAction::Copy,
+    );
     let maybe = |ui: &mut egui::Ui, on: bool, label: &str, a: SourceAction| {
         if ui.add_enabled(on, egui::Button::new(label)).clicked() {
             pick.set(Some(a));
             ui.close();
         }
     };
-    maybe(ui, m.can_paste, "Paste (Reference)     Ctrl+V", SourceAction::PasteReference);
-    maybe(ui, m.can_paste, "Paste (Duplicate)", SourceAction::PasteDuplicate);
+    maybe(
+        ui,
+        m.can_paste,
+        "Paste (Reference)     Ctrl+V",
+        SourceAction::PasteReference,
+    );
+    maybe(
+        ui,
+        m.can_paste,
+        "Paste (Duplicate)",
+        SourceAction::PasteDuplicate,
+    );
     ui.separator();
     maybe(ui, true, "Copy Filters", SourceAction::CopyFilters);
-    maybe(ui, m.can_paste_filters, "Paste Filters", SourceAction::PasteFilters);
+    maybe(
+        ui,
+        m.can_paste_filters,
+        "Paste Filters",
+        SourceAction::PasteFilters,
+    );
     ui.separator();
-    maybe(ui, true, if m.visible { "Hide" } else { "Show" }, SourceAction::ToggleVisible);
-    maybe(ui, true, if m.locked { "Unlock" } else { "Lock" }, SourceAction::ToggleLock);
+    maybe(
+        ui,
+        true,
+        if m.visible { "Hide" } else { "Show" },
+        SourceAction::ToggleVisible,
+    );
+    maybe(
+        ui,
+        true,
+        if m.locked { "Unlock" } else { "Lock" },
+        SourceAction::ToggleLock,
+    );
     maybe(ui, true, "Duplicate (as a clone)", SourceAction::Duplicate);
-    maybe(ui, true, if m.keep_running { "Allow to sleep when hidden" } else { "Keep running when hidden" }, SourceAction::ToggleKeepRunning);
+    maybe(
+        ui,
+        true,
+        if m.keep_running {
+            "Allow to sleep when hidden"
+        } else {
+            "Keep running when hidden"
+        },
+        SourceAction::ToggleKeepRunning,
+    );
     ui.separator();
-    if ui.button(RichText::new("Remove                          Del").color(theme::live())).clicked() {
+    if ui
+        .button(RichText::new("Remove                          Del").color(theme::live()))
+        .clicked()
+    {
         pick.set(Some(SourceAction::Remove));
         ui.close();
     }
-    maybe(ui, true, "Rename…                        F2", SourceAction::Rename);
+    maybe(
+        ui,
+        true,
+        "Rename…                        F2",
+        SourceAction::Rename,
+    );
     ui.separator();
     maybe(ui, true, "Filters", SourceAction::Filters);
     maybe(ui, true, "Properties", SourceAction::Properties);
@@ -5489,10 +7580,20 @@ fn group_peak(members: &[Arc<ferrous_audio::AudioChannel>]) -> f32 {
 /// The mixer's horizontal (list) layout: one thin row for a channel group, meter and mute only
 /// while collapsed (no fader, so a group can't have its members' levels dragged out of balance
 /// by accident); expanded, just a header above the full strips.
-fn group_header_horizontal(ui: &mut egui::Ui, name: &str, members: &[Arc<ferrous_audio::AudioChannel>], collapsed: bool, toggle: &mut Option<String>) {
+fn group_header_horizontal(
+    ui: &mut egui::Ui,
+    name: &str,
+    members: &[Arc<ferrous_audio::AudioChannel>],
+    collapsed: bool,
+    toggle: &mut Option<String>,
+) {
     let all_muted = members.iter().all(|m| m.muted());
     ui.horizontal(|ui| {
-        if ui.small_button(if collapsed { "▸" } else { "▾" }).on_hover_text(if collapsed { "Expand" } else { "Collapse" }).clicked() {
+        if ui
+            .small_button(if collapsed { "▸" } else { "▾" })
+            .on_hover_text(if collapsed { "Expand" } else { "Collapse" })
+            .clicked()
+        {
             *toggle = Some(name.to_string());
         }
         if mute_button(ui, all_muted, if all_muted { 1.0 } else { 0.0 }).clicked() {
@@ -5502,7 +7603,11 @@ fn group_header_horizontal(ui: &mut egui::Ui, name: &str, members: &[Arc<ferrous
         }
         ui.label(RichText::new(format!("{name} ({})", members.len())).strong());
         if !members.iter().any(|m| m.active()) {
-            ui.label(RichText::new("not detected").small().color(theme::muted().linear_multiply(0.7)));
+            ui.label(
+                RichText::new("not detected")
+                    .small()
+                    .color(theme::muted().linear_multiply(0.7)),
+            );
         }
     });
     if collapsed {
@@ -5512,43 +7617,94 @@ fn group_header_horizontal(ui: &mut egui::Ui, name: &str, members: &[Arc<ferrous
         p.rect_filled(rect, 3.0, theme::surface().linear_multiply(0.4));
         let peak = group_peak(members).clamp(0.0, 1.0);
         if peak > 0.0 {
-            p.rect_filled(Rect::from_min_max(rect.min, Pos2::new(rect.min.x + rect.width() * peak, rect.max.y)), 3.0, theme::ok());
+            p.rect_filled(
+                Rect::from_min_max(
+                    rect.min,
+                    Pos2::new(rect.min.x + rect.width() * peak, rect.max.y),
+                ),
+                3.0,
+                theme::ok(),
+            );
         }
         ui.add_space(8.0);
     }
 }
 
 /// The mixer's vertical (strip) layout: a slim collapsed tile beside the full-width strips.
-fn group_header_vertical(ui: &mut egui::Ui, rect: Rect, name: &str, members: &[Arc<ferrous_audio::AudioChannel>], collapsed: bool, toggle: &mut Option<String>) {
+fn group_header_vertical(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    name: &str,
+    members: &[Arc<ferrous_audio::AudioChannel>],
+    collapsed: bool,
+    toggle: &mut Option<String>,
+) {
     let p = ui.painter_at(rect);
     p.rect_filled(rect.shrink(1.0), 6, theme::surface().linear_multiply(0.35));
     let resp = ui.interact(rect, egui::Id::new(("group_v", name)), egui::Sense::click());
     if collapsed {
         let all_muted = members.iter().all(|m| m.muted());
-        let meter_rect = Rect::from_min_max(rect.min + Vec2::new(6.0, 8.0), rect.max - Vec2::new(6.0, 24.0));
+        let meter_rect = Rect::from_min_max(
+            rect.min + Vec2::new(6.0, 8.0),
+            rect.max - Vec2::new(6.0, 24.0),
+        );
         p.rect_filled(meter_rect, 3.0, theme::surface().linear_multiply(0.5));
         let peak = group_peak(members).clamp(0.0, 1.0);
         if peak > 0.0 {
             let h = meter_rect.height() * peak;
-            p.rect_filled(Rect::from_min_max(Pos2::new(meter_rect.min.x, meter_rect.max.y - h), meter_rect.max), 3.0, theme::ok());
+            p.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(meter_rect.min.x, meter_rect.max.y - h),
+                    meter_rect.max,
+                ),
+                3.0,
+                theme::ok(),
+            );
         }
-        p.text(rect.center_bottom() - Vec2::new(0.0, 14.0), Align2::CENTER_CENTER, name, egui::FontId::proportional(10.0), theme::text());
+        p.text(
+            rect.center_bottom() - Vec2::new(0.0, 14.0),
+            Align2::CENTER_CENTER,
+            name,
+            egui::FontId::proportional(10.0),
+            theme::text(),
+        );
         if all_muted {
-            p.text(rect.center_top() + Vec2::new(0.0, 8.0), Align2::CENTER_CENTER, "🔇", egui::FontId::proportional(12.0), theme::live());
+            p.text(
+                rect.center_top() + Vec2::new(0.0, 8.0),
+                Align2::CENTER_CENTER,
+                "🔇",
+                egui::FontId::proportional(12.0),
+                theme::live(),
+            );
         }
         if resp.clicked() {
             *toggle = Some(name.to_string());
         }
     } else {
-        p.text(rect.center_top() + Vec2::new(0.0, 10.0), Align2::CENTER_CENTER, format!("▾ {name}"), egui::FontId::proportional(10.5), theme::text());
+        p.text(
+            rect.center_top() + Vec2::new(0.0, 10.0),
+            Align2::CENTER_CENTER,
+            format!("▾ {name}"),
+            egui::FontId::proportional(10.5),
+            theme::text(),
+        );
         if resp.clicked() {
             *toggle = Some(name.to_string());
         }
     }
-    let resp = if collapsed { resp.on_hover_text(format!("{name}: click to expand, or right-click to mute/unmute all")) } else { resp };
+    let resp = if collapsed {
+        resp.on_hover_text(format!(
+            "{name}: click to expand, or right-click to mute/unmute all"
+        ))
+    } else {
+        resp
+    };
     resp.context_menu(|ui| {
         let all_muted = members.iter().all(|m| m.muted());
-        if ui.button(if all_muted { "Unmute all" } else { "Mute all" }).clicked() {
+        if ui
+            .button(if all_muted { "Unmute all" } else { "Mute all" })
+            .clicked()
+        {
             for m in members {
                 m.set_muted(!all_muted);
             }
@@ -5560,14 +7716,25 @@ fn group_header_vertical(ui: &mut egui::Ui, rect: Rect, name: &str, members: &[A
 /// Speaker button that crossfades to red when muted.
 fn mute_button(ui: &mut egui::Ui, muted: bool, t: f32) -> egui::Response {
     let fill = theme::surface().lerp_to_gamma(theme::live().linear_multiply(0.55), t);
-    ui.add_sized(ICON_BUTTON, egui::Button::new(RichText::new(if muted { "🔇" } else { "🔊" }).size(11.0)).fill(fill))
-        .on_hover_text(if muted { "Unmute" } else { "Mute" })
+    ui.add_sized(
+        ICON_BUTTON,
+        egui::Button::new(RichText::new(if muted { "🔇" } else { "🔊" }).size(11.0)).fill(fill),
+    )
+    .on_hover_text(if muted { "Unmute" } else { "Mute" })
 }
 
 /// A mixer icon button at the shared size; `on` fills it with the accent.
 fn icon_button(ui: &mut egui::Ui, icon: &str, on: bool) -> egui::Response {
-    let b = egui::Button::new(RichText::new(icon).size(11.0).color(if on { theme::on(theme::accent()) } else { theme::text() }));
-    let b = if on { b.fill(theme::accent()) } else { b.fill(theme::surface()) };
+    let b = egui::Button::new(RichText::new(icon).size(11.0).color(if on {
+        theme::on(theme::accent())
+    } else {
+        theme::text()
+    }));
+    let b = if on {
+        b.fill(theme::accent())
+    } else {
+        b.fill(theme::surface())
+    };
     ui.add_sized(ICON_BUTTON, b)
 }
 
@@ -5591,21 +7758,30 @@ fn fit_rotated(t: &Transform, src_w: u32, src_h: u32, cw: f32, ch: f32) -> Trans
     let (bw, bh) = (w * c.abs() + h * s.abs(), w * s.abs() + h * c.abs());
     let k = (cw / bw).min(ch / bh);
     let (ow, oh) = (w * k, h * k);
-    Transform { x: (cw - ow) / 2.0, y: (ch - oh) / 2.0, scale_x: k, scale_y: k, ..*t }
+    Transform {
+        x: (cw - ow) / 2.0,
+        y: (ch - oh) / 2.0,
+        scale_x: k,
+        scale_y: k,
+        ..*t
+    }
 }
 
 /// With *GPU preview* on, lends the window's GPU device to the compositor (before the engine starts),
 /// so the preview is drawn where the window shows it. Only on DX12 on Windows, where capture sharing
 /// and in-process encoding work; otherwise the compositor keeps its own device.
 fn share_window_device(cc: &eframe::CreationContext<'_>, settings: &Settings) {
-    let wanted = settings.video.gpu_preview && settings.video.renderer != ferrous_core::RendererMode::Cpu;
+    let wanted =
+        settings.video.gpu_preview && settings.video.renderer != ferrous_core::RendererMode::Cpu;
     let Some(rs) = cc.wgpu_render_state.as_ref().filter(|_| wanted) else {
         ferrous_render::share_window_device(None);
         return;
     };
     let backend = rs.adapter.get_info().backend;
     if cfg!(windows) && backend != ferrous_render::wgpu::Backend::Dx12 {
-        log::info!("GPU preview: the window draws with {backend:?}, not DX12; keeping the usual preview");
+        log::info!(
+            "GPU preview: the window draws with {backend:?}, not DX12; keeping the usual preview"
+        );
         ferrous_render::share_window_device(None);
         return;
     }
@@ -5613,21 +7789,30 @@ fn share_window_device(cc: &eframe::CreationContext<'_>, settings: &Settings) {
     // meanwhile, which the compositor on this device does every frame. That failure is harmless
     // (the surface is reconfigured on a later frame) but wgpu's default handler panics on every
     // error, so this one is only logged; any other error still stops as before.
-    rs.device.on_uncaptured_error(std::sync::Arc::new(|e: ferrous_render::wgpu::Error| {
-        let text = e.to_string();
-        if text.contains("come idle") {
-            log::debug!("window resize raced the compositor; retrying on a later frame");
-            return;
-        }
-        panic!("wgpu error: {text}");
-    }));
-    ferrous_render::share_window_device(Some((rs.adapter.clone(), rs.device.clone(), rs.queue.clone())));
+    rs.device
+        .on_uncaptured_error(std::sync::Arc::new(|e: ferrous_render::wgpu::Error| {
+            let text = e.to_string();
+            if text.contains("come idle") {
+                log::debug!("window resize raced the compositor; retrying on a later frame");
+                return;
+            }
+            panic!("wgpu error: {text}");
+        }));
+    ferrous_render::share_window_device(Some((
+        rs.adapter.clone(),
+        rs.device.clone(),
+        rs.queue.clone(),
+    )));
 }
 
 /// Registers (or re-points, after a size change) a compositor texture with egui so the window can
 /// draw it. Plain RGBA8, like egui's own textures: egui does its gamma handling itself, and an sRGB
 /// view would decode the values a second time and darken the picture.
-fn register_window_preview(rs: &eframe::egui_wgpu::RenderState, wp: Option<ferrous_engine::WindowPreview>, slot: &mut Option<(u64, egui::TextureId)>) {
+fn register_window_preview(
+    rs: &eframe::egui_wgpu::RenderState,
+    wp: Option<ferrous_engine::WindowPreview>,
+    slot: &mut Option<(u64, egui::TextureId)>,
+) {
     let Some(wp) = wp else { return };
     if slot.is_some_and(|(g, _)| g == wp.generation) {
         return;
@@ -5636,14 +7821,20 @@ fn register_window_preview(rs: &eframe::egui_wgpu::RenderState, wp: Option<ferro
     let mut r = rs.renderer.write();
     let id = match *slot {
         Some((_, id)) => {
-            r.update_egui_texture_from_wgpu_texture(&rs.device, &view, ferrous_render::wgpu::FilterMode::Linear, id);
+            r.update_egui_texture_from_wgpu_texture(
+                &rs.device,
+                &view,
+                ferrous_render::wgpu::FilterMode::Linear,
+                id,
+            );
             id
         }
-        None => r.register_native_texture(&rs.device, &view, ferrous_render::wgpu::FilterMode::Linear),
+        None => {
+            r.register_native_texture(&rs.device, &view, ferrous_render::wgpu::FilterMode::Linear)
+        }
     };
     *slot = Some((wp.generation, id));
 }
-
 
 /// "Limit capture framerate": off captures as fast as the canvas can use (a little above its rate), on caps it.
 fn capture_limit_ui(ui: &mut egui::Ui, max_fps: &mut u32) {

@@ -51,7 +51,12 @@ impl LoginFlow {
             .append_pair("code_challenge", &challenge)
             .append_pair("code_flow", "true");
 
-        Ok(Self { url: url.into(), verifier, listener, base: api_base.trim_end_matches('/').into() })
+        Ok(Self {
+            url: url.into(),
+            verifier,
+            listener,
+            base: api_base.trim_end_matches('/').into(),
+        })
     }
 
     /// Wait for the browser callback and exchange the code for a Streamlabs token.
@@ -65,20 +70,34 @@ impl LoginFlow {
     async fn wait_for_code(&self) -> Result<String> {
         loop {
             let (mut sock, _) = self.listener.accept().await?;
-            let Some(target) = read_request_target(&mut sock).await else { continue };
+            let Some(target) = read_request_target(&mut sock).await else {
+                continue;
+            };
 
             // Ignore stray requests (favicon etc.) instead of treating them as the result.
-            let Ok(parsed) = Url::parse(&format!("http://127.0.0.1{target}")) else { continue };
+            let Ok(parsed) = Url::parse(&format!("http://127.0.0.1{target}")) else {
+                continue;
+            };
             let q: std::collections::HashMap<_, _> = parsed.query_pairs().collect();
 
             if q.get("success").map(|v| v == "true").unwrap_or(false) {
                 if let Some(code) = q.get("code") {
-                    respond(&mut sock, 200, "Signed in. You can close this tab and return to Ferrous Studio.").await;
+                    respond(
+                        &mut sock,
+                        200,
+                        "Signed in. You can close this tab and return to Ferrous Studio.",
+                    )
+                    .await;
                     return Ok(code.to_string());
                 }
             }
             if q.contains_key("success") {
-                respond(&mut sock, 400, "Sign-in failed. Please try again from Ferrous Studio.").await;
+                respond(
+                    &mut sock,
+                    400,
+                    "Sign-in failed. Please try again from Ferrous Studio.",
+                )
+                .await;
                 return Err(Error::Login("Streamlabs reported a failed sign-in".into()));
             }
             respond(&mut sock, 404, "Not found").await;
@@ -109,7 +128,10 @@ impl LoginFlow {
         let status = resp.status();
         let body = resp.text().await?;
         if !status.is_success() {
-            return Err(Error::Api { status: status.as_u16(), body });
+            return Err(Error::Api {
+                status: status.as_u16(),
+                body,
+            });
         }
         let parsed: Resp =
             serde_json::from_str(&body).map_err(|e| Error::Unexpected(format!("{e}: {body}")))?;
@@ -127,14 +149,21 @@ pub(crate) fn pkce_challenge(verifier: &str) -> String {
 
 async fn read_request_target(sock: &mut TcpStream) -> Option<String> {
     let mut buf = vec![0u8; 8192];
-    let n = tokio::time::timeout(Duration::from_secs(5), sock.read(&mut buf)).await.ok()?.ok()?;
+    let n = tokio::time::timeout(Duration::from_secs(5), sock.read(&mut buf))
+        .await
+        .ok()?
+        .ok()?;
     let line = std::str::from_utf8(&buf[..n]).ok()?.lines().next()?;
     let mut parts = line.split_whitespace();
     (parts.next()? == "GET").then(|| parts.next().map(str::to_owned))?
 }
 
 async fn respond(sock: &mut TcpStream, status: u16, msg: &str) {
-    let reason = match status { 200 => "OK", 400 => "Bad Request", _ => "Not Found" };
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        _ => "Not Found",
+    };
     let body = format!("<!doctype html><meta charset=utf-8><h2>{msg}</h2>");
     let head = format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",

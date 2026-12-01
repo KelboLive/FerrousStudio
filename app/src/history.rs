@@ -24,7 +24,12 @@ fn same(a: &SceneCollection, b: &SceneCollection) -> bool {
 
 impl History {
     pub fn new(now: &SceneCollection) -> Self {
-        Self { undo: Vec::new(), redo: Vec::new(), base: now.clone(), checked: Instant::now() }
+        Self {
+            undo: Vec::new(),
+            redo: Vec::new(),
+            base: now.clone(),
+            checked: Instant::now(),
+        }
     }
 
     /// Forgets everything (a different collection was loaded).
@@ -41,7 +46,8 @@ impl History {
         }
         self.checked = Instant::now();
         if !same(now, &self.base) {
-            self.undo.push(std::mem::replace(&mut self.base, now.clone()));
+            self.undo
+                .push(std::mem::replace(&mut self.base, now.clone()));
             if self.undo.len() > LIMIT {
                 self.undo.remove(0);
             }
@@ -59,20 +65,33 @@ impl History {
 
     /// Restores the previous snapshot into `now`, keeping the live scene.
     pub fn undo(&mut self, now: &mut SceneCollection) -> bool {
-        let Some(prev) = self.undo.pop() else { return false };
+        let Some(prev) = self.undo.pop() else {
+            return false;
+        };
         self.step(now, prev, true)
     }
 
     pub fn redo(&mut self, now: &mut SceneCollection) -> bool {
-        let Some(next) = self.redo.pop() else { return false };
+        let Some(next) = self.redo.pop() else {
+            return false;
+        };
         self.step(now, next, false)
     }
 
     fn step(&mut self, now: &mut SceneCollection, target: SceneCollection, undoing: bool) -> bool {
         // Edits not yet snapshotted go onto the opposite stack with the rest.
         let current = std::mem::replace(&mut self.base, target.clone());
-        let from = if same(now, &current) { current } else { now.clone() };
-        if undoing { &mut self.redo } else { &mut self.undo }.push(from);
+        let from = if same(now, &current) {
+            current
+        } else {
+            now.clone()
+        };
+        if undoing {
+            &mut self.redo
+        } else {
+            &mut self.undo
+        }
+        .push(from);
         let live = now.current;
         *now = target;
         now.current = live.min(now.scenes.len().saturating_sub(1));
@@ -95,9 +114,25 @@ mod tests {
         let mut c = SceneCollection::default();
         let mut h = History::new(&c);
         let n = c.scenes[0].items.len();
-        c.add_item_to(0, "a", SourceConfig::Color { bgra: [0; 4], width: 4, height: 4 });
+        c.add_item_to(
+            0,
+            "a",
+            SourceConfig::Color {
+                bgra: [0; 4],
+                width: 4,
+                height: 4,
+            },
+        );
         settle(&mut h, &c);
-        c.add_item_to(0, "b", SourceConfig::Color { bgra: [0; 4], width: 4, height: 4 });
+        c.add_item_to(
+            0,
+            "b",
+            SourceConfig::Color {
+                bgra: [0; 4],
+                width: 4,
+                height: 4,
+            },
+        );
         settle(&mut h, &c);
         assert!(h.can_undo() && !h.can_redo());
         assert!(h.undo(&mut c));
@@ -113,7 +148,15 @@ mod tests {
     #[test]
     fn a_busy_edit_is_one_step_and_a_new_edit_clears_redo() {
         let mut c = SceneCollection::default();
-        let id = c.add_item_to(0, "a", SourceConfig::Color { bgra: [0; 4], width: 4, height: 4 });
+        let id = c.add_item_to(
+            0,
+            "a",
+            SourceConfig::Color {
+                bgra: [0; 4],
+                width: 4,
+                height: 4,
+            },
+        );
         let mut h = History::new(&c);
         for x in 0..50 {
             c.scenes[0].items.last_mut().unwrap().transform.x = x as f32;

@@ -100,7 +100,9 @@ impl Demuxer {
             }
             return;
         }
-        let Some((vpid, codec)) = self.video else { return };
+        let Some((vpid, codec)) = self.video else {
+            return;
+        };
         if pid != vpid {
             return;
         }
@@ -146,12 +148,16 @@ impl Demuxer {
     }
 
     fn pat(&mut self, payload: &[u8], pusi: bool) {
-        let Some(sec) = section(payload, pusi) else { return };
+        let Some(sec) = section(payload, pusi) else {
+            return;
+        };
         // table_id 0, then 5 bytes of header after the length field; programs follow, 4 bytes each.
         if sec.len() < 12 || sec[0] != 0 {
             return;
         }
-        let end = (3 + (usize::from(sec[1] & 0xf) << 8 | usize::from(sec[2]))).min(sec.len()).saturating_sub(4);
+        let end = (3 + (usize::from(sec[1] & 0xf) << 8 | usize::from(sec[2])))
+            .min(sec.len())
+            .saturating_sub(4);
         let mut i = 8;
         while i + 4 <= end {
             let program = u16::from_be_bytes([sec[i], sec[i + 1]]);
@@ -165,11 +171,15 @@ impl Demuxer {
     }
 
     fn pmt(&mut self, payload: &[u8], pusi: bool) {
-        let Some(sec) = section(payload, pusi) else { return };
+        let Some(sec) = section(payload, pusi) else {
+            return;
+        };
         if sec.len() < 16 || sec[0] != 2 {
             return;
         }
-        let end = (3 + (usize::from(sec[1] & 0xf) << 8 | usize::from(sec[2]))).min(sec.len()).saturating_sub(4);
+        let end = (3 + (usize::from(sec[1] & 0xf) << 8 | usize::from(sec[2])))
+            .min(sec.len())
+            .saturating_sub(4);
         let info = usize::from(sec[10] & 0xf) << 8 | usize::from(sec[11]);
         let mut i = 12 + info;
         while i + 5 <= end {
@@ -197,7 +207,11 @@ impl Demuxer {
 
 /// Offset of the first byte that starts a run of sync bytes one packet apart.
 fn find_sync(b: &[u8]) -> Option<usize> {
-    (0..b.len()).find(|&i| b[i] == 0x47 && (1..=3).all(|k| b.get(i + k * PACKET).is_none_or(|&x| x == 0x47)) && i + PACKET <= b.len())
+    (0..b.len()).find(|&i| {
+        b[i] == 0x47
+            && (1..=3).all(|k| b.get(i + k * PACKET).is_none_or(|&x| x == 0x47))
+            && i + PACKET <= b.len()
+    })
 }
 
 /// The section of a PSI packet payload (skipping the pointer field).
@@ -246,7 +260,26 @@ mod tests {
         let ts = dir.join("a.ts");
         let es = dir.join("a.h264");
         let made = Command::new("ffmpeg")
-            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=30", "-t", "2", "-c:v", "libx264", "-bf", "0", "-g", "30", "-tune", "zerolatency"])
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x240:rate=30",
+                "-t",
+                "2",
+                "-c:v",
+                "libx264",
+                "-bf",
+                "0",
+                "-g",
+                "30",
+                "-tune",
+                "zerolatency",
+            ])
             .args(["-f", "mpegts", "-flush_packets", "1", "-muxdelay", "0"])
             .arg(&ts)
             .status();
@@ -255,7 +288,14 @@ mod tests {
             return;
         };
         assert!(made.success());
-        assert!(Command::new("ffmpeg").args(["-hide_banner", "-loglevel", "error", "-y", "-i"]).arg(&ts).args(["-c:v", "copy", "-bsf:v", "h264_mp4toannexb", "-f", "h264"]).arg(&es).status().unwrap().success());
+        assert!(Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+            .arg(&ts)
+            .args(["-c:v", "copy", "-bsf:v", "h264_mp4toannexb", "-f", "h264"])
+            .arg(&es)
+            .status()
+            .unwrap()
+            .success());
         let ts_bytes = std::fs::read(&ts).unwrap();
         let es_bytes = std::fs::read(&es).unwrap();
         let expected = annexb_units(&es_bytes);
@@ -267,12 +307,23 @@ mod tests {
                 d.push(c, &mut |u| units.push(u));
             }
             // The last picture is held until the stream ends or the next one starts; the rest are all out.
-            assert!(units.len() >= expected - 1, "chunk {chunk}: {} pictures of {expected}", units.len());
+            assert!(
+                units.len() >= expected - 1,
+                "chunk {chunk}: {} pictures of {expected}",
+                units.len()
+            );
             assert!(units.iter().all(|u| u.codec == VideoCodec::H264));
             let joined: Vec<u8> = units.iter().flat_map(|u| u.data.iter().copied()).collect();
-            assert_eq!(&es_bytes[..joined.len()], &joined[..], "chunk {chunk}: bytes differ");
+            assert_eq!(
+                &es_bytes[..joined.len()],
+                &joined[..],
+                "chunk {chunk}: bytes differ"
+            );
             // Each starts with an access unit delimiter: it is a picture boundary.
-            assert!(units.iter().all(|u| annexb_units(&u.data) == 1), "chunk {chunk}: a unit is not one picture");
+            assert!(
+                units.iter().all(|u| annexb_units(&u.data) == 1),
+                "chunk {chunk}: a unit is not one picture"
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

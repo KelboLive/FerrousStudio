@@ -12,9 +12,9 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
 #[cfg(not(windows))]
 use std::path::Path;
+use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -32,8 +32,15 @@ pub fn host_path() -> PathBuf {
     if let Some(p) = std::env::var_os("FERROUS_OBS_HOST") {
         return p.into();
     }
-    let name = if cfg!(windows) { "ferrous-obs-host.exe" } else { "ferrous-obs-host" };
-    std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join(name))).unwrap_or_else(|| name.into())
+    let name = if cfg!(windows) {
+        "ferrous-obs-host.exe"
+    } else {
+        "ferrous-obs-host"
+    };
+    std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(|d| d.join(name)))
+        .unwrap_or_else(|| name.into())
 }
 
 /// Where OBS is installed (`FERROUS_OBS_DIR`, else the standard location).
@@ -43,16 +50,26 @@ pub fn obs_dir() -> Option<PathBuf> {
     }
     #[cfg(windows)]
     {
-        let pf = std::env::var_os("ProgramFiles").map(PathBuf::from).unwrap_or_else(|| "C:\\Program Files".into());
+        let pf = std::env::var_os("ProgramFiles")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| "C:\\Program Files".into());
         let d = pf.join("obs-studio");
-        d.join("bin").join("64bit").join("obs.dll").exists().then_some(d)
+        d.join("bin")
+            .join("64bit")
+            .join("obs.dll")
+            .exists()
+            .then_some(d)
     }
     #[cfg(not(windows))]
     {
-        ["/usr/lib/x86_64-linux-gnu/libobs.so.0", "/usr/lib/libobs.so.0", "/usr/lib64/libobs.so.0"]
-            .iter()
-            .find(|p| Path::new(p).exists())
-            .map(|_| PathBuf::from("/usr"))
+        [
+            "/usr/lib/x86_64-linux-gnu/libobs.so.0",
+            "/usr/lib/libobs.so.0",
+            "/usr/lib64/libobs.so.0",
+        ]
+        .iter()
+        .find(|p| Path::new(p).exists())
+        .map(|_| PathBuf::from("/usr"))
     }
 }
 
@@ -71,7 +88,8 @@ impl Host {
     /// Starts a host (with a media connection if `audio`/video are wanted).
     pub fn spawn(audio: Option<AudioSink>) -> anyhow::Result<Arc<Host>> {
         let exe = host_path();
-        let obs = obs_dir().ok_or_else(|| anyhow!("OBS Studio isn't installed (or set FERROUS_OBS_DIR)"))?;
+        let obs = obs_dir()
+            .ok_or_else(|| anyhow!("OBS Studio isn't installed (or set FERROUS_OBS_DIR)"))?;
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
         let mut child = Command::new(&exe)
@@ -82,7 +100,11 @@ impl Host {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             // libobs logs a lot; keep it out of Ferrous's console but on disk for support.
-            .stderr(std::fs::File::create(std::env::temp_dir().join("ferrous-obs-host.log")).map(Stdio::from).unwrap_or(Stdio::null()))
+            .stderr(
+                std::fs::File::create(std::env::temp_dir().join("ferrous-obs-host.log"))
+                    .map(Stdio::from)
+                    .unwrap_or(Stdio::null()),
+            )
             .spawn()
             .with_context(|| format!("starting {}", exe.display()))?;
         let stdin = child.stdin.take().unwrap();
@@ -91,32 +113,44 @@ impl Host {
         let (tx, rx) = std::sync::mpsc::channel();
         {
             let alive = alive.clone();
-            std::thread::Builder::new().name("obs-host-control".into()).spawn(move || {
-                for line in BufReader::new(stdout).lines() {
-                    let Ok(line) = line else { break };
-                    match serde_json::from_str::<Reply>(&line) {
-                        Ok(r) => {
-                            if tx.send(r).is_err() {
-                                break;
+            std::thread::Builder::new()
+                .name("obs-host-control".into())
+                .spawn(move || {
+                    for line in BufReader::new(stdout).lines() {
+                        let Ok(line) = line else { break };
+                        match serde_json::from_str::<Reply>(&line) {
+                            Ok(r) => {
+                                if tx.send(r).is_err() {
+                                    break;
+                                }
                             }
+                            Err(_) => log::info!("obs-host: {line}"),
                         }
-                        Err(_) => log::info!("obs-host: {line}"),
                     }
-                }
-                alive.store(false, Ordering::Relaxed);
-            })?;
+                    alive.store(false, Ordering::Relaxed);
+                })?;
         }
         let latest = Arc::new(Mutex::new(None));
         {
             let (latest, alive) = (latest.clone(), alive.clone());
             listener.set_nonblocking(false)?;
-            std::thread::Builder::new().name("obs-host-media".into()).spawn(move || {
-                let Ok((sock, _)) = listener.accept() else { return };
-                media_loop(sock, latest, audio);
-                alive.store(false, Ordering::Relaxed);
-            })?;
+            std::thread::Builder::new()
+                .name("obs-host-media".into())
+                .spawn(move || {
+                    let Ok((sock, _)) = listener.accept() else {
+                        return;
+                    };
+                    media_loop(sock, latest, audio);
+                    alive.store(false, Ordering::Relaxed);
+                })?;
         }
-        let host = Arc::new(Host { child: Mutex::new(child), stdin: Mutex::new(stdin), replies: Mutex::new(rx), alive, latest });
+        let host = Arc::new(Host {
+            child: Mutex::new(child),
+            stdin: Mutex::new(stdin),
+            replies: Mutex::new(rx),
+            alive,
+            latest,
+        });
         // The host says hello once libobs is up (loading plugins takes a moment).
         match host.wait_reply(Duration::from_secs(30))? {
             Reply::Ready { version } => log::info!("OBS plugin host ready (libobs {version})"),
@@ -135,13 +169,19 @@ impl Host {
     }
 
     fn wait_reply(&self, timeout: Duration) -> anyhow::Result<Reply> {
-        self.replies.lock().recv_timeout(timeout).map_err(|_| anyhow!("the OBS plugin host didn't answer"))
+        self.replies
+            .lock()
+            .recv_timeout(timeout)
+            .map_err(|_| anyhow!("the OBS plugin host didn't answer"))
     }
 
     /// Sends a command and waits for its reply.
     pub fn request(&self, cmd: &Command_) -> anyhow::Result<Reply> {
         let line = serde_json::to_string(cmd)? + "\n";
-        self.stdin.lock().write_all(line.as_bytes()).context("the OBS plugin host has stopped")?;
+        self.stdin
+            .lock()
+            .write_all(line.as_bytes())
+            .context("the OBS plugin host has stopped")?;
         match self.wait_reply(Duration::from_secs(10))? {
             Reply::Error { message } => Err(anyhow!(message)),
             r => Ok(r),
@@ -157,17 +197,26 @@ impl Host {
 
     pub fn properties(&self) -> anyhow::Result<(Vec<Property>, serde_json::Value)> {
         match self.request(&Command_::Properties)? {
-            Reply::Properties { properties, settings } => Ok((properties, settings)),
+            Reply::Properties {
+                properties,
+                settings,
+            } => Ok((properties, settings)),
             r => Err(anyhow!("unexpected reply {r:?}")),
         }
     }
 
     pub fn update(&self, settings: &serde_json::Value) -> anyhow::Result<()> {
-        self.request(&Command_::Update { settings: settings.clone() }).map(|_| ())
+        self.request(&Command_::Update {
+            settings: settings.clone(),
+        })
+        .map(|_| ())
     }
 
     pub fn click(&self, property: &str) -> anyhow::Result<()> {
-        self.request(&Command_::Click { property: property.into() }).map(|_| ())
+        self.request(&Command_::Click {
+            property: property.into(),
+        })
+        .map(|_| ())
     }
 }
 
@@ -187,14 +236,20 @@ impl Drop for Host {
     }
 }
 
-fn media_loop(mut sock: TcpStream, latest: Arc<Mutex<Option<VideoFrame>>>, audio: Option<AudioSink>) {
+fn media_loop(
+    mut sock: TcpStream,
+    latest: Arc<Mutex<Option<VideoFrame>>>,
+    audio: Option<AudioSink>,
+) {
     let _ = sock.set_nodelay(true);
     let mut head = [0u8; MEDIA_HEADER];
     loop {
         if sock.read_exact(&mut head).is_err() {
             return;
         }
-        let Some(h) = MediaHeader::parse(&head) else { return };
+        let Some(h) = MediaHeader::parse(&head) else {
+            return;
+        };
         let mut buf = vec![0u8; h.len as usize];
         if sock.read_exact(&mut buf).is_err() {
             return;
@@ -205,7 +260,10 @@ fn media_loop(mut sock: TcpStream, latest: Arc<Mutex<Option<VideoFrame>>>, audio
             }
             KIND_AUDIO => {
                 if let Some(a) = &audio {
-                    let s: Vec<f32> = buf.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+                    let s: Vec<f32> = buf
+                        .chunks_exact(4)
+                        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                        .collect();
                     a(&s);
                 }
             }
@@ -225,10 +283,21 @@ pub struct ObsSource {
 }
 
 impl ObsSource {
-    pub fn start(type_id: &str, settings: &str, audio: Option<AudioSink>) -> anyhow::Result<ObsSource> {
+    pub fn start(
+        type_id: &str,
+        settings: &str,
+        audio: Option<AudioSink>,
+    ) -> anyhow::Result<ObsSource> {
         let host = Host::spawn(audio)?;
-        let settings: serde_json::Value = if settings.trim().is_empty() { serde_json::json!({}) } else { serde_json::from_str(settings)? };
-        host.request(&Command_::Create { id: type_id.into(), settings })?;
+        let settings: serde_json::Value = if settings.trim().is_empty() {
+            serde_json::json!({})
+        } else {
+            serde_json::from_str(settings)?
+        };
+        host.request(&Command_::Create {
+            id: type_id.into(),
+            settings,
+        })?;
         Ok(ObsSource { host })
     }
 
@@ -239,7 +308,7 @@ impl ObsSource {
 
 /// Live hosts by scene item, so the properties panel can talk to the running plugin.
 pub fn registry() -> &'static Mutex<std::collections::HashMap<u64, std::sync::Weak<Host>>> {
-    static R: std::sync::LazyLock<Mutex<std::collections::HashMap<u64, std::sync::Weak<Host>>>> = std::sync::LazyLock::new(Default::default);
+    static R: std::sync::LazyLock<Mutex<std::collections::HashMap<u64, std::sync::Weak<Host>>>> =
+        std::sync::LazyLock::new(Default::default);
     &R
 }
-

@@ -81,7 +81,10 @@ fn random_token() -> String {
         return base64::engine::general_purpose::STANDARD.encode(bytes);
     }
     // The OS refused randomness (it practically never does): fall back to time and address entropy.
-    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
     let x = Box::new(0u8);
     let addr = &*x as *const u8 as usize;
     let digest = Sha256::digest(format!("{t}-{addr}-{}", std::process::id()).as_bytes());
@@ -103,7 +106,12 @@ pub struct RemoteServer {
 impl RemoteServer {
     /// Listens on this PC only (`127.0.0.1:port`; port 0 picks a free one). `wake` is called
     /// whenever a request is queued, so a sleeping UI can process it.
-    pub fn start(port: u16, password: Option<String>, calls: Sender<RemoteCall>, wake: Arc<dyn Fn() + Send + Sync>) -> anyhow::Result<Self> {
+    pub fn start(
+        port: u16,
+        password: Option<String>,
+        calls: Sender<RemoteCall>,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> anyhow::Result<Self> {
         Self::start_on(false, port, password, calls, wake)
     }
 
@@ -119,7 +127,14 @@ impl RemoteServer {
         if allow_network && password.as_deref().is_none_or(str::is_empty) {
             anyhow::bail!("a password is required to let other PCs connect");
         }
-        let listener = TcpListener::bind((if allow_network { "0.0.0.0" } else { "127.0.0.1" }, port))?;
+        let listener = TcpListener::bind((
+            if allow_network {
+                "0.0.0.0"
+            } else {
+                "127.0.0.1"
+            },
+            port,
+        ))?;
         let port = listener.local_addr()?.port();
         listener.set_nonblocking(true)?;
         let stop = Arc::new(AtomicBool::new(false));
@@ -158,7 +173,13 @@ impl RemoteServer {
                 }
             }
         })?;
-        Ok(Self { port, stop, clients, connected, thread: Some(thread) })
+        Ok(Self {
+            port,
+            stop,
+            clients,
+            connected,
+            thread: Some(thread),
+        })
     }
 
     pub fn port(&self) -> u16 {
@@ -172,7 +193,12 @@ impl RemoteServer {
     /// Broadcasts an event (op 5) to subscribed clients.
     pub fn emit(&self, event_type: &str, event_intent: u64, data: Value) {
         let msg = json!({ "op": 5, "d": { "eventType": event_type, "eventIntent": event_intent, "eventData": data } }).to_string();
-        self.clients.lock().retain(|c| !matches!(c.tx.try_send((event_intent, msg.clone())), Err(crossbeam_channel::TrySendError::Disconnected(_))));
+        self.clients.lock().retain(|c| {
+            !matches!(
+                c.tx.try_send((event_intent, msg.clone())),
+                Err(crossbeam_channel::TrySendError::Disconnected(_))
+            )
+        });
     }
 }
 
@@ -191,17 +217,33 @@ fn send(ws: &mut WebSocket<TcpStream>, v: Value) -> anyhow::Result<()> {
 }
 
 fn close(ws: &mut WebSocket<TcpStream>, code: u16, reason: &str) {
-    let _ = ws.close(Some(CloseFrame { code: CloseCode::from(code), reason: reason.to_string().into() }));
+    let _ = ws.close(Some(CloseFrame {
+        code: CloseCode::from(code),
+        reason: reason.to_string().into(),
+    }));
     let _ = ws.flush();
 }
 
-fn call(calls: &Sender<RemoteCall>, wake: &Arc<dyn Fn() + Send + Sync>, request_type: &str, data: Value) -> Reply {
+fn call(
+    calls: &Sender<RemoteCall>,
+    wake: &Arc<dyn Fn() + Send + Sync>,
+    request_type: &str,
+    data: Value,
+) -> Reply {
     let (tx, rx) = crossbeam_channel::bounded(1);
-    if calls.send(RemoteCall { request_type: request_type.to_string(), data, reply: tx }).is_err() {
+    if calls
+        .send(RemoteCall {
+            request_type: request_type.to_string(),
+            data,
+            reply: tx,
+        })
+        .is_err()
+    {
         return Err((status::GENERIC_ERROR, "app is shutting down".into()));
     }
     wake();
-    rx.recv_timeout(Duration::from_secs(10)).unwrap_or_else(|_| Err((status::GENERIC_ERROR, "request timed out".into())))
+    rx.recv_timeout(Duration::from_secs(10))
+        .unwrap_or_else(|_| Err((status::GENERIC_ERROR, "request timed out".into())))
 }
 
 fn response(request_type: &str, request_id: &Value, reply: Reply) -> Value {
@@ -235,15 +277,23 @@ fn serve(
     // (The callback's error type is fixed by tungstenite.)
     #[allow(clippy::result_large_err)]
     let mut ws = tungstenite::accept_hdr(stream, |req: &Request, mut resp: Response| {
-        if let Some(p) = req.headers().get("Sec-WebSocket-Protocol").and_then(|v| v.to_str().ok()) {
+        if let Some(p) = req
+            .headers()
+            .get("Sec-WebSocket-Protocol")
+            .and_then(|v| v.to_str().ok())
+        {
             if p.split(',').any(|s| s.trim() == "obswebsocket.json") {
-                resp.headers_mut().insert("Sec-WebSocket-Protocol", HeaderValue::from_static("obswebsocket.json"));
+                resp.headers_mut().insert(
+                    "Sec-WebSocket-Protocol",
+                    HeaderValue::from_static("obswebsocket.json"),
+                );
             }
         }
         Ok(resp)
     })
     .map_err(|e| anyhow::anyhow!("handshake: {e}"))?;
-    ws.get_ref().set_read_timeout(Some(Duration::from_millis(50)))?;
+    ws.get_ref()
+        .set_read_timeout(Some(Duration::from_millis(50)))?;
 
     let (challenge, salt) = (random_token(), random_token());
     let mut hello = json!({ "obsWebSocketVersion": "5.5.0", "rpcVersion": RPC_VERSION });
@@ -268,8 +318,17 @@ fn serve(
         }
         let msg = match ws.read() {
             Ok(m) => m,
-            Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => continue,
-            Err(tungstenite::Error::ConnectionClosed) | Err(tungstenite::Error::AlreadyClosed) => return Ok(()),
+            Err(tungstenite::Error::Io(e))
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue
+            }
+            Err(tungstenite::Error::ConnectionClosed) | Err(tungstenite::Error::AlreadyClosed) => {
+                return Ok(())
+            }
             Err(e) => return Err(e.into()),
         };
         let text = match msg {
@@ -298,7 +357,10 @@ fn serve(
                     }
                     if let Some(pw) = password {
                         let expected = auth_response(pw, &salt, &challenge);
-                        if !constant_time_eq(d["authentication"].as_str().unwrap_or("").as_bytes(), expected.as_bytes()) {
+                        if !constant_time_eq(
+                            d["authentication"].as_str().unwrap_or("").as_bytes(),
+                            expected.as_bytes(),
+                        ) {
                             close(&mut ws, 4009, "authentication failed");
                             return Ok(());
                         }
@@ -308,7 +370,10 @@ fn serve(
                     subscriptions = s;
                 }
                 identified = true;
-                send(&mut ws, json!({ "op": 2, "d": { "negotiatedRpcVersion": RPC_VERSION } }))?;
+                send(
+                    &mut ws,
+                    json!({ "op": 2, "d": { "negotiatedRpcVersion": RPC_VERSION } }),
+                )?;
             }
             _ if !identified => {
                 close(&mut ws, 4007, "not identified");
@@ -316,12 +381,24 @@ fn serve(
             }
             6 => {
                 let Some(rt) = d["requestType"].as_str() else {
-                    let r = response("", &d["requestId"], Err((status::MISSING_REQUEST_TYPE, "missing requestType".into())));
+                    let r = response(
+                        "",
+                        &d["requestId"],
+                        Err((status::MISSING_REQUEST_TYPE, "missing requestType".into())),
+                    );
                     send(&mut ws, json!({ "op": 7, "d": r }))?;
                     continue;
                 };
-                let reply = call(calls, wake, rt, d.get("requestData").cloned().unwrap_or(json!({})));
-                send(&mut ws, json!({ "op": 7, "d": response(rt, &d["requestId"], reply) }))?;
+                let reply = call(
+                    calls,
+                    wake,
+                    rt,
+                    d.get("requestData").cloned().unwrap_or(json!({})),
+                );
+                send(
+                    &mut ws,
+                    json!({ "op": 7, "d": response(rt, &d["requestId"], reply) }),
+                )?;
             }
             8 => {
                 // RequestBatch, executed serially.
@@ -330,10 +407,20 @@ fn serve(
                 for r in d["requests"].as_array().cloned().unwrap_or_default() {
                     let rt = r["requestType"].as_str().unwrap_or_default().to_string();
                     let reply = if rt == "Sleep" {
-                        thread::sleep(Duration::from_millis(r["requestData"]["sleepMillis"].as_u64().unwrap_or(0).min(50_000)));
+                        thread::sleep(Duration::from_millis(
+                            r["requestData"]["sleepMillis"]
+                                .as_u64()
+                                .unwrap_or(0)
+                                .min(50_000),
+                        ));
                         Ok(Value::Null)
                     } else {
-                        call(calls, wake, &rt, r.get("requestData").cloned().unwrap_or(json!({})))
+                        call(
+                            calls,
+                            wake,
+                            &rt,
+                            r.get("requestData").cloned().unwrap_or(json!({})),
+                        )
                     };
                     let failed = reply.is_err();
                     results.push(response(&rt, &r["requestId"], reply));
@@ -341,7 +428,10 @@ fn serve(
                         break;
                     }
                 }
-                send(&mut ws, json!({ "op": 9, "d": { "requestId": d["requestId"], "results": results } }))?;
+                send(
+                    &mut ws,
+                    json!({ "op": 9, "d": { "requestId": d["requestId"], "results": results } }),
+                )?;
             }
             _ => {
                 close(&mut ws, 4004, "unknown op code");
@@ -362,7 +452,9 @@ mod tests {
         let h = std::thread::spawn(move || {
             for c in rx {
                 let reply = match c.request_type.as_str() {
-                    "GetCurrentProgramScene" => Ok(json!({ "sceneName": "Main", "currentProgramSceneName": "Main" })),
+                    "GetCurrentProgramScene" => {
+                        Ok(json!({ "sceneName": "Main", "currentProgramSceneName": "Main" }))
+                    }
                     "SetCurrentProgramScene" => match c.data["sceneName"].as_str() {
                         Some(_) => Ok(Value::Null),
                         None => Err((status::MISSING_REQUEST_FIELD, "sceneName".into())),
@@ -376,10 +468,18 @@ mod tests {
     }
 
     fn connect(port: u16) -> WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>> {
-        let mut req = format!("ws://127.0.0.1:{port}").into_client_request().unwrap();
-        req.headers_mut().insert("Sec-WebSocket-Protocol", HeaderValue::from_static("obswebsocket.json"));
+        let mut req = format!("ws://127.0.0.1:{port}")
+            .into_client_request()
+            .unwrap();
+        req.headers_mut().insert(
+            "Sec-WebSocket-Protocol",
+            HeaderValue::from_static("obswebsocket.json"),
+        );
         let (ws, resp) = tungstenite::connect(req).unwrap();
-        assert_eq!(resp.headers().get("Sec-WebSocket-Protocol").unwrap(), "obswebsocket.json");
+        assert_eq!(
+            resp.headers().get("Sec-WebSocket-Protocol").unwrap(),
+            "obswebsocket.json"
+        );
         ws
     }
 
@@ -403,30 +503,49 @@ mod tests {
     #[test]
     fn handshake_auth_requests_batches_and_events() {
         let (calls, _h) = responder();
-        let server = RemoteServer::start(0, Some("hunter2".into()), calls, Arc::new(|| {})).unwrap();
+        let server =
+            RemoteServer::start(0, Some("hunter2".into()), calls, Arc::new(|| {})).unwrap();
         let mut ws = connect(server.port());
         let hello = read_json(&mut ws);
         assert_eq!(hello["op"], 0);
         let auth = &hello["d"]["authentication"];
-        let token = auth_response("hunter2", auth["salt"].as_str().unwrap(), auth["challenge"].as_str().unwrap());
-        ws.send(Message::text(json!({ "op": 1, "d": { "rpcVersion": 1, "authentication": token } }).to_string())).unwrap();
+        let token = auth_response(
+            "hunter2",
+            auth["salt"].as_str().unwrap(),
+            auth["challenge"].as_str().unwrap(),
+        );
+        ws.send(Message::text(
+            json!({ "op": 1, "d": { "rpcVersion": 1, "authentication": token } }).to_string(),
+        ))
+        .unwrap();
         assert_eq!(read_json(&mut ws)["op"], 2);
 
-        ws.send(Message::text(json!({ "op": 6, "d": { "requestType": "GetCurrentProgramScene", "requestId": "a" } }).to_string())).unwrap();
+        ws.send(Message::text(
+            json!({ "op": 6, "d": { "requestType": "GetCurrentProgramScene", "requestId": "a" } })
+                .to_string(),
+        ))
+        .unwrap();
         let r = read_json(&mut ws);
         assert_eq!(r["op"], 7);
         assert_eq!(r["d"]["requestId"], "a");
         assert_eq!(r["d"]["requestStatus"]["code"], 100);
         assert_eq!(r["d"]["responseData"]["sceneName"], "Main");
 
-        ws.send(Message::text(json!({ "op": 6, "d": { "requestType": "Nope", "requestId": "b" } }).to_string())).unwrap();
+        ws.send(Message::text(
+            json!({ "op": 6, "d": { "requestType": "Nope", "requestId": "b" } }).to_string(),
+        ))
+        .unwrap();
         assert_eq!(read_json(&mut ws)["d"]["requestStatus"]["code"], 204);
 
-        ws.send(Message::text(json!({ "op": 8, "d": { "requestId": "batch", "requests": [
+        ws.send(Message::text(
+            json!({ "op": 8, "d": { "requestId": "batch", "requests": [
             { "requestType": "SetCurrentProgramScene", "requestData": { "sceneName": "BRB" } },
             { "requestType": "Sleep", "requestData": { "sleepMillis": 10 } },
             { "requestType": "SetCurrentProgramScene", "requestData": {} }
-        ] } }).to_string())).unwrap();
+        ] } })
+            .to_string(),
+        ))
+        .unwrap();
         let b = read_json(&mut ws);
         assert_eq!(b["op"], 9);
         let res = b["d"]["results"].as_array().unwrap();
@@ -435,7 +554,11 @@ mod tests {
 
         // Events reach identified clients.
         std::thread::sleep(Duration::from_millis(100));
-        server.emit("CurrentProgramSceneChanged", intent::SCENES, json!({ "sceneName": "BRB" }));
+        server.emit(
+            "CurrentProgramSceneChanged",
+            intent::SCENES,
+            json!({ "sceneName": "BRB" }),
+        );
         let e = read_json(&mut ws);
         assert_eq!(e["op"], 5);
         assert_eq!(e["d"]["eventType"], "CurrentProgramSceneChanged");
@@ -445,8 +568,18 @@ mod tests {
     fn network_access_needs_a_password() {
         let (calls, _h) = responder();
         assert!(RemoteServer::start_on(true, 0, None, calls.clone(), Arc::new(|| {})).is_err());
-        assert!(RemoteServer::start_on(true, 0, Some(String::new()), calls.clone(), Arc::new(|| {})).is_err());
-        assert!(RemoteServer::start_on(true, 0, Some("pw".into()), calls.clone(), Arc::new(|| {})).is_ok());
+        assert!(RemoteServer::start_on(
+            true,
+            0,
+            Some(String::new()),
+            calls.clone(),
+            Arc::new(|| {})
+        )
+        .is_err());
+        assert!(
+            RemoteServer::start_on(true, 0, Some("pw".into()), calls.clone(), Arc::new(|| {}))
+                .is_ok()
+        );
         assert!(RemoteServer::start(0, None, calls, Arc::new(|| {})).is_ok());
     }
 
@@ -463,7 +596,10 @@ mod tests {
         let server = RemoteServer::start(0, Some("right".into()), calls, Arc::new(|| {})).unwrap();
         let mut ws = connect(server.port());
         let _hello = read_json(&mut ws);
-        ws.send(Message::text(json!({ "op": 1, "d": { "rpcVersion": 1, "authentication": "wrong" } }).to_string())).unwrap();
+        ws.send(Message::text(
+            json!({ "op": 1, "d": { "rpcVersion": 1, "authentication": "wrong" } }).to_string(),
+        ))
+        .unwrap();
         loop {
             match ws.read() {
                 Ok(Message::Close(Some(f))) => {
@@ -484,9 +620,11 @@ mod tests {
         let server = RemoteServer::start(0, Some("right".into()), calls, Arc::new(|| {})).unwrap();
         let mut ws = connect(server.port());
         let _hello = read_json(&mut ws);
-        ws.send(Message::text(json!({ "op": 3, "d": {} }).to_string())).unwrap();
+        ws.send(Message::text(json!({ "op": 3, "d": {} }).to_string()))
+            .unwrap();
         ws.send(Message::text(
-            json!({ "op": 6, "d": { "requestType": "GetCurrentProgramScene", "requestId": "x" } }).to_string(),
+            json!({ "op": 6, "d": { "requestType": "GetCurrentProgramScene", "requestId": "x" } })
+                .to_string(),
         ))
         .unwrap();
         loop {
@@ -494,8 +632,14 @@ mod tests {
                 Ok(Message::Close(_)) | Err(_) => break, // refused: good
                 Ok(Message::Text(t)) => {
                     let v: Value = serde_json::from_str(&t).unwrap();
-                    assert_ne!(v["op"], 7, "an unauthenticated client got a request response: {v}");
-                    assert_ne!(v["op"], 2, "Reidentify identified an unauthenticated client");
+                    assert_ne!(
+                        v["op"], 7,
+                        "an unauthenticated client got a request response: {v}"
+                    );
+                    assert_ne!(
+                        v["op"], 2,
+                        "Reidentify identified an unauthenticated client"
+                    );
                 }
                 Ok(_) => continue,
             }

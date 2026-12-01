@@ -17,8 +17,8 @@ use windows_capture::settings::{
 use windows_capture::window::Window;
 
 use crate::gpu_ring::Ring;
-use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use crate::{MonitorInfo, Source, WindowInfo};
+use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -28,7 +28,10 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 pub(crate) fn process_name_of(w: &Window) -> Option<String> {
     use windows::core::PWSTR;
     use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
     if let Ok(n) = w.process_name() {
         return Some(n);
     }
@@ -38,11 +41,15 @@ pub(crate) fn process_name_of(w: &Window) -> Option<String> {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut buf = [0u16; 520];
         let mut len = buf.len() as u32;
-        let r = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len);
+        let r =
+            QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len);
         let _ = CloseHandle(h);
         r.ok()?;
         let path = String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]);
-        path.rsplit(['\\', '/']).next().filter(|n| !n.is_empty()).map(str::to_string)
+        path.rsplit(['\\', '/'])
+            .next()
+            .filter(|n| !n.is_empty())
+            .map(str::to_string)
     }
 }
 
@@ -89,13 +96,20 @@ struct Handler {
 
 impl Handler {
     /// Copies the captured texture into the shared ring (GPU to GPU) and publishes it.
-    fn publish_gpu(&mut self, frame: &Frame, tex: Option<&ID3D11Texture2D>) -> Result<(), BoxError> {
+    fn publish_gpu(
+        &mut self,
+        frame: &Frame,
+        tex: Option<&ID3D11Texture2D>,
+    ) -> Result<(), BoxError> {
         let (w, h) = (frame.width(), frame.height());
         if self.ring.as_ref().is_none_or(|r| r.size() != (w, h)) {
             self.ring = Some(Ring::new(frame.device(), frame.device_context(), w, h)?);
         }
         let ring = self.ring.as_mut().expect("ring just made");
-        if let Some(f) = ring.publish(frame.device_context(), tex.unwrap_or(frame.as_raw_texture()))? {
+        if let Some(f) = ring.publish(
+            frame.device_context(),
+            tex.unwrap_or(frame.as_raw_texture()),
+        )? {
             if self.shared.latest_gpu.lock().is_none() {
                 log::info!("GPU capture: sharing captured frames on the GPU ({w}x{h})");
             }
@@ -110,7 +124,12 @@ impl GraphicsCaptureApiHandler for Handler {
     type Error = BoxError;
 
     fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
-        Ok(Self { shared: ctx.flags, pool: ferrous_core::FramePool::default(), ring: None, tonemap: None })
+        Ok(Self {
+            shared: ctx.flags,
+            pool: ferrous_core::FramePool::default(),
+            ring: None,
+            tonemap: None,
+        })
     }
 
     fn on_frame_arrived(
@@ -126,7 +145,13 @@ impl GraphicsCaptureApiHandler for Handler {
                 }
                 let (w, h) = (frame.width(), frame.height());
                 let tm = self.tonemap.as_mut().expect("made above");
-                Some(tm.run(frame.device(), frame.device_context(), frame.as_raw_texture(), w, h)?)
+                Some(tm.run(
+                    frame.device(),
+                    frame.device_context(),
+                    frame.as_raw_texture(),
+                    w,
+                    h,
+                )?)
             }
             None => None,
         };
@@ -147,7 +172,9 @@ impl GraphicsCaptureApiHandler for Handler {
             let row = w as usize * 4;
             let (mut pixels, _) = self.pool.take(row * h as usize);
             let tm = self.tonemap.as_mut().expect("made with `mapped`");
-            tm.read(frame.device(), frame.device_context(), |y, src| pixels[y * row..(y + 1) * row].copy_from_slice(src))?;
+            tm.read(frame.device(), frame.device_context(), |y, src| {
+                pixels[y * row..(y + 1) * row].copy_from_slice(src)
+            })?;
             let f = VideoFrame::new(w, h, pixels);
             self.pool.track(&f);
             *self.shared.latest.lock() = Some(f);
@@ -194,12 +221,16 @@ fn min_interval(canvas_fps: u32, max_fps: u32) -> MinimumUpdateIntervalSettings 
         return MinimumUpdateIntervalSettings::Default;
     }
     if max_fps > 0 && (canvas_fps == 0 || max_fps < canvas_fps) {
-        return MinimumUpdateIntervalSettings::Custom(std::time::Duration::from_secs_f64(0.9 / f64::from(max_fps)));
+        return MinimumUpdateIntervalSettings::Custom(std::time::Duration::from_secs_f64(
+            0.9 / f64::from(max_fps),
+        ));
     }
     if canvas_fps == 0 {
         return MinimumUpdateIntervalSettings::Default;
     }
-    MinimumUpdateIntervalSettings::Custom(std::time::Duration::from_secs_f64(0.75 / f64::from(canvas_fps)))
+    MinimumUpdateIntervalSettings::Custom(std::time::Duration::from_secs_f64(
+        0.75 / f64::from(canvas_fps),
+    ))
 }
 
 fn cursor(on: bool) -> CursorCaptureSettings {
@@ -214,7 +245,12 @@ fn cursor(on: bool) -> CursorCaptureSettings {
 }
 
 impl WgcSource {
-    fn start<T>(item: T, capture_cursor: bool, canvas_fps: u32, max_fps: u32) -> anyhow::Result<Self>
+    fn start<T>(
+        item: T,
+        capture_cursor: bool,
+        canvas_fps: u32,
+        max_fps: u32,
+    ) -> anyhow::Result<Self>
     where
         T: TryInto<windows_capture::settings::GraphicsCaptureItemType> + Send + 'static,
     {
@@ -228,7 +264,11 @@ impl WgcSource {
             epoch: std::time::Instant::now(),
             hdr_white: crate::hdr::hdr_display(),
         };
-        let color = if shared.hdr_white.is_some() { ColorFormat::Rgba16F } else { ColorFormat::Bgra8 };
+        let color = if shared.hdr_white.is_some() {
+            ColorFormat::Rgba16F
+        } else {
+            ColorFormat::Bgra8
+        };
         let settings = Settings::new(
             item,
             cursor(capture_cursor),
@@ -246,11 +286,19 @@ impl WgcSource {
         );
         let control = Handler::start_free_threaded(settings)
             .map_err(|e| anyhow::anyhow!("failed to start capture: {e}"))?;
-        Ok(Self { shared, control: Some(control) })
+        Ok(Self {
+            shared,
+            control: Some(control),
+        })
     }
 
     /// `index` is zero-based, in enumeration order.
-    pub fn monitor(index: usize, capture_cursor: bool, canvas_fps: u32, max_fps: u32) -> anyhow::Result<Self> {
+    pub fn monitor(
+        index: usize,
+        capture_cursor: bool,
+        canvas_fps: u32,
+        max_fps: u32,
+    ) -> anyhow::Result<Self> {
         let monitors = Monitor::enumerate().map_err(|e| anyhow::anyhow!("{e}"))?;
         let monitor = monitors
             .get(index)
@@ -260,7 +308,12 @@ impl WgcSource {
         Self::start(monitor, capture_cursor, canvas_fps, max_fps)
     }
 
-    pub fn window(title_contains: &str, capture_cursor: bool, canvas_fps: u32, max_fps: u32) -> anyhow::Result<Self> {
+    pub fn window(
+        title_contains: &str,
+        capture_cursor: bool,
+        canvas_fps: u32,
+        max_fps: u32,
+    ) -> anyhow::Result<Self> {
         if title_contains.trim().is_empty() {
             anyhow::bail!("no window selected");
         }
@@ -274,7 +327,10 @@ impl Source for WgcSource {
     fn latest_frame(&mut self) -> Option<VideoFrame> {
         if self.shared.gpu_on() {
             // A consumer that can't use the GPU frame: start (and keep) making CPU frames.
-            self.shared.cpu_wanted.store((self.shared.epoch.elapsed().as_millis() as u64).max(1), Ordering::Relaxed);
+            self.shared.cpu_wanted.store(
+                (self.shared.epoch.elapsed().as_millis() as u64).max(1),
+                Ordering::Relaxed,
+            );
         }
         self.shared.latest.lock().clone()
     }
@@ -305,15 +361,30 @@ impl Drop for WgcSource {
 /// Programs that are never "the game" when detecting automatically.
 // (ApplicationFrameHost is not listed: Game Pass / Microsoft Store games run in its windows, and a window that
 // covers the whole monitor is not the Settings app anyway.)
-const NOT_GAMES: [&str; 7] = ["explorer.exe", "searchhost.exe", "startmenuexperiencehost.exe", "shellexperiencehost.exe", "textinputhost.exe", "lockapp.exe", "dwm.exe"];
+const NOT_GAMES: [&str; 7] = [
+    "explorer.exe",
+    "searchhost.exe",
+    "startmenuexperiencehost.exe",
+    "shellexperiencehost.exe",
+    "textinputhost.exe",
+    "lockapp.exe",
+    "dwm.exe",
+];
 
 /// A few pixels of slack: borderless games are often a pixel or two short of the monitor.
 const FULLSCREEN_SLACK: i32 = 4;
 
 fn covers_monitor(w: &Window) -> bool {
-    let (Some(m), Ok(r)) = (w.monitor(), w.rect()) else { return false };
-    let (mw, mh) = (m.width().unwrap_or(0) as i32, m.height().unwrap_or(0) as i32);
-    mw > 0 && (r.right - r.left) >= mw - FULLSCREEN_SLACK && (r.bottom - r.top) >= mh - FULLSCREEN_SLACK
+    let (Some(m), Ok(r)) = (w.monitor(), w.rect()) else {
+        return false;
+    };
+    let (mw, mh) = (
+        m.width().unwrap_or(0) as i32,
+        m.height().unwrap_or(0) as i32,
+    );
+    mw > 0
+        && (r.right - r.left) >= mw - FULLSCREEN_SLACK
+        && (r.bottom - r.top) >= mh - FULLSCREEN_SLACK
 }
 
 /// For the log when nothing qualifies: the biggest visible windows and the size of the monitor they are on.
@@ -324,19 +395,40 @@ fn describe_big_windows() -> String {
         .filter(|w| w.is_valid())
         .filter_map(|w| {
             let area = w.width().ok()? as i64 * w.height().ok()? as i64;
-            let mon = w.monitor().and_then(|m| Some((m.width().ok()?, m.height().ok()?))).unwrap_or((0, 0));
-            Some((area, format!("{} {}x{} (monitor {}x{})", process_name_of(&w).unwrap_or_default(), w.width().unwrap_or(0), w.height().unwrap_or(0), mon.0, mon.1)))
+            let mon = w
+                .monitor()
+                .and_then(|m| Some((m.width().ok()?, m.height().ok()?)))
+                .unwrap_or((0, 0));
+            Some((
+                area,
+                format!(
+                    "{} {}x{} (monitor {}x{})",
+                    process_name_of(&w).unwrap_or_default(),
+                    w.width().unwrap_or(0),
+                    w.height().unwrap_or(0),
+                    mon.0,
+                    mon.1
+                ),
+            ))
         })
         .collect();
     v.sort_by_key(|(a, _)| std::cmp::Reverse(*a));
-    v.into_iter().take(4).map(|(_, d)| d).collect::<Vec<_>>().join("; ")
+    v.into_iter()
+        .take(4)
+        .map(|(_, d)| d)
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// The window to capture: the named program's biggest window, or (automatic)
 /// the full-screen or borderless-full-screen app in front, else any other one.
 fn find_game(program: &str) -> Option<Window> {
     let own = std::process::id();
-    let usable = |w: &Window| w.is_valid() && w.process_id().is_ok_and(|p| p != own) && w.title().is_ok_and(|t| !t.trim().is_empty());
+    let usable = |w: &Window| {
+        w.is_valid()
+            && w.process_id().is_ok_and(|p| p != own)
+            && w.title().is_ok_and(|t| !t.trim().is_empty())
+    };
     if !program.trim().is_empty() {
         let want = program.trim().to_lowercase();
         return Window::enumerate()
@@ -345,9 +437,18 @@ fn find_game(program: &str) -> Option<Window> {
             .filter(|w| usable(w) && process_name_of(w).is_some_and(|p| p.to_lowercase() == want))
             .max_by_key(|w| w.width().unwrap_or(0) as i64 * w.height().unwrap_or(0) as i64);
     }
-    let not_shell = |w: &Window| process_name_of(w).is_none_or(|p| !NOT_GAMES.contains(&p.to_lowercase().as_str()));
-    let front = Window::foreground().ok().filter(|w| usable(w) && not_shell(w) && covers_monitor(w));
-    front.or_else(|| Window::enumerate().unwrap_or_default().into_iter().find(|w| usable(w) && not_shell(w) && covers_monitor(w)))
+    let not_shell = |w: &Window| {
+        process_name_of(w).is_none_or(|p| !NOT_GAMES.contains(&p.to_lowercase().as_str()))
+    };
+    let front = Window::foreground()
+        .ok()
+        .filter(|w| usable(w) && not_shell(w) && covers_monitor(w));
+    front.or_else(|| {
+        Window::enumerate()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|w| usable(w) && not_shell(w) && covers_monitor(w))
+    })
 }
 
 /// Game Capture: finds the game itself and follows it, restarting the
@@ -383,16 +484,39 @@ enum Found {
 }
 
 impl GameSource {
-    pub fn new(program: &str, cursor: bool, fps: u32, max_fps: u32, audio_sink: Option<crate::AudioSink>) -> Self {
-        Self { program: program.to_string(), cursor, fps, max_fps, inner: None, last_check: std::time::Instant::now() - std::time::Duration::from_secs(10), last_report: None, search: None, audio_sink, audio: None }
+    pub fn new(
+        program: &str,
+        cursor: bool,
+        fps: u32,
+        max_fps: u32,
+        audio_sink: Option<crate::AudioSink>,
+    ) -> Self {
+        Self {
+            program: program.to_string(),
+            cursor,
+            fps,
+            max_fps,
+            inner: None,
+            last_check: std::time::Instant::now() - std::time::Duration::from_secs(10),
+            last_report: None,
+            search: None,
+            audio_sink,
+            audio: None,
+        }
     }
 
     /// Keeps the audio capture on the game being followed: started when one is found, replaced when
     /// another comes up or the capture dies, dropped when the game goes. (Dropping waits for the
     /// capture thread, so it happens off the render thread.)
     fn sync_audio(&mut self) {
-        let Some(sink) = self.audio_sink.clone() else { return };
-        let want = self.inner.as_ref().map(|(_, pid, _)| *pid).filter(|pid| *pid != 0);
+        let Some(sink) = self.audio_sink.clone() else {
+            return;
+        };
+        let want = self
+            .inner
+            .as_ref()
+            .map(|(_, pid, _)| *pid)
+            .filter(|pid| *pid != 0);
         let stale = match (&self.audio, want) {
             (Some((pid, a)), Some(w)) => *pid != w || !a.is_alive(),
             (Some(_), None) => true,
@@ -439,26 +563,47 @@ impl GameSource {
             return;
         }
         // Say why every few minutes, so "it isn't detecting my game" can be answered from the log.
-        let report = self.last_report.is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(300));
-        let (program, cursor, fps, max_fps) = (self.program.clone(), self.cursor, self.fps, self.max_fps);
-        let current = self.inner.as_ref().map(|(_, pid, title)| (*pid, title.clone()));
+        let report = self
+            .last_report
+            .is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(300));
+        let (program, cursor, fps, max_fps) =
+            (self.program.clone(), self.cursor, self.fps, self.max_fps);
+        let current = self
+            .inner
+            .as_ref()
+            .map(|(_, pid, title)| (*pid, title.clone()));
         let (tx, rx) = crossbeam_channel::bounded(1);
-        let spawned = std::thread::Builder::new().name("game search".into()).spawn(move || {
-            let found = match find_game(&program) {
-                None => Found::Nothing(report.then(describe_big_windows)),
-                Some(w) => {
-                    let ident = (w.process_id().unwrap_or(0), w.title().unwrap_or_default());
-                    if current.is_some_and(|c| c == ident) {
-                        Found::Same
-                    } else {
-                        log::info!("game capture: capturing {} \"{}\"", process_name_of(&w).unwrap_or_default(), ident.1.chars().filter(|c| !c.is_control() && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{feff}')).collect::<String>());
-                        Found::Started(WgcSource::start(w, cursor, fps, max_fps), ident.0, ident.1)
+        let spawned = std::thread::Builder::new()
+            .name("game search".into())
+            .spawn(move || {
+                let found = match find_game(&program) {
+                    None => Found::Nothing(report.then(describe_big_windows)),
+                    Some(w) => {
+                        let ident = (w.process_id().unwrap_or(0), w.title().unwrap_or_default());
+                        if current.is_some_and(|c| c == ident) {
+                            Found::Same
+                        } else {
+                            log::info!(
+                                "game capture: capturing {} \"{}\"",
+                                process_name_of(&w).unwrap_or_default(),
+                                ident
+                                    .1
+                                    .chars()
+                                    .filter(|c| !c.is_control()
+                                        && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{feff}'))
+                                    .collect::<String>()
+                            );
+                            Found::Started(
+                                WgcSource::start(w, cursor, fps, max_fps),
+                                ident.0,
+                                ident.1,
+                            )
+                        }
                     }
-                }
-            };
-            // Nobody waiting any more (the source was removed): the capture just started is dropped.
-            let _ = tx.send(found);
-        });
+                };
+                // Nobody waiting any more (the source was removed): the capture just started is dropped.
+                let _ = tx.send(found);
+            });
         if spawned.is_ok() {
             self.search = Some(rx);
         }
@@ -470,9 +615,14 @@ impl GameSource {
                 if let Some(windows) = report {
                     self.last_report = Some(std::time::Instant::now());
                     if self.program.trim().is_empty() {
-                        log::info!("game capture: no full-screen window found; biggest windows: {windows}");
+                        log::info!(
+                            "game capture: no full-screen window found; biggest windows: {windows}"
+                        );
                     } else {
-                        log::info!("game capture: no window from {} found; biggest windows: {windows}", self.program);
+                        log::info!(
+                            "game capture: no window from {} found; biggest windows: {windows}",
+                            self.program
+                        );
                     }
                 }
             }
@@ -505,12 +655,21 @@ impl Source for GameSource {
     }
 
     fn update(&mut self, config: &ferrous_core::SourceConfig) -> bool {
-        if let ferrous_core::SourceConfig::GameCapture { program, capture_cursor, capture_audio, max_fps } = config {
+        if let ferrous_core::SourceConfig::GameCapture {
+            program,
+            capture_cursor,
+            capture_audio,
+            max_fps,
+        } = config
+        {
             // Turning the audio on or off needs a mixer channel made or released: recreate.
             if *capture_audio != self.audio_sink.is_some() {
                 return false;
             }
-            if *program != self.program || *capture_cursor != self.cursor || *max_fps != self.max_fps {
+            if *program != self.program
+                || *capture_cursor != self.cursor
+                || *max_fps != self.max_fps
+            {
                 self.program = program.clone();
                 self.cursor = *capture_cursor;
                 self.max_fps = *max_fps;
@@ -532,9 +691,10 @@ pub fn list_monitors() -> Vec<MonitorInfo> {
         .enumerate()
         .map(|(index, m)| MonitorInfo {
             index,
-            name: m
-                .name()
-                .unwrap_or_else(|_| m.device_name().unwrap_or_else(|_| format!("Display {}", index + 1))),
+            name: m.name().unwrap_or_else(|_| {
+                m.device_name()
+                    .unwrap_or_else(|_| format!("Display {}", index + 1))
+            }),
             width: m.width().unwrap_or(0),
             height: m.height().unwrap_or(0),
         })
@@ -551,7 +711,10 @@ pub fn list_windows() -> Vec<WindowInfo> {
             if title.trim().is_empty() {
                 return None;
             }
-            Some(WindowInfo { title, process: process_name_of(&w).unwrap_or_default() })
+            Some(WindowInfo {
+                title,
+                process: process_name_of(&w).unwrap_or_default(),
+            })
         })
         .collect()
 }

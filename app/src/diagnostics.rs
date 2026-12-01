@@ -37,37 +37,68 @@ pub fn save(inputs: &Inputs<'_>, path: &Path) -> anyhow::Result<()> {
 
     text(&mut zip, options, "README.txt", &readme())?;
     text(&mut zip, options, "summary.txt", &summary(inputs))?;
-    text(&mut zip, options, "settings.json", &settings_json(inputs.settings)?)?;
+    text(
+        &mut zip,
+        options,
+        "settings.json",
+        &settings_json(inputs.settings)?,
+    )?;
     text(&mut zip, options, "encoders.txt", &encoders(inputs.probe))?;
     text(&mut zip, options, "scenes.txt", &scenes(inputs.scenes))?;
 
     let config = ferrous_core::paths::config_dir();
-    for (name, file) in [("logs/ferrous-studio.log", "ferrous-studio.log"), ("logs/ferrous-studio.previous.log", "ferrous-studio.previous.log")] {
+    for (name, file) in [
+        ("logs/ferrous-studio.log", "ferrous-studio.log"),
+        (
+            "logs/ferrous-studio.previous.log",
+            "ferrous-studio.previous.log",
+        ),
+    ] {
         copy_if_present(&mut zip, options, name, &config.join(file))?;
     }
     let mut crashes: Vec<_> = std::fs::read_dir(&config)
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|e| e.file_name().to_string_lossy().starts_with("crash-") && e.file_name().to_string_lossy().ends_with(".txt"))
+        .filter(|e| {
+            e.file_name().to_string_lossy().starts_with("crash-")
+                && e.file_name().to_string_lossy().ends_with(".txt")
+        })
         .collect();
     crashes.sort_by_key(|e| e.metadata().and_then(|m| m.modified()).ok());
     for entry in crashes.iter().rev().take(5) {
-        copy_if_present(&mut zip, options, &format!("crashes/{}", entry.file_name().to_string_lossy()), &entry.path())?;
+        copy_if_present(
+            &mut zip,
+            options,
+            &format!("crashes/{}", entry.file_name().to_string_lossy()),
+            &entry.path(),
+        )?;
     }
 
     zip.finish()?;
     Ok(())
 }
 
-fn text(zip: &mut ZipWriter<std::fs::File>, options: SimpleFileOptions, name: &str, body: &str) -> anyhow::Result<()> {
+fn text(
+    zip: &mut ZipWriter<std::fs::File>,
+    options: SimpleFileOptions,
+    name: &str,
+    body: &str,
+) -> anyhow::Result<()> {
     zip.start_file(name, options)?;
     zip.write_all(body.as_bytes())?;
     Ok(())
 }
 
-fn copy_if_present(zip: &mut ZipWriter<std::fs::File>, options: SimpleFileOptions, name: &str, path: &Path) -> anyhow::Result<()> {
-    let Ok(body) = std::fs::read(path) else { return Ok(()) };
+fn copy_if_present(
+    zip: &mut ZipWriter<std::fs::File>,
+    options: SimpleFileOptions,
+    name: &str,
+    path: &Path,
+) -> anyhow::Result<()> {
+    let Ok(body) = std::fs::read(path) else {
+        return Ok(());
+    };
     zip.start_file(name, options)?;
     zip.write_all(&body)?;
     Ok(())
@@ -90,17 +121,38 @@ fn readme() -> String {
 fn summary(inputs: &Inputs<'_>) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "Ferrous Studio {}", env!("CARGO_PKG_VERSION"));
-    let _ = writeln!(out, "OS: {} / {}", std::env::consts::OS, std::env::consts::ARCH);
+    let _ = writeln!(
+        out,
+        "OS: {} / {}",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
     let _ = writeln!(out, "Renderer: {}", inputs.renderer);
-    let _ = writeln!(out, "FPS: {:.1}, lagged frames: {}", inputs.fps, inputs.lagged_frames);
-    let _ = writeln!(out, "Recording: {}", if inputs.recording { "active" } else { "no" });
+    let _ = writeln!(
+        out,
+        "FPS: {:.1}, lagged frames: {}",
+        inputs.fps, inputs.lagged_frames
+    );
+    let _ = writeln!(
+        out,
+        "Recording: {}",
+        if inputs.recording { "active" } else { "no" }
+    );
     if let Some(path) = inputs.recording_path {
         let _ = writeln!(out, "Recording path: {}", path.display());
     }
-    let _ = writeln!(out, "Streaming: {}", if inputs.streaming { "active" } else { "no" });
+    let _ = writeln!(
+        out,
+        "Streaming: {}",
+        if inputs.streaming { "active" } else { "no" }
+    );
     let _ = writeln!(out, "FFmpeg: {}", inputs.ffmpeg.display());
     let _ = writeln!(out, "Scenes: {}", inputs.scenes.len());
-    let _ = writeln!(out, "Sources: {}", inputs.scenes.iter().map(|s| s.items.len()).sum::<usize>());
+    let _ = writeln!(
+        out,
+        "Sources: {}",
+        inputs.scenes.iter().map(|s| s.items.len()).sum::<usize>()
+    );
     let _ = writeln!(out, "Monitors:");
     for m in inputs.monitors {
         let _ = writeln!(out, "  {}: {}x{}", m.name, m.width, m.height);
@@ -147,8 +199,12 @@ fn redact(value: &mut serde_json::Value) {
 
 fn is_secret(key: &str) -> bool {
     let key = key.to_ascii_lowercase();
-    matches!(key.as_str(), "key" | "keys" | "pin" | "password" | "token" | "secret")
-        || ["_key", "_keys", "_pin", "_password", "_token", "_secret"].iter().any(|suffix| key.ends_with(suffix))
+    matches!(
+        key.as_str(),
+        "key" | "keys" | "pin" | "password" | "token" | "secret"
+    ) || ["_key", "_keys", "_pin", "_password", "_token", "_secret"]
+        .iter()
+        .any(|suffix| key.ends_with(suffix))
 }
 
 fn encoders(probe: &ProbeState) -> String {
@@ -164,14 +220,23 @@ fn encoders(probe: &ProbeState) -> String {
             for (e, why) in &r.failed {
                 let _ = writeln!(out, "  {}: {}", e.display_name(), why);
             }
-            let _ = writeln!(out, "\nAudio: opus {}, flac {}", if r.audio.opus { "yes" } else { "no" }, if r.audio.flac { "yes" } else { "no" });
+            let _ = writeln!(
+                out,
+                "\nAudio: opus {}, flac {}",
+                if r.audio.opus { "yes" } else { "no" },
+                if r.audio.flac { "yes" } else { "no" }
+            );
             out
         }
     }
 }
 
 fn scenes(scenes: &[Scene]) -> String {
-    let mut out = format!("{} scenes, {} sources\n", scenes.len(), scenes.iter().map(|s| s.items.len()).sum::<usize>());
+    let mut out = format!(
+        "{} scenes, {} sources\n",
+        scenes.len(),
+        scenes.iter().map(|s| s.items.len()).sum::<usize>()
+    );
     for (i, scene) in scenes.iter().enumerate() {
         let _ = writeln!(out, "  scene {}: {} sources", i + 1, scene.items.len());
     }
@@ -193,7 +258,10 @@ mod tests {
         });
         redact(&mut v);
         assert_eq!(v["stream"]["key"], "[redacted]");
-        assert_eq!(v["stream"]["keyframe_interval_secs"], 2, "keyframe is not a secret");
+        assert_eq!(
+            v["stream"]["keyframe_interval_secs"], 2,
+            "keyframe is not a secret"
+        );
         assert_eq!(v["link"]["pin"], "[redacted]");
         assert_eq!(v["remote"]["password"], "[redacted]");
         assert_eq!(v["remote"]["keys"], "[redacted]");
@@ -202,7 +270,10 @@ mod tests {
 
     #[test]
     fn a_bundle_has_a_summary_redacted_settings_and_no_secrets() {
-        let path = std::env::temp_dir().join(format!("ferrous-diagnostics-test-{}.zip", std::process::id()));
+        let path = std::env::temp_dir().join(format!(
+            "ferrous-diagnostics-test-{}.zip",
+            std::process::id()
+        ));
         let _ = std::fs::remove_file(&path);
         let settings = Settings::default();
         let inputs = Inputs {
@@ -219,12 +290,21 @@ mod tests {
             ffmpeg: Path::new("ffmpeg.exe"),
         };
         save(&inputs, &path).expect("write bundle");
-        let mut archive = zip::ZipArchive::new(std::fs::File::open(&path).expect("open bundle")).expect("read bundle");
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(&path).expect("open bundle"))
+            .expect("read bundle");
         let mut summary = String::new();
-        archive.by_name("summary.txt").expect("summary").read_to_string(&mut summary).expect("read summary");
+        archive
+            .by_name("summary.txt")
+            .expect("summary")
+            .read_to_string(&mut summary)
+            .expect("read summary");
         assert!(summary.contains(env!("CARGO_PKG_VERSION")) && summary.contains("CPU"));
         let mut settings = String::new();
-        archive.by_name("settings.json").expect("settings").read_to_string(&mut settings).expect("read settings");
+        archive
+            .by_name("settings.json")
+            .expect("settings")
+            .read_to_string(&mut settings)
+            .expect("read settings");
         assert!(settings.contains("[redacted]"));
         assert!(!settings.contains("\"pin\": \"\"") && !settings.contains("\"key\": \"\""));
         drop(archive);

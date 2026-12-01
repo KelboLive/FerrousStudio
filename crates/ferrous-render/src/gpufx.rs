@@ -139,28 +139,60 @@ fn target_usage() -> wgpu::TextureUsages {
 
 impl Fx {
     pub(crate) fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
-        let entry = |binding: u32, ty: wgpu::BindingType| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::FRAGMENT, ty, count: None };
-        let tex = |dim: wgpu::TextureViewDimension| wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: dim, multisampled: false };
+        let entry = |binding: u32, ty: wgpu::BindingType| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty,
+            count: None,
+        };
+        let tex = |dim: wgpu::TextureViewDimension| wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+            view_dimension: dim,
+            multisampled: false,
+        };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("fx"),
             entries: &[
-                entry(0, wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }),
+                entry(
+                    0,
+                    wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                ),
                 entry(1, tex(wgpu::TextureViewDimension::D2)),
                 entry(2, tex(wgpu::TextureViewDimension::D3)),
                 entry(3, tex(wgpu::TextureViewDimension::D2)),
             ],
         });
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("fx"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("fx"), bind_group_layouts: &[Some(&layout)], ..Default::default() });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("fx"),
+            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+        });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("fx"),
+            bind_group_layouts: &[Some(&layout)],
+            ..Default::default()
+        });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("fx"),
             layout: Some(&pl),
-            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
             fragment: Some(wgpu::FragmentState {
                 module: &module,
                 entry_point: Some("fs"),
                 compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Bgra8Unorm, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Bgra8Unorm,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
             }),
             primitive: Default::default(),
             depth_stencil: None,
@@ -168,12 +200,21 @@ impl Fx {
             multiview_mask: None,
             cache: None,
         });
-        let make = |dim: wgpu::TextureDimension, format: wgpu::TextureFormat, w: u32, h: u32, d: u32, data: &[u8]| {
+        let make = |dim: wgpu::TextureDimension,
+                    format: wgpu::TextureFormat,
+                    w: u32,
+                    h: u32,
+                    d: u32,
+                    data: &[u8]| {
             let t = device.create_texture_with_data(
                 queue,
                 &wgpu::TextureDescriptor {
                     label: Some("fx dummy"),
-                    size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: d },
+                    size: wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: d,
+                    },
                     mip_level_count: 1,
                     sample_count: 1,
                     dimension: dim,
@@ -189,8 +230,22 @@ impl Fx {
         Self {
             pipeline,
             layout,
-            dummy_lut: make(wgpu::TextureDimension::D3, wgpu::TextureFormat::Rgba32Float, 1, 1, 1, &[0u8; 16]),
-            dummy_mask: make(wgpu::TextureDimension::D2, wgpu::TextureFormat::R32Float, 1, 1, 1, &[0u8; 4]),
+            dummy_lut: make(
+                wgpu::TextureDimension::D3,
+                wgpu::TextureFormat::Rgba32Float,
+                1,
+                1,
+                1,
+                &[0u8; 16],
+            ),
+            dummy_mask: make(
+                wgpu::TextureDimension::D2,
+                wgpu::TextureFormat::R32Float,
+                1,
+                1,
+                1,
+                &[0u8; 4],
+            ),
             luts: HashMap::new(),
             mask: None,
             free: Vec::new(),
@@ -206,7 +261,11 @@ impl Fx {
         self.luts.retain(|k, _| live_luts.contains(k));
     }
 
-    fn target(&mut self, device: &wgpu::Device, size: (u32, u32)) -> (wgpu::Texture, wgpu::TextureView) {
+    fn target(
+        &mut self,
+        device: &wgpu::Device,
+        size: (u32, u32),
+    ) -> (wgpu::Texture, wgpu::TextureView) {
         if let Some(i) = self.free.iter().position(|t| t.0 == size) {
             let (s, t, v) = self.free.swap_remove(i);
             self.used.push((s, t.clone(), v.clone()));
@@ -214,7 +273,11 @@ impl Fx {
         }
         let t = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("fx target"),
-            size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            size: wgpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -227,7 +290,12 @@ impl Fx {
         (t, v)
     }
 
-    fn lut_view(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, lut: &Arc<crate::filters::Lut3d>) -> wgpu::TextureView {
+    fn lut_view(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        lut: &Arc<crate::filters::Lut3d>,
+    ) -> wgpu::TextureView {
         let key = Arc::as_ptr(lut) as usize;
         if let Some((_, v)) = self.luts.get(&key) {
             return v.clone();
@@ -241,7 +309,11 @@ impl Fx {
             queue,
             &wgpu::TextureDescriptor {
                 label: Some("fx lut"),
-                size: wgpu::Extent3d { width: n, height: n, depth_or_array_layers: n },
+                size: wgpu::Extent3d {
+                    width: n,
+                    height: n,
+                    depth_or_array_layers: n,
+                },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D3,
@@ -257,7 +329,12 @@ impl Fx {
         v
     }
 
-    fn mask_view(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, mask: &Mask) -> wgpu::TextureView {
+    fn mask_view(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        mask: &Mask,
+    ) -> wgpu::TextureView {
         if let Some((v, view)) = &self.mask {
             if *v == mask.version {
                 return view.clone();
@@ -268,7 +345,11 @@ impl Fx {
             queue,
             &wgpu::TextureDescriptor {
                 label: Some("fx mask"),
-                size: wgpu::Extent3d { width: n, height: n, depth_or_array_layers: 1 },
+                size: wgpu::Extent3d {
+                    width: n,
+                    height: n,
+                    depth_or_array_layers: 1,
+                },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
@@ -287,22 +368,52 @@ impl Fx {
     fn params(op: &GpuFilter, size: (u32, u32)) -> Params {
         let mut p = Params::zeroed();
         match op {
-            GpuFilter::ChromaKey { key_rgb, similarity, smoothness, spill } => {
+            GpuFilter::ChromaKey {
+                key_rgb,
+                similarity,
+                smoothness,
+                spill,
+            } => {
                 let k = key_rgb.map(|v| v as f32 / 255.0);
                 let y = 0.2126 * k[0] + 0.7152 * k[1] + 0.0722 * k[2];
                 p.ints[0] = 0;
-                p.f0 = [(k[2] - y) / 1.8556, (k[0] - y) / 1.5748, *similarity as f32 / 1000.0, (*smoothness as f32 / 1000.0).max(0.001)];
+                p.f0 = [
+                    (k[2] - y) / 1.8556,
+                    (k[0] - y) / 1.5748,
+                    *similarity as f32 / 1000.0,
+                    (*smoothness as f32 / 1000.0).max(0.001),
+                ];
                 p.f1[0] = (*spill as f32 / 1000.0).max(0.001);
             }
-            GpuFilter::ColorCorrection { gamma, contrast, brightness, saturation, hue_shift, opacity } => {
+            GpuFilter::ColorCorrection {
+                gamma,
+                contrast,
+                brightness,
+                saturation,
+                hue_shift,
+                opacity,
+            } => {
                 p.ints[0] = 1;
-                let g = if *gamma < 0.0 { 1.0 - gamma } else { 1.0 / (1.0 + gamma) };
+                let g = if *gamma < 0.0 {
+                    1.0 - gamma
+                } else {
+                    1.0 / (1.0 + gamma)
+                };
                 p.f0 = [g, contrast + 1.0, *brightness, saturation + 1.0];
-                p.f1 = [*opacity, if hue_shift.abs() < 0.01 { 1.0 } else { 0.0 }, 0.0, 0.0];
+                p.f1 = [
+                    *opacity,
+                    if hue_shift.abs() < 0.01 { 1.0 } else { 0.0 },
+                    0.0,
+                    0.0,
+                ];
                 let (sin, cos) = hue_shift.to_radians().sin_cos();
                 let k = 1.0f32 / 3.0;
                 let sq = k.sqrt();
-                let (a, b, c) = (cos + (1.0 - cos) * k, k * (1.0 - cos) - sq * sin, k * (1.0 - cos) + sq * sin);
+                let (a, b, c) = (
+                    cos + (1.0 - cos) * k,
+                    k * (1.0 - cos) - sq * sin,
+                    k * (1.0 - cos) + sq * sin,
+                );
                 p.m0 = [a, b, c, 0.0];
                 p.m1 = [c, a, b, 0.0];
                 p.m2 = [b, c, a, 0.0];
@@ -317,7 +428,11 @@ impl Fx {
                 p.ints[3] = lut.size() as i32;
                 p.f0[0] = amount.clamp(0.0, 1.0);
             }
-            GpuFilter::Matte { threshold, softness, .. } => {
+            GpuFilter::Matte {
+                threshold,
+                softness,
+                ..
+            } => {
                 p.ints[0] = 4;
                 let soft = softness.max(0.01);
                 p.f0 = [threshold - soft, threshold + soft, 0.0, 0.0];
@@ -340,7 +455,11 @@ impl Fx {
         let mut cur = src.clone();
         for op in ops {
             let params = Self::params(op, size);
-            let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("fx params"), contents: bytemuck::bytes_of(&params), usage: wgpu::BufferUsages::UNIFORM });
+            let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("fx params"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
             let lut = match op {
                 GpuFilter::Lut { lut, .. } => self.lut_view(device, queue, lut),
                 _ => self.dummy_lut.clone(),
@@ -353,10 +472,22 @@ impl Fx {
                 label: Some("fx"),
                 layout: &self.layout,
                 entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&cur) },
-                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&lut) },
-                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&mask) },
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&cur),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&lut),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(&mask),
+                    },
                 ],
             });
             let (_tex, out) = self.target(device, size);
@@ -367,7 +498,10 @@ impl Fx {
                         view: &out,
                         depth_slice: None,
                         resolve_target: None,
-                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
                     })],
                     depth_stencil_attachment: None,
                     timestamp_writes: None,

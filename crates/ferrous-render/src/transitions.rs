@@ -38,32 +38,40 @@ fn offsets(dir: TransitionDirection, w: i64, h: i64, p: f32) -> (i64, i64) {
 }
 
 /// Draws `b` shifted by (dx,dy) over `a` (and `a` shifted by `a_shift` if given).
-fn shifted(a: &VideoFrame, b: &VideoFrame, dx: i64, dy: i64, a_shift: Option<(i64, i64)>) -> VideoFrame {
+fn shifted(
+    a: &VideoFrame,
+    b: &VideoFrame,
+    dx: i64,
+    dy: i64,
+    a_shift: Option<(i64, i64)>,
+) -> VideoFrame {
     let (w, h) = (a.width as i64, a.height as i64);
     let row = (w * 4) as usize;
     let mut out = vec![0u8; a.data.len()];
-    out.par_chunks_exact_mut(row).enumerate().for_each(|(y, dst)| {
-        let y = y as i64;
-        for x in 0..w {
-            let (bx, by) = (x - dx, y - dy);
-            let d = (x * 4) as usize;
-            if bx >= 0 && bx < w && by >= 0 && by < h {
-                let s = ((by * w + bx) * 4) as usize;
-                dst[d..d + 4].copy_from_slice(&b.data[s..s + 4]);
-            } else {
-                let (ax, ay) = match a_shift {
-                    Some((sx, sy)) => (x - sx, y - sy),
-                    None => (x, y),
-                };
-                if ax >= 0 && ax < w && ay >= 0 && ay < h {
-                    let s = ((ay * w + ax) * 4) as usize;
-                    dst[d..d + 4].copy_from_slice(&a.data[s..s + 4]);
+    out.par_chunks_exact_mut(row)
+        .enumerate()
+        .for_each(|(y, dst)| {
+            let y = y as i64;
+            for x in 0..w {
+                let (bx, by) = (x - dx, y - dy);
+                let d = (x * 4) as usize;
+                if bx >= 0 && bx < w && by >= 0 && by < h {
+                    let s = ((by * w + bx) * 4) as usize;
+                    dst[d..d + 4].copy_from_slice(&b.data[s..s + 4]);
                 } else {
-                    dst[d..d + 4].copy_from_slice(&[0, 0, 0, 255]);
+                    let (ax, ay) = match a_shift {
+                        Some((sx, sy)) => (x - sx, y - sy),
+                        None => (x, y),
+                    };
+                    if ax >= 0 && ax < w && ay >= 0 && ay < h {
+                        let s = ((ay * w + ax) * 4) as usize;
+                        dst[d..d + 4].copy_from_slice(&a.data[s..s + 4]);
+                    } else {
+                        dst[d..d + 4].copy_from_slice(&[0, 0, 0, 255]);
+                    }
                 }
             }
-        }
-    });
+        });
     VideoFrame::new(a.width, a.height, out)
 }
 
@@ -92,12 +100,20 @@ pub fn apply(kind: &TransitionKind, from: &VideoFrame, to: &VideoFrame, p: f32) 
             let (w, h) = (from.width as i64, from.height as i64);
             let (dx, dy) = offsets(*direction, w, h, e);
             // The outgoing scene is pushed out the opposite side.
-            let a_shift = (dx - dx.signum() * w * (dx != 0) as i64, dy - dy.signum() * h * (dy != 0) as i64);
+            let a_shift = (
+                dx - dx.signum() * w * (dx != 0) as i64,
+                dy - dy.signum() * h * (dy != 0) as i64,
+            );
             shifted(from, to, dx, dy, Some(a_shift))
         }
         // Stingers are overlaid by the engine; underneath it's a cut.
         TransitionKind::Stinger { .. } | TransitionKind::Matte { .. } => to.clone(),
-        TransitionKind::Luma { wipe, image, softness, invert } => {
+        TransitionKind::Luma {
+            wipe,
+            image,
+            softness,
+            invert,
+        } => {
             let map = luma_map(wipe, image.as_deref(), from.width, from.height);
             luma_mix(from, to, &map, p, *softness, *invert)
         }
@@ -129,16 +145,26 @@ fn crop(f: &VideoFrame, x: u32, y: u32, w: u32, h: u32) -> VideoFrame {
 
 /// Splits one video frame into its optional picture and its matte.
 pub fn split_matte(f: &VideoFrame, layout: MatteLayout) -> (Option<VideoFrame>, Matte) {
-    let to_matte = |m: &VideoFrame| Matte { width: m.width, height: m.height, luma: m.data.chunks_exact(4).map(luma_of).collect() };
+    let to_matte = |m: &VideoFrame| Matte {
+        width: m.width,
+        height: m.height,
+        luma: m.data.chunks_exact(4).map(luma_of).collect(),
+    };
     match layout {
         MatteLayout::Luma => (None, to_matte(f)),
         MatteLayout::Horizontal if f.width >= 2 => {
             let w = f.width / 2;
-            (Some(crop(f, 0, 0, w, f.height)), to_matte(&crop(f, w, 0, w, f.height)))
+            (
+                Some(crop(f, 0, 0, w, f.height)),
+                to_matte(&crop(f, w, 0, w, f.height)),
+            )
         }
         MatteLayout::Vertical if f.height >= 2 => {
             let h = f.height / 2;
-            (Some(crop(f, 0, 0, f.width, h)), to_matte(&crop(f, 0, h, f.width, h)))
+            (
+                Some(crop(f, 0, 0, f.width, h)),
+                to_matte(&crop(f, 0, h, f.width, h)),
+            )
         }
         _ => (None, to_matte(f)),
     }
@@ -154,28 +180,31 @@ pub fn matte_mix(a: &VideoFrame, b: &VideoFrame, matte: &Matte, invert: bool) ->
     let (mw, mh) = (matte.width as usize, matte.height as usize);
     let row = w * 4;
     let mut out = vec![0u8; a.data.len()];
-    out.par_chunks_exact_mut(row).enumerate().for_each(|(y, dst)| {
-        let fy = ((y as f32 + 0.5) * mh as f32 / h as f32 - 0.5).clamp(0.0, (mh - 1) as f32);
-        let (y0, wy) = (fy as usize, fy.fract());
-        let y1 = (y0 + 1).min(mh - 1);
-        for x in 0..w {
-            let fx = ((x as f32 + 0.5) * mw as f32 / w as f32 - 0.5).clamp(0.0, (mw - 1) as f32);
-            let (x0, wx) = (fx as usize, fx.fract());
-            let x1 = (x0 + 1).min(mw - 1);
-            let s = |xx: usize, yy: usize| matte.luma[yy * mw + xx] as f32;
-            let top = s(x0, y0) + (s(x1, y0) - s(x0, y0)) * wx;
-            let bot = s(x0, y1) + (s(x1, y1) - s(x0, y1)) * wx;
-            let mut m = (top + (bot - top) * wy).round() as u32;
-            if invert {
-                m = 255 - m;
+    out.par_chunks_exact_mut(row)
+        .enumerate()
+        .for_each(|(y, dst)| {
+            let fy = ((y as f32 + 0.5) * mh as f32 / h as f32 - 0.5).clamp(0.0, (mh - 1) as f32);
+            let (y0, wy) = (fy as usize, fy.fract());
+            let y1 = (y0 + 1).min(mh - 1);
+            for x in 0..w {
+                let fx =
+                    ((x as f32 + 0.5) * mw as f32 / w as f32 - 0.5).clamp(0.0, (mw - 1) as f32);
+                let (x0, wx) = (fx as usize, fx.fract());
+                let x1 = (x0 + 1).min(mw - 1);
+                let s = |xx: usize, yy: usize| matte.luma[yy * mw + xx] as f32;
+                let top = s(x0, y0) + (s(x1, y0) - s(x0, y0)) * wx;
+                let bot = s(x0, y1) + (s(x1, y1) - s(x0, y1)) * wx;
+                let mut m = (top + (bot - top) * wy).round() as u32;
+                if invert {
+                    m = 255 - m;
+                }
+                let t = m + (m >> 7); // 255 -> 256, so white is fully the incoming scene
+                let i = y * row + x * 4;
+                for c in 0..4 {
+                    dst[x * 4 + c] = lerp_u8(a.data[i + c], b.data[i + c], t);
+                }
             }
-            let t = m + (m >> 7); // 255 -> 256, so white is fully the incoming scene
-            let i = y * row + x * 4;
-            for c in 0..4 {
-                dst[x * 4 + c] = lerp_u8(a.data[i + c], b.data[i + c], t);
-            }
-        }
-    });
+        });
     VideoFrame::new(a.width, a.height, out)
 }
 
@@ -183,36 +212,46 @@ pub fn matte_mix(a: &VideoFrame, b: &VideoFrame, matte: &Matte, invert: bool) ->
 
 /// OBS's luma wipe: a pixel switches when the sweep passes its luma value,
 /// with a `softness`-wide blend band.
-pub fn luma_mix(a: &VideoFrame, b: &VideoFrame, map: &[u8], p: f32, softness: f32, invert: bool) -> VideoFrame {
+pub fn luma_mix(
+    a: &VideoFrame,
+    b: &VideoFrame,
+    map: &[u8],
+    p: f32,
+    softness: f32,
+    invert: bool,
+) -> VideoFrame {
     let soft = softness.clamp(0.0, 1.0);
     let time = p.clamp(0.0, 1.0) * (1.0 + soft);
     let row = a.width as usize * 4;
     let mut out = vec![0u8; a.data.len()];
-    out.par_chunks_exact_mut(row).enumerate().for_each(|(y, dst)| {
-        let w = a.width as usize;
-        for x in 0..w {
-            let mut l = map[y * w + x] as f32 / 255.0;
-            if invert {
-                l = 1.0 - l;
+    out.par_chunks_exact_mut(row)
+        .enumerate()
+        .for_each(|(y, dst)| {
+            let w = a.width as usize;
+            for x in 0..w {
+                let mut l = map[y * w + x] as f32 / 255.0;
+                if invert {
+                    l = 1.0 - l;
+                }
+                let i = y * row + x * 4;
+                let t = if l <= time - soft {
+                    256
+                } else if l >= time {
+                    0
+                } else {
+                    (((time - l) / soft.max(1e-6)) * 256.0) as u32
+                };
+                for c in 0..4 {
+                    dst[x * 4 + c] = lerp_u8(a.data[i + c], b.data[i + c], t.min(256));
+                }
             }
-            let i = y * row + x * 4;
-            let t = if l <= time - soft {
-                256
-            } else if l >= time {
-                0
-            } else {
-                (((time - l) / soft.max(1e-6)) * 256.0) as u32
-            };
-            for c in 0..4 {
-                dst[x * 4 + c] = lerp_u8(a.data[i + c], b.data[i + c], t.min(256));
-            }
-        }
-    });
+        });
     VideoFrame::new(a.width, a.height, out)
 }
 
 type MapKey = (String, Option<std::path::PathBuf>, u32, u32);
-static MAPS: std::sync::LazyLock<parking_lot_free::Cache> = std::sync::LazyLock::new(Default::default);
+static MAPS: std::sync::LazyLock<parking_lot_free::Cache> =
+    std::sync::LazyLock::new(Default::default);
 
 mod parking_lot_free {
     use std::collections::HashMap;
@@ -223,14 +262,28 @@ mod parking_lot_free {
 }
 
 /// The wipe's luma map at `w x h`, generated (or loaded and scaled) once and cached.
-pub fn luma_map(wipe: &str, image: Option<&std::path::Path>, w: u32, h: u32) -> std::sync::Arc<Vec<u8>> {
+pub fn luma_map(
+    wipe: &str,
+    image: Option<&std::path::Path>,
+    w: u32,
+    h: u32,
+) -> std::sync::Arc<Vec<u8>> {
     let key: MapKey = (wipe.to_string(), image.map(|p| p.to_path_buf()), w, h);
-    if let Some(m) = MAPS.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key) {
+    if let Some(m) = MAPS
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+    {
         return m.clone();
     }
     let map = image
         .and_then(|p| match image::open(p) {
-            Ok(img) => Some(img.resize_exact(w, h, image::imageops::FilterType::Triangle).to_luma8().into_raw()),
+            Ok(img) => Some(
+                img.resize_exact(w, h, image::imageops::FilterType::Triangle)
+                    .to_luma8()
+                    .into_raw(),
+            ),
             Err(e) => {
                 log::warn!("luma wipe image {}: {e}", p.display());
                 None
@@ -238,7 +291,10 @@ pub fn luma_map(wipe: &str, image: Option<&std::path::Path>, w: u32, h: u32) -> 
         })
         .unwrap_or_else(|| generate(wipe, w, h));
     let map = std::sync::Arc::new(map);
-    let mut cache = MAPS.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut cache = MAPS
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if cache.len() > 16 {
         cache.clear();
     }
@@ -249,7 +305,9 @@ pub fn luma_map(wipe: &str, image: Option<&std::path::Path>, w: u32, h: u32) -> 
 /// Smooth value noise in 0..1 (for "cloud").
 fn value_noise(x: f32, y: f32, seed: u32) -> f32 {
     fn hash(x: i32, y: i32, s: u32) -> f32 {
-        let mut h = (x as u32).wrapping_mul(0x8da6_b343) ^ (y as u32).wrapping_mul(0xd816_3841) ^ s.wrapping_mul(0xcb1a_b31f);
+        let mut h = (x as u32).wrapping_mul(0x8da6_b343)
+            ^ (y as u32).wrapping_mul(0xd816_3841)
+            ^ s.wrapping_mul(0xcb1a_b31f);
         h ^= h >> 13;
         h = h.wrapping_mul(0x5bd1_e995);
         h ^= h >> 15;
@@ -298,7 +356,11 @@ pub fn wipe_value(wipe: &str, u: f32, v: f32, aspect: f32) -> f32 {
         "fan" => {
             // Sweeps out from 12 o'clock both ways.
             let a = ang;
-            if a <= 0.5 { a * 2.0 } else { (1.0 - a) * 2.0 }
+            if a <= 0.5 {
+                a * 2.0
+            } else {
+                (1.0 - a) * 2.0
+            }
         }
         "burst" => {
             // Eight rays opening.
@@ -310,7 +372,11 @@ pub fn wipe_value(wipe: &str, u: f32, v: f32, aspect: f32) -> f32 {
             let n = 8.0;
             let (ix, iy) = ((u * n * aspect) as i32, (v * n) as i32);
             let cell = ((u * n * aspect).fract() + (v * n).fract()) / 2.0;
-            if (ix + iy) % 2 == 0 { cell * 0.5 } else { 0.5 + cell * 0.5 }
+            if (ix + iy) % 2 == 0 {
+                cell * 0.5
+            } else {
+                0.5 + cell * 0.5
+            }
         }
         "zigzag-h" => {
             let tri = ((u * 10.0).fract() - 0.5).abs() * 2.0;
@@ -323,7 +389,9 @@ pub fn wipe_value(wipe: &str, u: f32, v: f32, aspect: f32) -> f32 {
         "sinus9" => (u * 0.85 + 0.15 * (0.5 + 0.5 * (v * 9.0 * TAU).sin())).clamp(0.0, 1.0),
         "cloud" => {
             let s = 4.0;
-            value_noise(u * s * aspect, v * s, 1) * 0.5 + value_noise(u * s * 2.0 * aspect, v * s * 2.0, 2) * 0.3 + value_noise(u * s * 4.0 * aspect, v * s * 4.0, 3) * 0.2
+            value_noise(u * s * aspect, v * s, 1) * 0.5
+                + value_noise(u * s * 2.0 * aspect, v * s * 2.0, 2) * 0.3
+                + value_noise(u * s * 4.0 * aspect, v * s * 4.0, 3) * 0.2
         }
         "dissolve" => value_noise(u * 400.0 * aspect, v * 400.0, 7),
         _ => u, // "linear-h" and unknown names
@@ -334,18 +402,24 @@ pub fn wipe_value(wipe: &str, u: f32, v: f32, aspect: f32) -> f32 {
 fn generate(wipe: &str, w: u32, h: u32) -> Vec<u8> {
     let aspect = w as f32 / h.max(1) as f32;
     let mut out = vec![0u8; (w * h) as usize];
-    out.par_chunks_exact_mut(w as usize).enumerate().for_each(|(y, row)| {
-        let v = (y as f32 + 0.5) / h as f32;
-        for (x, o) in row.iter_mut().enumerate() {
-            let u = (x as f32 + 0.5) / w as f32;
-            *o = (wipe_value(wipe, u, v, aspect) * 255.0).round() as u8;
-        }
-    });
+    out.par_chunks_exact_mut(w as usize)
+        .enumerate()
+        .for_each(|(y, row)| {
+            let v = (y as f32 + 0.5) / h as f32;
+            for (x, o) in row.iter_mut().enumerate() {
+                let u = (x as f32 + 0.5) / w as f32;
+                *o = (wipe_value(wipe, u, v, aspect) * 255.0).round() as u8;
+            }
+        });
     // Normalise so every wipe uses the full range (starts at 0, ends at 255).
-    let (lo, hi) = (*out.iter().min().unwrap_or(&0), *out.iter().max().unwrap_or(&255));
+    let (lo, hi) = (
+        *out.iter().min().unwrap_or(&0),
+        *out.iter().max().unwrap_or(&255),
+    );
     if hi > lo && (lo > 0 || hi < 255) {
         let k = 255.0 / (hi - lo) as f32;
-        out.par_iter_mut().for_each(|p| *p = ((*p - lo) as f32 * k).round() as u8);
+        out.par_iter_mut()
+            .for_each(|p| *p = ((*p - lo) as f32 * k).round() as u8);
     }
     out
 }
@@ -363,7 +437,10 @@ mod tests {
     fn fade_midpoint_and_ends() {
         let a = VideoFrame::solid(8, 8, [0, 0, 0, 255]);
         let b = VideoFrame::solid(8, 8, [200, 200, 200, 255]);
-        assert_eq!(px(&apply(&TransitionKind::Fade, &a, &b, 0.0), 0, 0), [0, 0, 0, 255]);
+        assert_eq!(
+            px(&apply(&TransitionKind::Fade, &a, &b, 0.0), 0, 0),
+            [0, 0, 0, 255]
+        );
         assert_eq!(px(&apply(&TransitionKind::Fade, &a, &b, 1.0), 0, 0)[0], 200);
         let mid = px(&apply(&TransitionKind::Fade, &a, &b, 0.5), 0, 0)[0];
         assert!((95..=105).contains(&mid), "{mid}");
@@ -373,7 +450,14 @@ mod tests {
     fn swipe_left_reveals_from_right() {
         let a = VideoFrame::solid(100, 10, [0, 0, 0, 255]);
         let b = VideoFrame::solid(100, 10, [255, 255, 255, 255]);
-        let f = apply(&TransitionKind::Swipe { direction: TransitionDirection::Left }, &a, &b, 0.5);
+        let f = apply(
+            &TransitionKind::Swipe {
+                direction: TransitionDirection::Left,
+            },
+            &a,
+            &b,
+            0.5,
+        );
         assert_eq!(px(&f, 99, 5)[0], 255, "incoming on the right");
         assert_eq!(px(&f, 0, 5)[0], 0, "outgoing still on the left");
     }
@@ -384,13 +468,25 @@ mod tests {
         ad[99 * 4] = 77; // marker at the right edge of the outgoing scene
         let a = VideoFrame::new(100, 1, ad);
         let b = VideoFrame::solid(100, 1, [255, 255, 255, 255]);
-        let f = apply(&TransitionKind::Slide { direction: TransitionDirection::Left }, &a, &b, 0.5);
+        let f = apply(
+            &TransitionKind::Slide {
+                direction: TransitionDirection::Left,
+            },
+            &a,
+            &b,
+            0.5,
+        );
         // Halfway, the outgoing right edge has moved left by ~half the width.
         assert_eq!(px(&f, 49, 0)[0], 77);
     }
 
     fn luma(wipe: &str) -> TransitionKind {
-        TransitionKind::Luma { wipe: wipe.into(), image: None, softness: 0.1, invert: false }
+        TransitionKind::Luma {
+            wipe: wipe.into(),
+            image: None,
+            softness: 0.1,
+            invert: false,
+        }
     }
 
     #[test]
@@ -399,16 +495,33 @@ mod tests {
         let b = VideoFrame::solid(64, 36, [255, 255, 255, 255]);
         for wipe in ferrous_core::import_obs::LUMA_WIPES {
             let k = luma(wipe);
-            assert_eq!(apply(&k, &a, &b, 0.0).data, a.data, "{wipe} starts on the outgoing scene");
-            assert_eq!(apply(&k, &a, &b, 1.0).data, b.data, "{wipe} ends on the incoming scene");
+            assert_eq!(
+                apply(&k, &a, &b, 0.0).data,
+                a.data,
+                "{wipe} starts on the outgoing scene"
+            );
+            assert_eq!(
+                apply(&k, &a, &b, 1.0).data,
+                b.data,
+                "{wipe} ends on the incoming scene"
+            );
             let mid = apply(&k, &a, &b, 0.5);
-            let lit = mid.data.chunks_exact(4).filter(|p| p[0] > 128).count() as f32 / (64.0 * 36.0);
-            assert!((0.2..0.8).contains(&lit), "{wipe}: {lit} of the frame switched at the midpoint");
+            let lit =
+                mid.data.chunks_exact(4).filter(|p| p[0] > 128).count() as f32 / (64.0 * 36.0);
+            assert!(
+                (0.2..0.8).contains(&lit),
+                "{wipe}: {lit} of the frame switched at the midpoint"
+            );
         }
         // linear-h goes left to right; inverted, right to left.
         let mid = apply(&luma("linear-h"), &a, &b, 0.4);
         assert!(px(&mid, 2, 10)[0] == 255 && px(&mid, 60, 10)[0] == 0);
-        let inv = TransitionKind::Luma { wipe: "linear-h".into(), image: None, softness: 0.1, invert: true };
+        let inv = TransitionKind::Luma {
+            wipe: "linear-h".into(),
+            image: None,
+            softness: 0.1,
+            invert: true,
+        };
         let mid = apply(&inv, &a, &b, 0.4);
         assert!(px(&mid, 2, 10)[0] == 0 && px(&mid, 60, 10)[0] == 255);
         // Clock starts at 12 o'clock and runs clockwise.
@@ -421,9 +534,25 @@ mod tests {
     fn luma_softness_blends_a_band() {
         let a = VideoFrame::solid(200, 4, [0, 0, 0, 255]);
         let b = VideoFrame::solid(200, 4, [255, 255, 255, 255]);
-        let hard = TransitionKind::Luma { wipe: "linear-h".into(), image: None, softness: 0.0, invert: false };
-        let soft = TransitionKind::Luma { wipe: "linear-h".into(), image: None, softness: 0.5, invert: false };
-        let partial = |k: &TransitionKind| apply(k, &a, &b, 0.5).data.chunks_exact(4).filter(|p| p[0] > 10 && p[0] < 245).count();
+        let hard = TransitionKind::Luma {
+            wipe: "linear-h".into(),
+            image: None,
+            softness: 0.0,
+            invert: false,
+        };
+        let soft = TransitionKind::Luma {
+            wipe: "linear-h".into(),
+            image: None,
+            softness: 0.5,
+            invert: false,
+        };
+        let partial = |k: &TransitionKind| {
+            apply(k, &a, &b, 0.5)
+                .data
+                .chunks_exact(4)
+                .filter(|p| p[0] > 10 && p[0] < 245)
+                .count()
+        };
         assert!(partial(&hard) <= 8);
         assert!(partial(&soft) > 100);
     }
@@ -438,7 +567,12 @@ mod tests {
         img.save(&path).unwrap();
         let a = VideoFrame::solid(32, 32, [0, 0, 0, 255]);
         let b = VideoFrame::solid(32, 32, [255, 255, 255, 255]);
-        let k = TransitionKind::Luma { wipe: "linear-h".into(), image: Some(path), softness: 0.05, invert: false };
+        let k = TransitionKind::Luma {
+            wipe: "linear-h".into(),
+            image: Some(path),
+            softness: 0.05,
+            invert: false,
+        };
         let f = apply(&k, &a, &b, 0.5);
         assert_eq!(px(&f, 16, 30)[0], 255, "bottom (dark) already switched");
         assert_eq!(px(&f, 16, 1)[0], 0, "top (bright) not yet");
@@ -448,7 +582,14 @@ mod tests {
     fn fade_to_color_hits_color_midway() {
         let a = VideoFrame::solid(4, 4, [255, 255, 255, 255]);
         let b = VideoFrame::solid(4, 4, [255, 255, 255, 255]);
-        let f = apply(&TransitionKind::FadeToColor { bgra: [0, 0, 0, 255] }, &a, &b, 0.5);
+        let f = apply(
+            &TransitionKind::FadeToColor {
+                bgra: [0, 0, 0, 255],
+            },
+            &a,
+            &b,
+            0.5,
+        );
         assert!(px(&f, 0, 0)[0] < 5);
     }
 
@@ -457,7 +598,11 @@ mod tests {
         let a = VideoFrame::solid(4, 2, [0, 0, 0, 255]);
         let b = VideoFrame::solid(4, 2, [200, 200, 200, 255]);
         // A 2x1 matte scaled up: black left, white right.
-        let m = Matte { width: 2, height: 1, luma: vec![0, 255] };
+        let m = Matte {
+            width: 2,
+            height: 1,
+            luma: vec![0, 255],
+        };
         let f = matte_mix(&a, &b, &m, false);
         assert_eq!(px(&f, 0, 0)[0], 0);
         assert_eq!(px(&f, 3, 1)[0], 200);
@@ -471,7 +616,9 @@ mod tests {
         // 4x2 frame: left half red picture, right half white matte.
         let mut d = Vec::new();
         for _ in 0..2 {
-            d.extend_from_slice(&[0, 0, 255, 255, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255]);
+            d.extend_from_slice(&[
+                0, 0, 255, 255, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+            ]);
         }
         let f = VideoFrame::new(4, 2, d);
         let (pic, m) = split_matte(&f, MatteLayout::Horizontal);

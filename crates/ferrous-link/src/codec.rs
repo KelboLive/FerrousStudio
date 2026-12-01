@@ -44,31 +44,33 @@ pub fn scale(frame: &VideoFrame, w: u32, h: u32) -> VideoFrame {
     let src = frame.data.as_slice();
     let mut out = vec![0u8; (w * h * 4) as usize];
     let (fx, fy) = (sw as f32 / w as f32, sh as f32 / h as f32);
-    out.par_chunks_exact_mut(w as usize * 4).enumerate().for_each(|(y, row)| {
-        let sy0 = (y as f32 * fy) as usize;
-        let sy1 = (((y + 1) as f32 * fy) as usize).clamp(sy0 + 1, sh);
-        for x in 0..w as usize {
-            let sx0 = (x as f32 * fx) as usize;
-            let sx1 = (((x + 1) as f32 * fx) as usize).clamp(sx0 + 1, sw);
-            let mut acc = [0u32; 4];
-            let mut n = 0u32;
-            // Sample at most a 4x4 grid inside the box: cheap and smooth enough.
-            let stepy = ((sy1 - sy0) / 4).max(1);
-            let stepx = ((sx1 - sx0) / 4).max(1);
-            for sy in (sy0..sy1).step_by(stepy) {
-                for sx in (sx0..sx1).step_by(stepx) {
-                    let i = (sy * sw + sx) * 4;
-                    for c in 0..4 {
-                        acc[c] += src[i + c] as u32;
+    out.par_chunks_exact_mut(w as usize * 4)
+        .enumerate()
+        .for_each(|(y, row)| {
+            let sy0 = (y as f32 * fy) as usize;
+            let sy1 = (((y + 1) as f32 * fy) as usize).clamp(sy0 + 1, sh);
+            for x in 0..w as usize {
+                let sx0 = (x as f32 * fx) as usize;
+                let sx1 = (((x + 1) as f32 * fx) as usize).clamp(sx0 + 1, sw);
+                let mut acc = [0u32; 4];
+                let mut n = 0u32;
+                // Sample at most a 4x4 grid inside the box: cheap and smooth enough.
+                let stepy = ((sy1 - sy0) / 4).max(1);
+                let stepx = ((sx1 - sx0) / 4).max(1);
+                for sy in (sy0..sy1).step_by(stepy) {
+                    for sx in (sx0..sx1).step_by(stepx) {
+                        let i = (sy * sw + sx) * 4;
+                        for c in 0..4 {
+                            acc[c] += src[i + c] as u32;
+                        }
+                        n += 1;
                     }
-                    n += 1;
+                }
+                for c in 0..4 {
+                    row[x * 4 + c] = (acc[c] / n.max(1)) as u8;
                 }
             }
-            for c in 0..4 {
-                row[x * 4 + c] = (acc[c] / n.max(1)) as u8;
-            }
-        }
-    });
+        });
     VideoFrame::new(w, h, out)
 }
 
@@ -92,9 +94,17 @@ impl JpegEncoder {
     /// `full_chroma`: 4:4:4 instead of 4:2:0.
     pub fn with_chroma(full_chroma: bool) -> anyhow::Result<Self> {
         let mut c = turbojpeg::Compressor::new()?;
-        c.set_subsamp(if full_chroma { turbojpeg::Subsamp::None } else { turbojpeg::Subsamp::Sub2x2 })?;
+        c.set_subsamp(if full_chroma {
+            turbojpeg::Subsamp::None
+        } else {
+            turbojpeg::Subsamp::Sub2x2
+        })?;
         c.set_quality(90)?;
-        Ok(Self { c, quality: 90, planar: Vec::new() })
+        Ok(Self {
+            c,
+            quality: 90,
+            planar: Vec::new(),
+        })
     }
 
     /// Payload: header, then the JPEG.
@@ -122,9 +132,19 @@ impl JpegEncoder {
     /// Compresses JPEG-ready YCbCr (BT.601 full range, NV12 layout: a Y plane, then Cb/Cr pairs at
     /// half size) without any colour conversion: the planes are only split into the planar form
     /// libjpeg-turbo takes. 4:2:0, like obs-teleport.
-    pub fn encode_jfif_nv12(&mut self, w: u32, h: u32, nv12: &[u8], quality: u8, ts: u64) -> anyhow::Result<Vec<u8>> {
+    pub fn encode_jfif_nv12(
+        &mut self,
+        w: u32,
+        h: u32,
+        nv12: &[u8],
+        quality: u8,
+        ts: u64,
+    ) -> anyhow::Result<Vec<u8>> {
         let (wu, hu) = (w as usize, h as usize);
-        anyhow::ensure!(w.is_multiple_of(2) && h.is_multiple_of(2) && nv12.len() >= wu * hu * 3 / 2, "bad YCbCr frame");
+        anyhow::ensure!(
+            w.is_multiple_of(2) && h.is_multiple_of(2) && nv12.len() >= wu * hu * 3 / 2,
+            "bad YCbCr frame"
+        );
         let q = quality.clamp(10, 100);
         if q != self.quality {
             self.c.set_quality(i32::from(q))?;
@@ -136,8 +156,15 @@ impl JpegEncoder {
         self.planar.reserve(wu * hu * 3 / 2);
         self.planar.extend_from_slice(luma);
         self.planar.extend(chroma[..quarter * 2].iter().step_by(2));
-        self.planar.extend(chroma[..quarter * 2].iter().skip(1).step_by(2));
-        let image = turbojpeg::YuvImage { pixels: self.planar.as_slice(), width: wu, align: 1, height: hu, subsamp: turbojpeg::Subsamp::Sub2x2 };
+        self.planar
+            .extend(chroma[..quarter * 2].iter().skip(1).step_by(2));
+        let image = turbojpeg::YuvImage {
+            pixels: self.planar.as_slice(),
+            width: wu,
+            align: 1,
+            height: hu,
+            subsamp: turbojpeg::Subsamp::Sub2x2,
+        };
         let jpeg = self.c.compress_yuv_to_vec(image)?;
         let mut v = header(ts, w, h);
         v.extend_from_slice(&jpeg);
@@ -153,7 +180,10 @@ pub struct JpegDecoder {
 
 impl JpegDecoder {
     pub fn new() -> anyhow::Result<Self> {
-        Ok(Self { d: turbojpeg::Decompressor::new()?, pool: ferrous_core::FramePool::default() })
+        Ok(Self {
+            d: turbojpeg::Decompressor::new()?,
+            pool: ferrous_core::FramePool::default(),
+        })
     }
 
     pub fn decode(&mut self, jpeg: &[u8], w: u32, h: u32) -> Option<VideoFrame> {
@@ -172,7 +202,8 @@ impl JpegDecoder {
         };
         self.d.decompress(jpeg, image).ok()?;
         // The decoder writes B, G, R and padding; make the padding opaque.
-        buf.par_chunks_exact_mut(4 * 1024).for_each(|c| c.chunks_exact_mut(4).for_each(|p| p[3] = 255));
+        buf.par_chunks_exact_mut(4 * 1024)
+            .for_each(|c| c.chunks_exact_mut(4).for_each(|p| p[3] = 255));
         let f = VideoFrame::new(w, h, buf);
         self.pool.track(&f);
         Some(f)
@@ -203,7 +234,10 @@ impl LosslessEncoder {
     pub fn encode(&mut self, frame: &VideoFrame, ts: u64, force_key: bool) -> (Vec<u8>, bool) {
         let key = force_key
             || self.since_key >= 120
-            || self.prev.as_ref().is_none_or(|p| (p.width, p.height) != (frame.width, frame.height));
+            || self
+                .prev
+                .as_ref()
+                .is_none_or(|p| (p.width, p.height) != (frame.width, frame.height));
         self.since_key = if key { 0 } else { self.since_key + 1 };
         let cur = frame.data.as_slice();
         let n = chunk_len(cur.len());
@@ -216,7 +250,10 @@ impl LosslessEncoder {
                     lz4_flex::compress_prepend_size(&diff)
                 })
                 .collect(),
-            _ => cur.par_chunks(n).map(lz4_flex::compress_prepend_size).collect(),
+            _ => cur
+                .par_chunks(n)
+                .map(lz4_flex::compress_prepend_size)
+                .collect(),
         };
         self.prev = Some(frame.clone());
         let mut v = header(ts, frame.width, frame.height);
@@ -250,33 +287,53 @@ impl LosslessDecoder {
         let mut off = 5usize;
         let mut blocks = Vec::with_capacity(count);
         for _ in 0..count {
-            let len = u32::from_be_bytes(data.get(off..off.checked_add(4)?)?.try_into().ok()?) as usize;
+            let len =
+                u32::from_be_bytes(data.get(off..off.checked_add(4)?)?.try_into().ok()?) as usize;
             off += 4;
             blocks.push(data.get(off..off.checked_add(len)?)?);
             off = off.checked_add(len)?;
         }
-        let prev = if key { None } else { Some(self.prev.as_ref().filter(|p| (p.width, p.height) == (w, h))?.clone()) };
+        let prev = if key {
+            None
+        } else {
+            Some(
+                self.prev
+                    .as_ref()
+                    .filter(|p| (p.width, p.height) == (w, h))?
+                    .clone(),
+            )
+        };
         let mut out = vec![0u8; total];
-        let ok = out.par_chunks_mut(n).zip(blocks.into_par_iter()).enumerate().all(|(i, (dst, block))| {
-            // The size prefix is untrusted too: it must match the chunk before LZ4 allocates it.
-            if block.get(..4).map(|p| u32::from_le_bytes([p[0], p[1], p[2], p[3]]) as usize) != Some(dst.len()) {
-                return false;
-            }
-            let Ok(raw) = lz4_flex::decompress_size_prepended(block) else { return false };
-            if raw.len() != dst.len() {
-                return false;
-            }
-            match &prev {
-                None => dst.copy_from_slice(&raw),
-                Some(p) => {
-                    let base = &p.data[i * n..i * n + dst.len()];
-                    for ((d, r), b) in dst.iter_mut().zip(&raw).zip(base) {
-                        *d = r ^ b;
+        let ok = out
+            .par_chunks_mut(n)
+            .zip(blocks.into_par_iter())
+            .enumerate()
+            .all(|(i, (dst, block))| {
+                // The size prefix is untrusted too: it must match the chunk before LZ4 allocates it.
+                if block
+                    .get(..4)
+                    .map(|p| u32::from_le_bytes([p[0], p[1], p[2], p[3]]) as usize)
+                    != Some(dst.len())
+                {
+                    return false;
+                }
+                let Ok(raw) = lz4_flex::decompress_size_prepended(block) else {
+                    return false;
+                };
+                if raw.len() != dst.len() {
+                    return false;
+                }
+                match &prev {
+                    None => dst.copy_from_slice(&raw),
+                    Some(p) => {
+                        let base = &p.data[i * n..i * n + dst.len()];
+                        for ((d, r), b) in dst.iter_mut().zip(&raw).zip(base) {
+                            *d = r ^ b;
+                        }
                     }
                 }
-            }
-            true
-        });
+                true
+            });
         if !ok {
             return None;
         }
@@ -328,12 +385,28 @@ mod tests {
         let (ts, w, h, rest) = parse_header(&enc).unwrap();
         assert_eq!((ts, w, h), (42, 320, 180));
         let d = JpegDecoder::new().unwrap().decode(rest, w, h).unwrap();
-        assert!(d.data.chunks_exact(4).all(|p| p[3] == 255), "decoded frames are opaque");
-        let err: f64 = f.data.chunks_exact(4).zip(d.data.chunks_exact(4))
-            .map(|(a, b)| (0..3).map(|c| (a[c] as f64 - b[c] as f64).abs()).sum::<f64>())
-            .sum::<f64>() / (320.0 * 180.0 * 3.0);
+        assert!(
+            d.data.chunks_exact(4).all(|p| p[3] == 255),
+            "decoded frames are opaque"
+        );
+        let err: f64 = f
+            .data
+            .chunks_exact(4)
+            .zip(d.data.chunks_exact(4))
+            .map(|(a, b)| {
+                (0..3)
+                    .map(|c| (a[c] as f64 - b[c] as f64).abs())
+                    .sum::<f64>()
+            })
+            .sum::<f64>()
+            / (320.0 * 180.0 * 3.0);
         assert!(err < 4.0, "mean error {err}");
-        assert!(enc.len() < f.byte_len() / 5, "compressed {} vs {}", enc.len(), f.byte_len());
+        assert!(
+            enc.len() < f.byte_len() / 5,
+            "compressed {} vs {}",
+            enc.len(),
+            f.byte_len()
+        );
     }
 
     #[test]
@@ -360,11 +433,26 @@ mod tests {
         let mut d = LosslessDecoder::default();
         let mut huge_count = vec![1u8];
         huge_count.extend_from_slice(&u32::MAX.to_be_bytes());
-        for (w, h) in [(0, 0), (0, 10), (65535, 65535), (u32::MAX, u32::MAX), (100_000, 100_000)] {
+        for (w, h) in [
+            (0, 0),
+            (0, 10),
+            (65535, 65535),
+            (u32::MAX, u32::MAX),
+            (100_000, 100_000),
+        ] {
             assert!(d.decode(&huge_count, w, h).is_none(), "{w}x{h}");
-            assert!(JpegDecoder::new().unwrap().decode(&[0xFF, 0xD8], w, h).is_none(), "{w}x{h}");
+            assert!(
+                JpegDecoder::new()
+                    .unwrap()
+                    .decode(&[0xFF, 0xD8], w, h)
+                    .is_none(),
+                "{w}x{h}"
+            );
         }
-        assert!(d.decode(&huge_count, 64, 64).is_none(), "count must match the picture");
+        assert!(
+            d.decode(&huge_count, 64, 64).is_none(),
+            "count must match the picture"
+        );
         let n = chunk_len(64 * 64 * 4);
         let mut lying = vec![1u8];
         lying.extend_from_slice(&((64usize * 64 * 4).div_ceil(n) as u32).to_be_bytes());
@@ -398,19 +486,37 @@ mod tests {
     fn nv12_round_trip_matches_the_encoder_converter() {
         let (w, h) = (64u32, 32u32);
         let f = pattern(w, h, 3);
-        let conv = ferrous_output::convert::Converter::new((w, h), (w, h), ferrous_output::convert::YuvLayout::Nv12);
+        let conv = ferrous_output::convert::Converter::new(
+            (w, h),
+            (w, h),
+            ferrous_output::convert::YuvLayout::Nv12,
+        );
         let mut nv12 = Vec::new();
         conv.convert(&f.data, &mut nv12);
         let mut back = vec![0u8; (w * h * 4) as usize];
         nv12_to_bgra(&nv12, w as usize, h as usize, &mut back);
         // Chroma is shared by 2x2 pixels, so compare a smooth area's average.
-        let err: f64 = f.data.chunks_exact(4).zip(back.chunks_exact(4)).skip(16 * w as usize)
-            .map(|(a, b)| (0..3).map(|c| (a[c] as f64 - b[c] as f64).abs()).sum::<f64>())
-            .sum::<f64>() / ((w * h / 2) as f64 * 3.0);
+        let err: f64 = f
+            .data
+            .chunks_exact(4)
+            .zip(back.chunks_exact(4))
+            .skip(16 * w as usize)
+            .map(|(a, b)| {
+                (0..3)
+                    .map(|c| (a[c] as f64 - b[c] as f64).abs())
+                    .sum::<f64>()
+            })
+            .sum::<f64>()
+            / ((w * h / 2) as f64 * 3.0);
         assert!(err < 6.0, "mean error {err}");
         let grey = VideoFrame::solid(w, h, [128, 128, 128, 255]);
         conv.convert(&grey.data, &mut nv12);
         nv12_to_bgra(&nv12, w as usize, h as usize, &mut back);
-        assert!(back.chunks_exact(4).all(|p| p[0].abs_diff(128) <= 1 && p[1].abs_diff(128) <= 1 && p[2].abs_diff(128) <= 1), "grey stays grey");
+        assert!(
+            back.chunks_exact(4).all(|p| p[0].abs_diff(128) <= 1
+                && p[1].abs_diff(128) <= 1
+                && p[2].abs_diff(128) <= 1),
+            "grey stays grey"
+        );
     }
 }

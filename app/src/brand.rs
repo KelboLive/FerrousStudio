@@ -9,7 +9,11 @@ const LOGO_48: &[u8] = include_bytes!("../assets/logo-48.rgba");
 
 /// Window and taskbar icon.
 pub fn window_icon() -> egui::IconData {
-    egui::IconData { rgba: ICON_128.to_vec(), width: 128, height: 128 }
+    egui::IconData {
+        rgba: ICON_128.to_vec(),
+        width: 128,
+        height: 128,
+    }
 }
 
 /// The logo as an egui texture, for the top bar.

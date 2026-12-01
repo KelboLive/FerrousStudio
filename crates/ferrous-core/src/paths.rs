@@ -17,9 +17,16 @@ pub fn config_dir() -> PathBuf {
 /// Writes `data` to `path` so a crash or power cut can't leave half a file: it goes to a temporary file
 /// beside it, is flushed to disk, then renamed over the original. A `Some` extension also keeps the previous
 /// version of the file under `path.with_extension(ext)`.
-pub fn write_atomic(path: &Path, data: impl AsRef<[u8]>, keep_previous_as: Option<&str>) -> std::io::Result<()> {
+pub fn write_atomic(
+    path: &Path,
+    data: impl AsRef<[u8]>,
+    keep_previous_as: Option<&str>,
+) -> std::io::Result<()> {
     use std::io::Write;
-    let mut tmp_name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    let mut tmp_name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
     tmp_name.push(".tmp");
     let tmp = path.with_file_name(tmp_name);
     let result = (|| {
@@ -100,7 +107,10 @@ mod atomic_tests {
         write_atomic(&f, "one", Some("json.bak")).unwrap();
         write_atomic(&f, "two", Some("json.bak")).unwrap();
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "two");
-        assert_eq!(std::fs::read_to_string(dir.join("settings.json.bak")).unwrap(), "one");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("settings.json.bak")).unwrap(),
+            "one"
+        );
         assert!(!dir.join("settings.json.tmp").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -125,7 +135,10 @@ mod tests {
         assert!(dir.join("profiles").join("Default.json").is_file());
         assert!(dir.join("scenes.json").is_file());
         assert!(!dir.join("replay-42").exists() && !dir.join("ferrous.log").exists());
-        assert!(old.join("scenes.json").is_file(), "the old folder is left as it was");
+        assert!(
+            old.join("scenes.json").is_file(),
+            "the old folder is left as it was"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 }

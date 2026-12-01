@@ -35,7 +35,12 @@ fn cache_path() -> Option<PathBuf> {
 }
 
 fn mtime(p: &Path) -> u64 {
-    std::fs::metadata(p).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0)
+    std::fs::metadata(p)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// Folders searched: the standard ones plus any in `FERROUS_VST3_PATH`.
@@ -57,7 +62,10 @@ pub fn start_scan(force: bool) {
         l.scanning = true;
     }
     std::thread::spawn(move || {
-        let mut cache: Cache = cache_path().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let mut cache: Cache = cache_path()
+            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
         let mut classes = Vec::new();
         let mut failed = Vec::new();
         let exe = std::env::current_exe().ok();
@@ -94,7 +102,9 @@ pub fn start_scan(force: bool) {
 
 /// Runs `ferrous --scan-vst3 <bundle>` with a timeout.
 fn scan_isolated(exe: Option<&Path>, bundle: &Path) -> Result<Vec<ClassInfo>, String> {
-    let Some(exe) = exe else { return ferrous_vst3::scan(bundle).map_err(|e| e.to_string()) };
+    let Some(exe) = exe else {
+        return ferrous_vst3::scan(bundle).map_err(|e| e.to_string());
+    };
     let mut child = std::process::Command::new(exe)
         .arg("--scan-vst3")
         .arg(bundle)
@@ -117,7 +127,11 @@ fn scan_isolated(exe: Option<&Path>, bundle: &Path) -> Result<Vec<ClassInfo>, St
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if err.is_empty() { format!("crashed while loading ({})", out.status) } else { err });
+        return Err(if err.is_empty() {
+            format!("crashed while loading ({})", out.status)
+        } else {
+            err
+        });
     }
     serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())
 }
@@ -137,7 +151,11 @@ pub fn add_menu(ui: &mut egui::Ui) -> Option<AudioFilter> {
         } else if l.classes.is_empty() {
             ui.label(RichText::new("No VST3 effects found").color(theme::muted()));
             for p in search_paths() {
-                ui.label(RichText::new(p.display().to_string()).small().color(theme::muted()));
+                ui.label(
+                    RichText::new(p.display().to_string())
+                        .small()
+                        .color(theme::muted()),
+                );
             }
         }
         let filter_id = egui::Id::new("vst3_search");
@@ -147,19 +165,39 @@ pub fn add_menu(ui: &mut egui::Ui) -> Option<AudioFilter> {
             ui.data_mut(|d| d.insert_temp(filter_id, q.clone()));
         }
         let ql = q.to_lowercase();
-        egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-            for c in l.classes.iter().filter(|c| ql.is_empty() || c.name.to_lowercase().contains(&ql) || c.vendor.to_lowercase().contains(&ql)) {
-                let r = ui.button(format!("{}  ·  {}", c.name, c.vendor)).on_hover_text(format!("{}\n{}", c.category, c.path.display()));
-                if r.clicked() {
-                    picked = Some(AudioFilter::Vst3 { path: c.path.display().to_string(), cid: c.cid.clone(), name: c.name.clone(), state: String::new() });
-                    ui.close();
+        egui::ScrollArea::vertical()
+            .max_height(320.0)
+            .show(ui, |ui| {
+                for c in l.classes.iter().filter(|c| {
+                    ql.is_empty()
+                        || c.name.to_lowercase().contains(&ql)
+                        || c.vendor.to_lowercase().contains(&ql)
+                }) {
+                    let r = ui
+                        .button(format!("{}  ·  {}", c.name, c.vendor))
+                        .on_hover_text(format!("{}\n{}", c.category, c.path.display()));
+                    if r.clicked() {
+                        picked = Some(AudioFilter::Vst3 {
+                            path: c.path.display().to_string(),
+                            cid: c.cid.clone(),
+                            name: c.name.clone(),
+                            state: String::new(),
+                        });
+                        ui.close();
+                    }
                 }
-            }
-        });
+            });
         if !l.failed.is_empty() {
             ui.collapsing(format!("{} couldn't be loaded", l.failed.len()), |ui| {
                 for (p, e) in &l.failed {
-                    ui.label(RichText::new(format!("{}: {e}", p.file_name().unwrap_or_default().to_string_lossy())).small().color(theme::warn()));
+                    ui.label(
+                        RichText::new(format!(
+                            "{}: {e}",
+                            p.file_name().unwrap_or_default().to_string_lossy()
+                        ))
+                        .small()
+                        .color(theme::warn()),
+                    );
                 }
             });
         }
@@ -175,32 +213,61 @@ pub fn add_menu(ui: &mut egui::Ui) -> Option<AudioFilter> {
 /// Body of a VST3 filter: its parameters (live) and the editor button.
 /// Edits made here or in the plugin's editor are saved into `f`'s state
 /// (debounced) so they persist.
-pub fn filter_body(ui: &mut egui::Ui, salt: impl std::hash::Hash + std::fmt::Debug, index: usize, f: &mut AudioFilter, live: Option<&Mutex<ferrous_audio::filters::FilterChain>>) {
+pub fn filter_body(
+    ui: &mut egui::Ui,
+    salt: impl std::hash::Hash + std::fmt::Debug,
+    index: usize,
+    f: &mut AudioFilter,
+    live: Option<&Mutex<ferrous_audio::filters::FilterChain>>,
+) {
     if !matches!(f, AudioFilter::Vst3 { .. }) {
         return;
     }
     let Some(live) = live else {
-        ui.label(RichText::new("Starts when the source is active.").small().color(theme::muted()));
+        ui.label(
+            RichText::new("Starts when the source is active.")
+                .small()
+                .color(theme::muted()),
+        );
         return;
     };
     let mut chain = live.lock();
     // The running chain may be a frame behind the edited list; only touch it when it matches.
-    let matches = chain.config().get(index).is_some_and(|c| c.filter.same_instance(f));
-    let AudioFilter::Vst3 { name, state, .. } = f else { return };
+    let matches = chain
+        .config()
+        .get(index)
+        .is_some_and(|c| c.filter.same_instance(f));
+    let AudioFilter::Vst3 { name, state, .. } = f else {
+        return;
+    };
     let Some(p) = chain.vst3_mut(index).filter(|_| matches) else {
-        ui.label(RichText::new(format!("{name} isn't running (it failed to load, or is starting)")).small().color(theme::warn()));
+        ui.label(
+            RichText::new(format!(
+                "{name} isn't running (it failed to load, or is starting)"
+            ))
+            .small()
+            .color(theme::warn()),
+        );
         return;
     };
     let id = egui::Id::new(salt);
     ui.horizontal(|ui| {
         let lat = p.latency_samples();
         if lat > 0 {
-            ui.label(RichText::new(format!("latency {:.1} ms", lat as f32 / 48.0)).small().color(theme::muted()));
+            ui.label(
+                RichText::new(format!("latency {:.1} ms", lat as f32 / 48.0))
+                    .small()
+                    .color(theme::muted()),
+            );
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let can = p.has_editor();
             let r = ui.add_enabled(can, egui::Button::new("Open plugin editor"));
-            let r = if can { r } else { r.on_disabled_hover_text("Plugin editors open on Windows") };
+            let r = if can {
+                r
+            } else {
+                r.on_disabled_hover_text("Plugin editors open on Windows")
+            };
             if r.clicked() {
                 if let Err(e) = p.open_editor(&format!("{name} · Ferrous Studio")) {
                     log::warn!("VST3 editor: {e:#}");
@@ -212,45 +279,71 @@ pub fn filter_body(ui: &mut egui::Ui, salt: impl std::hash::Hash + std::fmt::Deb
     let search_id = id.with("q");
     let mut q: String = ui.data(|d| d.get_temp(search_id)).unwrap_or_default();
     if params.len() > 12 {
-        ui.add(egui::TextEdit::singleline(&mut q).hint_text(format!("Filter {} parameters", params.len())));
+        ui.add(
+            egui::TextEdit::singleline(&mut q)
+                .hint_text(format!("Filter {} parameters", params.len())),
+        );
         ui.data_mut(|d| d.insert_temp(search_id, q.clone()));
     }
     let ql = q.to_lowercase();
-    egui::ScrollArea::vertical().id_salt(id.with("params")).max_height(260.0).show(ui, |ui| {
-        egui::Grid::new(id.with("grid")).num_columns(3).spacing([8.0, 4.0]).show(ui, |ui| {
-            for prm in params.iter().filter(|p| ql.is_empty() || p.title.to_lowercase().contains(&ql)) {
-                ui.label(RichText::new(&prm.title).small());
-                let mut v = prm.value;
-                let changed = ui
-                    .add_enabled_ui(!prm.read_only, |ui| {
-                        if prm.steps == 1 {
-                            let mut on = v >= 0.5;
-                            let c = ui.checkbox(&mut on, "").changed();
-                            v = if on { 1.0 } else { 0.0 };
-                            c
-                        } else if prm.steps > 1 {
-                            let mut k = (v * prm.steps as f64).round() as i32;
-                            let c = ui.add(egui::Slider::new(&mut k, 0..=prm.steps).show_value(false)).changed();
-                            v = k as f64 / prm.steps as f64;
-                            c
-                        } else {
-                            let r = ui.add(egui::Slider::new(&mut v, 0.0..=1.0).show_value(false));
-                            if r.double_clicked() {
-                                v = prm.default;
-                                return true;
-                            }
-                            r.changed()
+    egui::ScrollArea::vertical()
+        .id_salt(id.with("params"))
+        .max_height(260.0)
+        .show(ui, |ui| {
+            egui::Grid::new(id.with("grid"))
+                .num_columns(3)
+                .spacing([8.0, 4.0])
+                .show(ui, |ui| {
+                    for prm in params
+                        .iter()
+                        .filter(|p| ql.is_empty() || p.title.to_lowercase().contains(&ql))
+                    {
+                        ui.label(RichText::new(&prm.title).small());
+                        let mut v = prm.value;
+                        let changed = ui
+                            .add_enabled_ui(!prm.read_only, |ui| {
+                                if prm.steps == 1 {
+                                    let mut on = v >= 0.5;
+                                    let c = ui.checkbox(&mut on, "").changed();
+                                    v = if on { 1.0 } else { 0.0 };
+                                    c
+                                } else if prm.steps > 1 {
+                                    let mut k = (v * prm.steps as f64).round() as i32;
+                                    let c = ui
+                                        .add(
+                                            egui::Slider::new(&mut k, 0..=prm.steps)
+                                                .show_value(false),
+                                        )
+                                        .changed();
+                                    v = k as f64 / prm.steps as f64;
+                                    c
+                                } else {
+                                    let r = ui.add(
+                                        egui::Slider::new(&mut v, 0.0..=1.0).show_value(false),
+                                    );
+                                    if r.double_clicked() {
+                                        v = prm.default;
+                                        return true;
+                                    }
+                                    r.changed()
+                                }
+                            })
+                            .inner;
+                        if changed {
+                            p.set_param(prm.id, v);
                         }
-                    })
-                    .inner;
-                if changed {
-                    p.set_param(prm.id, v);
-                }
-                ui.label(RichText::new(format!("{} {}", prm.display, prm.units).trim().to_string()).small().monospace().color(theme::muted()));
-                ui.end_row();
-            }
+                        ui.label(
+                            RichText::new(
+                                format!("{} {}", prm.display, prm.units).trim().to_string(),
+                            )
+                            .small()
+                            .monospace()
+                            .color(theme::muted()),
+                        );
+                        ui.end_row();
+                    }
+                });
         });
-    });
     // Save the plugin's state shortly after the last edit.
     let count = p.edit_count();
     let key = id.with("saved");

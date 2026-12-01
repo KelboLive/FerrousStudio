@@ -25,13 +25,21 @@ impl Hotkeys {
     /// `wake` is repainted when a hotkey fires, so the UI needn't poll
     /// at a high rate just to notice key presses.
     pub fn new(wake: eframe::egui::Context) -> Self {
-        let manager = GlobalHotKeyManager::new().map_err(|e| log::warn!("global hotkeys unavailable: {e}")).ok();
+        let manager = GlobalHotKeyManager::new()
+            .map_err(|e| log::warn!("global hotkeys unavailable: {e}"))
+            .ok();
         let (tx, events) = std::sync::mpsc::channel();
         GlobalHotKeyEvent::set_event_handler(Some(move |ev| {
             let _ = tx.send(ev);
             wake.request_repaint();
         }));
-        Self { manager, events, registered: Vec::new(), actions: HashMap::new(), bound: Vec::new() }
+        Self {
+            manager,
+            events,
+            registered: Vec::new(),
+            actions: HashMap::new(),
+            bound: Vec::new(),
+        }
     }
 
     /// Re-registers if the bindings changed. Returns problems to show the user.
@@ -41,7 +49,9 @@ impl Hotkeys {
         }
         self.bound = bindings.to_vec();
         let mut problems = Vec::new();
-        let Some(m) = &self.manager else { return problems };
+        let Some(m) = &self.manager else {
+            return problems;
+        };
         for hk in self.registered.drain(..) {
             let _ = m.unregister(hk);
         }
@@ -87,7 +97,10 @@ mod tests {
         assert!(parse("Ctrl+Shift+R").is_ok());
         assert!(parse("F9").is_ok());
         assert!(parse("Alt + 1").is_ok());
-        assert_ne!(parse("Ctrl+R").unwrap().id(), parse("Ctrl+Shift+R").unwrap().id());
+        assert_ne!(
+            parse("Ctrl+R").unwrap().id(),
+            parse("Ctrl+Shift+R").unwrap().id()
+        );
         assert!(parse("Ctrl+Banana").is_err());
     }
 }

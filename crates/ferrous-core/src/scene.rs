@@ -41,7 +41,11 @@ pub enum SourceConfig {
     /// A still image from disk (PNG, JPEG, BMP, GIF, WebP).
     Image { path: PathBuf },
     /// A solid color rectangle.
-    Color { bgra: [u8; 4], width: u32, height: u32 },
+    Color {
+        bgra: [u8; 4],
+        width: u32,
+        height: u32,
+    },
     /// Animated bars, handy for testing outputs without capture permissions.
     TestPattern { width: u32, height: u32 },
     /// Webcam or capture card (DirectShow on Windows).
@@ -97,12 +101,26 @@ pub enum SourceConfig {
     },
     /// Video/audio received from another Ferrous over Ferrous Link.
     /// `sender` is a discovered sender's name or a `host:port` address.
-    LinkReceiver { sender: String, #[serde(default)] pin: String },
+    LinkReceiver {
+        sender: String,
+        #[serde(default)]
+        pin: String,
+    },
     /// A source provided by a plugin DLL. `settings` is a JSON object.
-    Plugin { plugin: String, #[serde(default)] settings: String },
+    Plugin {
+        plugin: String,
+        #[serde(default)]
+        settings: String,
+    },
     /// A source from an OBS plugin, run on the real libobs in a helper
     /// process. `type_id` is OBS's source id; `settings` its JSON settings.
-    ObsPlugin { type_id: String, #[serde(default)] name: String, #[serde(default)] settings: String },
+    ObsPlugin {
+        type_id: String,
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        settings: String,
+    },
     /// Audio from one application (WASAPI process loopback, Windows 10 2004+).
     ApplicationAudio { process: String },
     /// A video/audio file or network URL (HLS, RTMP, SRT…), decoded by FFmpeg.
@@ -206,7 +224,14 @@ pub enum ScaleFilter {
 }
 
 impl ScaleFilter {
-    pub const ALL: [ScaleFilter; 6] = [Self::Auto, Self::Point, Self::Bilinear, Self::Bicubic, Self::Lanczos, Self::Area];
+    pub const ALL: [ScaleFilter; 6] = [
+        Self::Auto,
+        Self::Point,
+        Self::Bilinear,
+        Self::Bicubic,
+        Self::Lanczos,
+        Self::Area,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -247,7 +272,15 @@ pub enum BlendMode {
 }
 
 impl BlendMode {
-    pub const ALL: [BlendMode; 7] = [Self::Normal, Self::Additive, Self::Subtract, Self::Screen, Self::Multiply, Self::Lighten, Self::Darken];
+    pub const ALL: [BlendMode; 7] = [
+        Self::Normal,
+        Self::Additive,
+        Self::Subtract,
+        Self::Screen,
+        Self::Multiply,
+        Self::Lighten,
+        Self::Darken,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -285,7 +318,17 @@ fn one() -> f32 {
 
 impl Default for Transform {
     fn default() -> Self {
-        Self { x: 0.0, y: 0.0, scale_x: 1.0, scale_y: 1.0, crop: [0; 4], opacity: 1.0, rotation: 0.0, scale_filter: ScaleFilter::Auto, blend: BlendMode::Normal }
+        Self {
+            x: 0.0,
+            y: 0.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            crop: [0; 4],
+            opacity: 1.0,
+            rotation: 0.0,
+            scale_filter: ScaleFilter::Auto,
+            blend: BlendMode::Normal,
+        }
     }
 }
 
@@ -299,7 +342,8 @@ impl Transform {
 
     /// Whether the box is rotated by anything but a whole number of turns.
     pub fn is_rotated(&self) -> bool {
-        self.rotation.rem_euclid(360.0).abs() > 1e-4 && (self.rotation.rem_euclid(360.0) - 360.0).abs() > 1e-4
+        self.rotation.rem_euclid(360.0).abs() > 1e-4
+            && (self.rotation.rem_euclid(360.0) - 360.0).abs() > 1e-4
     }
 
     /// Rotation as (cos, sin), clockwise in canvas (y-down) coordinates.
@@ -320,7 +364,13 @@ impl Transform {
         let (w, h) = self.output_size(src_w, src_h);
         let (cx, cy) = (self.x + w / 2.0, self.y + h / 2.0);
         let (c, s) = self.rotation_cs();
-        [(-w / 2.0, -h / 2.0), (w / 2.0, -h / 2.0), (w / 2.0, h / 2.0), (-w / 2.0, h / 2.0)].map(|(lx, ly)| (cx + lx * c - ly * s, cy + lx * s + ly * c))
+        [
+            (-w / 2.0, -h / 2.0),
+            (w / 2.0, -h / 2.0),
+            (w / 2.0, h / 2.0),
+            (-w / 2.0, h / 2.0),
+        ]
+        .map(|(lx, ly)| (cx + lx * c - ly * s, cy + lx * s + ly * c))
     }
 
     /// Canvas position of a point given in the box's own frame, as a
@@ -343,7 +393,14 @@ impl Transform {
     ///   earlier); with `free` (Shift) corners and edges stretch freely.
     /// - `HandleDrag::Crop` (Alt): the dragged sides are cropped (or
     ///   uncropped) instead, with the picture itself staying in place.
-    pub fn drag_handle(&self, src_w: u32, src_h: u32, handle: (f32, f32), delta: (f32, f32), how: HandleDrag) -> Transform {
+    pub fn drag_handle(
+        &self,
+        src_w: u32,
+        src_h: u32,
+        handle: (f32, f32),
+        delta: (f32, f32),
+        how: HandleDrag,
+    ) -> Transform {
         let mut t = *self;
         let (w, h) = self.output_size(src_w, src_h);
         if w <= 0.0 || h <= 0.0 {
@@ -353,18 +410,42 @@ impl Transform {
         // Pointer movement in the box's own (unrotated) axes.
         let (dx, dy) = (delta.0 * c + delta.1 * s, -delta.0 * s + delta.1 * c);
         // How each side moves: +1 for the right/bottom side, -1 for left/top.
-        let sx = if handle.0 >= 0.99 { 1.0 } else if handle.0 <= 0.01 { -1.0 } else { 0.0 };
-        let sy = if handle.1 >= 0.99 { 1.0 } else if handle.1 <= 0.01 { -1.0 } else { 0.0 };
+        let sx = if handle.0 >= 0.99 {
+            1.0
+        } else if handle.0 <= 0.01 {
+            -1.0
+        } else {
+            0.0
+        };
+        let sy = if handle.1 >= 0.99 {
+            1.0
+        } else if handle.1 <= 0.01 {
+            -1.0
+        } else {
+            0.0
+        };
         let anchor_f = (1.0 - handle.0, 1.0 - handle.1);
         let anchor = self.point(src_w, src_h, anchor_f.0, anchor_f.1);
         match how {
             HandleDrag::Scale { free } => {
-                let mut fx = if sx != 0.0 { ((w + sx * dx) / w).max(0.02) } else { 1.0 };
-                let mut fy = if sy != 0.0 { ((h + sy * dy) / h).max(0.02) } else { 1.0 };
+                let mut fx = if sx != 0.0 {
+                    ((w + sx * dx) / w).max(0.02)
+                } else {
+                    1.0
+                };
+                let mut fy = if sy != 0.0 {
+                    ((h + sy * dy) / h).max(0.02)
+                } else {
+                    1.0
+                };
                 if !free {
                     // Follow whichever axis moved more (an edge only has
                     // one) and scale both by it, so the shape is kept.
-                    let f = if (fx - 1.0).abs() >= (fy - 1.0).abs() { fx } else { fy };
+                    let f = if (fx - 1.0).abs() >= (fy - 1.0).abs() {
+                        fx
+                    } else {
+                        fy
+                    };
                     fx = f;
                     fy = f;
                 }
@@ -372,11 +453,22 @@ impl Transform {
                 t.scale_y = self.scale_y * fy;
             }
             HandleDrag::Crop => {
-                let (cw, ch) = ((dx / self.scale_x).round() as i64, (dy / self.scale_y).round() as i64);
+                let (cw, ch) = (
+                    (dx / self.scale_x).round() as i64,
+                    (dy / self.scale_y).round() as i64,
+                );
                 let [mut l, mut tp, mut r, mut b] = self.crop.map(i64::from);
                 // Dragging a side inwards crops it; outwards gives pixels back.
-                if sx < 0.0 { l += cw } else if sx > 0.0 { r -= cw }
-                if sy < 0.0 { tp += ch } else if sy > 0.0 { b -= ch }
+                if sx < 0.0 {
+                    l += cw
+                } else if sx > 0.0 {
+                    r -= cw
+                }
+                if sy < 0.0 {
+                    tp += ch
+                } else if sy > 0.0 {
+                    b -= ch
+                }
                 let (sw, sh) = (src_w as i64, src_h as i64);
                 l = l.clamp(0, sw - 1);
                 r = r.clamp(0, sw - 1 - l);
@@ -513,7 +605,14 @@ pub enum ItemTransitionKind {
 }
 
 impl ItemTransitionKind {
-    pub const ALL: [ItemTransitionKind; 6] = [Self::Fade, Self::SlideLeft, Self::SlideRight, Self::SlideUp, Self::SlideDown, Self::Zoom];
+    pub const ALL: [ItemTransitionKind; 6] = [
+        Self::Fade,
+        Self::SlideLeft,
+        Self::SlideRight,
+        Self::SlideUp,
+        Self::SlideDown,
+        Self::Zoom,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -567,8 +666,20 @@ pub struct PendingLayout {
 }
 
 fn align_frac(align: u32) -> (f32, f32) {
-    let fx = if align & 1 != 0 { 0.0 } else if align & 2 != 0 { 1.0 } else { 0.5 };
-    let fy = if align & 4 != 0 { 0.0 } else if align & 8 != 0 { 1.0 } else { 0.5 };
+    let fx = if align & 1 != 0 {
+        0.0
+    } else if align & 2 != 0 {
+        1.0
+    } else {
+        0.5
+    };
+    let fy = if align & 4 != 0 {
+        0.0
+    } else if align & 8 != 0 {
+        1.0
+    } else {
+        0.5
+    };
     (fx, fy)
 }
 
@@ -582,12 +693,21 @@ impl PendingLayout {
         match self.bounds {
             Some((bw, bh, kind, balign)) if kind != 0 => {
                 let (sx, sy) = match kind {
-                    1 => (bw / w, bh / h),                                   // stretch
-                    2 => { let s = (bw / w).min(bh / h); (s, s) }           // scale inner
-                    3 => { let s = (bw / w).max(bh / h); (s, s) }           // scale outer
-                    4 => (bw / w, bw / w),                                   // to width
-                    5 => (bh / h, bh / h),                                   // to height
-                    _ => { let s = (bw / w).min(bh / h).min(1.0); (s, s) }  // max size only
+                    1 => (bw / w, bh / h), // stretch
+                    2 => {
+                        let s = (bw / w).min(bh / h);
+                        (s, s)
+                    } // scale inner
+                    3 => {
+                        let s = (bw / w).max(bh / h);
+                        (s, s)
+                    } // scale outer
+                    4 => (bw / w, bw / w), // to width
+                    5 => (bh / h, bh / h), // to height
+                    _ => {
+                        let s = (bw / w).min(bh / h).min(1.0);
+                        (s, s)
+                    } // max size only
                 };
                 let (bx, by) = (t.x - bw * ax, t.y - bh * ay);
                 let (cw, ch) = (w * sx, h * sy);
@@ -652,24 +772,47 @@ impl Scene {
     /// Vertical-canvas transform and visibility for an item. Items without
     /// their own placement keep the main layout, scaled to the vertical
     /// width and centred, so the composition looks right until customised.
-    pub fn vertical_layout(&self, item: &SceneItem, canvas: (u32, u32), main: (u32, u32)) -> (Transform, bool) {
+    pub fn vertical_layout(
+        &self,
+        item: &SceneItem,
+        canvas: (u32, u32),
+        main: (u32, u32),
+    ) -> (Transform, bool) {
         match self.vertical.iter().find(|p| p.item_id == item.id) {
             Some(p) => (p.transform, p.visible),
             None => {
                 let s = canvas.0 as f32 / main.0.max(1) as f32;
                 let dy = (canvas.1 as f32 - main.1 as f32 * s) / 2.0;
                 let t = item.transform;
-                (Transform { x: t.x * s, y: t.y * s + dy, scale_x: t.scale_x * s, scale_y: t.scale_y * s, ..t }, item.visible)
+                (
+                    Transform {
+                        x: t.x * s,
+                        y: t.y * s + dy,
+                        scale_x: t.scale_x * s,
+                        scale_y: t.scale_y * s,
+                        ..t
+                    },
+                    item.visible,
+                )
             }
         }
     }
 
     /// Mutable placement, created from the automatic layout on first use.
-    pub fn vertical_placement_mut(&mut self, item_id: u64, canvas: (u32, u32), main: (u32, u32)) -> Option<&mut VerticalPlacement> {
+    pub fn vertical_placement_mut(
+        &mut self,
+        item_id: u64,
+        canvas: (u32, u32),
+        main: (u32, u32),
+    ) -> Option<&mut VerticalPlacement> {
         if !self.vertical.iter().any(|p| p.item_id == item_id) {
             let item = self.items.iter().find(|i| i.id == item_id)?;
             let (transform, visible) = self.vertical_layout(item, canvas, main);
-            self.vertical.push(VerticalPlacement { item_id, visible, transform });
+            self.vertical.push(VerticalPlacement {
+                item_id,
+                visible,
+                transform,
+            });
         }
         self.vertical.iter_mut().find(|p| p.item_id == item_id)
     }
@@ -677,7 +820,12 @@ impl Scene {
 
 impl Scene {
     pub fn new(name: impl Into<String>) -> Self {
-        Self { name: name.into(), items: Vec::new(), vertical: Vec::new(), transition: None }
+        Self {
+            name: name.into(),
+            items: Vec::new(),
+            vertical: Vec::new(),
+            transition: None,
+        }
     }
 }
 
@@ -694,14 +842,23 @@ pub enum TransitionDirection {
 pub enum TransitionKind {
     Cut,
     Fade,
-    FadeToColor { bgra: [u8; 4] },
+    FadeToColor {
+        bgra: [u8; 4],
+    },
     /// Incoming scene slides over the outgoing one.
-    Swipe { direction: TransitionDirection },
+    Swipe {
+        direction: TransitionDirection,
+    },
     /// Incoming scene pushes the outgoing one out.
-    Slide { direction: TransitionDirection },
+    Slide {
+        direction: TransitionDirection,
+    },
     /// A video (ideally with alpha, e.g. WebM VP9) played over the switch;
     /// the scene cuts at `cut_point_ms`.
-    Stinger { path: PathBuf, cut_point_ms: u32 },
+    Stinger {
+        path: PathBuf,
+        cut_point_ms: u32,
+    },
     /// Track-matte stinger: a video's brightness decides where the incoming
     /// scene shows (white = incoming, black = outgoing) while it plays, so a
     /// shape or effect can reveal the new scene. With a layout other than
@@ -766,12 +923,30 @@ impl TransitionKind {
         vec![
             Self::Cut,
             Self::Fade,
-            Self::FadeToColor { bgra: [0, 0, 0, 255] },
-            Self::Swipe { direction: TransitionDirection::Left },
-            Self::Slide { direction: TransitionDirection::Left },
-            Self::Stinger { path: PathBuf::new(), cut_point_ms: 500 },
-            Self::Matte { path: PathBuf::new(), layout: MatteLayout::Luma, invert: false },
-            Self::Luma { wipe: "linear-h".into(), image: None, softness: 0.08, invert: false },
+            Self::FadeToColor {
+                bgra: [0, 0, 0, 255],
+            },
+            Self::Swipe {
+                direction: TransitionDirection::Left,
+            },
+            Self::Slide {
+                direction: TransitionDirection::Left,
+            },
+            Self::Stinger {
+                path: PathBuf::new(),
+                cut_point_ms: 500,
+            },
+            Self::Matte {
+                path: PathBuf::new(),
+                layout: MatteLayout::Luma,
+                invert: false,
+            },
+            Self::Luma {
+                wipe: "linear-h".into(),
+                image: None,
+                softness: 0.08,
+                invert: false,
+            },
         ]
     }
 }
@@ -784,7 +959,10 @@ pub struct Transition {
 
 impl Default for Transition {
     fn default() -> Self {
-        Self { kind: TransitionKind::Fade, duration_ms: 300 }
+        Self {
+            kind: TransitionKind::Fade,
+            duration_ms: 300,
+        }
     }
 }
 
@@ -803,15 +981,24 @@ pub struct SceneCollection {
 
 impl Default for SceneCollection {
     fn default() -> Self {
-        let mut c = Self { scenes: vec![Scene::new("Scene")], current: 0, next_id: 1, transition: Transition::default() };
+        let mut c = Self {
+            scenes: vec![Scene::new("Scene")],
+            current: 0,
+            next_id: 1,
+            transition: Transition::default(),
+        };
         let id = c.alloc_id();
         c.scenes[0].items.push(SceneItem {
             id,
             name: "Display Capture".into(),
-            source: SourceConfig::DisplayCapture { monitor_index: 0, capture_cursor: true, max_fps: 0 },
+            source: SourceConfig::DisplayCapture {
+                monitor_index: 0,
+                capture_cursor: true,
+                max_fps: 0,
+            },
             visible: true,
             locked: false,
-    keep_running: false,
+            keep_running: false,
             transform: Transform::default(),
             video_filters: Vec::new(),
             audio_filters: Vec::new(),
@@ -863,7 +1050,10 @@ impl SceneCollection {
 
     /// Where `id` lives: (scene index, item index).
     fn locate(&self, id: u64) -> Option<(usize, usize)> {
-        self.scenes.iter().enumerate().find_map(|(si, sc)| sc.items.iter().position(|i| i.id == id).map(|ii| (si, ii)))
+        self.scenes
+            .iter()
+            .enumerate()
+            .find_map(|(si, sc)| sc.items.iter().position(|i| i.id == id).map(|ii| (si, ii)))
     }
 
     /// The source a clone of `id` should point at: `id` itself, or, when
@@ -894,8 +1084,16 @@ impl SceneCollection {
         item.audio_muted = true;
         item.pending_layout = None;
         self.scenes[scene].items.insert(at + 1, item);
-        if let Some(p) = self.scenes[scene].vertical.iter().find(|p| p.item_id == id).cloned() {
-            self.scenes[scene].vertical.push(VerticalPlacement { item_id: new_id, ..p });
+        if let Some(p) = self.scenes[scene]
+            .vertical
+            .iter()
+            .find(|p| p.item_id == id)
+            .cloned()
+        {
+            self.scenes[scene].vertical.push(VerticalPlacement {
+                item_id: new_id,
+                ..p
+            });
         }
         Some(new_id)
     }
@@ -917,7 +1115,10 @@ impl SceneCollection {
         let taken = |n: &str| self.scenes[scene].items.iter().any(|i| i.name == n);
         if taken(&item.name) {
             let base = item.name.clone();
-            item.name = (2..).map(|k| format!("{base} {k}")).find(|n| !taken(n)).unwrap_or(base);
+            item.name = (2..)
+                .map(|k| format!("{base} {k}"))
+                .find(|n| !taken(n))
+                .unwrap_or(base);
         }
         self.scenes[scene].items.push(item);
         new_id
@@ -965,7 +1166,9 @@ impl SceneCollection {
 
     /// Moves a scene up (-1) or down (+1) the list; returns its new index.
     pub fn move_scene(&mut self, index: usize, delta: isize) -> Option<usize> {
-        let to = index.checked_add_signed(delta).filter(|t| *t < self.scenes.len() && index < self.scenes.len())?;
+        let to = index
+            .checked_add_signed(delta)
+            .filter(|t| *t < self.scenes.len() && index < self.scenes.len())?;
         let was_current = self.current == index;
         let other_current = self.current == to;
         self.scenes.swap(index, to);
@@ -982,7 +1185,12 @@ impl SceneCollection {
         self.add_item_to(cur, name, source)
     }
 
-    pub fn add_item_to(&mut self, scene: usize, name: impl Into<String>, source: SourceConfig) -> u64 {
+    pub fn add_item_to(
+        &mut self,
+        scene: usize,
+        name: impl Into<String>,
+        source: SourceConfig,
+    ) -> u64 {
         let id = self.alloc_id();
         let scene = scene.min(self.scenes.len() - 1);
         self.scenes[scene].items.push(SceneItem {
@@ -1017,7 +1225,13 @@ impl SceneCollection {
         // A hand-edited file can point at a scene that isn't there.
         c.current = c.current.min(c.scenes.len() - 1);
         // Repair id counter in case the file was edited by hand.
-        let max = c.scenes.iter().flat_map(|s| &s.items).map(|i| i.id).max().unwrap_or(0);
+        let max = c
+            .scenes
+            .iter()
+            .flat_map(|s| &s.items)
+            .map(|i| i.id)
+            .max()
+            .unwrap_or(0);
         c.next_id = c.next_id.max(max + 1);
         Ok(c)
     }
@@ -1045,7 +1259,9 @@ mod tests {
         c.add_scene("Two");
         c.current = 1;
         c.save(&dir.join("c.json")).unwrap();
-        let text = std::fs::read_to_string(dir.join("c.json")).unwrap().replace("\"current\": 1", "\"current\": 40");
+        let text = std::fs::read_to_string(dir.join("c.json"))
+            .unwrap()
+            .replace("\"current\": 1", "\"current\": 40");
         std::fs::write(dir.join("c.json"), text).unwrap();
         let l = SceneCollection::load(&dir.join("c.json")).unwrap();
         assert_eq!(l.current, l.scenes.len() - 1);
@@ -1060,8 +1276,21 @@ mod tests {
         let mut c = SceneCollection::default();
         c.add_scene("Gaming");
         c.current = 1;
-        let a = c.add_item("Cam", SourceConfig::TestPattern { width: 640, height: 360 });
-        let b = c.add_item("Logo", SourceConfig::Color { bgra: [0, 0, 255, 255], width: 10, height: 10 });
+        let a = c.add_item(
+            "Cam",
+            SourceConfig::TestPattern {
+                width: 640,
+                height: 360,
+            },
+        );
+        let b = c.add_item(
+            "Logo",
+            SourceConfig::Color {
+                bgra: [0, 0, 255, 255],
+                width: 10,
+                height: 10,
+            },
+        );
         assert_ne!(a, b);
         let json = serde_json::to_string(&c).unwrap();
         let back: SceneCollection = serde_json::from_str(&json).unwrap();
@@ -1095,23 +1324,40 @@ mod rotation_tests {
     #[test]
     fn corners_rotate_clockwise_about_centre() {
         // 100x50 box at (0,0), centre (50,25), rotated 90° clockwise.
-        let t = Transform { rotation: 90.0, ..Default::default() };
+        let t = Transform {
+            rotation: 90.0,
+            ..Default::default()
+        };
         let k = t.corners(100, 50);
         // Top-left (-50,-25) from centre goes to (25,-50) from centre.
         assert!(close(k[0], (75.0, -25.0)), "{:?}", k[0]);
         assert!(close(k[2], (25.0, 75.0)), "{:?}", k[2]);
         let b = t.bounds(100, 50);
-        assert!(close((b.0, b.1), (25.0, -25.0)) && close((b.2, b.3), (75.0, 75.0)), "{b:?}");
+        assert!(
+            close((b.0, b.1), (25.0, -25.0)) && close((b.2, b.3), (75.0, 75.0)),
+            "{b:?}"
+        );
         assert!(t.contains(100, 50, 50.0, 70.0));
         assert!(!t.contains(100, 50, 90.0, 25.0));
         assert!(!Transform::default().is_rotated());
-        assert!(!Transform { rotation: 360.0, ..Default::default() }.is_rotated());
+        assert!(!Transform {
+            rotation: 360.0,
+            ..Default::default()
+        }
+        .is_rotated());
         assert!(t.is_rotated());
     }
 
     #[test]
     fn local_coordinates_round_trip() {
-        let t = Transform { x: 10.0, y: 20.0, scale_x: 2.0, scale_y: 1.5, rotation: 33.0, ..Default::default() };
+        let t = Transform {
+            x: 10.0,
+            y: 20.0,
+            scale_x: 2.0,
+            scale_y: 1.5,
+            rotation: 33.0,
+            ..Default::default()
+        };
         for (i, c) in t.corners(40, 30).iter().enumerate() {
             let l = t.to_local(40, 30, c.0, c.1);
             let want = [(0.0, 0.0), (80.0, 0.0), (80.0, 45.0), (0.0, 45.0)][i];
@@ -1123,62 +1369,149 @@ mod rotation_tests {
     fn obs_rotation_about_the_position_point() {
         // OBS: top-left aligned 200x100 at (500,300) rotated 90°: the box
         // swings clockwise about (500,300), so it hangs down-left of it.
-        let pl = PendingLayout { align: 5, bounds: None };
-        let t = Transform { x: 500.0, y: 300.0, rotation: 90.0, ..Default::default() };
+        let pl = PendingLayout {
+            align: 5,
+            bounds: None,
+        };
+        let t = Transform {
+            x: 500.0,
+            y: 300.0,
+            rotation: 90.0,
+            ..Default::default()
+        };
         let r = pl.resolve(&t, 200, 100);
         let b = r.bounds(200, 100);
-        assert!(close((b.0, b.1), (400.0, 300.0)) && close((b.2, b.3), (500.0, 500.0)), "{b:?}");
+        assert!(
+            close((b.0, b.1), (400.0, 300.0)) && close((b.2, b.3), (500.0, 500.0)),
+            "{b:?}"
+        );
         // The pivot (OBS's top-left corner) stays put.
         assert!(close(r.corners(200, 100)[0], (500.0, 300.0)));
     }
 
     #[test]
     fn handles_scale_crop_and_keep_the_opposite_side_put() {
-        let t = Transform { x: 100.0, y: 50.0, ..Default::default() };
-        let near = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < 0.6 && (a.1 - b.1).abs() < 0.6;
+        let t = Transform {
+            x: 100.0,
+            y: 50.0,
+            ..Default::default()
+        };
+        let near =
+            |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < 0.6 && (a.1 - b.1).abs() < 0.6;
         // Bottom-right corner: proportional, top-left stays put.
-        let r = t.drag_handle(400, 200, (1.0, 1.0), (40.0, 5.0), HandleDrag::Scale { free: false });
+        let r = t.drag_handle(
+            400,
+            200,
+            (1.0, 1.0),
+            (40.0, 5.0),
+            HandleDrag::Scale { free: false },
+        );
         assert!((r.scale_x - 1.1).abs() < 1e-4 && (r.scale_y - 1.1).abs() < 1e-4);
         assert!(near((r.x, r.y), (100.0, 50.0)));
         // Shift: free aspect.
-        let r = t.drag_handle(400, 200, (1.0, 1.0), (40.0, 20.0), HandleDrag::Scale { free: true });
+        let r = t.drag_handle(
+            400,
+            200,
+            (1.0, 1.0),
+            (40.0, 20.0),
+            HandleDrag::Scale { free: true },
+        );
         assert!((r.scale_x - 1.1).abs() < 1e-4 && (r.scale_y - 1.1).abs() < 1e-4);
-        let r = t.drag_handle(400, 200, (1.0, 1.0), (40.0, 40.0), HandleDrag::Scale { free: true });
+        let r = t.drag_handle(
+            400,
+            200,
+            (1.0, 1.0),
+            (40.0, 40.0),
+            HandleDrag::Scale { free: true },
+        );
         assert!((r.scale_x - 1.1).abs() < 1e-4 && (r.scale_y - 1.2).abs() < 1e-4);
         // Left edge: keeps the shape too (both scales follow), right edge stays.
-        let r = t.drag_handle(400, 200, (0.0, 0.5), (40.0, 0.0), HandleDrag::Scale { free: false });
+        let r = t.drag_handle(
+            400,
+            200,
+            (0.0, 0.5),
+            (40.0, 0.0),
+            HandleDrag::Scale { free: false },
+        );
         assert!((r.scale_x - 0.9).abs() < 1e-4 && (r.scale_y - 0.9).abs() < 1e-4);
-        assert!(near(r.point(400, 200, 1.0, 0.5), t.point(400, 200, 1.0, 0.5)));
+        assert!(near(
+            r.point(400, 200, 1.0, 0.5),
+            t.point(400, 200, 1.0, 0.5)
+        ));
         // Shift on an edge stretches that axis only.
-        let r = t.drag_handle(400, 200, (0.0, 0.5), (40.0, 0.0), HandleDrag::Scale { free: true });
+        let r = t.drag_handle(
+            400,
+            200,
+            (0.0, 0.5),
+            (40.0, 0.0),
+            HandleDrag::Scale { free: true },
+        );
         assert!((r.scale_x - 0.9).abs() < 1e-4 && r.scale_y == 1.0);
         // An item stretched earlier keeps its distortion's ratio, not a square one.
-        let stretched = Transform { scale_x: 2.0, scale_y: 1.0, ..t };
-        let r = stretched.drag_handle(400, 200, (1.0, 1.0), (80.0, 0.0), HandleDrag::Scale { free: false });
+        let stretched = Transform {
+            scale_x: 2.0,
+            scale_y: 1.0,
+            ..t
+        };
+        let r = stretched.drag_handle(
+            400,
+            200,
+            (1.0, 1.0),
+            (80.0, 0.0),
+            HandleDrag::Scale { free: false },
+        );
         assert!((r.scale_x / r.scale_y - 2.0).abs() < 1e-4);
         // Alt on the left edge: crop 40 px; the picture doesn't move.
         let r = t.drag_handle(400, 200, (0.0, 0.5), (40.0, 0.0), HandleDrag::Crop);
         assert_eq!(r.crop, [40, 0, 0, 0]);
-        assert!(near((r.x, r.y), (140.0, 50.0)), "left edge moved in by the crop");
+        assert!(
+            near((r.x, r.y), (140.0, 50.0)),
+            "left edge moved in by the crop"
+        );
         assert_eq!(r.output_size(400, 200), (360.0, 200.0));
         // Dragging back out restores it, never below zero.
         let back = r.drag_handle(400, 200, (0.0, 0.5), (-100.0, 0.0), HandleDrag::Crop);
         assert_eq!(back.crop, [0, 0, 0, 0]);
         // Rotated box: the anchor corner stays put.
-        let rot = Transform { x: 100.0, y: 50.0, rotation: 30.0, ..Default::default() };
-        let r = rot.drag_handle(400, 200, (1.0, 1.0), (30.0, 30.0), HandleDrag::Scale { free: false });
-        assert!(near(r.point(400, 200, 0.0, 0.0), rot.point(400, 200, 0.0, 0.0)));
+        let rot = Transform {
+            x: 100.0,
+            y: 50.0,
+            rotation: 30.0,
+            ..Default::default()
+        };
+        let r = rot.drag_handle(
+            400,
+            200,
+            (1.0, 1.0),
+            (30.0, 30.0),
+            HandleDrag::Scale { free: false },
+        );
+        assert!(near(
+            r.point(400, 200, 0.0, 0.0),
+            rot.point(400, 200, 0.0, 0.0)
+        ));
         assert!(r.scale_x > 1.0);
         // Crop on a rotated box: the far side stays put too.
         let r = rot.drag_handle(400, 200, (1.0, 0.5), (-50.0, 0.0), HandleDrag::Crop);
         assert!(r.crop[2] > 0);
-        assert!(near(r.point(400, 200, 0.0, 0.5), rot.point(400, 200, 0.0, 0.5)));
+        assert!(near(
+            r.point(400, 200, 0.0, 0.5),
+            rot.point(400, 200, 0.0, 0.5)
+        ));
     }
 
     #[test]
     fn duplicating_an_item_clones_it_instead_of_reopening_the_capture() {
         let mut c = SceneCollection::default();
-        let cam = c.add_item("Cam", SourceConfig::VideoDevice { device: "x".into(), resolution: None, fps: None, audio_device: None });
+        let cam = c.add_item(
+            "Cam",
+            SourceConfig::VideoDevice {
+                device: "x".into(),
+                resolution: None,
+                fps: None,
+                audio_device: None,
+            },
+        );
         let copy = c.duplicate_item(0, cam).unwrap();
         let it = c.scenes[0].items.iter().find(|i| i.id == copy).unwrap();
         assert_eq!(it.source, SourceConfig::Clone { source: cam });
@@ -1194,21 +1527,42 @@ mod rotation_tests {
     fn duplicating_a_scene_keeps_cheap_sources_and_clones_captures() {
         let mut c = SceneCollection::default();
         let n = c.scenes[0].items.len();
-        let color = c.add_item("Bg", SourceConfig::Color { bgra: [1, 2, 3, 255], width: 8, height: 8 });
-        let disp = c.add_item("Screen", SourceConfig::DisplayCapture { monitor_index: 0, capture_cursor: true, max_fps: 0 });
+        let color = c.add_item(
+            "Bg",
+            SourceConfig::Color {
+                bgra: [1, 2, 3, 255],
+                width: 8,
+                height: 8,
+            },
+        );
+        let disp = c.add_item(
+            "Screen",
+            SourceConfig::DisplayCapture {
+                monitor_index: 0,
+                capture_cursor: true,
+                max_fps: 0,
+            },
+        );
         let at = c.duplicate_scene(0).unwrap();
         assert_eq!(at, 1);
         assert_eq!(c.scenes.len(), 2);
         let copy = &c.scenes[1];
         assert_eq!(copy.name, format!("{} copy", c.scenes[0].name));
         assert_eq!(copy.items.len(), n + 2);
-        let mut ids: Vec<u64> = c.scenes.iter().flat_map(|s| s.items.iter().map(|i| i.id)).collect();
+        let mut ids: Vec<u64> = c
+            .scenes
+            .iter()
+            .flat_map(|s| s.items.iter().map(|i| i.id))
+            .collect();
         let total = ids.len();
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), total, "ids must stay unique across scenes");
         assert!(matches!(copy.items[n].source, SourceConfig::Color { .. }));
-        assert_eq!(copy.items[n + 1].source, SourceConfig::Clone { source: disp });
+        assert_eq!(
+            copy.items[n + 1].source,
+            SourceConfig::Clone { source: disp }
+        );
         let _ = color;
     }
 
@@ -1230,15 +1584,26 @@ mod rotation_tests {
 
     #[test]
     fn item_transitions_run_from_gone_to_fully_shown() {
-        let t = Transform { x: 100.0, y: 50.0, ..Transform::default() };
-        let slide = ItemTransition { kind: ItemTransitionKind::SlideLeft, ms: 500 };
+        let t = Transform {
+            x: 100.0,
+            y: 50.0,
+            ..Transform::default()
+        };
+        let slide = ItemTransition {
+            kind: ItemTransitionKind::SlideLeft,
+            ms: 500,
+        };
         let gone = slide.apply(&t, 0.0, (200, 100));
         assert_eq!(gone.opacity, 0.0);
         assert_eq!(gone.x, 300.0);
         assert_eq!(slide.apply(&t, 1.0, (200, 100)), t);
         let mid = slide.apply(&t, 0.5, (200, 100));
         assert!(mid.opacity > 0.4 && mid.opacity < 0.6 && mid.x > 100.0 && mid.x < 300.0);
-        let zoom = ItemTransition { kind: ItemTransitionKind::Zoom, ms: 500 }.apply(&t, 0.0, (200, 100));
+        let zoom = ItemTransition {
+            kind: ItemTransitionKind::Zoom,
+            ms: 500,
+        }
+        .apply(&t, 0.0, (200, 100));
         assert!((zoom.scale_x - 0.6).abs() < 1e-5 && (zoom.x - (100.0 + 200.0 * 0.2)).abs() < 1e-3);
     }
 
@@ -1248,22 +1613,39 @@ mod rotation_tests {
         let orig = c.scenes[0].items[0].clone();
         let r = c.paste_item(0, &orig, true);
         let d = c.paste_item(0, &orig, false);
-        let find = |id| c.scenes[0].items.iter().find(|i| i.id == id).unwrap().clone();
+        let find = |id| {
+            c.scenes[0]
+                .items
+                .iter()
+                .find(|i| i.id == id)
+                .unwrap()
+                .clone()
+        };
         assert!(matches!(find(r).source, SourceConfig::Clone { source } if source == orig.id));
         assert_eq!(find(d).source, orig.source);
         let names: Vec<_> = c.scenes[0].items.iter().map(|i| i.name.clone()).collect();
-        assert_eq!(names.iter().collect::<std::collections::HashSet<_>>().len(), names.len(), "{names:?}");
+        assert_eq!(
+            names.iter().collect::<std::collections::HashSet<_>>().len(),
+            names.len(),
+            "{names:?}"
+        );
     }
 
     #[test]
     fn new_item_settings_default_to_the_old_behaviour_and_round_trip() {
         let mut c = SceneCollection::default();
         let json = serde_json::to_string(&c).unwrap();
-        assert!(!json.contains("scale_filter") && !json.contains("blend") && !json.contains("show_transition"), "{json}");
+        assert!(
+            !json.contains("scale_filter")
+                && !json.contains("blend")
+                && !json.contains("show_transition"),
+            "{json}"
+        );
         c.scenes[0].items[0].transform.blend = BlendMode::Screen;
         c.scenes[0].items[0].transform.scale_filter = ScaleFilter::Lanczos;
         c.scenes[0].items[0].color = Some([1, 2, 3]);
-        let back: SceneCollection = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        let back: SceneCollection =
+            serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
         assert_eq!(back, c);
     }
 }

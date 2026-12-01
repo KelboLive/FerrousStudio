@@ -4,8 +4,8 @@
 
 pub mod filters;
 pub mod goxlr;
-pub mod soundboard;
 mod resample;
+pub mod soundboard;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -84,7 +84,8 @@ impl LevelTap {
             }
             self.sumsq[side].set(self.sumsq[side].get() + sq[side]);
         }
-        self.count.fetch_add((interleaved.len() / 2) as u32, Ordering::Relaxed);
+        self.count
+            .fetch_add((interleaved.len() / 2) as u32, Ordering::Relaxed);
     }
 
     /// Levels since the last call; `None` if no audio arrived in between.
@@ -194,7 +195,8 @@ impl AudioChannel {
         self.tracks.load(Ordering::Relaxed)
     }
     pub fn set_tracks(&self, mask: u32) {
-        self.tracks.store(mask & ((1 << MAX_TRACKS) - 1), Ordering::Relaxed)
+        self.tracks
+            .store(mask & ((1 << MAX_TRACKS) - 1), Ordering::Relaxed)
     }
     pub fn monitor(&self) -> MonitorMode {
         match self.monitor.load(Ordering::Relaxed) {
@@ -344,7 +346,11 @@ impl AudioEngine {
                     let host = cpal::default_host();
                     let mut streams = Vec::new();
                     if settings.desktop_enabled {
-                        match open_desktop(&host, settings.desktop_device.as_deref(), desktop.buffer.clone()) {
+                        match open_desktop(
+                            &host,
+                            settings.desktop_device.as_deref(),
+                            desktop.buffer.clone(),
+                        ) {
                             Ok(s) => {
                                 desktop.active.store(true, Ordering::Relaxed);
                                 streams.push(s)
@@ -396,21 +402,34 @@ impl AudioEngine {
         };
 
         let mix_thread = {
-            let (stop, mixer, subs, mon) = (stop.clone(), mixer.clone(), subscribers.clone(), monitor.clone());
+            let (stop, mixer, subs, mon) = (
+                stop.clone(),
+                mixer.clone(),
+                subscribers.clone(),
+                monitor.clone(),
+            );
             thread::Builder::new()
                 .name("audio-mixer".into())
                 .spawn(move || mix_loop(stop, mixer, subs, mon))
                 .expect("spawn audio mixer thread")
         };
 
-        Self { mixer, subscribers, stop, threads: vec![device_thread, mix_thread] }
+        Self {
+            mixer,
+            subscribers,
+            stop,
+            threads: vec![device_thread, mix_thread],
+        }
     }
 
     /// Mixed 10 ms chunks for one track (0-based). Drop the receiver to unsubscribe.
     pub fn subscribe_track(&self, track: usize) -> Receiver<Chunk> {
         // ~2 s of slack before an output that stalls starts losing audio.
         let (tx, rx) = crossbeam_channel::bounded(200);
-        self.subscribers.lock().push(Subscriber { track: track.min(MAX_TRACKS - 1), tx });
+        self.subscribers.lock().push(Subscriber {
+            track: track.min(MAX_TRACKS - 1),
+            tx,
+        });
         rx
     }
 }
@@ -437,7 +456,10 @@ fn mix_loop(
     unsafe {
         let mut index = 0u32;
         let name: Vec<u16> = "Audio\0".encode_utf16().collect();
-        let _ = windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW(windows::core::PCWSTR(name.as_ptr()), &mut index);
+        let _ = windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW(
+            windows::core::PCWSTR(name.as_ptr()),
+            &mut index,
+        );
     }
     let period = Duration::from_millis(10);
     let mut next = Instant::now() + period;
@@ -457,12 +479,23 @@ fn mix_loop(
         }
 
         // Drop source channels whose source is gone.
-        mixer.channels.lock().retain(|c| c.permanent || Arc::strong_count(c) > 1);
+        mixer
+            .channels
+            .lock()
+            .retain(|c| c.permanent || Arc::strong_count(c) > 1);
         let channels = mixer.channels();
 
         // Only mix tracks someone consumes; track 1 always (master meters).
         let wanted = subs.lock().iter().fold(1u32, |m, sub| m | 1 << sub.track);
-        let mut tracks: Vec<Vec<f32>> = (0..MAX_TRACKS).map(|t| if wanted & (1 << t) != 0 { vec![0f32; n] } else { Vec::new() }).collect();
+        let mut tracks: Vec<Vec<f32>> = (0..MAX_TRACKS)
+            .map(|t| {
+                if wanted & (1 << t) != 0 {
+                    vec![0f32; n]
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect();
         let mut mon = vec![0f32; n];
         let mut any_monitor = false;
         for ch in &channels {
@@ -470,7 +503,11 @@ fn mix_loop(
             let delay = ch.delay_ms() as usize * SAMPLE_RATE as usize / 1000 * CHANNELS;
             ch.delay.lock().process(&mut scratch, delay);
             ch.filters.lock().process(&mut scratch);
-            let gain = if ch.muted() { 0.0 } else { ch.volume() * ch.duck() };
+            let gain = if ch.muted() {
+                0.0
+            } else {
+                ch.volume() * ch.duck()
+            };
             let mut pk = 0f32;
             for s in scratch.iter_mut() {
                 *s *= gain;
@@ -515,10 +552,11 @@ fn mix_loop(
         decay(&mixer.master_peak[0], peaks[0]);
         decay(&mixer.master_peak[1], peaks[1]);
 
-        subs.lock().retain(|sub| match sub.tx.try_send(chunks[sub.track].clone()) {
-            Ok(()) | Err(crossbeam_channel::TrySendError::Full(_)) => true,
-            Err(crossbeam_channel::TrySendError::Disconnected(_)) => false,
-        });
+        subs.lock()
+            .retain(|sub| match sub.tx.try_send(chunks[sub.track].clone()) {
+                Ok(()) | Err(crossbeam_channel::TrySendError::Full(_)) => true,
+                Err(crossbeam_channel::TrySendError::Disconnected(_)) => false,
+            });
         let mut m = monitor.lock();
         if let Some(tx) = m.as_ref() {
             if !any_monitor {
@@ -527,7 +565,9 @@ fn mix_loop(
             for s in mon.iter_mut() {
                 *s = s.clamp(-1.0, 1.0);
             }
-            if let Err(crossbeam_channel::TrySendError::Disconnected(_)) = tx.try_send(Arc::new(mon)) {
+            if let Err(crossbeam_channel::TrySendError::Disconnected(_)) =
+                tx.try_send(Arc::new(mon))
+            {
                 *m = None;
             }
         }
@@ -537,7 +577,11 @@ fn mix_loop(
 /// Meter ballistics: instant attack, ~300 ms release.
 fn decay(meter: &AtomicF32, new_peak: f32) {
     let old = meter.get();
-    meter.set(if new_peak >= old { new_peak } else { old * 0.93 + new_peak * 0.07 });
+    meter.set(if new_peak >= old {
+        new_peak
+    } else {
+        old * 0.93 + new_peak * 0.07
+    });
 }
 
 fn drain(buf: &Buffer, out: &mut [f32], max_queue: usize) {
@@ -557,7 +601,9 @@ fn drain(buf: &Buffer, out: &mut [f32], max_queue: usize) {
 // Devices
 
 pub fn device_label(d: &cpal::Device) -> String {
-    d.description().map(|desc| desc.name().to_string()).unwrap_or_else(|_| d.to_string())
+    d.description()
+        .map(|desc| desc.name().to_string())
+        .unwrap_or_else(|_| d.to_string())
 }
 
 /// Names of output devices (the ones desktop audio can be captured from).
@@ -575,7 +621,11 @@ pub fn list_input_devices() -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn open_desktop(host: &cpal::Host, name: Option<&str>, buf: Buffer) -> anyhow::Result<cpal::Stream> {
+fn open_desktop(
+    host: &cpal::Host,
+    name: Option<&str>,
+    buf: Buffer,
+) -> anyhow::Result<cpal::Stream> {
     let device = match name {
         Some(n) => host.output_devices()?.find(|d| device_label(d) == n),
         None => host.default_output_device(),
@@ -598,7 +648,11 @@ fn open_mic(host: &cpal::Host, name: Option<&str>, buf: Buffer) -> anyhow::Resul
     build_stream(&device, config, buf)
 }
 
-fn open_monitor(host: &cpal::Host, name: Option<&str>, rx: Receiver<Chunk>) -> anyhow::Result<cpal::Stream> {
+fn open_monitor(
+    host: &cpal::Host,
+    name: Option<&str>,
+    rx: Receiver<Chunk>,
+) -> anyhow::Result<cpal::Stream> {
     let device = match name {
         Some(n) => host.output_devices()?.find(|d| device_label(d) == n),
         None => host.default_output_device(),
@@ -606,12 +660,16 @@ fn open_monitor(host: &cpal::Host, name: Option<&str>, rx: Receiver<Chunk>) -> a
     .ok_or_else(|| anyhow::anyhow!("output device not found"))?;
     let config = device.default_output_config()?;
     if config.sample_format() != SampleFormat::F32 {
-        anyhow::bail!("monitor device format {} not supported", config.sample_format());
+        anyhow::bail!(
+            "monitor device format {} not supported",
+            config.sample_format()
+        );
     }
     let channels = config.channels() as usize;
     let mut resampler = LinearResampler::new(SAMPLE_RATE, config.sample_rate());
     // Sized up front so the realtime callback doesn't allocate (~100 ms cap plus one block of headroom).
-    let mut queue: VecDeque<f32> = VecDeque::with_capacity((SAMPLE_RATE as usize / 10) * CHANNELS * 2);
+    let mut queue: VecDeque<f32> =
+        VecDeque::with_capacity((SAMPLE_RATE as usize / 10) * CHANNELS * 2);
     let mut tmp: Vec<f32> = Vec::with_capacity(16 * 1024);
     let stream = device.build_output_stream(
         config.config(),
@@ -677,7 +735,11 @@ where
             stereo.clear();
             for frame in data.chunks_exact(channels.max(1)) {
                 let l = frame[0].to_sample::<f32>();
-                let r = if channels > 1 { frame[1].to_sample::<f32>() } else { l };
+                let r = if channels > 1 {
+                    frame[1].to_sample::<f32>()
+                } else {
+                    l
+                };
                 stereo.push(l);
                 stereo.push(r);
             }
@@ -700,7 +762,9 @@ mod level_tap_tests {
         let t = LevelTap::default();
         assert!(t.take().is_none());
         // Left: constant 0.5; right: alternating ±1.0 then quiet.
-        let a: Vec<f32> = (0..480).flat_map(|i| [0.5, if i % 2 == 0 { 1.0 } else { -1.0 }]).collect();
+        let a: Vec<f32> = (0..480)
+            .flat_map(|i| [0.5, if i % 2 == 0 { 1.0 } else { -1.0 }])
+            .collect();
         let b: Vec<f32> = (0..480).flat_map(|_| [0.5, 0.0]).collect();
         t.feed(&a);
         t.feed(&b);

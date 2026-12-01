@@ -34,7 +34,12 @@ pub fn find_browser() -> Option<PathBuf> {
             r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
         ]
     } else {
-        &["/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/microsoft-edge"]
+        &[
+            "/usr/bin/google-chrome",
+            "/usr/bin/chromium",
+            "/usr/bin/chromium-browser",
+            "/usr/bin/microsoft-edge",
+        ]
     };
     candidates.iter().map(PathBuf::from).find(|p| p.is_file())
 }
@@ -58,13 +63,23 @@ impl Cdp {
     }
 
     /// Sends a command and waits for its result (events received meanwhile are dropped).
-    fn call(&mut self, session: Option<&str>, method: &str, params: Value) -> anyhow::Result<Value> {
+    fn call(
+        &mut self,
+        session: Option<&str>,
+        method: &str,
+        params: Value,
+    ) -> anyhow::Result<Value> {
         let id = self.send(session, method, params)?;
         let deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < deadline {
             let msg = match self.ws.read() {
                 Ok(m) => m,
-                Err(tungstenite::Error::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => continue,
+                Err(tungstenite::Error::Io(e))
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    continue
+                }
                 Err(e) => return Err(e.into()),
             };
             let Message::Text(t) = msg else { continue };
@@ -104,8 +119,13 @@ struct SharedBrowser {
 
 impl SharedBrowser {
     fn start() -> anyhow::Result<Self> {
-        let exe = find_browser().ok_or_else(|| anyhow::anyhow!("Microsoft Edge or Google Chrome not found"))?;
-        let profile = std::env::temp_dir().join(format!("ferrous-browser-{}-{}", std::process::id(), rand_suffix()));
+        let exe = find_browser()
+            .ok_or_else(|| anyhow::anyhow!("Microsoft Edge or Google Chrome not found"))?;
+        let profile = std::env::temp_dir().join(format!(
+            "ferrous-browser-{}-{}",
+            std::process::id(),
+            rand_suffix()
+        ));
         let mut cmd = Command::new(&exe);
         cmd.args([
             "--headless=new",
@@ -134,7 +154,9 @@ impl SharedBrowser {
             cmd.creation_flags(0x0800_0000);
         }
         sweep_orphans();
-        let mut child = cmd.spawn().map_err(|e| anyhow::anyhow!("couldn't start {}: {e}", exe.display()))?;
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| anyhow::anyhow!("couldn't start {}: {e}", exe.display()))?;
         // Every helper process the browser starts belongs to this program: if Ferrous closes or crashes,
         // Windows ends them too (see `bind_to_program`).
         bind_to_program(&child);
@@ -155,11 +177,15 @@ impl SharedBrowser {
             if let Ok(u) = rx.try_recv() {
                 break u;
             }
-            if let Some(u) = std::fs::read_to_string(profile.join("DevToolsActivePort")).ok().and_then(|t| {
-                let mut l = t.lines();
-                let (port, path) = (l.next()?.trim(), l.next()?.trim());
-                (!port.is_empty() && path.starts_with('/')).then(|| format!("ws://127.0.0.1:{port}{path}"))
-            }) {
+            if let Some(u) = std::fs::read_to_string(profile.join("DevToolsActivePort"))
+                .ok()
+                .and_then(|t| {
+                    let mut l = t.lines();
+                    let (port, path) = (l.next()?.trim(), l.next()?.trim());
+                    (!port.is_empty() && path.starts_with('/'))
+                        .then(|| format!("ws://127.0.0.1:{port}{path}"))
+                })
+            {
                 break u;
             }
             // The process we launched can hand over to a child and exit cleanly (code 0) while the browser
@@ -171,17 +197,34 @@ impl SharedBrowser {
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = std::fs::remove_dir_all(&profile);
-                anyhow::bail!("browser didn't start{}", failed.map(|s| format!(" (it exited: {s})")).unwrap_or_default());
+                anyhow::bail!(
+                    "browser didn't start{}",
+                    failed
+                        .map(|s| format!(" (it exited: {s})"))
+                        .unwrap_or_default()
+                );
             }
             std::thread::sleep(Duration::from_millis(50));
         };
         let pid = child.id();
-        Ok(Self { child: Mutex::new(child), pid, ws_url, profile })
+        Ok(Self {
+            child: Mutex::new(child),
+            pid,
+            ws_url,
+            profile,
+        })
     }
 
     /// Whether the browser still answers (its launcher process may have exited while it carries on).
     fn running(&self) -> bool {
-        let Some(addr) = self.ws_url.strip_prefix("ws://").and_then(|r| r.split('/').next()).and_then(|a| a.parse::<std::net::SocketAddr>().ok()) else { return false };
+        let Some(addr) = self
+            .ws_url
+            .strip_prefix("ws://")
+            .and_then(|r| r.split('/').next())
+            .and_then(|a| a.parse::<std::net::SocketAddr>().ok())
+        else {
+            return false;
+        };
         std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_ok()
     }
 
@@ -197,7 +240,11 @@ impl SharedBrowser {
         if let Some(b) = cur.upgrade().filter(|b| b.running()) {
             return Ok(b);
         }
-        if let Some((at, why)) = FAILED.lock().as_ref().filter(|(at, _)| at.elapsed() < RETRY_AFTER) {
+        if let Some((at, why)) = FAILED
+            .lock()
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() < RETRY_AFTER)
+        {
             let _ = at;
             anyhow::bail!("{why} (will try again shortly)");
         }
@@ -246,15 +293,23 @@ impl BrowserSource {
         let stop = Arc::new(AtomicBool::new(false));
         let (l2, a2, s2) = (latest.clone(), alive.clone(), stop.clone());
         let (url, css) = (url.to_string(), css.to_string());
-        let thread = std::thread::Builder::new().name("browser-source".into()).spawn(move || {
-            if let Err(e) = run(&ws_url, &url, width, height, fps, &css, &l2, &s2) {
-                log::warn!("browser source: {e}");
-                #[cfg(test)]
-                eprintln!("browser source error: {e}");
-            }
-            a2.store(false, Ordering::Relaxed);
-        })?;
-        Ok(Self { latest, alive, stop, browser, thread: Some(thread) })
+        let thread = std::thread::Builder::new()
+            .name("browser-source".into())
+            .spawn(move || {
+                if let Err(e) = run(&ws_url, &url, width, height, fps, &css, &l2, &s2) {
+                    log::warn!("browser source: {e}");
+                    #[cfg(test)]
+                    eprintln!("browser source error: {e}");
+                }
+                a2.store(false, Ordering::Relaxed);
+            })?;
+        Ok(Self {
+            latest,
+            alive,
+            stop,
+            browser,
+            thread: Some(thread),
+        })
     }
 }
 
@@ -270,7 +325,12 @@ fn kill_tree(pid: u32) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).creation_flags(0x0800_0000).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .creation_flags(0x0800_0000)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
     #[cfg(not(windows))]
     let _ = pid;
@@ -285,14 +345,23 @@ fn bind_to_program(child: &Child) {
     use std::sync::OnceLock;
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
     static JOB: OnceLock<isize> = OnceLock::new();
     let job = *JOB.get_or_init(|| unsafe {
-        let Ok(job) = CreateJobObjectW(None, windows::core::PCWSTR::null()) else { return 0 };
+        let Ok(job) = CreateJobObjectW(None, windows::core::PCWSTR::null()) else {
+            return 0;
+        };
         let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        let set = SetInformationJobObject(job, JobObjectExtendedLimitInformation, &info as *const _ as *const std::ffi::c_void, std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32);
+        let set = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const std::ffi::c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
         if set.is_err() {
             return 0;
         }
@@ -302,7 +371,12 @@ fn bind_to_program(child: &Child) {
         log::warn!("browser source: couldn't create the job that cleans up its processes");
         return;
     }
-    let ok = unsafe { AssignProcessToJobObject(HANDLE(job as *mut std::ffi::c_void), HANDLE(child.as_raw_handle())) };
+    let ok = unsafe {
+        AssignProcessToJobObject(
+            HANDLE(job as *mut std::ffi::c_void),
+            HANDLE(child.as_raw_handle()),
+        )
+    };
     if let Err(e) = ok {
         log::warn!("browser source: couldn't add the browser to the cleanup job: {e}");
     }
@@ -320,12 +394,29 @@ fn sweep_orphans() {
     ONCE.call_once(|| {
         use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
         let mut sys = System::new();
-        sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always));
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
+        );
         let me = std::process::id();
-        let owner_of = |name: &str| -> Option<u32> { name.split("ferrous-browser-").nth(1)?.split('-').next()?.parse().ok() };
+        let owner_of = |name: &str| -> Option<u32> {
+            name.split("ferrous-browser-")
+                .nth(1)?
+                .split('-')
+                .next()?
+                .parse()
+                .ok()
+        };
         let mut ended = 0;
         for p in sys.processes().values() {
-            let Some(owner) = p.cmd().iter().find_map(|a| a.to_str().filter(|s| s.starts_with("--user-data-dir=")).and_then(owner_of)) else { continue };
+            let Some(owner) = p.cmd().iter().find_map(|a| {
+                a.to_str()
+                    .filter(|s| s.starts_with("--user-data-dir="))
+                    .and_then(owner_of)
+            }) else {
+                continue;
+            };
             if owner != me && sys.process(sysinfo::Pid::from_u32(owner)).is_none() {
                 p.kill();
                 ended += 1;
@@ -334,7 +425,11 @@ fn sweep_orphans() {
         if let Ok(dir) = std::fs::read_dir(std::env::temp_dir()) {
             for e in dir.flatten() {
                 let name = e.file_name().to_string_lossy().to_string();
-                if let Some(owner) = name.starts_with("ferrous-browser-").then(|| owner_of(&name)).flatten() {
+                if let Some(owner) = name
+                    .starts_with("ferrous-browser-")
+                    .then(|| owner_of(&name))
+                    .flatten()
+                {
                     if owner != me && sys.process(sysinfo::Pid::from_u32(owner)).is_none() {
                         let _ = std::fs::remove_dir_all(e.path());
                     }
@@ -342,7 +437,9 @@ fn sweep_orphans() {
             }
         }
         if ended > 0 {
-            log::info!("browser source: ended {ended} browser process(es) left over from an earlier run");
+            log::info!(
+                "browser source: ended {ended} browser process(es) left over from an earlier run"
+            );
         }
     });
 }
@@ -352,7 +449,11 @@ fn sweep_orphans() {
 fn kill_profile(profile: &std::path::Path) {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
     let mut sys = System::new();
-    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always));
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
+    );
     let want = format!("--user-data-dir={}", profile.display());
     for p in sys.processes().values() {
         if p.cmd().iter().any(|a| a.to_str() == Some(want.as_str())) {
@@ -362,7 +463,10 @@ fn kill_profile(profile: &std::path::Path) {
 }
 
 fn rand_suffix() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -382,31 +486,68 @@ fn run(
     }
     let mut cdp = Cdp { ws, next_id: 0 };
     // A window of its own, sized for this source: a background tab of a shared window would stop painting.
-    let target = cdp.call(None, "Target.createTarget", json!({ "url": "about:blank", "width": width, "height": height, "newWindow": true }))?;
+    let target = cdp.call(
+        None,
+        "Target.createTarget",
+        json!({ "url": "about:blank", "width": width, "height": height, "newWindow": true }),
+    )?;
     let target_id = target["targetId"].as_str().unwrap_or_default().to_string();
-    let attached = cdp.call(None, "Target.attachToTarget", json!({ "targetId": target_id, "flatten": true }))?;
-    let session = attached["sessionId"].as_str().unwrap_or_default().to_string();
+    let attached = cdp.call(
+        None,
+        "Target.attachToTarget",
+        json!({ "targetId": target_id, "flatten": true }),
+    )?;
+    let session = attached["sessionId"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
     let s = Some(session.as_str());
     cdp.call(s, "Page.enable", json!({}))?;
     // With several windows open only the newest counts as visible and focused; the others stop painting.
     // These make every source's page behave as the one in front.
-    cdp.call(s, "Emulation.setFocusEmulationEnabled", json!({ "enabled": true }))?;
-    cdp.call(s, "Emulation.setDeviceMetricsOverride", json!({ "width": width, "height": height, "deviceScaleFactor": 1, "mobile": false }))?;
+    cdp.call(
+        s,
+        "Emulation.setFocusEmulationEnabled",
+        json!({ "enabled": true }),
+    )?;
+    cdp.call(
+        s,
+        "Emulation.setDeviceMetricsOverride",
+        json!({ "width": width, "height": height, "deviceScaleFactor": 1, "mobile": false }),
+    )?;
     // Transparent page background, like OBS's browser source.
-    cdp.call(s, "Emulation.setDefaultBackgroundColorOverride", json!({ "color": { "r": 0, "g": 0, "b": 0, "a": 0 } }))?;
+    cdp.call(
+        s,
+        "Emulation.setDefaultBackgroundColorOverride",
+        json!({ "color": { "r": 0, "g": 0, "b": 0, "a": 0 } }),
+    )?;
     if !css.trim().is_empty() {
         let js = format!(
             "(()=>{{const add=()=>{{const s=document.createElement('style');s.textContent={};(document.head||document.documentElement).appendChild(s)}};if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',add);else add();}})()",
             serde_json::to_string(css)?
         );
-        cdp.call(s, "Page.addScriptToEvaluateOnNewDocument", json!({ "source": js }))?;
+        cdp.call(
+            s,
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({ "source": js }),
+        )?;
     }
     // Chromium sends a frame per paint; skip frames to honour the fps cap.
-    let every_nth = if fps == 0 || fps >= 60 { 1 } else { (60 / fps).max(1) };
+    let every_nth = if fps == 0 || fps >= 60 {
+        1
+    } else {
+        (60 / fps).max(1)
+    };
     // Lossless WebP: the same pixels and transparency as PNG (checked pixel for pixel), about 5x smaller and
     // cheaper to decode. If frames in it ever can't be read, this source goes back to PNG.
-    let mut format = if std::env::var_os("FERROUS_BROWSER_PNG").is_some() { "png" } else { "webp" };
-    let screencast = |cdp: &mut Cdp, format: &str| cdp.call(s, "Page.startScreencast", json!({ "format": format, "quality": 100, "maxWidth": width, "maxHeight": height, "everyNthFrame": every_nth }));
+    let mut format = if std::env::var_os("FERROUS_BROWSER_PNG").is_some() {
+        "png"
+    } else {
+        "webp"
+    };
+    let screencast = |cdp: &mut Cdp, format: &str| {
+        cdp.call(s, "Page.startScreencast", json!({ "format": format, "quality": 100, "maxWidth": width, "maxHeight": height, "everyNthFrame": every_nth }))
+    };
     screencast(&mut cdp, format)?;
     let mut bad_frames = 0;
     // Navigate last: the screencast must already be running on the page.
@@ -421,18 +562,33 @@ fn run(
     while !stop.load(Ordering::Relaxed) {
         let msg = match cdp.ws.read() {
             Ok(m) => Some(m),
-            Err(tungstenite::Error::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => None,
+            Err(tungstenite::Error::Io(e))
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                None
+            }
             Err(e) => return Err(e.into()),
         };
         if snapshot.is_none() && last_frame.elapsed() >= QUIET {
             last_frame = Instant::now();
-            snapshot = Some(cdp.send(s, "Page.captureScreenshot", json!({ "format": "png", "fromSurface": true }))?);
+            snapshot = Some(cdp.send(
+                s,
+                "Page.captureScreenshot",
+                json!({ "format": "png", "fromSurface": true }),
+            )?);
         }
-        let Some(Message::Text(t)) = msg else { continue };
+        let Some(Message::Text(t)) = msg else {
+            continue;
+        };
         let v: Value = serde_json::from_str(&t)?;
         if snapshot.is_some() && v["id"].as_u64() == snapshot {
             snapshot = None;
-            if let Some(f) = v["result"]["data"].as_str().and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok()).and_then(|b| decode_frame(&b)) {
+            if let Some(f) = v["result"]["data"]
+                .as_str()
+                .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
+                .and_then(|b| decode_frame(&b))
+            {
                 *latest.lock() = Some(f);
             }
         }
@@ -535,7 +691,9 @@ mod tests {
             eprintln!("no browser; skipping");
             return;
         }
-        let page = |c: &str| format!("data:text/html,<html><body style='margin:0'><div style='width:50px;height:50px;background:{c}'></div></body></html>");
+        let page = |c: &str| {
+            format!("data:text/html,<html><body style='margin:0'><div style='width:50px;height:50px;background:{c}'></div></body></html>")
+        };
         let mut a = BrowserSource::start(&page("%23ff0000"), 200, 100, 30, "").expect("first");
         let mut b = BrowserSource::start(&page("%2300ff00"), 300, 150, 30, "").expect("second");
         assert_eq!(a.browser.pid, b.browser.pid, "one browser for both");
@@ -545,12 +703,21 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
             got = (a.latest_frame(), b.latest_frame());
             // Wait for painted frames (the first one can be the blank page before it loads).
-            if got.0.as_ref().is_some_and(|f| f.data[3] == 255) && got.1.as_ref().is_some_and(|f| f.data[3] == 255) {
+            if got.0.as_ref().is_some_and(|f| f.data[3] == 255)
+                && got.1.as_ref().is_some_and(|f| f.data[3] == 255)
+            {
                 break;
             }
         }
-        eprintln!("frames: first {} second {}", got.0.is_some(), got.1.is_some());
-        let (fa, fb) = (got.0.expect("frame from the first"), got.1.expect("frame from the second"));
+        eprintln!(
+            "frames: first {} second {}",
+            got.0.is_some(),
+            got.1.is_some()
+        );
+        let (fa, fb) = (
+            got.0.expect("frame from the first"),
+            got.1.expect("frame from the second"),
+        );
         assert_eq!((fa.width, fa.height), (200, 100));
         assert_eq!((fb.width, fb.height), (300, 150));
         assert_eq!(&fa.data[..4], &[0, 0, 255, 255], "red page");
@@ -562,7 +729,10 @@ mod tests {
         drop(b);
         std::thread::sleep(Duration::from_millis(500));
         #[cfg(unix)]
-        assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists(), "the browser ends with its last source");
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "the browser ends with its last source"
+        );
         let _ = pid;
     }
 
@@ -570,8 +740,13 @@ mod tests {
     #[ignore]
     fn stress_many_sources() {
         let page = "data:text/html,<html><body style='margin:0'><div style='width:50px;height:50px;background:red;animation:a 1s infinite alternate'></div><style>@keyframes a{to{transform:translateX(300px)}}</style></body></html>";
-        let n: usize = std::env::var("N").ok().and_then(|v| v.parse().ok()).unwrap_or(18);
-        let srcs: Vec<_> = (0..n).map(|_| BrowserSource::start(page, 1920, 1080, 60, "").expect("start")).collect();
+        let n: usize = std::env::var("N")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(18);
+        let srcs: Vec<_> = (0..n)
+            .map(|_| BrowserSource::start(page, 1920, 1080, 60, "").expect("start"))
+            .collect();
         std::thread::sleep(Duration::from_secs(15));
         let alive = srcs.iter().filter(|s| s.is_alive()).count();
         eprintln!("alive {alive}/{n}");
@@ -587,26 +762,59 @@ mod tests {
         for f in ["png", "webp"] {
             let (ws, _) = tungstenite::connect(b.ws_url.as_str()).unwrap();
             if let MaybeTlsStream::Plain(s) = ws.get_ref() {
-                s.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+                s.set_read_timeout(Some(Duration::from_millis(200)))
+                    .unwrap();
             }
             let mut cdp = Cdp { ws, next_id: 0 };
-            let t = cdp.call(None, "Target.createTarget", json!({ "url": "about:blank", "width": 400, "height": 300, "newWindow": true })).unwrap();
-            let a = cdp.call(None, "Target.attachToTarget", json!({ "targetId": t["targetId"], "flatten": true })).unwrap();
+            let t = cdp
+                .call(
+                    None,
+                    "Target.createTarget",
+                    json!({ "url": "about:blank", "width": 400, "height": 300, "newWindow": true }),
+                )
+                .unwrap();
+            let a = cdp
+                .call(
+                    None,
+                    "Target.attachToTarget",
+                    json!({ "targetId": t["targetId"], "flatten": true }),
+                )
+                .unwrap();
             let sid = a["sessionId"].as_str().unwrap().to_string();
             let s = Some(sid.as_str());
             cdp.call(s, "Page.enable", json!({})).unwrap();
-            cdp.call(s, "Emulation.setDeviceMetricsOverride", json!({ "width": 400, "height": 300, "deviceScaleFactor": 1, "mobile": false })).unwrap();
-            cdp.call(s, "Emulation.setDefaultBackgroundColorOverride", json!({ "color": { "r": 0, "g": 0, "b": 0, "a": 0 } })).unwrap();
+            cdp.call(
+                s,
+                "Emulation.setDeviceMetricsOverride",
+                json!({ "width": 400, "height": 300, "deviceScaleFactor": 1, "mobile": false }),
+            )
+            .unwrap();
+            cdp.call(
+                s,
+                "Emulation.setDefaultBackgroundColorOverride",
+                json!({ "color": { "r": 0, "g": 0, "b": 0, "a": 0 } }),
+            )
+            .unwrap();
             cdp.call(s, "Page.startScreencast", json!({ "format": f, "quality": 100, "maxWidth": 400, "maxHeight": 300, "everyNthFrame": 1 })).unwrap();
-            cdp.send(s, "Page.navigate", json!({ "url": page })).unwrap();
+            cdp.send(s, "Page.navigate", json!({ "url": page }))
+                .unwrap();
             let end = Instant::now() + Duration::from_secs(3);
             let mut last = Vec::new();
             while Instant::now() < end {
-                let Ok(Message::Text(t)) = cdp.ws.read() else { continue };
+                let Ok(Message::Text(t)) = cdp.ws.read() else {
+                    continue;
+                };
                 let v: Value = serde_json::from_str(&t).unwrap();
                 if v["method"] == "Page.screencastFrame" {
-                    last = base64::engine::general_purpose::STANDARD.decode(v["params"]["data"].as_str().unwrap()).unwrap();
-                    cdp.send(s, "Page.screencastFrameAck", json!({ "sessionId": v["params"]["sessionId"] })).unwrap();
+                    last = base64::engine::general_purpose::STANDARD
+                        .decode(v["params"]["data"].as_str().unwrap())
+                        .unwrap();
+                    cdp.send(
+                        s,
+                        "Page.screencastFrameAck",
+                        json!({ "sessionId": v["params"]["sessionId"] }),
+                    )
+                    .unwrap();
                 }
             }
             eprintln!("{f}: last frame {} bytes", last.len());

@@ -38,14 +38,20 @@ pub struct Announcement {
 
 /// This PC's computer name (as Windows shows it), or empty if unknown.
 pub fn computer_name() -> String {
-    std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_default().trim().to_string()
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_default()
+        .trim()
+        .to_string()
 }
 
 /// Whether `typed` names this sender: its Link name or its computer name, ignoring case and
 /// surrounding spaces (a name saved as "Gaming PC " used to need the trailing space typed too).
 pub fn names_match(a: &Announcement, typed: &str) -> bool {
     let t = typed.trim();
-    !t.is_empty() && (a.name.trim().eq_ignore_ascii_case(t) || (!a.computer.is_empty() && a.computer.eq_ignore_ascii_case(t)))
+    !t.is_empty()
+        && (a.name.trim().eq_ignore_ascii_case(t)
+            || (!a.computer.is_empty() && a.computer.eq_ignore_ascii_case(t)))
 }
 
 impl Announcement {
@@ -60,14 +66,17 @@ impl Announcement {
 /// Wi-Fi) are picked up.
 fn interfaces() -> Ifaces {
     static CACHE: OnceLock<Mutex<(Instant, Ifaces)>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new((Instant::now() - Duration::from_secs(60), Vec::new())));
+    let cache =
+        CACHE.get_or_init(|| Mutex::new((Instant::now() - Duration::from_secs(60), Vec::new())));
     let mut c = cache.lock();
     if c.0.elapsed() >= Duration::from_secs(10) {
         c.1 = if_addrs::get_if_addrs()
             .unwrap_or_default()
             .into_iter()
             .filter_map(|i| match i.addr {
-                if_addrs::IfAddr::V4(v4) if !v4.ip.is_loopback() && !v4.ip.is_link_local() => Some((v4.ip, v4.broadcast)),
+                if_addrs::IfAddr::V4(v4) if !v4.ip.is_loopback() && !v4.ip.is_link_local() => {
+                    Some((v4.ip, v4.broadcast))
+                }
                 _ => None,
             })
             .collect();
@@ -88,9 +97,21 @@ pub fn local_addresses() -> Vec<(String, Ipv4Addr, bool)> {
             if_addrs::IfAddr::V4(v4) if !v4.ip.is_loopback() && !v4.ip.is_link_local() => {
                 let n = i.name.to_ascii_lowercase();
                 let virt = i.is_p2p
-                    || ["vmware", "virtualbox", "vethernet", "hyper-v", "vboxnet", "virbr", "docker", "vmnet", "tailscale", "zerotier", "wsl"]
-                        .iter()
-                        .any(|k| n.contains(k));
+                    || [
+                        "vmware",
+                        "virtualbox",
+                        "vethernet",
+                        "hyper-v",
+                        "vboxnet",
+                        "virbr",
+                        "docker",
+                        "vmnet",
+                        "tailscale",
+                        "zerotier",
+                        "wsl",
+                    ]
+                    .iter()
+                    .any(|k| n.contains(k));
                 Some((i.name, v4.ip, virt))
             }
             _ => None,
@@ -113,12 +134,15 @@ pub fn announce(a: &Announcement) {
         let _ = s.set_multicast_loop_v4(true);
         let _ = s.set_multicast_ttl_v4(1);
         let _ = s.set_broadcast(true);
-        s.bind(&SockAddr::from(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))).ok()?;
+        s.bind(&SockAddr::from(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)))
+            .ok()?;
         Some(s)
     }) else {
         return;
     };
-    let Ok(json) = serde_json::to_vec(a) else { return };
+    let Ok(json) = serde_json::to_vec(a) else {
+        return;
+    };
     let send = |to: Ipv4Addr| {
         let _ = sock.send_to(&json, &SockAddr::from(SocketAddrV4::new(to, PORT)));
     };
@@ -150,7 +174,10 @@ fn last_known() -> &'static Mutex<HashMap<String, String>> {
 
 /// Where a sender with this name was last heard from, if ever.
 pub fn last_known_address(name: &str) -> Option<String> {
-    last_known().lock().get(&name.trim().to_ascii_lowercase()).cloned()
+    last_known()
+        .lock()
+        .get(&name.trim().to_ascii_lowercase())
+        .cloned()
 }
 
 fn seen() -> &'static Mutex<Seen> {
@@ -161,7 +188,9 @@ fn seen() -> &'static Mutex<Seen> {
             .name("link-discovery".into())
             .spawn(|| {
                 let Ok(sock) = UdpSocket::bind(("0.0.0.0", PORT)) else {
-                    log::warn!("Ferrous Link discovery: port {PORT} busy; connect by address instead");
+                    log::warn!(
+                        "Ferrous Link discovery: port {PORT} busy; connect by address instead"
+                    );
                     return;
                 };
                 // Join the group on every adapter, not only the default one;
@@ -177,12 +206,15 @@ fn seen() -> &'static Mutex<Seen> {
                             let _ = sock.join_multicast_v4(&GROUP, &Ipv4Addr::UNSPECIFIED);
                         }
                         for (ip, _) in interfaces() {
-                            if !joined.contains(&ip) && sock.join_multicast_v4(&GROUP, &ip).is_ok() {
+                            if !joined.contains(&ip) && sock.join_multicast_v4(&GROUP, &ip).is_ok()
+                            {
                                 joined.push(ip);
                             }
                         }
                     }
-                    let Ok((n, from)) = sock.recv_from(&mut buf) else { continue };
+                    let Ok((n, from)) = sock.recv_from(&mut buf) else {
+                        continue;
+                    };
                     if let Ok(mut a) = serde_json::from_slice::<Announcement>(&buf[..n]) {
                         a.host = match from {
                             SocketAddr::V4(v4) => v4.ip().to_string(),
@@ -190,7 +222,11 @@ fn seen() -> &'static Mutex<Seen> {
                         };
                         // Prefer a real LAN address over loopback for the same sender.
                         let mut s = seen().lock();
-                        let keep_existing = s.get(&a.id).is_some_and(|(old, t)| a.host == "127.0.0.1" && old.host != "127.0.0.1" && t.elapsed() < Duration::from_secs(3));
+                        let keep_existing = s.get(&a.id).is_some_and(|(old, t)| {
+                            a.host == "127.0.0.1"
+                                && old.host != "127.0.0.1"
+                                && t.elapsed() < Duration::from_secs(3)
+                        });
                         if !keep_existing {
                             {
                                 // Remembered under both names, matched without regard to case or spaces.

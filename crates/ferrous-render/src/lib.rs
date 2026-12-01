@@ -6,17 +6,17 @@
 //! fast path and must produce the same output.
 
 pub mod filters;
-pub mod matte;
 mod gpu;
 mod gpufx;
+pub mod matte;
 pub mod transitions;
 
 use ferrous_core::{Transform, VideoFrame};
 use rayon::prelude::*;
 
 pub use ferrous_core::frame::FramePool;
-pub use gpu::{share_window_device, GpuCompositor};
 pub use ferrous_nvenc;
+pub use gpu::{share_window_device, GpuCompositor};
 pub use wgpu;
 
 pub struct Composed {
@@ -54,21 +54,49 @@ pub struct Renderer {
     in_flight: Option<Inputs>,
 }
 
-type Inputs = Vec<(std::sync::Arc<Vec<u8>>, u32, u32, Transform, Vec<filters::GpuFilter>)>;
+type Inputs = Vec<(
+    std::sync::Arc<Vec<u8>>,
+    u32,
+    u32,
+    Transform,
+    Vec<filters::GpuFilter>,
+)>;
 
 fn inputs_of(layers: &[Layer<'_>]) -> Inputs {
-    layers.iter().map(|l| (l.frame.identity().clone(), l.frame.width, l.frame.height, l.transform, l.filters.to_vec())).collect()
+    layers
+        .iter()
+        .map(|l| {
+            (
+                l.frame.identity().clone(),
+                l.frame.width,
+                l.frame.height,
+                l.transform,
+                l.filters.to_vec(),
+            )
+        })
+        .collect()
 }
 
 /// Each filtered layer's frame with its filters run on the CPU (`None` for an unfiltered layer), for
 /// compositors that can't run them as GPU passes.
 fn bake_filters(layers: &[Layer<'_>]) -> Vec<Option<VideoFrame>> {
-    layers.iter().map(|l| (!l.filters.is_empty()).then(|| filters::apply_plan_cpu(l.frame, l.filters))).collect()
+    layers
+        .iter()
+        .map(|l| (!l.filters.is_empty()).then(|| filters::apply_plan_cpu(l.frame, l.filters)))
+        .collect()
 }
 
 /// `layers` drawing the baked frames in place of the originals, with no filters left to run.
 fn baked_layers<'a>(layers: &[Layer<'a>], baked: &'a [Option<VideoFrame>]) -> Vec<Layer<'a>> {
-    layers.iter().zip(baked).map(|(l, b)| Layer { frame: b.as_ref().unwrap_or(l.frame), transform: l.transform, filters: &[] }).collect()
+    layers
+        .iter()
+        .zip(baked)
+        .map(|(l, b)| Layer {
+            frame: b.as_ref().unwrap_or(l.frame),
+            transform: l.transform,
+            filters: &[],
+        })
+        .collect()
 }
 
 pub enum Backend {
@@ -80,7 +108,20 @@ impl Renderer {
     /// `prefer_gpu = false` forces the CPU path.
     pub fn new(width: u32, height: u32, prefer_gpu: bool) -> (Self, Option<String>) {
         let (backend, err) = Self::backend(width, height, prefer_gpu);
-        (Self { backend, memo: Memo::default(), pool: FramePool::default(), pipelined: false, nv12: false, bgra: true, nv12_jfif: false, preview: None, in_flight: None }, err)
+        (
+            Self {
+                backend,
+                memo: Memo::default(),
+                pool: FramePool::default(),
+                pipelined: false,
+                nv12: false,
+                bgra: true,
+                nv12_jfif: false,
+                preview: None,
+                in_flight: None,
+            },
+            err,
+        )
     }
 
     fn backend(width: u32, height: u32, prefer_gpu: bool) -> (Backend, Option<String>) {
@@ -88,10 +129,16 @@ impl Renderer {
             return match GpuCompositor::new(width, height) {
                 Ok(g) if g.is_software() && std::env::var_os("FERROUS_FORCE_GPU").is_none() => (
                     Backend::Cpu(Compositor::new(width, height)),
-                    Some(format!("only a software GPU ({}) is available", g.adapter_name())),
+                    Some(format!(
+                        "only a software GPU ({}) is available",
+                        g.adapter_name()
+                    )),
                 ),
                 Ok(g) => (Backend::Gpu(Box::new(g)), None),
-                Err(e) => (Backend::Cpu(Compositor::new(width, height)), Some(e.to_string())),
+                Err(e) => (
+                    Backend::Cpu(Compositor::new(width, height)),
+                    Some(e.to_string()),
+                ),
             };
         }
         (Backend::Cpu(Compositor::new(width, height)), None)
@@ -117,7 +164,11 @@ impl Renderer {
 
     /// Starts an in-process hardware encoder fed straight from the canvas texture (see
     /// [`GpuCompositor::add_encoder`]).
-    pub fn add_gpu_encoder(&mut self, config: ferrous_nvenc::Config, sink: ferrous_nvenc::Sink) -> anyhow::Result<std::sync::Arc<ferrous_nvenc::Stats>> {
+    pub fn add_gpu_encoder(
+        &mut self,
+        config: ferrous_nvenc::Config,
+        sink: ferrous_nvenc::Sink,
+    ) -> anyhow::Result<std::sync::Arc<ferrous_nvenc::Stats>> {
         let r = match &mut self.backend {
             Backend::Gpu(g) => g.add_encoder(config, sink),
             Backend::Cpu(_) => anyhow::bail!("the CPU compositor can't feed a GPU encoder"),
@@ -234,16 +285,37 @@ impl Renderer {
         // A preview drawn on the window's device holds whatever was drawn last, which needn't be the
         // memoised frame (or its size): draw it fresh then.
         let window_preview = self.preview.is_some() && self.on_window_device();
-        let (need_bgra, need_nv12) = (self.bgra || !gpu || self.preview.is_some(), self.nv12 && gpu);
-        if let Some(frame) = self.memo.get(false, layers).filter(|_| !window_preview).filter(|f| (!need_bgra || !f.data.is_empty()) && (!need_nv12 || (f.nv12.is_some() && f.nv12_jfif == self.nv12_jfif))) {
-            return Composed { frame, cpu_ms: vec![0.0; layers.len()], gpu_ms: Vec::new(), gpu_total_ms: None };
+        let (need_bgra, need_nv12) = (
+            self.bgra || !gpu || self.preview.is_some(),
+            self.nv12 && gpu,
+        );
+        if let Some(frame) = self
+            .memo
+            .get(false, layers)
+            .filter(|_| !window_preview)
+            .filter(|f| {
+                (!need_bgra || !f.data.is_empty())
+                    && (!need_nv12 || (f.nv12.is_some() && f.nv12_jfif == self.nv12_jfif))
+            })
+        {
+            return Composed {
+                frame,
+                cpu_ms: vec![0.0; layers.len()],
+                gpu_ms: Vec::new(),
+                gpu_total_ms: None,
+            };
         }
         let out = match &mut self.backend {
             Backend::Cpu(c) => {
                 let baked = bake_filters(layers);
                 let plain = baked_layers(layers, &baked);
                 let (frame, cpu_ms) = c.compose_timed_with(&plain, &mut self.pool);
-                Composed { frame, cpu_ms, gpu_ms: Vec::new(), gpu_total_ms: None }
+                Composed {
+                    frame,
+                    cpu_ms,
+                    gpu_ms: Vec::new(),
+                    gpu_total_ms: None,
+                }
             }
             Backend::Gpu(g) => {
                 let t = std::time::Instant::now();
@@ -251,12 +323,20 @@ impl Renderer {
                 g.set_want_bgra(self.bgra);
                 g.set_nv12_jfif(self.nv12_jfif);
                 g.set_preview_width(self.preview);
-                let (buf, _) = if self.bgra { self.pool.take((w * h * 4) as usize) } else { (Vec::new(), false) };
+                let (buf, _) = if self.bgra {
+                    self.pool.take((w * h * 4) as usize)
+                } else {
+                    (Vec::new(), false)
+                };
                 let frame = if self.pipelined {
                     let (frame, is_current) = g.compose_pipelined(layers, buf, self.nv12);
                     // The frame that came back belongs to the inputs it was
                     // submitted with; remember it under those.
-                    let owner = if is_current { Some(inputs_of(layers)) } else { self.in_flight.take() };
+                    let owner = if is_current {
+                        Some(inputs_of(layers))
+                    } else {
+                        self.in_flight.take()
+                    };
                     if let Some(inputs) = owner {
                         self.memo.put_inputs(false, inputs, &frame);
                     }
@@ -282,7 +362,9 @@ impl Renderer {
                     frame,
                     // Upload + submit + readback CPU time, shared the same way.
                     cpu_ms: areas.iter().map(|a| wall * share(a)).collect(),
-                    gpu_ms: gpu_total.map(|g| areas.iter().map(|a| g * share(a)).collect()).unwrap_or_default(),
+                    gpu_ms: gpu_total
+                        .map(|g| areas.iter().map(|a| g * share(a)).collect())
+                        .unwrap_or_default(),
                     gpu_total_ms: gpu_total,
                 }
             }
@@ -291,7 +373,10 @@ impl Renderer {
             self.memo.put(false, layers, &out.frame);
         }
         // A passed-through source frame isn't ours to recycle.
-        if !layers.iter().any(|l| std::sync::Arc::ptr_eq(&l.frame.data, &out.frame.data)) {
+        if !layers
+            .iter()
+            .any(|l| std::sync::Arc::ptr_eq(&l.frame.data, &out.frame.data))
+        {
             self.pool.track(&out.frame);
         }
         out
@@ -309,7 +394,10 @@ impl Renderer {
         let baked = bake_filters(layers);
         let (frame, _) = c.compose_timed_with(&baked_layers(layers, &baked), &mut self.pool);
         self.memo.put(true, layers, &frame);
-        if !layers.iter().any(|l| std::sync::Arc::ptr_eq(&l.frame.data, &frame.data)) {
+        if !layers
+            .iter()
+            .any(|l| std::sync::Arc::ptr_eq(&l.frame.data, &frame.data))
+        {
             self.pool.track(&frame);
         }
         frame
@@ -385,14 +473,21 @@ impl Memo {
         e.transparent == transparent
             && e.inputs.len() == layers.len()
             && e.inputs.iter().zip(layers).all(|((d, w, h, t, f), l)| {
-                std::sync::Arc::ptr_eq(d, l.frame.identity()) && *w == l.frame.width && *h == l.frame.height && *t == l.transform && f.as_slice() == l.filters
+                std::sync::Arc::ptr_eq(d, l.frame.identity())
+                    && *w == l.frame.width
+                    && *h == l.frame.height
+                    && *t == l.transform
+                    && f.as_slice() == l.filters
             })
     }
 
     fn get(&mut self, transparent: bool, layers: &[Layer<'_>]) -> Option<VideoFrame> {
         self.tick += 1;
         let tick = self.tick;
-        let e = self.entries.iter_mut().find(|e| Self::matches(e, transparent, layers))?;
+        let e = self
+            .entries
+            .iter_mut()
+            .find(|e| Self::matches(e, transparent, layers))?;
         e.used = tick;
         Some(e.output.clone())
     }
@@ -402,20 +497,35 @@ impl Memo {
     }
 
     fn put_inputs(&mut self, transparent: bool, inputs: Inputs, output: &VideoFrame) {
-        let entry = MemoEntry { transparent, inputs, output: output.clone(), used: self.tick };
+        let entry = MemoEntry {
+            transparent,
+            inputs,
+            output: output.clone(),
+            used: self.tick,
+        };
         // Same layout with fresher buffers (a live source moved on):
         // replace that entry, so live scenes hold one slot, not eight.
         let same_layout = |e: &MemoEntry| {
             e.transparent == transparent
                 && e.inputs.len() == entry.inputs.len()
-                && e.inputs.iter().zip(&entry.inputs).all(|((_, w, h, t, f), (_, w2, h2, t2, f2))| (w, h, t) == (w2, h2, t2) && f.len() == f2.len())
+                && e.inputs.iter().zip(&entry.inputs).all(
+                    |((_, w, h, t, f), (_, w2, h2, t2, f2))| {
+                        (w, h, t) == (w2, h2, t2) && f.len() == f2.len()
+                    },
+                )
         };
         if let Some(e) = self.entries.iter_mut().find(|e| same_layout(e)) {
             *e = entry;
             return;
         }
         if self.entries.len() >= MEMO_ENTRIES {
-            if let Some(i) = self.entries.iter().enumerate().min_by_key(|(_, e)| e.used).map(|(i, _)| i) {
+            if let Some(i) = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.used)
+                .map(|(i, _)| i)
+            {
                 self.entries.swap_remove(i);
             }
         }
@@ -439,7 +549,11 @@ pub struct Compositor {
 
 impl Compositor {
     pub fn new(width: u32, height: u32) -> Self {
-        Self { width, height, background: [0, 0, 0, 255] }
+        Self {
+            width,
+            height,
+            background: [0, 0, 0, 255],
+        }
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -456,7 +570,11 @@ impl Compositor {
     }
 
     /// [`Compositor::compose_timed`], drawing into a buffer from `pool`.
-    pub fn compose_timed_with(&self, layers: &[Layer<'_>], pool: &mut FramePool) -> (VideoFrame, Vec<f32>) {
+    pub fn compose_timed_with(
+        &self,
+        layers: &[Layer<'_>],
+        pool: &mut FramePool,
+    ) -> (VideoFrame, Vec<f32>) {
         let (cw, ch) = (self.width as usize, self.height as usize);
         // An opaque, unscaled, full-canvas bottom layer (a camera or display
         // capture at canvas size) hides the background completely: start
@@ -513,7 +631,9 @@ impl Compositor {
             && t.scale_y == 1.0
             && t.opacity >= 1.0
             && !t.is_rotated()
-            && f.data.par_chunks(1 << 16).all(|c| c.chunks_exact(4).all(|p| p[3] == 255))
+            && f.data
+                .par_chunks(1 << 16)
+                .all(|c| c.chunks_exact(4).all(|p| p[3] == 255))
     }
 
     fn draw(&self, canvas: &mut [u8], layer: &Layer<'_>) {
@@ -560,7 +680,11 @@ impl Compositor {
                 }
                 let i = sx.floor() as usize;
                 let frac = ((sx - i as f32) * 256.0) as u32;
-                (cl as usize + i, cl as usize + (i + 1).min(src_w as usize - 1), frac)
+                (
+                    cl as usize + i,
+                    cl as usize + (i + 1).min(src_w as usize - 1),
+                    frac,
+                )
             })
             .collect();
 
@@ -568,7 +692,10 @@ impl Compositor {
         // path does), instead of skipping texels.
         let shrink_n: Option<usize> = {
             let r = inv_sx.max(inv_sy);
-            let single_tap = matches!(t.scale_filter, ferrous_core::ScaleFilter::Point | ferrous_core::ScaleFilter::Bilinear);
+            let single_tap = matches!(
+                t.scale_filter,
+                ferrous_core::ScaleFilter::Point | ferrous_core::ScaleFilter::Bilinear
+            );
             (r > 1.25 && !single_tap).then(|| (r.ceil() as usize).min(8))
         };
 
@@ -588,7 +715,11 @@ impl Compositor {
                 let r1 = (ct as usize + (iy + 1).min(src_h as usize - 1)) * sw * 4;
                 // Unscaled, fully opaque row: a straight copy gives the same
                 // pixels as the blend below, an order of magnitude faster.
-                if identity && opacity >= 256 && !cols.is_empty() && mode == ferrous_core::BlendMode::Normal {
+                if identity
+                    && opacity >= 256
+                    && !cols.is_empty()
+                    && mode == ferrous_core::BlendMode::Normal
+                {
                     let (a0, n) = (cols[0].0, cols.len());
                     let s = &src[r0 + a0 * 4..r0 + (a0 + n) * 4];
                     if s.chunks_exact(4).all(|p| p[3] == 255) {
@@ -597,7 +728,8 @@ impl Compositor {
                     }
                 }
                 let (s0, s1) = (&src[r0..r0 + sw * 4], &src[r1..r1 + sw * 4]);
-                let pixel = |s: &[u8], i: usize| -> [u8; 4] { s[i * 4..i * 4 + 4].try_into().unwrap() };
+                let pixel =
+                    |s: &[u8], i: usize| -> [u8; 4] { s[i * 4..i * 4 + 4].try_into().unwrap() };
                 for (k, &(a, b, fx)) in cols.iter().enumerate() {
                     let d = (x0 as usize + k) * 4;
                     let mut px = [0u32; 4];
@@ -606,10 +738,19 @@ impl Compositor {
                         let step = 1.0 / n as f32;
                         let mut acc = [0f32; 4];
                         for j in 0..n {
-                            let ty = (y as f32 + 0.5 - t.y) * inv_sy - 0.5 + ((j as f32 + 0.5) * step - 0.5) * inv_sy;
+                            let ty = (y as f32 + 0.5 - t.y) * inv_sy - 0.5
+                                + ((j as f32 + 0.5) * step - 0.5) * inv_sy;
                             for i in 0..n {
-                                let tx = (x as f32 + 0.5 - t.x) * inv_sx - 0.5 + ((i as f32 + 0.5) * step - 0.5) * inv_sx;
-                                let s = bilerp(src, sw, (cl as usize, ct as usize), (src_w as usize, src_h as usize), tx, ty);
+                                let tx = (x as f32 + 0.5 - t.x) * inv_sx - 0.5
+                                    + ((i as f32 + 0.5) * step - 0.5) * inv_sx;
+                                let s = bilerp(
+                                    src,
+                                    sw,
+                                    (cl as usize, ct as usize),
+                                    (src_w as usize, src_h as usize),
+                                    tx,
+                                    ty,
+                                );
                                 for c in 0..3 {
                                     acc[c] += s[c] * s[3];
                                 }
@@ -630,7 +771,8 @@ impl Compositor {
                         }
                     } else {
                         // One bounds check per source pixel, not per channel.
-                        let (p00, p01, p10, p11) = (pixel(s0, a), pixel(s0, b), pixel(s1, a), pixel(s1, b));
+                        let (p00, p01, p10, p11) =
+                            (pixel(s0, a), pixel(s0, b), pixel(s1, a), pixel(s1, b));
                         for c in 0..4 {
                             let top = p00[c] as u32 * (256 - fx) + p01[c] as u32 * fx;
                             let bot = p10[c] as u32 * (256 - fx) + p11[c] as u32 * fx;
@@ -656,7 +798,8 @@ impl Compositor {
                         let da = out[3] as u32;
                         let oa = alpha * 255 + da * (255 - alpha); // scaled by 255
                         for c in 0..3 {
-                            out[c] = ((px[c] * alpha * 255 + out[c] as u32 * da * (255 - alpha)) / oa.max(1)) as u8;
+                            out[c] = ((px[c] * alpha * 255 + out[c] as u32 * da * (255 - alpha))
+                                / oa.max(1)) as u8;
                         }
                         out[3] = (oa / 255) as u8;
                     }
@@ -666,7 +809,14 @@ impl Compositor {
 }
 
 /// Bilinear sample of the cropped source region at (`sx`, `sy`) in region pixels, clamped to its edge.
-fn bilerp(src: &[u8], stride_px: usize, origin: (usize, usize), size: (usize, usize), sx: f32, sy: f32) -> [f32; 4] {
+fn bilerp(
+    src: &[u8],
+    stride_px: usize,
+    origin: (usize, usize),
+    size: (usize, usize),
+    sx: f32,
+    sy: f32,
+) -> [f32; 4] {
     let sx = sx.clamp(0.0, (size.0 - 1) as f32);
     let sy = sy.clamp(0.0, (size.1 - 1) as f32);
     let (ix, iy) = (sx.floor() as usize, sy.floor() as usize);
@@ -714,34 +864,44 @@ impl Compositor {
         let src = f.data.as_slice();
         let opacity = t.opacity.clamp(0.0, 1.0);
         let mode = t.blend;
-        canvas.par_chunks_exact_mut(cw * 4).enumerate().skip(y0).take(y1 - y0).for_each(|(y, row)| {
-            let dy = y as f32 + 0.5 - cy;
-            for x in x0..x1 {
-                let dx = x as f32 + 0.5 - cx;
-                // Inverse rotation into the box's frame (origin at its centre).
-                let lx = dx * c + dy * s;
-                let ly = -dx * s + dy * c;
-                let cover = ((hw - lx.abs()).min(hh - ly.abs()) + 0.5).clamp(0.0, 1.0);
-                if cover <= 0.0 {
-                    continue;
+        canvas
+            .par_chunks_exact_mut(cw * 4)
+            .enumerate()
+            .skip(y0)
+            .take(y1 - y0)
+            .for_each(|(y, row)| {
+                let dy = y as f32 + 0.5 - cy;
+                for x in x0..x1 {
+                    let dx = x as f32 + 0.5 - cx;
+                    // Inverse rotation into the box's frame (origin at its centre).
+                    let lx = dx * c + dy * s;
+                    let ly = -dx * s + dy * c;
+                    let cover = ((hw - lx.abs()).min(hh - ly.abs()) + 0.5).clamp(0.0, 1.0);
+                    if cover <= 0.0 {
+                        continue;
+                    }
+                    let sx = ((lx + hw) * inv_sx - 0.5).clamp(0.0, (src_w - 1) as f32);
+                    let sy = ((ly + hh) * inv_sy - 0.5).clamp(0.0, (src_h - 1) as f32);
+                    let (ix, iy) = (sx.floor() as usize, sy.floor() as usize);
+                    let (fx, fy) = (
+                        ((sx - ix as f32) * 256.0) as u32,
+                        ((sy - iy as f32) * 256.0) as u32,
+                    );
+                    let (a, b) = (cl as usize + ix, cl as usize + (ix + 1).min(src_w - 1));
+                    let r0 = (ct as usize + iy) * sw * 4;
+                    let r1 = (ct as usize + (iy + 1).min(src_h - 1)) * sw * 4;
+                    let mut px = [0u32; 4];
+                    for ch in 0..4 {
+                        let top = src[r0 + a * 4 + ch] as u32 * (256 - fx)
+                            + src[r0 + b * 4 + ch] as u32 * fx;
+                        let bot = src[r1 + a * 4 + ch] as u32 * (256 - fx)
+                            + src[r1 + b * 4 + ch] as u32 * fx;
+                        px[ch] = (top * (256 - fy) + bot * fy) >> 16;
+                    }
+                    let alpha = ((px[3] as f32) * opacity * cover).round() as u32;
+                    blend_mode(&mut row[x * 4..x * 4 + 4], px, alpha.min(255), mode);
                 }
-                let sx = ((lx + hw) * inv_sx - 0.5).clamp(0.0, (src_w - 1) as f32);
-                let sy = ((ly + hh) * inv_sy - 0.5).clamp(0.0, (src_h - 1) as f32);
-                let (ix, iy) = (sx.floor() as usize, sy.floor() as usize);
-                let (fx, fy) = (((sx - ix as f32) * 256.0) as u32, ((sy - iy as f32) * 256.0) as u32);
-                let (a, b) = (cl as usize + ix, cl as usize + (ix + 1).min(src_w - 1));
-                let r0 = (ct as usize + iy) * sw * 4;
-                let r1 = (ct as usize + (iy + 1).min(src_h - 1)) * sw * 4;
-                let mut px = [0u32; 4];
-                for ch in 0..4 {
-                    let top = src[r0 + a * 4 + ch] as u32 * (256 - fx) + src[r0 + b * 4 + ch] as u32 * fx;
-                    let bot = src[r1 + a * 4 + ch] as u32 * (256 - fx) + src[r1 + b * 4 + ch] as u32 * fx;
-                    px[ch] = (top * (256 - fy) + bot * fy) >> 16;
-                }
-                let alpha = ((px[3] as f32) * opacity * cover).round() as u32;
-                blend_mode(&mut row[x * 4..x * 4 + 4], px, alpha.min(255), mode);
-            }
-        });
+            });
     }
 }
 
@@ -823,25 +983,27 @@ pub fn preview_rgba(frame: &VideoFrame, max_width: u32) -> (u32, u32, Vec<u8>) {
     let xs = positions(w as usize, sw);
     let ys = positions(h as usize, sh);
     let n = (taps * taps) as u32;
-    out.par_chunks_exact_mut(w as usize * 4).zip(ys.par_iter()).for_each(|(row, sy)| {
-        for (x, sx) in xs.iter().enumerate() {
-            let mut acc = [0u32; 3];
-            for &yy in &sy[..taps] {
-                let base = yy * sw;
-                for &xx in &sx[..taps] {
-                    let i = (base + xx) * 4;
-                    acc[0] += src[i + 2] as u32;
-                    acc[1] += src[i + 1] as u32;
-                    acc[2] += src[i] as u32;
+    out.par_chunks_exact_mut(w as usize * 4)
+        .zip(ys.par_iter())
+        .for_each(|(row, sy)| {
+            for (x, sx) in xs.iter().enumerate() {
+                let mut acc = [0u32; 3];
+                for &yy in &sy[..taps] {
+                    let base = yy * sw;
+                    for &xx in &sx[..taps] {
+                        let i = (base + xx) * 4;
+                        acc[0] += src[i + 2] as u32;
+                        acc[1] += src[i + 1] as u32;
+                        acc[2] += src[i] as u32;
+                    }
                 }
+                let d = &mut row[x * 4..x * 4 + 4];
+                d[0] = ((acc[0] + n / 2) / n) as u8;
+                d[1] = ((acc[1] + n / 2) / n) as u8;
+                d[2] = ((acc[2] + n / 2) / n) as u8;
+                d[3] = 255;
             }
-            let d = &mut row[x * 4..x * 4 + 4];
-            d[0] = ((acc[0] + n / 2) / n) as u8;
-            d[1] = ((acc[1] + n / 2) / n) as u8;
-            d[2] = ((acc[2] + n / 2) / n) as u8;
-            d[3] = 255;
-        }
-    });
+        });
     (w, h, out)
 }
 
@@ -856,16 +1018,25 @@ mod tests {
             return;
         }
         r.set_pipelined(true);
-        let (a, b) = (VideoFrame::solid(32, 32, [255, 0, 0, 255]), VideoFrame::solid(32, 32, [0, 0, 255, 255]));
+        let (a, b) = (
+            VideoFrame::solid(32, 32, [255, 0, 0, 255]),
+            VideoFrame::solid(32, 32, [0, 0, 255, 255]),
+        );
         fn l(f: &VideoFrame) -> [Layer<'_>; 1] {
-            [Layer { frame: f, transform: Transform::default(), filters: &[] }]
+            [Layer {
+                frame: f,
+                transform: Transform::default(),
+                filters: &[],
+            }]
         }
         for _ in 0..3 {
             assert_eq!(&r.compose(&l(&a)).data[..4], &[255, 0, 0, 255]);
         }
         // Switching scenes shows at most one stale frame, then the new one
         // for good, even though identical layers are memoised.
-        let outs: Vec<[u8; 4]> = (0..4).map(|_| r.compose(&l(&b)).data[..4].try_into().unwrap()).collect();
+        let outs: Vec<[u8; 4]> = (0..4)
+            .map(|_| r.compose(&l(&b)).data[..4].try_into().unwrap())
+            .collect();
         assert!(outs[0] == [255, 0, 0, 255] || outs[0] == [0, 0, 255, 255]);
         assert_eq!(outs[2], [0, 0, 255, 255], "{outs:?}");
         assert_eq!(outs[3], [0, 0, 255, 255], "{outs:?}");
@@ -909,11 +1080,33 @@ mod tests {
                 ferrous_core::nv12_to_bgra(&nv12, w as usize, h as usize, &mut bgra);
                 let whole = VideoFrame::new(w, h, bgra);
                 let part = VideoFrame::from_nv12(w, h, std::sync::Arc::new(nv12));
-                let tf = Transform { x, y, scale_x: sx, scale_y: sy, crop, scale_filter: filter, ..Transform::default() };
-                let a = r.compose(&[Layer { frame: &whole, transform: tf, filters: &[] }]);
+                let tf = Transform {
+                    x,
+                    y,
+                    scale_x: sx,
+                    scale_y: sy,
+                    crop,
+                    scale_filter: filter,
+                    ..Transform::default()
+                };
+                let a = r.compose(&[Layer {
+                    frame: &whole,
+                    transform: tf,
+                    filters: &[],
+                }]);
                 let a = a.data.to_vec();
-                let b = r.compose(&[Layer { frame: &part, transform: tf, filters: &[] }]);
-                let worst = b.data.iter().zip(&a).map(|(p, q)| p.abs_diff(*q)).max().unwrap_or(0);
+                let b = r.compose(&[Layer {
+                    frame: &part,
+                    transform: tf,
+                    filters: &[],
+                }]);
+                let worst = b
+                    .data
+                    .iter()
+                    .zip(&a)
+                    .map(|(p, q)| p.abs_diff(*q))
+                    .max()
+                    .unwrap_or(0);
                 let count = b.data.iter().zip(&a).filter(|(p, q)| p != q).count();
                 eprintln!("case {i} {filter:?}: worst {worst}, {count} bytes differ");
                 if count > 0 {
@@ -921,28 +1114,69 @@ mod tests {
                     for (k, (p, q)) in b.data.chunks(4).zip(a.chunks(4)).enumerate() {
                         if p != q {
                             let (px, py) = (k as u32 % cw, k as u32 / cw);
-                            x0 = x0.min(px); x1 = x1.max(px); y0 = y0.min(py); y1 = y1.max(py);
+                            x0 = x0.min(px);
+                            x1 = x1.max(px);
+                            y0 = y0.min(py);
+                            y1 = y1.max(py);
                         }
                     }
-                    eprintln!("   differing box x {x0}..={x1} y {y0}..={y1}; region {:?}", crate::gpu::nv12_region_for_test(&Layer { frame: &part, transform: tf, filters: &[] }, cw as f32, ch as f32));
+                    eprintln!(
+                        "   differing box x {x0}..={x1} y {y0}..={y1}; region {:?}",
+                        crate::gpu::nv12_region_for_test(
+                            &Layer {
+                                frame: &part,
+                                transform: tf,
+                                filters: &[]
+                            },
+                            cw as f32,
+                            ch as f32
+                        )
+                    );
                 }
                 // Nearest-pixel sampling flips to the neighbouring pixel where a sample lands on a texel boundary,
                 // and float rounding differs between the two textures there: a few rows or columns at most.
                 if filter == Point {
-                    assert!(count * 100 <= b.data.len() * 12, "case {i} {filter:?}: {count} bytes differ");
+                    assert!(
+                        count * 100 <= b.data.len() * 12,
+                        "case {i} {filter:?}: {count} bytes differ"
+                    );
                 } else {
-                    assert!(worst <= 1, "case {i} {filter:?}: worst difference {worst} in {count} bytes");
+                    assert!(
+                        worst <= 1,
+                        "case {i} {filter:?}: worst difference {worst} in {count} bytes"
+                    );
                 }
-                let Backend::Gpu(g) = &r.backend else { unreachable!() };
+                let Backend::Gpu(g) = &r.backend else {
+                    unreachable!()
+                };
                 let _ = g;
                 n += 1;
             }
             // Whether a smaller part was really used for this transform.
-            let tf = Transform { x, y, scale_x: sx, scale_y: sy, crop, ..Transform::default() };
+            let tf = Transform {
+                x,
+                y,
+                scale_x: sx,
+                scale_y: sy,
+                crop,
+                ..Transform::default()
+            };
             let f = VideoFrame::from_nv12(w, h, std::sync::Arc::new(vec![0; luma * 3 / 2]));
-            saw_smaller |= crate::gpu::nv12_region_for_test(&Layer { frame: &f, transform: tf, filters: &[] }, cw as f32, ch as f32).is_some();
+            saw_smaller |= crate::gpu::nv12_region_for_test(
+                &Layer {
+                    frame: &f,
+                    transform: tf,
+                    filters: &[],
+                },
+                cw as f32,
+                ch as f32,
+            )
+            .is_some();
         }
-        assert!(n > 40 && saw_smaller, "the test must exercise the partial path");
+        assert!(
+            n > 40 && saw_smaller,
+            "the test must exercise the partial path"
+        );
     }
 
     /// Layers that can't put a pixel on the canvas (invisible, or entirely outside it) cost nothing: no
@@ -958,24 +1192,81 @@ mod tests {
         }
         let pic = |seed: u64| VideoFrame::new(32, 24, noise(seed, 32 * 24 * 4));
         let (a, off, hidden, rotated_off, edge) = (pic(1), pic(2), pic(3), pic(4), pic(5));
-        let tf = |x: f32, y: f32| Transform { x, y, ..Transform::default() };
-        let base = [Layer { frame: &a, transform: tf(10.0, 10.0), filters: &[] }];
+        let tf = |x: f32, y: f32| Transform {
+            x,
+            y,
+            ..Transform::default()
+        };
+        let base = [Layer {
+            frame: &a,
+            transform: tf(10.0, 10.0),
+            filters: &[],
+        }];
         let expected = r.compose(&base).data.to_vec();
         let layers = [
-            Layer { frame: &a, transform: tf(10.0, 10.0), filters: &[] },
-            Layer { frame: &off, transform: tf(500.0, 10.0), filters: &[] },
-            Layer { frame: &hidden, transform: Transform { opacity: 0.0, ..tf(5.0, 5.0) }, filters: &[] },
-            Layer { frame: &rotated_off, transform: Transform { rotation: 33.0, ..tf(-400.0, -400.0) }, filters: &[] },
+            Layer {
+                frame: &a,
+                transform: tf(10.0, 10.0),
+                filters: &[],
+            },
+            Layer {
+                frame: &off,
+                transform: tf(500.0, 10.0),
+                filters: &[],
+            },
+            Layer {
+                frame: &hidden,
+                transform: Transform {
+                    opacity: 0.0,
+                    ..tf(5.0, 5.0)
+                },
+                filters: &[],
+            },
+            Layer {
+                frame: &rotated_off,
+                transform: Transform {
+                    rotation: 33.0,
+                    ..tf(-400.0, -400.0)
+                },
+                filters: &[],
+            },
         ];
         let out = r.compose(&layers);
-        assert_eq!(out.data.as_slice(), expected.as_slice(), "the picture is only what the visible layer draws");
-        let Backend::Gpu(g) = &r.backend else { unreachable!() };
-        assert_eq!(g.cached_textures(), 1, "only the visible layer got a texture");
+        assert_eq!(
+            out.data.as_slice(),
+            expected.as_slice(),
+            "the picture is only what the visible layer draws"
+        );
+        let Backend::Gpu(g) = &r.backend else {
+            unreachable!()
+        };
+        assert_eq!(
+            g.cached_textures(),
+            1,
+            "only the visible layer got a texture"
+        );
         // One that just touches the canvas edge is still drawn.
-        let with_edge = [Layer { frame: &a, transform: tf(10.0, 10.0), filters: &[] }, Layer { frame: &edge, transform: tf(60.0, 40.0), filters: &[] }];
+        let with_edge = [
+            Layer {
+                frame: &a,
+                transform: tf(10.0, 10.0),
+                filters: &[],
+            },
+            Layer {
+                frame: &edge,
+                transform: tf(60.0, 40.0),
+                filters: &[],
+            },
+        ];
         let out = r.compose(&with_edge);
-        assert_ne!(out.data.as_slice(), expected.as_slice(), "a layer overlapping the canvas edge must still draw");
-        let Backend::Gpu(g) = &r.backend else { unreachable!() };
+        assert_ne!(
+            out.data.as_slice(),
+            expected.as_slice(),
+            "a layer overlapping the canvas edge must still draw"
+        );
+        let Backend::Gpu(g) = &r.backend else {
+            unreachable!()
+        };
         assert_eq!(g.cached_textures(), 2);
     }
 
@@ -1021,10 +1312,20 @@ mod tests {
             ferrous_core::nv12_to_bgra(&nv12, w as usize, h as usize, &mut expected);
             let frame = VideoFrame::from_nv12(w, h, std::sync::Arc::new(nv12));
             assert!(frame.data.is_empty() && frame.is_gpu_only());
-            let layers = [Layer { frame: &frame, transform: Transform::default(), filters: &[] }];
+            let layers = [Layer {
+                frame: &frame,
+                transform: Transform::default(),
+                filters: &[],
+            }];
             let out = r.compose(&layers);
             let bad = out.data.iter().zip(&expected).position(|(a, b)| a != b);
-            assert!(bad.is_none(), "case {n}: first difference at byte {:?}: gpu {:?} cpu {:?}", bad, bad.map(|i| out.data[i]), bad.map(|i| expected[i]));
+            assert!(
+                bad.is_none(),
+                "case {n}: first difference at byte {:?}: gpu {:?} cpu {:?}",
+                bad,
+                bad.map(|i| out.data[i]),
+                bad.map(|i| expected[i])
+            );
             // The CPU fallback for the same frame is the same picture.
             assert_eq!(frame.to_bgra().data.as_slice(), expected.as_slice());
             // Drawn again unchanged (memoised) it stays the same; a new frame is a new picture.
@@ -1032,7 +1333,11 @@ mod tests {
         }
         // Where the adapter can time passes, both the composite pass and the conversion are reported (once).
         let frame = VideoFrame::from_nv12(w, h, std::sync::Arc::new(noise(99, luma * 3 / 2)));
-        let _ = r.compose(&[Layer { frame: &frame, transform: Transform::default(), filters: &[] }]);
+        let _ = r.compose(&[Layer {
+            frame: &frame,
+            transform: Transform::default(),
+            filters: &[],
+        }]);
         let (pass, yuv) = r.take_perf_ms();
         if pass.is_some() {
             assert!(yuv.is_some(), "the conversion pass was timed too");
@@ -1040,7 +1345,11 @@ mod tests {
         }
         // The CPU compositor can't draw such a frame: the engine must use the BGRA one.
         let (mut cpu, _) = Renderer::new(w, h, false);
-        assert!(!cpu.accepts_gpu_frame(&VideoFrame::from_nv12(w, h, std::sync::Arc::new(vec![0; luma * 3 / 2]))));
+        assert!(!cpu.accepts_gpu_frame(&VideoFrame::from_nv12(
+            w,
+            h,
+            std::sync::Arc::new(vec![0; luma * 3 / 2])
+        )));
     }
 
     /// Without the BGRA read-back the frame carries only NV12, and a memoised frame without BGRA is
@@ -1054,7 +1363,11 @@ mod tests {
             return;
         }
         let a = VideoFrame::solid(32, 32, [255, 0, 0, 255]);
-        let l = [Layer { frame: &a, transform: Transform::default(), filters: &[] }];
+        let l = [Layer {
+            frame: &a,
+            transform: Transform::default(),
+            filters: &[],
+        }];
         r.set_nv12(true);
         r.set_bgra(false);
         let f = r.compose(&l);
@@ -1073,15 +1386,27 @@ mod tests {
         let nv = j.nv12.as_ref().expect("JFIF planes");
         assert!(j.nv12_jfif);
         let (y, cb, cr) = (nv[0], nv[32 * 32], nv[32 * 32 + 1]);
-        assert!((i32::from(y) - 29).abs() <= 2 && (i32::from(cb) - 255).abs() <= 2 && (i32::from(cr) - 107).abs() <= 2, "{y} {cb} {cr}");
+        assert!(
+            (i32::from(y) - 29).abs() <= 2
+                && (i32::from(cb) - 255).abs() <= 2
+                && (i32::from(cr) - 107).abs() <= 2,
+            "{y} {cb} {cr}"
+        );
         r.set_nv12_jfif(false);
         let v = r.compose(&l);
-        assert!(!v.nv12_jfif, "a video consumer never gets JPEG's YCbCr from the memo");
+        assert!(
+            !v.nv12_jfif,
+            "a video consumer never gets JPEG's YCbCr from the memo"
+        );
         r.set_bgra(true);
         // A GPU-made preview: half size, RGBA order, the frame's colour (BGRA 255,0,0 = blue).
         r.set_bgra(false);
         r.set_preview_width(Some(16));
-        let _ = r.compose(&[Layer { frame: &VideoFrame::solid(32, 32, [255, 0, 0, 255]), transform: Transform::default(), filters: &[] }]);
+        let _ = r.compose(&[Layer {
+            frame: &VideoFrame::solid(32, 32, [255, 0, 0, 255]),
+            transform: Transform::default(),
+            filters: &[],
+        }]);
         let (pw, ph, rgba) = r.take_preview().expect("a preview copy");
         assert_eq!((pw, ph, rgba.len()), (16, 16, 16 * 16 * 4));
         assert_eq!(&rgba[..4], &[0, 0, 255, 255]);
@@ -1115,19 +1440,39 @@ mod tests {
             px.copy_from_slice(&[v, v, v, 255]);
         }
         let f = ferrous_core::VideoFrame::new(256, 256, src);
-        let tf = ferrous_core::Transform { scale_x: 0.25, scale_y: 0.25, ..Default::default() };
-        let layers = [Layer { frame: &f, transform: tf, filters: &[] }];
+        let tf = ferrous_core::Transform {
+            scale_x: 0.25,
+            scale_y: 0.25,
+            ..Default::default()
+        };
+        let layers = [Layer {
+            frame: &f,
+            transform: tf,
+            filters: &[],
+        }];
         let cpu = Compositor::new(64, 64).compose(&layers);
         let inner = |v: &ferrous_core::VideoFrame| -> Vec<f32> {
-            v.data.chunks_exact(4).enumerate().filter(|(i, _)| (4..60).contains(&(i % 64)) && (4..60).contains(&(i / 64))).map(|(_, p)| p[0] as f32).collect()
+            v.data
+                .chunks_exact(4)
+                .enumerate()
+                .filter(|(i, _)| (4..60).contains(&(i % 64)) && (4..60).contains(&(i / 64)))
+                .map(|(_, p)| p[0] as f32)
+                .collect()
         };
         let c = inner(&cpu);
         let mean = c.iter().sum::<f32>() / c.len() as f32;
         assert!((mean - 64.0).abs() < 8.0, "cpu mean {mean}");
-        assert!(c.iter().all(|v| (v - 64.0).abs() < 24.0), "cpu skipped lines");
+        assert!(
+            c.iter().all(|v| (v - 64.0).abs() < 24.0),
+            "cpu skipped lines"
+        );
         if let Ok(mut g) = gpu::GpuCompositor::new(64, 64) {
             let gp = inner(&g.compose_into(&layers, Vec::new(), false));
-            let worst = c.iter().zip(&gp).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+            let worst = c
+                .iter()
+                .zip(&gp)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0, f32::max);
             assert!(worst < 24.0, "cpu and gpu differ by {worst}");
         }
     }
@@ -1143,14 +1488,26 @@ mod tests {
         let f = ferrous_core::VideoFrame::new(8, 1, px);
         let at = |dx: f32| [GpuFilter::Scroll { dx, dy: 0.0 }];
         let one = at(1.0);
-        let a = r.compose(&[Layer { frame: &f, transform: Default::default(), filters: &one }]);
+        let a = r.compose(&[Layer {
+            frame: &f,
+            transform: Default::default(),
+            filters: &one,
+        }]);
         assert_eq!((a.data[0], a.data[4]), (0, 200), "scrolled one pixel right");
         // Same frame buffer, different offset: must not come back from the memo.
         let three = at(3.0);
-        let b = r.compose(&[Layer { frame: &f, transform: Default::default(), filters: &three }]);
+        let b = r.compose(&[Layer {
+            frame: &f,
+            transform: Default::default(),
+            filters: &three,
+        }]);
         assert_eq!(b.data[12], 200, "scrolled three pixels right");
         // Same plan again is the memoised result.
-        let again = r.compose(&[Layer { frame: &f, transform: Default::default(), filters: &three }]);
+        let again = r.compose(&[Layer {
+            frame: &f,
+            transform: Default::default(),
+            filters: &three,
+        }]);
         assert!(std::sync::Arc::ptr_eq(&b.data, &again.data));
     }
 
@@ -1160,7 +1517,13 @@ mod tests {
         let c = Compositor::new(100, 50);
         let out = c.compose(&[Layer {
             frame: &red,
-            transform: Transform { x: 20.0, y: 10.0, scale_x: 2.0, scale_y: 2.0, ..Default::default() },
+            transform: Transform {
+                x: 20.0,
+                y: 10.0,
+                scale_x: 2.0,
+                scale_y: 2.0,
+                ..Default::default()
+            },
             filters: &[],
         }]);
         assert_eq!(px(&out, 25, 15), [0, 0, 255, 255]);
@@ -1175,7 +1538,11 @@ mod tests {
         let c = Compositor::new(4, 4);
         let out = c.compose(&[Layer {
             frame: &white,
-            transform: Transform { opacity: 0.5, crop: [0, 0, 2, 0], ..Default::default() },
+            transform: Transform {
+                opacity: 0.5,
+                crop: [0, 0, 2, 0],
+                ..Default::default()
+            },
             filters: &[],
         }]);
         let p = px(&out, 0, 0);
@@ -1188,7 +1555,15 @@ mod tests {
         let f = VideoFrame::solid(8, 8, [1, 2, 3, 255]);
         let c = Compositor::new(16, 16);
         for (x, y) in [(-100.0, 0.0), (100.0, 0.0), (-4.0, -4.0), (12.0, 12.0)] {
-            c.compose(&[Layer { frame: &f, transform: Transform { x, y, ..Default::default() }, filters: &[] }]);
+            c.compose(&[Layer {
+                frame: &f,
+                transform: Transform {
+                    x,
+                    y,
+                    ..Default::default()
+                },
+                filters: &[],
+            }]);
         }
     }
 
@@ -1208,13 +1583,45 @@ mod tests {
         let red = VideoFrame::solid(10, 10, [0, 0, 255, 255]);
         let half = VideoFrame::solid(40, 40, [255, 255, 255, 128]);
         let layers = [
-            Layer { frame: &grad, transform: Transform { x: 10.0, y: 5.0, scale_x: 3.0, scale_y: 2.5, ..Default::default() }, filters: &[] },
-            Layer { frame: &red, transform: Transform { x: 200.0, y: 100.0, ..Default::default() }, filters: &[] },
-            Layer { frame: &half, transform: Transform { x: 150.0, y: 60.0, opacity: 0.8, ..Default::default() }, filters: &[] },
+            Layer {
+                frame: &grad,
+                transform: Transform {
+                    x: 10.0,
+                    y: 5.0,
+                    scale_x: 3.0,
+                    scale_y: 2.5,
+                    ..Default::default()
+                },
+                filters: &[],
+            },
+            Layer {
+                frame: &red,
+                transform: Transform {
+                    x: 200.0,
+                    y: 100.0,
+                    ..Default::default()
+                },
+                filters: &[],
+            },
+            Layer {
+                frame: &half,
+                transform: Transform {
+                    x: 150.0,
+                    y: 60.0,
+                    opacity: 0.8,
+                    ..Default::default()
+                },
+                filters: &[],
+            },
         ];
         let a = Compositor::new(320, 180).compose(&layers);
         let b = gpu.compose(&layers);
-        let diffs: Vec<i32> = a.data.iter().zip(b.data.iter()).map(|(x, y)| (*x as i32 - *y as i32).abs()).collect();
+        let diffs: Vec<i32> = a
+            .data
+            .iter()
+            .zip(b.data.iter())
+            .map(|(x, y)| (*x as i32 - *y as i32).abs())
+            .collect();
         let mean = diffs.iter().sum::<i32>() as f32 / diffs.len() as f32;
         let max = *diffs.iter().max().unwrap();
         assert!(mean < 0.5, "mean diff {mean}");
@@ -1237,12 +1644,44 @@ mod tests {
         // 10x40 bar.
         let bar = VideoFrame::solid(40, 10, [255, 255, 255, 255]);
         let c = Compositor::new(100, 100);
-        let out = c.compose(&[Layer { frame: &bar, transform: Transform { x: 30.0, y: 45.0, rotation: 90.0, ..Default::default() }, filters: &[] }]);
-        assert_eq!(px(&out, 50, 32), [255, 255, 255, 255], "inside, vertical extent");
-        assert_eq!(px(&out, 35, 50), [0, 0, 0, 255], "outside, old horizontal extent");
+        let out = c.compose(&[Layer {
+            frame: &bar,
+            transform: Transform {
+                x: 30.0,
+                y: 45.0,
+                rotation: 90.0,
+                ..Default::default()
+            },
+            filters: &[],
+        }]);
+        assert_eq!(
+            px(&out, 50, 32),
+            [255, 255, 255, 255],
+            "inside, vertical extent"
+        );
+        assert_eq!(
+            px(&out, 35, 50),
+            [0, 0, 0, 255],
+            "outside, old horizontal extent"
+        );
         // 45°: an edge pixel is partly covered.
-        let out = c.compose(&[Layer { frame: &bar, transform: Transform { x: 30.0, y: 45.0, rotation: 45.0, ..Default::default() }, filters: &[] }]);
-        let partial = (0..100).flat_map(|y| (0..100).map(move |x| (x, y))).filter(|&(x, y)| { let v = px(&out, x, y)[0]; v > 20 && v < 235 }).count();
+        let out = c.compose(&[Layer {
+            frame: &bar,
+            transform: Transform {
+                x: 30.0,
+                y: 45.0,
+                rotation: 45.0,
+                ..Default::default()
+            },
+            filters: &[],
+        }]);
+        let partial = (0..100)
+            .flat_map(|y| (0..100).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let v = px(&out, x, y)[0];
+                v > 20 && v < 235
+            })
+            .count();
         assert!(partial > 20, "antialiased edge pixels: {partial}");
         assert_eq!(px(&out, 50, 50), [255, 255, 255, 255]);
     }
@@ -1259,7 +1698,18 @@ mod tests {
             p.copy_from_slice(&[(x * 8) as u8, (y * 10) as u8, 128, 255]);
         }
         let grad = VideoFrame::new(32, 24, data);
-        let layers = [Layer { frame: &grad, transform: Transform { x: 40.0, y: 30.0, scale_x: 2.0, scale_y: 2.0, rotation: 30.0, ..Default::default() }, filters: &[] }];
+        let layers = [Layer {
+            frame: &grad,
+            transform: Transform {
+                x: 40.0,
+                y: 30.0,
+                scale_x: 2.0,
+                scale_y: 2.0,
+                rotation: 30.0,
+                ..Default::default()
+            },
+            filters: &[],
+        }];
         let a = Compositor::new(160, 120).compose(&layers);
         let b = gpu.compose(&layers);
         // Compare pixels well inside the box (edges differ only by AA rounding).
@@ -1272,7 +1722,8 @@ mod tests {
                 if lx > 2.0 && ly > 2.0 && lx < 62.0 && ly < 46.0 {
                     n += 1;
                     for ch in 0..3 {
-                        worst = worst.max((px(&a, x, y)[ch] as i32 - px(&b, x, y)[ch] as i32).abs());
+                        worst =
+                            worst.max((px(&a, x, y)[ch] as i32 - px(&b, x, y)[ch] as i32).abs());
                     }
                 }
             }
@@ -1295,17 +1746,36 @@ mod tests {
         let red = VideoFrame::solid(32, 32, [0, 0, 255, 255]);
         let blue = VideoFrame::solid(32, 32, [255, 0, 0, 255]);
         let left = Transform::default();
-        let right = Transform { x: 32.0, ..Default::default() };
+        let right = Transform {
+            x: 32.0,
+            ..Default::default()
+        };
         let (mut r, _) = Renderer::new(w, h, false);
         for transparent in [false, true] {
             for round in 0..4 {
                 // Alternate sides so a stale buffer would show the old half.
-                let (f, t) = if round % 2 == 0 { (&red, left) } else { (&blue, right) };
-                let layers = [Layer { frame: f, transform: t, filters: &[] }];
-                let out = if transparent { r.compose_transparent(&layers) } else { r.compose(&layers) };
+                let (f, t) = if round % 2 == 0 {
+                    (&red, left)
+                } else {
+                    (&blue, right)
+                };
+                let layers = [Layer {
+                    frame: f,
+                    transform: t,
+                    filters: &[],
+                }];
+                let out = if transparent {
+                    r.compose_transparent(&layers)
+                } else {
+                    r.compose(&layers)
+                };
                 let other_x = if round % 2 == 0 { 48 } else { 16 };
                 let px = &out.data[((16 * w + other_x) * 4) as usize..][..4];
-                let expect: [u8; 4] = if transparent { [0, 0, 0, 0] } else { [0, 0, 0, 255] };
+                let expect: [u8; 4] = if transparent {
+                    [0, 0, 0, 0]
+                } else {
+                    [0, 0, 0, 255]
+                };
                 assert_eq!(px, expect, "transparent={transparent} round {round}: the uncovered half must be background");
                 drop(out); // let the pool have it back
             }

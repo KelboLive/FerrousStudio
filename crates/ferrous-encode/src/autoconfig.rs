@@ -66,8 +66,15 @@ pub fn pick_encoder(working: &[&'static EncoderInfo], goal: Goal) -> Option<&'st
         .filter(|e| e.name != "libaom-av1") // far too slow for live use
         .min_by_key(|e| {
             // Software HEVC/AV1 is too heavy for most CPUs live; rank it after hardware H.264.
-            let sw_penalty = if !e.vendor.is_hardware() && e.codec != Codec::H264 { 10 } else { 0 };
-            (vendor_rank(e.vendor) * 10 + codec_rank(e.codec) + sw_penalty, e.name)
+            let sw_penalty = if !e.vendor.is_hardware() && e.codec != Codec::H264 {
+                10
+            } else {
+                0
+            };
+            (
+                vendor_rank(e.vendor) * 10 + codec_rank(e.codec) + sw_penalty,
+                e.name,
+            )
         })
 }
 
@@ -87,9 +94,14 @@ pub fn recommend(i: &Inputs<'_>) -> Recommendation {
         Some(e) => {
             encoder.encoder = e.name.to_string();
             encoder.preset = e.default_preset.to_string();
-            notes.push(format!("Encoder: {} (passed the encoder test on this PC)", e.display_name()));
+            notes.push(format!(
+                "Encoder: {} (passed the encoder test on this PC)",
+                e.display_name()
+            ));
         }
-        None => notes.push("No encoder passed the test; check FFmpeg in Settings > Advanced".into()),
+        None => {
+            notes.push("No encoder passed the test; check FFmpeg in Settings > Advanced".into())
+        }
     }
     let hardware = enc.is_some_and(|e| e.vendor.is_hardware());
 
@@ -104,14 +116,22 @@ pub fn recommend(i: &Inputs<'_>) -> Recommendation {
             encoder.rate_control = RateControl::Quality;
             encoder.quality = if hardware { 22 } else { 20 };
             encoder.bitrate_kbps = 40_000;
-            notes.push(format!("Recording at full resolution {}×{}, constant quality", base.0, base.1));
+            notes.push(format!(
+                "Recording at full resolution {}×{}, constant quality",
+                base.0, base.1
+            ));
             if !hardware && base.1 > 1080 && fps > 30 {
                 fps = 30;
                 notes.push("Software encoding above 1080p: capped at 30 fps to keep up".into());
             }
         }
         Goal::Streaming => {
-            let budget = i.upload_kbps.map(|u| (u as f32 * 0.75) as u32).unwrap_or(6000).min(i.platform_max_kbps).max(1000);
+            let budget = i
+                .upload_kbps
+                .map(|u| (u as f32 * 0.75) as u32)
+                .unwrap_or(6000)
+                .min(i.platform_max_kbps)
+                .max(1000);
             let mut chosen = None;
             for &h in heights.iter().filter(|&&h| h <= base.1) {
                 let w = ((h as f32 * aspect).round() as u32) & !1;
@@ -133,16 +153,30 @@ pub fn recommend(i: &Inputs<'_>) -> Recommendation {
             }
             output = chosen.unwrap_or((((480.0 * aspect) as u32) & !1, 480));
             encoder.rate_control = RateControl::Cbr;
-            encoder.bitrate_kbps = budget.min(ideal_kbps(output.0, output.1, fps).max(2500)).min(budget);
+            encoder.bitrate_kbps = budget
+                .min(ideal_kbps(output.0, output.1, fps).max(2500))
+                .min(budget);
             encoder.keyframe_interval_secs = 2;
             match i.upload_kbps {
-                Some(u) => notes.push(format!("Bitrate {} kbps: 75% of your {u} kbps upload, platform cap {}", encoder.bitrate_kbps, i.platform_max_kbps)),
-                None => notes.push(format!("Bitrate {} kbps (upload speed unknown; assumed 8 Mbps)", encoder.bitrate_kbps)),
+                Some(u) => notes.push(format!(
+                    "Bitrate {} kbps: 75% of your {u} kbps upload, platform cap {}",
+                    encoder.bitrate_kbps, i.platform_max_kbps
+                )),
+                None => notes.push(format!(
+                    "Bitrate {} kbps (upload speed unknown; assumed 8 Mbps)",
+                    encoder.bitrate_kbps
+                )),
             }
             notes.push(format!("Streaming at {}×{} {fps} fps", output.0, output.1));
         }
     }
-    Recommendation { base, output, fps, encoder, notes }
+    Recommendation {
+        base,
+        output,
+        fps,
+        encoder,
+        notes,
+    }
 }
 
 /// Applies a recommendation to a copy of `settings`.
@@ -174,9 +208,22 @@ mod tests {
 
     #[test]
     fn prefers_hardware_and_right_codec() {
-        let all = enc(&["libx264", "libx265", "h264_nvenc", "hevc_nvenc", "av1_nvenc", "h264_qsv"]);
-        assert_eq!(pick_encoder(&all, Goal::Streaming).unwrap().name, "h264_nvenc");
-        assert_eq!(pick_encoder(&all, Goal::Recording).unwrap().name, "hevc_nvenc");
+        let all = enc(&[
+            "libx264",
+            "libx265",
+            "h264_nvenc",
+            "hevc_nvenc",
+            "av1_nvenc",
+            "h264_qsv",
+        ]);
+        assert_eq!(
+            pick_encoder(&all, Goal::Streaming).unwrap().name,
+            "h264_nvenc"
+        );
+        assert_eq!(
+            pick_encoder(&all, Goal::Recording).unwrap().name,
+            "hevc_nvenc"
+        );
         let sw = enc(&["libx264", "libx265", "libsvtav1"]);
         assert_eq!(pick_encoder(&sw, Goal::Recording).unwrap().name, "libx264");
         let amd = enc(&["libx264", "h264_amf", "av1_amf"]);
@@ -186,23 +233,55 @@ mod tests {
     #[test]
     fn streaming_fits_upload() {
         let w = enc(&["libx264", "h264_nvenc"]);
-        let fast = recommend(&Inputs { goal: Goal::Streaming, working: &w, display: (2560, 1440), prefer_fps: 60, upload_kbps: Some(20_000), platform_max_kbps: 8000 });
+        let fast = recommend(&Inputs {
+            goal: Goal::Streaming,
+            working: &w,
+            display: (2560, 1440),
+            prefer_fps: 60,
+            upload_kbps: Some(20_000),
+            platform_max_kbps: 8000,
+        });
         // 1440p60 needs more than the 8 Mbps platform cap, so it scales to 1080p60.
         assert_eq!((fast.output, fast.fps), ((1920, 1080), 60));
         assert!(fast.encoder.bitrate_kbps <= 8000);
 
-        let slow = recommend(&Inputs { goal: Goal::Streaming, working: &w, display: (1920, 1080), prefer_fps: 60, upload_kbps: Some(4000), platform_max_kbps: 8000 });
+        let slow = recommend(&Inputs {
+            goal: Goal::Streaming,
+            working: &w,
+            display: (1920, 1080),
+            prefer_fps: 60,
+            upload_kbps: Some(4000),
+            platform_max_kbps: 8000,
+        });
         assert!(slow.output.1 <= 720, "{:?}", slow.output);
         assert!(slow.encoder.bitrate_kbps <= 3000);
         assert_eq!(slow.encoder.rate_control, RateControl::Cbr);
 
-        let cpu = recommend(&Inputs { goal: Goal::Streaming, working: &enc(&["libx264"]), display: (3840, 2160), prefer_fps: 60, upload_kbps: Some(50_000), platform_max_kbps: 8000 });
-        assert!(cpu.output.1 <= 1080, "software stays ≤1080p live: {:?}", cpu.output);
+        let cpu = recommend(&Inputs {
+            goal: Goal::Streaming,
+            working: &enc(&["libx264"]),
+            display: (3840, 2160),
+            prefer_fps: 60,
+            upload_kbps: Some(50_000),
+            platform_max_kbps: 8000,
+        });
+        assert!(
+            cpu.output.1 <= 1080,
+            "software stays ≤1080p live: {:?}",
+            cpu.output
+        );
     }
 
     #[test]
     fn recording_uses_quality_mode_at_native() {
-        let r = recommend(&Inputs { goal: Goal::Recording, working: &enc(&["hevc_nvenc"]), display: (2560, 1440), prefer_fps: 60, upload_kbps: None, platform_max_kbps: 0 });
+        let r = recommend(&Inputs {
+            goal: Goal::Recording,
+            working: &enc(&["hevc_nvenc"]),
+            display: (2560, 1440),
+            prefer_fps: 60,
+            upload_kbps: None,
+            platform_max_kbps: 0,
+        });
         assert_eq!(r.output, (2560, 1440));
         assert_eq!(r.encoder.rate_control, RateControl::Quality);
         assert_eq!(r.fps, 60);

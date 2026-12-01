@@ -6,14 +6,54 @@ use ferrous_core::{SoundPad, SoundboardSettings};
 
 /// (id, display name, pad color, wav bytes)
 const SOUNDS: &[(&str, &str, &str, &[u8])] = &[
-    ("airhorn", "Air horn", "#c0392b", include_bytes!("../../assets/sounds/airhorn.wav")),
-    ("applause", "Applause", "#d68910", include_bytes!("../../assets/sounds/applause.wav")),
-    ("chime", "Chime", "#2e86c1", include_bytes!("../../assets/sounds/chime.wav")),
-    ("doorbell", "Doorbell", "#17a589", include_bytes!("../../assets/sounds/doorbell.wav")),
-    ("kick", "Kick", "#7d3c98", include_bytes!("../../assets/sounds/kick.wav")),
-    ("snare", "Snare", "#8e44ad", include_bytes!("../../assets/sounds/snare.wav")),
-    ("buzzer", "Buzzer", "#cb4335", include_bytes!("../../assets/sounds/buzzer.wav")),
-    ("zap", "Zap", "#28b463", include_bytes!("../../assets/sounds/zap.wav")),
+    (
+        "airhorn",
+        "Air horn",
+        "#c0392b",
+        include_bytes!("../../assets/sounds/airhorn.wav"),
+    ),
+    (
+        "applause",
+        "Applause",
+        "#d68910",
+        include_bytes!("../../assets/sounds/applause.wav"),
+    ),
+    (
+        "chime",
+        "Chime",
+        "#2e86c1",
+        include_bytes!("../../assets/sounds/chime.wav"),
+    ),
+    (
+        "doorbell",
+        "Doorbell",
+        "#17a589",
+        include_bytes!("../../assets/sounds/doorbell.wav"),
+    ),
+    (
+        "kick",
+        "Kick",
+        "#7d3c98",
+        include_bytes!("../../assets/sounds/kick.wav"),
+    ),
+    (
+        "snare",
+        "Snare",
+        "#8e44ad",
+        include_bytes!("../../assets/sounds/snare.wav"),
+    ),
+    (
+        "buzzer",
+        "Buzzer",
+        "#cb4335",
+        include_bytes!("../../assets/sounds/buzzer.wav"),
+    ),
+    (
+        "zap",
+        "Zap",
+        "#28b463",
+        include_bytes!("../../assets/sounds/zap.wav"),
+    ),
 ];
 
 /// Adds the starter pads once. Safe to call every frame: it does nothing after the first time.
@@ -51,7 +91,10 @@ mod tests {
     #[test]
     fn every_embedded_sound_is_a_real_wav() {
         for (id, _, color, bytes) in SOUNDS {
-            assert!(bytes.len() > 1000 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE", "{id} is not a wav");
+            assert!(
+                bytes.len() > 1000 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE",
+                "{id} is not a wav"
+            );
             assert_eq!(color.len(), 7, "{id} color");
         }
     }
@@ -59,7 +102,10 @@ mod tests {
     #[test]
     fn an_existing_board_is_left_alone_and_never_reseeded() {
         let mut sb = SoundboardSettings::default();
-        sb.pads.push(SoundPad { id: "mine".into(), ..Default::default() });
+        sb.pads.push(SoundPad {
+            id: "mine".into(),
+            ..Default::default()
+        });
         seed_once(&mut sb);
         assert_eq!(sb.pads.len(), 1);
         assert!(sb.starters_added);

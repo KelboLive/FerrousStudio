@@ -59,7 +59,15 @@ pub struct SharedFence {
 impl VideoFrame {
     pub fn new(width: u32, height: u32, data: Vec<u8>) -> Self {
         debug_assert_eq!(data.len(), (width * height * 4) as usize);
-        Self { width, height, data: Arc::new(data), nv12: None, nv12_jfif: false, gpu: None, src_nv12: None }
+        Self {
+            width,
+            height,
+            data: Arc::new(data),
+            nv12: None,
+            nv12_jfif: false,
+            gpu: None,
+            src_nv12: None,
+        }
     }
 
     pub fn solid(width: u32, height: u32, bgra: [u8; 4]) -> Self {
@@ -72,14 +80,30 @@ impl VideoFrame {
 
     /// A frame that exists only as a shared GPU texture.
     pub fn from_gpu(width: u32, height: u32, shared: SharedFrame) -> Self {
-        Self { width, height, data: Arc::new(Vec::new()), nv12: None, nv12_jfif: false, gpu: Some(Arc::new(shared)), src_nv12: None }
+        Self {
+            width,
+            height,
+            data: Arc::new(Vec::new()),
+            nv12: None,
+            nv12_jfif: false,
+            gpu: Some(Arc::new(shared)),
+            src_nv12: None,
+        }
     }
 
     /// A frame that exists only as NV12 (`w * h` luma bytes, then `w * h / 2` of interleaved Cb, Cr);
     /// `width` and `height` are even.
     pub fn from_nv12(width: u32, height: u32, nv12: Arc<Vec<u8>>) -> Self {
         debug_assert_eq!(nv12.len(), (width * height * 3 / 2) as usize);
-        Self { width, height, data: Arc::new(Vec::new()), nv12: None, nv12_jfif: false, gpu: None, src_nv12: Some(nv12) }
+        Self {
+            width,
+            height,
+            data: Arc::new(Vec::new()),
+            nv12: None,
+            nv12_jfif: false,
+            gpu: None,
+            src_nv12: Some(nv12),
+        }
     }
 
     /// True for a frame whose pixels only the GPU compositor can use (a shared texture or NV12 planes).
@@ -95,7 +119,9 @@ impl VideoFrame {
     /// The same picture with BGRA pixels: this frame itself unless it is NV12-only, which is converted
     /// here on the CPU (a shared GPU frame has no CPU pixels and comes back unchanged).
     pub fn to_bgra(&self) -> VideoFrame {
-        let Some(nv12) = &self.src_nv12 else { return self.clone() };
+        let Some(nv12) = &self.src_nv12 else {
+            return self.clone();
+        };
         let (w, h) = (self.width as usize, self.height as usize);
         let mut bgra = vec![0u8; w * h * 4];
         nv12_to_bgra(nv12, w, h, &mut bgra);
@@ -113,24 +139,26 @@ impl VideoFrame {
 pub fn nv12_to_bgra(nv12: &[u8], w: usize, h: usize, out: &mut [u8]) {
     use rayon::prelude::*;
     let (y_plane, uv_plane) = nv12.split_at(w * h);
-    out.par_chunks_exact_mut(w * 4 * 2).enumerate().for_each(|(pair, rows)| {
-        let uv = &uv_plane[pair * w..pair * w + w];
-        for (dy, row) in rows.chunks_exact_mut(w * 4).enumerate() {
-            let y_row = &y_plane[(pair * 2 + dy) * w..][..w];
-            for (x, px) in row.chunks_exact_mut(4).enumerate() {
-                let c = (y_row[x] as i32 - 16) * 9539;
-                let d = uv[x & !1] as i32 - 128;
-                let e = uv[(x & !1) + 1] as i32 - 128;
-                let r = (c + 14688 * e + 4096) >> 13;
-                let g = (c - 1747 * d - 4366 * e + 4096) >> 13;
-                let b = (c + 17307 * d + 4096) >> 13;
-                px[0] = b.clamp(0, 255) as u8;
-                px[1] = g.clamp(0, 255) as u8;
-                px[2] = r.clamp(0, 255) as u8;
-                px[3] = 255;
+    out.par_chunks_exact_mut(w * 4 * 2)
+        .enumerate()
+        .for_each(|(pair, rows)| {
+            let uv = &uv_plane[pair * w..pair * w + w];
+            for (dy, row) in rows.chunks_exact_mut(w * 4).enumerate() {
+                let y_row = &y_plane[(pair * 2 + dy) * w..][..w];
+                for (x, px) in row.chunks_exact_mut(4).enumerate() {
+                    let c = (y_row[x] as i32 - 16) * 9539;
+                    let d = uv[x & !1] as i32 - 128;
+                    let e = uv[(x & !1) + 1] as i32 - 128;
+                    let r = (c + 14688 * e + 4096) >> 13;
+                    let g = (c - 1747 * d - 4366 * e + 4096) >> 13;
+                    let b = (c + 17307 * d + 4096) >> 13;
+                    px[0] = b.clamp(0, 255) as u8;
+                    px[1] = g.clamp(0, 255) as u8;
+                    px[2] = r.clamp(0, 255) as u8;
+                    px[3] = 255;
+                }
             }
-        }
-    });
+        });
 }
 
 impl std::fmt::Debug for VideoFrame {
@@ -155,7 +183,11 @@ impl FramePool {
     /// A buffer of `len` bytes. Returns it and whether it is fresh (zeroed);
     /// a recycled one holds an old frame and must be fully overwritten.
     pub fn take(&mut self, len: usize) -> (Vec<u8>, bool) {
-        if let Some(i) = self.handed_out.iter().position(|a| Arc::strong_count(a) == 1 && a.len() == len) {
+        if let Some(i) = self
+            .handed_out
+            .iter()
+            .position(|a| Arc::strong_count(a) == 1 && a.len() == len)
+        {
             if let Ok(v) = Arc::try_unwrap(self.handed_out.swap_remove(i)) {
                 return (v, false);
             }

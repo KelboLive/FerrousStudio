@@ -52,13 +52,22 @@ impl MatteWorker {
             .name("background-removal".into())
             .spawn(move || run(sh, st))
             .ok();
-        Self { shared, stop, thread, last_sent: None }
+        Self {
+            shared,
+            stop,
+            thread,
+            last_sent: None,
+        }
     }
 
     /// Offers the current frame and settings; never blocks.
     pub fn submit(&mut self, frame: &VideoFrame, max_fps: u32, smoothing: f32) {
         *self.shared.params.lock() = (max_fps.max(1), smoothing.clamp(0.0, 0.95));
-        if self.last_sent.as_ref().is_some_and(|l| Arc::ptr_eq(l, &frame.data)) {
+        if self
+            .last_sent
+            .as_ref()
+            .is_some_and(|l| Arc::ptr_eq(l, &frame.data))
+        {
             return;
         }
         self.last_sent = Some(frame.data.clone());
@@ -123,7 +132,10 @@ fn run(sh: Arc<Shared>, stop: Arc<AtomicBool>) {
                     }
                 }
                 version += 1;
-                *sh.mask.lock() = Some(Arc::new(Mask { cells: smoothed.clone(), version }));
+                *sh.mask.lock() = Some(Arc::new(Mask {
+                    cells: smoothed.clone(),
+                    version,
+                }));
                 *sh.error.lock() = None;
             }
             Err(e) => *sh.error.lock() = Some(format!("Background removal: {e}")),
@@ -155,7 +167,10 @@ pub fn apply_mask(frame: &VideoFrame, mask: &Mask, threshold: f32, softness: f32
         let f = ((y as f32 + 0.5) / h as f32 * SIZE as f32 - 0.5).clamp(0.0, (SIZE - 1) as f32);
         let (y0, fy) = (f.floor() as usize, f - f.floor());
         let y1 = (y0 + 1).min(SIZE - 1);
-        let (r0, r1) = (&mask.cells[y0 * SIZE..(y0 + 1) * SIZE], &mask.cells[y1 * SIZE..(y1 + 1) * SIZE]);
+        let (r0, r1) = (
+            &mask.cells[y0 * SIZE..(y0 + 1) * SIZE],
+            &mask.cells[y1 * SIZE..(y1 + 1) * SIZE],
+        );
         for (px, &(x0, x1, fx)) in row.chunks_exact_mut(4).zip(&xs) {
             let top = r0[x0] + (r0[x1] - r0[x0]) * fx;
             let bot = r1[x0] + (r1[x1] - r1[x0]) * fx;
@@ -171,7 +186,10 @@ mod tests {
     use super::*;
 
     fn mask_of(v: f32) -> Mask {
-        Mask { cells: vec![v; SIZE * SIZE], version: 1 }
+        Mask {
+            cells: vec![v; SIZE * SIZE],
+            version: 1,
+        }
     }
 
     #[test]
@@ -182,7 +200,10 @@ mod tests {
         let mid = apply_mask(&f, &mask_of(0.5), 0.5, 0.1).data[3];
         assert!((100..=155).contains(&mid), "mid {mid}");
         // Colour is untouched.
-        assert_eq!(&apply_mask(&f, &mask_of(1.0), 0.5, 0.1).data[..3], &[10, 20, 30]);
+        assert_eq!(
+            &apply_mask(&f, &mask_of(1.0), 0.5, 0.1).data[..3],
+            &[10, 20, 30]
+        );
     }
 
     #[test]
@@ -193,7 +214,10 @@ mod tests {
         loop {
             w.submit(&f, 30, 0.0);
             if let Some(m) = w.mask() {
-                assert!(m.cells.iter().filter(|&&c| c > 0.5).count() < SIZE * SIZE / 20, "an empty frame is not a person");
+                assert!(
+                    m.cells.iter().filter(|&&c| c > 0.5).count() < SIZE * SIZE / 20,
+                    "an empty frame is not a person"
+                );
                 break;
             }
             assert!(w.error().is_none(), "{:?}", w.error());

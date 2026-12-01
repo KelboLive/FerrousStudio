@@ -26,10 +26,22 @@ pub struct Wizard {
 
 impl Wizard {
     pub fn new(current: &Settings) -> Self {
-        Self { base: current.clone(), goal: Goal::Streaming, fps: 60, upload_mbps: 10.0, know_upload: false, platform_max_kbps: 6000 }
+        Self {
+            base: current.clone(),
+            goal: Goal::Streaming,
+            fps: 60,
+            upload_mbps: 10.0,
+            know_upload: false,
+            platform_max_kbps: 6000,
+        }
     }
 
-    pub fn show(&mut self, ctx: &egui::Context, probe: &ProbeState, monitors: &[MonitorInfo]) -> Outcome {
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        probe: &ProbeState,
+        monitors: &[MonitorInfo],
+    ) -> Outcome {
         let mut out = Outcome::Open;
         let mut open = true;
         egui::Window::new("Auto-Configuration Wizard").open(&mut open).collapsible(false).default_width(480.0).show(ctx, |ui| {

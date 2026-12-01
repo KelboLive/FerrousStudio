@@ -123,7 +123,9 @@ impl Region {
             if before & 1 == 1 {
                 continue;
             }
-            unsafe { std::ptr::copy_nonoverlapping(self.slot(slot), out.as_mut_ptr(), FRAME_BYTES) };
+            unsafe {
+                std::ptr::copy_nonoverlapping(self.slot(slot), out.as_mut_ptr(), FRAME_BYTES)
+            };
             std::sync::atomic::fence(Ordering::Acquire);
             if s.load(Ordering::Relaxed) == before {
                 return true;
@@ -159,7 +161,10 @@ pub fn idle_frame() -> Vec<u8> {
 }
 
 pub fn now_ms() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 // ------------------------------------------------------------- producer
@@ -178,7 +183,8 @@ impl Producer {
     pub fn open() -> anyhow::Result<Producer> {
         #[cfg(windows)]
         {
-            let map = win::Mapping::open(NAME_GLOBAL).or_else(|_| win::Mapping::open(NAME_LOCAL))?;
+            let map =
+                win::Mapping::open(NAME_GLOBAL).or_else(|_| win::Mapping::open(NAME_LOCAL))?;
             let region = unsafe { Region::from_raw(map.ptr, REGION_BYTES) };
             if !region.is_valid() {
                 anyhow::bail!("the camera's shared memory isn't ready");
@@ -194,7 +200,10 @@ impl Producer {
     /// (Unix, for tests and tools) opens a file-backed region.
     #[cfg(unix)]
     pub fn open_file(path: &std::path::Path) -> anyhow::Result<Producer> {
-        let f = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)?;
         let mut map = unsafe { memmap2::MmapMut::map_mut(&f)? };
         let region = unsafe { Region::from_raw(map.as_mut_ptr(), map.len()) };
         if !region.is_valid() {
@@ -224,7 +233,12 @@ pub struct FileConsumer {
 #[cfg(unix)]
 impl FileConsumer {
     pub fn create(path: &std::path::Path) -> anyhow::Result<Self> {
-        let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(path)?;
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)?;
         f.set_len(REGION_BYTES as u64)?;
         let mut map = unsafe { memmap2::MmapMut::map_mut(&f)? };
         let region = unsafe { Region::from_raw(map.as_mut_ptr(), map.len()) };
@@ -294,7 +308,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn file_backed_producer_and_consumer() {
-        let path = std::env::temp_dir().join(format!("ferrous-vcam-test-{}.shm", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("ferrous-vcam-test-{}.shm", std::process::id()));
         assert!(Producer::open_file(&path).is_err(), "no camera yet");
         let c = FileConsumer::create(&path).unwrap();
         let p = Producer::open_file(&path).unwrap();

@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use ferrous_core::Settings;
 use ferrous_tiktok::live::{ChatSettings, LiveChat};
-use ferrous_tiktok::{DockConfig, DockSettings, MemoryStore, RtmpCredentials, TikTokDock, TokenStore};
+use ferrous_tiktok::{
+    DockConfig, DockSettings, MemoryStore, RtmpCredentials, TikTokDock, TokenStore,
+};
 
 pub struct TikTok {
     pub dock: TikTokDock,
@@ -39,10 +41,20 @@ fn chat_settings_path() -> std::path::PathBuf {
 impl TikTok {
     pub fn new(ctx: &egui::Context) -> Option<Self> {
         // The dock's network work runs on a small runtime of its own, off the UI thread.
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| log::warn!("TikTok dock disabled: {e}")).ok()?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| log::warn!("TikTok dock disabled: {e}"))
+            .ok()?;
         let handle = rt.handle().clone();
-        std::thread::Builder::new().name("tiktok".into()).spawn(move || rt.block_on(std::future::pending::<()>())).ok()?;
-        let store: Arc<dyn TokenStore> = match ferrous_tiktok::store::KeyringStore::new("Ferrous Studio", "streamlabs-tiktok") {
+        std::thread::Builder::new()
+            .name("tiktok".into())
+            .spawn(move || rt.block_on(std::future::pending::<()>()))
+            .ok()?;
+        let store: Arc<dyn TokenStore> = match ferrous_tiktok::store::KeyringStore::new(
+            "Ferrous Studio",
+            "streamlabs-tiktok",
+        ) {
             Ok(k) => Arc::new(k),
             Err(e) => {
                 log::warn!("TikTok: can't use Windows Credential Manager ({e}); the sign-in lasts until Ferrous Studio closes");
@@ -51,9 +63,16 @@ impl TikTok {
         };
         let saved = std::fs::read_to_string(settings_path()).unwrap_or_default();
         let settings: DockSettings = serde_json::from_str(&saved).unwrap_or_default();
-        let cfg = DockConfig { session_file: Some(ferrous_core::paths::config_dir().join("tiktok.session")), ..Default::default() };
+        let cfg = DockConfig {
+            session_file: Some(ferrous_core::paths::config_dir().join("tiktok.session")),
+            ..Default::default()
+        };
         let chat_saved = std::fs::read_to_string(chat_settings_path()).unwrap_or_default();
-        let chat = LiveChat::new(ctx.clone(), handle.clone(), serde_json::from_str::<ChatSettings>(&chat_saved).unwrap_or_default());
+        let chat = LiveChat::new(
+            ctx.clone(),
+            handle.clone(),
+            serde_json::from_str::<ChatSettings>(&chat_saved).unwrap_or_default(),
+        );
         Some(Self {
             dock: TikTokDock::new(ctx.clone(), handle, store, settings, cfg),
             chat,
@@ -88,7 +107,11 @@ impl TikTok {
         self.live_stream = r.is_ok();
         // Going live on TikTok: open the room's chat and numbers (it waits until the LIVE starts).
         if r.is_ok() && !self.chat.is_connected() {
-            let user = if self.chat.settings.username.trim().is_empty() { self.dock.username() } else { Some(self.chat.settings.username.clone()) };
+            let user = if self.chat.settings.username.trim().is_empty() {
+                self.dock.username()
+            } else {
+                Some(self.chat.settings.username.clone())
+            };
             if let Some(u) = user {
                 self.chat.connect(&u);
             }
@@ -121,13 +144,16 @@ impl TikTok {
         self.last_save = Instant::now();
         if let Ok(now) = serde_json::to_string_pretty(&self.chat.settings) {
             if now != self.chat_saved {
-                if let Err(e) = ferrous_core::paths::write_atomic(&chat_settings_path(), &now, None) {
+                if let Err(e) = ferrous_core::paths::write_atomic(&chat_settings_path(), &now, None)
+                {
                     log::warn!("TikTok: couldn't save the chat dock settings: {e}");
                 }
                 self.chat_saved = now;
             }
         }
-        let Ok(now) = serde_json::to_string_pretty(self.dock.settings()) else { return };
+        let Ok(now) = serde_json::to_string_pretty(self.dock.settings()) else {
+            return;
+        };
         if now != self.saved {
             if let Err(e) = ferrous_core::paths::write_atomic(&settings_path(), &now, None) {
                 log::warn!("TikTok: couldn't save the dock settings: {e}");
@@ -152,9 +178,16 @@ pub const MAIN_ENTRY: &str = "TikTok LIVE (main stream)";
 /// The Start Streaming popup's rows when TikTok is on, and which row the LIVE room fills: an enabled
 /// "ask each time" destination named like TikTok, or else a main-stream row added first.
 pub fn prompt_entries(settings: &Settings) -> (Vec<(String, String, String)>, usize) {
-    let mut entries: Vec<(String, String, String)> =
-        settings.destinations.iter().filter(|d| d.enabled && d.ask_each_time).map(|d| (d.name.clone(), String::new(), String::new())).collect();
-    match entries.iter().position(|(n, _, _)| n.to_ascii_lowercase().contains("tiktok")) {
+    let mut entries: Vec<(String, String, String)> = settings
+        .destinations
+        .iter()
+        .filter(|d| d.enabled && d.ask_each_time)
+        .map(|d| (d.name.clone(), String::new(), String::new()))
+        .collect();
+    match entries
+        .iter()
+        .position(|(n, _, _)| n.to_ascii_lowercase().contains("tiktok"))
+    {
         Some(i) => (entries, i),
         None => {
             entries.insert(0, (MAIN_ENTRY.to_string(), String::new(), String::new()));
@@ -181,11 +214,24 @@ mod tests {
         let mut s = Settings::default();
         let (e, i) = prompt_entries(&s);
         assert_eq!((e.len(), e[i].0.as_str()), (1, MAIN_ENTRY));
-        s.destinations.push(ferrous_core::StreamDestination { name: "TikTok".into(), enabled: true, ask_each_time: true, ..Default::default() });
-        s.destinations.push(ferrous_core::StreamDestination { name: "Kick".into(), enabled: true, ask_each_time: true, ..Default::default() });
+        s.destinations.push(ferrous_core::StreamDestination {
+            name: "TikTok".into(),
+            enabled: true,
+            ask_each_time: true,
+            ..Default::default()
+        });
+        s.destinations.push(ferrous_core::StreamDestination {
+            name: "Kick".into(),
+            enabled: true,
+            ask_each_time: true,
+            ..Default::default()
+        });
         let (e, i) = prompt_entries(&s);
         assert_eq!((e.len(), e[i].0.as_str()), (2, "TikTok"));
-        let (keys, main) = split_keys(HashMap::from([(MAIN_ENTRY.to_string(), ("rtmp://a".into(), "k".into())), ("Kick".to_string(), ("rtmp://b".into(), "j".into()))]));
+        let (keys, main) = split_keys(HashMap::from([
+            (MAIN_ENTRY.to_string(), ("rtmp://a".into(), "k".into())),
+            ("Kick".to_string(), ("rtmp://b".into(), "j".into())),
+        ]));
         assert_eq!(main, Some(("rtmp://a".to_string(), "k".to_string())));
         assert!(keys.contains_key("Kick") && keys.len() == 1);
     }

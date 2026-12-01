@@ -46,7 +46,10 @@ pub fn install_panic_hook() {
                 .map(|s| s.to_string())
                 .or_else(|| info.payload().downcast_ref::<String>().cloned())
                 .unwrap_or_else(|| "unknown error".into());
-            let at = info.location().map(|l| format!(" ({}:{})", l.file(), l.line())).unwrap_or_default();
+            let at = info
+                .location()
+                .map(|l| format!(" ({}:{})", l.file(), l.line()))
+                .unwrap_or_default();
             let _ = rfd::MessageDialog::new()
                 .set_level(rfd::MessageLevel::Error)
                 .set_title("Ferrous Studio crashed")
@@ -64,8 +67,13 @@ pub fn install_panic_hook() {
 /// in `native-crash.txt` next to the settings: the exception code and which DLL it happened in.
 #[cfg(windows)]
 pub fn install_native_crash_log() {
-    use windows::Win32::System::Diagnostics::Debug::{SetUnhandledExceptionFilter, EXCEPTION_POINTERS};
-    use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT};
+    use windows::Win32::System::Diagnostics::Debug::{
+        SetUnhandledExceptionFilter, EXCEPTION_POINTERS,
+    };
+    use windows::Win32::System::LibraryLoader::{
+        GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+        GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+    };
 
     unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
         // SAFETY: Windows passes a valid pointer; everything below only reads from it.
@@ -77,15 +85,29 @@ pub fn install_native_crash_log() {
             }
             let mut module = String::from("unknown");
             let mut handle = Default::default();
-            if GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, windows::core::PCWSTR(addr as *const u16), &mut handle).is_ok() {
+            if GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                    | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                windows::core::PCWSTR(addr as *const u16),
+                &mut handle,
+            )
+            .is_ok()
+            {
                 let mut buf = [0u16; 520];
                 let n = GetModuleFileNameW(Some(handle), &mut buf) as usize;
                 module = String::from_utf16_lossy(&buf[..n.min(buf.len())]);
             }
-            let text = format!("Ferrous Studio {} native crash: exception 0x{code:08X} at {addr:p} in {module}\n", env!("CARGO_PKG_VERSION"));
+            let text = format!(
+                "Ferrous Studio {} native crash: exception 0x{code:08X} at {addr:p} in {module}\n",
+                env!("CARGO_PKG_VERSION")
+            );
             log::error!("{text}");
             log::logger().flush();
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(ferrous_core::paths::config_dir().join("native-crash.txt")) {
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(ferrous_core::paths::config_dir().join("native-crash.txt"))
+            {
                 let _ = f.write_all(text.as_bytes());
             }
         }
@@ -99,7 +121,10 @@ pub fn install_native_crash_log() {
 
 /// `YYYYMMDD-HHMMSS` in UTC, without pulling in a date crate.
 fn chrono_like_stamp() -> String {
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
     let (days, rem) = (secs / 86_400, secs % 86_400);
     // Civil-from-days (Howard Hinnant's algorithm).
     let z = days as i64 + 719_468;
@@ -111,7 +136,12 @@ fn chrono_like_stamp() -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + i64::from(m <= 2);
-    format!("{y:04}{m:02}{d:02}-{:02}{:02}{:02}", rem / 3600, rem % 3600 / 60, rem % 60)
+    format!(
+        "{y:04}{m:02}{d:02}-{:02}{:02}{:02}",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
 }
 
 #[cfg(test)]

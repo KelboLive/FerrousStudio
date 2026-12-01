@@ -8,10 +8,17 @@ use serde::{Deserialize, Serialize};
 pub enum Command_ {
     List,
     /// Creates the source this host runs (once).
-    Create { id: String, settings: serde_json::Value },
+    Create {
+        id: String,
+        settings: serde_json::Value,
+    },
     Properties,
-    Update { settings: serde_json::Value },
-    Click { property: String },
+    Update {
+        settings: serde_json::Value,
+    },
+    Click {
+        property: String,
+    },
     Quit,
 }
 
@@ -19,12 +26,25 @@ pub enum Command_ {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "reply", rename_all = "snake_case")]
 pub enum Reply {
-    Ready { version: String },
-    Types { inputs: Vec<TypeInfo>, filters: Vec<TypeInfo> },
-    Created { width: u32, height: u32 },
-    Properties { properties: Vec<Property>, settings: serde_json::Value },
+    Ready {
+        version: String,
+    },
+    Types {
+        inputs: Vec<TypeInfo>,
+        filters: Vec<TypeInfo>,
+    },
+    Created {
+        width: u32,
+        height: u32,
+    },
+    Properties {
+        properties: Vec<Property>,
+        settings: serde_json::Value,
+    },
     Ok,
-    Error { message: String },
+    Error {
+        message: String,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -51,16 +71,42 @@ pub struct Property {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PropertyKind {
     Bool,
-    Int { min: i64, max: i64, step: i64, suffix: String },
-    Float { min: f64, max: f64, step: f64, suffix: String },
-    Text { multiline: bool, password: bool, info: bool },
-    Path { filter: String, directory: bool, save: bool },
-    List { items: Vec<(String, serde_json::Value)> },
-    Color { alpha: bool },
+    Int {
+        min: i64,
+        max: i64,
+        step: i64,
+        suffix: String,
+    },
+    Float {
+        min: f64,
+        max: f64,
+        step: f64,
+        suffix: String,
+    },
+    Text {
+        multiline: bool,
+        password: bool,
+        info: bool,
+    },
+    Path {
+        filter: String,
+        directory: bool,
+        save: bool,
+    },
+    List {
+        items: Vec<(String, serde_json::Value)>,
+    },
+    Color {
+        alpha: bool,
+    },
     Button,
     Font,
-    Group { properties: Vec<Property> },
-    Other { obs_type: i32 },
+    Group {
+        properties: Vec<Property>,
+    },
+    Other {
+        obs_type: i32,
+    },
 }
 
 /// Media stream framing: `kind:u8, width:u32, height:u32, timestamp:u64, len:u32`, then `len` bytes.
@@ -107,10 +153,31 @@ mod tests {
 
     #[test]
     fn json_shapes() {
-        assert_eq!(serde_json::to_string(&Command_::List).unwrap(), r#"{"cmd":"list"}"#);
-        let r: Reply = serde_json::from_str(r#"{"reply":"created","width":10,"height":20}"#).unwrap();
-        assert_eq!(r, Reply::Created { width: 10, height: 20 });
-        let p = Property { name: "w".into(), description: "Width".into(), visible: true, enabled: true, kind: PropertyKind::Int { min: 0, max: 10, step: 1, suffix: String::new() } };
+        assert_eq!(
+            serde_json::to_string(&Command_::List).unwrap(),
+            r#"{"cmd":"list"}"#
+        );
+        let r: Reply =
+            serde_json::from_str(r#"{"reply":"created","width":10,"height":20}"#).unwrap();
+        assert_eq!(
+            r,
+            Reply::Created {
+                width: 10,
+                height: 20
+            }
+        );
+        let p = Property {
+            name: "w".into(),
+            description: "Width".into(),
+            visible: true,
+            enabled: true,
+            kind: PropertyKind::Int {
+                min: 0,
+                max: 10,
+                step: 1,
+                suffix: String::new(),
+            },
+        };
         let s = serde_json::to_string(&p).unwrap();
         assert!(s.contains(r#""type":"int""#), "{s}");
         assert_eq!(serde_json::from_str::<Property>(&s).unwrap(), p);
@@ -118,7 +185,13 @@ mod tests {
 
     #[test]
     fn media_header_round_trip() {
-        let h = MediaHeader { kind: KIND_VIDEO, width: 1920, height: 1080, timestamp: 42, len: 1920 * 1080 * 4 };
+        let h = MediaHeader {
+            kind: KIND_VIDEO,
+            width: 1920,
+            height: 1080,
+            timestamp: 42,
+            len: 1920 * 1080 * 4,
+        };
         assert_eq!(MediaHeader::parse(&h.to_bytes()), Some(h));
     }
 }

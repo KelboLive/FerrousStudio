@@ -23,7 +23,9 @@ fn frames(w: u32, h: u32, n: usize) -> Vec<VideoFrame> {
         seed ^= seed << 5;
         seed
     };
-    let tex: Vec<u8> = (0..(w * h) as usize).map(|_| (rnd() & 0x3f) as u8).collect();
+    let tex: Vec<u8> = (0..(w * h) as usize)
+        .map(|_| (rnd() & 0x3f) as u8)
+        .collect();
     (0..n)
         .map(|k| {
             let mut d = vec![0u8; (w * h * 4) as usize];
@@ -33,7 +35,10 @@ fn frames(w: u32, h: u32, n: usize) -> Vec<VideoFrame> {
                     let i = (y * w as usize + x) * 4;
                     let t = tex[(y * w as usize + (x + shift) % w as usize) % tex.len()];
                     // Gradient sky/ground plus texture plus a moving bright box.
-                    let in_box = (x + shift * 3) % w as usize > 400 && (x + shift * 3) % (w as usize) < 700 && y > h as usize / 3 && y < h as usize / 2;
+                    let in_box = (x + shift * 3) % w as usize > 400
+                        && (x + shift * 3) % (w as usize) < 700
+                        && y > h as usize / 3
+                        && y < h as usize / 2;
                     d[i] = (x * 255 / w as usize) as u8 / 2 + t;
                     d[i + 1] = (y * 255 / h as usize) as u8 / 2 + t;
                     d[i + 2] = if in_box { 240 } else { 60 + t };
@@ -57,15 +62,33 @@ fn main() {
     let fps: u32 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(60);
     let pin = args.get(5).cloned().unwrap_or_default();
     let codec = match codec_arg {
-        "jpeg85" => LinkCodec::Jpeg { quality: 85, full_chroma: false },
-        "jpeg95" => LinkCodec::Jpeg { quality: 95, full_chroma: false },
+        "jpeg85" => LinkCodec::Jpeg {
+            quality: 85,
+            full_chroma: false,
+        },
+        "jpeg95" => LinkCodec::Jpeg {
+            quality: 95,
+            full_chroma: false,
+        },
         "lossless" => LinkCodec::Lossless,
-        c if c.starts_with("x264:") => LinkCodec::Hardware { encoder: "libx264".into(), bitrate_kbps: c[5..].parse().unwrap(), preset: 6 },
+        c if c.starts_with("x264:") => LinkCodec::Hardware {
+            encoder: "libx264".into(),
+            bitrate_kbps: c[5..].parse().unwrap(),
+            preset: 6,
+        },
         c => panic!("unknown codec {c}"),
     };
     let ffmpeg = ferrous_encode::ffmpeg::locate("");
     // FERROUS_BENCH_STATIC=1: the same frame buffer every tick, like a static scene.
-    let src = frames(w, h, if std::env::var_os("FERROUS_BENCH_STATIC").is_some() { 1 } else { 16 });
+    let src = frames(
+        w,
+        h,
+        if std::env::var_os("FERROUS_BENCH_STATIC").is_some() {
+            1
+        } else {
+            16
+        },
+    );
     let sender = LinkSender::start(SenderConfig {
         name: "bench".into(),
         codec,
@@ -93,14 +116,18 @@ fn main() {
     let shown = {
         let rx = rx.clone();
         std::thread::spawn(move || {
-            let (mut ticks, mut fresh, mut last): (u32, u32, Option<std::sync::Arc<Vec<u8>>>) = (0, 0, None);
+            let (mut ticks, mut fresh, mut last): (u32, u32, Option<std::sync::Arc<Vec<u8>>>) =
+                (0, 0, None);
             let t0 = Instant::now();
             let mut next = Instant::now();
             while t0.elapsed() < Duration::from_secs(secs) {
                 next += Duration::from_secs_f64(1.0 / 60.0);
                 if let Some(f) = rx.latest_frame() {
                     ticks += 1;
-                    if !last.as_ref().is_some_and(|l| std::sync::Arc::ptr_eq(l, &f.data)) {
+                    if !last
+                        .as_ref()
+                        .is_some_and(|l| std::sync::Arc::ptr_eq(l, &f.data))
+                    {
                         fresh += 1;
                         last = Some(f.data.clone());
                     }
@@ -113,7 +140,12 @@ fn main() {
         })
     };
     let start = Instant::now();
-    let base = (rx.stats.frames.load(Ordering::Relaxed), sender.stats.frames_dropped.load(Ordering::Relaxed), sender.stats.frames_skipped.load(Ordering::Relaxed), sender.stats.bytes_sent.load(Ordering::Relaxed));
+    let base = (
+        rx.stats.frames.load(Ordering::Relaxed),
+        sender.stats.frames_dropped.load(Ordering::Relaxed),
+        sender.stats.frames_skipped.load(Ordering::Relaxed),
+        sender.stats.bytes_sent.load(Ordering::Relaxed),
+    );
     let mut next = Instant::now();
     let mut i = 0usize;
     let mut disconnects = 0;

@@ -20,8 +20,17 @@ use parking_lot::Mutex;
 use crate::{AudioSink, Source};
 
 pub enum Input<'a> {
-    Media { input: &'a str, looping: bool, hw_decode: bool },
-    Device { device: &'a str, resolution: Option<[u32; 2]>, fps: Option<u32>, audio_device: Option<&'a str> },
+    Media {
+        input: &'a str,
+        looping: bool,
+        hw_decode: bool,
+    },
+    Device {
+        device: &'a str,
+        resolution: Option<[u32; 2]>,
+        fps: Option<u32>,
+        audio_device: Option<&'a str>,
+    },
 }
 
 /// Whether a media input has an audio stream, via `ffmpeg -i` stream listing.
@@ -33,7 +42,9 @@ fn media_has_audio(ffmpeg_path: &Path, input: &str) -> bool {
         .stderr(Stdio::piped())
         .output();
     match out {
-        Ok(o) => String::from_utf8_lossy(&o.stderr).lines().any(|l| l.contains("Stream #") && l.contains("Audio:")),
+        Ok(o) => String::from_utf8_lossy(&o.stderr)
+            .lines()
+            .any(|l| l.contains("Stream #") && l.contains("Audio:")),
         Err(_) => false,
     }
 }
@@ -54,7 +65,11 @@ fn loop_list(input: &str) -> Option<String> {
     }
     let abs = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     // Forward slashes work on Windows too, and need no escaping; only a quote must be escaped.
-    let name = abs.to_string_lossy().trim_start_matches(r"\\?\").replace('\\', "/").replace('\'', "'\\''");
+    let name = abs
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .replace('\\', "/")
+        .replace('\'', "'\\''");
     let mut hash = 0xcbf29ce484222325u64;
     for b in name.bytes() {
         hash = (hash ^ u64::from(b)).wrapping_mul(0x100000001b3);
@@ -74,7 +89,11 @@ fn loop_list(input: &str) -> Option<String> {
 pub fn input_args(input: &Input<'_>) -> Vec<String> {
     let mut a: Vec<String> = Vec::new();
     match input {
-        Input::Media { input, looping, hw_decode } => {
+        Input::Media {
+            input,
+            looping,
+            hw_decode,
+        } => {
             // Read at native speed, like playing it.
             a.push("-re".into());
             let list = if *looping { loop_list(input) } else { None };
@@ -86,13 +105,30 @@ pub fn input_args(input: &Input<'_>) -> Vec<String> {
                 a.extend(["-hwaccel".into(), "auto".into()]);
             }
             match list {
-                Some(list) => a.extend(["-f".into(), "concat".into(), "-safe".into(), "0".into(), "-i".into(), list]),
+                Some(list) => a.extend([
+                    "-f".into(),
+                    "concat".into(),
+                    "-safe".into(),
+                    "0".into(),
+                    "-i".into(),
+                    list,
+                ]),
                 None => a.extend(["-i".into(), input.to_string()]),
             }
         }
-        Input::Device { device, resolution, fps, audio_device } => {
+        Input::Device {
+            device,
+            resolution,
+            fps,
+            audio_device,
+        } => {
             #[cfg(windows)]
-            a.extend(["-f".into(), "dshow".into(), "-rtbufsize".into(), "256M".into()]);
+            a.extend([
+                "-f".into(),
+                "dshow".into(),
+                "-rtbufsize".into(),
+                "256M".into(),
+            ]);
             #[cfg(not(windows))]
             a.extend(["-f".into(), "v4l2".into()]);
             if let Some([w, h]) = resolution {
@@ -124,12 +160,13 @@ pub fn parse_output_size(line: &str) -> Option<(u32, u32)> {
     if !(line.contains("Video: rawvideo") && line.contains("bgra")) {
         return None;
     }
-    line.split(|c: char| c == ',' || c.is_whitespace()).find_map(|tok| {
-        let (w, h) = tok.split_once('x')?;
-        let w: u32 = w.parse().ok()?;
-        let h: u32 = h.parse().ok()?;
-        (w > 0 && h > 0).then_some((w, h))
-    })
+    line.split(|c: char| c == ',' || c.is_whitespace())
+        .find_map(|tok| {
+            let (w, h) = tok.split_once('x')?;
+            let w: u32 = w.parse().ok()?;
+            let h: u32 = h.parse().ok()?;
+            (w > 0 && h > 0).then_some((w, h))
+        })
 }
 
 /// Reuses frame buffers. A new 8 MB buffer (1080p BGRA) for every frame meant allocating and zeroing about
@@ -145,7 +182,9 @@ impl FramePool {
     /// A buffer of `len` bytes (contents are overwritten by the caller).
     fn take(&mut self, len: usize) -> Vec<u8> {
         for _ in 0..self.waiting.len() {
-            let Some(a) = self.waiting.pop_front() else { break };
+            let Some(a) = self.waiting.pop_front() else {
+                break;
+            };
             match Arc::try_unwrap(a) {
                 Ok(v) => self.free.push(v),
                 Err(a) => self.waiting.push_back(a),
@@ -177,23 +216,44 @@ pub struct FfmpegSource {
 }
 
 impl FfmpegSource {
-    pub fn start(ffmpeg_path: &Path, input: Input<'_>, audio: Option<AudioSink>) -> anyhow::Result<Self> {
+    pub fn start(
+        ffmpeg_path: &Path,
+        input: Input<'_>,
+        audio: Option<AudioSink>,
+    ) -> anyhow::Result<Self> {
         let want_audio = audio.is_some()
             && match &input {
                 Input::Media { input, .. } => media_has_audio(ffmpeg_path, input),
                 Input::Device { audio_device, .. } => audio_device.is_some(),
             };
-        let restart_on_exit = matches!(input, Input::Device { .. } | Input::Media { looping: true, .. });
+        let restart_on_exit = matches!(
+            input,
+            Input::Device { .. } | Input::Media { looping: true, .. }
+        );
 
-        let listener = if want_audio { Some(TcpListener::bind("127.0.0.1:0")?) } else { None };
-        let mut args: Vec<String> =
-            ["-hide_banner", "-loglevel", "info", "-nostdin"].iter().map(|s| s.to_string()).collect();
+        let listener = if want_audio {
+            Some(TcpListener::bind("127.0.0.1:0")?)
+        } else {
+            None
+        };
+        let mut args: Vec<String> = ["-hide_banner", "-loglevel", "info", "-nostdin"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
         args.extend(input_args(&input));
-        args.extend(["-map", "0:v:0", "-f", "rawvideo", "-pix_fmt", "bgra", "pipe:1"].iter().map(|s| s.to_string()));
+        args.extend(
+            [
+                "-map", "0:v:0", "-f", "rawvideo", "-pix_fmt", "bgra", "pipe:1",
+            ]
+            .iter()
+            .map(|s| s.to_string()),
+        );
         if let Some(l) = &listener {
             let port = l.local_addr()?.port();
             args.extend(
-                ["-map", "0:a:0", "-f", "f32le", "-ar", "48000", "-ac", "2"].iter().map(|s| s.to_string()),
+                ["-map", "0:a:0", "-f", "f32le", "-ar", "48000", "-ac", "2"]
+                    .iter()
+                    .map(|s| s.to_string()),
             );
             args.push(format!("tcp://127.0.0.1:{port}"));
         }
@@ -241,7 +301,10 @@ impl FfmpegSource {
                         }
                     }
                     let lower = l.to_ascii_lowercase();
-                    if lower.contains("error") || lower.contains("could not") || lower.contains("no such") {
+                    if lower.contains("error")
+                        || lower.contains("could not")
+                        || lower.contains("no such")
+                    {
                         let mut e = errors.lock();
                         e.push(l.trim().to_string());
                         if e.len() > 20 {
@@ -253,11 +316,15 @@ impl FfmpegSource {
         };
 
         let video_thread = {
-            let (latest, alive, stop, errors) = (latest.clone(), alive.clone(), stop.clone(), errors.clone());
+            let (latest, alive, stop, errors) =
+                (latest.clone(), alive.clone(), stop.clone(), errors.clone());
             thread::spawn(move || {
                 let mut out = stdout;
                 let Ok((w, h)) = size_rx.recv_timeout(Duration::from_secs(20)) else {
-                    log::warn!("source never produced video: {}", errors.lock().last().cloned().unwrap_or_default());
+                    log::warn!(
+                        "source never produced video: {}",
+                        errors.lock().last().cloned().unwrap_or_default()
+                    );
                     alive.store(false, Ordering::Relaxed);
                     return;
                 };
@@ -304,19 +371,32 @@ impl FfmpegSource {
                             let whole = pending.len() / 8 * 8; // complete stereo frames
                             samples.clear();
                             samples.extend(
-                                pending[..whole].chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+                                pending[..whole]
+                                    .chunks_exact(4)
+                                    .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
                             );
                             pending.drain(..whole);
                             sink(&samples);
                         }
-                        Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            ) => {}
                         Err(_) => break,
                     }
                 }
             }));
         }
 
-        Ok(Self { latest, alive, stop, child, threads, restart_on_exit })
+        Ok(Self {
+            latest,
+            alive,
+            stop,
+            child,
+            threads,
+            restart_on_exit,
+        })
     }
 }
 
@@ -359,7 +439,15 @@ fn list_devices(ffmpeg_path: &Path) -> (Vec<String>, Vec<String>) {
     #[cfg(windows)]
     {
         let out = ffmpeg::command(ffmpeg_path)
-            .args(["-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"])
+            .args([
+                "-hide_banner",
+                "-list_devices",
+                "true",
+                "-f",
+                "dshow",
+                "-i",
+                "dummy",
+            ])
             .stdin(Stdio::null())
             .output();
         match out {
@@ -401,7 +489,9 @@ pub fn parse_dshow_devices(text: &str) -> (Vec<String>, Vec<String>) {
         if body.starts_with("Alternative name") || !body.starts_with('"') {
             continue;
         }
-        let Some(end) = body[1..].find('"') else { continue };
+        let Some(end) = body[1..].find('"') else {
+            continue;
+        };
         let name = body[1..1 + end].to_string();
         let rest = &body[2 + end..];
         let kind = if rest.contains("(video)") {
@@ -448,17 +538,32 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let clip = dir.join("it's a clip.mp4");
         std::fs::write(&clip, b"x").unwrap();
-        let a = input_args(&Input::Media { input: clip.to_str().unwrap(), looping: true, hw_decode: false });
+        let a = input_args(&Input::Media {
+            input: clip.to_str().unwrap(),
+            looping: true,
+            hw_decode: false,
+        });
         assert!(a.windows(2).any(|w| w == ["-f", "concat"]), "{a:?}");
         assert!(!a.iter().any(|x| x == "-stream_loop"));
         let list = std::fs::read_to_string(a.last().unwrap()).unwrap();
         assert!(list.starts_with("ffconcat version 1.0\n"));
         assert_eq!(list.lines().count(), 1 + LOOP_REPEATS);
-        assert!(list.contains("it'\\''s a clip.mp4"), "the quote must be escaped");
+        assert!(
+            list.contains("it'\\''s a clip.mp4"),
+            "the quote must be escaped"
+        );
         // A URL, or a missing file, keeps FFmpeg's own loop; a one-shot file isn't looped at all.
-        let url = input_args(&Input::Media { input: "http://example.com/a.mp4", looping: true, hw_decode: false });
+        let url = input_args(&Input::Media {
+            input: "http://example.com/a.mp4",
+            looping: true,
+            hw_decode: false,
+        });
         assert!(url.iter().any(|x| x == "-stream_loop"));
-        let once = input_args(&Input::Media { input: clip.to_str().unwrap(), looping: false, hw_decode: false });
+        let once = input_args(&Input::Media {
+            input: clip.to_str().unwrap(),
+            looping: false,
+            hw_decode: false,
+        });
         assert!(!once.iter().any(|x| x == "concat" || x == "-stream_loop"));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -486,6 +591,9 @@ mod tests {
     fn parses_output_size() {
         let l = "  Stream #0:0: Video: rawvideo (BGRA / 0x41524742), bgra(pc, gbr/unknown/unknown, progressive), 1280x720 [SAR 1:1 DAR 16:9], q=2-31, 884736 kb/s, 30 fps";
         assert_eq!(parse_output_size(l), Some((1280, 720)));
-        assert_eq!(parse_output_size("Stream #0:0: Video: h264, yuv420p, 1920x1080"), None);
+        assert_eq!(
+            parse_output_size("Stream #0:0: Video: h264, yuv420p, 1920x1080"),
+            None
+        );
     }
 }

@@ -15,8 +15,8 @@ pub mod store;
 
 pub use api::{AccountInfo, Category, LiveSession, StreamlabsClient};
 pub use auth::LoginFlow;
-pub use error::{Error, Result};
-pub use service::{LiveParams, RtmpCredentials, RtmpHost, TikTokLive};
 #[cfg(feature = "egui")]
 pub use dock::{DockConfig, DockSettings, PanelAction, PanelHost, TikTokDock};
+pub use error::{Error, Result};
+pub use service::{LiveParams, RtmpCredentials, RtmpHost, TikTokLive};
 pub use store::{MemoryStore, TokenStore};

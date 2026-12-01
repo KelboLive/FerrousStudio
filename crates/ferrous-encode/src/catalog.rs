@@ -59,19 +59,35 @@ pub struct EncoderInfo {
 
 impl EncoderInfo {
     pub fn display_name(&self) -> String {
-        format!("{} {} ({})", self.vendor.label(), self.codec.label(), self.name)
+        format!(
+            "{} {} ({})",
+            self.vendor.label(),
+            self.codec.label(),
+            self.name
+        )
     }
 }
 
 const X26X_PRESETS: &[&str] = &[
-    "ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow",
+    "ultrafast",
+    "superfast",
+    "veryfast",
+    "faster",
+    "fast",
+    "medium",
+    "slow",
+    "slower",
+    "veryslow",
 ];
 const NVENC_PRESETS: &[&str] = &["p1", "p2", "p3", "p4", "p5", "p6", "p7"];
-const QSV_PRESETS: &[&str] = &["veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow"];
+const QSV_PRESETS: &[&str] = &[
+    "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow",
+];
 const AMF_PRESETS: &[&str] = &["speed", "balanced", "quality"];
 const AMF_AV1_PRESETS: &[&str] = &["speed", "balanced", "quality", "high_quality"];
-const SVT_PRESETS: &[&str] =
-    &["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13"];
+const SVT_PRESETS: &[&str] = &[
+    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13",
+];
 const AOM_PRESETS: &[&str] = &["0", "1", "2", "3", "4", "5", "6", "7", "8"];
 const NONE: &[&str] = &[];
 

@@ -78,14 +78,19 @@ impl Checker {
 
     fn spawn(&mut self, manual: bool) {
         let (tx, rx) = std::sync::mpsc::channel();
-        let spawned = std::thread::Builder::new().name("update check".into()).spawn(move || {
-            // A startup check waits until the window and the first frame are up, so the launch
-            // itself is not competing with a network request.
-            if !manual {
-                std::thread::sleep(Duration::from_secs(8));
-            }
-            let _ = tx.send(Outcome { result: fetch(), manual });
-        });
+        let spawned = std::thread::Builder::new()
+            .name("update check".into())
+            .spawn(move || {
+                // A startup check waits until the window and the first frame are up, so the launch
+                // itself is not competing with a network request.
+                if !manual {
+                    std::thread::sleep(Duration::from_secs(8));
+                }
+                let _ = tx.send(Outcome {
+                    result: fetch(),
+                    manual,
+                });
+            });
         match spawned {
             Ok(_) => self.rx = Some(rx),
             Err(e) => log::warn!("couldn't start the update check: {e}"),
@@ -95,16 +100,26 @@ impl Checker {
 
 /// `Ok(Some(release))` if GitHub has a newer release, `Ok(None)` if this is the latest.
 fn fetch() -> Result<Option<Release>, String> {
-    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(10))).build().into();
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(10)))
+        .build()
+        .into();
     let mut response = agent
         .get(LATEST_URL)
         .header("Accept", "application/vnd.github+json")
-        .header("User-Agent", concat!("FerrousStudio/", env!("CARGO_PKG_VERSION")))
+        .header(
+            "User-Agent",
+            concat!("FerrousStudio/", env!("CARGO_PKG_VERSION")),
+        )
         .call()
         .map_err(|e| e.to_string())?;
-    let body = response.body_mut().read_to_string().map_err(|e| e.to_string())?;
+    let body = response
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| e.to_string())?;
     let release = parse_latest(&body).ok_or("GitHub's answer could not be read")?;
-    let latest = parse_version(&release.version).ok_or("the release has an unexpected version number")?;
+    let latest =
+        parse_version(&release.version).ok_or("the release has an unexpected version number")?;
     let current = parse_version(CURRENT).ok_or("this build's version number could not be read")?;
     Ok((latest > current).then_some(release))
 }
@@ -113,15 +128,26 @@ fn fetch() -> Result<Option<Release>, String> {
 /// ignored (the endpoint normally excludes them, but the check must not advertise one anyway).
 fn parse_latest(json: &str) -> Option<Release> {
     let value: serde_json::Value = serde_json::from_str(json).ok()?;
-    let flag = |name: &str| value.get(name).and_then(serde_json::Value::as_bool).unwrap_or(false);
+    let flag = |name: &str| {
+        value
+            .get(name)
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    };
     if flag("draft") || flag("prerelease") {
         return None;
     }
     let tag = value.get("tag_name")?.as_str()?;
     let version = tag.trim_start_matches(['v', 'V']);
     parse_version(version)?;
-    let url = value.get("html_url").and_then(serde_json::Value::as_str).unwrap_or(RELEASES_URL);
-    Some(Release { version: version.to_string(), url: url.to_string() })
+    let url = value
+        .get("html_url")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(RELEASES_URL);
+    Some(Release {
+        version: version.to_string(),
+        url: url.to_string(),
+    })
 }
 
 /// A plain `major.minor.patch`, compared numerically (1.10 after 1.9).
@@ -141,7 +167,11 @@ fn parse_version(text: &str) -> Option<Version> {
     if parts.next().is_some() {
         return None;
     }
-    Some(Version { major, minor, patch })
+    Some(Version {
+        major,
+        minor,
+        patch,
+    })
 }
 
 #[cfg(test)]

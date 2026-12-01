@@ -60,7 +60,9 @@ enum Page {
 
 pub enum Outcome {
     Open,
-    Close { completed: bool },
+    Close {
+        completed: bool,
+    },
     /// Boxed: returned every frame, and Settings is large.
     Apply(Box<Settings>),
 }
@@ -82,8 +84,20 @@ pub struct Setup {
 /// Which encoders to benchmark: the best hardware H.264 and HEVC/AV1, plus x264.
 fn pick_encoders(working: &[&'static EncoderInfo]) -> Vec<&'static EncoderInfo> {
     let mut v: Vec<&'static EncoderInfo> = Vec::new();
-    let hw = |c: Codec| working.iter().copied().find(|e| e.vendor.is_hardware() && e.codec == c);
-    for e in [hw(Codec::H264), hw(Codec::Hevc).or(hw(Codec::Av1)), working.iter().copied().find(|e| e.name == "libx264")].into_iter().flatten() {
+    let hw = |c: Codec| {
+        working
+            .iter()
+            .copied()
+            .find(|e| e.vendor.is_hardware() && e.codec == c)
+    };
+    for e in [
+        hw(Codec::H264),
+        hw(Codec::Hevc).or(hw(Codec::Av1)),
+        working.iter().copied().find(|e| e.name == "libx264"),
+    ]
+    .into_iter()
+    .flatten()
+    {
         if !v.iter().any(|x| x.name == e.name) {
             v.push(e);
         }
@@ -110,7 +124,11 @@ impl Setup {
     fn start(&mut self, probe: &ProbeState, display: (u32, u32), ffmpeg: PathBuf) {
         let ProbeState::Done(p) = probe else { return };
         let encoders = pick_encoders(&p.working);
-        let candidates: Vec<(u32, u32, u32)> = ferrous_bench::CANDIDATES.iter().copied().filter(|(_, h, _)| *h <= display.1.max(720)).collect();
+        let candidates: Vec<(u32, u32, u32)> = ferrous_bench::CANDIDATES
+            .iter()
+            .copied()
+            .filter(|(_, h, _)| *h <= display.1.max(720))
+            .collect();
         let resolutions: Vec<(u32, u32)> = {
             let mut r: Vec<(u32, u32)> = candidates.iter().map(|(w, h, _)| (*w, *h)).collect();
             r.dedup();
@@ -118,10 +136,21 @@ impl Setup {
         };
         let prog = Arc::new(Mutex::new(Progress::default()));
         let platform = self.platform;
-        let (test_upload, test_ingests) = (self.test_upload && platform != Platform::RecordingOnly, self.test_ingests && platform != Platform::RecordingOnly);
+        let (test_upload, test_ingests) = (
+            self.test_upload && platform != Platform::RecordingOnly,
+            self.test_ingests && platform != Platform::RecordingOnly,
+        );
         let key = self.twitch_key.trim().to_string();
-        let custom: Vec<String> = self.custom_servers.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
-        prog.lock().total = encoders.len() * candidates.len() + resolutions.len() + test_upload as usize + test_ingests as usize;
+        let custom: Vec<String> = self
+            .custom_servers
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        prog.lock().total = encoders.len() * candidates.len()
+            + resolutions.len()
+            + test_upload as usize
+            + test_ingests as usize;
         let p2 = prog.clone();
         let gpu = self.base.video.renderer != ferrous_core::RendererMode::Cpu;
         std::thread::spawn(move || {
@@ -139,7 +168,12 @@ impl Setup {
                 for &(w, h, f) in &candidates {
                     match ferrous_bench::bench_encoder(&ffmpeg, enc, w, h, f, 2.5) {
                         Ok(r) => {
-                            log(format!("{} {w}×{h}@{f}: {:.0} fps {}", enc.name, r.achieved_fps, if r.realtime() { "✔" } else { "✖ too slow" }));
+                            log(format!(
+                                "{} {w}×{h}@{f}: {:.0} fps {}",
+                                enc.name,
+                                r.achieved_fps,
+                                if r.realtime() { "✔" } else { "✖ too slow" }
+                            ));
                             p2.lock().report.encoders.push(r);
                         }
                         Err(e) => {
@@ -168,14 +202,28 @@ impl Setup {
                         Vec::new()
                     }),
                     Platform::YouTube => ingest::youtube(),
-                    Platform::Custom => custom.iter().map(|s| ingest::Ingest { name: s.clone(), server: s.clone(), priority: 0, backup: false }).collect(),
+                    Platform::Custom => custom
+                        .iter()
+                        .map(|s| ingest::Ingest {
+                            name: s.clone(),
+                            server: s.clone(),
+                            priority: 0,
+                            backup: false,
+                        })
+                        .collect(),
                     _ => Vec::new(),
                 };
                 let mut ranked = ingest::rank(list, 5);
                 // Twitch bandwidth test on the 3 lowest-latency servers (doesn't go live).
                 if platform == Platform::Twitch && !key.is_empty() {
                     for r in ranked.iter_mut().filter(|r| r.rtt_ms.is_some()).take(3) {
-                        match ingest::twitch_bandwidth_test(&ffmpeg, &r.ingest.server, &key, 8000, 8) {
+                        match ingest::twitch_bandwidth_test(
+                            &ffmpeg,
+                            &r.ingest.server,
+                            &key,
+                            8000,
+                            8,
+                        ) {
                             Ok(k) => r.bandwidth_kbps = Some(k),
                             Err(e) => r.error = Some(e.to_string()),
                         }
@@ -190,7 +238,13 @@ impl Setup {
         self.page = Page::Running(prog);
     }
 
-    pub fn show(&mut self, ctx: &egui::Context, probe: &ProbeState, display: (u32, u32), ffmpeg: PathBuf) -> Outcome {
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        probe: &ProbeState,
+        display: (u32, u32),
+        ffmpeg: PathBuf,
+    ) -> Outcome {
         let mut out = Outcome::Open;
         let mut open = true;
         let mut next: Option<Page> = None;
@@ -350,7 +404,15 @@ impl Setup {
         out
     }
 
-    fn apply(&self, display: (u32, u32), stream: bool, record: bool, s: &Recommendation, r: &Recommendation, ingest: Option<ingest::Ingest>) -> Settings {
+    fn apply(
+        &self,
+        display: (u32, u32),
+        stream: bool,
+        record: bool,
+        s: &Recommendation,
+        r: &Recommendation,
+        ingest: Option<ingest::Ingest>,
+    ) -> Settings {
         let mut st = self.base.clone();
         st.video.base_width = display.0;
         st.video.base_height = display.1;
@@ -363,7 +425,10 @@ impl Setup {
                 st.stream.service = self.platform.label().to_string();
                 st.stream.server = i.server;
             }
-            if self.platform == Platform::Twitch && !self.twitch_key.trim().is_empty() && st.stream.key.is_empty() {
+            if self.platform == Platform::Twitch
+                && !self.twitch_key.trim().is_empty()
+                && st.stream.key.is_empty()
+            {
                 st.stream.key = self.twitch_key.trim().to_string();
             }
         }
@@ -371,7 +436,8 @@ impl Setup {
             st.record.same_as_stream = false;
             st.record.encoder = r.encoder.clone();
             // Record at full quality even if the stream is scaled down.
-            st.record.output_size = (r.output != (st.video.output_width, st.video.output_height)).then_some(r.output);
+            st.record.output_size =
+                (r.output != (st.video.output_width, st.video.output_height)).then_some(r.output);
             if !stream {
                 st.video.fps = r.fps;
                 st.video.output_width = r.output.0;
@@ -386,7 +452,10 @@ impl Setup {
 
 fn rec_card(ui: &mut egui::Ui, title: &str, r: &Recommendation, apply: &mut bool) {
     theme::card().show(ui, |ui| {
-        ui.checkbox(apply, RichText::new(format!("Apply {title} settings")).strong());
+        ui.checkbox(
+            apply,
+            RichText::new(format!("Apply {title} settings")).strong(),
+        );
         egui::Grid::new(title).num_columns(2).show(ui, |ui| {
             ui.label("Resolution");
             ui.label(format!("{}×{}", r.output.0, r.output.1));
@@ -402,13 +471,19 @@ fn rec_card(ui: &mut egui::Ui, title: &str, r: &Recommendation, apply: &mut bool
                 _ => "Quality",
             });
             ui.label(match r.encoder.rate_control {
-                ferrous_core::RateControl::Cbr | ferrous_core::RateControl::Vbr => format!("{} kbps", r.encoder.bitrate_kbps),
+                ferrous_core::RateControl::Cbr | ferrous_core::RateControl::Vbr => {
+                    format!("{} kbps", r.encoder.bitrate_kbps)
+                }
                 _ => format!("CQ {}", r.encoder.quality),
             });
             ui.end_row();
         });
         for n in &r.notes {
-            ui.label(RichText::new(format!("• {n}")).small().color(theme::muted()));
+            ui.label(
+                RichText::new(format!("• {n}"))
+                    .small()
+                    .color(theme::muted()),
+            );
         }
     });
 }

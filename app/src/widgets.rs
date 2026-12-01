@@ -35,25 +35,59 @@ pub const TOOLBAR_HEIGHT: f32 = 34.0;
 
 pub fn toolbar(ui: &mut egui::Ui, count: usize, add: impl FnOnce(&mut egui::Ui, &Toolbar)) {
     let line = ui.available_rect_before_wrap();
-    ui.painter().hline(line.x_range(), line.top(), egui::Stroke::new(1.0, theme::border()));
+    ui.painter().hline(
+        line.x_range(),
+        line.top(),
+        egui::Stroke::new(1.0, theme::border()),
+    );
     ui.add_space(5.0);
     let gap = 4.0;
-    let w = ((ui.available_width() - gap * (count.max(1) as f32 - 1.0)) / count.max(1) as f32).clamp(18.0, 32.0);
+    let w = ((ui.available_width() - gap * (count.max(1) as f32 - 1.0)) / count.max(1) as f32)
+        .clamp(18.0, 32.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
-        add(ui, &Toolbar { size: Vec2::new(w, 24.0) });
+        add(
+            ui,
+            &Toolbar {
+                size: Vec2::new(w, 24.0),
+            },
+        );
     });
 }
 
 impl Toolbar {
-    pub fn button(&self, ui: &mut egui::Ui, glyph: &str, tip: &str, enabled: bool) -> egui::Response {
-        let b = egui::Button::new(egui::RichText::new(glyph).size(14.0)).min_size(self.size).corner_radius(6);
-        ui.add_enabled(enabled, b).on_hover_text(tip).on_disabled_hover_text(tip)
+    pub fn button(
+        &self,
+        ui: &mut egui::Ui,
+        glyph: &str,
+        tip: &str,
+        enabled: bool,
+    ) -> egui::Response {
+        let b = egui::Button::new(egui::RichText::new(glyph).size(14.0))
+            .min_size(self.size)
+            .corner_radius(6);
+        ui.add_enabled(enabled, b)
+            .on_hover_text(tip)
+            .on_disabled_hover_text(tip)
     }
 }
 
 pub fn section_title(ui: &mut egui::Ui, text: &str) {
-    ui.label(egui::RichText::new(text.to_uppercase()).small().strong().color(theme::muted()));
+    ui.label(
+        egui::RichText::new(text.to_uppercase())
+            .small()
+            .strong()
+            .color(theme::muted()),
+    );
+}
+
+/// The outline for a keyboard-focused widget. egui paints built-in widgets with the "active"
+/// visuals when they have focus; hand-painted ones draw this stroke themselves.
+pub fn focus_stroke() -> egui::Stroke {
+    egui::Stroke::new(
+        if theme::high_contrast() { 3.0 } else { 2.0 },
+        theme::accent(),
+    )
 }
 
 /// Big primary action button (Start Streaming / Start Recording).
@@ -61,7 +95,11 @@ pub fn section_title(ui: &mut egui::Ui, text: &str) {
 pub fn action_button_h(ui: &mut egui::Ui, text: &str, active: bool, height: f32) -> egui::Response {
     let size = Vec2::new(ui.available_width(), height);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
-    let base = if active { theme::live() } else { theme::surface() };
+    let base = if active {
+        theme::live()
+    } else {
+        theme::surface()
+    };
     let fill = if resp.is_pointer_button_down_on() {
         base.gamma_multiply(0.8)
     } else if resp.hovered() {
@@ -74,14 +112,33 @@ pub fn action_button_h(ui: &mut egui::Ui, text: &str, active: bool, height: f32)
     let gradient = !active && theme::glassy();
     if gradient {
         let (a, b) = (theme::accent(), theme::accent2());
-        let lift = |c: egui::Color32| if resp.is_pointer_button_down_on() { c.gamma_multiply(0.8) } else if resp.hovered() { c.lerp_to_gamma(egui::Color32::WHITE, 0.14) } else { c };
-        theme::gradient_rect(p, rect.expand(1.0), lift(a).gamma_multiply(0.35), lift(b).gamma_multiply(0.35), 9.0);
+        let lift = |c: egui::Color32| {
+            if resp.is_pointer_button_down_on() {
+                c.gamma_multiply(0.8)
+            } else if resp.hovered() {
+                c.lerp_to_gamma(egui::Color32::WHITE, 0.14)
+            } else {
+                c
+            }
+        };
+        theme::gradient_rect(
+            p,
+            rect.expand(1.0),
+            lift(a).gamma_multiply(0.35),
+            lift(b).gamma_multiply(0.35),
+            9.0,
+        );
         theme::gradient_rect(p, rect, lift(a), lift(b), 8.0);
     } else {
         p.rect_filled(rect, 6.0, fill);
     }
     if !active && !gradient {
-        p.rect_stroke(rect, 6.0, egui::Stroke::new(1.0, theme::border()), egui::StrokeKind::Inside);
+        p.rect_stroke(
+            rect,
+            6.0,
+            egui::Stroke::new(1.0, theme::border()),
+            egui::StrokeKind::Inside,
+        );
     }
     // Centred in both directions, and shrunk to fit if the button is narrow.
     let colour = if active {
@@ -99,12 +156,15 @@ pub fn action_button_h(ui: &mut egui::Ui, text: &str, active: bool, height: f32)
         galley = p.layout_no_wrap(text.to_string(), egui::FontId::proportional(font), colour);
     }
     p.galley(rect.center() - galley.size() / 2.0, galley, colour);
+    if resp.has_focus() {
+        p.rect_stroke(rect, 8.0, focus_stroke(), egui::StrokeKind::Inside);
+    }
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, text));
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     tip(resp, text)
 }
-
 
 /// What a setting or button does, shown when hovering its label. Keyed by
 /// the label text, so the same wording gets the same explanation everywhere.

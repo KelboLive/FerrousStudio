@@ -43,7 +43,12 @@ pub struct Item {
 
 impl Item {
     pub fn new(cmd: Cmd, label: impl Into<String>, group: &'static str, words: &str) -> Self {
-        Self { cmd, label: label.into(), group, words: words.to_string() }
+        Self {
+            cmd,
+            label: label.into(),
+            group,
+            words: words.to_string(),
+        }
     }
 }
 
@@ -71,7 +76,12 @@ impl Palette {
         let hits = search(items, &self.query, 9);
         self.selected = self.selected.min(hits.len().saturating_sub(1));
         let (down, up, enter, esc) = ctx.input_mut(|i| {
-            (i.consume_key(egui::Modifiers::NONE, Key::ArrowDown), i.consume_key(egui::Modifiers::NONE, Key::ArrowUp), i.consume_key(egui::Modifiers::NONE, Key::Enter), i.consume_key(egui::Modifiers::NONE, Key::Escape))
+            (
+                i.consume_key(egui::Modifiers::NONE, Key::ArrowDown),
+                i.consume_key(egui::Modifiers::NONE, Key::ArrowUp),
+                i.consume_key(egui::Modifiers::NONE, Key::Enter),
+                i.consume_key(egui::Modifiers::NONE, Key::Escape),
+            )
         });
         if down && self.selected + 1 < hits.len() {
             self.selected += 1;
@@ -90,7 +100,11 @@ impl Palette {
             .anchor(Align2::CENTER_TOP, [0.0, 80.0])
             .fixed_size([520.0, 0.0])
             .show(ctx, |ui| {
-                let r = ui.add(egui::TextEdit::singleline(&mut self.query).hint_text("🔍 Type a command, scene, source or setting…").desired_width(f32::INFINITY));
+                let r = ui.add(
+                    egui::TextEdit::singleline(&mut self.query)
+                        .hint_text("🔍 Type a command, scene, source or setting…")
+                        .desired_width(f32::INFINITY),
+                );
                 if self.just_opened {
                     r.request_focus();
                     self.just_opened = false;
@@ -100,12 +114,21 @@ impl Palette {
                 }
                 ui.add_space(4.0);
                 if hits.is_empty() {
-                    ui.label(RichText::new("Nothing matches. Try “record”, “mic”, “scene” or “bitrate”.").small().color(theme::muted()));
+                    ui.label(
+                        RichText::new(
+                            "Nothing matches. Try “record”, “mic”, “scene” or “bitrate”.",
+                        )
+                        .small()
+                        .color(theme::muted()),
+                    );
                 }
                 for (n, it) in hits.iter().enumerate() {
                     let row = ui.horizontal(|ui| {
                         let sel = n == self.selected;
-                        let r = ui.add_sized([ui.available_width() - 110.0, 24.0], egui::Button::selectable(sel, &it.label));
+                        let r = ui.add_sized(
+                            [ui.available_width() - 110.0, 24.0],
+                            egui::Button::selectable(sel, &it.label),
+                        );
                         ui.label(RichText::new(it.group).small().color(theme::muted()));
                         r
                     });
@@ -117,7 +140,11 @@ impl Palette {
                     }
                 }
                 ui.add_space(2.0);
-                ui.label(RichText::new("↑↓ choose · Enter run · Esc close").small().color(theme::muted()));
+                ui.label(
+                    RichText::new("↑↓ choose · Enter run · Esc close")
+                        .small()
+                        .color(theme::muted()),
+                );
             });
         if esc || chosen.is_some() {
             self.open = false;
@@ -133,7 +160,11 @@ pub fn score(query: &str, text: &str, fuzzy: bool) -> Option<i32> {
     let mut total = 0;
     for tok in query.to_lowercase().split_whitespace() {
         if let Some(at) = text.find(tok) {
-            let boundary = at == 0 || !text[..at].chars().last().is_some_and(|c| c.is_alphanumeric());
+            let boundary = at == 0
+                || !text[..at]
+                    .chars()
+                    .last()
+                    .is_some_and(|c| c.is_alphanumeric());
             total += 10 + if boundary { 6 } else { 0 } - (at as i32).min(8);
         } else {
             // Typos and skipped letters ("strmng"), but only for longer words:
@@ -160,7 +191,11 @@ pub fn search<'a>(items: &'a [Item], query: &str, limit: usize) -> Vec<&'a Item>
         .filter_map(|(n, it)| {
             let label = score(query, &it.label, true)?;
             // Matches in the title count double; keywords only break ties.
-            Some((label * 2 + score(query, &it.words, false).unwrap_or(0) / 2, n, it))
+            Some((
+                label * 2 + score(query, &it.words, false).unwrap_or(0) / 2,
+                n,
+                it,
+            ))
         })
         .collect();
     // Items that match only through their keywords still show up.
@@ -181,10 +216,30 @@ mod tests {
 
     fn items() -> Vec<Item> {
         vec![
-            Item::new(Cmd::ToggleRecording, "Start / stop recording", "Action", "record capture save video"),
-            Item::new(Cmd::ToggleStreaming, "Go live / stop streaming", "Action", "stream twitch youtube broadcast"),
-            Item::new(Cmd::SettingsTab("audio"), "Settings: Microphone and audio", "Settings", "mic sound volume"),
-            Item::new(Cmd::SwitchScene(1), "Switch to scene: Gameplay", "Scene", ""),
+            Item::new(
+                Cmd::ToggleRecording,
+                "Start / stop recording",
+                "Action",
+                "record capture save video",
+            ),
+            Item::new(
+                Cmd::ToggleStreaming,
+                "Go live / stop streaming",
+                "Action",
+                "stream twitch youtube broadcast",
+            ),
+            Item::new(
+                Cmd::SettingsTab("audio"),
+                "Settings: Microphone and audio",
+                "Settings",
+                "mic sound volume",
+            ),
+            Item::new(
+                Cmd::SwitchScene(1),
+                "Switch to scene: Gameplay",
+                "Scene",
+                "",
+            ),
         ]
     }
 
@@ -213,6 +268,8 @@ mod tests {
 
     #[test]
     fn word_starts_beat_middles() {
-        assert!(score("rec", "recording", true).unwrap() > score("rec", "directory", true).unwrap());
+        assert!(
+            score("rec", "recording", true).unwrap() > score("rec", "directory", true).unwrap()
+        );
     }
 }

@@ -8,7 +8,11 @@ fn main() {
     let mut i = 0;
     while i + 4 < data.len() {
         if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
-            let t = if hevc { (data[i + 3] >> 1) & 0x3f } else { data[i + 3] & 0x1f };
+            let t = if hevc {
+                (data[i + 3] >> 1) & 0x3f
+            } else {
+                data[i + 3] & 0x1f
+            };
             if (hevc && t == 35) || (!hevc && t == 9) {
                 let s = if i > 0 && data[i - 1] == 0 { i - 1 } else { i };
                 starts.push(s);
@@ -19,7 +23,11 @@ fn main() {
         }
     }
     starts.push(data.len());
-    let mut mux = EsMux::new(if hevc { EsKind::Hevc } else { EsKind::H264 }, 60, (1280, 720));
+    let mut mux = EsMux::new(
+        if hevc { EsKind::Hevc } else { EsKind::H264 },
+        60,
+        (1280, 720),
+    );
     let mut out = vec![];
     for (n, w) in starts.windows(2).enumerate() {
         let au = &data[w[0]..w[1]];

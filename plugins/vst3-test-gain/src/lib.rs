@@ -176,19 +176,29 @@ impl IComponentTrait for GainProcessor {
     }
 
     unsafe fn setState(&self, state: *mut IBStream) -> tresult {
-        let Some(stream) = ComRef::from_raw(state) else { return kInvalidArgument };
+        let Some(stream) = ComRef::from_raw(state) else {
+            return kInvalidArgument;
+        };
         let mut buf = [0u8; 16];
         let mut read = 0;
         if stream.read(buf.as_mut_ptr() as *mut c_void, 16, &mut read) != kResultOk || read != 16 {
             return kResultFalse;
         }
-        self.gain.store(u64::from_le_bytes(buf[..8].try_into().unwrap()), Ordering::Relaxed);
-        self.invert.store(u64::from_le_bytes(buf[8..].try_into().unwrap()), Ordering::Relaxed);
+        self.gain.store(
+            u64::from_le_bytes(buf[..8].try_into().unwrap()),
+            Ordering::Relaxed,
+        );
+        self.invert.store(
+            u64::from_le_bytes(buf[8..].try_into().unwrap()),
+            Ordering::Relaxed,
+        );
         kResultOk
     }
 
     unsafe fn getState(&self, state: *mut IBStream) -> tresult {
-        let Some(stream) = ComRef::from_raw(state) else { return kInvalidArgument };
+        let Some(stream) = ComRef::from_raw(state) else {
+            return kInvalidArgument;
+        };
         let mut buf = [0u8; 16];
         buf[..8].copy_from_slice(&self.gain.load(Ordering::Relaxed).to_le_bytes());
         buf[8..].copy_from_slice(&self.invert.load(Ordering::Relaxed).to_le_bytes());
@@ -256,7 +266,6 @@ impl IAudioProcessorTrait for GainProcessor {
         0
     }
 
-
     unsafe fn setupProcessing(&self, _setup: *mut ProcessSetup) -> tresult {
         kResultOk
     }
@@ -279,7 +288,8 @@ impl IAudioProcessorTrait for GainProcessor {
 
                     let mut sample_offset = 0;
                     let mut value = 0.0;
-                    let result = param_queue.getPoint(point_count - 1, &mut sample_offset, &mut value);
+                    let result =
+                        param_queue.getPoint(point_count - 1, &mut sample_offset, &mut value);
                     if result == kResultTrue || result == kResultOk {
                         match param_id {
                             0 => self.gain.store(value.to_bits(), Ordering::Relaxed),
@@ -376,12 +386,18 @@ impl IPluginBaseTrait for GainController {
 
 impl IEditControllerTrait for GainController {
     unsafe fn setComponentState(&self, state: *mut IBStream) -> tresult {
-        let Some(stream) = ComRef::from_raw(state) else { return kInvalidArgument };
+        let Some(stream) = ComRef::from_raw(state) else {
+            return kInvalidArgument;
+        };
         let mut buf = [0u8; 16];
         let mut read = 0;
         if stream.read(buf.as_mut_ptr() as *mut c_void, 16, &mut read) == kResultOk && read == 16 {
-            self.gain.set(f64::from_bits(u64::from_le_bytes(buf[..8].try_into().unwrap())));
-            self.invert.set(f64::from_bits(u64::from_le_bytes(buf[8..].try_into().unwrap())));
+            self.gain.set(f64::from_bits(u64::from_le_bytes(
+                buf[..8].try_into().unwrap(),
+            )));
+            self.invert.set(f64::from_bits(u64::from_le_bytes(
+                buf[8..].try_into().unwrap(),
+            )));
         }
         kResultOk
     }
@@ -440,7 +456,11 @@ impl IEditControllerTrait for GainController {
 
         match id {
             0 => {
-                let db = if value_normalized <= 0.0 { "-inf dB".to_string() } else { format!("{:.1} dB", 20.0 * value_normalized.log10()) };
+                let db = if value_normalized <= 0.0 {
+                    "-inf dB".to_string()
+                } else {
+                    format!("{:.1} dB", 20.0 * value_normalized.log10())
+                };
                 copy_wstring(&db, slice);
                 kResultOk
             }

@@ -9,15 +9,40 @@ use ferrous_core::{RendererMode, SceneCollection, Settings, SourceConfig, VideoS
 use ferrous_engine::Engine;
 
 fn main() {
-    let secs: u64 = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(6);
-    let fps: u32 = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(60);
+    let secs: u64 = std::env::args()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(6);
+    let fps: u32 = std::env::args()
+        .nth(2)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(60);
     let mut settings = Settings::default();
-    settings.video = VideoSettings { base_width: 1920, base_height: 1080, output_width: 1920, output_height: 1080, fps, renderer: RendererMode::Cpu, vertical: None, conversion: Default::default(), gpu_priority: false, zero_copy_encoding: false, gpu_preview: false, gpu_link_frames: false };
+    settings.video = VideoSettings {
+        base_width: 1920,
+        base_height: 1080,
+        output_width: 1920,
+        output_height: 1080,
+        fps,
+        renderer: RendererMode::Cpu,
+        vertical: None,
+        conversion: Default::default(),
+        gpu_priority: false,
+        zero_copy_encoding: false,
+        gpu_preview: false,
+        gpu_link_frames: false,
+    };
     settings.audio.desktop_enabled = false;
     settings.audio.mic_enabled = false;
     let mut scenes = SceneCollection::default();
     scenes.current_scene_mut().items.clear();
-    scenes.add_item("Bars", SourceConfig::TestPattern { width: 1920, height: 1080 });
+    scenes.add_item(
+        "Bars",
+        SourceConfig::TestPattern {
+            width: 1920,
+            height: 1080,
+        },
+    );
     let engine = Engine::start(settings, scenes);
     std::thread::sleep(Duration::from_secs(2));
 
@@ -32,7 +57,10 @@ fn main() {
             arrivals.push(Instant::now());
         }
     }
-    let gaps: Vec<f64> = arrivals.windows(2).map(|w| (w[1] - w[0]).as_secs_f64() * 1000.0).collect();
+    let gaps: Vec<f64> = arrivals
+        .windows(2)
+        .map(|w| (w[1] - w[0]).as_secs_f64() * 1000.0)
+        .collect();
     let n = gaps.len().max(1) as f64;
     let mean = gaps.iter().sum::<f64>() / n;
     let sd = (gaps.iter().map(|g| (g - mean).powi(2)).sum::<f64>() / n).sqrt();

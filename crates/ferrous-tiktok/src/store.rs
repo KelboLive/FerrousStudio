@@ -2,9 +2,9 @@
 
 use std::sync::Mutex;
 
-use crate::error::Result;
 #[cfg(feature = "keyring-store")]
 use crate::error::Error;
+use crate::error::Result;
 
 pub trait TokenStore: Send + Sync {
     fn load(&self) -> Result<Option<String>>;
@@ -39,7 +39,10 @@ pub struct KeyringStore {
 #[cfg(feature = "keyring-store")]
 impl KeyringStore {
     pub fn new(service: &str, account: &str) -> Result<Self> {
-        Ok(Self { entry: keyring::Entry::new(service, account).map_err(|e| Error::Store(e.to_string()))? })
+        Ok(Self {
+            entry: keyring::Entry::new(service, account)
+                .map_err(|e| Error::Store(e.to_string()))?,
+        })
     }
 }
 
@@ -53,7 +56,9 @@ impl TokenStore for KeyringStore {
         }
     }
     fn save(&self, token: &str) -> Result<()> {
-        self.entry.set_password(token).map_err(|e| Error::Store(e.to_string()))
+        self.entry
+            .set_password(token)
+            .map_err(|e| Error::Store(e.to_string()))
     }
     fn clear(&self) -> Result<()> {
         match self.entry.delete_credential() {

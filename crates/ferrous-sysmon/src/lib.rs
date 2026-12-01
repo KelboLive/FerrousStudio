@@ -75,7 +75,12 @@ impl SystemMonitor {
         let watched: Arc<Mutex<HashSet<u32>>> = Arc::default();
         let disk_path: Arc<Mutex<Option<PathBuf>>> = Arc::default();
         let stop = Arc::new(AtomicBool::new(false));
-        let (s2, w2, d2, st2) = (snapshot.clone(), watched.clone(), disk_path.clone(), stop.clone());
+        let (s2, w2, d2, st2) = (
+            snapshot.clone(),
+            watched.clone(),
+            disk_path.clone(),
+            stop.clone(),
+        );
         let thread = std::thread::Builder::new()
             .name("sysmon".into())
             .spawn(move || {
@@ -89,7 +94,9 @@ impl SystemMonitor {
                 #[cfg(windows)]
                 let nvml = nvml::Nvml::new();
                 #[cfg(windows)]
-                let mut gpu = gpu_win::GpuCounters::new().map_err(|e| log::info!("GPU counters unavailable: {e}")).ok();
+                let mut gpu = gpu_win::GpuCounters::new()
+                    .map_err(|e| log::info!("GPU counters unavailable: {e}"))
+                    .ok();
                 let mut tick = 0u32;
                 #[cfg(windows)]
                 let mut other_names: Vec<String> = Vec::new();
@@ -97,7 +104,8 @@ impl SystemMonitor {
                 let elevated = is_elevated();
                 // With the performance log on, the card's clock and power state go into the log too.
                 #[cfg(windows)]
-                let log_gpu = std::env::var_os("FERROUS_PERF_LOG").is_some_and(|v| !v.is_empty() && v != "0");
+                let log_gpu =
+                    std::env::var_os("FERROUS_PERF_LOG").is_some_and(|v| !v.is_empty() && v != "0");
                 while !st2.load(Ordering::Relaxed) {
                     sys.refresh_cpu_usage();
                     sys.refresh_memory();
@@ -110,7 +118,14 @@ impl SystemMonitor {
                     let gpu_sample = gpu.as_mut().and_then(|g| g.sample());
                     let stat = |pid: Pid| -> ProcStats {
                         #[allow(unused_mut)]
-                        let mut s = sys.process(pid).map(|p| ProcStats { cpu: p.cpu_usage(), mem_bytes: p.memory(), ..Default::default() }).unwrap_or_default();
+                        let mut s = sys
+                            .process(pid)
+                            .map(|p| ProcStats {
+                                cpu: p.cpu_usage(),
+                                mem_bytes: p.memory(),
+                                ..Default::default()
+                            })
+                            .unwrap_or_default();
                         #[cfg(windows)]
                         if let Some(g) = &gpu_sample {
                             s.gpu = Some(g.per_pid.get(&pid.as_u32()).copied().unwrap_or(0.0));
@@ -124,7 +139,11 @@ impl SystemMonitor {
                         sys_mem_used: sys.used_memory(),
                         sys_mem_total: sys.total_memory(),
                         own: own_pid.map(stat).unwrap_or_default(),
-                        per_pid: w2.lock().iter().map(|p| (*p, stat(Pid::from_u32(*p)))).collect(),
+                        per_pid: w2
+                            .lock()
+                            .iter()
+                            .map(|p| (*p, stat(Pid::from_u32(*p))))
+                            .collect(),
                         ..Default::default()
                     };
                     #[cfg(windows)]
@@ -136,14 +155,22 @@ impl SystemMonitor {
                         snap.elevated = Some(elevated);
                         snap.gpu_clock = nvml.as_ref().and_then(|n| n.clock());
                         if tick.is_multiple_of(5) {
-                            let others = nvml.as_ref().and_then(|n| n.encoder_session_pids(std::process::id())).unwrap_or_default();
+                            let others = nvml
+                                .as_ref()
+                                .and_then(|n| n.encoder_session_pids(std::process::id()))
+                                .unwrap_or_default();
                             if !others.is_empty() {
-                                let ids: Vec<Pid> = others.iter().map(|p| Pid::from_u32(*p)).collect();
+                                let ids: Vec<Pid> =
+                                    others.iter().map(|p| Pid::from_u32(*p)).collect();
                                 sys.refresh_processes(ProcessesToUpdate::Some(&ids), true);
                             }
                             other_names = others
                                 .iter()
-                                .map(|p| sys.process(Pid::from_u32(*p)).map(|pr| pr.name().to_string_lossy().into_owned()).unwrap_or_else(|| format!("process {p}")))
+                                .map(|p| {
+                                    sys.process(Pid::from_u32(*p))
+                                        .map(|pr| pr.name().to_string_lossy().into_owned())
+                                        .unwrap_or_else(|| format!("process {p}"))
+                                })
                                 .collect();
                             other_names.sort();
                             other_names.dedup();
@@ -168,7 +195,13 @@ impl SystemMonitor {
                 }
             })
             .expect("spawn sysmon");
-        Self { snapshot, watched, disk_path, stop, thread: Some(thread) }
+        Self {
+            snapshot,
+            watched,
+            disk_path,
+            stop,
+            thread: Some(thread),
+        }
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -199,7 +232,10 @@ impl Drop for SystemMonitor {
 /// `pid_1234_luid_0x00000000_0x0000C5A7_phys_0_eng_0_engtype_3D`.
 pub fn parse_gpu_instance(name: &str) -> Option<(u32, String)> {
     let pid = name.strip_prefix("pid_")?.split('_').next()?.parse().ok()?;
-    let engtype = name.rsplit_once("engtype_").map(|(_, e)| e.to_string()).unwrap_or_default();
+    let engtype = name
+        .rsplit_once("engtype_")
+        .map(|(_, e)| e.to_string())
+        .unwrap_or_default();
     Some((pid, engtype))
 }
 
@@ -215,25 +251,47 @@ pub fn aggregate_gpu(samples: &[(String, f64)]) -> (HashMap<u32, f32>, f32) {
 pub fn luid_of(name: &str) -> Option<String> {
     let rest = &name[name.find("luid_")?..];
     let mut parts = rest.split('_');
-    Some(format!("{}_{}_{}", parts.next()?, parts.next()?, parts.next()?))
+    Some(format!(
+        "{}_{}_{}",
+        parts.next()?,
+        parts.next()?,
+        parts.next()?
+    ))
 }
 
 /// [`aggregate_gpu`] counting only `adapter`'s engines (all adapters when `None`): a machine also lists
 /// the software "Basic Render Driver" and any integrated GPU, whose load isn't the graphics card's.
-pub fn aggregate_gpu_on(samples: &[(String, f64)], adapter: Option<&str>) -> (HashMap<u32, f32>, f32) {
+pub fn aggregate_gpu_on(
+    samples: &[(String, f64)],
+    adapter: Option<&str>,
+) -> (HashMap<u32, f32>, f32) {
     let mut per_pid: HashMap<u32, HashMap<String, f64>> = HashMap::new();
     let mut per_engine: HashMap<String, f64> = HashMap::new();
     for (name, v) in samples {
-        let Some((pid, _)) = parse_gpu_instance(name) else { continue };
+        let Some((pid, _)) = parse_gpu_instance(name) else {
+            continue;
+        };
         if adapter.is_some_and(|a| luid_of(name).as_deref() != Some(a)) {
             continue;
         }
         // Everything after "pid_<n>_" names the engine.
         let engine = name.splitn(3, '_').nth(2).unwrap_or("").to_string();
-        *per_pid.entry(pid).or_default().entry(engine.clone()).or_default() += v;
+        *per_pid
+            .entry(pid)
+            .or_default()
+            .entry(engine.clone())
+            .or_default() += v;
         *per_engine.entry(engine).or_default() += v;
     }
-    let per_pid = per_pid.into_iter().map(|(pid, e)| (pid, e.values().cloned().fold(0.0, f64::max).min(100.0) as f32)).collect();
+    let per_pid = per_pid
+        .into_iter()
+        .map(|(pid, e)| {
+            (
+                pid,
+                e.values().cloned().fold(0.0, f64::max).min(100.0) as f32,
+            )
+        })
+        .collect();
     let total = per_engine.values().cloned().fold(0.0, f64::max).min(100.0) as f32;
     (per_pid, total)
 }
@@ -249,26 +307,49 @@ mod tests {
             Some((1234, "3D".into()))
         );
         let samples = vec![
-            ("pid_10_luid_0x0_0x1_phys_0_eng_0_engtype_3D".to_string(), 20.0),
-            ("pid_10_luid_0x0_0x1_phys_0_eng_1_engtype_3D".to_string(), 5.0),
-            ("pid_10_luid_0x0_0x1_phys_0_eng_3_engtype_VideoEncode".to_string(), 40.0),
-            ("pid_22_luid_0x0_0x1_phys_0_eng_0_engtype_3D".to_string(), 30.0),
+            (
+                "pid_10_luid_0x0_0x1_phys_0_eng_0_engtype_3D".to_string(),
+                20.0,
+            ),
+            (
+                "pid_10_luid_0x0_0x1_phys_0_eng_1_engtype_3D".to_string(),
+                5.0,
+            ),
+            (
+                "pid_10_luid_0x0_0x1_phys_0_eng_3_engtype_VideoEncode".to_string(),
+                40.0,
+            ),
+            (
+                "pid_22_luid_0x0_0x1_phys_0_eng_0_engtype_3D".to_string(),
+                30.0,
+            ),
         ];
         // Many queues each lightly used must not add up to a busy GPU.
-        let spread: Vec<(String, f64)> = (0..8).map(|i| (format!("pid_7_luid_0x0_0x1_phys_0_eng_{i}_engtype_3D"), 8.0)).collect();
+        let spread: Vec<(String, f64)> = (0..8)
+            .map(|i| (format!("pid_7_luid_0x0_0x1_phys_0_eng_{i}_engtype_3D"), 8.0))
+            .collect();
         let (spread_pid, spread_total) = aggregate_gpu(&spread);
         assert_eq!((spread_pid[&7], spread_total), (8.0, 8.0));
         // A busy software adapter doesn't count towards the graphics card.
         let two = vec![
-            ("pid_1_luid_0x0_0xAAAA_phys_0_eng_0_engtype_3D".to_string(), 69.0),
-            ("pid_2_luid_0x0_0xBBBB_phys_0_eng_0_engtype_3D".to_string(), 3.0),
+            (
+                "pid_1_luid_0x0_0xAAAA_phys_0_eng_0_engtype_3D".to_string(),
+                69.0,
+            ),
+            (
+                "pid_2_luid_0x0_0xBBBB_phys_0_eng_0_engtype_3D".to_string(),
+                3.0,
+            ),
         ];
         assert_eq!(luid_of(&two[0].0).as_deref(), Some("luid_0x0_0xAAAA"));
         assert_eq!(aggregate_gpu_on(&two, Some("luid_0x0_0xBBBB")).1, 3.0);
         let (per_pid, total) = aggregate_gpu(&samples);
         assert_eq!(per_pid[&10], 40.0, "busiest engine for pid 10 (encoder)");
         assert_eq!(per_pid[&22], 30.0);
-        assert_eq!(total, 50.0, "3D engine 0 carries 20+30 from two processes; engine 1's 5 is a different queue");
+        assert_eq!(
+            total, 50.0,
+            "3D engine 0 carries 20+30 from two processes; engine 1's 5 is a different queue"
+        );
     }
 
     #[test]
