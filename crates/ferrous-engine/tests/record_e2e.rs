@@ -16,6 +16,22 @@ fn have_ffmpeg() -> bool {
         && Command::new("ffmpeg").arg("-version").output().is_ok()
 }
 
+/// Poll until `f` returns something. The engine's first frame (and a source's first measured size)
+/// can take longer than a fixed sleep on a loaded CI runner, so wait for it rather than unwrapping.
+fn wait_for<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(v) = f() {
+            return v;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn probe(path: &std::path::Path) -> String {
     let out = Command::new("ffprobe")
         .args([
@@ -314,7 +330,7 @@ fn chroma_key_filter_applies_in_engine() {
     );
     let engine = Engine::start(settings, scenes.clone());
     std::thread::sleep(Duration::from_millis(500));
-    let p = engine.preview().unwrap();
+    let p = wait_for("a preview frame", || engine.preview());
     assert_eq!(&p.rgba[..3], &[0, 255, 0], "green on top before keying");
 
     scenes
@@ -331,7 +347,7 @@ fn chroma_key_filter_applies_in_engine() {
     })];
     engine.set_scenes(&scenes);
     std::thread::sleep(Duration::from_millis(500));
-    let p = engine.preview().unwrap();
+    let p = wait_for("a preview frame", || engine.preview());
     assert_eq!(&p.rgba[..3], &[255, 0, 0], "red shows through after keying");
 }
 
@@ -383,9 +399,9 @@ fn fade_transition_and_studio_preview() {
     let engine = Engine::start(settings, scenes.clone());
     engine.set_studio_scene(Some(1));
     std::thread::sleep(Duration::from_millis(400));
-    assert_eq!(engine.preview().unwrap().rgba[0], 0);
+    assert_eq!(wait_for("a preview frame", || engine.preview()).rgba[0], 0);
     assert_eq!(
-        engine.studio_preview().unwrap().rgba[0],
+        wait_for("a studio preview frame", || engine.studio_preview()).rgba[0],
         255,
         "studio preview shows scene 2"
     );
@@ -393,10 +409,13 @@ fn fade_transition_and_studio_preview() {
     scenes.current = 1;
     engine.set_scenes(&scenes);
     std::thread::sleep(Duration::from_millis(600));
-    let mid = engine.preview().unwrap().rgba[0];
+    let mid = wait_for("a preview frame", || engine.preview()).rgba[0];
     assert!((40..=215).contains(&mid), "mid-transition value {mid}");
     std::thread::sleep(Duration::from_millis(1000));
-    assert_eq!(engine.preview().unwrap().rgba[0], 255);
+    assert_eq!(
+        wait_for("a preview frame", || engine.preview()).rgba[0],
+        255
+    );
 }
 
 /// A stinger video is overlaid during the transition.
@@ -466,7 +485,7 @@ fn stinger_transition_overlays_video() {
     let mut saw_red = false;
     for _ in 0..20 {
         std::thread::sleep(Duration::from_millis(100));
-        let p = engine.preview().unwrap();
+        let p = wait_for("a preview frame", || engine.preview());
         if p.rgba[0] > 200 && p.rgba[1] < 50 {
             saw_red = true;
             break;
@@ -714,7 +733,7 @@ fn nested_scene_source() {
     };
     let engine = Engine::start(settings, scenes);
     std::thread::sleep(Duration::from_millis(600));
-    let p = engine.preview().unwrap();
+    let p = wait_for("a preview frame", || engine.preview());
     let px = |x: usize, y: usize| &p.rgba[(y * 100 + x) * 4..(y * 100 + x) * 4 + 3];
     assert_eq!(px(10, 10), &[0, 0, 0], "outside the nested scene");
     assert_eq!(
@@ -722,7 +741,10 @@ fn nested_scene_source() {
         &[0, 255, 0],
         "nested scene, scaled to the bottom-right quarter"
     );
-    assert_eq!(engine.source_info(id).unwrap().0, (100, 100));
+    assert_eq!(
+        wait_for("the source", || engine.source_info(id)).0,
+        (100, 100)
+    );
 }
 
 /// Text renders through the engine.
@@ -763,21 +785,26 @@ fn text_source_renders() {
     );
     let engine = Engine::start(settings, scenes);
     std::thread::sleep(Duration::from_millis(600));
-    let ((w, h), err) = engine.source_info(id).unwrap();
+    let ((w, h), err) = wait_for("the source", || engine.source_info(id));
     if err.as_deref().is_some_and(|e| e.contains("font")) {
         eprintln!("no font on this host; skipping");
         return;
     }
     assert!(w > 100 && h > 50, "{w}x{h} {err:?}");
-    let p = engine.preview().unwrap();
-    let white = p
-        .rgba
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .filter(|c| c[0] > 230 && c[1] > 230 && c[2] > 230)
-        .count();
-    assert!(white > 300, "{white} white pixels");
+    // The first frame can still be the one composed before the text was laid out; wait for the text.
+    let white = |p: &ferrous_engine::PreviewFrame| {
+        p.rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|c| c[0] > 230 && c[1] > 230 && c[2] > 230)
+            .count()
+    };
+    let p = wait_for("the text in the preview", || {
+        let p = engine.preview()?;
+        (white(&p) > 300).then_some(p)
+    });
+    assert!(white(&p) > 300, "{} white pixels", white(&p));
 }
 
 /// Two Ferrous instances: A sends its program over Ferrous Link, B shows it as a source.
