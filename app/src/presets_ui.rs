@@ -133,6 +133,8 @@ pub fn quick_row(
 impl PresetsUi {
     pub fn show(&mut self, ctx: &egui::Context, settings: &mut Settings, probe: &ProbeState) {
         if !self.open {
+            // Nothing to draw: a run left over from an earlier opening should stop too.
+            self.cancel.store(true, Ordering::Relaxed);
             return;
         }
         let mut open = true;
@@ -149,6 +151,9 @@ impl PresetsUi {
                 });
             });
         self.open = open;
+        if !open {
+            self.cancel.store(true, Ordering::Relaxed);
+        }
     }
 
     fn presets_section(&mut self, ui: &mut egui::Ui, settings: &mut Settings, probe: &ProbeState) {
@@ -530,5 +535,34 @@ impl PresetsUi {
             r.done = true;
             ctx.request_repaint();
         });
+    }
+}
+
+impl Drop for PresetsUi {
+    fn drop(&mut self) {
+        // Settings (and the app) closing must stop a benchmark too, not just the Cancel button.
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropping_presets_cancels_a_running_benchmark() {
+        let ui = PresetsUi::default();
+        let cancel = ui.cancel.clone();
+        drop(ui);
+        assert!(cancel.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_closed_presets_window_cancels_a_run() {
+        let mut ui = PresetsUi::default();
+        ui.open = false;
+        let ctx = egui::Context::default();
+        ui.show(&ctx, &mut Settings::default(), &ProbeState::Running);
+        assert!(ui.cancel.load(Ordering::Relaxed));
     }
 }

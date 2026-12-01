@@ -203,12 +203,118 @@ enum Rename {
     Item(u64, String),
 }
 
+/// The general hotkeys plus the Soundboard pads' hotkeys, merged only when one of those lists
+/// changes (this runs every repaint, not just while a dock is visible).
+#[derive(Default)]
+struct PadHotkeys {
+    base: Vec<ferrous_core::Hotkey>,
+    pads: Vec<(String, String)>,
+    merged: Vec<ferrous_core::Hotkey>,
+    /// Bumped whenever `merged` is rebuilt (for tests and debugging).
+    generation: u64,
+}
+
+impl PadHotkeys {
+    fn refresh(
+        &mut self,
+        hotkeys: &[ferrous_core::Hotkey],
+        pads: &[ferrous_core::SoundPad],
+    ) -> &[ferrous_core::Hotkey] {
+        let unchanged = self.base.as_slice() == hotkeys
+            && self.pads.len() == pads.len()
+            && self
+                .pads
+                .iter()
+                .zip(pads)
+                .all(|((id, hotkey), p)| id == &p.id && hotkey == &p.hotkey);
+        if !unchanged {
+            self.generation += 1;
+            self.base = hotkeys.to_vec();
+            self.pads = pads
+                .iter()
+                .map(|p| (p.id.clone(), p.hotkey.clone()))
+                .collect();
+            self.merged = hotkeys.to_vec();
+            self.merged.extend(
+                pads.iter()
+                    .filter(|p| !p.hotkey.trim().is_empty())
+                    .map(|p| ferrous_core::Hotkey {
+                        keys: p.hotkey.clone(),
+                        action: HotkeyAction::PlaySound { pad: p.id.clone() },
+                    }),
+            );
+        }
+        &self.merged
+    }
+}
+
 /// See `FerrousApp::starting`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StartKind {
     Record,
     Stream,
     Replay,
+}
+
+/// The mixer's display rows: channels in groups, keyed by the channel list and the audio
+/// settings that shape it, so they are only rebuilt when one of those changes (not every frame).
+#[derive(Default)]
+struct MixerCache {
+    inputs: Vec<(String, Option<String>)>,
+    collapsed: Vec<String>,
+    channels: Vec<String>,
+    rows: Vec<(Option<String>, Vec<Arc<ferrous_audio::AudioChannel>>)>,
+}
+
+impl MixerCache {
+    fn matches(&self, channels: &[Arc<ferrous_audio::AudioChannel>], settings: &Settings) -> bool {
+        self.inputs.len() == settings.audio.extra_inputs.len()
+            && self.collapsed == settings.ui.mixer_collapsed_groups
+            && self.channels.len() == channels.len()
+            && self
+                .channels
+                .iter()
+                .zip(channels)
+                .all(|(id, ch)| id.as_str() == ch.id.as_str())
+            && self
+                .inputs
+                .iter()
+                .zip(&settings.audio.extra_inputs)
+                .all(|((id, group), e)| id.as_str() == e.id.as_str() && group == &e.group)
+    }
+
+    fn rebuild(&mut self, channels: &[Arc<ferrous_audio::AudioChannel>], settings: &Settings) {
+        self.inputs = settings
+            .audio
+            .extra_inputs
+            .iter()
+            .map(|e| (e.id.clone(), e.group.clone()))
+            .collect();
+        self.collapsed = settings.ui.mixer_collapsed_groups.clone();
+        self.channels = channels.iter().map(|c| c.id.clone()).collect();
+        let group_of: HashMap<&str, &str> = settings
+            .audio
+            .extra_inputs
+            .iter()
+            .filter_map(|e| e.group.as_deref().map(|g| (e.id.as_str(), g)))
+            .collect();
+        let mut seen_groups: HashSet<&str> = HashSet::new();
+        self.rows = channels
+            .iter()
+            .filter_map(|ch| match group_of.get(ch.id.as_str()) {
+                Some(g) if seen_groups.insert(g) => {
+                    let members = channels
+                        .iter()
+                        .filter(|c| group_of.get(c.id.as_str()) == Some(g))
+                        .cloned()
+                        .collect();
+                    Some((Some((*g).to_string()), members))
+                }
+                Some(_) => None,
+                None => Some((None, vec![ch.clone()])),
+            })
+            .collect();
+    }
 }
 
 pub struct FerrousApp {
@@ -239,6 +345,16 @@ pub struct FerrousApp {
     settings_win: SettingsWindow,
     probe: SharedProbe,
     toasts: Vec<Toast>,
+    /// Finished background jobs that report with a toast: (message, was an error).
+    bg_toasts: Vec<std::sync::mpsc::Receiver<(String, bool)>>,
+    /// Cached system-monitor snapshot for the Stats/Performance docks (refreshed at the sample rate).
+    sysmon_cache: Option<(Instant, ferrous_sysmon::Snapshot)>,
+    /// Cached per-source cost map (refreshed at the docks' 4 Hz sample rate).
+    perf_cache: Option<(Instant, HashMap<u64, ferrous_engine::SourcePerf>)>,
+    /// Rows for the Performance dock, rebuilt only when the cached perf/settings refresh.
+    perf_rows_cache: Option<(Instant, Vec<crate::docks::PerfRow>)>,
+    /// Mixer channel names/buffer health for the Stats dock, refreshed at its sample rate.
+    mixer_stats_cache: Option<(Instant, Vec<(String, f32, bool)>)>,
     update_check: crate::update::Checker,
     drag: Option<Drag>,
     rename: Option<Rename>,
@@ -252,6 +368,8 @@ pub struct FerrousApp {
     )>,
     /// The item shown in the source projector window, and its latest picture.
     source_projector: Option<u64>,
+    /// (item id, item name, window title) cached so the title isn't formatted every frame.
+    source_projector_title: Option<(u64, String, String)>,
     source_tex: Option<(u64, TextureHandle)>,
     /// A source screenshot waiting for the engine's picture: item and when it was asked for.
     pending_shot: Option<(u64, std::time::Instant)>,
@@ -270,11 +388,15 @@ pub struct FerrousApp {
     filters_win: Option<u64>,
     audio_apps: Vec<String>,
     hotkeys: crate::hotkeys::Hotkeys,
+    /// General + Soundboard-pad hotkeys, merged only when one of the lists changes.
+    pad_hotkeys: PadHotkeys,
     smooth: crate::docks::Smooth,
     setup_dismissed: bool,
     perf_state: crate::docks::PerfState,
     /// Animated meter/fader state per mixer channel.
     strips: HashMap<String, crate::mixer::Strip>,
+    /// Mixer display rows, rebuilt only when the channel list or audio settings change.
+    mixer_cache: MixerCache,
     /// The modular dock layout (every card is a dock).
     layout: crate::layout::Layout,
     /// Name typed into View → Saved layouts → Save current.
@@ -418,6 +540,7 @@ impl FerrousApp {
             webdocks: Default::default(),
             dock_editor: None,
             strips: HashMap::new(),
+            mixer_cache: MixerCache::default(),
             engine,
             saved_scenes: scenes.clone(),
             history: crate::history::History::new(&scenes),
@@ -437,6 +560,11 @@ impl FerrousApp {
             settings_win: SettingsWindow::new(),
             probe,
             toasts: Vec::new(),
+            bg_toasts: Vec::new(),
+            sysmon_cache: None,
+            perf_cache: None,
+            perf_rows_cache: None,
+            mixer_stats_cache: None,
             update_check: Default::default(),
             drag: None,
             rename: None,
@@ -444,6 +572,7 @@ impl FerrousApp {
             clip_item: None,
             clip_filters: None,
             source_projector: None,
+            source_projector_title: None,
             source_tex: None,
             pending_shot: None,
             confirm_resize: None,
@@ -458,6 +587,7 @@ impl FerrousApp {
             filters_win: None,
             audio_apps: Vec::new(),
             hotkeys: crate::hotkeys::Hotkeys::new(cc.egui_ctx.clone()),
+            pad_hotkeys: PadHotkeys::default(),
             smooth: Default::default(),
             setup_dismissed: false,
             perf_state: Default::default(),
@@ -578,8 +708,8 @@ impl FerrousApp {
         self.toasts.drain(..extra);
     }
 
-    /// Help → Save diagnostics: asks where to put the zip, then writes it.
-    fn save_diagnostics(&mut self) {
+    /// Help → Save diagnostics: asks where to put the zip, then writes it on a worker thread.
+    fn save_diagnostics(&mut self, ctx: &egui::Context) {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -592,25 +722,44 @@ impl FerrousApp {
         else {
             return;
         };
+        // The bundle reads live state, so take owned copies before leaving the UI thread.
+        let settings = self.settings.clone();
         let probe = self.probe.lock().clone();
+        let monitors = self.monitors.clone();
+        let scenes = self.scenes.scenes.clone();
         let ffmpeg = ferrous_encode::ffmpeg::locate(&self.settings.ffmpeg_path);
         let status = self.engine.status();
-        let inputs = crate::diagnostics::Inputs {
-            settings: &self.settings,
-            probe: &probe,
-            monitors: &self.monitors,
-            scenes: &self.scenes.scenes,
-            renderer: &status.renderer,
-            fps: status.fps,
-            lagged_frames: status.lagged_frames,
-            recording: status.recording.active,
-            recording_path: status.recording_path.as_deref(),
-            streaming: status.streaming.active,
-            ffmpeg: &ffmpeg,
-        };
-        match crate::diagnostics::save(&inputs, &path) {
-            Ok(()) => self.toast(format!("Diagnostics saved to {}", path.display()), false),
-            Err(e) => self.toast(format!("Couldn't save diagnostics: {e}"), true),
+        let renderer = status.renderer.clone();
+        let recording_path = status.recording_path.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.bg_toasts.push(rx);
+        let ok = format!("Diagnostics saved to {}", path.display());
+        let repaint = ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("diagnostics".into())
+            .spawn(move || {
+                let inputs = crate::diagnostics::Inputs {
+                    settings: &settings,
+                    probe: &probe,
+                    monitors: &monitors,
+                    scenes: &scenes,
+                    renderer: &renderer,
+                    fps: status.fps,
+                    lagged_frames: status.lagged_frames,
+                    recording: status.recording.active,
+                    recording_path: recording_path.as_deref(),
+                    streaming: status.streaming.active,
+                    ffmpeg: &ffmpeg,
+                };
+                let msg = match crate::diagnostics::save(&inputs, &path) {
+                    Ok(()) => (ok, false),
+                    Err(e) => (format!("Couldn't save diagnostics: {e}"), true),
+                };
+                let _ = tx.send(msg);
+                repaint.request_repaint();
+            });
+        if spawned.is_err() {
+            self.toast("Couldn't start the diagnostics job.", true);
         }
     }
 
@@ -730,6 +879,7 @@ impl FerrousApp {
         self.sync_preview_config(ctx);
         self.persist_mixer_state();
         self.poll_starts();
+        self.poll_background_toasts();
         for ev in self.engine.drain_events() {
             match ev {
                 EngineEvent::Info(m) => self.toast(m, false),
@@ -808,19 +958,17 @@ impl FerrousApp {
         // pay for building the merged list on frames where a pad actually has a hotkey bound —
         // most users never touch Soundboard hotkeys, and this runs every repaint, not just while
         // a dock is visible.
-        let pad_keys = self
+        let has_pad_keys = self
             .settings
             .soundboard
             .pads
             .iter()
-            .filter(|p| !p.hotkey.trim().is_empty());
-        let problems = if pad_keys.clone().next().is_some() {
-            let mut all_hotkeys = self.settings.hotkeys.clone();
-            all_hotkeys.extend(pad_keys.map(|p| ferrous_core::Hotkey {
-                keys: p.hotkey.clone(),
-                action: HotkeyAction::PlaySound { pad: p.id.clone() },
-            }));
-            self.hotkeys.sync(&all_hotkeys)
+            .any(|p| !p.hotkey.trim().is_empty());
+        let problems = if has_pad_keys {
+            let merged = self
+                .pad_hotkeys
+                .refresh(&self.settings.hotkeys, &self.settings.soundboard.pads);
+            self.hotkeys.sync(merged)
         } else {
             self.hotkeys.sync(&self.settings.hotkeys)
         };
@@ -1032,7 +1180,7 @@ impl FerrousApp {
             ui.add_space(12.0);
             ui.menu_button("File", |ui| {
                 if ui.button("Import from OBS Studio…").clicked() {
-                    self.obs_wizard = Some(crate::obs_import::Wizard::open());
+                    self.obs_wizard = Some(crate::obs_import::Wizard::open(ui.ctx()));
                     ui.close();
                 }
                 ui.separator();
@@ -1152,7 +1300,7 @@ impl FerrousApp {
                     .on_hover_text("A zip with the log, settings (passwords and keys removed), monitors and encoder list, to attach to a bug report.")
                     .clicked()
                 {
-                    self.save_diagnostics();
+                    self.save_diagnostics(ui.ctx());
                     ui.close();
                 }
                 ui.separator();
@@ -2094,16 +2242,8 @@ impl FerrousApp {
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
                 let path = dir.join(format!("{safe} {stamp}.png"));
-                let msg = match image::RgbaImage::from_raw(p.width, p.height, p.rgba.clone())
-                    .map(|i| i.save(&path))
-                {
-                    Some(Ok(())) => (
-                        format!("Source screenshot saved to {}", path.display()),
-                        false,
-                    ),
-                    _ => ("Couldn't save the source screenshot.".to_string(), true),
-                };
-                self.toast(msg.0, msg.1);
+                let ok = format!("Source screenshot saved to {}", path.display());
+                self.save_png_in_background(ctx, path, p.width, p.height, p.rgba.clone(), ok);
             }
         }
         if self.source_projector.is_some()
@@ -2135,11 +2275,22 @@ impl FerrousApp {
             self.source_projector = None;
             return;
         };
+        // The viewport title is rebuilt only when the item or its name changes, not per frame.
+        let title = match &self.source_projector_title {
+            Some((cached_id, cached_name, title)) if *cached_id == id && cached_name == &name => {
+                title.clone()
+            }
+            _ => {
+                let title = format!("Ferrous Studio: {name}");
+                self.source_projector_title = Some((id, name.clone(), title.clone()));
+                title
+            }
+        };
         let mut close = false;
         ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of("ferrous-source-projector"),
             egui::ViewportBuilder::default()
-                .with_title(format!("Ferrous Studio: {name}"))
+                .with_title(title)
                 .with_inner_size([800.0, 450.0])
                 .with_min_inner_size([240.0, 135.0]),
             |root, _| {
@@ -2563,7 +2714,7 @@ impl FerrousApp {
         if kind == Kind::Collection {
             ui.separator();
             if ui.button("Import from OBS Studio…").clicked() {
-                self.obs_wizard = Some(crate::obs_import::Wizard::open());
+                self.obs_wizard = Some(crate::obs_import::Wizard::open(ui.ctx()));
                 ui.close();
             }
         }
@@ -2682,80 +2833,70 @@ impl FerrousApp {
 
     fn obs_wizard_window(&mut self, ctx: &egui::Context) {
         use crate::obs_import::{Done, Outcome};
-        let Some(w) = &mut self.obs_wizard else {
-            return;
-        };
-        match w.ui(ctx) {
-            Outcome::None => {}
-            Outcome::Close => self.obs_wizard = None,
-            Outcome::Run {
+        // The worker parsed OBS's files off the UI thread; save the collections/profile here, on
+        // the UI thread, where the library is ours alone.
+        let finished = self.obs_wizard.as_mut().and_then(|w| w.take_finished());
+        if let Some(done) = finished.filter(|d| !d.cancelled) {
+            use ferrous_core::library::Kind;
+            let mut results = Vec::new();
+            let mut first = None;
+            for parsed in done.collections {
+                let name = self
+                    .library
+                    .unique_name(Kind::Collection, &format!("{} (from OBS)", parsed.stem));
+                match self.library.save_collection(&name, &parsed.collection) {
+                    Ok(()) => {
+                        first.get_or_insert(name.clone());
+                        results.push(Done::Collection {
+                            name,
+                            report: parsed.report,
+                        });
+                    }
+                    Err(e) => results.push(Done::Failed {
+                        file: parsed.stem,
+                        why: e.to_string(),
+                    }),
+                }
+            }
+            let mut profile_done = None;
+            let mut new_profile = None;
+            if let Some(p) = done.profile {
+                let name = self
+                    .library
+                    .unique_name(Kind::Profile, &format!("{} (from OBS)", p.name));
+                match self.library.save_profile(&name, &p.settings) {
+                    Ok(()) => {
+                        new_profile = Some(name.clone());
+                        profile_done = Some((name, p.notes));
+                    }
+                    Err(e) => results.push(Done::Failed {
+                        file: format!("profile {}", p.name),
+                        why: e.to_string(),
+                    }),
+                }
+            }
+            results.extend(done.failures);
+            if let Some(w) = &mut self.obs_wizard {
+                w.finish(results, profile_done);
+            }
+            if let Some(name) = first {
+                self.switch_library(Kind::Collection, name);
+            }
+            if let Some(name) = new_profile {
+                self.switch_library(Kind::Profile, name);
+            }
+        }
+        let out = self.obs_wizard.as_mut().map(|w| w.ui(ctx));
+        match out {
+            Some(Outcome::None) | None => {}
+            Some(Outcome::Close) => self.obs_wizard = None,
+            Some(Outcome::Run {
                 collections,
                 profile,
-            } => {
-                use ferrous_core::library::Kind;
-                let mut results = Vec::new();
-                let mut first = None;
-                for path in collections {
-                    let stem = path
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or("Imported".into());
-                    match ferrous_core::import_obs::import_file(&path) {
-                        Ok((coll, report)) => {
-                            let name = self
-                                .library
-                                .unique_name(Kind::Collection, &format!("{stem} (from OBS)"));
-                            match self.library.save_collection(&name, &coll) {
-                                Ok(()) => {
-                                    first.get_or_insert(name.clone());
-                                    results.push(Done::Collection { name, report });
-                                }
-                                Err(e) => results.push(Done::Failed {
-                                    file: stem,
-                                    why: e.to_string(),
-                                }),
-                            }
-                        }
-                        Err(e) => results.push(Done::Failed {
-                            file: stem,
-                            why: e.to_string(),
-                        }),
-                    }
-                }
-                let mut profile_done = None;
-                let mut new_profile = None;
-                if let Some((obs_name, dir)) = profile {
-                    let mut s = self.settings.clone();
-                    match ferrous_core::import_obs::apply_profile(&dir, &mut s) {
-                        Ok(notes) => {
-                            let name = self
-                                .library
-                                .unique_name(Kind::Profile, &format!("{obs_name} (from OBS)"));
-                            match self.library.save_profile(&name, &s) {
-                                Ok(()) => {
-                                    new_profile = Some(name.clone());
-                                    profile_done = Some((name, notes));
-                                }
-                                Err(e) => results.push(Done::Failed {
-                                    file: format!("profile {obs_name}"),
-                                    why: e.to_string(),
-                                }),
-                            }
-                        }
-                        Err(e) => results.push(Done::Failed {
-                            file: format!("profile {obs_name}"),
-                            why: e.to_string(),
-                        }),
-                    }
-                }
-                if let Some(name) = first {
-                    self.switch_library(Kind::Collection, name);
-                }
-                if let Some(name) = new_profile {
-                    self.switch_library(Kind::Profile, name);
-                }
+            }) => {
+                let base = self.settings.clone();
                 if let Some(w) = &mut self.obs_wizard {
-                    w.finish(results, profile_done);
+                    w.start(collections, profile, base, ctx);
                 }
             }
         }
@@ -2877,57 +3018,92 @@ impl FerrousApp {
                 self.properties_dock(ui)
             }
             Dock::Stats => {
+                // The engine samples system stats at 1 Hz and the docks read at up to 4 Hz: keep
+                // the snapshot and channel health instead of cloning them on every drawn frame.
+                let now = Instant::now();
+                let stale = self
+                    .mixer_stats_cache
+                    .as_ref()
+                    .is_none_or(|(t, _)| now.duration_since(*t) >= Duration::from_millis(250));
+                if stale {
+                    let mixer = self.engine.mixer();
+                    let channels = mixer
+                        .channels()
+                        .iter()
+                        .map(|c| (c.name.lock().clone(), c.buffered_ms(), c.active()))
+                        .collect();
+                    self.mixer_stats_cache = Some((now, channels));
+                }
+                let (sys_at, sys) = self.dock_system(now);
+                let (channels_at, mut channels) = self
+                    .mixer_stats_cache
+                    .take()
+                    .unwrap_or_else(|| (now, Vec::new()));
                 let status = self.engine.status();
-                let sys = self.engine.system();
                 let destinations = self.engine.destination_status();
-                let mixer = self.engine.mixer();
-                let input = crate::docks::StatsInput {
-                    status: &status,
-                    sys: &sys,
-                    destinations: &destinations,
-                    record_kbps_setting: match self.settings.effective_record_encoder().rate_control
-                    {
+                let record_kbps_setting =
+                    match self.settings.effective_record_encoder().rate_control {
                         ferrous_core::RateControl::Cbr | ferrous_core::RateControl::Vbr => {
                             self.settings.effective_record_encoder().bitrate_kbps
                         }
                         _ => 40_000,
-                    },
+                    };
+                let mut input = crate::docks::StatsInput {
+                    status: &status,
+                    sys: &sys,
+                    destinations: &destinations,
+                    record_kbps_setting,
                     replay_active: self.engine.is_replay_active(),
-                    channels: mixer
-                        .channels()
-                        .iter()
-                        .map(|c| (c.name.lock().clone(), c.buffered_ms(), c.active()))
-                        .collect(),
+                    channels,
                     links: self.engine.link_stats(),
                     remote_clients: self.remote.as_ref().map(|r| r.server.client_count()),
                     fps_target: self.settings.video.fps,
                 };
                 crate::docks::stats_dock(ui, &input, &mut self.settings.ui, &mut self.smooth);
+                channels = std::mem::take(&mut input.channels);
+                drop(input);
+                self.mixer_stats_cache = Some((channels_at, channels));
+                self.sysmon_cache = Some((sys_at, sys));
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_millis(250));
             }
             Dock::Performance => {
-                let perf = self.engine.perf();
-                let only_current = self.settings.ui.perf_current_scene_only;
-                let program = self.scenes.current;
-                let mut rows = Vec::new();
-                for (si, sc) in self.scenes.scenes.iter().enumerate() {
-                    if only_current && si != program && si != self.edit_index() {
-                        continue;
-                    }
-                    for it in &sc.items {
-                        if let Some(p) = perf.get(&it.id) {
-                            rows.push(crate::docks::PerfRow {
-                                id: it.id,
-                                scene: sc.name.clone(),
-                                name: it.name.clone(),
-                                kind: it.source.kind_label(),
-                                perf: p.clone(),
-                            });
+                let now = Instant::now();
+                let stale = self
+                    .perf_cache
+                    .as_ref()
+                    .is_none_or(|(t, _)| now.duration_since(*t) >= Duration::from_millis(250));
+                if stale {
+                    self.perf_cache = Some((now, self.engine.perf()));
+                    let perf = self.perf_cache.as_ref().map(|(_, p)| p).unwrap();
+                    let only_current = self.settings.ui.perf_current_scene_only;
+                    let program = self.scenes.current;
+                    let edit = self.edit_index();
+                    let mut rows = Vec::new();
+                    for (si, sc) in self.scenes.scenes.iter().enumerate() {
+                        if only_current && si != program && si != edit {
+                            continue;
+                        }
+                        for it in &sc.items {
+                            if let Some(p) = perf.get(&it.id) {
+                                rows.push(crate::docks::PerfRow {
+                                    id: it.id,
+                                    scene: sc.name.clone(),
+                                    name: it.name.clone(),
+                                    kind: it.source.kind_label(),
+                                    perf: p.clone(),
+                                });
+                            }
                         }
                     }
+                    self.perf_rows_cache = Some((now, rows));
                 }
-                let sys = self.engine.system();
+                let (sys_at, sys) = self.dock_system(now);
+                let rows = self
+                    .perf_rows_cache
+                    .take()
+                    .map(|(_, rows)| rows)
+                    .unwrap_or_default();
                 let outputs = self.engine.output_pids();
                 let fps = self.engine.status().fps.max(1.0);
                 crate::docks::perf_dock(
@@ -2940,6 +3116,8 @@ impl FerrousApp {
                     &mut self.settings.ui,
                     &mut self.smooth,
                 );
+                self.perf_rows_cache = Some((now, rows));
+                self.sysmon_cache = Some((sys_at, sys));
             }
         }
     }
@@ -2952,20 +3130,16 @@ impl FerrousApp {
             .or_else(|| self.preview_tex.as_ref().map(|t| t.id()))
     }
 
-    /// Each mixer channel's monitoring mode (0 off, 1 monitor only, 2 monitor and output), from
-    /// where it is saved: the device settings for Desktop/Mic, the scene item for a source.
-    fn channel_monitors(&self) -> std::collections::HashMap<String, u8> {
-        let mut m = std::collections::HashMap::new();
-        m.insert("desktop".to_string(), self.settings.audio.desktop_monitor);
-        m.insert("mic".to_string(), self.settings.audio.mic_monitor);
-        for e in &self.settings.audio.extra_inputs {
-            m.insert(e.id.clone(), e.monitor);
+    /// The system-monitor snapshot for the docks, refreshed at most 4 times a second. Taken out
+    /// of the field so the dock can also borrow the other `self` fields mutably; the caller puts
+    /// it back afterwards.
+    fn dock_system(&mut self, now: Instant) -> (Instant, ferrous_sysmon::Snapshot) {
+        match self.sysmon_cache.take() {
+            Some((t, snapshot)) if now.duration_since(t) < Duration::from_millis(250) => {
+                (t, snapshot)
+            }
+            _ => (now, self.engine.system()),
         }
-        for it in self.scenes.scenes.iter().flat_map(|s| &s.items) {
-            m.entry(format!("source-{}", it.id))
-                .or_insert(it.audio_monitor);
-        }
-        m
     }
 
     /// Sets a channel's monitoring as its settings window does (same storage, same effect).
@@ -3055,6 +3229,52 @@ impl FerrousApp {
             if !msg.is_empty() {
                 self.toast(msg, error);
             }
+        }
+    }
+
+    /// Shows the toast for background work (diagnostics, screenshots) that just finished.
+    fn poll_background_toasts(&mut self) {
+        let mut done = Vec::new();
+        self.bg_toasts.retain(|rx| match rx.try_recv() {
+            Ok(msg) => {
+                done.push(msg);
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => true,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => false,
+        });
+        for (msg, error) in done {
+            self.toast(msg, error);
+        }
+    }
+
+    /// Encodes and writes a PNG on a worker thread; the toast is shown when it finishes.
+    fn save_png_in_background(
+        &mut self,
+        ctx: &egui::Context,
+        path: std::path::PathBuf,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+        ok: String,
+    ) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.bg_toasts.push(rx);
+        let repaint = ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("screenshot".into())
+            .spawn(move || {
+                let msg =
+                    match image::RgbaImage::from_raw(width, height, rgba).map(|i| i.save(&path)) {
+                        Some(Ok(())) => (ok, false),
+                        Some(Err(e)) => (format!("Couldn't save the screenshot: {e}"), true),
+                        None => ("Couldn't save the screenshot".to_string(), true),
+                    };
+                let _ = tx.send(msg);
+                repaint.request_repaint();
+            });
+        if spawned.is_err() {
+            self.toast("Couldn't start the screenshot.", true);
         }
     }
 
@@ -3715,33 +3935,13 @@ impl FerrousApp {
             })
             .collect();
         // Which group (if any) a channel belongs to, and whether that group is collapsed into one
-        // row. A channel not in any group is always shown on its own.
-        let group_of: std::collections::HashMap<String, String> = self
-            .settings
-            .audio
-            .extra_inputs
-            .iter()
-            .filter_map(|e| e.group.clone().map(|g| (e.id.clone(), g)))
-            .collect();
+        // row. A channel not in any group is always shown on its own. Rows are cached: rebuilding
+        // them means walking every channel and cloning its group on each draw otherwise.
+        if !self.mixer_cache.matches(&channels, &self.settings) {
+            self.mixer_cache.rebuild(&channels, &self.settings);
+        }
         let collapsed_groups = self.settings.ui.mixer_collapsed_groups.clone();
-        // Channels in display order, grouped: `None` is a standalone channel, `Some(name)` is the
-        // first appearance of that group (carrying every member, in their original order).
-        let mut seen_groups: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let rows: Vec<(Option<String>, Vec<Arc<ferrous_audio::AudioChannel>>)> = channels
-            .iter()
-            .filter_map(|ch| match group_of.get(&ch.id) {
-                Some(g) if seen_groups.insert(g.clone()) => {
-                    let members: Vec<_> = channels
-                        .iter()
-                        .filter(|c| group_of.get(&c.id) == Some(g))
-                        .cloned()
-                        .collect();
-                    Some((Some(g.clone()), members))
-                }
-                Some(_) => None,
-                None => Some((None, vec![ch.clone()])),
-            })
-            .collect();
+        let rows = std::mem::take(&mut self.mixer_cache.rows);
         // The names given to the permanent channels (desktop/mic keep a separate built-in default;
         // extra channels, e.g. GoXLR's, just carry their own name).
         for ch in &channels {
@@ -3807,9 +4007,8 @@ impl FerrousApp {
         let vertical = self.settings.ui.mixer_vertical;
         let mut set_volume: Vec<(String, f32)> = Vec::new();
         let mut open_props = None;
-        // Each channel's monitoring, for its quick toggle (🎧).
+        // Each channel's monitoring, for its quick toggle (🎧), comes from the live channel.
         let mut toggle_monitor: Option<String> = None;
-        let monitors: std::collections::HashMap<String, u8> = self.channel_monitors();
         let mut toggle_layout = false;
         let mut toggle_group: Option<String> = None;
         let mut start_rename: Option<String> = None;
@@ -3964,12 +4163,7 @@ impl FerrousApp {
                                         if mute_button(ui, ch.muted(), mute_t).clicked() {
                                             ch.set_muted(!ch.muted());
                                         }
-                                        if monitor_button(
-                                            ui,
-                                            monitors.get(&ch.id).copied().unwrap_or(0),
-                                        )
-                                        .clicked()
-                                        {
+                                        if monitor_button(ui, ch.monitor() as u8).clicked() {
                                             toggle_monitor = Some(ch.id.clone());
                                         }
                                         if icon_button(ui, "⚙", false)
@@ -4024,12 +4218,7 @@ impl FerrousApp {
                                     {
                                         open_props = Some(ch.id.clone());
                                     }
-                                    if monitor_button(
-                                        ui,
-                                        monitors.get(&ch.id).copied().unwrap_or(0),
-                                    )
-                                    .clicked()
-                                    {
+                                    if monitor_button(ui, ch.monitor() as u8).clicked() {
                                         toggle_monitor = Some(ch.id.clone());
                                     }
                                     ui.label(
@@ -4059,7 +4248,9 @@ impl FerrousApp {
                                                 .truncate(),
                                         );
                                         if !ch.active() {
-                                            r.on_hover_text(format!("{name}: no device"));
+                                            r.on_hover_ui(|ui| {
+                                                ui.label(format!("{name}: no device"));
+                                            });
                                         }
                                     });
                                 });
@@ -4118,6 +4309,7 @@ impl FerrousApp {
                 }
             }
         });
+        self.mixer_cache.rows = rows;
         for (id, g) in set_volume {
             if let Some(ch) = channels.iter().find(|c| c.id == id) {
                 ch.set_volume(g);
@@ -4139,11 +4331,12 @@ impl FerrousApp {
             }
         }
         if let Some(id) = toggle_monitor {
-            let next = if monitors.get(&id).copied().unwrap_or(0) == 0 {
-                2
-            } else {
-                0
-            };
+            let current = channels
+                .iter()
+                .find(|c| c.id == id)
+                .map(|c| c.monitor() as u8)
+                .unwrap_or(0);
+            let next = if current == 0 { 2 } else { 0 };
             self.set_channel_monitor(&id, next);
         }
         if let Some(id) = open_props {
@@ -4588,8 +4781,32 @@ impl FerrousApp {
         let mut refresh_windows = false;
         let mut refresh_devices = false;
         let mut refresh_apps = false;
-        let audio_apps = self.audio_apps.clone();
-        let scene_names: Vec<String> = {
+        // Only the lists the selected source type actually shows are cloned: enumerating (and
+        // copying) every monitor, window and device for every source on every frame was wasted.
+        let (want_monitors, want_windows, want_devices, want_apps, want_scenes, want_clones) = self
+            .scenes
+            .scenes
+            .iter()
+            .flat_map(|s| &s.items)
+            .find(|i| i.id == id)
+            .map(|i| match &i.source {
+                SourceConfig::DisplayCapture { .. } => (true, false, false, false, false, false),
+                SourceConfig::WindowCapture { .. } | SourceConfig::GameCapture { .. } => {
+                    (false, true, false, false, false, false)
+                }
+                SourceConfig::VideoDevice { .. } => (false, false, true, false, false, false),
+                SourceConfig::ApplicationAudio { .. } => (false, false, false, true, false, false),
+                SourceConfig::Scene { .. } => (false, false, false, false, true, false),
+                SourceConfig::Clone { .. } => (false, false, false, false, false, true),
+                _ => (false, false, false, false, false, false),
+            })
+            .unwrap_or((false, false, false, false, false, false));
+        let audio_apps = if want_apps {
+            self.audio_apps.clone()
+        } else {
+            Vec::new()
+        };
+        let scene_names: Vec<String> = if want_scenes {
             let own = self.edit_scene().name.clone();
             self.scenes
                 .scenes
@@ -4597,16 +4814,37 @@ impl FerrousApp {
                 .map(|s| s.name.clone())
                 .filter(|n| *n != own)
                 .collect()
+        } else {
+            Vec::new()
         };
-        let clone_targets: Vec<(u64, String)> = self
-            .clonable_items()
-            .into_iter()
-            .filter(|(i, _)| *i != id)
-            .collect();
-        let video_devices = self.video_devices.clone();
-        let dshow_audio = self.dshow_audio_devices.clone();
-        let monitors = self.monitors.clone();
-        let windows = self.windows.clone();
+        let clone_targets: Vec<(u64, String)> = if want_clones {
+            self.clonable_items()
+                .into_iter()
+                .filter(|(i, _)| *i != id)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let video_devices = if want_devices {
+            self.video_devices.clone()
+        } else {
+            Vec::new()
+        };
+        let dshow_audio = if want_devices {
+            self.dshow_audio_devices.clone()
+        } else {
+            Vec::new()
+        };
+        let monitors = if want_monitors {
+            self.monitors.clone()
+        } else {
+            Vec::new()
+        };
+        let windows = if want_windows {
+            self.windows.clone()
+        } else {
+            Vec::new()
+        };
         let live_chain = self.engine.mixer().channel(&format!("source-{id}"));
         let Some(item) = self.item_mut(id) else {
             return;
@@ -6878,6 +7116,9 @@ impl eframe::App for FerrousApp {
         let ctx = ui.ctx().clone();
         // Ctrl+Shift+F12: save a PNG of this window (for bug reports and docs) under the settings folder.
         if ctx.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::F12)) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.bg_toasts.push(rx);
+            let repaint = ctx.clone();
             ctx.request_screenshot(move |img| {
                 let dir = ferrous_core::paths::config_dir().join("screenshots");
                 let _ = std::fs::create_dir_all(&dir);
@@ -6888,14 +7129,29 @@ impl eframe::App for FerrousApp {
                 let path = dir.join(format!("Ferrous Studio {stamp}.png"));
                 let [w, h] = img.size;
                 let rgba: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
-                let msg = match image::RgbaImage::from_raw(w as u32, h as u32, rgba)
-                    .map(|i| i.save(&path))
-                {
-                    Some(Ok(())) => format!("Screenshot saved to {}", path.display()),
-                    Some(Err(e)) => format!("Couldn't save the screenshot: {e}"),
-                    None => "Couldn't save the screenshot".to_string(),
-                };
-                log::info!("{msg}");
+                let ok = format!("Screenshot saved to {}", path.display());
+                // Encoding a full-window PNG takes long enough to freeze a frame: do it off
+                // the UI thread and report through the app's toast queue.
+                let spawned =
+                    std::thread::Builder::new()
+                        .name("screenshot".into())
+                        .spawn(move || {
+                            let msg = match image::RgbaImage::from_raw(w as u32, h as u32, rgba)
+                                .map(|i| i.save(&path))
+                            {
+                                Some(Ok(())) => (ok, false),
+                                Some(Err(e)) => {
+                                    (format!("Couldn't save the screenshot: {e}"), true)
+                                }
+                                None => ("Couldn't save the screenshot".to_string(), true),
+                            };
+                            log::info!("{}", msg.0);
+                            let _ = tx.send(msg);
+                            repaint.request_repaint();
+                        });
+                if spawned.is_err() {
+                    log::warn!("Couldn't start the screenshot thread");
+                }
             });
         }
         let (tid, tglass, tmotion) = match self.settings_win.theme_preview() {
@@ -8024,4 +8280,52 @@ fn capture_limit_ui(ui: &mut egui::Ui, max_fps: &mut u32) {
             ui.add(egui::DragValue::new(max_fps).range(1..=240).suffix(" fps"));
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferrous_core::{Hotkey, SoundPad};
+
+    #[test]
+    fn pad_hotkeys_are_only_rebuilt_when_a_list_changes() {
+        let mut cache = PadHotkeys::default();
+        let hotkeys = vec![Hotkey {
+            keys: "F9".into(),
+            action: HotkeyAction::ToggleStreaming,
+        }];
+        let mut pads = vec![SoundPad {
+            id: "p1".into(),
+            hotkey: "Ctrl+1".into(),
+            ..Default::default()
+        }];
+        let merged = cache.refresh(&hotkeys, &pads).to_vec();
+        assert_eq!(merged.len(), 2, "general hotkey plus the pad's");
+        let generation = cache.generation;
+        assert_eq!(cache.refresh(&hotkeys, &pads), merged.as_slice());
+        assert_eq!(
+            cache.generation, generation,
+            "unchanged lists reuse the merged cache"
+        );
+        pads[0].hotkey = "Ctrl+2".into();
+        let merged = cache.refresh(&hotkeys, &pads);
+        assert!(merged.iter().any(|h| h.keys == "Ctrl+2"));
+        assert_eq!(
+            cache.generation,
+            generation + 1,
+            "a changed pad rebuilds it"
+        );
+    }
+
+    #[test]
+    fn mixer_layout_is_rebuilt_when_the_audio_settings_change() {
+        let mut cache = MixerCache::default();
+        let mut settings = Settings::default();
+        assert!(cache.matches(&[], &settings));
+        settings.ui.mixer_collapsed_groups.push("Group".into());
+        assert!(!cache.matches(&[], &settings));
+        cache.rebuild(&[], &settings);
+        assert!(cache.matches(&[], &settings));
+        assert_eq!(cache.collapsed, vec!["Group".to_string()]);
+    }
 }
