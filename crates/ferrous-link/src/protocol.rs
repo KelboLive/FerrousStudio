@@ -3,7 +3,7 @@
 
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
@@ -116,6 +116,16 @@ pub fn tune_socket(s: &std::net::TcpStream) {
     let _ = sock.set_send_buffer_size(4 * 1024 * 1024);
     let _ = sock.set_recv_buffer_size(4 * 1024 * 1024);
     let _ = s.set_nodelay(true);
+    // A peer that vanishes without closing (a PC going to sleep, a Wi-Fi drop)
+    // otherwise leaves the last picture frozen until TCP's own timeout, which
+    // can be minutes. Keepalives make the kernel notice in seconds.
+    let _ = sock.set_keepalive(true);
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(5))
+        .with_interval(Duration::from_secs(2));
+    #[cfg(not(windows))]
+    let keepalive = keepalive.with_retries(3);
+    let _ = sock.set_tcp_keepalive(&keepalive);
 }
 
 /// Writes length-prefixed messages, sealing them when the link has a PIN.

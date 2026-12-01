@@ -1,6 +1,8 @@
 //! Frame codecs. Video payloads start with
 //! `[u64 timestamp_us][u32 width][u32 height]`, then codec data.
 
+use std::sync::Arc;
+
 use ferrous_core::VideoFrame;
 use rayon::prelude::*;
 
@@ -19,6 +21,17 @@ pub(crate) fn header(ts: u64, w: u32, h: u32) -> Vec<u8> {
 /// Header followed by a payload, in one allocation.
 fn payload(ts: u64, w: u32, h: u32, data: &[u8]) -> Vec<u8> {
     let mut v = Vec::with_capacity(16 + data.len());
+    push_header(&mut v, ts, w, h);
+    v.extend_from_slice(data);
+    v
+}
+
+/// A complete Link message: the kind byte the wire format puts in front of the body, the video
+/// header, then the payload, in one allocation. The sender queues this as it is, so a whole JPEG
+/// isn't copied a second time just to add one byte.
+fn payload_with_kind(kind: u8, ts: u64, w: u32, h: u32, data: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(1 + 16 + data.len());
+    v.push(kind);
     push_header(&mut v, ts, w, h);
     v.extend_from_slice(data);
     v
@@ -134,8 +147,8 @@ impl JpegEncoder {
         Ok(())
     }
 
-    /// Payload: header, then the JPEG.
-    pub fn encode(&mut self, frame: &VideoFrame, quality: u8, ts: u64) -> anyhow::Result<Vec<u8>> {
+    /// Compresses a BGRA frame into the reusable JPEG scratch; returns its length.
+    fn compress_bgra(&mut self, frame: &VideoFrame, quality: u8) -> anyhow::Result<usize> {
         let q = quality.clamp(10, 100);
         if q != self.quality {
             self.c.set_quality(i32::from(q))?;
@@ -153,23 +166,38 @@ impl JpegEncoder {
         };
         // Compress straight into the reusable buffer: no turbojpeg-owned allocation
         // and no `to_vec` copy.
-        let n = self.c.compress_to_slice(image, &mut self.jpeg)?;
+        Ok(self.c.compress_to_slice(image, &mut self.jpeg)?)
+    }
+
+    /// Payload: header, then the JPEG.
+    pub fn encode(&mut self, frame: &VideoFrame, quality: u8, ts: u64) -> anyhow::Result<Vec<u8>> {
+        let n = self.compress_bgra(frame, quality)?;
         Ok(payload(ts, frame.width, frame.height, &self.jpeg[..n]))
+    }
+
+    /// The whole Link message (kind byte, header, JPEG), built in one allocation: the sender
+    /// queues it without copying the JPEG again.
+    pub fn encode_link(
+        &mut self,
+        frame: &VideoFrame,
+        quality: u8,
+        ts: u64,
+    ) -> anyhow::Result<Vec<u8>> {
+        let n = self.compress_bgra(frame, quality)?;
+        Ok(payload_with_kind(
+            crate::protocol::kind::VIDEO,
+            ts,
+            frame.width,
+            frame.height,
+            &self.jpeg[..n],
+        ))
     }
 }
 
 impl JpegEncoder {
     /// Compresses JPEG-ready YCbCr (BT.601 full range, NV12 layout: a Y plane, then Cb/Cr pairs at
-    /// half size) without any colour conversion: the planes are only split into the planar form
-    /// libjpeg-turbo takes. 4:2:0, like obs-teleport.
-    pub fn encode_jfif_nv12(
-        &mut self,
-        w: u32,
-        h: u32,
-        nv12: &[u8],
-        quality: u8,
-        ts: u64,
-    ) -> anyhow::Result<Vec<u8>> {
+    /// half size) into the reusable JPEG scratch; returns its length.
+    fn compress_nv12(&mut self, w: u32, h: u32, nv12: &[u8], quality: u8) -> anyhow::Result<usize> {
         let (wu, hu) = (w as usize, h as usize);
         anyhow::ensure!(
             w.is_multiple_of(2) && h.is_multiple_of(2) && nv12.len() >= wu * hu * 3 / 2,
@@ -198,22 +226,89 @@ impl JpegEncoder {
             height: hu,
             subsamp: turbojpeg::Subsamp::Sub2x2,
         };
-        let n = self.c.compress_yuv_to_slice(image, &mut self.jpeg)?;
+        Ok(self.c.compress_yuv_to_slice(image, &mut self.jpeg)?)
+    }
+
+    /// Payload: header, then the JPEG.
+    pub fn encode_jfif_nv12(
+        &mut self,
+        w: u32,
+        h: u32,
+        nv12: &[u8],
+        quality: u8,
+        ts: u64,
+    ) -> anyhow::Result<Vec<u8>> {
+        let n = self.compress_nv12(w, h, nv12, quality)?;
         Ok(payload(ts, w, h, &self.jpeg[..n]))
+    }
+
+    /// The whole Link message for JPEG-ready YCbCr (see [`JpegEncoder::encode_link`]).
+    pub fn encode_jfif_nv12_link(
+        &mut self,
+        w: u32,
+        h: u32,
+        nv12: &[u8],
+        quality: u8,
+        ts: u64,
+    ) -> anyhow::Result<Vec<u8>> {
+        let n = self.compress_nv12(w, h, nv12, quality)?;
+        Ok(payload_with_kind(
+            crate::protocol::kind::VIDEO,
+            ts,
+            w,
+            h,
+            &self.jpeg[..n],
+        ))
+    }
+}
+
+/// Decoded BGRA buffers a JPEG worker keeps for reuse. Two is enough to bridge one frame still
+/// being shown while the next decodes; the shared `FramePool` keeps six per worker, which at 1080p
+/// is up to ~50 MB times the number of workers.
+const JPEG_POOL_SLOTS: usize = 2;
+
+/// A small per-decoder frame buffer pool (see [`JPEG_POOL_SLOTS`]).
+#[derive(Default)]
+struct JpegPool {
+    bufs: Vec<Arc<Vec<u8>>>,
+}
+
+impl JpegPool {
+    fn take(&mut self, len: usize) -> Vec<u8> {
+        if let Some(i) = self
+            .bufs
+            .iter()
+            .position(|a| Arc::strong_count(a) == 1 && a.len() == len)
+        {
+            if let Ok(v) = Arc::try_unwrap(self.bufs.swap_remove(i)) {
+                return v;
+            }
+        }
+        vec![0u8; len]
+    }
+
+    fn track(&mut self, buf: &Arc<Vec<u8>>) {
+        if self.bufs.iter().any(|a| Arc::ptr_eq(a, buf)) {
+            return;
+        }
+        if self.bufs.len() >= JPEG_POOL_SLOTS {
+            self.bufs.remove(0);
+        }
+        self.bufs.push(buf.clone());
     }
 }
 
 /// Decodes whole-frame JPEGs into recycled BGRA buffers.
 pub struct JpegDecoder {
     d: turbojpeg::Decompressor,
-    pool: ferrous_core::FramePool,
+    pool: JpegPool,
 }
 
 impl JpegDecoder {
     pub fn new() -> anyhow::Result<Self> {
         Ok(Self {
             d: turbojpeg::Decompressor::new()?,
-            pool: ferrous_core::FramePool::default(),
+            pool: JpegPool::default(),
         })
     }
 
@@ -223,7 +318,7 @@ impl JpegDecoder {
         if (head.width, head.height) != (w as usize, h as usize) {
             return None;
         }
-        let (mut buf, _) = self.pool.take(size);
+        let mut buf = self.pool.take(size);
         let image = turbojpeg::Image {
             pixels: buf.as_mut_slice(),
             width: w as usize,
@@ -235,7 +330,7 @@ impl JpegDecoder {
         // `PixelFormat::BGRA` guarantees the padding byte is 0xFF, so the whole
         // frame is already opaque and needs no per-pixel scrub.
         let f = VideoFrame::new(w, h, buf);
-        self.pool.track(&f);
+        self.pool.track(&f.data);
         Some(f)
     }
 }
@@ -769,5 +864,40 @@ mod tests {
                     && p[2].abs_diff(128) <= 1),
             "grey stays grey"
         );
+    }
+
+    #[test]
+    fn link_messages_match_the_old_kind_prefixed_frames() {
+        let f = pattern(160, 90, 4);
+        let mut enc = JpegEncoder::new().unwrap();
+        let payload = enc.encode(&f, 80, 55).unwrap();
+        assert_eq!(
+            enc.encode_link(&f, 80, 55).unwrap(),
+            crate::protocol::frame(crate::protocol::kind::VIDEO, &payload)
+        );
+
+        let (w, h) = (64u32, 32u32);
+        let nv12 = vec![42u8; (w * h * 3 / 2) as usize];
+        let payload = enc.encode_jfif_nv12(w, h, &nv12, 80, 9).unwrap();
+        assert_eq!(
+            enc.encode_jfif_nv12_link(w, h, &nv12, 80, 9).unwrap(),
+            crate::protocol::frame(crate::protocol::kind::VIDEO, &payload)
+        );
+    }
+
+    #[test]
+    fn jpeg_pool_keeps_only_a_couple_of_buffers() {
+        let mut pool = JpegPool::default();
+        for _ in 0..5 {
+            let b = Arc::new(vec![0u8; 16]);
+            pool.track(&b);
+        }
+        // The first three have been let go; the last two are kept.
+        assert_eq!(pool.bufs.len(), JPEG_POOL_SLOTS);
+        let got = pool.take(16);
+        assert_eq!(got.len(), 16);
+        let v = Arc::new(got);
+        pool.track(&v);
+        assert!(pool.bufs.iter().any(|a| Arc::ptr_eq(a, &v)));
     }
 }

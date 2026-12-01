@@ -426,6 +426,13 @@ struct Pacer {
 
 const MAX_DELAY_US: i64 = 150_000;
 
+/// A frame counts as late only once it is this fraction of the current delay past its slot: with a
+/// bigger jitter delay small wobbles are normal and must not keep pushing the delay up.
+const LATE_FRACTION: i64 = 4;
+
+/// Clean seconds in a row after which the delay snaps straight back to one frame.
+const SNAP_CLEAN_SECS: u32 = 5;
+
 impl Pacer {
     fn new(fps: u32) -> Self {
         let period_us = 1_000_000 / i64::from(fps.max(1));
@@ -442,6 +449,11 @@ impl Pacer {
         }
     }
 
+    /// Whether a frame ready at `ready` missed its `due` slot by more than a fraction of the delay.
+    fn is_late(ready: i64, due: i64, delay_us: i64) -> bool {
+        ready > due + delay_us / LATE_FRACTION
+    }
+
     /// Local due time for a frame sent at `ts` that arrived at `arrived`
     /// and is ready (decoded) at `ready`.
     fn due(&mut self, ts: u64, arrived: u64, ready: u64) -> u64 {
@@ -456,25 +468,34 @@ impl Pacer {
         let base = self.min_now.min(self.min_prev);
         let due = ts as i64 + base + self.delay_us;
         self.frames += 1;
-        let late = (ready as i64) > due;
-        if late {
+        if Self::is_late(ready as i64, due, self.delay_us) {
             self.late += 1;
         }
         if self.eval.elapsed() >= Duration::from_secs(1) {
             self.eval = Instant::now();
-            if self.late * 100 > self.frames || self.late >= 3 {
-                self.delay_us = (self.delay_us + self.period_us / 2).min(MAX_DELAY_US);
-                self.clean_secs = 0;
-            } else {
-                self.clean_secs += 1;
-                if self.clean_secs >= 5 && self.delay_us > self.period_us / 2 {
-                    self.delay_us -= 1000;
-                }
-            }
-            self.late = 0;
-            self.frames = 0;
+            self.adapt();
         }
         due.max(ready as i64) as u64
+    }
+
+    /// Once a second: three late frames (or a tenth of them) add half a frame period, so the next
+    /// second has room; a clean second shaves a quarter frame off, and after five clean seconds in
+    /// a row the delay snaps back to one frame. The old decay was 1 ms/s, which took minutes to
+    /// undo a burst that lasted a moment.
+    fn adapt(&mut self) {
+        if self.late * 100 > self.frames || self.late >= 3 {
+            self.delay_us = (self.delay_us + self.period_us / 2).min(MAX_DELAY_US);
+            self.clean_secs = 0;
+        } else {
+            self.clean_secs += 1;
+            if self.clean_secs >= SNAP_CLEAN_SECS {
+                self.delay_us = self.period_us;
+            } else if self.delay_us > self.period_us {
+                self.delay_us = (self.delay_us - self.period_us / 4).max(self.period_us);
+            }
+        }
+        self.late = 0;
+        self.frames = 0;
     }
 }
 
@@ -489,6 +510,10 @@ fn validate_encryption(hello: &Hello, pin: &str) -> anyhow::Result<()> {
     }
 }
 
+/// No message (not even a pong) for this long ends the session and reconnects: a peer that
+/// vanished without closing its socket must not leave the last picture frozen until TCP gives up.
+const DEAD_LINK: Duration = Duration::from_secs(8);
+
 #[allow(clippy::too_many_arguments)]
 fn session(
     addr: &str,
@@ -500,6 +525,8 @@ fn session(
     stop: &AtomicBool,
     stream_slot: &Mutex<Option<TcpStream>>,
 ) -> anyhow::Result<()> {
+    // Name resolution and connecting happen on this dedicated receive thread (never the UI), so a
+    // slow DNS server only delays the retry loop; the connect itself is time-limited.
     let sock = addr
         .to_socket_addrs()?
         .next()
@@ -553,8 +580,10 @@ fn session(
             Arc::new(Mutex::new(Cipher::new(Some(k_r2s), 2))),
         )
     };
-    stream.set_read_timeout(None)?;
-    stream.set_write_timeout(None)?;
+    // After the handshake, reads use short timeouts so the loop can notice a vanished peer. A
+    // healthy sender answers our once-a-second pings, so silence for this long means it is gone.
+    stream.set_read_timeout(Some(Duration::from_millis(500)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     *stats.sender_name.lock() = hello.name.clone();
     *stats.codec.lock() = format!("{:?}", hello.codec);
     *stats.error.lock() = None;
@@ -588,9 +617,11 @@ fn session(
     // must go in order). A presenter puts results back in order and gives
     // each its due time.
     let workers = match hello.codec {
+        // Whole frames decode independently, but more than a handful of workers only adds
+        // memory (a pool and a JPEG decompressor each) for pictures the timeline then drops.
         CodecKind::Jpeg => thread::available_parallelism()
-            .map_or(4, |n| n.get() / 2)
-            .clamp(2, 8),
+            .map_or(4, |n| n.get().saturating_sub(1))
+            .clamp(1, 8),
         _ => 1,
     };
     let (job_tx, job_rx) = crossbeam_channel::bounded::<(u64, u64, Vec<u8>)>(workers * 2);
@@ -606,7 +637,9 @@ fn session(
                         let mut jpeg = codec::JpegDecoder::new().ok();
                         let mut lossless = LosslessDecoder::default();
                         for (seq, arrived, body) in job_rx {
-                            let parsed = codec::parse_header(&body);
+                            // The decrypted message still starts with its kind byte: parse past it
+                            // instead of copying the payload into a new Vec.
+                            let parsed = body.get(1..).and_then(codec::parse_header);
                             let frame = parsed.and_then(|(_, w, h, data)| match codec_kind {
                                 CodecKind::Jpeg => jpeg.as_mut()?.decode(data, w, h),
                                 CodecKind::Lossless => lossless.decode(data, w, h),
@@ -681,9 +714,19 @@ fn session(
         if stop.load(Ordering::Relaxed) {
             break Ok(());
         }
-        let raw = match protocol::read_raw(&mut reader) {
+        let raw = match protocol::read_raw_interruptible(
+            &mut reader,
+            protocol::MAX_MESSAGE,
+            stop,
+            Some(Instant::now() + DEAD_LINK),
+        ) {
             Ok(r) => r,
-            Err(e) => break Err(e),
+            Err(e) => {
+                if stop.load(Ordering::Relaxed) {
+                    break Ok(());
+                }
+                break Err(e);
+            }
         };
         let arrived = timeline.lock().now_us();
         bytes_window.1 += raw.len() as u64 + 4;
@@ -702,12 +745,15 @@ fn session(
             stats.connected.store(true, Ordering::Relaxed);
         }
         // A zero-length message is legal framing: it must not index past the end.
-        let Some((&k, p)) = body.split_first() else {
+        let Some(&k) = body.first() else {
             continue;
         };
+        let p = &body[1..];
         match k {
             kind::VIDEO => {
-                let job = (seq, arrived, p.to_vec());
+                // The decrypted message moves into the decoder as it is (kind byte included):
+                // no copy of the whole frame just to drop one byte.
+                let job = (seq, arrived, body);
                 if hello.codec == CodecKind::Lossless {
                     // Deltas can't be skipped.
                     if job_tx.send(job).is_err() {
@@ -943,5 +989,55 @@ mod resolve_tests {
         assert_eq!(resolve("gaming-pc").as_deref(), Some("gaming-pc:47778"));
         assert_eq!(resolve("10.0.0.5:47779").as_deref(), Some("10.0.0.5:47779"));
         assert_eq!(resolve("  "), None);
+    }
+}
+
+#[cfg(test)]
+mod pacer_tests {
+    use super::*;
+
+    #[test]
+    fn three_late_frames_add_half_a_frame_period() {
+        let mut p = Pacer::new(60);
+        let base = p.delay_us;
+        p.late = 3;
+        p.frames = 60;
+        p.adapt();
+        assert_eq!(p.delay_us, base + p.period_us / 2);
+        assert_eq!(p.clean_secs, 0, "a late second starts the clean run over");
+    }
+
+    #[test]
+    fn clean_seconds_decay_fast_and_then_snap_back() {
+        let mut p = Pacer::new(60);
+        p.delay_us = MAX_DELAY_US;
+        p.frames = 60;
+        p.adapt();
+        assert_eq!(
+            p.delay_us,
+            MAX_DELAY_US - p.period_us / 4,
+            "one clean second shaves a quarter frame"
+        );
+        p.clean_secs = SNAP_CLEAN_SECS - 1;
+        p.adapt();
+        assert_eq!(
+            p.delay_us, p.period_us,
+            "five clean seconds snap back to one frame"
+        );
+        assert!(
+            MAX_DELAY_US / p.period_us > 5,
+            "the old 1 ms/s decay was slower than this"
+        );
+    }
+
+    #[test]
+    fn the_late_threshold_scales_with_the_delay() {
+        // With a 100 ms delay, 5 ms past the slot is normal jitter...
+        assert!(!Pacer::is_late(1_005, 1_000, 100));
+        // ...but 40 ms past it is late.
+        assert!(Pacer::is_late(1_040, 1_000, 100));
+        // A one-frame delay tolerates only a few ms.
+        assert!(!Pacer::is_late(1_004, 1_000, 16));
+        assert!(Pacer::is_late(1_008, 1_000, 16));
     }
 }
