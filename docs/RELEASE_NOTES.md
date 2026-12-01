@@ -35,6 +35,10 @@ plugin. Prefer no installer? Use the portable zip and run `Ferrous Studio.exe`.
   disabling zero-copy for the rest of the session, decoder pools are smaller, frames are copied
   once rather than three times, the JPEG reorderer skips a missing sequence after one frame period,
   and worker and client counts are capped.
+- **A nested scene only costs what it shows.** A single picture-in-picture nested scene composes at
+  its visible size instead of the full canvas, and a nested scene that fills its parent is passed
+  through untouched; multi-item and rotated nested scenes keep the exact full-canvas path. A
+  measured 3.7-5.1x faster on the single-item case at PSNR 53 dB or better.
 - **The preview stops draining the pipeline.** Vertical and Studio Mode previews compose only when
   due and actually shown, and a memoised frame is no longer re-published. Projector, multiview,
   Studio Mode, Link-scene and source views compose into an auxiliary slot, so opening one does not
@@ -50,6 +54,9 @@ plugin. Prefer no installer? Use the portable zip and run `Ferrous Studio.exe`.
   frame instead of copying it into a new slot, free slots are scanned, and pending pictures are
   flushed at the end. Headless hardware tests found and fixed a B-frame bookkeeping bug that could
   release a texture still in use; repeats now decode pixel-identical and real frames advance.
+- **Link keeps its encoder only while someone is watching.** A hardware Link starts listening
+  without an encoder and asks for one when the first viewer connects; disabling or removing the
+  Link releases its encoder and NVENC session instead of holding them for the session.
 - **Slow work leaves the window.** Setup and preset benchmarks cancel on close and refuse a second
   run; OBS import, the diagnostics ZIP and screenshots run on workers with progress and cancel;
   scene collections are compared at a throttled rate and written by one coalescing worker (explicit
@@ -71,6 +78,15 @@ plugin. Prefer no installer? Use the portable zip and run `Ferrous Studio.exe`.
   no longer depend on a silent fallback.
 - **A lost audio device is reported.** A device stream that dies now clears its channel and shows
   the error, instead of leaving a channel that looks alive but produces nothing.
+- **Monitoring works on more devices.** Monitor output converts every sample format the endpoint
+  reports instead of requiring 32-bit float, and a mono device consumes one frame per output frame
+  instead of running at double speed. Capture and monitor callbacks get the same audio thread
+  priority as the mixer.
+- **Hidden windows stop working.** A browser dock hidden for 45 seconds releases its page and
+  rebuilds it when shown (the profile and sign-in are kept), and projectors and multiview stop
+  asking for pictures and uploading them while their window is hidden.
+- **Bad media URLs fail fast.** Network media probes carry protocol timeouts, and a looping media
+  source reuses its existing concat list and removes it when the last source using it closes.
 - **Frame pools are bounded.** The pool has a 64 MB byte cap and an uninitialised take path for
   readbacks that overwrite every byte, so a burst of large frames no longer grows memory without
   limit. Text sources reload their file from a watcher thread instead of checking on the render

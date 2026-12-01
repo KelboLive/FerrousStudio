@@ -13,7 +13,8 @@ and diagnostics no longer block the window. There are no new features and no pro
 ### Performance and latency
 - **VST3**: the editor draws from a snapshot instead of holding the audio chain lock; parameter and
   state saves take short locks, per-block arrays are reused, editor creation is a detached worker
-  with a deadline, and a new filter chain is prepared then swapped in.- **Audio**: per-channel drift correction targets a 25 ms queue with a 5 ms deadband; subscriber
+  with a deadline, and a new filter chain is prepared then swapped in.
+- **Audio**: per-channel drift correction targets a 25 ms queue with a 5 ms deadband; subscriber
   queues are about 80 ms with counted drops; dead device streams clear the channel and expose the
   error; every output track gets asynchronous resampling, one write per 10 ms chunk and a write
   timeout; the Soundboard pushes nothing while idle.
@@ -31,7 +32,11 @@ and diagnostics no longer block the window. There are no new features and no pro
   only when due and shown; projector, multiview, Studio Mode, Link-scene and source views use an
   auxiliary slot so the program frame is not discarded; the source projector caches and converts in
   chunks; transitions reuse scratch frames and luma maps; the stinger source is created and reaped
-  off the render thread.
+  off the render thread; a single-item nested scene composes at its visible size (or passes through
+  when it fills its parent) while multi-item and rotated scenes keep the full-canvas path.
+- **Link encoder**: a hardware Link listens without an encoder and creates one for its first
+  viewer; encoders are tagged by Link and released when the Link is disabled or removed, with
+  teardown on a worker.
 - **Output**: live streams use a 32-packet input queue and a 256-packet mux queue while files and
   replay keep deep queues; a stalled encoder's debt is capped at 12 frames; a replay save has a 60 s
   deadline and bounded joins.
@@ -51,6 +56,12 @@ and diagnostics no longer block the window. There are no new features and no pro
 - Virtual camera Media Foundation startup and shutdown are balanced on every path.
 - Gift-image downloads time out instead of hanging, and the crash filter has a re-entry guard.
 - Child processes such as FFmpeg and the OBS host cannot outlive Ferrous.
+- Monitor output converts every sample format the device reports and writes one sample per frame on
+  mono devices; capture and monitor callbacks register with MMCSS.
+- A browser dock hidden for 45 s releases its page (profile and sign-in kept), and projectors and
+  multiview stop composing and uploading while hidden.
+- Network media probes time out, looping media reuses its concat list, and undo/redo are both capped
+  at 100 steps.
 
 ### Build and release
 - Version 1.1.2.
