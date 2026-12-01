@@ -2962,22 +2962,17 @@ fn render_loop(
         if let Some(l) = &mut laps {
             l.lap(2);
         }
-        // Ferrous Link outputs.
+        // Ferrous Link outputs. What each due Link needs is taken under the lock and the pictures are
+        // composed after it is dropped: a scene composition takes milliseconds, and a settings
+        // change (which replaces the whole Link list) must not wait for one. A Link removed in
+        // between drops its clone; the send on the Arc is harmless.
         {
-            let mut links = shared.links.lock();
-            for l in links.iter_mut() {
-                // A Link nobody is connected to needs neither composition nor encoding.
-                if !l.sender.has_clients() {
-                    continue;
-                }
-                if l.last_push.elapsed() + Duration::from_millis(2) < l.interval {
-                    continue;
-                }
-                l.last_push = Instant::now();
-                match &l.cfg.target {
-                    ferrous_core::LinkSourceTarget::Program => l.sender.push_frame(&canvas),
+            let due = take_due_link_pushes(&mut shared.links.lock(), Instant::now());
+            for LinkPush { sender, target } in due {
+                match target {
+                    ferrous_core::LinkSourceTarget::Program => sender.push_frame(&canvas),
                     ferrous_core::LinkSourceTarget::Scene { name } => {
-                        if let Some(sc) = scenes.scenes.iter().find(|s| s.name == *name) {
+                        if let Some(sc) = scenes.scenes.iter().find(|s| s.name == name) {
                             let f = compose_nested(
                                 sc,
                                 Some(&scenes),
@@ -2987,7 +2982,7 @@ fn render_loop(
                                 None,
                             )
                             .0;
-                            l.sender.push_frame(&f);
+                            sender.push_frame(&f);
                         }
                     }
                     ferrous_core::LinkSourceTarget::Source { name } => {
@@ -2995,14 +2990,14 @@ fn render_loop(
                             .scenes
                             .iter()
                             .flat_map(|s| &s.items)
-                            .find(|i| i.name == *name)
+                            .find(|i| i.name == name)
                             .map(|i| i.id);
                         if let Some(f) = id
                             .and_then(|id| cache.get_mut(&id))
                             .and_then(|c| c.source.as_mut())
                             .and_then(|s| s.latest_frame())
                         {
-                            l.sender.push_frame(&f);
+                            sender.push_frame(&f);
                         }
                     }
                 }
@@ -3374,6 +3369,36 @@ impl Drop for ActiveLink {
     fn drop(&mut self) {
         self.audio_stop.store(true, Ordering::Relaxed);
     }
+}
+
+/// What one due Link needs to compose and send this frame, taken under the Link lock so that the
+/// composition itself (which can take milliseconds) happens after it is released.
+struct LinkPush {
+    sender: Arc<ferrous_link::LinkSender>,
+    target: ferrous_core::LinkSourceTarget,
+}
+
+/// Whether a watched Link is due for a frame now. The 2 ms slack keeps a Link at the canvas rate
+/// from skipping every other frame when the frame clock runs slightly fast.
+fn link_push_due(has_clients: bool, last_push: Instant, interval: Duration, now: Instant) -> bool {
+    has_clients && now.saturating_duration_since(last_push) + Duration::from_millis(2) >= interval
+}
+
+/// Marks the due Links as pushed and returns what each needs. The caller holds the Link lock; the
+/// composition and send happen after it is dropped.
+fn take_due_link_pushes(links: &mut [ActiveLink], now: Instant) -> Vec<LinkPush> {
+    let mut due = Vec::new();
+    for l in links {
+        if !link_push_due(l.sender.has_clients(), l.last_push, l.interval, now) {
+            continue;
+        }
+        l.last_push = now;
+        due.push(LinkPush {
+            sender: l.sender.clone(),
+            target: l.cfg.target.clone(),
+        });
+    }
+    due
 }
 
 /// Unique ids for Link senders (see [`ActiveLink::tag`]).
@@ -5018,6 +5043,34 @@ mod link_encoder_tests {
         assert!(
             !link_gpu_encoder_due(true, LinkGpuState::Ffmpeg),
             "the FFmpeg path has no in-process encoder"
+        );
+    }
+
+    /// Only a watched Link is pushed, and only once its interval has elapsed (with the 2 ms slack
+    /// that keeps a 60 Hz Link at its own rate on a slightly fast frame clock).
+    #[test]
+    fn a_link_is_pushed_only_when_watched_and_due() {
+        let now = Instant::now();
+        let interval = Duration::from_millis(100);
+        assert!(link_push_due(true, now - interval, interval, now));
+        assert!(
+            link_push_due(
+                true,
+                now - interval + Duration::from_millis(2),
+                interval,
+                now
+            ),
+            "2 ms early still counts as due"
+        );
+        assert!(!link_push_due(
+            true,
+            now - interval + Duration::from_millis(3),
+            interval,
+            now
+        ));
+        assert!(
+            !link_push_due(false, now - interval, interval, now),
+            "nobody is connected"
         );
     }
 }
