@@ -843,6 +843,12 @@ impl FerrousApp {
             engine.set_frame_notify(Arc::new(move || pace.wake(&ctx)));
         }
         let layout = crate::layout::Layout::load_migrated(&mut settings.ui);
+        // Sampling and the GPU pass timings the Stats/Performance docks read follow the docks from
+        // the very first frame, including one that was already open when the app was closed. The
+        // engine's monitor starts active, so this also pauses it when no dock needs it.
+        let sysmon = layout.is_open(crate::layout::Dock::Stats)
+            || layout.is_open(crate::layout::Dock::Performance);
+        engine.set_system_monitor_active(sysmon);
         let mut app = Self {
             layout,
             layout_name: String::new(),
@@ -940,8 +946,8 @@ impl FerrousApp {
             goxlr_seen: 0,
             goxlr_checked: std::time::Instant::now(),
             goxlr_misses: 0,
-            // The engine starts the monitor active; the first UI frame pauses it when no dock needs it.
-            sysmon_active: true,
+            // The engine's monitor and timings were set to match the loaded docks above.
+            sysmon_active: sysmon,
             pad_editor: None,
             pads_holding: HashSet::new(),
         };

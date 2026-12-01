@@ -564,6 +564,9 @@ struct Shared {
     links: Mutex<Vec<ActiveLink>>,
     perf: Mutex<HashMap<u64, SourcePerf>>,
     sysmon: ferrous_sysmon::SystemMonitor,
+    /// Whether the Stats/Performance docks are open: the render loop runs GPU pass timings only
+    /// then, so the docks still get `gpu_ms` without every composition paying for it.
+    timings: AtomicBool,
     /// Studio mode preview scene index, and its rendered frame.
     studio_scene: Mutex<Option<usize>>,
     studio_preview: Mutex<Option<Arc<PreviewFrame>>>,
@@ -922,6 +925,8 @@ impl Engine {
             // Active by default for engine consumers; the app pauses it while no stats dock is shown
             // (`set_system_monitor_active`).
             sysmon: ferrous_sysmon::SystemMonitor::start(),
+            // Until a dock asks for them: timings are off (unless the environment forces them).
+            timings: AtomicBool::new(false),
             studio_scene: Mutex::new(None),
             studio_preview: Mutex::new(None),
             preview_cfg: Mutex::new(PreviewConfig::default()),
@@ -1117,12 +1122,15 @@ impl Engine {
         self.shared.sysmon.snapshot()
     }
 
-    /// Turns the 1 Hz system/GPU/process sampling on or off. It starts paused, so the app should
-    /// call this with `true` while a dock showing stats (Stats/Performance) is open and `false`
-    /// when it closes; until then nothing is sampled. Cheap and safe to call every UI frame.
-    /// (Wiring this to dock visibility is a follow-up.)
+    /// Turns the 1 Hz system/GPU/process sampling on or off. The app calls this with the current
+    /// Stats/Performance dock state on startup and whenever that changes, so nothing is sampled
+    /// while no dock needs it. Cheap and safe to call every UI frame.
+    ///
+    /// The same docks read GPU pass timings, so this also turns them on (both renderers) only while
+    /// one is open: timestamps cost a resolve, two buffer copies and a map per composition.
     pub fn set_system_monitor_active(&self, active: bool) {
         self.shared.sysmon.set_active(active);
+        self.shared.timings.store(active, Ordering::Relaxed);
     }
 
     /// Whether the system monitor is currently sampling.
@@ -2105,6 +2113,13 @@ fn raise_gpu_priority() {
 /// Frames of timing history kept (10 s at 60 fps).
 const FRAME_HISTORY: usize = 600;
 
+/// Whether GPU pass timings should run: while the Stats/Performance docks are open, or always when
+/// the environment asked for the numbers (`FERROUS_GPU_STATS` / `FERROUS_PERF_LOG`, seen as `forced`
+/// in the compositors' startup state) regardless of the docks.
+fn timings_wanted(dock: bool, forced: bool) -> bool {
+    dock || forced
+}
+
 fn render_loop(
     shared: Arc<Shared>,
     audio: Arc<AudioEngine>,
@@ -2152,6 +2167,9 @@ fn render_loop(
             Renderer::new(w, h, video.renderer != ferrous_core::RendererMode::Cpu).0,
         )
     });
+    // Whether timings were on at startup because `FERROUS_GPU_STATS` / `FERROUS_PERF_LOG` asked for
+    // them: the docks below can turn timings on and off, but never off when the environment did.
+    let timings_forced = compositor.timings_enabled();
     let mut cache: HashMap<u64, CachedSource> = HashMap::new();
     let env = SourceEnv {
         fps,
@@ -2237,6 +2255,13 @@ fn render_loop(
         // the app never shows.
         let mut laps = perf_log.is_some().then(Laps::new);
         frame_no += 1;
+        // GPU pass timings only while a dock reads them (`set_system_monitor_active`), or when the
+        // environment asked for them. Cheap when unchanged: `set_timings` returns at once.
+        let timings = timings_wanted(shared.timings.load(Ordering::Relaxed), timings_forced);
+        compositor.set_timings(timings);
+        if let Some((_, vr)) = vertical.as_mut() {
+            vr.set_timings(timings);
+        }
         // GPU encoders for outputs that just started (the compositor lives on this thread).
         let requests = std::mem::take(&mut *shared.encoder_requests.lock());
         for r in requests {
@@ -5072,6 +5097,28 @@ mod link_encoder_tests {
             !link_push_due(false, now - interval, interval, now),
             "nobody is connected"
         );
+    }
+}
+
+#[cfg(test)]
+mod timing_tests {
+    use super::*;
+
+    #[test]
+    fn timings_run_for_the_docks_or_when_the_environment_asked() {
+        assert!(
+            !timings_wanted(false, false),
+            "a running app with no dock must not collect timings"
+        );
+        assert!(
+            timings_wanted(true, false),
+            "the Stats/Performance docks read gpu_ms"
+        );
+        assert!(
+            timings_wanted(false, true),
+            "FERROUS_GPU_STATS/FERROUS_PERF_LOG force them on"
+        );
+        assert!(timings_wanted(true, true));
     }
 }
 

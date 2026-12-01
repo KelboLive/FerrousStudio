@@ -796,6 +796,23 @@ impl Renderer {
         }
     }
 
+    /// Turns GPU pass timings on or off (a no-op on the CPU path). Off by default, unless
+    /// `FERROUS_GPU_STATS` or `FERROUS_PERF_LOG` asked for them; a stats dock can turn them on
+    /// while it is open so `gpu_ms` keeps flowing (see [`Renderer::last_gpu_ms`]).
+    pub fn set_timings(&mut self, on: bool) {
+        if let Backend::Gpu(g) = &mut self.backend {
+            g.set_timings(on);
+        }
+    }
+
+    /// Whether GPU pass timings are being collected (always false on the CPU path).
+    pub fn timings_enabled(&self) -> bool {
+        match &self.backend {
+            Backend::Gpu(g) => g.timings_enabled(),
+            Backend::Cpu(_) => false,
+        }
+    }
+
     /// The last GPU pass time, when on the GPU path with timestamp queries.
     pub fn last_gpu_ms(&self) -> Option<f32> {
         match &self.backend {
@@ -2963,6 +2980,53 @@ mod tests {
             }
             None => println!("adapter has no timestamp queries"),
         }
+    }
+
+    /// A stats dock turns GPU pass timings on through the renderer while it is open, so the numbers
+    /// it shows keep arriving; the CPU renderer has none and ignores the switch.
+    #[test]
+    fn a_stats_dock_can_turn_gpu_timings_on_and_off() {
+        let (mut cpu, _) = Renderer::new(32, 32, false);
+        assert!(!cpu.timings_enabled());
+        cpu.set_timings(true);
+        assert!(!cpu.timings_enabled(), "the CPU path has no GPU pass times");
+        assert!(cpu.last_gpu_ms().is_none());
+
+        std::env::set_var("FERROUS_FORCE_GPU", "1");
+        let (mut r, err) = Renderer::new(32, 32, true);
+        if err.is_some() || !matches!(r.backend, Backend::Gpu(_)) {
+            eprintln!("no GPU; skipping");
+            return;
+        }
+        let red = VideoFrame::solid(32, 32, [255, 0, 0, 255]);
+        let blue = VideoFrame::solid(32, 32, [0, 0, 255, 255]);
+        fn layers(f: &VideoFrame) -> [Layer<'_>; 1] {
+            [Layer {
+                frame: f,
+                transform: Transform::default(),
+                filters: &[],
+            }]
+        }
+        r.set_timings(false);
+        assert!(!r.timings_enabled());
+        let _ = r.compose_timed(&layers(&red));
+        assert!(
+            r.last_gpu_ms().is_none(),
+            "timings ran while the dock was closed"
+        );
+        r.set_timings(true);
+        if r.timings_enabled() {
+            let composed = r.compose_timed(&layers(&blue));
+            assert!(
+                composed.gpu_total_ms.is_some() && r.last_gpu_ms().is_some(),
+                "the Stats dock got no gpu_ms although timings were on"
+            );
+        } else {
+            eprintln!("adapter has no timestamp queries; skipping gpu_ms check");
+        }
+        r.set_timings(false);
+        assert!(!r.timings_enabled());
+        assert!(r.last_gpu_ms().is_none());
     }
 
     #[test]
