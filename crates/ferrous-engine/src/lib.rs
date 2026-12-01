@@ -2032,9 +2032,12 @@ fn render_loop(
         if next > now {
             thread::sleep(next - now);
         } else if now - next > period * 2 {
-            // Missed deadlines: skip ahead rather than burst, and count it.
+            // Missed deadlines: skip ahead rather than burst, and count it. Advance the video clock
+            // too: the NVENC frame number is what timestamps the output, so leaving it at one frame
+            // per loop iteration makes video fall behind the real-time audio after any stall.
             let missed = ((now - next).as_secs_f64() / period.as_secs_f64()) as u64;
             lagged += missed;
+            frame_no += missed;
             next = now;
         }
         next += period;
@@ -2087,6 +2090,7 @@ fn render_loop(
                 .links
                 .lock()
                 .iter()
+                .filter(|l| l.sender.has_clients())
                 .map(|l| l.cfg.target.clone())
                 .collect();
             if shared.multiview.load(Ordering::Relaxed) {
@@ -2118,6 +2122,9 @@ fn render_loop(
             // A new program scene must draw once even if the memo already has it, so the preview
             // texture changes with the program picture.
             compositor.force_next_draw();
+            if let Some((_, vr)) = vertical.as_mut() {
+                vr.force_next_draw();
+            }
             let (idx, prev) = last_program.take().unwrap();
             let from = prev.scenes[idx.min(prev.scenes.len().saturating_sub(1))].clone();
             // The scene going live may bring its own transition.
@@ -2346,6 +2353,14 @@ fn render_loop(
         compositor.set_preview_width(None);
         let gpu_preview = compositor.take_preview();
         compositor.set_pipelined(false);
+        // Capture the program's preview now: Link Scene compositions below reuse the same compositor
+        // and would clear its "preview drawn" state before it is published.
+        let program_fresh = !compositor.last_was_memoized();
+        let program_window_preview = if main_due && !in_transition && program_fresh {
+            compositor.window_preview()
+        } else {
+            None
+        };
         let canvas = match &mut transition {
             Some(t) => {
                 let elapsed = t.start.elapsed().as_secs_f32() * 1000.0;
@@ -2355,6 +2370,9 @@ fn render_loop(
                     // The next composition must draw: the preview texture still holds the last
                     // blended frame, not the finished scene.
                     compositor.force_next_draw();
+                    if let Some((_, vr)) = vertical.as_mut() {
+                        vr.force_next_draw();
+                    }
                     to
                 } else {
                     let from =
@@ -2629,6 +2647,10 @@ fn render_loop(
         {
             let mut links = shared.links.lock();
             for l in links.iter_mut() {
+                // A Link nobody is connected to needs neither composition nor encoding.
+                if !l.sender.has_clients() {
+                    continue;
+                }
                 if l.last_push.elapsed() + Duration::from_millis(2) < l.interval {
                     continue;
                 }
@@ -2664,12 +2686,7 @@ fn render_loop(
         laps.lap(3);
         // Program preview: every rendered frame unless capped. A memoised composition drew nothing,
         // so there is no new preview texture to publish.
-        let fresh = !compositor.last_was_memoized();
-        let window_tex = if main_due && !in_transition && fresh {
-            compositor.window_preview()
-        } else {
-            None
-        };
+        let window_tex = program_window_preview;
         if let Some((texture, generation)) = window_tex {
             serial += 1;
             *shared.window_preview.lock() = Some(WindowPreview {
@@ -3655,6 +3672,9 @@ fn finish_start(
 /// a helper thread, and the outputs lock is never held while something starts.
 fn supervise(shared: &Arc<Shared>, audio: &Arc<AudioEngine>) {
     let mut starts: Vec<Restart> = Vec::new();
+    // Failed outputs are stopped off the render thread: dropping one waits for its FFmpeg
+    // process/threads (up to the 15 s stop grace), which would freeze every output and the UI.
+    let mut retired = Vec::new();
     {
         let mut o = shared.outputs.lock();
         // Extra destinations: report drops and reconnect (up to MAX_RECONNECTS).
@@ -3670,6 +3690,7 @@ fn supervise(shared: &Arc<Shared>, audio: &Arc<AudioEngine>) {
                     e.name
                 )));
                 e.retry_at = Some(Instant::now() + RECONNECT_DELAY);
+                retired.push(out);
             }
             if e.output.is_none() && !e.starting && e.retry_at.is_some_and(|t| Instant::now() >= t)
             {
@@ -3691,41 +3712,40 @@ fn supervise(shared: &Arc<Shared>, audio: &Arc<AudioEngine>) {
             let _ = shared
                 .events
                 .try_send(EngineEvent::Error(format!("Replay buffer stopped: {err}")));
+            retired.push(r);
         }
-        if let Some(rec) = &o.record {
-            if !rec.is_running() {
-                let err = rec.stats.error().unwrap_or_else(|| "FFmpeg exited".into());
-                let _ = shared
-                    .events
-                    .try_send(EngineEvent::Error(format!("Recording stopped: {err}")));
-                o.record = None;
-                o.record_path = None;
-            }
+        if o.record.as_ref().is_some_and(|r| !r.is_running()) {
+            let rec = o.record.take().unwrap();
+            let err = rec.stats.error().unwrap_or_else(|| "FFmpeg exited".into());
+            let _ = shared
+                .events
+                .try_send(EngineEvent::Error(format!("Recording stopped: {err}")));
+            retired.push(rec);
+            o.record_path = None;
         }
-        if let Some(stream) = &o.stream {
-            if !stream.is_running() {
-                let err = stream
-                    .stats
-                    .error()
-                    .unwrap_or_else(|| "connection closed".into());
-                let _ = shared
-                    .events
-                    .try_send(EngineEvent::Error(format!("Stream disconnected: {err}")));
-                o.stream = None;
-                let cfg = shared.stream_config.lock().clone();
-                match (cfg, o.stream_retry.as_mut()) {
-                    // Died again during a reconnect's probation: keep counting.
-                    (Some(_), Some(r)) => r.at = Instant::now() + RECONNECT_DELAY,
-                    (Some(config), None) => {
-                        o.stream_retry = Some(StreamRetry {
-                            config,
-                            attempts: 0,
-                            at: Instant::now() + RECONNECT_DELAY,
-                            starting: false,
-                        })
-                    }
-                    (None, _) => o.stream_retry = None,
+        if o.stream.as_ref().is_some_and(|s| !s.is_running()) {
+            let stream = o.stream.take().unwrap();
+            let err = stream
+                .stats
+                .error()
+                .unwrap_or_else(|| "connection closed".into());
+            let _ = shared
+                .events
+                .try_send(EngineEvent::Error(format!("Stream disconnected: {err}")));
+            retired.push(stream);
+            let cfg = shared.stream_config.lock().clone();
+            match (cfg, o.stream_retry.as_mut()) {
+                // Died again during a reconnect's probation: keep counting.
+                (Some(_), Some(r)) => r.at = Instant::now() + RECONNECT_DELAY,
+                (Some(config), None) => {
+                    o.stream_retry = Some(StreamRetry {
+                        config,
+                        attempts: 0,
+                        at: Instant::now() + RECONNECT_DELAY,
+                        starting: false,
+                    })
                 }
+                (None, _) => o.stream_retry = None,
             }
         }
         if o.stream.is_none() {
@@ -3747,6 +3767,14 @@ fn supervise(shared: &Arc<Shared>, audio: &Arc<AudioEngine>) {
                     .events
                     .try_send(EngineEvent::Info("Stream reconnected".into()));
             }
+        }
+    }
+    if !retired.is_empty() {
+        for out in retired {
+            // Dropping waits for FFmpeg/threads; do it away from the render loop.
+            let _ = thread::Builder::new()
+                .name("output-stop".into())
+                .spawn(move || drop(out));
         }
     }
     if starts.is_empty() {

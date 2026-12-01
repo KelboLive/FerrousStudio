@@ -4,8 +4,8 @@
 
 #![allow(clippy::field_reassign_with_default)] // tests tweak a few settings fields
 
-use std::path::PathBuf;
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use ferrous_core::{RendererMode, SceneCollection, Settings, SourceConfig, VideoSettings};
@@ -26,11 +26,61 @@ fn host() -> Option<PathBuf> {
     let target = std::env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
         .unwrap_or(root.join("target"));
-    Some(target.join("debug").join(if cfg!(windows) {
+    let host = target.join("debug").join(if cfg!(windows) {
         "ferrous-obs-host.exe"
     } else {
         "ferrous-obs-host"
-    }))
+    });
+    if !host_accepts_obs(&host) {
+        eprintln!("OBS version is outside the host's supported range; skipping");
+        return None;
+    }
+    Some(host)
+}
+
+/// The helper host rejects libobs versions it wasn't built for (30–32 today). Probe it once so a
+/// newer OBS install is an environment skip instead of a 60 s black-frame failure.
+fn host_accepts_obs(host: &Path) -> bool {
+    let Some(obs) = ferrous_obs::obs_dir() else {
+        return false;
+    };
+    let Ok(listener) = std::net::TcpListener::bind("127.0.0.1:0") else {
+        return true;
+    };
+    let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
+    drop(listener);
+    let Ok(mut child) = Command::new(host)
+        .arg("--obs-dir")
+        .arg(obs)
+        .arg("--media-port")
+        .arg(port.to_string())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return true;
+    };
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                let mut out = String::new();
+                if let Some(mut stdout) = child.stdout.take() {
+                    use std::io::Read;
+                    let _ = stdout.read_to_string(&mut out);
+                }
+                return !out.contains("isn't supported");
+            }
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return true;
+            }
+        }
+    }
 }
 
 fn wait_for(engine: &Engine, what: &str, f: impl Fn(&[u8]) -> bool) {
