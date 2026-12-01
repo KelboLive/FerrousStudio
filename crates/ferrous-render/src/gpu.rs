@@ -1145,8 +1145,8 @@ fn timing_readback(device: &wgpu::Device) -> wgpu::Buffer {
 
 /// NV12 *source* conversion passes timed per frame (the rest still run, just unmeasured).
 const YUV_SRC_TIMED: u32 = 4;
-/// NV12 *output* conversion passes timed per frame (two for the direct conversion, three for the
-/// scaled one).
+/// NV12 *output* conversion passes timed per frame (two for the direct and fused conversions,
+/// three for the scaled one with the horizontal intermediate).
 const YUV_OUT_TIMED: u32 = 3;
 /// Both kinds share the query set: the composite pass takes 0/1, sources take 2.., outputs follow.
 const YUV_TIMED: u32 = YUV_SRC_TIMED + YUV_OUT_TIMED;
@@ -2416,6 +2416,7 @@ impl GpuCompositor {
     /// `hold` says whether the shared capture textures of this composition must stay alive past the
     /// submission: the program picture is read back a frame late and a deferred auxiliary picture a
     /// call late, while a composition that waits for its own result needs no hold.
+    #[allow(clippy::type_complexity)] // (bind group, texture index) pairs + UV rects
     fn prepare(
         &mut self,
         layers: &[Layer<'_>],
@@ -4241,11 +4242,12 @@ fn map_buffer(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer {
 /// CPU the conversion.
 ///
 /// When the output size differs from the canvas ([`GpuCompositor::set_nv12_size`]) the pass scales
-/// the composed canvas as part of the conversion: a horizontal separable-triangle pass into an
-/// intermediate RGB picture, then the same vertical filter that produces luma, and the 2x2 average
-/// of the vertically filtered picture for chroma. The filter is the CPU converter's (triangle
-/// widened by the scale when shrinking, Q14 weights), so a GPU 1440p -> 1080p/720p output is the
-/// CPU's scale-and-convert without the full-size BGRA read-back.
+/// the composed canvas as part of the conversion, with the CPU converter's separable triangle
+/// filter (triangle widened by the scale when shrinking, Q14 weights). Two implementations:
+/// [`ScaledNv12::Fused`] evaluates both filter axes in the luma and chroma passes for mild
+/// downscales and upscales, [`ScaledNv12::Intermediate`] writes an 8-bit RGB picture between the
+/// axes for wide downscales, where that measured faster. Either way a GPU 1440p -> 1080p/720p
+/// output is the CPU's scale-and-convert without the full-size BGRA read-back.
 struct Nv12Pass {
     y_tex: wgpu::Texture,
     uv_tex: wgpu::Texture,
@@ -4269,15 +4271,57 @@ struct DirectNv12 {
 }
 
 /// A separable triangle-filter scale (the CPU converter's filter) feeding the NV12 conversion.
-struct ScaledNv12 {
-    /// The canvas after the horizontal pass: `out.0` x `src.1` RGB.
+///
+/// Two implementations, selected by [`fused_scale`]: below [`FUSED_SCALE_LIMIT`] both filter axes
+/// are evaluated in the two output passes (two draws, no intermediate picture); above it the
+/// horizontal pass writes an 8-bit RGB picture that the vertical passes filter, which amortises
+/// the horizontal taps over the canvas height and is faster for wide downscales.
+enum ScaledNv12 {
+    /// Both filter axes in the output passes: the luma and the chroma draw, no picture between.
+    Fused(FusedScaled),
+    /// The previous conversion: a horizontal pass into an `out_w x canvas_h` RGBA8 picture, then
+    /// the luma and chroma vertical passes over it.
+    Intermediate(IntermediateScaled),
+}
+
+/// The fused conversion's pipelines and its one bind group.
+struct FusedScaled {
+    /// Draws the luma plane at the output size.
+    y_pipe: wgpu::RenderPipeline,
+    /// Draws the 2x2-averaged chroma plane at half the output size.
+    uv_pipe: wgpu::RenderPipeline,
+    /// The canvas plus both axes' tap tables; shared by the two passes.
+    bind: wgpu::BindGroup,
+}
+
+/// Downscale ratio (the larger of the two axes) up to which the fused filter is free: it
+/// re-evaluates the horizontal taps for every vertical tap instead of amortising them through a
+/// picture, which measured slower than the RGBA8 intermediate beyond 1.5x. At 1080p -> 720p
+/// (1.5x) and 1440p -> 1080p (1.33x) it is flat or faster and saves the intermediate.
+const FUSED_SCALE_LIMIT: f32 = 1.5;
+
+/// Whether `src` -> `out` takes the fused conversion. Upscales (ratio below 1) and mild downscales
+/// do; a wider downscale on either axis does not.
+fn fused_scale(src: (u32, u32), out: (u32, u32)) -> bool {
+    let x = src.0 as f32 / out.0.max(1) as f32;
+    let y = src.1 as f32 / out.1.max(1) as f32;
+    x.max(y) <= FUSED_SCALE_LIMIT
+}
+
+/// The pre-P1-6 scaled conversion, used for downscales past [`FUSED_SCALE_LIMIT`] where the fused
+/// filter's repeated horizontal taps cost more than the intermediate's memory.
+struct IntermediateScaled {
+    /// The canvas after the horizontal pass: `out.0` x `canvas.1` RGB.
+    #[allow(dead_code)] // read by the test-only VRAM accounting
+    h_tex: wgpu::Texture,
     h_view: wgpu::TextureView,
+    /// Horizontal pass, then the two vertical passes.
     h_pipe: wgpu::RenderPipeline,
     y_pipe: wgpu::RenderPipeline,
     uv_pipe: wgpu::RenderPipeline,
     h_bind: wgpu::BindGroup,
+    /// The luma and chroma passes both filter `h_view` with the y taps.
     y_bind: wgpu::BindGroup,
-    uv_bind: wgpu::BindGroup,
 }
 
 const NV12_SHADER: &str = r#"
@@ -4319,6 +4363,11 @@ fn nv12_scaled_shader(jfif: bool) -> String {
     nv12_consts(jfif) + NV12_SCALED_SHADER
 }
 
+/// The intermediate scaled NV12 shader (see [`NV12_INTERMEDIATE_SHADER`]).
+fn nv12_intermediate_shader(jfif: bool) -> String {
+    nv12_consts(jfif) + NV12_INTERMEDIATE_SHADER
+}
+
 /// BT.709 (or BT.601 for JFIF) constants shared by the direct and scaled NV12 shaders.
 fn nv12_consts(jfif: bool) -> String {
     let (kr, kg, kb, yoff, yscale, cscale, cbdiv, crdiv) = if jfif {
@@ -4332,9 +4381,127 @@ fn nv12_consts(jfif: bool) -> String {
 }
 
 /// The scaled NV12 shader: each output pixel averages the source texels its footprint covers with
-/// the triangle taps of one axis (`starts`/`offsets`/`weights`), so the horizontal pass feeds the
-/// vertical one and both are exactly the CPU converter's separable triangle filter.
+/// the triangle taps of both axes (`xs`/`xo`/`xw` for x, `ys`/`yo`/`yw` for y), so it is exactly
+/// the CPU converter's separable triangle filter. The filter is evaluated in one pass instead of
+/// writing a filtered picture between the axes: the f32 sum is the same, and no 8-bit intermediate
+/// is allocated or read back.
 const NV12_SCALED_SHADER: &str = r#"
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var<storage, read> xs: array<u32>;
+@group(0) @binding(2) var<storage, read> xo: array<u32>;
+@group(0) @binding(3) var<storage, read> xw: array<f32>;
+@group(0) @binding(4) var<storage, read> ys: array<u32>;
+@group(0) @binding(5) var<storage, read> yo: array<u32>;
+@group(0) @binding(6) var<storage, read> yw: array<f32>;
+
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let x = f32(i & 1u);
+    let y = f32((i >> 1u) & 1u);
+    return vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+}
+
+fn luma(c: vec3<f32>) -> f32 { return KR * c.r + KG * c.g + KB * c.b; }
+
+/// Triangle-filtered output position `along` along x, of source row `y`.
+fn filtered_x(y: i32, along: u32) -> vec3<f32> {
+    let lo = i32(xs[along]);
+    let a = xo[along];
+    let b = xo[along + 1u];
+    var s = vec3<f32>(0.0);
+    for (var k = a; k < b; k = k + 1u) {
+        s += textureLoad(src, vec2<i32>(lo + i32(k - a), y), 0).rgb * xw[k];
+    }
+    return s;
+}
+
+/// The separable filter at output position (x, y): the horizontal taps of every source row in the
+/// vertical footprint, weighted by the vertical taps. This is the old two-pass result with the
+/// horizontal pass kept in f32 instead of an 8-bit picture.
+fn filtered(x: u32, y: u32) -> vec3<f32> {
+    let lo = i32(ys[y]);
+    let a = yo[y];
+    let b = yo[y + 1u];
+    var s = vec3<f32>(0.0);
+    for (var k = a; k < b; k = k + 1u) {
+        s += filtered_x(lo + i32(k - a), x) * yw[k];
+    }
+    return s;
+}
+
+/// Weight of source index `i` in output position `along`'s x taps (0 outside its span).
+fn x_weight(along: u32, i: i32) -> f32 {
+    let lo = i32(xs[along]);
+    let a = xo[along];
+    let n = i32(xo[along + 1u] - a);
+    if (i < lo || i >= lo + n) { return 0.0; }
+    return xw[a + u32(i - lo)];
+}
+
+/// Weight of source index `i` in output position `along`'s y taps (0 outside its span).
+fn y_weight(along: u32, i: i32) -> f32 {
+    let lo = i32(ys[along]);
+    let a = yo[along];
+    let n = i32(yo[along + 1u] - a);
+    if (i < lo || i >= lo + n) { return 0.0; }
+    return yw[a + u32(i - lo)];
+}
+
+/// The 2x2 average of the separable filter around output position (2*cx, 2*cy). By linearity that
+/// is the same filter with the two positions' taps of each axis averaged, so every source texel in
+/// the footprint is loaded once instead of once per position (the old chroma pass loaded the
+/// horizontally filtered picture four times).
+fn filtered_2x2(cx: u32, cy: u32) -> vec3<f32> {
+    let x0 = cx * 2u;
+    let x1 = x0 + 1u;
+    let y0 = cy * 2u;
+    let y1 = y0 + 1u;
+    let xb = min(i32(xs[x0]), i32(xs[x1]));
+    let xe = max(
+        i32(xs[x0]) + i32(xo[x0 + 1u] - xo[x0]),
+        i32(xs[x1]) + i32(xo[x1 + 1u] - xo[x1]),
+    );
+    let yb = min(i32(ys[y0]), i32(ys[y1]));
+    let ye = max(
+        i32(ys[y0]) + i32(yo[y0 + 1u] - yo[y0]),
+        i32(ys[y1]) + i32(yo[y1 + 1u] - yo[y1]),
+    );
+    var s = vec3<f32>(0.0);
+    for (var r = yb; r < ye; r = r + 1) {
+        // The two rows' weights average to one tap; 0.25 carries the other axis' half.
+        let wy = (y_weight(y0, r) + y_weight(y1, r)) * 0.25;
+        if (wy == 0.0) { continue; }
+        var row = vec3<f32>(0.0);
+        for (var c = xb; c < xe; c = c + 1) {
+            let wx = x_weight(x0, c) + x_weight(x1, c);
+            row += textureLoad(src, vec2<i32>(c, r), 0).rgb * wx;
+        }
+        s += row * wy;
+    }
+    return s;
+}
+
+@fragment
+fn fs_y(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let c = filtered(u32(pos.x), u32(pos.y));
+    return vec4<f32>((YOFF + YSCALE * luma(c)) / 255.0, 0.0, 0.0, 1.0);
+}
+
+@fragment
+fn fs_uv(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let c = filtered_2x2(u32(pos.x), u32(pos.y));
+    let y = luma(c);
+    let cb = (c.b - y) / CBDIV;
+    let cr = (c.r - y) / CRDIV;
+    return vec4<f32>((128.0 + CSCALE * cb) / 255.0, (128.0 + CSCALE * cr) / 255.0, 0.0, 1.0);
+}
+"#;
+
+/// The intermediate (pre-P1-6) scaled shader: the horizontal pass filters the canvas into an
+/// `out_w x canvas_h` picture, then the luma and chroma passes filter that picture vertically.
+/// Used for downscales past [`FUSED_SCALE_LIMIT`], where amortising the horizontal taps over the
+/// canvas height is cheaper than repeating them in both output passes.
+const NV12_INTERMEDIATE_SHADER: &str = r#"
 @group(0) @binding(0) var src: texture_2d<f32>;
 @group(0) @binding(1) var<storage, read> starts: array<u32>;
 @group(0) @binding(2) var<storage, read> offsets: array<u32>;
@@ -4373,7 +4540,6 @@ fn filtered_y(x: i32, along: u32) -> vec4<f32> {
     return s;
 }
 
-/// The horizontal pass: src is the canvas (canvas width taps), out is out.0 x canvas height.
 @fragment
 fn fs_h(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     return filtered_x(i32(pos.y), u32(pos.x));
@@ -4707,13 +4873,216 @@ impl Nv12Pass {
             oh / 2,
             wgpu::TextureFormat::Rg8Unorm,
         );
-        // The horizontal pass' output: one 8-bit RGB row per canvas row. 8 bits is also what the
-        // CPU converter keeps between its two passes, so the two filters stay close.
+        let xt = AxisTaps::new(sw as usize, ow as usize);
+        let yt = AxisTaps::new(sh as usize, oh as usize);
+        let scaled = if fused_scale(src, out) {
+            ScaledNv12::Fused(FusedScaled::new(device, target, &xt, &yt, jfif))
+        } else {
+            ScaledNv12::Intermediate(IntermediateScaled::new(
+                device, target, &xt, sh, &yt, out, jfif,
+            ))
+        };
+        Self {
+            y_view: y_tex.create_view(&Default::default()),
+            uv_view: uv_tex.create_view(&Default::default()),
+            direct: None,
+            scaled: Some(scaled),
+            y_row: ow.div_ceil(align) * align,
+            uv_row: ow.div_ceil(align) * align,
+            out,
+            y_tex,
+            uv_tex,
+        }
+    }
+
+    /// Encodes the conversion passes and their plane copies. `ts`, when given, is where the passes'
+    /// timestamps start; the return value is how many passes took a timestamp pair.
+    fn encode(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        y_buf: &wgpu::Buffer,
+        uv_buf: &wgpu::Buffer,
+        ts: Option<(&wgpu::QuerySet, u32)>,
+    ) -> u32 {
+        if let Some(s) = &self.scaled {
+            s.encode(
+                enc,
+                (&self.y_tex, &self.y_view),
+                (&self.uv_tex, &self.uv_view),
+                (y_buf, self.y_row),
+                (uv_buf, self.uv_row),
+                ts,
+            );
+            if ts.is_some() {
+                s.draws()
+            } else {
+                0
+            }
+        } else if let Some(d) = &self.direct {
+            let at = |k: u32| ts.map(|(qs, base)| (qs, base + 2 * k));
+            for (k, (pipe, view)) in [(&d.y_pipe, &self.y_view), (&d.uv_pipe, &self.uv_view)]
+                .into_iter()
+                .enumerate()
+            {
+                nv12_draw(enc, view, pipe, &d.bind, at(k as u32));
+            }
+            nv12_copy(enc, &self.y_tex, y_buf, self.y_row, self.out.0, self.out.1);
+            nv12_copy(
+                enc,
+                &self.uv_tex,
+                uv_buf,
+                self.uv_row,
+                self.out.0 / 2,
+                self.out.1 / 2,
+            );
+            if ts.is_some() {
+                2
+            } else {
+                0
+            }
+        } else {
+            0
+        }
+    }
+
+    /// Test-only: how many render passes this conversion records (two for the direct and fused
+    /// paths, three with the horizontal intermediate).
+    #[cfg(test)]
+    fn passes(&self) -> u32 {
+        self.scaled.as_ref().map_or(2, ScaledNv12::draws)
+    }
+
+    /// Test-only: bytes held for filtering between the axes (0: P1-6 removed the RGBA8 picture).
+    #[cfg(test)]
+    fn intermediate_bytes(&self) -> u64 {
+        self.scaled
+            .as_ref()
+            .map_or(0, ScaledNv12::intermediate_bytes)
+    }
+}
+
+/// The three tap tables of one axis, for a bind group to own.
+fn tap_buffers(device: &wgpu::Device, label: &str, taps: &AxisTaps) -> [wgpu::Buffer; 3] {
+    // The bind group keeps the three tables alive; no need to hold them here.
+    [
+        storage_buffer(device, &format!("nv12 taps {label} starts"), &taps.starts),
+        storage_buffer(device, &format!("nv12 taps {label} offsets"), &taps.offsets),
+        storage_buffer(device, &format!("nv12 taps {label} weights"), &taps.weights),
+    ]
+}
+
+impl FusedScaled {
+    fn new(
+        device: &wgpu::Device,
+        target: &wgpu::Texture,
+        xt: &AxisTaps,
+        yt: &AxisTaps,
+        jfif: bool,
+    ) -> Self {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("nv12 scaled"),
+            source: wgpu::ShaderSource::Wgsl(nv12_scaled_shader(jfif).into()),
+        });
+        // The canvas, then the x taps and the y taps. Both axes are filtered inside the output
+        // passes, so one group serves both of them and there is no intermediate to bind.
+        let mut entries = vec![wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                // Fetched with textureLoad: no sampler and no filtering anywhere.
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        }];
+        for binding in 1..=6 {
+            entries.push(wgpu::BindGroupLayoutEntry {
+                binding,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            });
+        }
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("nv12 scaled"),
+            entries: &entries,
+        });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("nv12 scaled"),
+            bind_group_layouts: &[Some(&layout)],
+            ..Default::default()
+        });
+        let y_pipe = nv12_pipe(device, &pl, &module, "fs_y", wgpu::TextureFormat::R8Unorm);
+        let uv_pipe = nv12_pipe(device, &pl, &module, "fs_uv", wgpu::TextureFormat::Rg8Unorm);
+        let xs = tap_buffers(device, "x", xt);
+        let ys = tap_buffers(device, "y", yt);
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("nv12 scaled"),
+            layout: &layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(
+                        &target.create_view(&Default::default()),
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Buffer(xs[0].as_entire_buffer_binding()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Buffer(xs[1].as_entire_buffer_binding()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Buffer(xs[2].as_entire_buffer_binding()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Buffer(ys[0].as_entire_buffer_binding()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::Buffer(ys[1].as_entire_buffer_binding()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::Buffer(ys[2].as_entire_buffer_binding()),
+                },
+            ],
+        });
+        Self {
+            y_pipe,
+            uv_pipe,
+            bind,
+        }
+    }
+}
+
+impl IntermediateScaled {
+    fn new(
+        device: &wgpu::Device,
+        target: &wgpu::Texture,
+        xt: &AxisTaps,
+        canvas_h: u32,
+        yt: &AxisTaps,
+        out: (u32, u32),
+        jfif: bool,
+    ) -> Self {
+        let (ow, _oh) = out;
+        // The horizontal pass' output: one 8-bit RGB texel per output column and canvas row. 8 bits
+        // is also what the CPU converter keeps between its two passes, so the filters stay close.
         let h_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("nv12 scale"),
             size: wgpu::Extent3d {
                 width: ow,
-                height: sh,
+                height: canvas_h,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -4725,11 +5094,11 @@ impl Nv12Pass {
         });
         let h_view = h_tex.create_view(&Default::default());
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("nv12 scaled"),
-            source: wgpu::ShaderSource::Wgsl(nv12_scaled_shader(jfif).into()),
+            label: Some("nv12 scaled intermediate"),
+            source: wgpu::ShaderSource::Wgsl(nv12_intermediate_shader(jfif).into()),
         });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("nv12 scaled"),
+            label: Some("nv12 scaled intermediate"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
@@ -4775,7 +5144,7 @@ impl Nv12Pass {
             ],
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("nv12 scaled"),
+            label: Some("nv12 scaled intermediate"),
             bind_group_layouts: &[Some(&layout)],
             ..Default::default()
         });
@@ -4788,15 +5157,10 @@ impl Nv12Pass {
         );
         let y_pipe = nv12_pipe(device, &pl, &module, "fs_y", wgpu::TextureFormat::R8Unorm);
         let uv_pipe = nv12_pipe(device, &pl, &module, "fs_uv", wgpu::TextureFormat::Rg8Unorm);
-        let xt = AxisTaps::new(sw as usize, ow as usize);
-        let yt = AxisTaps::new(sh as usize, oh as usize);
-        let bind = |view: &wgpu::TextureView, taps: &AxisTaps| {
-            // The bind group keeps the three tables alive; no need to hold them here.
-            let starts = storage_buffer(device, "nv12 taps starts", &taps.starts);
-            let offsets = storage_buffer(device, "nv12 taps offsets", &taps.offsets);
-            let weights = storage_buffer(device, "nv12 taps weights", &taps.weights);
+        let bind = |view: &wgpu::TextureView, taps: &AxisTaps, label: &str| {
+            let t = tap_buffers(device, label, taps);
             device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("nv12 scaled"),
+                label: Some("nv12 scaled intermediate"),
                 layout: &layout,
                 entries: &[
                     wgpu::BindGroupEntry {
@@ -4805,97 +5169,72 @@ impl Nv12Pass {
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: wgpu::BindingResource::Buffer(starts.as_entire_buffer_binding()),
+                        resource: wgpu::BindingResource::Buffer(t[0].as_entire_buffer_binding()),
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
-                        resource: wgpu::BindingResource::Buffer(offsets.as_entire_buffer_binding()),
+                        resource: wgpu::BindingResource::Buffer(t[1].as_entire_buffer_binding()),
                     },
                     wgpu::BindGroupEntry {
                         binding: 3,
-                        resource: wgpu::BindingResource::Buffer(weights.as_entire_buffer_binding()),
+                        resource: wgpu::BindingResource::Buffer(t[2].as_entire_buffer_binding()),
                     },
                 ],
             })
         };
-        let target_view = target.create_view(&Default::default());
-        let h_bind = bind(&target_view, &xt);
-        let y_bind = bind(&h_view, &yt);
-        let uv_bind = bind(&h_view, &yt);
+        let h_bind = bind(&target.create_view(&Default::default()), xt, "x");
+        let y_bind = bind(&h_view, yt, "y");
         Self {
-            y_view: y_tex.create_view(&Default::default()),
-            uv_view: uv_tex.create_view(&Default::default()),
-            direct: None,
-            scaled: Some(ScaledNv12 {
-                h_view,
-                h_pipe,
-                y_pipe,
-                uv_pipe,
-                h_bind,
-                y_bind,
-                uv_bind,
-            }),
-            y_row: ow.div_ceil(align) * align,
-            uv_row: ow.div_ceil(align) * align,
-            out,
-            y_tex,
-            uv_tex,
+            h_tex,
+            h_view,
+            h_pipe,
+            y_pipe,
+            uv_pipe,
+            h_bind,
+            y_bind,
         }
     }
 
-    /// Encodes the conversion passes and their plane copies. `ts`, when given, is where the passes'
-    /// timestamps start; the return value is how many passes took a timestamp pair.
+    /// Horizontal pass into the picture, then the two vertical passes.
     fn encode(
         &self,
         enc: &mut wgpu::CommandEncoder,
-        y_buf: &wgpu::Buffer,
-        uv_buf: &wgpu::Buffer,
+        y_view: &wgpu::TextureView,
+        uv_view: &wgpu::TextureView,
         ts: Option<(&wgpu::QuerySet, u32)>,
-    ) -> u32 {
-        if let Some(s) = &self.scaled {
-            s.encode(
-                enc,
-                (&self.y_tex, &self.y_view),
-                (&self.uv_tex, &self.uv_view),
-                (y_buf, self.y_row),
-                (uv_buf, self.uv_row),
-                ts,
-            );
-            if ts.is_some() {
-                3
-            } else {
-                0
-            }
-        } else if let Some(d) = &self.direct {
-            let at = |k: u32| ts.map(|(qs, base)| (qs, base + 2 * k));
-            for (k, (pipe, view)) in [(&d.y_pipe, &self.y_view), (&d.uv_pipe, &self.uv_view)]
-                .into_iter()
-                .enumerate()
-            {
-                nv12_draw(enc, view, pipe, &d.bind, at(k as u32));
-            }
-            nv12_copy(enc, &self.y_tex, y_buf, self.y_row, self.out.0, self.out.1);
-            nv12_copy(
-                enc,
-                &self.uv_tex,
-                uv_buf,
-                self.uv_row,
-                self.out.0 / 2,
-                self.out.1 / 2,
-            );
-            if ts.is_some() {
-                2
-            } else {
-                0
-            }
-        } else {
-            0
-        }
+    ) {
+        let at = |k: u32| ts.map(|(qs, base)| (qs, base + 2 * k));
+        nv12_draw(enc, &self.h_view, &self.h_pipe, &self.h_bind, at(0));
+        nv12_draw(enc, y_view, &self.y_pipe, &self.y_bind, at(1));
+        nv12_draw(enc, uv_view, &self.uv_pipe, &self.y_bind, at(2));
+    }
+
+    /// Test-only: the `out_w x canvas_h x 4` RGBA8 picture between the axes.
+    #[cfg(test)]
+    fn intermediate_bytes(&self) -> u64 {
+        u64::from(self.h_tex.width()) * u64::from(self.h_tex.height()) * 4
     }
 }
 
 impl ScaledNv12 {
-    /// Horizontal pass into `h_tex`, then the vertical one into luma and chroma, then both copies.
+    /// Test-only: bytes held for filtering between the axes.
+    #[cfg(test)]
+    fn intermediate_bytes(&self) -> u64 {
+        match self {
+            ScaledNv12::Fused(_) => 0,
+            ScaledNv12::Intermediate(i) => i.intermediate_bytes(),
+        }
+    }
+
+    /// How many draws one frame's conversion records: two for the fused path, three with the
+    /// horizontal intermediate.
+    fn draws(&self) -> u32 {
+        match self {
+            ScaledNv12::Fused(_) => 2,
+            ScaledNv12::Intermediate(_) => 3,
+        }
+    }
+
     fn encode(
         &self,
         enc: &mut wgpu::CommandEncoder,
@@ -4905,12 +5244,20 @@ impl ScaledNv12 {
         (uv_buf, uv_row): (&wgpu::Buffer, u32),
         ts: Option<(&wgpu::QuerySet, u32)>,
     ) {
-        let at = |k: u32| ts.map(|(qs, base)| (qs, base + 2 * k));
-        nv12_draw(enc, &self.h_view, &self.h_pipe, &self.h_bind, at(0));
-        nv12_draw(enc, y_view, &self.y_pipe, &self.y_bind, at(1));
-        nv12_draw(enc, uv_view, &self.uv_pipe, &self.uv_bind, at(2));
-        nv12_copy(enc, y_tex, y_buf, y_row, y_tex.width(), y_tex.height());
-        nv12_copy(enc, uv_tex, uv_buf, uv_row, uv_tex.width(), uv_tex.height());
+        match self {
+            ScaledNv12::Fused(f) => {
+                let at = |k: u32| ts.map(|(qs, base)| (qs, base + 2 * k));
+                nv12_draw(enc, y_view, &f.y_pipe, &f.bind, at(0));
+                nv12_draw(enc, uv_view, &f.uv_pipe, &f.bind, at(1));
+                nv12_copy(enc, y_tex, y_buf, y_row, y_tex.width(), y_tex.height());
+                nv12_copy(enc, uv_tex, uv_buf, uv_row, uv_tex.width(), uv_tex.height());
+            }
+            ScaledNv12::Intermediate(i) => {
+                i.encode(enc, y_view, uv_view, ts);
+                nv12_copy(enc, y_tex, y_buf, y_row, y_tex.width(), y_tex.height());
+                nv12_copy(enc, uv_tex, uv_buf, uv_row, uv_tex.width(), uv_tex.height());
+            }
+        }
     }
 }
 
@@ -5770,6 +6117,24 @@ mod tests {
         g.clear_nv12_size();
     }
 
+    /// The most aggressive common case: a 4K canvas scaled to 1080p and 720p (2x and 3x, the
+    /// widest tap footprints) against the CPU converter.
+    #[test]
+    fn scaled_nv12_at_4k_matches_the_cpu_converter() {
+        let (cw, ch) = (3840, 2160);
+        let Some(mut g) = gpu(cw, ch) else { return };
+        let frame = detailed(cw, ch);
+        let layers = [layer(&frame)];
+        let out = g.compose_into(&layers, Vec::new(), false);
+        for (ow, oh) in [(1920u32, 1080u32), (1280, 720)] {
+            let view = g.convert_nv12_for((ow, oh), false).expect("NV12 geometry");
+            let conv = Converter::new((cw, ch), (ow, oh), YuvLayout::Nv12);
+            let mut cpu = Vec::new();
+            conv.convert(&out.data, &mut cpu);
+            assert_scaled_matches_cpu(view.bytes(), &cpu, ow, oh, 45.0);
+        }
+    }
+
     /// Odd, and very small, output sizes: the sides are rounded down to even (4:2:0) and still match
     /// the CPU converter's own rounding, and a tiny target still uses every source pixel.
     #[test]
@@ -5795,6 +6160,516 @@ mod tests {
             assert_scaled_matches_cpu(gpu_nv12, &cpu, expected.0, expected.1, floor);
         }
         g.clear_nv12_size();
+    }
+
+    /// The scaled conversion as it was before P1-6: the horizontal triangle pass writes an
+    /// `out_w x canvas_h` `Rgba8Unorm` picture, then the luma and chroma passes filter it
+    /// vertically. This is the "current implementation" the fused path is checked against.
+    const LEGACY_SCALED_SHADER: &str = r#"
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var<storage, read> starts: array<u32>;
+@group(0) @binding(2) var<storage, read> offsets: array<u32>;
+@group(0) @binding(3) var<storage, read> weights: array<f32>;
+
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let x = f32(i & 1u);
+    let y = f32((i >> 1u) & 1u);
+    return vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+}
+
+fn luma(c: vec3<f32>) -> f32 { return KR * c.r + KG * c.g + KB * c.b; }
+
+fn filtered_x(y: i32, along: u32) -> vec4<f32> {
+    let lo = i32(starts[along]);
+    let a = offsets[along];
+    let b = offsets[along + 1u];
+    var s = vec4<f32>(0.0);
+    for (var k = a; k < b; k = k + 1u) {
+        s += textureLoad(src, vec2<i32>(lo + i32(k - a), y), 0) * weights[k];
+    }
+    return s;
+}
+
+fn filtered_y(x: i32, along: u32) -> vec4<f32> {
+    let lo = i32(starts[along]);
+    let a = offsets[along];
+    let b = offsets[along + 1u];
+    var s = vec4<f32>(0.0);
+    for (var k = a; k < b; k = k + 1u) {
+        s += textureLoad(src, vec2<i32>(x, lo + i32(k - a)), 0) * weights[k];
+    }
+    return s;
+}
+
+@fragment
+fn fs_h(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    return filtered_x(i32(pos.y), u32(pos.x));
+}
+
+@fragment
+fn fs_y(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let c = filtered_y(i32(pos.x), u32(pos.y)).rgb;
+    return vec4<f32>((YOFF + YSCALE * luma(c)) / 255.0, 0.0, 0.0, 1.0);
+}
+
+@fragment
+fn fs_uv(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let x0 = i32(pos.x) * 2;
+    let y0 = u32(pos.y) * 2u;
+    let c = (filtered_y(x0, y0) + filtered_y(x0 + 1, y0) + filtered_y(x0, y0 + 1u)
+        + filtered_y(x0 + 1, y0 + 1u)).rgb * 0.25;
+    let y = luma(c);
+    let cb = (c.b - y) / CBDIV;
+    let cr = (c.r - y) / CRDIV;
+    return vec4<f32>((128.0 + CSCALE * cb) / 255.0, (128.0 + CSCALE * cr) / 255.0, 0.0, 1.0);
+}
+"#;
+
+    /// The old scaled conversion's pipelines and intermediate picture.
+    struct LegacyScaled {
+        h_tex: wgpu::Texture,
+        y_tex: wgpu::Texture,
+        uv_tex: wgpu::Texture,
+        h_view: wgpu::TextureView,
+        y_view: wgpu::TextureView,
+        uv_view: wgpu::TextureView,
+        h_pipe: wgpu::RenderPipeline,
+        y_pipe: wgpu::RenderPipeline,
+        uv_pipe: wgpu::RenderPipeline,
+        h_bind: wgpu::BindGroup,
+        y_bind: wgpu::BindGroup,
+        y_row: u32,
+        uv_row: u32,
+        out: (u32, u32),
+    }
+
+    impl LegacyScaled {
+        fn new(
+            device: &wgpu::Device,
+            target: &wgpu::TextureView,
+            src: (u32, u32),
+            out: (u32, u32),
+            jfif: bool,
+        ) -> Self {
+            let (sw, sh) = src;
+            let (ow, oh) = out;
+            let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+            let y_tex = nv12_texture(
+                device,
+                "legacy nv12 y",
+                ow,
+                oh,
+                wgpu::TextureFormat::R8Unorm,
+            );
+            let uv_tex = nv12_texture(
+                device,
+                "legacy nv12 uv",
+                ow / 2,
+                oh / 2,
+                wgpu::TextureFormat::Rg8Unorm,
+            );
+            let h_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("legacy nv12 scale"),
+                size: wgpu::Extent3d {
+                    width: ow,
+                    height: sh,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let h_view = h_tex.create_view(&Default::default());
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("legacy nv12 scaled"),
+                source: wgpu::ShaderSource::Wgsl((nv12_consts(jfif) + LEGACY_SCALED_SHADER).into()),
+            });
+            let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("legacy nv12 scaled"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("legacy nv12 scaled"),
+                bind_group_layouts: &[Some(&layout)],
+                ..Default::default()
+            });
+            let h_pipe = nv12_pipe(
+                device,
+                &pl,
+                &module,
+                "fs_h",
+                wgpu::TextureFormat::Rgba8Unorm,
+            );
+            let y_pipe = nv12_pipe(device, &pl, &module, "fs_y", wgpu::TextureFormat::R8Unorm);
+            let uv_pipe = nv12_pipe(device, &pl, &module, "fs_uv", wgpu::TextureFormat::Rg8Unorm);
+            let xt = AxisTaps::new(sw as usize, ow as usize);
+            let yt = AxisTaps::new(sh as usize, oh as usize);
+            let bind = |view: &wgpu::TextureView, taps: &AxisTaps| {
+                let starts = storage_buffer(device, "legacy taps starts", &taps.starts);
+                let offsets = storage_buffer(device, "legacy taps offsets", &taps.offsets);
+                let weights = storage_buffer(device, "legacy taps weights", &taps.weights);
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("legacy nv12 scaled"),
+                    layout: &layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Buffer(
+                                starts.as_entire_buffer_binding(),
+                            ),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Buffer(
+                                offsets.as_entire_buffer_binding(),
+                            ),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::Buffer(
+                                weights.as_entire_buffer_binding(),
+                            ),
+                        },
+                    ],
+                })
+            };
+            Self {
+                h_bind: bind(target, &xt),
+                y_bind: bind(&h_view, &yt),
+                y_view: y_tex.create_view(&Default::default()),
+                uv_view: uv_tex.create_view(&Default::default()),
+                h_pipe,
+                y_pipe,
+                uv_pipe,
+                y_row: ow.div_ceil(align) * align,
+                uv_row: ow.div_ceil(align) * align,
+                out,
+                y_tex,
+                uv_tex,
+                h_view,
+                h_tex,
+            }
+        }
+
+        fn encode(
+            &self,
+            enc: &mut wgpu::CommandEncoder,
+            y_buf: &wgpu::Buffer,
+            uv_buf: &wgpu::Buffer,
+        ) {
+            nv12_draw(enc, &self.h_view, &self.h_pipe, &self.h_bind, None);
+            nv12_draw(enc, &self.y_view, &self.y_pipe, &self.y_bind, None);
+            nv12_draw(enc, &self.uv_view, &self.uv_pipe, &self.y_bind, None);
+            nv12_copy(enc, &self.y_tex, y_buf, self.y_row, self.out.0, self.out.1);
+            nv12_copy(
+                enc,
+                &self.uv_tex,
+                uv_buf,
+                self.uv_row,
+                self.out.0 / 2,
+                self.out.1 / 2,
+            );
+        }
+    }
+
+    /// Runs the old scaled conversion on a BGRA canvas and reads the NV12 planes back.
+    fn legacy_scaled_nv12(
+        g: &GpuCompositor,
+        canvas: &[u8],
+        src: (u32, u32),
+        out: (u32, u32),
+        jfif: bool,
+    ) -> Vec<u8> {
+        let (sw, sh) = src;
+        let tex = g.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("legacy canvas"),
+            size: wgpu::Extent3d {
+                width: sw,
+                height: sh,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        g.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            canvas,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(sw * 4),
+                rows_per_image: Some(sh),
+            },
+            wgpu::Extent3d {
+                width: sw,
+                height: sh,
+                depth_or_array_layers: 1,
+            },
+        );
+        let view = tex.create_view(&Default::default());
+        let legacy = LegacyScaled::new(&g.device, &view, src, out, jfif);
+        let y_buf = map_buffer(
+            &g.device,
+            "legacy y",
+            u64::from(legacy.y_row) * u64::from(out.1),
+        );
+        let uv_buf = map_buffer(
+            &g.device,
+            "legacy uv",
+            u64::from(legacy.uv_row) * u64::from(out.1 / 2),
+        );
+        let mut enc = g.device.create_command_encoder(&Default::default());
+        legacy.encode(&mut enc, &y_buf, &uv_buf);
+        let sub = g.queue.submit([enc.finish()]);
+        let done = Arc::new(AtomicUsize::new(0));
+        map_read(&y_buf, &done);
+        map_read(&uv_buf, &done);
+        assert!(
+            wait_mapped(&g.device, sub, &done, 2),
+            "legacy read-back failed"
+        );
+        let mut v = Vec::with_capacity((out.0 * out.1 * 3 / 2) as usize);
+        {
+            let y = y_buf.slice(..).get_mapped_range().expect("mapped");
+            let uv = uv_buf.slice(..).get_mapped_range().expect("mapped");
+            copy_nv12_planes(
+                &mut v,
+                &y,
+                legacy.y_row as usize,
+                &uv,
+                legacy.uv_row as usize,
+                out.0 as usize,
+                out.1 as usize,
+            );
+        }
+        y_buf.unmap();
+        uv_buf.unmap();
+        // The intermediate and output textures live as long as the struct; name them so the
+        // ownership of the old path's allocation is explicit.
+        let _ = (&legacy.h_tex, &legacy.y_tex, &legacy.uv_tex);
+        v
+    }
+
+    /// P1-6: the adaptive path against the implementation before P1-6. 1440p -> 1080p and
+    /// 1080p -> 720p are fused, 1440p -> 720p is the restored RGBA8 intermediate. Both modes use
+    /// the same Q14 triangle taps and BT.709 conversion. The wide downscale must be byte-identical
+    /// (it is that path again); a fused one differs only by the 8-bit picture it does not keep
+    /// between the axes.
+    #[test]
+    fn scaled_nv12_matches_the_previous_gpu_path() {
+        for ((cw, ch), (ow, oh)) in [
+            ((2560u32, 1440u32), (1920u32, 1080u32)),
+            ((2560, 1440), (1280, 720)),
+            ((1920, 1080), (1280, 720)),
+        ] {
+            let Some(mut g) = gpu(cw, ch) else { return };
+            let frame = detailed(cw, ch);
+            let layers = [layer(&frame)];
+            let out = g.compose_into(&layers, Vec::new(), false);
+            let fused = fused_scale((cw, ch), (ow, oh));
+            let view = g.convert_nv12_for((ow, oh), false).expect("NV12 geometry");
+            let previous = legacy_scaled_nv12(&g, &out.data, (cw, ch), (ow, oh), false);
+            let got = view.bytes();
+            assert_eq!(got.len(), previous.len(), "wrong NV12 length");
+            let y_len = (ow * oh) as usize;
+            for (name, a, b, pw, ph) in [
+                (
+                    "Y",
+                    &got[..y_len],
+                    &previous[..y_len],
+                    ow as usize,
+                    oh as usize,
+                ),
+                (
+                    "UV",
+                    &got[y_len..],
+                    &previous[y_len..],
+                    ow as usize,
+                    (oh / 2) as usize,
+                ),
+            ] {
+                let (mean, max) = deltas(a, b);
+                let (db, s) = (psnr(a, b), ssim(a, b, pw, ph));
+                println!(
+                    "scaled-vs-previous\t{name}\t{cw}x{ch} -> {ow}x{oh}\tmode={}\tpsnr={db:.2} dB\tssim={s:.5}\tmean={mean:.4}\tmax={max}",
+                    if fused { "fused" } else { "intermediate" }
+                );
+                assert!(
+                    db >= 45.0 && s >= 0.99,
+                    "{name} {ow}x{oh}: {db:.2} dB / SSIM {s:.4} against the previous path"
+                );
+                let limit = if fused { 1 } else { 0 };
+                assert!(
+                    max <= limit,
+                    "{name} {ow}x{oh}: differs by {max} LSB from the previous path (limit {limit})"
+                );
+            }
+        }
+    }
+
+    /// P1-6: at 1440p -> 1080p (1.33x, the fused path) the conversion is two draws and allocates
+    /// no filtering picture. The old `out_w x canvas_h x 4` RGBA8 intermediate was 11.06 MB per
+    /// slot, 22.1 MB for the pool's two slots. The selection-policy test covers the wide
+    /// downscales, which keep the intermediate.
+    #[test]
+    fn scaled_nv12_has_two_passes_and_no_rgba_intermediate() {
+        let (cw, ch) = (2560, 1440);
+        let Some(mut g) = gpu(cw, ch) else { return };
+        let frame = smooth(cw, ch);
+        let layers = [layer(&frame)];
+        g.compose_into(&layers, Vec::new(), false);
+        let (ow, oh) = (1920u32, 1080u32);
+        assert!(g.convert_nv12_for((ow, oh), false).is_some());
+        let key = Nv12Key {
+            canvas: (cw, ch),
+            out: (ow, oh),
+            jfif: false,
+        };
+        let slot = g
+            .nv12_pool
+            .entry(key)
+            .and_then(|e| e.slots.iter().flatten().next())
+            .expect("the scaled geometry is pooled");
+        assert_eq!(
+            slot.pass.passes(),
+            2,
+            "the scaled conversion should record two draws (it was three)"
+        );
+        assert_eq!(
+            slot.pass.intermediate_bytes(),
+            0,
+            "the scaler allocated a filtering picture"
+        );
+        let old_per_slot = u64::from(ow) * u64::from(ch) * 4;
+        let saved = old_per_slot * NV12_POOL_SLOTS as u64;
+        println!(
+            "scaled-nv12 vram\t1440p -> {ow}x{oh}\tintermediate {} B\tsaved {:.2} MB per geometry",
+            slot.pass.intermediate_bytes(),
+            saved as f64 / 1e6
+        );
+        assert_eq!(
+            saved, 22_118_400,
+            "the documented per-geometry saving changed"
+        );
+        // The direct canvas-size conversion is two draws as well, and still its own geometry.
+        assert!(g
+            .convert_nv12_for((cw, ch), false)
+            .expect("canvas geometry")
+            .is_direct());
+    }
+
+    /// P1-6 adaptive policy: the fused path up to 1.5x (inclusive, and for upscales), the RGBA8
+    /// intermediate beyond it, where the fused filter measured slower. Both modes are within 1 LSB
+    /// of each other and the CPU converter (see the parity tests).
+    #[test]
+    fn scaled_nv12_picks_the_fused_path_only_where_it_is_free() {
+        for (src, out, fused) in [
+            ((2560u32, 1440u32), (1920u32, 1080u32), true), // 1.33x
+            ((1920, 1080), (1280, 720), true),              // 1.5x
+            ((1280, 720), (1920, 1080), true),              // upscale
+            ((2560, 1440), (1280, 720), false),             // 2x
+            ((3840, 2160), (1920, 1080), false),            // 2x
+            ((3840, 2160), (1280, 720), false),             // 3x
+        ] {
+            assert_eq!(
+                fused_scale(src, out),
+                fused,
+                "wrong path for {src:?} -> {out:?}"
+            );
+        }
+
+        // And the policy reaches the pass: 1440p -> 1080p is fused (two draws, no picture),
+        // 1440p -> 720p is the intermediate (three draws, `out_w x canvas_h x 4` bytes).
+        let (cw, ch) = (2560, 1440);
+        let Some(mut g) = gpu(cw, ch) else { return };
+        let frame = smooth(cw, ch);
+        let layers = [layer(&frame)];
+        g.compose_into(&layers, Vec::new(), false);
+        for ((ow, oh), passes, picture) in [
+            ((1920u32, 1080u32), 2u32, 0u64),
+            ((1280, 720), 3, 1280u64 * 1440 * 4),
+        ] {
+            let view = g.convert_nv12_for((ow, oh), false).expect("NV12 geometry");
+            assert_eq!(view.size(), (ow, oh));
+            let key = Nv12Key {
+                canvas: (cw, ch),
+                out: (ow, oh),
+                jfif: false,
+            };
+            let slot = g
+                .nv12_pool
+                .entry(key)
+                .and_then(|e| e.slots.iter().flatten().next())
+                .expect("the geometry is pooled");
+            assert_eq!(
+                slot.pass.passes(),
+                passes,
+                "{ow}x{oh} recorded the wrong number of draws"
+            );
+            assert_eq!(
+                slot.pass.intermediate_bytes(),
+                picture,
+                "{ow}x{oh} held the wrong intermediate"
+            );
+        }
     }
 
     /// GPU scaled-NV12 output against the full BGRA read-back plus CPU convert, at 1440p -> 1080p
@@ -5845,6 +6720,55 @@ mod tests {
             );
         }
         g.set_want_bgra(true);
+    }
+
+    /// P1-6: the scaled conversion at the three canvas sizes the GPU budget quotes (median of 50
+    /// after 10 warm-up frames; run with `--release --ignored --nocapture`). "direct" is the same
+    /// composition converted at the canvas size, so the difference is the scaler's own cost.
+    #[test]
+    #[ignore]
+    fn bench_scaled_nv12_geometries() {
+        for ((cw, ch), (ow, oh)) in [
+            ((1920u32, 1080u32), (1280u32, 720u32)),
+            ((2560, 1440), (1920, 1080)),
+            ((2560, 1440), (1280, 720)),
+            ((3840, 2160), (1920, 1080)),
+            ((3840, 2160), (1280, 720)),
+        ] {
+            let Some(mut g) = gpu(cw, ch) else { return };
+            let frame = smooth(cw, ch);
+            let layers = [layer(&frame)];
+            g.set_want_bgra(false);
+
+            for _ in 0..10 {
+                assert!(g.compose_into(&layers, Vec::new(), true).nv12.is_some());
+            }
+            let mut direct = Vec::with_capacity(50);
+            for _ in 0..50 {
+                let t = std::time::Instant::now();
+                let f = g.compose_into(&layers, Vec::new(), true);
+                direct.push(t.elapsed().as_secs_f64() * 1000.0);
+                assert!(f.nv12.is_some());
+            }
+
+            g.set_nv12_size(ow, oh);
+            for _ in 0..10 {
+                assert!(g.compose_into(&layers, Vec::new(), true).nv12.is_some());
+            }
+            let mut scaled = Vec::with_capacity(50);
+            for _ in 0..50 {
+                let t = std::time::Instant::now();
+                let f = g.compose_into(&layers, Vec::new(), true);
+                scaled.push(t.elapsed().as_secs_f64() * 1000.0);
+                assert!(f.nv12.is_some());
+            }
+            let (d, s) = (median_ms(&mut direct), median_ms(&mut scaled));
+            println!(
+                "perf\t{cw}x{ch} -> {ow}x{oh}\tscaled {s:.3} ms\tdirect {d:.3} ms\tconversion {:.3} ms",
+                s - d
+            );
+            g.set_want_bgra(true);
+        }
     }
 
     #[test]
@@ -6383,7 +7307,7 @@ mod tests {
             if a >= 3.0 {
                 return 0.0;
             }
-            let px = 3.14159265 * x;
+            let px = std::f32::consts::PI * x;
             3.0 * px.sin() * (px / 3.0).sin() / (px * px)
         }
         // The old form: `select(cubic, lanczos, lanczos)` recomputed the x weight for every j.
