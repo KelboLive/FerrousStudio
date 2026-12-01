@@ -6,10 +6,11 @@ use std::process::Command;
 use std::time::Duration;
 
 use ferrous_core::{
-    RecordingFormat, RendererMode, SceneCollection, Settings, SourceConfig, Transform,
-    VideoSettings,
+    ConversionMode, RecordingFormat, RendererMode, SceneCollection, Settings, SourceConfig,
+    Transform, VideoSettings,
 };
 use ferrous_engine::Engine;
+use std::path::{Path, PathBuf};
 
 fn have_ffmpeg() -> bool {
     Command::new("ffprobe").arg("-version").output().is_ok()
@@ -1272,4 +1273,253 @@ fn recording_starts_from_another_thread() {
         "a file was written: {}",
         path.display()
     );
+}
+
+fn have_encoder(name: &str) -> bool {
+    Command::new("ffmpeg")
+        .args(["-hide_banner", "-encoders"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains(name))
+        .unwrap_or(false)
+}
+
+/// A static 1440p BMP with smooth detail at several scales (band-limited, so the GPU's triangular
+/// scaler and the CPU converter see the same content), identical in both runs.
+fn static_pattern_bmp(dir: &Path) -> PathBuf {
+    let (w, h) = (2560usize, 1440usize);
+    let row = w * 3; // 7680: already a multiple of 4 (no row padding)
+    let mut pixels = vec![0u8; row * h];
+    let tau = std::f32::consts::TAU;
+    for y in 0..h {
+        let flipped = h - 1 - y; // BMP rows are bottom-up
+        let fy = y as f32 / h as f32;
+        for x in 0..w {
+            let fx = x as f32 / w as f32;
+            let r = (127.5 + 100.0 * (fx * 3.0 * tau).sin()) as u8;
+            let g = (127.5 + 100.0 * ((fy * 2.0 - fx) * tau).cos()) as u8;
+            let b = (127.5 + 100.0 * ((fx + fy) * 5.0 * tau).sin()) as u8;
+            let i = flipped * row + x * 3;
+            pixels[i] = b;
+            pixels[i + 1] = g;
+            pixels[i + 2] = r;
+        }
+    }
+    let mut bmp = Vec::with_capacity(54 + pixels.len());
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&((54 + pixels.len()) as u32).to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&54u32.to_le_bytes());
+    bmp.extend_from_slice(&40u32.to_le_bytes());
+    bmp.extend_from_slice(&(w as i32).to_le_bytes());
+    bmp.extend_from_slice(&(h as i32).to_le_bytes());
+    bmp.extend_from_slice(&1u16.to_le_bytes());
+    bmp.extend_from_slice(&24u16.to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&(pixels.len() as u32).to_le_bytes());
+    bmp.extend_from_slice(&2835i32.to_le_bytes());
+    bmp.extend_from_slice(&2835i32.to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&pixels);
+    let path = dir.join("pattern.bmp");
+    std::fs::write(&path, bmp).unwrap();
+    path
+}
+
+/// Records 2 s of a 1440p canvas at 1080p with previews off (nothing on the CPU looks at the
+/// picture), so the only consumer is the recording. Returns the file, the render cost while
+/// recording, frames written, the NV12 counters and the renderer description.
+fn record_1440p_to_1080p(
+    dir: &Path,
+    renderer: RendererMode,
+    source: &Path,
+) -> (PathBuf, f32, u64, ferrous_engine::Nv12Stats, String) {
+    std::fs::create_dir_all(dir).unwrap();
+    let mut settings = Settings::default();
+    settings.video = VideoSettings {
+        base_width: 2560,
+        base_height: 1440,
+        output_width: 1920,
+        output_height: 1080,
+        fps: 30,
+        renderer,
+        vertical: None,
+        // Ferrous's own conversion, so a CPU run is exactly the reference converter.
+        conversion: ConversionMode::Ferrous,
+        ..VideoSettings::default()
+    };
+    settings.audio.desktop_enabled = false;
+    settings.audio.mic_enabled = false;
+    settings.record.folder = dir.to_path_buf();
+    // A hardware-vendor encoder: its input is NV12, so the GPU's NV12 (and the scaled conversion)
+    // can feed it directly. Media Foundation runs without an NVIDIA card.
+    settings.record.encoder.encoder = "h264_mf".into();
+    settings.record.encoder.preset = String::new();
+    let mut scenes = SceneCollection::default();
+    scenes.current_scene_mut().items.clear();
+    let id = scenes.add_item(
+        "Still",
+        SourceConfig::Image {
+            path: source.to_path_buf(),
+        },
+    );
+    let engine = Engine::start(settings, scenes);
+    engine.set_preview_config(ferrous_engine::PreviewConfig {
+        enabled: false,
+        ..Default::default()
+    });
+    wait_for("the still image", || engine.source_info(id));
+    std::thread::sleep(Duration::from_millis(500));
+    engine.reset_nv12_stats();
+    let path = engine.start_recording().expect("start recording");
+    std::thread::sleep(Duration::from_secs(2));
+    let st = engine.status();
+    let renderer = st.renderer.clone();
+    let frames = st.recording.frames_written;
+    engine.stop_recording();
+    let mut saved = false;
+    for _ in 0..150 {
+        for ev in engine.drain_events() {
+            match ev {
+                ferrous_engine::EngineEvent::Info(m) if m.contains("saved") => saved = true,
+                ferrous_engine::EngineEvent::Error(e) => panic!("{e}"),
+                _ => {}
+            }
+        }
+        if saved {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(saved, "recording never finalised");
+    let stats = engine.nv12_stats();
+    (path, st.render_ms, frames, stats, renderer)
+}
+
+/// One decoded frame as RGB24 at the file's own size.
+fn decoded_rgb24(path: &Path, secs: f32) -> Vec<u8> {
+    let out = Command::new("ffmpeg")
+        .args(["-v", "error", "-ss", &secs.to_string(), "-i"])
+        .arg(path)
+        .args([
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "pipe:1",
+        ])
+        .output()
+        .expect("ffmpeg decodes a frame");
+    assert!(
+        out.status.success(),
+        "decoding failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.stdout
+}
+
+fn rgb_psnr(a: &[u8], b: &[u8]) -> f64 {
+    assert_eq!(a.len(), b.len(), "different frame sizes");
+    let mse = a
+        .iter()
+        .zip(b)
+        .map(|(x, y)| {
+            let d = *x as f64 - *y as f64;
+            d * d
+        })
+        .sum::<f64>()
+        / a.len().max(1) as f64;
+    10.0 * (255.0f64 * 255.0 / mse.max(1e-9)).log10()
+}
+
+/// 1440p canvas -> 1080p recording on the GPU: the scaled NV12 conversion feeds the encoder with no
+/// full BGRA read-back, the file is 1080p, a frame decodes, and its picture is the CPU converter's
+/// reference recording up to scaler rounding.
+#[test]
+fn scaled_gpu_nv12_records_1440p_canvas_to_1080p() {
+    if !have_ffmpeg() {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    }
+    // The zero-copy path is NV12, which only hardware encoders take. Media Foundation's runs on this
+    // host; skip where FFmpeg wasn't built with it.
+    if !have_encoder("h264_mf") {
+        eprintln!("no NV12-capable software-accessible encoder (h264_mf); skipping");
+        return;
+    }
+    // This host may only have a software Vulkan driver; force it so the GPU path is exercised.
+    std::env::set_var("FERROUS_FORCE_GPU", "1");
+    let root = std::env::temp_dir().join("ferrous-e2e-scaled-nv12");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let source = static_pattern_bmp(&root);
+
+    let (gpu_path, gpu_render_ms, gpu_frames, stats, renderer) =
+        record_1440p_to_1080p(&root.join("gpu"), RendererMode::Auto, &source);
+    if renderer == "CPU" {
+        eprintln!("no GPU compositor; skipping the scaled NV12 check");
+        return;
+    }
+    let info = probe(&gpu_path);
+    println!("GPU recording: {info}render {gpu_render_ms:.2} ms/frame, {gpu_frames} frames");
+    assert!(info.contains("codec_name=h264"), "{info}");
+    assert!(
+        info.contains("width=1920") && info.contains("height=1080"),
+        "{info}"
+    );
+    println!("nv12 stats: {stats:?}");
+    assert!(
+        stats.scaled_frames > 0,
+        "the scaled NV12 path never ran: {stats:?}"
+    );
+    assert_eq!(
+        stats.canvas_frames, 0,
+        "unexpected canvas-size NV12: {stats:?}"
+    );
+    assert_eq!(
+        stats.bgra_readbacks, 0,
+        "a full BGRA read-back happened while only the NV12 output was live: {stats:?}"
+    );
+    assert!(gpu_frames >= 5, "only {gpu_frames} frames written");
+
+    // The decoded frame is the picture, not blackness or a frozen first frame.
+    let frame = decoded_rgb24(&gpu_path, 0.7);
+    assert_eq!(frame.len(), 1920 * 1080 * 3, "decoded frame size");
+    let (mut lo, mut hi) = (255u8, 0u8);
+    for &v in &frame {
+        lo = lo.min(v);
+        hi = hi.max(v);
+    }
+    println!("decoded 1080p frame range {lo}..{hi}");
+    assert!(
+        hi - lo > 60,
+        "the decoded frame is nearly flat ({lo}..{hi})"
+    );
+
+    // The CPU-converter reference: the same canvas and scene, 1080p through the Ferrous converter.
+    let (cpu_path, cpu_render_ms, cpu_frames, cpu_stats, cpu_renderer) =
+        record_1440p_to_1080p(&root.join("cpu"), RendererMode::Cpu, &source);
+    println!(
+        "CPU reference recording: render {cpu_render_ms:.2} ms/frame, {cpu_frames} frames, nv12 {cpu_stats:?}, {cpu_renderer}"
+    );
+    assert_eq!(cpu_stats, Default::default(), "CPU path made NV12");
+    let reference = decoded_rgb24(&cpu_path, 0.7);
+    let db = rgb_psnr(&frame, &reference);
+    // The encoder's own frame-to-frame difference on this static picture: within one file it is
+    // identical, so this only shows compression is deterministic here.
+    let floor = rgb_psnr(&frame, &decoded_rgb24(&gpu_path, 1.2));
+    println!(
+        "decoded scaled GPU NV12 vs CPU converter reference: {db:.2} dB (encoder floor {floor:.2} dB)"
+    );
+    // The scaler itself measures ~55 dB / 0.9999 SSIM (see ferrous-output's
+    // `scaled_gpu_nv12_matches_the_cpu_converter`). This end-to-end number also carries two separate
+    // encodings of two pictures that differ by at most 1 LSB, so the bar is for "the same picture",
+    // not the scaler alone.
+    assert!(
+        db >= 30.0,
+        "scaled recording is only {db:.2} dB from the reference (floor {floor:.2} dB)"
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }

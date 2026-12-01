@@ -78,6 +78,8 @@ pub struct Renderer {
     bgra: bool,
     /// See [`Renderer::set_nv12_jfif`].
     nv12_jfif: bool,
+    /// See [`Renderer::set_nv12_size`]: the size the GPU converts NV12 to instead of the canvas.
+    nv12_size: Option<(u32, u32)>,
     /// See [`Renderer::set_preview_width`].
     preview: Option<u32>,
     /// Whether the last composition was served from the memo (nothing was drawn).
@@ -350,6 +352,13 @@ fn fold_transform(t: &Transform, scale: (f32, f32), offset: (f32, f32)) -> Trans
     }
 }
 
+/// Bytes in an NV12 picture at `size`, with 4:2:0's even sides (what the GPU's conversion produces
+/// for [`Renderer::set_nv12_size`], which rounds down like [`GpuCompositor::set_nv12_size`]).
+fn nv12_bytes(size: (u32, u32)) -> usize {
+    let (w, h) = ((size.0 & !1).max(2), (size.1 & !1).max(2));
+    (w * h + 2 * (w / 2) * (h / 2)) as usize
+}
+
 pub enum Backend {
     Cpu(Compositor),
     Gpu(Box<GpuCompositor>),
@@ -369,6 +378,7 @@ impl Renderer {
                 nv12: false,
                 bgra: true,
                 nv12_jfif: false,
+                nv12_size: None,
                 preview: None,
                 memoized: false,
                 force_draw: false,
@@ -401,6 +411,46 @@ impl Renderer {
 
     pub fn compose(&mut self, layers: &[Layer<'_>]) -> VideoFrame {
         self.compose_timed(layers).frame
+    }
+
+    /// Composes `layers` for an auxiliary picture (a multiview thumbnail, a source projector) and
+    /// returns only an RGBA preview at `out_size`: `(rgba, (width, height))`.
+    ///
+    /// On the GPU this uses the auxiliary slot and the auxiliary preview pass
+    /// ([`GpuCompositor::compose_auxiliary_preview`]): only the preview is read back, and the
+    /// program frame in flight, the memo, the frame pool and the program preview are all left
+    /// untouched. On the CPU it composes on the CPU canvas and scales (and crops) the result with
+    /// [`preview_rgba`].
+    ///
+    /// `crop` is `(x, y, width, height)` in canvas pixels, sampled into the whole output; `None`
+    /// scales the whole canvas and adds no letterbox. Layers that cannot paint a pixel are culled
+    /// exactly as in [`Renderer::compose_timed`].
+    pub fn compose_auxiliary_preview(
+        &mut self,
+        layers: &[Layer<'_>],
+        out_size: (u32, u32),
+        crop: Option<(u32, u32, u32, u32)>,
+    ) -> Option<(Vec<u8>, (u32, u32))> {
+        let canvas = self.size();
+        let culled = layers
+            .iter()
+            .any(|l| !layer_contributes(l, canvas))
+            .then(|| cull_layers(layers, canvas));
+        let drawn = culled.as_deref().unwrap_or(layers);
+        match &mut self.backend {
+            Backend::Gpu(g) => {
+                // The frame only names the canvas size; its pixels are for the preview.
+                let (_frame, rgba, dims) = g.compose_auxiliary_preview(drawn, out_size, crop);
+                Some((rgba, dims))
+            }
+            Backend::Cpu(c) => {
+                // No preview pass on the CPU: compose the canvas, then scale (and crop) it.
+                let baked = bake_filters(drawn);
+                let plain = baked_layers(drawn, &baked);
+                let (frame, _) = c.compose_timed(&plain);
+                Some(preview_rgba_region(&frame, crop, out_size))
+            }
+        }
     }
 
     /// True when compositing on the GPU.
@@ -509,6 +559,21 @@ impl Renderer {
         self.nv12_jfif = on;
     }
 
+    /// Convert the NV12 picture to this size instead of the canvas (see
+    /// [`GpuCompositor::set_nv12_size`]): the composed canvas is scaled to the output size as part of
+    /// the GPU conversion, so an encoder takes a 1440p -> 1080p stream without a full BGRA read-back
+    /// and a CPU scale. `None` (or the canvas size) converts directly at the canvas size, bit for
+    /// bit. No effect on the CPU path: there the output converter scales from BGRA as before.
+    pub fn set_nv12_size(&mut self, size: Option<(u32, u32)>) {
+        self.nv12_size = size;
+        if let Backend::Gpu(g) = &mut self.backend {
+            match size {
+                Some((w, h)) => g.set_nv12_size(w, h),
+                None => g.clear_nv12_size(),
+            }
+        }
+    }
+
     /// GPU path: with the next compositions, also draw an RGBA copy at most `width` wide for the UI
     /// preview and read back only that (see [`Renderer::take_preview`]). `None` stops it.
     pub fn set_preview_width(&mut self, width: Option<u32>) {
@@ -572,6 +637,10 @@ impl Renderer {
         // read-back preview needs the picture itself, hence the BGRA requirement below.
         let need_bgra = self.bgra || !gpu || (self.preview.is_some() && !self.on_window_device());
         let need_nv12 = self.nv12 && gpu;
+        // The NV12 a memo hit must carry: at the requested output size when one was set (a scaled
+        // conversion), otherwise at the canvas. A frame made for a different size is redrawn rather
+        // than handed out (its length wouldn't match the encoder's expectation).
+        let nv12_len = nv12_bytes(self.nv12_size.unwrap_or(canvas));
         let preview_ready = self.preview.is_none()
             || !gpu
             || matches!(&self.backend, Backend::Gpu(g) if g.has_preview_width(self.preview.unwrap_or(0)));
@@ -591,7 +660,9 @@ impl Renderer {
                 .filter(|_| preview_ready && preview_matches)
                 .filter(|f| {
                     (!need_bgra || !f.data.is_empty())
-                        && (!need_nv12 || (f.nv12.is_some() && f.nv12_jfif == self.nv12_jfif))
+                        && (!need_nv12
+                            || (f.nv12.as_ref().is_some_and(|n| n.len() == nv12_len)
+                                && f.nv12_jfif == self.nv12_jfif))
                 })
             {
                 self.memoized = true;
@@ -620,6 +691,11 @@ impl Renderer {
                 let (w, h) = g.size();
                 g.set_want_bgra(self.bgra);
                 g.set_nv12_jfif(self.nv12_jfif);
+                if let Some((nw, nh)) = self.nv12_size {
+                    g.set_nv12_size(nw, nh);
+                } else {
+                    g.clear_nv12_size();
+                }
                 g.set_preview_width(self.preview);
                 let (buf, _) = if self.bgra {
                     self.pool.take((w * h * 4) as usize)
@@ -1378,6 +1454,17 @@ fn blend(out: &mut [u8], px: [u32; 4], alpha: u32) {
     }
 }
 
+/// The size [`preview_rgba`] produces for a `width` x `height` frame at `max_width`: one uniform
+/// scale (the width capped at `max_width`), both sides rounded to whole pixels. A 1440p canvas at
+/// 360 wide is 360x203, not 360x202.
+pub fn preview_size(width: u32, height: u32, max_width: u32) -> (u32, u32) {
+    let scale = (max_width.max(1) as f32 / width as f32).min(1.0);
+    (
+        ((width as f32 * scale).round() as u32).max(1),
+        ((height as f32 * scale).round() as u32).max(1),
+    )
+}
+
 /// Downscales a BGRA frame for the UI preview and converts it to RGBA.
 /// Returns `(width, height, rgba)`.
 ///
@@ -1386,8 +1473,7 @@ fn blend(out: &mut [u8], px: [u32; 4], alpha: u32) {
 /// crawl as it moved, which reads as a choppy preview.
 pub fn preview_rgba(frame: &VideoFrame, max_width: u32) -> (u32, u32, Vec<u8>) {
     let scale = (max_width.max(1) as f32 / frame.width as f32).min(1.0);
-    let w = ((frame.width as f32 * scale).round() as u32).max(1);
-    let h = ((frame.height as f32 * scale).round() as u32).max(1);
+    let (w, h) = preview_size(frame.width, frame.height, max_width);
     let (sw, sh) = (frame.width as usize, frame.height as usize);
     let src = frame.data.as_slice();
     let mut out = vec![0u8; (w * h * 4) as usize];
@@ -1431,6 +1517,124 @@ pub fn preview_rgba(frame: &VideoFrame, max_width: u32) -> (u32, u32, Vec<u8>) {
             }
         });
     (w, h, out)
+}
+
+/// [`preview_rgba`] of a region of `frame`, for the CPU side of
+/// [`Renderer::compose_auxiliary_preview`].
+///
+/// `crop` is `(x, y, width, height)` in frame pixels (`None` is the whole frame) and `out` the
+/// requested output size. With no crop and `out` equal to [`preview_size`] this is exactly
+/// [`preview_rgba`]; a crop already at `out`'s size is the straight BGRA -> RGBA row copy the
+/// engine's source projector made (alpha forced opaque, as the GPU preview does).
+fn preview_rgba_region(
+    frame: &VideoFrame,
+    crop: Option<(u32, u32, u32, u32)>,
+    out: (u32, u32),
+) -> (Vec<u8>, (u32, u32)) {
+    let (fw, fh) = (frame.width as usize, frame.height as usize);
+    let (ow, oh) = (out.0.max(1) as usize, out.1.max(1) as usize);
+    if fw == 0 || fh == 0 || frame.data.len() < fw * fh * 4 {
+        return (vec![0u8; ow * oh * 4], (ow as u32, oh as u32));
+    }
+    // The crop clipped to the frame.
+    let (x0, y0, cw, ch) = match crop {
+        Some((x, y, w, h)) => {
+            let x = (x as usize).min(fw - 1);
+            let y = (y as usize).min(fh - 1);
+            (
+                x,
+                y,
+                (w as usize).min(fw - x).max(1),
+                (h as usize).min(fh - y).max(1),
+            )
+        }
+        None => (0, 0, fw, fh),
+    };
+    if cw == ow && ch == oh {
+        // Already the output size: take the pixels as they are (this is the projector's region).
+        let row = ow * 4;
+        let mut rgba = vec![0u8; row * oh];
+        for (y, dst) in rgba.chunks_exact_mut(row).enumerate() {
+            let at = ((y0 + y) * fw + x0) * 4;
+            let src = &frame.data[at..at + row];
+            for (px, px_out) in src
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(dst.as_chunks_mut::<4>().0)
+            {
+                px_out[0] = px[2];
+                px_out[1] = px[1];
+                px_out[2] = px[0];
+                px_out[3] = 255;
+            }
+        }
+        return (rgba, (ow as u32, oh as u32));
+    }
+    if crop.is_none() {
+        // The usual fallback: the same downscale `preview_rgba` has always made.
+        let (w, h, rgba) = preview_rgba(frame, out.0);
+        if (w as usize, h as usize) == (ow, oh) {
+            return (rgba, (w, h));
+        }
+    }
+    // A crop, or an output aspect that isn't `preview_size`'s: area-average the region into the
+    // requested size, the same sampling as `preview_rgba`, one axis at a time.
+    scale_rgba_region(frame, (x0, y0, cw, ch), (ow, oh))
+}
+
+/// Area-averages a `cw` x `ch` BGRA region at `(x0, y0)` into exactly `ow` x `oh` RGBA. The CPU
+/// equivalent of the GPU auxiliary preview's crop-and-scale.
+fn scale_rgba_region(
+    frame: &VideoFrame,
+    (x0, y0, cw, ch): (usize, usize, usize, usize),
+    (ow, oh): (usize, usize),
+) -> (Vec<u8>, (u32, u32)) {
+    let sw = frame.width as usize;
+    let src = frame.data.as_slice();
+    let rx = cw as f32 / ow as f32;
+    let ry = ch as f32 / oh as f32;
+    let tx = (rx.ceil() as usize).clamp(1, 4);
+    let ty = (ry.ceil() as usize).clamp(1, 4);
+    // Sample positions inside each output pixel's footprint, per axis.
+    let positions = |n: usize, taps: usize, first: usize, span: usize, ratio: f32| {
+        (0..n)
+            .map(|o| {
+                let mut p = [0usize; 4];
+                for (t, slot) in p.iter_mut().enumerate().take(taps) {
+                    let f = first as f32 + (o as f32 + (t as f32 + 0.5) / taps as f32) * ratio;
+                    *slot = (f as usize).min(first + span - 1);
+                }
+                p
+            })
+            .collect::<Vec<_>>()
+    };
+    let xs = positions(ow, tx, x0, cw, rx);
+    let ys = positions(oh, ty, y0, ch, ry);
+    let n = (tx * ty) as u32;
+    let mut out = vec![0u8; ow * oh * 4];
+    out.par_chunks_exact_mut(ow * 4)
+        .zip(ys.par_iter())
+        .for_each(|(row, sy)| {
+            for (x, sx) in xs.iter().enumerate() {
+                let mut acc = [0u32; 3];
+                for &yy in &sy[..ty] {
+                    let base = yy * sw;
+                    for &xx in &sx[..tx] {
+                        let i = (base + xx) * 4;
+                        acc[0] += src[i + 2] as u32;
+                        acc[1] += src[i + 1] as u32;
+                        acc[2] += src[i] as u32;
+                    }
+                }
+                let d = &mut row[x * 4..x * 4 + 4];
+                d[0] = ((acc[0] + n / 2) / n) as u8;
+                d[1] = ((acc[1] + n / 2) / n) as u8;
+                d[2] = ((acc[2] + n / 2) / n) as u8;
+                d[3] = 255;
+            }
+        });
+    (out, (ow as u32, oh as u32))
 }
 
 #[cfg(test)]
@@ -2291,6 +2495,53 @@ mod tests {
 
     use super::*;
 
+    /// [`Renderer::set_nv12_size`] scales the GPU's NV12 conversion to the output size: the picture
+    /// is `output_bytes` long even though the frame is still the canvas, and a memo made at one size
+    /// is not served for another. Back at the canvas size the conversion is direct again.
+    #[test]
+    fn gpu_nv12_can_be_scaled_to_an_output_size() {
+        std::env::set_var("FERROUS_FORCE_GPU", "1");
+        let (mut r, err) = Renderer::new(96, 64, true);
+        if err.is_some() || !matches!(r.backend, Backend::Gpu(_)) {
+            eprintln!("no GPU; skipping");
+            return;
+        }
+        let a = VideoFrame::solid(96, 64, [255, 0, 0, 255]);
+        let l = [Layer {
+            frame: &a,
+            transform: Transform::default(),
+            filters: &[],
+        }];
+        r.set_nv12(true);
+        r.set_bgra(false);
+        // Canvas size: NV12 for 96x64 (the direct conversion, as before).
+        let f = r.compose(&l);
+        assert_eq!(f.nv12.as_ref().unwrap().len(), nv12_bytes((96, 64)));
+        assert_eq!(
+            (f.width, f.height),
+            (96, 64),
+            "the frame is still the canvas"
+        );
+        // 1080p -> 720p-like: half size, made by the GPU in the same pass.
+        r.set_nv12_size(Some((48, 32)));
+        let g = r.compose(&l);
+        assert_eq!(
+            g.nv12.as_ref().unwrap().len(),
+            nv12_bytes((48, 32)),
+            "scaled to the output size"
+        );
+        assert_eq!((g.width, g.height), (96, 64));
+        assert!(g.data.is_empty(), "no full BGRA read-back");
+        // The memo must not hand the 48x32 picture out once the canvas size is asked for again.
+        r.set_nv12_size(None);
+        let h = r.compose(&l);
+        assert_eq!(h.nv12.as_ref().unwrap().len(), nv12_bytes((96, 64)));
+        // A size that differs does not block a memo hit of the same size; and the CPU path ignores it.
+        let (mut cpu, _) = Renderer::new(96, 64, false);
+        cpu.set_nv12_size(Some((48, 32)));
+        assert!(cpu.compose(&l).nv12.is_none());
+    }
+
     fn px(f: &VideoFrame, x: u32, y: u32) -> [u8; 4] {
         let i = ((y * f.width + x) * 4) as usize;
         f.data[i..i + 4].try_into().unwrap()
@@ -3129,6 +3380,263 @@ mod tests {
         let (w, h, rgba) = preview_rgba(&f, 100);
         assert_eq!((w, h), (100, 50));
         assert_eq!(&rgba[..4], &[30, 20, 10, 255]);
+    }
+
+    /// The size `preview_rgba` makes is what the multiview thumbnails must keep using: a 1440p
+    /// canvas at 360 wide is 360x203 (202.5 rounded up), and the 480p case rounds down.
+    #[test]
+    fn the_multiview_size_matches_preview_rgba() {
+        assert_eq!(preview_size(2560, 1440, 360), (360, 203));
+        assert_eq!(preview_size(1920, 1080, 360), (360, 203));
+        assert_eq!(preview_size(1280, 720, 360), (360, 203));
+        assert_eq!(preview_size(854, 480, 360), (360, 202));
+        assert_eq!(preview_size(320, 180, 360), (320, 180), "never upscaled");
+        for (w, h) in [(2560, 1440), (1920, 1080), (854, 480)] {
+            let f = VideoFrame::solid(w, h, [1, 2, 3, 255]);
+            let (pw, ph, _) = preview_rgba(&f, 360);
+            assert_eq!(preview_size(w, h, 360), (pw, ph));
+        }
+    }
+
+    /// A deterministic picture with detail at several scales (band-limited, so the GPU's bilinear
+    /// taps and `preview_rgba`'s box filter see the same content).
+    fn detailed(w: u32, h: u32) -> VideoFrame {
+        let mut data = vec![0u8; (w as usize * h as usize * 4) as usize];
+        for (y, row) in data.chunks_exact_mut(w as usize * 4).enumerate() {
+            for (x, px) in row.chunks_exact_mut(4).enumerate() {
+                let (fx, fy) = (x as f32 / w as f32, y as f32 / h as f32);
+                let tau = std::f32::consts::TAU;
+                let r = 0.5 + 0.25 * (fx * 31.0 * tau).sin() + 0.25 * (fy * 17.0 * tau).cos();
+                let g = 0.5 + 0.25 * ((fx + fy) * 23.0 * tau).sin();
+                let b = 0.5 + 0.25 * ((fx * 7.0 - fy * 11.0) * tau).cos();
+                px[0] = (r.clamp(0.0, 1.0) * 255.0) as u8;
+                px[1] = (g.clamp(0.0, 1.0) * 255.0) as u8;
+                px[2] = (b.clamp(0.0, 1.0) * 255.0) as u8;
+                px[3] = 255;
+            }
+        }
+        VideoFrame::new(w, h, data)
+    }
+
+    fn psnr(a: &[u8], b: &[u8]) -> f64 {
+        let mse = a
+            .iter()
+            .zip(b)
+            .map(|(x, y)| {
+                let d = *x as f64 - *y as f64;
+                d * d
+            })
+            .sum::<f64>()
+            / a.len().max(1) as f64;
+        if mse == 0.0 {
+            f64::INFINITY
+        } else {
+            10.0 * (255.0f64 * 255.0 / mse).log10()
+        }
+    }
+
+    /// `compose_auxiliary_preview` against the old path (`compose` then `preview_rgba`, or a pixel
+    /// crop out of the full canvas).
+    #[test]
+    fn auxiliary_preview_matches_compose_preview_rgba() {
+        let (w, h) = (1280u32, 720u32);
+        let (mut r, _) = Renderer::new(w, h, true);
+        let back = detailed(w, h);
+        let mut small_data = detailed(320, 180).data.as_ref().clone();
+        for p in small_data.as_chunks_mut::<4>().0.iter_mut() {
+            p[3] = 160;
+        }
+        let small = VideoFrame::new(320, 180, small_data);
+        let layers = [
+            Layer {
+                frame: &back,
+                transform: Transform::default(),
+                filters: &[],
+            },
+            Layer {
+                frame: &small,
+                transform: Transform {
+                    x: 400.0,
+                    y: 210.0,
+                    scale_x: 1.5,
+                    scale_y: 1.5,
+                    ..Default::default()
+                },
+                filters: &[],
+            },
+        ];
+        let composed = r.compose(&layers);
+
+        // The multiview path: same size `preview_rgba(&composed, 360)` makes. The GPU preview pass
+        // (bilinear taps) and `preview_rgba` (box of nearest taps) are different filters, so the
+        // thumbnail is compared by PSNR, not exactly.
+        let (out_w, out_h) = preview_size(w, h, 360);
+        assert_eq!((out_w, out_h), (360, 203));
+        let (want_w, want_h, want) = preview_rgba(&composed, 360);
+        let (got, (gw, gh)) = r
+            .compose_auxiliary_preview(&layers, (out_w, out_h), None)
+            .expect("a preview");
+        assert_eq!(
+            (gw, gh, want_w, want_h),
+            (out_w, out_h, out_w, out_h),
+            "wrong preview size"
+        );
+        assert_eq!(got.len(), want.len(), "wrong RGBA length");
+        let db = psnr(&got, &want);
+        assert!(
+            db >= 30.0,
+            "auxiliary preview is {db:.2} dB from preview_rgba"
+        );
+
+        // The source projector path: an opaque item alone, cropped at its own size. That is the
+        // canvas region pixel for pixel (within the preview pass's one-pixel sampling tolerance).
+        let (cx, cy, cw, ch) = (100u32, 50u32, 640u32, 360u32);
+        let alone = [Layer {
+            frame: &back,
+            transform: Transform::default(),
+            filters: &[],
+        }];
+        let canvas = r.compose(&alone);
+        let (got, dims) = r
+            .compose_auxiliary_preview(&alone, (cw, ch), Some((cx, cy, cw, ch)))
+            .expect("a cropped preview");
+        assert_eq!(dims, (cw, ch));
+        let mut worst = 0i32;
+        for y in 0..ch as usize {
+            for x in 0..cw as usize {
+                let at = ((cy as usize + y) * w as usize + cx as usize + x) * 4;
+                let want = [
+                    canvas.data[at + 2],
+                    canvas.data[at + 1],
+                    canvas.data[at],
+                    255,
+                ];
+                let dst = (y * cw as usize + x) * 4;
+                for c in 0..4 {
+                    worst = worst.max((got[dst + c] as i32 - want[c] as i32).abs());
+                }
+            }
+        }
+        assert!(worst <= 1, "cropped region differs by {worst}");
+
+        // And it really is that region: its top-left is the canvas's pixel at (cx, cy), not (0, 0).
+        let src = ((cy * w + cx) * 4) as usize;
+        assert_eq!(
+            &got[..4],
+            &[
+                canvas.data[src + 2],
+                canvas.data[src + 1],
+                canvas.data[src],
+                255
+            ][..4]
+        );
+        assert_ne!(
+            &got[..4],
+            &[canvas.data[2], canvas.data[1], canvas.data[0], 255][..4]
+        );
+    }
+
+    /// 1440p multiview (360 wide) and an 800x600 source projector: the old full-canvas path
+    /// (`compose` + `preview_rgba` / a row crop) against the auxiliary-preview wrapper, median of 50.
+    #[test]
+    #[ignore]
+    fn bench_auxiliary_preview_vs_full_canvas() {
+        let (w, h) = (2560u32, 1440u32);
+        let (mut r, _) = Renderer::new(w, h, true);
+        println!("perf\tbackend\t{}", if r.is_gpu() { "gpu" } else { "cpu" });
+        let back = detailed(w, h);
+        let mut small_data = detailed(640, 360).data.as_ref().clone();
+        for p in small_data.as_chunks_mut::<4>().0.iter_mut() {
+            p[3] = 180;
+        }
+        let small = VideoFrame::new(640, 360, small_data);
+        let layers = [
+            Layer {
+                frame: &back,
+                transform: Transform::default(),
+                filters: &[],
+            },
+            Layer {
+                frame: &small,
+                transform: Transform {
+                    x: 800.0,
+                    y: 420.0,
+                    scale_x: 1.5,
+                    scale_y: 1.5,
+                    ..Default::default()
+                },
+                filters: &[],
+            },
+        ];
+        fn median(mut v: Vec<f64>) -> f64 {
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        }
+        let (mw, mh) = preview_size(w, h, 360);
+        for _ in 0..10 {
+            r.force_next_draw();
+            let f = r.compose(&layers);
+            let _ = preview_rgba(&f, mw);
+            let _ = r.compose_auxiliary_preview(&layers, (mw, mh), None);
+        }
+        let (mut old, mut new) = (Vec::new(), Vec::new());
+        for _ in 0..50 {
+            let t = std::time::Instant::now();
+            r.force_next_draw();
+            let f = r.compose(&layers);
+            let _ = preview_rgba(&f, mw);
+            old.push(t.elapsed().as_secs_f64() * 1000.0);
+
+            let t = std::time::Instant::now();
+            let _ = r.compose_auxiliary_preview(&layers, (mw, mh), None);
+            new.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        println!(
+            "perf\t1440p multiview {mw}x{mh}\told={:.3}ms\tnew={:.3}ms",
+            median(old),
+            median(new)
+        );
+
+        // A source projector: an 800x600 picture at the canvas's top-left.
+        let (pw, ph) = (800u32, 600u32);
+        let crop = Some((0, 0, pw, ph));
+        for _ in 0..10 {
+            r.force_next_draw();
+            let _ = r.compose(&layers);
+            let _ = r.compose_auxiliary_preview(&layers, (pw, ph), crop);
+        }
+        let (mut old, mut new) = (Vec::new(), Vec::new());
+        for _ in 0..50 {
+            let t = std::time::Instant::now();
+            r.force_next_draw();
+            let f = r.compose(&layers);
+            let mut rgba = vec![0u8; (pw * ph * 4) as usize];
+            let row = (pw * 4) as usize;
+            for (y, dst) in rgba.chunks_exact_mut(row).enumerate() {
+                let src = &f.data[y * f.width as usize * 4..][..row];
+                for (px, out) in src
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst.as_chunks_mut::<4>().0)
+                {
+                    out[0] = px[2];
+                    out[1] = px[1];
+                    out[2] = px[0];
+                    out[3] = 255;
+                }
+            }
+            old.push(t.elapsed().as_secs_f64() * 1000.0);
+
+            let t = std::time::Instant::now();
+            let _ = r.compose_auxiliary_preview(&layers, (pw, ph), crop);
+            new.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        println!(
+            "perf\t1440p projector {pw}x{ph}\told={:.3}ms\tnew={:.3}ms",
+            median(old),
+            median(new)
+        );
     }
 
     #[test]

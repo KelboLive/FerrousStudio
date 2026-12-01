@@ -143,13 +143,15 @@ impl Converter {
     }
 
     /// The picture of `frame` this converter would produce, when the GPU
-    /// compositor already made it: NV12 at the frame's own size, which is
-    /// the output size (nothing to scale).
+    /// compositor already made it: NV12 with the frame's canvas size as its input
+    /// and the converter's output size, which may be a scaled conversion
+    /// (`GpuCompositor::set_nv12_size`) rather than the canvas. The length is
+    /// the output's, not the frame's, so a scaled picture is accepted exactly
+    /// when it is the size this output pipes.
     pub fn ready_made<'a>(&self, frame: &'a ferrous_core::VideoFrame) -> Option<&'a [u8]> {
         // (JPEG's YCbCr, made for the JPEG Link, is not video's.)
         let nv12 = frame.nv12.as_ref().filter(|_| !frame.nv12_jfif)?;
         (self.layout == YuvLayout::Nv12
-            && self.src == self.dst
             && (frame.width, frame.height) == self.src
             && nv12.len() == self.output_bytes())
         .then_some(nv12.as_slice())
@@ -474,6 +476,304 @@ mod tests {
         assert!(Converter::new((96, 64), (96, 64), YuvLayout::I420)
             .ready_made(&out)
             .is_none());
+    }
+
+    /// A scaled NV12 conversion is accepted when it is exactly the output size; a canvas-size picture,
+    /// a wrong length, a different canvas or JPEG's YCbCr are not.
+    #[test]
+    fn ready_made_takes_a_scaled_picture_of_the_output_size() {
+        use ferrous_core::VideoFrame;
+        use std::sync::Arc;
+        let frame = |w: u32, h: u32, len: usize, jfif: bool| {
+            let mut f = VideoFrame::solid(w, h, [10, 20, 30, 255]);
+            f.nv12 = Some(Arc::new(vec![7u8; len]));
+            f.nv12_jfif = jfif;
+            f
+        };
+        let (cw, ch) = (2560u32, 1440u32);
+        let (ow, oh) = (1920u32, 1080u32);
+        // Same size: unchanged behaviour, the GPU picture is used as it is.
+        let f = frame(cw, ch, frame_bytes(cw, ch), false);
+        let same = Converter::new((cw, ch), (cw, ch), YuvLayout::Nv12);
+        assert!(same.ready_made(&f).is_some());
+        // Scaled: the compositor made the output's size from the canvas.
+        let scaled = Converter::new((cw, ch), (ow, oh), YuvLayout::Nv12);
+        assert_eq!(scaled.output_size(), (ow, oh));
+        let scaled_frame = frame(cw, ch, frame_bytes(ow, oh), false);
+        let ready = scaled.ready_made(&scaled_frame).expect("scaled picture");
+        assert_eq!(ready.len(), scaled.output_bytes());
+        // The canvas-size picture is not the output's (length check).
+        assert!(scaled.ready_made(&f).is_none(), "wrong length accepted");
+        // The frame must be the canvas the converter was built for.
+        let smaller = frame(1280, 720, frame_bytes(ow, oh), false);
+        assert!(scaled.ready_made(&smaller).is_none(), "wrong canvas");
+        // JPEG's YCbCr is not video's NV12.
+        let jfif = frame(cw, ch, frame_bytes(ow, oh), true);
+        assert!(scaled.ready_made(&jfif).is_none(), "JFIF accepted as video");
+        // Another layout is converted on the CPU.
+        let i420 = Converter::new((cw, ch), (ow, oh), YuvLayout::I420);
+        assert!(i420.ready_made(&scaled_frame).is_none());
+        // And a same-size output still only takes a same-size picture.
+        assert!(same.ready_made(&scaled_frame).is_none());
+    }
+
+    fn psnr(a: &[u8], b: &[u8]) -> f64 {
+        let mse = a
+            .iter()
+            .zip(b)
+            .map(|(x, y)| {
+                let d = *x as f64 - *y as f64;
+                d * d
+            })
+            .sum::<f64>()
+            / a.len().max(1) as f64;
+        if mse == 0.0 {
+            f64::INFINITY
+        } else {
+            10.0 * (255.0f64 * 255.0 / mse).log10()
+        }
+    }
+
+    /// Global (single-window) SSIM of two luma planes; 1.0 is identical. Good enough to catch a
+    /// scaler that loses structure, which is what this check is for.
+    fn ssim(a: &[u8], b: &[u8]) -> f64 {
+        let n = a.len().max(1) as f64;
+        let mean = |v: &[u8]| v.iter().map(|x| *x as f64).sum::<f64>() / n;
+        let (ma, mb) = (mean(a), mean(b));
+        let (mut va, mut vb, mut cov) = (0.0, 0.0, 0.0);
+        for (x, y) in a.iter().zip(b) {
+            let (dx, dy) = (*x as f64 - ma, *y as f64 - mb);
+            va += dx * dx;
+            vb += dy * dy;
+            cov += dx * dy;
+        }
+        let (va, vb, cov) = (va / n, vb / n, cov / n);
+        let c1 = (0.01 * 255.0f64).powi(2);
+        let c2 = (0.03 * 255.0f64).powi(2);
+        ((2.0 * ma * mb + c1) * (2.0 * cov + c2)) / ((ma * ma + mb * mb + c1) * (va + vb + c2))
+    }
+
+    /// A deterministic picture with detail at several scales, so a scaler error would show.
+    fn detailed(w: u32, h: u32) -> Vec<u8> {
+        let mut data = vec![0u8; (w as usize * h as usize * 4) as usize];
+        for (y, row) in data.chunks_exact_mut(w as usize * 4).enumerate() {
+            for (x, px) in row.chunks_exact_mut(4).enumerate() {
+                let (fx, fy) = (x as f32 / w as f32, y as f32 / h as f32);
+                let tau = std::f32::consts::TAU;
+                px[0] = ((0.5 + 0.25 * ((fx * 7.0 - fy * 11.0) * tau).cos()) * 255.0) as u8;
+                px[1] = ((0.5 + 0.25 * ((fx + fy) * 23.0 * tau).sin()) * 255.0) as u8;
+                px[2] = ((0.5 + 0.25 * (fx * 31.0 * tau).sin() + 0.25 * (fy * 17.0 * tau).cos())
+                    * 255.0) as u8;
+                px[3] = 255;
+            }
+        }
+        data
+    }
+
+    /// The GPU's scaled NV12 (1440p -> 1080p in the conversion pass) against the CPU converter on the
+    /// same composed canvas: the quality number the scaled recording path relies on.
+    #[test]
+    fn scaled_gpu_nv12_matches_the_cpu_converter() {
+        use ferrous_core::{Transform, VideoFrame};
+        use ferrous_render::{GpuCompositor, Layer};
+        let (cw, ch, ow, oh) = (2560u32, 1440u32, 1920u32, 1080u32);
+        let Ok(mut gpu) = GpuCompositor::new(cw, ch) else {
+            eprintln!("no GPU adapter; skipping");
+            return;
+        };
+        let src = VideoFrame::new(cw, ch, detailed(cw, ch));
+        gpu.set_want_bgra(true);
+        gpu.set_nv12_size(ow, oh);
+        let out = gpu.compose_into(
+            &[Layer {
+                frame: &src,
+                transform: Transform::default(),
+                filters: &[],
+            }],
+            Vec::new(),
+            true,
+        );
+        let conv = Converter::new((cw, ch), (ow, oh), YuvLayout::Nv12);
+        let ready = conv.ready_made(&out).expect("the scaled NV12 picture");
+        let mut cpu = Vec::new();
+        conv.convert(&out.data, &mut cpu);
+        assert_eq!(ready.len(), cpu.len());
+        let n = (ow * oh) as usize;
+        let db = psnr(ready, &cpu);
+        let s = ssim(&ready[..n], &cpu[..n]);
+        let worst = ready
+            .iter()
+            .zip(&cpu)
+            .map(|(a, b)| (*a as i32 - *b as i32).abs())
+            .max()
+            .unwrap();
+        println!("scaled GPU NV12 vs CPU converter: {db:.2} dB, SSIM {s:.4}, max delta {worst}");
+        // Also against a CPU composition of the same scene + the CPU converter: the engine's CPU
+        // reference path. This includes any GPU-vs-CPU composition rounding, so it is a little lower
+        // than the scaler alone.
+        let cpu_canvas = ferrous_render::Compositor::new(cw, ch).compose(&[Layer {
+            frame: &src,
+            transform: Transform::default(),
+            filters: &[],
+        }]);
+        let mut cpu_path = Vec::new();
+        conv.convert(&cpu_canvas.data, &mut cpu_path);
+        let db_cpu = psnr(ready, &cpu_path);
+        println!("scaled GPU NV12 vs CPU compose + converter: {db_cpu:.2} dB");
+        // Measured 52.6-57.2 dB / 0.999 for this scaler; leave room for a different triangle
+        // quantisation, but catch a wrong colour matrix or a nearest-neighbour scale.
+        assert!(
+            db >= 45.0,
+            "scaled NV12 is only {db:.2} dB from the CPU converter"
+        );
+        assert!(s >= 0.99, "SSIM {s:.4}");
+        assert!(worst <= 3, "max delta {worst}");
+        // The same-size conversion is unchanged and still byte-identical in behaviour.
+        let out_same = {
+            gpu.clear_nv12_size();
+            gpu.compose_into(
+                &[Layer {
+                    frame: &src,
+                    transform: Transform::default(),
+                    filters: &[],
+                }],
+                Vec::new(),
+                true,
+            )
+        };
+        let same = Converter::new((cw, ch), (cw, ch), YuvLayout::Nv12);
+        assert_eq!(
+            same.ready_made(&out_same).expect("canvas-size NV12").len(),
+            same.output_bytes()
+        );
+    }
+
+    /// The engine's two paths on the same 1440p source: a GPU renderer whose NV12 conversion is
+    /// scaled to 1080p, against the CPU renderer + converter. This is the recording path without the
+    /// encoder, so a picture difference here is the renderer's, not compression.
+    #[test]
+    fn scaled_gpu_nv12_matches_the_cpu_renderer_path() {
+        use ferrous_core::{Transform, VideoFrame};
+        use ferrous_render::{Layer, Renderer};
+        let (cw, ch, ow, oh) = (2560u32, 1440u32, 1920u32, 1080u32);
+        // A smooth picture like the e2e's BMP (independent R, G, B sinusoids).
+        let mut px = vec![0u8; (cw * ch * 4) as usize];
+        let tau = std::f32::consts::TAU;
+        for (i, p) in px.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (x, y) = (
+                (i as u32 % cw) as f32 / cw as f32,
+                (i as u32 / cw) as f32 / ch as f32,
+            );
+            p[0] = (127.5 + 100.0 * ((x + y) * 5.0 * tau).sin()) as u8;
+            p[1] = (127.5 + 100.0 * ((y * 2.0 - x) * tau).cos()) as u8;
+            p[2] = (127.5 + 100.0 * (x * 3.0 * tau).sin()) as u8;
+            p[3] = 255;
+        }
+        let src = VideoFrame::new(cw, ch, px);
+        let layers = [Layer {
+            frame: &src,
+            transform: Transform::default(),
+            filters: &[],
+        }];
+        let (mut gpu, err) = Renderer::new(cw, ch, true);
+        if err.is_some() || !gpu.is_gpu() {
+            eprintln!("no GPU; skipping");
+            return;
+        }
+        gpu.set_nv12(true);
+        gpu.set_bgra(false);
+        gpu.set_nv12_size(Some((ow, oh)));
+        let out = gpu.compose(&layers);
+        let (mut cpu, _) = Renderer::new(cw, ch, false);
+        let cpu_frame = cpu.compose(&layers);
+        let conv = Converter::new((cw, ch), (ow, oh), YuvLayout::Nv12);
+        let ready = conv.ready_made(&out).expect("scaled NV12");
+        let mut cpu_nv12 = Vec::new();
+        conv.convert(&cpu_frame.data, &mut cpu_nv12);
+        let db = psnr(ready, &cpu_nv12);
+        let worst = ready
+            .iter()
+            .zip(&cpu_nv12)
+            .map(|(a, b)| (*a as i32 - *b as i32).abs())
+            .max()
+            .unwrap();
+        println!("renderer paths, GPU scaled NV12 vs CPU renderer: {db:.2} dB, max delta {worst}");
+        assert!(db >= 40.0, "{db:.2} dB");
+        assert!(worst <= 3, "max delta {worst}");
+    }
+
+    /// 1440p -> 1080p recording/stream path: old (BGRA read-back + CPU scale) against new (scaled
+    /// GPU NV12, nothing converted on the CPU). Median of 40, including the composition itself.
+    ///
+    /// `cargo test -p ferrous-output --release --lib bench_scaled_nv12_vs_bgra -- --ignored --nocapture`
+    #[test]
+    #[ignore = "perf measurement; run with --ignored --nocapture"]
+    fn bench_scaled_nv12_vs_bgra_readback() {
+        use ferrous_core::{Transform, VideoFrame};
+        use ferrous_render::{GpuCompositor, Layer};
+        let (cw, ch, ow, oh) = (2560u32, 1440u32, 1920u32, 1080u32);
+        let Ok(mut gpu) = GpuCompositor::new(cw, ch) else {
+            println!("no GPU adapter");
+            return;
+        };
+        gpu.set_timings(true);
+        let src = VideoFrame::new(cw, ch, detailed(cw, ch));
+        let layers = [Layer {
+            frame: &src,
+            transform: Transform::default(),
+            filters: &[],
+        }];
+        let conv = Converter::new((cw, ch), (ow, oh), YuvLayout::Nv12);
+        let median = |mut v: Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        // Old: read the whole 1440p canvas back, convert and scale on the CPU.
+        gpu.set_want_bgra(true);
+        gpu.clear_nv12_size();
+        let mut yuv = Vec::new();
+        for _ in 0..10 {
+            let f = gpu.compose_into(&layers, Vec::new(), false);
+            conv.convert(&f.data, &mut yuv);
+        }
+        let (mut old_ms, mut old_gpu) = (Vec::new(), Vec::new());
+        for _ in 0..40 {
+            let t = std::time::Instant::now();
+            let f = gpu.compose_into(&layers, Vec::new(), false);
+            conv.convert(&f.data, &mut yuv);
+            old_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            old_gpu.push(gpu.last_gpu_ms().unwrap_or(0.0) as f64);
+        }
+        // New: no BGRA, NV12 scaled to 1080p in the conversion pass.
+        gpu.set_want_bgra(false);
+        gpu.set_nv12_size(ow, oh);
+        for _ in 0..10 {
+            let f = gpu.compose_into(&layers, Vec::new(), true);
+            let _ = conv.ready_made(&f).expect("the scaled picture");
+        }
+        let (mut new_ms, mut new_gpu) = (Vec::new(), Vec::new());
+        for _ in 0..40 {
+            let t = std::time::Instant::now();
+            let f = gpu.compose_into(&layers, Vec::new(), true);
+            let _ = conv.ready_made(&f).expect("the scaled picture");
+            new_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            new_gpu.push(gpu.last_gpu_ms().unwrap_or(0.0) as f64);
+        }
+        let (old_cpu, new_cpu) = (median(old_ms), median(new_ms));
+        println!(
+            "perf\t1440p->1080p old (BGRA readback + CPU convert)\tcpu={old_cpu:.3}ms\tgpu={:.3}ms",
+            median(old_gpu)
+        );
+        println!(
+            "perf\t1440p->1080p new (scaled GPU NV12)\t\tcpu={new_cpu:.3}ms\tgpu={:.3}ms",
+            median(new_gpu)
+        );
+        println!(
+            "perf\tspeedup {:.2}x, readback {} MB -> {} MB",
+            old_cpu / new_cpu,
+            cw as f64 * ch as f64 * 4.0 / 1e6,
+            conv.output_bytes() as f64 / 1e6
+        );
     }
 
     use super::*;

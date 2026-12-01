@@ -211,12 +211,15 @@ pub fn resolved_conversion(v: &VideoSettings) -> ConversionMode {
 }
 
 /// Whether the GPU compositor can hand this encoder its input directly:
-/// NV12 at the canvas size, converted in Ferrous.
+/// NV12 at the encoder's input size, converted in Ferrous. The size may differ from the canvas: the
+/// compositor scales to it in the same GPU pass (see `GpuCompositor::set_nv12_size`), and the output
+/// takes the picture only when the frame carries NV12 of exactly `encoder_input_size` (see
+/// [`convert::Converter::ready_made`]). If another consumer wants a different size the engine falls
+/// back to a BGRA read-back and the CPU conversion for this one.
 pub fn gpu_nv12_applies(v: &VideoSettings, es: &ferrous_core::EncoderSettings) -> bool {
     v.renderer != ferrous_core::RendererMode::Cpu
         && v.conversion != ConversionMode::Ffmpeg
         && encoder_layout(es) == convert::YuvLayout::Nv12
-        && encoder_input_size(v) == (v.base_width, v.base_height)
         && v.base_width.is_multiple_of(2)
         && v.base_height.is_multiple_of(2)
 }
@@ -588,6 +591,9 @@ pub struct Output {
     video_closed: Arc<AtomicBool>,
     /// Takes the GPU compositor's NV12 as it is, so frames don't need their BGRA read back.
     nv12_input: bool,
+    /// The encoder's input size when [`Self::nv12_input`]: the NV12 the compositor must make (it may
+    /// be a scaled conversion of the canvas).
+    nv12_size: (u32, u32),
     owed_frames: Arc<AtomicU64>,
     pub stats: Arc<OutputStats>,
     child: Arc<Mutex<Child>>,
@@ -869,6 +875,7 @@ impl Output {
             nv12_input: encoded.is_none()
                 && effective_conversion(&cfg.video, &cfg.encoder) == ConversionMode::Ferrous
                 && gpu_nv12_applies(&cfg.video, &cfg.encoder),
+            nv12_size: encoder_input_size(&cfg.video),
             video_closed,
             owed_frames: owed,
             stats,
@@ -939,6 +946,12 @@ impl Output {
     /// Whether this output reads the GPU compositor's (video) NV12.
     pub fn takes_nv12(&self) -> bool {
         self.nv12_input
+    }
+
+    /// The size of the NV12 picture this output takes from the compositor when it takes one
+    /// (the encoder input size, which may be a scaled version of the canvas).
+    pub fn nv12_size(&self) -> (u32, u32) {
+        self.nv12_size
     }
 
     pub fn pid(&self) -> u32 {
@@ -1318,6 +1331,60 @@ mod tests {
         assert!(j.contains("tcp://127.0.0.1:5000?listen=1"));
         assert!(j.contains("scale=1280:720:flags=lanczos"));
         assert!(j.ends_with("-f matroska out.mkv"));
+    }
+
+    /// The GPU's NV12 applies when the encoder takes NV12 and the conversion is Ferrous's, whether the
+    /// output size is the canvas or a scaled one; a JPEG/BGRA encoder or the FFmpeg converter does
+    /// not.
+    #[test]
+    fn gpu_nv12_applies_to_scaled_and_same_size_outputs() {
+        use ferrous_core::RendererMode;
+        let mk = |bw: u32, bh: u32, ow: u32, oh: u32, renderer, conversion, encoder: &str| {
+            let mut v = VideoSettings {
+                base_width: bw,
+                base_height: bh,
+                output_width: ow,
+                output_height: oh,
+                renderer,
+                conversion,
+                ..Default::default()
+            };
+            v.fps = 60;
+            let es = EncoderSettings {
+                encoder: encoder.into(),
+                ..EncoderSettings::recording_default()
+            };
+            gpu_nv12_applies(&v, &es)
+        };
+        let gpu = RendererMode::Auto;
+        let ferrous = ConversionMode::Ferrous;
+        // Same size: the old behaviour.
+        assert!(mk(1920, 1080, 1920, 1080, gpu, ferrous, "h264_nvenc"));
+        // Scaled: 1440p canvas, 1080p output, made in the GPU conversion pass.
+        assert!(mk(2560, 1440, 1920, 1080, gpu, ferrous, "h264_nvenc"));
+        assert!(mk(2560, 1440, 1280, 720, gpu, ferrous, "hevc_nvenc"));
+        // Not on the CPU renderer, not when FFmpeg converts, not for I420 encoders.
+        assert!(!mk(
+            2560,
+            1440,
+            1920,
+            1080,
+            RendererMode::Cpu,
+            ferrous,
+            "h264_nvenc"
+        ));
+        assert!(!mk(
+            2560,
+            1440,
+            1920,
+            1080,
+            gpu,
+            ConversionMode::Ffmpeg,
+            "h264_nvenc"
+        ));
+        assert!(!mk(2560, 1440, 1920, 1080, gpu, ferrous, "libx264"));
+        // An odd canvas can't feed NV12 at the canvas size (the existing rule).
+        assert!(!mk(1919, 1079, 1920, 1080, gpu, ferrous, "h264_nvenc"));
     }
 
     #[test]

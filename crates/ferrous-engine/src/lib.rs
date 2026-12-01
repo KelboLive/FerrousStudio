@@ -546,6 +546,18 @@ struct Outputs {
 /// A source's (size, last error) for the UI.
 type SourceInfo = ((u32, u32), Option<String>);
 
+/// Counters for the GPU NV12 output path (see [`Engine::nv12_stats`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Nv12Stats {
+    /// Program frames whose GPU NV12 was converted to a size other than the canvas (a scaled
+    /// conversion for an output smaller than the canvas).
+    pub scaled_frames: u64,
+    /// Program frames whose GPU NV12 was converted at the canvas size.
+    pub canvas_frames: u64,
+    /// Program frames read back as full-canvas BGRA for a CPU consumer.
+    pub bgra_readbacks: u64,
+}
+
 struct Shared {
     /// Replaced (not mutated) on change, so the render loop takes a
     /// pointer copy each frame instead of deep-cloning every scene.
@@ -587,7 +599,17 @@ struct Shared {
     stop: AtomicBool,
     /// Outputs waiting for the render thread to start their GPU encoder (it owns the compositor).
     encoder_requests: Mutex<Vec<EncoderRequest>>,
+    /// See [`Engine::nv12_stats`].
+    nv12_stats: Nv12Counters,
     events: Sender<EngineEvent>,
+}
+
+/// The atomics behind [`Nv12Stats`].
+#[derive(Default)]
+struct Nv12Counters {
+    scaled_frames: AtomicU64,
+    canvas_frames: AtomicU64,
+    bgra_readbacks: AtomicU64,
 }
 
 pub struct Engine {
@@ -939,6 +961,7 @@ impl Engine {
             source_view: Mutex::new(None),
             stop: AtomicBool::new(false),
             encoder_requests: Mutex::new(Vec::new()),
+            nv12_stats: Nv12Counters::default(),
             events: tx,
         });
         let audio = Arc::new(AudioEngine::start(&settings.audio));
@@ -1173,6 +1196,26 @@ impl Engine {
         st.recording_path = outs.record_path.clone();
         st.streaming = output_status(outs.stream.as_ref(), outs.stream_retry.is_some());
         st
+    }
+
+    /// What the GPU NV12 output path did since the engine started (or since
+    /// [`Engine::reset_nv12_stats`]): scaled conversions, canvas-size conversions and full BGRA
+    /// read-backs of the program picture.
+    pub fn nv12_stats(&self) -> Nv12Stats {
+        let c = &self.shared.nv12_stats;
+        Nv12Stats {
+            scaled_frames: c.scaled_frames.load(Ordering::Relaxed),
+            canvas_frames: c.canvas_frames.load(Ordering::Relaxed),
+            bgra_readbacks: c.bgra_readbacks.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Zeroes [`Engine::nv12_stats`] (for measuring one recording/streaming session).
+    pub fn reset_nv12_stats(&self) {
+        let c = &self.shared.nv12_stats;
+        c.scaled_frames.store(0, Ordering::Relaxed);
+        c.canvas_frames.store(0, Ordering::Relaxed);
+        c.bgra_readbacks.store(0, Ordering::Relaxed);
     }
 
     pub fn drain_events(&self) -> Vec<EngineEvent> {
@@ -1962,16 +2005,19 @@ fn studio_preview_on(studio: Option<usize>, preview_due: bool) -> bool {
     studio.is_some() && preview_due
 }
 
-/// The vertical canvas's pixel needs, from each vertical consumer's `(takes_nv12, needs_bgra)`:
-/// GPU video NV12 when any FFmpeg output takes the compositor's NV12, BGRA when any CPU consumer
-/// (an FFmpeg encoder, a replay buffer) looks at the picture. NV12-only outputs used to get no
-/// picture at all, because the vertical renderer was never asked for it.
-fn vertical_pixels(consumers: impl IntoIterator<Item = (bool, bool)>) -> (bool, bool) {
-    consumers
-        .into_iter()
-        .fold((false, false), |(nv12, bgra), (takes_nv12, needs_bgra)| {
-            (nv12 || takes_nv12, bgra || needs_bgra)
-        })
+/// The size a compositor should convert NV12 to for the consumers that take it, from their encoder
+/// input sizes. All one size: that size (even when it differs from the canvas; the GPU scales the
+/// conversion, so a 1440p canvas feeds a 1080p output without a BGRA read-back). Consumers that
+/// disagree: the canvas size, and only if one of them wants it; the others fall back to BGRA and the
+/// CPU converter scales them, as before. `None` when nothing takes NV12.
+fn nv12_target(sizes: &[(u32, u32)], canvas: (u32, u32)) -> Option<(u32, u32)> {
+    let first = *sizes.first()?;
+    let target = if sizes.iter().all(|s| *s == first) {
+        first
+    } else {
+        canvas
+    };
+    sizes.contains(&target).then_some(target)
 }
 
 /// Which preview a frame is for.
@@ -1984,9 +2030,6 @@ enum PreviewKind {
 
 /// Per preview kind: the frame to show, the width to make it, its serial.
 type PreviewSlots = [Option<(VideoFrame, u32, u64)>; 3];
-
-/// The source projector's last converted picture: item id, BGRA buffer, frame and crop sizes.
-type SourceViewFrame = (u64, Arc<Vec<u8>>, u32, u32, u32, u32);
 
 /// A stinger/matte source that is either ready or still being created on a worker.
 type StartedSource = (
@@ -2209,9 +2252,6 @@ fn render_loop(
     let mut preview_src: Option<Arc<Vec<u8>>> = None;
     let mut vpreview_src: Option<Arc<Vec<u8>>> = None;
     let mut studio_src: Option<Arc<Vec<u8>>> = None;
-    // The source projector's last converted picture: (item id, frame buffer, frame size, crop size).
-    // The same buffer and crop need no conversion or publish (a static source recomposes to it).
-    let mut source_view_src: Option<SourceViewFrame> = None;
     // The last composed picture with CPU pixels: the virtual camera re-publishes it on frames where
     // no BGRA read-back was made (it takes whole frames at 30 fps, not every composed frame).
     let mut vcam_last: Option<VideoFrame> = None;
@@ -2463,51 +2503,26 @@ fn render_loop(
                 l.sender.has_clients()
                     && matches!(l.cfg.target, ferrous_core::LinkSourceTarget::Scene { .. })
             });
+        // The NV12 size the program compositor converts to this frame (see `nv12_target`), and
+        // whether the picture is read back as BGRA; the counters after composing use both.
+        let mut program_nv12_size: Option<(u32, u32)> = None;
+        let mut program_bgra = false;
         if on_gpu {
             // What the program picture has to come back as, this frame:
             // - video NV12 (BT.709) for outputs that take the GPU's NV12, and Hardware links fed
-            //   frames at canvas size;
+            //   frames at canvas size, at the one size every such consumer wants (a scaled GPU
+            //   conversion when that is the output size, e.g. 1440p -> 1080p);
             // - JPEG's YCbCr for JPEG links at canvas size, when nothing needs video NV12 (the GPU
             //   converts once, as OBS does for obs-teleport; with both wanted, the JPEG link uses BGRA);
             // - BGRA (4 bytes a pixel, the GPU path's biggest per-frame cost) only when something on
             //   the CPU looks at the picture itself (a CPU encoder, or the virtual camera on a frame
-            //   it takes a picture).
+            //   it takes a picture), or when NV12 consumers disagree on the size: then the odd ones
+            //   get the canvas read back and the CPU converter scales it, as before.
+            let canvas = (video.base_width, video.base_height);
             let canvas_size = |l: &ActiveLink| {
                 l.cfg.width == 0
                     || l.cfg.height == 0
-                    || ((l.cfg.width & !1), (l.cfg.height & !1))
-                        == (video.base_width, video.base_height)
-            };
-            let (outputs_nv12, outputs_bgra) = {
-                let o = shared.outputs.lock();
-                let all: Vec<&Output> = o
-                    .record
-                    .iter()
-                    .chain(o.stream.iter())
-                    .chain(o.replay.iter().map(|(x, _)| x))
-                    .chain(
-                        o.extras
-                            .iter()
-                            .filter(|e| !e.vertical)
-                            .filter_map(|e| e.output.as_ref()),
-                    )
-                    .collect();
-                // The virtual camera is handed whole frames at 30 fps, so its BGRA read-back (the
-                // GPU path's biggest per-frame cost) is only needed around its send deadline;
-                // other frames reuse the last picture.
-                let vcam_bgra = o.vcam.as_ref().is_some_and(|v| {
-                    vcam_wants_bgra(
-                        v.last_sent.elapsed(),
-                        vcam_interval,
-                        period,
-                        program_pipelined,
-                        last_program_bgra,
-                    )
-                });
-                (
-                    all.iter().any(|x| x.takes_nv12()),
-                    vcam_bgra || all.iter().any(|x| x.needs_bgra()),
-                )
+                    || ((l.cfg.width & !1), (l.cfg.height & !1)) == canvas
             };
             let (links_nv12, jpeg_yuv_links, links_bgra) = {
                 let ls = shared.links.lock();
@@ -2544,10 +2559,56 @@ fn render_loop(
                         .any(|l| hw_frames(&l) && !canvas_size(l)),
                 )
             };
-            let video_nv12 = outputs_nv12 || links_nv12;
+            let (nv12_size, outputs_bgra) = {
+                let o = shared.outputs.lock();
+                let all: Vec<&Output> = o
+                    .record
+                    .iter()
+                    .chain(o.stream.iter())
+                    .chain(o.replay.iter().map(|(x, _)| x))
+                    .chain(
+                        o.extras
+                            .iter()
+                            .filter(|e| !e.vertical)
+                            .filter_map(|e| e.output.as_ref()),
+                    )
+                    .collect();
+                // The virtual camera is handed whole frames at 30 fps, so its BGRA read-back (the
+                // GPU path's biggest per-frame cost) is only needed around its send deadline;
+                // other frames reuse the last picture.
+                let vcam_bgra = o.vcam.as_ref().is_some_and(|v| {
+                    vcam_wants_bgra(
+                        v.last_sent.elapsed(),
+                        vcam_interval,
+                        period,
+                        program_pipelined,
+                        last_program_bgra,
+                    )
+                });
+                let mut sizes: Vec<(u32, u32)> = all
+                    .iter()
+                    .filter(|x| x.takes_nv12())
+                    .map(|x| x.nv12_size())
+                    .collect();
+                // A Hardware link at canvas size takes the NV12 too.
+                if links_nv12 {
+                    sizes.push(canvas);
+                }
+                let target = nv12_target(&sizes, canvas);
+                // A consumer that wants NV12 but not at the size the compositor will make it at
+                // needs the BGRA read-back: the CPU converter scales that one for it.
+                let bgra = vcam_bgra
+                    || all.iter().any(|x| {
+                        x.needs_bgra() || (x.takes_nv12() && Some(x.nv12_size()) != target)
+                    });
+                (target, bgra)
+            };
+            program_nv12_size = nv12_size;
+            let video_nv12 = program_nv12_size.is_some();
             let jfif = jpeg_yuv_links && !video_nv12;
             compositor.set_nv12(video_nv12 || jfif);
             compositor.set_nv12_jfif(jfif);
+            compositor.set_nv12_size(program_nv12_size);
             // With pipelined read-back the frame returned now was drawn last time, so a preview due
             // next frame counts too.
             let preview_soon =
@@ -2556,7 +2617,8 @@ fn render_loop(
             // The preview is drawn at its own size on the GPU and read back on its own (a quarter of
             // the bytes or less, no CPU downscale), so it doesn't need the full picture.
             compositor.set_preview_width(preview_soon.then_some(pcfg.width));
-            let program_bgra =
+            let links_bgra = links_bgra || (links_nv12 && program_nv12_size != Some(canvas));
+            program_bgra =
                 outputs_bgra || links_bgra || jpeg_needs_bgra || transition.is_some() || studio_on;
             compositor.set_bgra(program_bgra);
             last_program_bgra = program_bgra;
@@ -2754,6 +2816,21 @@ fn render_loop(
             }
             None => to,
         };
+        // What the NV12 output path did (see `Engine::nv12_stats`): a picture converted to the
+        // output size (scaled), at the canvas size, or a full BGRA read-back for the CPU.
+        {
+            let counters = &shared.nv12_stats;
+            if canvas.nv12.as_ref().is_some_and(|n| !n.is_empty()) {
+                if program_nv12_size == Some((canvas.width, canvas.height)) {
+                    counters.canvas_frames.fetch_add(1, Ordering::Relaxed);
+                } else if program_nv12_size.is_some() {
+                    counters.scaled_frames.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            if program_bgra && program_fresh && !canvas.data.is_empty() {
+                counters.bgra_readbacks.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         // Keep the last read-back picture for the virtual camera to re-publish when this frame was
         // composed without BGRA (see the `outputs_bgra` decision above).
         if !canvas.data.is_empty() {
@@ -2778,25 +2855,34 @@ fn render_loop(
         // Vertical canvas: same program scene, its own layout.
         // Like the program picture: the full vertical picture is read back only when an output (or a
         // transition) needs it, and its preview is drawn at preview size on the GPU.
-        let (v_outputs, v_takes_nv12, v_bgra) = {
+        let (v_outputs, v_nv12_size, v_bgra) = {
             let o = shared.outputs.lock();
-            let consumers = o
+            let consumers: Vec<&Output> = o
                 .replay_vertical
                 .iter()
-                .map(|(r, _)| (r.takes_nv12(), r.needs_bgra()))
+                .map(|(r, _)| r)
                 .chain(
                     o.extras
                         .iter()
                         .filter(|e| e.vertical)
-                        .filter_map(|e| e.output.as_ref())
-                        .map(|x| (x.takes_nv12(), x.needs_bgra())),
-                );
-            let (takes_nv12, needs_bgra) = vertical_pixels(consumers);
+                        .filter_map(|e| e.output.as_ref()),
+                )
+                .collect();
+            let canvas = vertical.as_ref().map(|(size, _)| *size).unwrap_or_default();
+            let sizes: Vec<(u32, u32)> = consumers
+                .iter()
+                .filter(|x| x.takes_nv12())
+                .map(|x| x.nv12_size())
+                .collect();
+            let target = nv12_target(&sizes, canvas);
+            let bgra = consumers
+                .iter()
+                .any(|x| x.needs_bgra() || (x.takes_nv12() && Some(x.nv12_size()) != target));
             (
                 o.replay_vertical.is_some()
                     || o.extras.iter().any(|e| e.vertical && e.output.is_some()),
-                takes_nv12,
-                needs_bgra,
+                target,
+                bgra,
             )
         };
         let v_preview_due = vertical_preview_due(preview_due, &pcfg);
@@ -2819,8 +2905,10 @@ fn render_loop(
             vr.set_pipelined(pipelined_readback && transition.is_none());
             if on_gpu {
                 // NV12 for FFmpeg outputs that take the GPU's conversion (the vertical renderer used to
-                // never be asked, so those outputs got no picture at all); BGRA only for CPU consumers.
-                vr.set_nv12(v_takes_nv12);
+                // never be asked, so those outputs got no picture at all), at their size when they
+                // agree (a scaled GPU conversion); BGRA only for CPU consumers and odd sizes.
+                vr.set_nv12(v_nv12_size.is_some());
+                vr.set_nv12_size(v_nv12_size);
                 vr.set_nv12_jfif(false);
                 vr.set_bgra(v_bgra || transition.is_some());
                 vr.set_preview_width(v_preview_soon.then_some(pcfg.vertical_width));
@@ -3089,35 +3177,37 @@ fn render_loop(
             _ => {}
         }
 
-        // Multiview: one scene at a time, so the cost stays at a few small renders a second.
+        // Multiview: one scene at a time, so the cost stays at a few small renders a second. Only
+        // the thumbnail is read back (not the whole canvas), so the program preview never sees it.
         if shared.multiview.load(Ordering::Relaxed) {
             if last_multiview.elapsed() >= Duration::from_millis(100) && !scenes.scenes.is_empty() {
                 last_multiview = Instant::now();
                 let (n, idx) = (scenes.scenes.len(), multiview_next % scenes.scenes.len());
                 multiview_next += 1;
-                let f = compose_nested(
+                // The size `preview_rgba(canvas, 360)` used to make (360x203 on a 1440p canvas).
+                let out = multiview_size(compositor.size());
+                if let Some((rgba, (w, h))) = compose_scene_auxiliary_preview(
                     &scenes.scenes[idx],
                     Some(&scenes),
                     &mut cache,
                     &mut compositor,
-                    0,
+                    out,
                     None,
-                )
-                .0;
-                let (w, h, rgba) = ferrous_render::preview_rgba(&f, 360);
-                serial += 1;
-                {
-                    let mut t = shared.multiview_thumbs.lock();
-                    t.resize(n, None);
-                    t[idx] = Some(Arc::new(PreviewFrame {
-                        width: w,
-                        height: h,
-                        rgba,
-                        serial,
-                    }));
-                }
-                if let Some(f) = shared.frame_notify.lock().clone() {
-                    f();
+                ) {
+                    serial += 1;
+                    {
+                        let mut t = shared.multiview_thumbs.lock();
+                        t.resize(n, None);
+                        t[idx] = Some(Arc::new(PreviewFrame {
+                            width: w,
+                            height: h,
+                            rgba,
+                            serial,
+                        }));
+                    }
+                    if let Some(f) = shared.frame_notify.lock().clone() {
+                        f();
+                    }
                 }
             }
         } else if !shared.multiview_thumbs.lock().is_empty() {
@@ -3125,12 +3215,8 @@ fn render_loop(
         }
 
         // A source projector or screenshot: the one item alone, placed at the top-left at its own
-        // size (shrunk to fit if it's bigger than the canvas), then cut out of the canvas.
-        let watch = *shared.source_watch.lock();
-        if watch.is_none() {
-            source_view_src = None;
-        }
-        if let Some(id) = watch {
+        // size (shrunk to fit if it's bigger than the canvas), then read back at exactly that size.
+        if let Some(id) = *shared.source_watch.lock() {
             if last_source_view.elapsed() >= Duration::from_millis(33) {
                 last_source_view = Instant::now();
                 let item = scenes
@@ -3159,53 +3245,28 @@ fn render_loop(
                         vertical: Vec::new(),
                         transition: None,
                     };
-                    let f =
-                        compose_nested(&scene, Some(&scenes), &mut cache, &mut compositor, 0, None)
-                            .0;
-                    let (w, h) = (
-                        ((sw as f32 * fit).round() as u32).min(f.width),
-                        ((sh as f32 * fit).round() as u32).min(f.height),
-                    );
-                    let unchanged =
-                        source_view_src
-                            .as_ref()
-                            .is_some_and(|(last_id, buf, fw, fh, lw, lh)| {
-                                *last_id == id
-                                    && *fw == f.width
-                                    && *fh == f.height
-                                    && *lw == w
-                                    && *lh == h
-                                    && Arc::ptr_eq(buf, &f.data)
-                            });
-                    if !unchanged && !f.data.is_empty() && w > 0 && h > 0 {
-                        source_view_src = Some((id, f.data.clone(), f.width, f.height, w, h));
-                        // BGRA → RGBA in whole rows, into a right-sized buffer (the old loop built a
-                        // 4-byte slice per pixel); a static projector skips this entirely.
-                        let mut rgba = vec![0u8; (w * h * 4) as usize];
-                        let row = (w * 4) as usize;
-                        for (y, dst) in rgba.chunks_exact_mut(row).enumerate() {
-                            let src = &f.data[y * f.width as usize * 4..][..row];
-                            for (px, out) in src
-                                .as_chunks::<4>()
-                                .0
-                                .iter()
-                                .zip(dst.as_chunks_mut::<4>().0)
-                            {
-                                out[0] = px[2];
-                                out[1] = px[1];
-                                out[2] = px[0];
-                                out[3] = 255;
+                    let (w, h) = projector_size((sw, sh), fit, compositor.size());
+                    if w > 0 && h > 0 {
+                        // Only the item's own rectangle is read back, at 1:1, as RGBA: the same
+                        // pixels the old full-canvas compose + row crop cut out.
+                        if let Some((rgba, _)) = compose_scene_auxiliary_preview(
+                            &scene,
+                            Some(&scenes),
+                            &mut cache,
+                            &mut compositor,
+                            (w, h),
+                            Some((0, 0, w, h)),
+                        ) {
+                            serial += 1;
+                            *shared.source_view.lock() = Some(Arc::new(PreviewFrame {
+                                width: w,
+                                height: h,
+                                rgba,
+                                serial,
+                            }));
+                            if let Some(f) = shared.frame_notify.lock().clone() {
+                                f();
                             }
-                        }
-                        serial += 1;
-                        *shared.source_view.lock() = Some(Arc::new(PreviewFrame {
-                            width: w,
-                            height: h,
-                            rgba,
-                            serial,
-                        }));
-                        if let Some(f) = shared.frame_notify.lock().clone() {
-                            f();
                         }
                     }
                 }
@@ -3838,14 +3899,40 @@ fn run_filters(
 /// Max depth for scenes nested in scenes (also stops cycles).
 const MAX_NESTING: usize = 4;
 
-fn compose_nested(
+/// The frames a scene's visible items produced this composition, in draw order, with the ids they
+/// belong to.
+struct SceneLayers {
+    frames: Vec<(
+        VideoFrame,
+        ferrous_core::Transform,
+        Vec<ferrous_render::filters::GpuFilter>,
+    )>,
+    ids: Vec<u64>,
+}
+
+impl SceneLayers {
+    /// One [`Layer`] per frame, borrowing the frames (call the compositor before dropping this).
+    fn layers(&self) -> Vec<Layer<'_>> {
+        self.frames
+            .iter()
+            .map(|(frame, transform, plan)| Layer {
+                frame,
+                transform: *transform,
+                filters: plan,
+            })
+            .collect()
+    }
+}
+
+/// Samples, filters and gathers one scene's visible items, ready to compose. `depth` is how deep in
+/// scenes-nested-in-scenes this is; only the top level may take GPU-resident frames.
+fn collect_scene_layers(
     scene: &ferrous_core::Scene,
     all: Option<&SceneCollection>,
     cache: &mut HashMap<u64, CachedSource>,
     compositor: &mut Renderer,
     depth: usize,
-    outer: Option<ferrous_core::Transform>,
-) -> (VideoFrame, Option<ferrous_core::Transform>) {
+) -> SceneLayers {
     // One slot per drawn item, in order; filtered frames are dropped into
     // their slots once every chain has run.
     let mut slots: Vec<(
@@ -3930,15 +4017,19 @@ fn compose_nested(
     for (slot, out) in run_filters(cache, jobs) {
         slots[slot].0 = out;
     }
-    let frames = slots;
-    let layers: Vec<Layer<'_>> = frames
-        .iter()
-        .map(|(frame, transform, plan)| Layer {
-            frame,
-            transform: *transform,
-            filters: plan,
-        })
-        .collect();
+    SceneLayers { frames: slots, ids }
+}
+
+fn compose_nested(
+    scene: &ferrous_core::Scene,
+    all: Option<&SceneCollection>,
+    cache: &mut HashMap<u64, CachedSource>,
+    compositor: &mut Renderer,
+    depth: usize,
+    outer: Option<ferrous_core::Transform>,
+) -> (VideoFrame, Option<ferrous_core::Transform>) {
+    let collected = collect_scene_layers(scene, all, cache, compositor, depth);
+    let layers = collected.layers();
     if depth > 0 {
         match outer {
             Some(outer) => {
@@ -3950,9 +4041,43 @@ fn compose_nested(
         }
     } else {
         let out = compositor.compose_timed(&layers);
-        attribute(cache, &ids, &out);
+        attribute(cache, &collected.ids, &out);
         (out.frame, None)
     }
+}
+
+/// Composes a scene for an auxiliary picture and reads back only an RGBA preview, without touching
+/// the program preview or the memo (see [`Renderer::compose_auxiliary_preview`]). `out_size` is the
+/// preview size; `crop` is a canvas rectangle sampled into it (`None` for the whole canvas).
+fn compose_scene_auxiliary_preview(
+    scene: &ferrous_core::Scene,
+    all: Option<&SceneCollection>,
+    cache: &mut HashMap<u64, CachedSource>,
+    compositor: &mut Renderer,
+    out_size: (u32, u32),
+    crop: Option<(u32, u32, u32, u32)>,
+) -> Option<(Vec<u8>, (u32, u32))> {
+    let collected = collect_scene_layers(scene, all, cache, compositor, 0);
+    let layers = collected.layers();
+    compositor.compose_auxiliary_preview(&layers, out_size, crop)
+}
+
+/// The multiview thumbnail width (the UI shows them at 360 pixels across).
+const MULTIVIEW_PREVIEW_WIDTH: u32 = 360;
+
+/// The multiview thumbnail size for `canvas`: exactly what `preview_rgba(&canvas, 360)` made
+/// (a 1440p canvas gives 360x203, not 360x202).
+fn multiview_size(canvas: (u32, u32)) -> (u32, u32) {
+    ferrous_render::preview_size(canvas.0, canvas.1, MULTIVIEW_PREVIEW_WIDTH)
+}
+
+/// The source projector's picture size on `canvas`: the source scaled by `fit`, in whole pixels,
+/// never larger than the canvas (the old path's crop out of the canvas).
+fn projector_size(size: (u32, u32), fit: f32, canvas: (u32, u32)) -> (u32, u32) {
+    (
+        ((size.0 as f32 * fit).round() as u32).min(canvas.0),
+        ((size.1 as f32 * fit).round() as u32).min(canvas.1),
+    )
 }
 
 /// Where to draw an item this frame, or `None` when it's hidden. Tracks when its visibility last
@@ -4952,29 +5077,38 @@ mod preview_and_vertical_tests {
         }
     }
 
-    /// A vertical FFmpeg output that takes the GPU's NV12 must make the vertical renderer produce it;
-    /// BGRA is only wanted when a CPU consumer looks at the picture. This is the audit's correctness
-    /// bug: NV12-only vertical outputs used to get a frame with neither pixels nor planes.
+    /// The NV12 size a compositor converts to: one shared size (scaled when it is not the canvas),
+    /// the canvas when consumers disagree (only the canvas-size ones then take it), none when
+    /// nothing wants NV12.
     #[test]
-    fn vertical_nv12_is_produced_for_nv12_only_outputs() {
-        assert_eq!(vertical_pixels([]), (false, false), "nothing wants pixels");
+    fn nv12_target_is_the_one_size_every_nv12_consumer_wants() {
+        let canvas = (2560, 1440);
+        assert_eq!(nv12_target(&[], canvas), None, "nothing wants NV12");
         assert_eq!(
-            vertical_pixels([(true, false)]),
-            (true, false),
-            "an NV12-only FFmpeg output needs planes but no BGRA"
+            nv12_target(&[(1920, 1080)], canvas),
+            Some((1920, 1080)),
+            "a 1080p output scales the GPU conversion"
         );
         assert_eq!(
-            vertical_pixels([(false, true)]),
-            (false, true),
-            "an FFmpeg output on BGRA needs pixels but no planes"
+            nv12_target(&[(1920, 1080), (1920, 1080)], canvas),
+            Some((1920, 1080)),
+            "two consumers agreeing still get the scaled size"
         );
         assert_eq!(
-            vertical_pixels([(true, false), (false, true)]),
-            (true, true),
-            "both consumers: the frame carries both"
+            nv12_target(&[canvas], canvas),
+            Some(canvas),
+            "same size: the direct conversion, as before"
         );
-        // A zero-copy GPU encoder takes neither the CPU picture nor the NV12 planes.
-        assert_eq!(vertical_pixels([(false, false)]), (false, false));
+        assert_eq!(
+            nv12_target(&[(1920, 1080), canvas], canvas),
+            Some(canvas),
+            "disagreeing: the canvas, and the 1080p output falls back to BGRA"
+        );
+        assert_eq!(
+            nv12_target(&[(1920, 1080), (1280, 720)], canvas),
+            None,
+            "disagreeing without a canvas consumer: nobody takes NV12"
+        );
     }
 
     /// The vertical canvas composes on a due preview (its cap honoured) or when an output/transition
@@ -5378,5 +5512,35 @@ mod vcam_tests {
         }
         assert!(requests >= 15, "asked {requests} times for 40 frames");
         assert!(sends >= 15, "fed the camera {sends} times for 40 frames");
+    }
+}
+
+#[cfg(test)]
+mod auxiliary_preview_tests {
+    use super::*;
+
+    /// Multiview thumbnails keep the exact size `preview_rgba(canvas, 360)` made: 360x203 on a
+    /// 1440p canvas (1440 * 360/2560 = 202.5, rounded up), never 360x202.
+    #[test]
+    fn multiview_thumbs_keep_preview_rgba_s_size() {
+        assert_eq!(multiview_size((2560, 1440)), (360, 203));
+        assert_eq!(multiview_size((1920, 1080)), (360, 203));
+        assert_eq!(multiview_size((854, 480)), (360, 202));
+        // A canvas narrower than the thumbnail width is not upscaled.
+        assert_eq!(multiview_size((320, 180)), (320, 180));
+    }
+
+    /// The projector reads back its item's whole rectangle at the top-left, at the size the old
+    /// full-canvas crop used (source size * fit, rounded, clamped to the canvas).
+    #[test]
+    fn the_projector_rect_is_the_item_s_at_the_top_left() {
+        let canvas = (1920, 1080);
+        assert_eq!(projector_size((1920, 1080), 1.0, canvas), (1920, 1080));
+        assert_eq!(projector_size((3840, 2160), 0.5, canvas), (1920, 1080));
+        assert_eq!(projector_size((1000, 1000), 1.0, canvas), (1000, 1000));
+        assert_eq!(projector_size((640, 360), 1.0, canvas), (640, 360));
+        // 333 * 0.75 = 249.75 -> 250; 177 * 0.75 = 132.75 -> 133 (the old crop's rounding).
+        assert_eq!(projector_size((333, 177), 0.75, canvas), (250, 133));
+        assert_eq!(projector_size((4000, 3000), 1.0, canvas), (1920, 1080));
     }
 }
