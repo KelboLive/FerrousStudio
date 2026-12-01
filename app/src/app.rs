@@ -149,6 +149,8 @@ enum StartKind {
 pub struct FerrousApp {
     pub(crate) engine: Engine,
     pub(crate) settings: Settings,
+    /// `settings` as last written to the active profile, so the autosave can skip unchanged writes.
+    saved_settings: Option<String>,
     pub(crate) scenes: SceneCollection,
     saved_scenes: SceneCollection,
     history: crate::history::History,
@@ -340,6 +342,7 @@ impl FerrousApp {
             history: crate::history::History::new(&scenes),
             scenes,
             settings,
+            saved_settings: None,
             last_scene_save: Instant::now(),
             ui_rate: None,
             last_ui_frame: None,
@@ -6674,10 +6677,28 @@ impl FerrousApp {
             }
         }
     }
+
+    /// Writes the profile when its settings changed since the last successful save.
+    fn save_settings(&mut self) {
+        let Ok(json) = serde_json::to_string(&self.settings) else {
+            return;
+        };
+        if self.saved_settings.as_deref() == Some(json.as_str()) {
+            return;
+        }
+        if self
+            .library
+            .save_profile(&self.active.profile, &self.settings)
+            .is_ok()
+        {
+            self.saved_settings = Some(json);
+        }
+    }
 }
 
 impl eframe::App for FerrousApp {
     fn on_exit(&mut self) {
+        self.save_settings();
         if let Some(t) = &mut self.tiktok {
             t.shutdown();
         }
@@ -6686,9 +6707,7 @@ impl eframe::App for FerrousApp {
     /// egui's own layout state (panel sizes, floating windows) is saved by
     /// eframe; we also save settings so dock visibility survives a crash.
     fn save(&mut self, _storage: &mut dyn eframe::Storage) {
-        let _ = self
-            .library
-            .save_profile(&self.active.profile, &self.settings);
+        self.save_settings();
     }
 
     fn auto_save_interval(&self) -> std::time::Duration {
@@ -6847,11 +6866,10 @@ impl eframe::App for FerrousApp {
                 self.settings.video.base_width,
                 self.settings.video.base_height,
             ));
-        let ffmpeg = ferrous_encode::ffmpeg::locate(&self.settings.ffmpeg_path);
-        let setup_out = self
-            .setup
-            .as_mut()
-            .map(|s| s.show(&ctx, &probe_state, display, ffmpeg));
+        let setup_out = self.setup.as_mut().map(|s| {
+            let ffmpeg = ferrous_encode::ffmpeg::locate(&self.settings.ffmpeg_path);
+            s.show(&ctx, &probe_state, display, ffmpeg)
+        });
         match setup_out {
             Some(crate::setup::Outcome::Close { completed }) => {
                 self.setup = None;
@@ -7236,8 +7254,12 @@ impl egui_stack::TabViewer for DockViewer<'_> {
 
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {
         // The weather lands on whatever panel this is, the video preview included.
-        fx::note_panel(ui.max_rect().expand(8.0));
-        crate::gore::note_panel(ui.max_rect());
+        if crate::theme::weather().is_some() {
+            fx::note_panel(ui.max_rect().expand(8.0));
+        }
+        if crate::theme::gory().is_some() {
+            crate::gore::note_panel(ui.max_rect());
+        }
         if self.solo.contains(tab) {
             self.corner_title(ui, tab);
         }

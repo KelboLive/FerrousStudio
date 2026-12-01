@@ -582,6 +582,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn media_is_capped_to_the_canvas_rate() {
+        let capped = input_args(&Input::Media {
+            input: "clip.mp4",
+            looping: false,
+            hw_decode: false,
+            fps: 60,
+        });
+        assert!(
+            capped.windows(2).any(|w| w == ["-r", "60"]),
+            "a 120 fps file must not be decoded and piped at 120 fps: {capped:?}"
+        );
+        let native = input_args(&Input::Media {
+            input: "clip.mp4",
+            looping: false,
+            hw_decode: false,
+            fps: 0,
+        });
+        assert!(!native.iter().any(|x| x == "-r"));
+    }
+
     use super::*;
 
     #[test]

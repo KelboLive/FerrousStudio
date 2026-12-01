@@ -1242,10 +1242,6 @@ impl SceneCollection {
         crate::paths::write_atomic(path, serde_json::to_string_pretty(self)?, Some("json.bak"))?;
         Ok(())
     }
-
-    pub fn default_path() -> PathBuf {
-        crate::paths::config_dir().join("scenes.json")
-    }
 }
 
 #[cfg(test)]

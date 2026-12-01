@@ -238,17 +238,32 @@ fn min_interval(canvas_fps: u32, max_fps: u32) -> MinimumUpdateIntervalSettings 
     if !GraphicsCaptureApi::is_minimum_update_interval_supported().unwrap_or(false) {
         return MinimumUpdateIntervalSettings::Default;
     }
-    if max_fps > 0 && (canvas_fps == 0 || max_fps < canvas_fps) {
-        return MinimumUpdateIntervalSettings::Custom(std::time::Duration::from_secs_f64(
-            0.9 / f64::from(max_fps),
-        ));
-    }
-    if canvas_fps == 0 {
+    let fps = capped_fps(canvas_fps, max_fps);
+    if fps == 0 {
         return MinimumUpdateIntervalSettings::Default;
     }
-    MinimumUpdateIntervalSettings::Custom(std::time::Duration::from_secs_f64(
-        1.0 / f64::from(canvas_fps),
-    ))
+    MinimumUpdateIntervalSettings::Custom(frame_gap(canvas_fps, max_fps))
+}
+
+/// The rate a capture may run at: the canvas rate, or the source's own cap when that is lower.
+fn capped_fps(canvas_fps: u32, max_fps: u32) -> u32 {
+    match (canvas_fps, max_fps) {
+        (0, 0) => 0,
+        (0, m) => m,
+        (c, 0) => c,
+        (c, m) => c.min(m),
+    }
+}
+
+/// The shortest gap between processed frames, enforced even where Windows ignores the requested
+/// minimum update interval.
+fn frame_gap(canvas_fps: u32, max_fps: u32) -> std::time::Duration {
+    let fps = capped_fps(canvas_fps, max_fps);
+    if fps == 0 {
+        std::time::Duration::ZERO
+    } else {
+        std::time::Duration::from_secs_f64(1.0 / f64::from(fps))
+    }
 }
 
 fn cursor(on: bool) -> CursorCaptureSettings {
@@ -281,19 +296,7 @@ impl WgcSource {
             cpu_wanted: Arc::new(AtomicU64::new(0)),
             epoch: std::time::Instant::now(),
             hdr_white: crate::hdr::hdr_display(),
-            frame_gap: {
-                let fps = match (canvas_fps, max_fps) {
-                    (0, 0) => 0,
-                    (0, m) => m,
-                    (c, 0) => c,
-                    (c, m) => c.min(m),
-                };
-                if fps == 0 {
-                    std::time::Duration::ZERO
-                } else {
-                    std::time::Duration::from_secs_f64(1.0 / f64::from(fps))
-                }
-            },
+            frame_gap: frame_gap(canvas_fps, max_fps),
         };
         let color = if shared.hdr_white.is_some() {
             ColorFormat::Rgba16F
@@ -748,4 +751,18 @@ pub fn list_windows() -> Vec<WindowInfo> {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_rate_is_capped_at_the_canvas_rate() {
+        let secs = |fps: u32| std::time::Duration::from_secs_f64(1.0 / f64::from(fps));
+        assert_eq!(frame_gap(60, 0), secs(60));
+        assert_eq!(frame_gap(60, 30), secs(30));
+        assert_eq!(frame_gap(0, 144), secs(144));
+        assert_eq!(frame_gap(0, 0), std::time::Duration::ZERO);
+    }
 }
