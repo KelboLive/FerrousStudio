@@ -1019,6 +1019,10 @@ pub struct GpuCompositor {
     /// `set_preview_width`); the UI preview then needs no full-size BGRA and no CPU downscale.
     preview_width: Option<u32>,
     preview_pass: Option<PreviewPass>,
+    /// A separate preview pass for auxiliary pictures (multiview thumbs, a source projector, a
+    /// studio preview, a Link's scene): its own texture and read-back, so it never changes the
+    /// program preview's texture, size or generation.
+    aux_preview: Option<AuxPreviewPass>,
     /// The preview copy of the frame most recently collected.
     last_preview: Option<(u32, u32, Vec<u8>)>,
     /// On the window's own device: the preview is drawn into a texture the window shows directly,
@@ -1266,6 +1270,7 @@ impl GpuCompositor {
             nv12_jfif: false,
             preview_width: None,
             preview_pass: None,
+            aux_preview: None,
             last_preview: None,
             on_window,
             preview_generation: 0,
@@ -1836,6 +1841,79 @@ impl GpuCompositor {
         let groups = self.prepare(layers, false);
         self.record(&groups, slot, nv12);
         self.collect(slot, buf)
+    }
+
+    /// Composes `layers` for an auxiliary picture and reads back only a preview-sized RGBA copy of
+    /// it (multiview thumbs, a source projector). Like [`GpuCompositor::compose_auxiliary`], it
+    /// leaves the program frame in flight alone (its read-back slot is never touched, nor drained)
+    /// and it leaves the program preview pass, texture and generation alone.
+    ///
+    /// The canvas is drawn into the compositor's target, then the auxiliary preview pass draws
+    /// `out_size` from it. `crop`, when given, is `(x, y, width, height)` in canvas pixels and is
+    /// sampled into the whole output: the caller asks for the aspect it wants, and no letterbox is
+    /// added here. Without a crop the whole canvas is scaled. The returned bytes are RGBA8 and
+    /// exactly `out_size`; the frame carries the canvas size but no CPU pixels (only the preview is
+    /// read back).
+    pub fn compose_auxiliary_preview(
+        &mut self,
+        layers: &[Layer<'_>],
+        out_size: (u32, u32),
+        crop: Option<(u32, u32, u32, u32)>,
+    ) -> (VideoFrame, Vec<u8>, (u32, u32)) {
+        let (ow, oh) = (out_size.0.max(1), out_size.1.max(1));
+        // Same auxiliary rule as `compose_auxiliary`: neither `collect` nor `drain` runs on the
+        // program's slot, and `pending` is left as it was.
+        let groups = self.prepare(layers, false);
+        let view = self.target_view.clone();
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("auxiliary composite"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            let mut current = usize::MAX;
+            for (i, (bg, blend)) in groups.iter().enumerate() {
+                if *blend != current {
+                    pass.set_pipeline(&self.pipelines[*blend]);
+                    current = *blend;
+                }
+                pass.set_bind_group(0, bg, &[(i as u64 * self.ubo_stride) as u32]);
+                pass.draw(0..4, 0..1);
+            }
+        }
+        if self
+            .aux_preview
+            .as_ref()
+            .is_none_or(|p| (p.w, p.h) != (ow, oh))
+        {
+            self.aux_preview = Some(AuxPreviewPass::new(&self.device, &self.target, ow, oh));
+        }
+        let params = preview_crop_uv(self.width, self.height, crop);
+        let pass = self.aux_preview.as_ref().expect("made above");
+        self.queue
+            .write_buffer(&pass.params, 0, bytemuck::bytes_of(&params));
+        pass.encode(&mut enc);
+        let sub = self.queue.submit([enc.finish()]);
+        let rgba = pass.read(&self.device, sub);
+        let frame = VideoFrame {
+            width: self.width,
+            height: self.height,
+            data: Arc::new(Vec::new()),
+            nv12: None,
+            nv12_jfif: false,
+            gpu: None,
+            src_nv12: None,
+        };
+        (frame, rgba, (ow, oh))
     }
 
     /// Pipelined: submits this frame and returns the one submitted last
@@ -2798,6 +2876,300 @@ impl PreviewPass {
     }
 }
 
+/// A `(x, y, width, height)` crop in canvas pixels as normalized (u0, v0, u1, v1) for the
+/// auxiliary preview shader. An empty or invalid crop falls back to the whole canvas.
+fn preview_crop_uv(w: u32, h: u32, crop: Option<(u32, u32, u32, u32)>) -> [f32; 4] {
+    let (w, h) = (w.max(1), h.max(1));
+    let (x, y, cw, ch) = crop.unwrap_or((0, 0, w, h));
+    let x0 = x.min(w);
+    let y0 = y.min(h);
+    let x1 = x0.saturating_add(cw).min(w);
+    let y1 = y0.saturating_add(ch).min(h);
+    if x1 <= x0 || y1 <= y0 {
+        return [0.0, 0.0, 1.0, 1.0];
+    }
+    [
+        x0 as f32 / w as f32,
+        y0 as f32 / h as f32,
+        x1 as f32 / w as f32,
+        y1 as f32 / h as f32,
+    ]
+}
+
+/// Draws a cropped, downscaled RGBA copy of the canvas into its own texture and read-back buffer.
+/// It is separate from [`PreviewPass`] so an auxiliary picture never changes the program preview's
+/// texture, size or generation; the params buffer holds the normalized source crop.
+struct AuxPreviewPass {
+    w: u32,
+    h: u32,
+    tex: wgpu::Texture,
+    view: wgpu::TextureView,
+    pipe: wgpu::RenderPipeline,
+    bind: wgpu::BindGroup,
+    /// (u0, v0, u1, v1) of the source to sample, rewritten before each composition.
+    params: wgpu::Buffer,
+    /// Padded RGBA read-back for this output size, reused between compositions.
+    buf: wgpu::Buffer,
+    row: u32,
+}
+
+const AUX_PREVIEW_SHADER: &str = r#"
+struct Params { crop: vec4<f32> };
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var src: texture_2d<f32>;
+@group(0) @binding(2) var samp: sampler;
+struct V { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> V {
+    let x = f32(i & 1u);
+    let y = f32((i >> 1u) & 1u);
+    var o: V;
+    o.pos = vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+    o.uv = vec2<f32>(x, y);
+    return o;
+}
+@fragment
+fn fs(v: V) -> @location(0) vec4<f32> {
+    let src_size = vec2<f32>(textureDimensions(src));
+    // The requested crop mapped onto the whole output (the caller chose the aspect it wants).
+    let uv = vec2<f32>(
+        mix(p.crop.x, p.crop.z, v.uv.x),
+        mix(p.crop.y, p.crop.w, v.uv.y),
+    );
+    // Output pixel size in source texels, from the screen-space derivative of uv.
+    let step = vec2<f32>(dpdx(uv.x), dpdy(uv.y)) * src_size;
+    let n = vec2<i32>(clamp(ceil(abs(step)), vec2<f32>(1.0), vec2<f32>(4.0)));
+    var acc = vec4<f32>(0.0);
+    for (var j = 0; j < n.y; j++) {
+        for (var i = 0; i < n.x; i++) {
+            let off = (vec2<f32>(f32(i), f32(j)) + 0.5) / vec2<f32>(n) - 0.5;
+            acc += textureSampleLevel(src, samp, uv + off * abs(step) / src_size, 0.0);
+        }
+    }
+    let c = acc / f32(n.x * n.y);
+    return vec4<f32>(c.rgb, 1.0);
+}
+"#;
+
+impl AuxPreviewPass {
+    fn new(device: &wgpu::Device, target: &wgpu::Texture, w: u32, h: u32) -> Self {
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("auxiliary preview"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("auxiliary preview"),
+            source: wgpu::ShaderSource::Wgsl(AUX_PREVIEW_SHADER.into()),
+        });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("auxiliary preview"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(16),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("auxiliary preview"),
+            bind_group_layouts: &[Some(&layout)],
+            ..Default::default()
+        });
+        let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("auxiliary preview"),
+            layout: Some(&pl),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("auxiliary preview params"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("auxiliary preview"),
+            layout: &layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(
+                        &target.create_view(&Default::default()),
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
+        let row = (w * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+            * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let buf = map_buffer(device, "auxiliary preview", u64::from(row) * u64::from(h));
+        let view = tex.create_view(&Default::default());
+        Self {
+            w,
+            h,
+            tex,
+            view,
+            pipe,
+            bind,
+            params,
+            buf,
+            row,
+        }
+    }
+
+    fn encode(&self, enc: &mut wgpu::CommandEncoder) {
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("auxiliary preview"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        // The quad covers the whole target, so there is nothing to clear first.
+                        load: OVERWRITE,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.pipe);
+            pass.set_bind_group(0, &self.bind, &[]);
+            pass.draw(0..4, 0..1);
+        }
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &self.buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(self.row),
+                    rows_per_image: Some(self.h),
+                },
+            },
+            wgpu::Extent3d {
+                width: self.w,
+                height: self.h,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+
+    /// Waits for `sub` and returns the preview rows without the copy alignment padding, in RGBA.
+    fn read(&self, device: &wgpu::Device, sub: wgpu::SubmissionIndex) -> Vec<u8> {
+        let done = Arc::new(AtomicUsize::new(0));
+        let flag = done.clone();
+        self.buf.slice(..).map_async(wgpu::MapMode::Read, move |_| {
+            flag.fetch_add(1, Ordering::SeqCst);
+        });
+        let deadline = std::time::Instant::now() + GPU_WAIT_LIMIT;
+        let _ = device.poll(wgpu::PollType::Wait {
+            submission_index: Some(sub),
+            timeout: Some(GPU_WAIT_LIMIT),
+        });
+        while done.load(Ordering::SeqCst) == 0 {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero()
+                || device
+                    .poll(wgpu::PollType::Wait {
+                        submission_index: None,
+                        timeout: Some(left),
+                    })
+                    .is_err()
+            {
+                break;
+            }
+        }
+        let line = self.w as usize * 4;
+        let mut rgba = vec![0u8; line * self.h as usize];
+        if done.load(Ordering::SeqCst) > 0 {
+            if let Ok(m) = self.buf.slice(..).get_mapped_range() {
+                for y in 0..self.h as usize {
+                    let at = y * self.row as usize;
+                    if at + line <= m.len() {
+                        rgba[y * line..][..line].copy_from_slice(&m[at..at + line]);
+                    }
+                }
+            }
+        }
+        self.buf.unmap();
+        rgba
+    }
+}
+
 /// The window's device, lent to the compositor (see [`share_window_device`]).
 #[allow(clippy::type_complexity)]
 static WINDOW_DEVICE: std::sync::Mutex<Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)>> =
@@ -3090,6 +3462,184 @@ mod tests {
             transform: Transform::default(),
             filters: &[],
         }
+    }
+
+    /// A smooth, deterministic full-canvas picture: downsample differences are differences of
+    /// sampling position, not of content that falls between samples.
+    fn smooth(w: u32, h: u32) -> VideoFrame {
+        let mut data = vec![0u8; (w as usize * h as usize * 4) as usize];
+        for (y, row) in data.chunks_exact_mut(w as usize * 4).enumerate() {
+            for (x, px) in row.chunks_exact_mut(4).enumerate() {
+                px[0] = (x * 255 / w.max(1) as usize) as u8;
+                px[1] = (y * 255 / h.max(1) as usize) as u8;
+                px[2] = ((x + y) * 255 / (w + h) as usize) as u8;
+                px[3] = 255;
+            }
+        }
+        VideoFrame::new(w, h, data)
+    }
+
+    fn median_ms(samples: &mut [f64]) -> f64 {
+        samples.sort_by(f64::total_cmp);
+        let n = samples.len();
+        if n % 2 == 0 {
+            (samples[n / 2 - 1] + samples[n / 2]) / 2.0
+        } else {
+            samples[n / 2]
+        }
+    }
+
+    /// The auxiliary preview at 360 wide must be the same picture as the CPU's `preview_rgba` of
+    /// the composed 1440p frame, within the usual preview sampling tolerance.
+    #[test]
+    fn auxiliary_preview_matches_the_cpu_preview() {
+        let (w, h) = (2560, 1440);
+        let Some(mut g) = gpu(w, h) else { return };
+        let frame = smooth(w, h);
+        let layers = [layer(&frame)];
+        let composed = g.compose_into(&layers, Vec::new(), false);
+        let (pw, ph, want) = crate::preview_rgba(&composed, 360);
+        let (_frame, got, (gw, gh)) = g.compose_auxiliary_preview(&layers, (pw, ph), None);
+        assert_eq!((gw, gh), (pw, ph), "wrong output dimensions");
+        assert_eq!(got.len(), want.len(), "wrong RGBA length");
+        let worst = got
+            .iter()
+            .zip(&want)
+            .map(|(a, b)| (*a as i32 - *b as i32).abs())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            worst <= 4,
+            "auxiliary preview differs from preview_rgba by {worst}"
+        );
+    }
+
+    /// Cropping must sample the requested region, not the whole canvas: an 800x600 region of a
+    /// 1920x1080 scene, previewed at its own size, is exactly that region (1:1, so no averaging).
+    #[test]
+    fn auxiliary_preview_crops_the_requested_region() {
+        let (w, h) = (1920, 1080);
+        let Some(mut g) = gpu(w, h) else { return };
+        let frame = smooth(w, h);
+        let layers = [layer(&frame)];
+        let composed = g.compose_into(&layers, Vec::new(), false);
+        let (cx, cy, cw, ch) = (400, 300, 800, 600);
+        let (_frame, got, (gw, gh)) =
+            g.compose_auxiliary_preview(&layers, (cw, ch), Some((cx, cy, cw, ch)));
+        assert_eq!((gw, gh), (cw, ch), "wrong cropped output size");
+
+        let mut worst = 0i32;
+        for y in 0..ch as usize {
+            for x in 0..cw as usize {
+                let src = (((cy as usize + y) * w as usize) + cx as usize + x) * 4;
+                let dst = (y * cw as usize + x) * 4;
+                // The composed frame is BGRA; the preview is RGBA.
+                let want = [
+                    composed.data[src + 2],
+                    composed.data[src + 1],
+                    composed.data[src],
+                    255,
+                ];
+                for c in 0..4 {
+                    worst = worst.max((got[dst + c] as i32 - want[c] as i32).abs());
+                }
+            }
+        }
+        assert!(worst <= 1, "cropped region differs by {worst}");
+
+        // And it really is the region: its top-left is the scene's pixel at (cx, cy)...
+        let src = ((cy * w + cx) * 4) as usize;
+        assert_eq!(
+            &got[..4],
+            &[
+                composed.data[src + 2],
+                composed.data[src + 1],
+                composed.data[src],
+                255
+            ],
+            "crop started at the wrong place"
+        );
+        // ...which is not the scene's top-left (the whole canvas would have given that).
+        assert_ne!(
+            &got[..4],
+            &[composed.data[2], composed.data[1], composed.data[0], 255]
+        );
+    }
+
+    /// An auxiliary preview must leave both the program frame in flight and the program preview
+    /// untouched: the next program composition returns the same picture and the same preview.
+    #[test]
+    fn auxiliary_preview_leaves_the_program_preview_alone() {
+        let (w, h) = (960, 540);
+        let Some(mut g) = gpu(w, h) else { return };
+        let program = smooth(w, h);
+        let other = VideoFrame::solid(w, h, [7, 8, 9, 255]);
+        let lp = [layer(&program)];
+        let lo = [layer(&other)];
+        g.set_preview_width(Some(240));
+
+        // Program A primes the pipeline; its preview comes back with its frame.
+        let (first, current) = g.compose_pipelined(&lp, Vec::new(), false);
+        assert!(current, "the first program call is its own frame");
+        let preview0 = g.take_preview().expect("a program preview");
+        assert_eq!((preview0.0, preview0.1), (240, 135));
+
+        // An auxiliary scene (a multiview thumb) previewed in between.
+        let (_aux, rgba, dims) = g.compose_auxiliary_preview(&lo, (240, 135), None);
+        assert_eq!(dims, (240, 135));
+        assert_eq!(&rgba[..4], &[9, 8, 7, 255], "auxiliary picture wrong");
+
+        // The program's in-flight frame is still the one submitted before the auxiliary compose.
+        let (second, current) = g.compose_pipelined(&lp, Vec::new(), false);
+        assert!(
+            !current,
+            "the program pipeline was re-primed by the auxiliary preview"
+        );
+        assert_eq!(first.data, second.data, "the program picture changed");
+        let preview1 = g.take_preview().expect("a program preview");
+        assert_eq!(
+            preview0, preview1,
+            "the auxiliary preview changed the program preview"
+        );
+        g.set_preview_width(None);
+    }
+
+    /// 1440p: composing for an auxiliary preview (only the preview is read back) against composing
+    /// the full frame and downscaling it on the CPU with `preview_rgba`.
+    #[test]
+    #[ignore]
+    fn bench_auxiliary_preview_1440p() {
+        let (w, h) = (2560, 1440);
+        let Some(mut g) = gpu(w, h) else { return };
+        let frame = smooth(w, h);
+        let layers = [layer(&frame)];
+        let (pw, ph) = (360, 203);
+        g.set_want_bgra(true);
+        for _ in 0..20 {
+            let _ = g.compose_auxiliary_preview(&layers, (pw, ph), None);
+            let _ = g.compose_into(&layers, Vec::new(), false);
+        }
+        let mut aux = Vec::with_capacity(50);
+        for _ in 0..50 {
+            let t = std::time::Instant::now();
+            let _ = g.compose_auxiliary_preview(&layers, (pw, ph), None);
+            aux.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        let mut cpu = Vec::with_capacity(50);
+        for _ in 0..50 {
+            let t = std::time::Instant::now();
+            let f = g.compose_into(&layers, Vec::new(), false);
+            let _ = crate::preview_rgba(&f, pw);
+            cpu.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        println!(
+            "perf\t1440p compose + auxiliary preview {pw} wide\tmedian_ms={:.3}",
+            median_ms(&mut aux)
+        );
+        println!(
+            "perf\t1440p compose + preview_rgba({pw})\tmedian_ms={:.3}",
+            median_ms(&mut cpu)
+        );
     }
 
     /// Tag-based retention: an output encoder (no tag) is never removed by a Link change; a Link's
