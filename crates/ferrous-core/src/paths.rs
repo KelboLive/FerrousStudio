@@ -4,7 +4,13 @@ use std::path::{Path, PathBuf};
 pub const APP_DIR: &str = "Ferrous Studio";
 
 /// `%APPDATA%\Ferrous Studio` on Windows (falls back to the working directory).
+/// `FERROUS_CONFIG_DIR` overrides it (a portable copy, or a test instance beside the real one).
 pub fn config_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("FERROUS_CONFIG_DIR") {
+        let dir = PathBuf::from(dir);
+        let _ = std::fs::create_dir_all(&dir);
+        return dir;
+    }
     let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
     let dir = base.join(APP_DIR);
     if !dir.exists() {

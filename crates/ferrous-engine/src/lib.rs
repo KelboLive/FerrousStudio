@@ -2239,7 +2239,7 @@ fn render_loop(
         let main_reasons = {
             let o = shared.outputs.lock();
             [
-                pcfg.enabled && pcfg.main,
+                main_due,
                 o.record.is_some() || o.stream.is_some(),
                 o.replay.is_some(),
                 o.vcam.is_some(),
