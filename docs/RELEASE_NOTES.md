@@ -1,116 +1,110 @@
-# Ferrous Studio 1.1.2
+# Ferrous Studio 1.1.4
 
-Ferrous Studio 1.1.2 is the latency and robustness follow-up to 1.1.1. It shortens the path from a
-source to the screen and the speakers, keeps a live Ferrous Link session alive when the network or
-the GPU ring stutters, and moves slow work — plugin editors, scene saves, imports and diagnostics —
-off the window. There are no new features and no protocol changes.
+Ferrous Studio 1.1.4 is the performance and resource release after 1.1.2. It takes work off the
+render thread and off the CPU: the preview can stay on the window's GPU device, auxiliary previews
+compose at their target size, software encoders read NV12 instead of BGRA, and Ferrous Link sends
+JPEGs at the receiver's geometry. There are no new editing features and no protocol changes.
 
-Download **FerrousStudio-1.1.2-Setup.exe** and run it (Windows 10 1809 or later, 64-bit).
+Download **FerrousStudio-1.1.4-Setup.exe** and run it (Windows 10 1809 or later, 64-bit).
 Everything it needs is included: FFmpeg, the virtual camera, the OBS plugin host and the example
 plugin. Prefer no installer? Use the portable zip and run `Ferrous Studio.exe`.
 
-## Performance and latency
+## Renderer and GPU
 
-- **Plugin editors no longer pause the sound.** The VST3 panel draws from a snapshot taken under a
-  short lock instead of holding the audio chain while it paints, so keeping an editor open no longer
-  adds audio dropouts. Editor creation is bounded, so a plugin that never answers cannot hang the
-  window, and the per-block bookkeeping is reused rather than allocated every 10 ms.
-- **Audio stays in step with the clock.** Each channel is drift-corrected toward a 25 ms queue, and
-  a gentle correction is applied only when the depth leaves a 5 ms deadband, so a sound card that
-  runs slightly fast or slow no longer accumulates delay or starves. Subscriber queues hold about
-  80 ms, and every drop is counted instead of hidden.
-- **Audio output is cheaper and timed to the picture.** Every track is resampled asynchronously, a
-  10 ms chunk is handed to FFmpeg in one write, and a track ends instead of pinning a thread if the
-  loopback stops consuming. In Ferrous Link, received audio is scheduled on the same clock as the
-  video rather than played on arrival, so it no longer leads the picture by the jitter delay; delay
-  changes ramp slowly, the queue is bounded, and the sink runs on its own thread.
-- **The Soundboard stops feeding silence.** The board still ticks and services commands, but pushes
-  a chunk only while a voice is playing or ducking is engaged, releasing its mixer channel when
-  idle.
-- **Ferrous Link budgets its queues.** Audio and the hardware stream get separate per-client
-  budgets with drop-oldest and a one-second stall timeout, while the overall memory cap stays as a
-  backstop. Jitter delay recovers about four times faster and snaps back after five clean seconds,
-  and a session that has gone quiet ends and reconnects instead of lingering.
-- **Link stalls no longer fall off the fast path.** A full GPU ring skips one frame instead of
-  disabling zero-copy for the rest of the session, decoder pools are smaller, frames are copied
-  once rather than three times, the JPEG reorderer skips a missing sequence after one frame period,
-  and worker and client counts are capped.
-- **A nested scene only costs what it shows.** A single picture-in-picture nested scene composes at
-  its visible size instead of the full canvas, and a nested scene that fills its parent is passed
-  through untouched; multi-item and rotated nested scenes keep the exact full-canvas path. A
-  measured 3.7-5.1x faster on the single-item case at PSNR 53 dB or better.
-- **The preview stops draining the pipeline.** Vertical and Studio Mode previews compose only when
-  due and actually shown, and a memoised frame is no longer re-published. Projector, multiview,
-  Studio Mode, Link-scene and source views compose into an auxiliary slot, so opening one does not
-  discard the program's in-flight frame; the source projector caches its frame and converts it in
-  chunks. Transitions reuse their scratch frames and luma maps, and the stinger source is created
-  and reaped off the render thread.
-- **Live output has smaller queues, files keep theirs.** A live stream uses a shallow input queue
-  and a bounded mux queue, while recordings and the replay buffer keep the deep queues they need.
-  A stalled encoder's owed frames are capped, so video jumps to the live edge instead of replaying
-  a long burst of stale pictures, and a replay save is given a deadline rather than waiting
-  forever.
-- **Hardware encoding repeats without copying.** A repeated picture re-encodes the last registered
-  frame instead of copying it into a new slot, free slots are scanned, and pending pictures are
-  flushed at the end. Headless hardware tests found and fixed a B-frame bookkeeping bug that could
-  release a texture still in use; repeats now decode pixel-identical and real frames advance.
-- **Link keeps its encoder only while someone is watching.** A hardware Link starts listening
-  without an encoder and asks for one when the first viewer connects; disabling or removing the
-  Link releases its encoder and NVENC session instead of holding them for the session.
-- **Slow work leaves the window.** Setup and preset benchmarks cancel on close and refuse a second
-  run; OBS import, the diagnostics ZIP and screenshots run on workers with progress and cancel;
-  scene collections are compared at a throttled rate and written by one coalescing worker (explicit
-  saves still wait for disk); and the GoXLR probe runs in the background.
-- **Docks draw less.** Stats, Performance, Mixer and Properties cache their snapshots at the sample
-  rate, pad hotkeys and the source-projector title are cached until they change, and the Petals
-  background is baked into one repeating texture instead of drawing thousands of circles a frame.
-  Failed OBS plugin property reads are retried after five seconds instead of spawning a thread
-  every frame, and Link discovery starts when Add Source or a sender picker opens rather than on
-  every launch.
-- **The runtime is quieter.** The process asks Windows for a 1 ms timer, the encoder probe is cached
-  by FFmpeg build and GPU and refreshed only by Re-scan, background FFmpeg helpers run below normal
-  priority, and the active log rotates at 10 MB instead of growing without bound.
+- **The preview can stay on the compositor's device.** Profiles that do not set the option now
+  default to the window-device preview when the window and compositor share one D3D12 device, with
+  an automatic fallback to the preview-sized read-back when they do not. That removes about
+  0.30 ms per preview frame (a 3.7 MB read-back plus the upload back to egui) at every canvas size.
+  Existing profiles keep their saved setting.
+- **Auxiliary previews draw at their own size.** Projector and multiview previews no longer
+  recompose the full canvas and downscale on the CPU: the projector path measured 2.345 -> 0.551 ms
+  per update (4.26x) and multiview 0.305 ms, with the projector bit-identical to the full-canvas
+  crop (max delta 0). Multiview and projectors publish one preview late instead of polling the
+  auxiliary read-back on the render thread.
+- **Filtered-offscreen layers stop defeating the memo.** Chroma Key, Colour, LUT and Matte layers
+  that are fully offscreen are culled before the memo and compose; only Scroll may paint outside
+  its box. The visible picture is bit-identical (max delta 0), and the whole tick is skipped while
+  nothing visible changes.
+- **Lanczos weights are hoisted and bind groups cached.** The separable Lanczos shader now computes
+  24 `sin` per pixel instead of 84, with an identical output hash. Layer bind groups are kept for
+  two frames, the NV12 source bind group is created once, and the auxiliary read is one memcpy.
+- **NV12 output is timed and counted.** The output conversion now has real timestamps
+  (`yuv_ms` is 0.012 ms at 1080p) instead of `NaN`, and read-back bytes, read-backs per 100 frames,
+  NV12 conversions and GPU copies are exposed to the stats dock and the performance log.
+- **Scaled NV12 happens on the GPU.** A 1440p canvas feeding a 1080p output measured
+  4.278 -> 0.730 ms (5.86x), and 1440p -> 720p 4.334 -> 0.555 ms (7.80x), against a full BGRA
+  read-back plus CPU conversion. End to end a 1440p -> 1080p recording drops from 4.975 to 0.574 ms
+  of CPU (8.67x) and reads back 3.1 MB of NV12 instead of 14.7 MB of BGRA, with 60 scaled frames and
+  0 BGRA read-backs. Multiple output geometries share one compose and a pooled conversion:
+  13.259 -> 2.430 ms (5.46x) in the harness, and 51 scaled frames, 0 canvas frames and 0 BGRA
+  read-backs end to end (1.789 ms versus 13.636 ms, 7.6x).
+- **The scaled path adapts to the downscale ratio.** Up to 1.5x scaling uses a fused two-plane pass
+  that saves 11 MB (1080p) or 22 MB (1440p) of intermediate memory with no regression; above 1.5x
+  it keeps the exact previous path. No measured case regresses by more than 0.02 ms.
+- **Low GPU mode.** The mode defaults to Balanced (today's behaviour); Low is opt-in. Low caps the
+  preview at 30 fps and 640 px, multiview at 2 updates/s and 240 px, and the projector at 10
+  updates/s, shortens the hidden-source grace, and steps down adaptively from the existing engine
+  status. Output recipes are never changed.
 
-## Fixes
+## Pipeline and encoders
 
-- **Vertical GPU output gets its planes.** Vertical outputs that take GPU NV12 now receive them,
-  where the vertical renderer had never been asked to produce them; vertical recording and output
-  no longer depend on a silent fallback.
-- **A lost audio device is reported.** A device stream that dies now clears its channel and shows
-  the error, instead of leaving a channel that looks alive but produces nothing.
-- **Monitoring works on more devices.** Monitor output converts every sample format the endpoint
-  reports instead of requiring 32-bit float, and a mono device consumes one frame per output frame
-  instead of running at double speed. Capture and monitor callbacks get the same audio thread
-  priority as the mixer.
-- **Hidden windows stop working.** A browser dock hidden for 45 seconds releases its page and
-  rebuilds it when shown (the profile and sign-in are kept), and projectors and multiview stop
-  asking for pictures and uploading them while their window is hidden.
-- **Bad media URLs fail fast.** Network media probes carry protocol timeouts, and a looping media
-  source reuses its existing concat list and removes it when the last source using it closes.
-- **Frame pools are bounded.** The pool has a 64 MB byte cap and an uninitialised take path for
-  readbacks that overwrite every byte, so a burst of large frames no longer grows memory without
-  limit. Text sources reload their file from a watcher thread instead of checking on the render
-  loop.
-- **The virtual camera starts and stops evenly.** Media Foundation is shut down on every path, so
-  repeated starts no longer leak or fail.
-- **Stalled downloads and crash handling are bounded.** Gift-image downloads time out instead of
-  hanging, and the crash handler has a re-entry guard and does no logging inside itself.
-- **Child processes cannot outlive Ferrous.** The app runs in a kill-on-close job object, so FFmpeg,
-  the OBS host and other helpers end with it, including after a crash; if the assignment fails it
-  is logged and the app continues.
+- **Software encoders read NV12.** libx264 and libx265 now take the compositor's NV12 (1.5 bytes per
+  pixel) instead of a BGRA read-back and a full-frame CPU conversion. GPU NV12 against the frozen CPU
+  converter measures 54.80 dB / 0.9999 SSIM / max 1 LSB, and a decoded CQP-23 frame is byte-identical
+  to the old I420 pipe.
+- **Link JPEG is sent at the receiver's geometry.** The sender asks for JFIF NV12 at the receiver's
+  size rather than the canvas size. The decoded picture measures 47.03 dB against the canvas JPEG
+  downscaled, and the wire header carries the receiver size, so Link v4 is unchanged.
+- **Link's TS path does less work per frame.** The sender scans and frames TS packets in one pass
+  (0.010 -> 0.0035 ms per 1440p60 frame), and the muxer writes packets in place
+  (0.0057 -> 0.0035 ms). Both remain byte-identical to the frozen implementation.
+- **The CPU converter is cheaper.** BGRA -> NV12 measured 2.73 -> 2.00 ms at 1440p -> 1080p (-27%)
+  and 1.23 -> 1.02 ms at 1080p -> 720p (-17%), byte-identical to the frozen scalar formula.
+- **Browser sources size themselves to the display.** A new source captures at the size it is shown
+  with 2x supersampling: decode for a 1600x900 or 4K page shown at 640x360 falls from 7.4 / 29.1 ms
+  to 3.3 ms, at 51.63 dB / 0.99989 against the full-size capture. Browser UI frames also decode from
+  PNG by default: 7.91 -> 2.59 ms (flat 3.11 -> 1.71 ms, alpha 2.26 -> 1.13 ms), pixel-identical.
+- **Media and cameras keep decoded frames on the GPU.** Hardware-decoded media no longer round-trips
+  through the CPU: 0.73 -> 0.055 ms at 1080p, 1.77 -> 0.064 ms at 1440p and 3.72 -> 0.113 ms at 4K,
+  byte-identical (0 LSB). The camera path shares the same helper; its synthetic test is 0 LSB, while
+  real camera hardware still needs testing.
+- **Single-output encoder sessions reconfigure instead of restarting.** Bitrate, rate control, VBV,
+  AQ, look-ahead and multipass changes apply in place: 1.95 ms without B-frames and 3.85 ms with
+  look-ahead and 2 B-frames, against 37-54 ms for a full session init, with one forced IDR and
+  continuous PTS. Shared-hub and multi-consumer sessions still restart when the plan changes. The
+  slot ring grows from 3 to 4, cutting repeats under a 300 ms stall from 28 to
+  23 (about 20% fewer) for 1.9 ms of mean latency and one texture, and encoder workers run at the
+  right priority. Split-frame encoding uses both NVENC engines for HEVC and AV1 where the driver
+  allows it (H.264 stays single), quality-neutral.
+- **Exact-config consumers share one encoder.** A CBR HEVC stream, replay buffer and recording
+  resolve to 3 consumers and 2 encoder hubs; each shared encoder saves one NVENC session, D3D11
+  device and context, four BGRA slots, the NV12 pool, one video-processor pass and one canvas copy
+  per frame, and every sink receives one `Arc` packet per frame.
+- **P6/P7 full-resolution multipass encodes.** The surface pool and bitstream priming now follow
+  FFmpeg/OBS, fixing the status-8 failure: P6/P7 full-res multipass measured 264.9 fps at 1080p and
+  143 fps at 1440p, while P5 remains 301.8 fps at 1080p60/12 Mbps.
+
+## Quality
+
+Every renderer and pipeline change was held to a picture gate. The projector auxiliary preview is
+bit-identical (max delta 0, PSNR inf), the multiview thumbnail is compared by PSNR, scaled NV12 is
+54.8 dB / 0.9999 SSIM with a 1 LSB maximum, the CPU converter and Link TS paths are byte-identical,
+the browser PNG decode is pixel-identical, identity filters and offscreen culling leave the visible
+pixels untouched, the Lanczos change is hash-identical, and media/camera shared textures are 0 LSB.
+No quality regression is claimed beyond these measured results.
 
 ## Upgrading
 
-Install 1.1.2 over 1.1.1; settings, profiles, scenes and plugins are kept. Ferrous Link is still
-protocol v4, so a 1.1.1 PC and a 1.1.2 PC can connect without re-pairing. Both PCs should run the
-same build to have the same fixes and behaviour.
+Install 1.1.4 over 1.1.2; settings, profiles, scenes and plugins are kept. Ferrous Link is still
+protocol v4, so a 1.1.2 PC and a 1.1.4 PC can connect without re-pairing. Both PCs should run the
+same build to have the same behaviour and measurements.
 
 ## Verifying the download
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\FerrousStudio-1.1.2-Setup.exe
+Get-FileHash -Algorithm SHA256 .\FerrousStudio-1.1.4-Setup.exe
 Get-Content .\SHA256SUMS
-gh attestation verify .\FerrousStudio-1.1.2-Setup.exe --repo KelboLive/FerrousStudio
+gh attestation verify .\FerrousStudio-1.1.4-Setup.exe --repo KelboLive/FerrousStudio
 ```
 
 ## Requirements and status
@@ -122,9 +116,16 @@ gh attestation verify .\FerrousStudio-1.1.2-Setup.exe --repo KelboLive/FerrousSt
   RTX 2070 SUPER): GPU compositing, zero-copy NVENC recording, the replay buffer, the vertical
   canvas and Ferrous Link.
 - Hardware-dependent paths still need real testing: 4K Links, AMD and Intel Links, GoXLR and TikTok
-  hardware, and VST3 plugin editors. The new queue, drift and recovery behaviour also needs a long
-  run on real hardware and real networks to confirm. The detailed work log is in
-  `docs/PROGRESS.md`.
+  hardware, VST3 plugin editors, a real camera, and long 4K/HDR runs. The 1.1.4 work was measured on
+  the RTX 4070 Ti SUPER development machine; the hardware-gated tests are among the 60 skipped by
+  the full suite (565 passed).
+- The virtual camera is unchanged in this release: it still reads back BGRA and converts on the
+  CPU. Giving it the compositor's NV12 is future work. The texture-first canvas, GPU transitions,
+  nested scenes as textures and compositor-side shared NV12 are also future releases, not 1.1.4.
+
+This is a performance release, not a feature release. The detailed work log and every measurement
+are in [`docs/PROGRESS.md`](PROGRESS.md), [`docs/OBS-WINS.md`](OBS-WINS.md),
+[`docs/STREAM-PATH.md`](STREAM-PATH.md) and [`docs/GPU-CONTROL-PLAN.md`](GPU-CONTROL-PLAN.md).
 
 Ferrous Studio is licensed under GPL-3.0-or-later. The TikTok LIVE dock is derived from the GPL-3.0
 StreamLabsTikTokStreamKeyGenerator; the bundled FFmpeg GPL build is GPL-licensed; its exact source is
