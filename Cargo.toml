@@ -104,3 +104,17 @@ strip = true
 opt-level = 2
 [profile.dev]
 opt-level = 1
+
+# CI tests only: compile quickly, with enough debug info to read a failure. The workspace crates
+# keep opt-level 1; dependencies do not need to be optimised for a correctness test. The release
+# profile is untouched.
+[profile.ci-test]
+inherits = "dev"
+opt-level = 1
+debug = 1
+incremental = false
+codegen-units = 16
+
+[profile.ci-test.package."*"]
+opt-level = 0
+debug = 0

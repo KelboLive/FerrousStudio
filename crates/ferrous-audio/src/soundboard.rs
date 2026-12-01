@@ -346,7 +346,9 @@ mod tests {
     fn pad(id: &str, mode: PlayMode, retrigger: Retrigger) -> SoundPad {
         SoundPad {
             id: id.into(),
-            file: "x.wav".into(),
+            // A real, short WAV from the repository: a missing file makes Media Foundation spend
+            // seconds failing to open it, which used to stall this shutdown test.
+            file: concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/sounds/chime.wav").into(),
             mode,
             retrigger,
             volume: 1.0,
