@@ -157,6 +157,13 @@ struct Pictures {
 impl Pictures {
     fn new() -> Self {
         let (tx, rx) = mpsc::channel();
+        // Gift pictures are decorative: a hung server must not keep one of the few download
+        // permits forever, so every request is bounded (the whole request, and connecting).
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .connect_timeout(Duration::from_secs(5))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             textures: HashMap::new(),
             order: VecDeque::new(),
@@ -164,7 +171,7 @@ impl Pictures {
             failed_order: VecDeque::new(),
             tx,
             rx,
-            http: reqwest::Client::new(),
+            http,
             downloads: Arc::new(tokio::sync::Semaphore::new(DOWNLOADS_MAX)),
         }
     }
