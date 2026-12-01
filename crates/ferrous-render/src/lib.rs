@@ -200,7 +200,7 @@ fn use_bounded(layers: &[Layer<'_>], outer: &Transform) -> bool {
 /// The geometric plan for a nested scene: pass a lone item through, compose only the area the
 /// parent's transform shows, or (when that would be larger than the canvas) compose it whole.
 ///
-/// [`Renderer::compose_nested`] also applies [`use_bounded`] to the compose plan, because the
+/// [`Renderer::compose_nested`] also applies `use_bounded` to the compose plan, because the
 /// measurement rejects multi-item and rotated-parent cases even when the geometry could be bounded.
 pub fn plan_nested(layers: &[Layer<'_>], canvas: (u32, u32), outer: &Transform) -> NestedPlan {
     let (w, h) = canvas;
