@@ -1587,3 +1587,20 @@ Reviewed the two features just built for background overhead (cost paid even whi
 - **Ducking could leave a channel stuck quiet.** If the ducked channel list changed, or ducking was turned off, while a channel's `duck` multiplier was mid-fade, nothing ever pushed it back to 1.0 — it would stay however quiet it last was for the rest of the session. `release_departing` now resets any channel leaving the ducked set immediately when the setting changes, and on the engine's own shutdown.
 
 Checked and already fine: the decoded-clip cache is LRU-bounded at 24 clips (`CACHE_CLIPS`), so a big sound library can't be decoded into memory all at once; `SoundboardEngine::drop` joins its thread; GoXLR's 3 s re-detect poll only enumerates device names (no stream opened), the same cost already paid by the existing device-picker UI. Added tests: cache eviction bookkeeping, duck-release-on-change (both directions), and a soak test that hammers the real engine's command channel for 300 ms then confirms its thread drops promptly and ducking is released on shutdown. `cargo check` stays clean (zero warnings) on host, full workspace, and `x86_64-pc-windows-gnu`; all 9 soundboard unit/integration tests pass. Not yet measured on Windows hardware — the fixes are all allocation/lock-contention level, worth a real CPU/memory trace before and after once there's a build.
+
+## Reconciliation with the security/UI line (2026-12-01)
+
+The full source above was imported as the new base and the 1.0.2-1.0.3 work was ported onto it:
+
+- **Link protocol v4 / SPAKE2** into the newer Link (native decoder, GPU ring, TS demux untouched by the handshake change). 24 unit and 14 e2e tests pass.
+- **Diagnostics and the update check**, including `Help -> Save diagnostics` and the startup/manual GitHub notice.
+- **Calmer UI and accessibility**: Project menu, no Edit menu, Focus mode, Record/Stream-first Controls with More, five settings tabs + More, search focus/Enter/Esc, focus rings, source-row keyboard/hover, fader keys, Add Source/theme-card focus.
+- **Idle Link fix**: a Program Link only keeps the canvas composing while a receiver is connected, and a zero-copy Hardware Link's GPU encoder is fed only while an output or receiver is active.
+- **Fuzz targets, user guide, issue forms, release-tool tests, strict CI, advisories, deny and nextest config**.
+- Version 1.1.0, GPL-3.0-or-later (the TikTok LIVE dock requires it).
+
+Known pre-existing failures in the imported source, not caused by the port:
+
+- `ferrous-render`: `a_partly_visible_nv12_picture_draws_exactly_like_the_whole_of_it` (Point scaling of a partly visible NV12 layer is shifted by a pixel) and `gpu_filter_chains_run_in_order` (GPU vs CPU filters differ by 10/255, allowed 5). Both reproduce on the untouched import. They need a shader/region fix, not a tolerance change.
+- The Soundboard shutdown test now sends play/release commands with an empty file so it measures command/mixing/ducking shutdown without a Media Foundation decode; a decode in flight can hold the worker for minutes on this machine. The product `Drop` still joins that thread, so the underlying MF shutdown latency is still open.
+- Dependency advisories RUSTSEC-2026-0594 (`cookie`) and RUSTSEC-2026-0592 (`url`) were fixed by updating to 0.18.3 and 2.5.9.
