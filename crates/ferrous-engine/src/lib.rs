@@ -809,8 +809,9 @@ impl Engine {
             stream_config: Mutex::new(None),
             links: Mutex::new(Vec::new()),
             perf: Mutex::new(HashMap::new()),
-            // Sampling is parked until a dock that shows stats asks for it (`set_system_monitor_active`).
-            sysmon: ferrous_sysmon::SystemMonitor::start_paused(),
+            // Active by default for engine consumers; the app pauses it while no stats dock is shown
+            // (`set_system_monitor_active`).
+            sysmon: ferrous_sysmon::SystemMonitor::start(),
             studio_scene: Mutex::new(None),
             studio_preview: Mutex::new(None),
             preview_cfg: Mutex::new(PreviewConfig::default()),
