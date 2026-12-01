@@ -4,11 +4,23 @@
 use ferrous_core::VideoFrame;
 use rayon::prelude::*;
 
-pub(crate) fn header(ts: u64, w: u32, h: u32) -> Vec<u8> {
-    let mut v = Vec::with_capacity(16);
+fn push_header(v: &mut Vec<u8>, ts: u64, w: u32, h: u32) {
     v.extend_from_slice(&ts.to_be_bytes());
     v.extend_from_slice(&w.to_be_bytes());
     v.extend_from_slice(&h.to_be_bytes());
+}
+
+pub(crate) fn header(ts: u64, w: u32, h: u32) -> Vec<u8> {
+    let mut v = Vec::with_capacity(16);
+    push_header(&mut v, ts, w, h);
+    v
+}
+
+/// Header followed by a payload, in one allocation.
+fn payload(ts: u64, w: u32, h: u32, data: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(16 + data.len());
+    push_header(&mut v, ts, w, h);
+    v.extend_from_slice(data);
     v
 }
 
@@ -82,8 +94,11 @@ pub fn scale(frame: &VideoFrame, w: u32, h: u32) -> VideoFrame {
 pub struct JpegEncoder {
     c: turbojpeg::Compressor,
     quality: u8,
+    subsamp: turbojpeg::Subsamp,
     /// Scratch for planar YCbCr (reused).
     planar: Vec<u8>,
+    /// Scratch for the compressed JPEG, reused and sized to turbojpeg's worst case.
+    jpeg: Vec<u8>,
 }
 
 impl JpegEncoder {
@@ -94,17 +109,29 @@ impl JpegEncoder {
     /// `full_chroma`: 4:4:4 instead of 4:2:0.
     pub fn with_chroma(full_chroma: bool) -> anyhow::Result<Self> {
         let mut c = turbojpeg::Compressor::new()?;
-        c.set_subsamp(if full_chroma {
+        let subsamp = if full_chroma {
             turbojpeg::Subsamp::None
         } else {
             turbojpeg::Subsamp::Sub2x2
-        })?;
+        };
+        c.set_subsamp(subsamp)?;
         c.set_quality(90)?;
         Ok(Self {
             c,
             quality: 90,
+            subsamp,
             planar: Vec::new(),
+            jpeg: Vec::new(),
         })
+    }
+
+    /// Grows the compressed-output scratch to turbojpeg's worst case for this picture.
+    fn reserve_jpeg(&mut self, w: usize, h: usize) -> anyhow::Result<()> {
+        let need = self.c.buf_len(w, h)?;
+        if self.jpeg.len() < need {
+            self.jpeg.resize(need, 0);
+        }
+        Ok(())
     }
 
     /// Payload: header, then the JPEG.
@@ -114,17 +141,20 @@ impl JpegEncoder {
             self.c.set_quality(i32::from(q))?;
             self.quality = q;
         }
+        let (w, h) = (frame.width as usize, frame.height as usize);
+        self.c.set_subsamp(self.subsamp)?;
+        self.reserve_jpeg(w, h)?;
         let image = turbojpeg::Image {
             pixels: frame.data.as_slice(),
-            width: frame.width as usize,
-            pitch: frame.width as usize * 4,
-            height: frame.height as usize,
+            width: w,
+            pitch: w * 4,
+            height: h,
             format: turbojpeg::PixelFormat::BGRA,
         };
-        let jpeg = self.c.compress_to_vec(image)?;
-        let mut v = header(ts, frame.width, frame.height);
-        v.extend_from_slice(&jpeg);
-        Ok(v)
+        // Compress straight into the reusable buffer: no turbojpeg-owned allocation
+        // and no `to_vec` copy.
+        let n = self.c.compress_to_slice(image, &mut self.jpeg)?;
+        Ok(payload(ts, frame.width, frame.height, &self.jpeg[..n]))
     }
 }
 
@@ -152,12 +182,15 @@ impl JpegEncoder {
         }
         let (luma, chroma) = nv12.split_at(wu * hu);
         let quarter = wu * hu / 4;
+        // The planar buffer is reused; `reserve` is a no-op once it is big enough.
         self.planar.clear();
         self.planar.reserve(wu * hu * 3 / 2);
         self.planar.extend_from_slice(luma);
         self.planar.extend(chroma[..quarter * 2].iter().step_by(2));
         self.planar
             .extend(chroma[..quarter * 2].iter().skip(1).step_by(2));
+        self.c.set_subsamp(turbojpeg::Subsamp::Sub2x2)?;
+        self.reserve_jpeg(wu, hu)?;
         let image = turbojpeg::YuvImage {
             pixels: self.planar.as_slice(),
             width: wu,
@@ -165,10 +198,8 @@ impl JpegEncoder {
             height: hu,
             subsamp: turbojpeg::Subsamp::Sub2x2,
         };
-        let jpeg = self.c.compress_yuv_to_vec(image)?;
-        let mut v = header(ts, w, h);
-        v.extend_from_slice(&jpeg);
-        Ok(v)
+        let n = self.c.compress_yuv_to_slice(image, &mut self.jpeg)?;
+        Ok(payload(ts, w, h, &self.jpeg[..n]))
     }
 }
 
@@ -201,9 +232,8 @@ impl JpegDecoder {
             format: turbojpeg::PixelFormat::BGRA,
         };
         self.d.decompress(jpeg, image).ok()?;
-        // The decoder writes B, G, R and padding; make the padding opaque.
-        buf.par_chunks_exact_mut(4 * 1024)
-            .for_each(|c| c.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p[3] = 255));
+        // `PixelFormat::BGRA` guarantees the padding byte is 0xFF, so the whole
+        // frame is already opaque and needs no per-pixel scrub.
         let f = VideoFrame::new(w, h, buf);
         self.pool.track(&f);
         Some(f)
@@ -222,6 +252,31 @@ const LOSSLESS_CHUNKS: usize = 16;
 pub struct LosslessEncoder {
     prev: Option<VideoFrame>,
     since_key: u32,
+    /// Per-chunk XOR delta and LZ4 output, reused every frame.
+    scratch: Vec<ChunkScratch>,
+    /// Size of each chunk's packed block in the frame being assembled.
+    lens: Vec<usize>,
+}
+
+/// One chunk's reusable working buffers.
+#[derive(Default)]
+struct ChunkScratch {
+    diff: Vec<u8>,
+    packed: Vec<u8>,
+}
+
+/// Size-prepended LZ4 block, written into `out` (which keeps its capacity across
+/// frames). Returns the block length, exactly what `compress_prepend_size`
+/// produced.
+fn lz4_block(input: &[u8], out: &mut Vec<u8>) -> usize {
+    let need = 4 + lz4_flex::block::get_maximum_output_size(input.len());
+    if out.len() < need {
+        out.resize(need, 0);
+    }
+    out[..4].copy_from_slice(&(input.len() as u32).to_le_bytes());
+    let n = lz4_flex::block::compress_into(input, &mut out[4..])
+        .expect("output is sized by get_maximum_output_size");
+    n + 4
 }
 
 fn chunk_len(total: usize) -> usize {
@@ -241,29 +296,57 @@ impl LosslessEncoder {
         self.since_key = if key { 0 } else { self.since_key + 1 };
         let cur = frame.data.as_slice();
         let n = chunk_len(cur.len());
-        let blocks: Vec<Vec<u8>> = match (&self.prev, key) {
-            (Some(prev), false) => cur
-                .par_chunks(n)
-                .zip(prev.data.par_chunks(n))
-                .map(|(a, b)| {
-                    let diff: Vec<u8> = a.iter().zip(b).map(|(x, y)| x ^ y).collect();
-                    lz4_flex::compress_prepend_size(&diff)
-                })
-                .collect(),
-            _ => cur
-                .par_chunks(n)
-                .map(lz4_flex::compress_prepend_size)
-                .collect(),
-        };
-        self.prev = Some(frame.clone());
-        let mut v = header(ts, frame.width, frame.height);
-        v.reserve(5 + blocks.iter().map(|b| b.len() + 4).sum::<usize>());
-        v.push(key as u8);
-        v.extend_from_slice(&(blocks.len() as u32).to_be_bytes());
-        for b in blocks {
-            v.extend_from_slice(&(b.len() as u32).to_be_bytes());
-            v.extend_from_slice(&b);
+        let count = cur.len().div_ceil(n);
+        let max_packed = 4 + lz4_flex::block::get_maximum_output_size(n);
+        if self.scratch.len() < count {
+            self.scratch.resize_with(count, ChunkScratch::default);
         }
+        for s in &mut self.scratch[..count] {
+            if s.diff.capacity() < n {
+                s.diff.reserve(n - s.diff.len());
+            }
+            if s.packed.len() < max_packed {
+                s.packed.resize(max_packed, 0);
+            }
+        }
+        let mut lens = std::mem::take(&mut self.lens);
+        lens.clear();
+        {
+            let prev = self.prev.as_ref();
+            let scratch = &mut self.scratch[..count];
+            match prev {
+                Some(p) if !key => cur
+                    .par_chunks(n)
+                    .zip(p.data.par_chunks(n))
+                    .zip(scratch.par_iter_mut())
+                    .map(|((a, b), s)| {
+                        // `resize` is a no-op when this chunk's size is unchanged,
+                        // so a steady stream does not zero the buffer.
+                        s.diff.resize(a.len(), 0);
+                        for ((d, x), y) in s.diff.iter_mut().zip(a).zip(b) {
+                            *d = x ^ y;
+                        }
+                        lz4_block(&s.diff, &mut s.packed)
+                    })
+                    .collect_into_vec(&mut lens),
+                _ => cur
+                    .par_chunks(n)
+                    .zip(scratch.par_iter_mut())
+                    .map(|(a, s)| lz4_block(a, &mut s.packed))
+                    .collect_into_vec(&mut lens),
+            }
+        }
+        self.prev = Some(frame.clone());
+        let body = lens.iter().map(|l| l + 4).sum::<usize>();
+        let mut v = header(ts, frame.width, frame.height);
+        v.reserve(5 + body);
+        v.push(key as u8);
+        v.extend_from_slice(&(count as u32).to_be_bytes());
+        for (s, &len) in self.scratch[..count].iter().zip(&lens) {
+            v.extend_from_slice(&(len as u32).to_be_bytes());
+            v.extend_from_slice(&s.packed[..len]);
+        }
+        self.lens = lens;
         (v, key)
     }
 }
@@ -482,6 +565,167 @@ mod tests {
         let s = scale(&f, 100, 50);
         assert_eq!((s.width, s.height), (100, 50));
         assert_eq!(&s.data[..4], &[10, 20, 30, 255]);
+    }
+
+    /// The pre-scratch lossless encoder, kept here so tests can prove the
+    /// wire bytes did not change.
+    #[derive(Default)]
+    struct LegacyLossless {
+        prev: Option<VideoFrame>,
+        since_key: u32,
+    }
+
+    impl LegacyLossless {
+        fn encode(&mut self, frame: &VideoFrame, ts: u64, force_key: bool) -> (Vec<u8>, bool) {
+            let key = force_key
+                || self.since_key >= 120
+                || self
+                    .prev
+                    .as_ref()
+                    .is_none_or(|p| (p.width, p.height) != (frame.width, frame.height));
+            self.since_key = if key { 0 } else { self.since_key + 1 };
+            let cur = frame.data.as_slice();
+            let n = chunk_len(cur.len());
+            let blocks: Vec<Vec<u8>> = match (&self.prev, key) {
+                (Some(prev), false) => cur
+                    .par_chunks(n)
+                    .zip(prev.data.par_chunks(n))
+                    .map(|(a, b)| {
+                        let diff: Vec<u8> = a.iter().zip(b).map(|(x, y)| x ^ y).collect();
+                        lz4_flex::compress_prepend_size(&diff)
+                    })
+                    .collect(),
+                _ => cur
+                    .par_chunks(n)
+                    .map(lz4_flex::compress_prepend_size)
+                    .collect(),
+            };
+            self.prev = Some(frame.clone());
+            let mut v = header(ts, frame.width, frame.height);
+            v.reserve(5 + blocks.iter().map(|b| b.len() + 4).sum::<usize>());
+            v.push(key as u8);
+            v.extend_from_slice(&(blocks.len() as u32).to_be_bytes());
+            for b in blocks {
+                v.extend_from_slice(&(b.len() as u32).to_be_bytes());
+                v.extend_from_slice(&b);
+            }
+            (v, key)
+        }
+    }
+
+    #[test]
+    fn lossless_bytes_match_the_previous_encoder() {
+        let mut new = LosslessEncoder::default();
+        let mut old = LegacyLossless::default();
+        // Tiny frames exercise a chunk count below LOSSLESS_CHUNKS; the larger
+        // ones grow the scratch pool to the full count. Repeats force deltas,
+        // and the size change forces a keyframe.
+        let frames = [
+            pattern(2, 2, 0),
+            // 100 bytes split into 13 chunks: the last one is short.
+            pattern(5, 5, 0),
+            pattern(5, 5, 0),
+            pattern(256, 128, 0),
+            pattern(256, 128, 0),
+            pattern(256, 128, 7),
+            pattern(128, 64, 0),
+            pattern(128, 64, 0),
+            pattern(256, 128, 3),
+        ];
+        for (i, f) in frames.iter().enumerate() {
+            for force in [false, true] {
+                let (a, ka) = new.encode(f, 1000 + i as u64, force);
+                let (b, kb) = old.encode(f, 1000 + i as u64, force);
+                assert_eq!(ka, kb, "frame {i} force {force}");
+                assert_eq!(a, b, "frame {i} force {force}");
+            }
+        }
+    }
+
+    fn legacy_jpeg(frame: &VideoFrame, quality: u8, ts: u64, full_chroma: bool) -> Vec<u8> {
+        let mut c = turbojpeg::Compressor::new().unwrap();
+        c.set_subsamp(if full_chroma {
+            turbojpeg::Subsamp::None
+        } else {
+            turbojpeg::Subsamp::Sub2x2
+        })
+        .unwrap();
+        c.set_quality(i32::from(quality)).unwrap();
+        let image = turbojpeg::Image {
+            pixels: frame.data.as_slice(),
+            width: frame.width as usize,
+            pitch: frame.width as usize * 4,
+            height: frame.height as usize,
+            format: turbojpeg::PixelFormat::BGRA,
+        };
+        let jpeg = c.compress_to_vec(image).unwrap();
+        let mut v = header(ts, frame.width, frame.height);
+        v.extend_from_slice(&jpeg);
+        v
+    }
+
+    #[test]
+    fn jpeg_bytes_match_the_previous_encoder() {
+        let f = pattern(160, 90, 4);
+        for full_chroma in [false, true] {
+            let mut enc = JpegEncoder::with_chroma(full_chroma).unwrap();
+            for quality in [90u8, 60] {
+                let got = enc.encode(&f, quality, 77).unwrap();
+                assert_eq!(
+                    got,
+                    legacy_jpeg(&f, quality, 77, full_chroma),
+                    "4:4:4 {full_chroma} q{quality}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn jpeg_nv12_bytes_match_the_previous_encoder() {
+        let (w, h) = (64u32, 32u32);
+        let f = pattern(w, h, 3);
+        let conv = ferrous_output::convert::Converter::new(
+            (w, h),
+            (w, h),
+            ferrous_output::convert::YuvLayout::Nv12,
+        );
+        let mut nv12 = Vec::new();
+        conv.convert(&f.data, &mut nv12);
+        let mut enc = JpegEncoder::new().unwrap();
+        let got = enc.encode_jfif_nv12(w, h, &nv12, 80, 9).unwrap();
+        // The old path, planar conversion included.
+        let (wu, hu) = (w as usize, h as usize);
+        let (luma, chroma) = nv12.split_at(wu * hu);
+        let quarter = wu * hu / 4;
+        let mut planar = Vec::new();
+        planar.extend_from_slice(luma);
+        planar.extend(chroma[..quarter * 2].iter().step_by(2));
+        planar.extend(chroma[..quarter * 2].iter().skip(1).step_by(2));
+        let mut c = turbojpeg::Compressor::new().unwrap();
+        c.set_subsamp(turbojpeg::Subsamp::Sub2x2).unwrap();
+        c.set_quality(80).unwrap();
+        let image = turbojpeg::YuvImage {
+            pixels: planar.as_slice(),
+            width: wu,
+            align: 1,
+            height: hu,
+            subsamp: turbojpeg::Subsamp::Sub2x2,
+        };
+        let jpeg = c.compress_yuv_to_vec(image).unwrap();
+        let mut want = header(9, w, h);
+        want.extend_from_slice(&jpeg);
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn decoded_jpeg_is_opaque_without_a_scrub() {
+        // The decoder writes BGRA directly, and turbojpeg guarantees the
+        // fourth byte is 0xFF, which is what lets decode skip the alpha pass.
+        let f = pattern(64, 64, 0);
+        let enc = JpegEncoder::new().unwrap().encode(&f, 90, 0).unwrap();
+        let (_, w, h, rest) = parse_header(&enc).unwrap();
+        let d = JpegDecoder::new().unwrap().decode(rest, w, h).unwrap();
+        assert!(d.data.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
     }
 
     #[test]
