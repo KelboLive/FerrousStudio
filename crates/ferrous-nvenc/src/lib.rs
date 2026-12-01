@@ -5,6 +5,11 @@
 //!
 //! `nvEncodeAPI64.dll` comes with the NVIDIA driver and is loaded at run time, so Ferrous starts
 //! normally on PCs without it and keeps using the FFmpeg path there.
+//!
+//! When the compositor can deliver NV12 at the encoded size, `encoder::GpuEncoder` accepts it as a
+//! shared ring (`encoder::GpuEncoder::new_with_nv12_slots`) or as caller-owned shared handles
+//! (`encoder::GpuEncoder::new_with_shared_nv12`) and copies NV12 -> NV12, with no BGRA -> NV12
+//! video-processor pass. The BGRA canvas path remains the default and the fallback.
 
 #[cfg(windows)]
 pub mod encoder;
@@ -279,6 +284,10 @@ pub struct EncoderOptions {
     /// `encoder.rs`): three slots repeated 29 of 240 pictures, four 23 and six 17, with mean
     /// submission-to-packet latency of 72, 74 and 77 ms. Four is the default: it removes a fifth of
     /// the repeats for one extra texture and under 2 ms of latency.
+    ///
+    /// [`crate::encoder::GpuEncoder::new_with_nv12_slots`] uses the same count as the depth of its
+    /// shared NV12 ring. [`crate::encoder::GpuEncoder::new_with_shared_nv12`] uses the caller's handle
+    /// count instead.
     pub slots: usize,
     /// Split-frame encoding policy.
     pub split_encode: SplitEncode,
@@ -327,6 +336,8 @@ pub struct Stats {
     pub bytes: AtomicU64,
     /// In-place reconfigurations applied to the live session (no new session was created).
     pub reconfigures: AtomicU64,
+    /// Pictures copied from the compositor's shared NV12 texture (no video-processor pass).
+    pub nv12_copies: AtomicU64,
     pub failed: AtomicBool,
     pub error: Mutex<String>,
 }
