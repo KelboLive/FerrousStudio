@@ -6,9 +6,12 @@
 
 ![Ferrous Studio](docs/screenshot.png)
 
-**[Download Ferrous Studio 1.0 for Windows](https://github.com/KelboLive/FerrousStudio/releases/latest)**: one installer with everything included (FFmpeg, virtual camera, OBS plugin host).
+**[Download Ferrous Studio 1.1 for Windows](https://github.com/KelboLive/FerrousStudio/releases/latest)**: one installer with everything included (FFmpeg, virtual camera, OBS plugin host).
 
 **A lean, fast recording and streaming studio for Windows, written in Rust: a modern successor to OBS Studio.**
+
+The practical guide — first run, sources, audio, recording, streaming, the vertical canvas, two-PC
+Ferrous Link, Soundboard and TikTok — is in [`docs/GUIDE.md`](docs/GUIDE.md).
 
 ## The goal
 
@@ -65,17 +68,17 @@ your hardware can produce.** In practice that means:
 | **Vertical canvas** | Second 9:16 canvas with its own per-scene layout, for TikTok, Shorts and Reels, alongside the main canvas |
 | **Sources** | Display, window, **game capture** (follows your game, no injection) and **application audio** capture; webcams and capture cards; media files and URLs; images; colour; **text** (from file too); **browser** (headless Edge, transparent); **Ferrous Link**; plugin sources; **OBS plugin sources** (run on your OBS install's libobs); test pattern |
 | **Filters** | Chroma key, colour correction, scroll, LUT; RNNoise noise suppression, gate, compressor, limiter, gain; **VST3 effects** (generic editor, plus the plugin's own editor window); plugin filters |
-| **Audio** | WASAPI desktop and mic plus per-source channels, 6 tracks, monitoring; **OBS-style animated mixer** (stereo peak/RMS meters with peak hold and clip lights, gliding faders, horizontal or vertical layout); volume and mute saved per source |
+| **Audio** | WASAPI desktop and mic plus per-source channels, 6 tracks, monitoring; **OBS-style animated mixer** (stereo peak/RMS meters with peak hold and clip lights, gliding faders, horizontal or vertical layout); volume and mute saved per source; **Soundboard** with hotkeys, ducking and starter sounds; **GoXLR / GoXLR Mini** channels |
 | **Encoders** | NVENC, AMF, Quick Sync (H.264/HEVC/AV1), **DirectX 12 Video and Vulkan Video** (H.264/HEVC/AV1 on any GPU whose driver supports them), Media Foundation, x264, x265, SVT-AV1, AOM. Every encoder is test-encoded before it's offered. The canvas can be converted to the encoder's YUV format in Ferrous Studio, multi-threaded, before it reaches FFmpeg (62% less data per frame) |
 | **Outputs** | Recording (MKV, MP4, fragmented MP4, MOV, TS, FLV; multitrack; separate recording resolution), streaming (RTMP/RTMPS, SRT, WHIP) with auto-reconnect, **multistream destinations**, **replay buffer** (plus a vertical clip), **virtual camera** (Windows 11) |
-| **TikTok** | TikTok LIVE preset, per-session key prompt, vertical canvas output, vertical replay clips |
-| **Ferrous Link** | obs-teleport successor: LAN discovery on every network adapter; JPEG made the obs-teleport way (the GPU converts to YCbCr, the Link compresses the planes on every core, optional full colour detail), lossless+alpha, or a hardware codec (NVENC inside Ferrous Studio from the GPU, evenly paced on the receiver); a quality preset, find the sender by computer name, PIN with encryption, a port that stays put across setting changes, live stats |
+| **TikTok** | TikTok LIVE dock and chat (sign in, create the room with title/category, hand its server/key to the stream, watch chat/gifts/follows), per-session key prompt, vertical canvas output, vertical replay clips |
+| **Ferrous Link** | obs-teleport successor: LAN discovery on every network adapter; JPEG made the obs-teleport way (the GPU converts to YCbCr, the Link compresses the planes on every core, optional full colour detail), lossless+alpha, or a hardware codec (NVENC inside Ferrous Studio from the GPU, evenly paced on the receiver); a quality preset, find the sender by computer name, **PIN with SPAKE2 encryption** (protocol v4; install the same build on both PCs), a port that stays put across setting changes, live stats |
 | **Control** | **Undo/redo** (Ctrl+Z), per-scene transitions, program projector and multiview windows, Global hotkeys, **obs-websocket 5 compatible** API (Stream Deck, Touch Portal, Streamer.bot, TikFinity) |
 | **Extensibility** | Native C-ABI plugin system (`docs/PLUGINS.md`); **OBS plugin bridge** for OBS plugin sources (`docs/OBS_PLUGIN_BRIDGE.md`); VST3 |
 | **Presets** | **Recording presets** (built-in and your own) and a **speed/quality benchmark** that ranks settings for your PC |
 | **Setup** | First-run **benchmark** (encoders, compositor, upload, ingest-server ranking) with separate streaming and recording recommendations; quick auto-config wizard |
 | **Organisation** | Profiles, scene collections, **OBS scene-collection import** |
-| **Ease of use** | **Simple mode** by default (switch to Advanced any time), empty-state tiles and scene templates, a **pre-flight check** before recording or going live, plain-language errors with fix buttons, Undo toasts, a **Ctrl+K command palette**, a first-run tour and troubleshooting page; accessibility: interface zoom, high-contrast theme, colour-blind meters, reduce motion |
+| **Ease of use** | **Simple mode** by default (switch to Advanced any time), a calmer Advanced layout (one **Project** menu, Record/Stream first, power settings under **More**), **Focus mode**, empty-state tiles and scene templates, a **pre-flight check** before recording or going live, plain-language errors with fix buttons, Undo toasts, a **Ctrl+K command palette**, a first-run tour and troubleshooting page, **Save diagnostics**, an **update check**, and a [user guide](docs/GUIDE.md); accessibility: interface zoom, high-contrast theme, colour-blind meters, reduce motion, visible keyboard focus, keyboard source navigation and AccessKit names |
 | **UI** | Fully modular docks: every card (preview, scenes, sources, mixer, controls, properties, stats, performance, vertical canvas) can be dragged and snapped beside, above, below or into any other dock with a live snap preview, resized, floated, closed and reopened; layout presets, named saved layouts and a layout lock; **custom browser docks** (chat, alerts, activity feeds as live pages, like OBS); **Stats** dock (choose your stats); **Performance Monitor** (per-source CPU/GPU with graphs); layout remembered between sessions |
 
 ## Screenshots

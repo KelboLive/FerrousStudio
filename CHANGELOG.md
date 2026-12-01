@@ -3,7 +3,51 @@
 Newest first. Each entry lists what changed for users; the detail and test evidence live in
 [`docs/PROGRESS.md`](docs/PROGRESS.md).
 
-## v1.0.0 — Ferrous Studio
+## v1.1.0 - the full-source reconciliation
+
+This release brings the newer full source together with the security, UI and release work from the
+1.0.2-1.0.3 line. The newer source contributes GoXLR, Soundboard, the TikTok LIVE dock/chat,
+Bloodmoon, native Link decoding, HDR capture and the later performance passes; this line contributes
+Link protocol v4, diagnostics, the update check, the calmer UI, accessibility, fuzzing and the
+release tooling.
+
+### Security
+- **Ferrous Link protocol v4**: SPAKE2 (ristretto255) replaces the PIN/SHA-256 verifier. No offline
+  verifier is sent, fresh ephemeral secrets give forward secrecy, and the `Hello` is the PAKE
+  associated data. Both PCs must run this build; older peers get the "different version" message.
+- A PIN-protected receiver refuses an unencrypted sender; handshakes are capped at 64 KB; one source
+  IP is limited to 12 attempts per 10 seconds; a failed OS random generator fails closed.
+- Weekly cargo-fuzz targets cover the framing, `Hello`, discovery, AEAD, codec-header and PAKE
+  parsers.
+
+### New from the newer source
+- **TikTok LIVE dock and chat**: sign in, create the room with title/category, hand its server/key to
+  the stream, and show chat, gifts, follows and live numbers.
+- **Soundboard**: pads with custom files, OneShot/Loop/Hold, per-pad volume/colour, global hotkeys,
+  ducking, and synthesized starter sounds.
+- **GoXLR / GoXLR Mini**: detects the device by name and adds System/Game/Chat/Music/Sample and the
+  Chat Mic as mixer channels.
+- **Bloodmoon** theme effects, native Link decoding, GPU ring buffers, TS demux, HDR capture and the
+  later camera/media/output optimizations.
+
+### UI and accessibility
+- One **Project** menu; the Edit menu is gone (Transform is in the source menu, Settings is in File,
+  the ⚙ button and **Ctrl+,**). Five top-bar menus in Advanced.
+- Controls puts Record and Stream first; replay, the virtual camera and Studio Mode sit in a
+  self-opening **More** row.
+- Settings shows five everyday tabs and puts Hotkeys, Ferrous Link and Advanced under **More**;
+  search focuses on open, Enter jumps to the first match, Esc closes without applying.
+- **Focus mode** (View) keeps only the preview and controls.
+- Visible keyboard focus, keyboard source navigation, fader arrow keys, AccessKit names, and the
+  calmer source rows (lock/vertical controls on hover, but still in the menu).
+- **Save diagnostics** and the GitHub update check.
+
+### Build and release
+- `tools/release.py` has unit tests; the winget step updates the installer manifest's version too.
+- GitHub issue forms and the `winget-pr` automation.
+- Version 1.1.0; GPL-3.0-or-later because of the TikTok LIVE dock.
+
+## v1.0.0 - Ferrous Studio
 
 The first release under the new name, with an installer. Highlights since v0.4:
 
