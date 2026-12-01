@@ -177,9 +177,9 @@ receiving PC.
 2. Pick the sender from the list, or type its computer name or address.
 3. Enter the same PIN if the sender has one.
 
-**Important: protocol v4.** Both PCs must run the same build. A 1.0.2 PC will show the "different
-version" message instead of connecting; install the current release on both. There is no fallback
-to the old PIN handshake.
+**Important: protocol v4.** Both PCs must run the same build. A 1.0.x PC (protocol v3) will show the
+"different version" message instead of connecting; install the current release on both. There is no
+fallback to the old PIN handshake.
 
 **PINs.** **Generate** makes a random 12-character code (48 bits). Eight or more characters is
 reasonable; a 4-digit PIN is only a speed bump. A short PIN is flagged in the field. A link with no

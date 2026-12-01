@@ -6,7 +6,7 @@
 
 ![Ferrous Studio](docs/screenshot.png)
 
-**[Download Ferrous Studio 1.1 for Windows](https://github.com/KelboLive/FerrousStudio/releases/latest)**: one installer with everything included (FFmpeg, virtual camera, OBS plugin host).
+**[Download Ferrous Studio 1.1.4 for Windows](https://github.com/KelboLive/FerrousStudio/releases/latest)**: one installer with everything included (FFmpeg, virtual camera, OBS plugin host).
 
 **A lean, fast recording and streaming studio for Windows, written in Rust: a modern successor to OBS Studio.**
 
@@ -34,10 +34,16 @@ your hardware can produce.** In practice that means:
 - **Familiar, not foreign.** obs-websocket 5 compatible (Stream Deck, Touch Portal and Streamer.bot work),
   OBS scene-collection import, and an OBS-style Add Source dialog.
 
-> **Status: 1.0.** Used daily on a two-PC setup (gaming PC with an RTX 4070 Ti SUPER sending over Ferrous Link to
-> a streaming PC with an RTX 2070 SUPER): GPU compositing, game capture, zero-copy NVENC recording, the replay
-> buffer, the vertical canvas and Ferrous Link are tested there. Not yet run on real hardware: VST3 editors,
-> the D3D12/Vulkan Video encoders and AMD/Intel zero-copy encoding. Details and test evidence: [`docs/PROGRESS.md`](docs/PROGRESS.md).
+> **Status: 1.1.4.** The 1.1.4 performance pass keeps the preview on the GPU, sizes browser captures
+> to the display, keeps media/camera frames on the GPU, gives software encoders NV12 instead of BGRA,
+> and shares/reconfigures encoder sessions where the recipe matches; the measured wins are in
+> [`docs/OBS-WINS.md`](docs/OBS-WINS.md) and [`docs/GPU-CONTROL-PLAN.md`](docs/GPU-CONTROL-PLAN.md).
+> The full suite is 565 tests (60 hardware-gated skips). Used daily on a two-PC setup (gaming PC with
+> an RTX 4070 Ti SUPER sending over Ferrous Link to a streaming PC with an RTX 2070 SUPER): GPU
+> compositing, game capture, zero-copy NVENC recording, the replay buffer, the vertical canvas and
+> Ferrous Link are tested there. Not yet run on real hardware: VST3 editors, the D3D12/Vulkan Video
+> encoders, AMD/Intel zero-copy encoding, and the new camera shared-texture path. Details and test
+> evidence: [`docs/PROGRESS.md`](docs/PROGRESS.md).
 
 ## Highlights
 
@@ -45,9 +51,10 @@ your hardware can produce.** In practice that means:
 |---|---|
 | **Filters on the GPU** | Chroma key, colour correction, scroll, LUTs and the background-removal mask run as GPU passes in the compositor (shaders compile the first time you use a filter). CPU twins stay as the fallback and are tested to give the same picture. |
 | **Zero-copy NVIDIA encoding** | Recording, streaming, the replay buffer and Hardware Links of the program picture encode with NVENC inside Ferrous Studio, straight from the canvas texture on the GPU: no picture copied to system memory, no raw frames through a pipe. FFmpeg only muxes and sends. Your rate control, preset, keyframes and B-frames carry over. Settings → Video → *Zero-copy encoding* (on); anything else falls back to the FFmpeg path by itself. |
-| **Only the read-back each frame needs** | The GPU path copies the picture back to the CPU only in the form something will use that frame: NV12 for encoders that take it, JPEG's YCbCr for the JPEG Link, nothing for GPU-encoded outputs, and full BGRA only when the preview is due, a transition runs or the virtual camera is on. |
-| **Preview straight from the GPU** | With *GPU preview* on, the compositor and the window share one GPU device and the preview is drawn from the canvas texture: nothing comes back to the CPU. Otherwise the GPU draws it at window size and reads back only that. Minimise Ferrous Studio and it costs nothing. |
+| **Only the read-back each frame needs** | The GPU path copies the picture back to the CPU only in the form something will use that frame: NV12 for software encoders and FFmpeg outputs, JPEG's YCbCr for the JPEG Link, nothing for GPU-encoded outputs or GPU-resident media/camera frames, and full BGRA only when the preview is due, a transition runs or the virtual camera is on. Browser sources capture at the displayed size instead of their full page size. |
+| **Preview straight from the GPU** | When the compositor and the window share one GPU device, the preview is drawn from the canvas texture and nothing comes back to the CPU. This is the default for profiles that do not set the option, with an automatic fallback to the preview-sized read-back when the devices differ. Minimise Ferrous Studio and it costs nothing. |
 | **GPU capture** | Display, window and game capture hand each frame to the GPU compositor as a shared texture (synchronised with a shared GPU fence), skipping the copy through system memory, and fall back to the normal path by themselves when something needs the CPU copy. |
+| **Low GPU mode** | Off/Balanced/Low/Quality caps preview rate and size, multiview and projector cadence, and hidden-source work. Balanced is the default; Low is opt-in; the encoded output, canvas, bitrate, codec, HDR and filters are never changed. |
 | **HDR displays** | On a display in HDR, captures are taken in 16-bit and tone-mapped on the GPU, with Windows' SDR content brightness as white: highlights roll off instead of clipping to flat white. |
 | **Sharper downscaling** | Layers shrunk by more than about 1.25:1 (a 4K display on a 1080p canvas) are area-averaged, so fine lines and text stop shimmering. 1:1 and enlarged layers cost nothing extra. |
 | **A GPU figure you can trust** | The Performance Monitor reads the card's own utilisation (the same counter RTSS shows) instead of Windows' per-engine counters, which can read far too high. |
@@ -79,7 +86,7 @@ your hardware can produce.** In practice that means:
 | **Setup** | First-run **benchmark** (encoders, compositor, upload, ingest-server ranking) with separate streaming and recording recommendations; quick auto-config wizard |
 | **Organisation** | Profiles, scene collections, **OBS scene-collection import** |
 | **Ease of use** | **Simple mode** by default (switch to Advanced any time), a calmer Advanced layout (one **Project** menu, Record/Stream first, power settings under **More**), **Focus mode**, empty-state tiles and scene templates, a **pre-flight check** before recording or going live, plain-language errors with fix buttons, Undo toasts, a **Ctrl+K command palette**, a first-run tour and troubleshooting page, **Save diagnostics**, an **update check**, and a [user guide](docs/GUIDE.md); accessibility: interface zoom, high-contrast theme, colour-blind meters, reduce motion, visible keyboard focus, keyboard source navigation and AccessKit names |
-| **UI** | Fully modular docks: every card (preview, scenes, sources, mixer, controls, properties, stats, performance, vertical canvas) can be dragged and snapped beside, above, below or into any other dock with a live snap preview, resized, floated, closed and reopened; layout presets, named saved layouts and a layout lock; **custom browser docks** (chat, alerts, activity feeds as live pages, like OBS); **Stats** dock (choose your stats); **Performance Monitor** (per-source CPU/GPU with graphs); layout remembered between sessions |
+| **UI** | Fully modular docks: every card (preview, scenes, sources, mixer, controls, properties, stats, performance, vertical canvas) can be dragged and snapped beside, above, below or into any other dock with a live snap preview, resized, floated, closed and reopened; layout presets, named saved layouts and a layout lock; **custom browser docks** (chat, alerts, activity feeds as live pages, like OBS); **Stats** dock (choose your stats); **Performance Monitor** (per-source CPU/GPU with graphs); **Low GPU mode** (preview-only caps); layout remembered between sessions |
 
 ## Screenshots
 
