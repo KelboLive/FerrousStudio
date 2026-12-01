@@ -14,7 +14,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{FromSample, SampleFormat, SizedSample};
+use cpal::{FromSample, Sample, SampleFormat, SizedSample};
 use crossbeam_channel::{Receiver, Sender};
 use ferrous_core::AudioSettings;
 use parking_lot::Mutex;
@@ -27,6 +27,10 @@ pub const CHANNELS: usize = 2;
 pub const CHUNK_FRAMES: usize = 480;
 /// Interleaved stereo f32 samples.
 pub type Chunk = Arc<Vec<f32>>;
+
+/// Hard ceiling of buffered input per channel: 60 ms. The drift control keeps the queue near
+/// 25 ms, so this only trims real bursts (a source pushing a large block at once).
+const MAX_QUEUE_SAMPLES: usize = CHUNK_FRAMES * CHANNELS * 6;
 
 /// Buffered audio the mixer aims to keep per input channel: about 2.5 chunks.
 const TARGET_QUEUE_MS: f64 = 25.0;
@@ -79,6 +83,61 @@ impl DriftControl {
         }
         0
     }
+}
+
+/// One MMCSS ("Audio") registration. WASAPI callbacks run on cpal's own stream threads, so each
+/// callback thread registers itself the first time it runs; this guard reverts that registration
+/// when the thread exits.
+#[cfg(windows)]
+struct MmcssRegistration(windows::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl MmcssRegistration {
+    fn new() -> Option<Self> {
+        // SAFETY: plain Win32 call; the task name is a NUL-terminated UTF-16 literal and the index
+        // is an out value.
+        unsafe {
+            let mut index = 0u32;
+            let name: Vec<u16> = "Audio\0".encode_utf16().collect();
+            windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW(
+                windows::core::PCWSTR(name.as_ptr()),
+                &mut index,
+            )
+            .ok()
+            .map(Self)
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for MmcssRegistration {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` came from `AvSetMmThreadCharacteristicsW` and is only reverted here.
+        unsafe {
+            let _ = windows::Win32::System::Threading::AvRevertMmThreadCharacteristics(self.0);
+        }
+    }
+}
+
+// Outer `Option` records that an attempt was made, so a failing registration is not retried on
+// every audio callback.
+#[cfg(windows)]
+thread_local! {
+    static MMCSS: std::cell::RefCell<Option<Option<MmcssRegistration>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Registers the calling thread with the Windows multimedia scheduler (class "Audio", as OBS
+/// does) so a 10 ms audio callback keeps its slot while a game or encoder saturates the CPU.
+/// Idempotent, and a no-op away from Windows.
+fn boost_audio_thread() {
+    #[cfg(windows)]
+    MMCSS.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(MmcssRegistration::new());
+        }
+    });
 }
 
 #[derive(Default)]
@@ -201,7 +260,9 @@ impl AudioChannel {
             filters: Mutex::new(filters::FilterChain::default()),
             delay_ms: AtomicU32::new(0),
             delay: Mutex::new(DelayLine::default()),
-            buffer: Arc::default(),
+            // Sized for the mixer's trim point so the real-time capture callback can enqueue its
+            // blocks without allocating.
+            buffer: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_QUEUE_SAMPLES))),
             drift: Mutex::new(DriftControl::default()),
             stream_error: Mutex::new(None),
             permanent,
@@ -587,22 +648,11 @@ fn mix_loop(
 ) {
     // Register with the Windows multimedia scheduler (class "Audio", as OBS does) so the 10 ms mix
     // tick keeps its slot when a game saturates the CPU. The registration ends with the thread.
-    #[cfg(windows)]
-    // SAFETY: plain Win32 call; the task name is a NUL-terminated UTF-16 literal and the index is an out value.
-    unsafe {
-        let mut index = 0u32;
-        let name: Vec<u16> = "Audio\0".encode_utf16().collect();
-        let _ = windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW(
-            windows::core::PCWSTR(name.as_ptr()),
-            &mut index,
-        );
-    }
+    boost_audio_thread();
     let period = Duration::from_millis(10);
     let mut next = Instant::now() + period;
     let n = CHUNK_FRAMES * CHANNELS;
-    // Hard ceiling of 60 ms per channel. The drift control below keeps the queue near 25 ms, so
-    // this only trims real bursts (a source pushing a large block at once).
-    let max_queue = n * 6;
+    let max_queue = MAX_QUEUE_SAMPLES;
     let mut scratch = vec![0f32; n];
     // This thread lives for the whole session, so the per-tick mix buffers are reused instead of
     // allocated fresh every 10 ms (that was up to 6 track buffers plus the monitor buffer, 7
@@ -860,12 +910,45 @@ fn open_monitor(
     }
     .ok_or_else(|| anyhow::anyhow!("output device not found"))?;
     let config = device.default_output_config()?;
-    if config.sample_format() != SampleFormat::F32 {
-        anyhow::bail!(
-            "monitor device format {} not supported",
-            config.sample_format()
-        );
+    let stream = monitor_stream(&device, &config, rx, monitor)?;
+    stream.play()?;
+    Ok(stream)
+}
+
+/// Builds the monitoring output in whatever format the endpoint prefers (an HDMI receiver is
+/// typically 16- or 24-bit), converting from the mixer's f32 with cpal's sample conversion.
+fn monitor_stream(
+    device: &cpal::Device,
+    config: &cpal::SupportedStreamConfig,
+    rx: Receiver<Chunk>,
+    monitor: Arc<Mutex<Option<Sender<Chunk>>>>,
+) -> anyhow::Result<cpal::Stream> {
+    match config.sample_format() {
+        SampleFormat::F32 => monitor_typed::<f32>(device, config, rx, monitor),
+        SampleFormat::F64 => monitor_typed::<f64>(device, config, rx, monitor),
+        SampleFormat::I8 => monitor_typed::<i8>(device, config, rx, monitor),
+        SampleFormat::I16 => monitor_typed::<i16>(device, config, rx, monitor),
+        SampleFormat::I24 => monitor_typed::<cpal::I24>(device, config, rx, monitor),
+        SampleFormat::I32 => monitor_typed::<i32>(device, config, rx, monitor),
+        SampleFormat::I64 => monitor_typed::<i64>(device, config, rx, monitor),
+        SampleFormat::U8 => monitor_typed::<u8>(device, config, rx, monitor),
+        SampleFormat::U16 => monitor_typed::<u16>(device, config, rx, monitor),
+        SampleFormat::U24 => monitor_typed::<cpal::U24>(device, config, rx, monitor),
+        SampleFormat::U32 => monitor_typed::<u32>(device, config, rx, monitor),
+        SampleFormat::U64 => monitor_typed::<u64>(device, config, rx, monitor),
+        other => anyhow::bail!("monitor device format {other} not supported"),
     }
+}
+
+fn monitor_typed<T>(
+    device: &cpal::Device,
+    config: &cpal::SupportedStreamConfig,
+    rx: Receiver<Chunk>,
+    monitor: Arc<Mutex<Option<Sender<Chunk>>>>,
+) -> anyhow::Result<cpal::Stream>
+where
+    T: SizedSample + FromSample<f32>,
+{
     let channels = config.channels() as usize;
     let mut resampler = LinearResampler::new(SAMPLE_RATE, config.sample_rate());
     // Sized up front so the realtime callback doesn't allocate (~100 ms cap plus one block of headroom).
@@ -874,7 +957,8 @@ fn open_monitor(
     let mut tmp: Vec<f32> = Vec::with_capacity(16 * 1024);
     let stream = device.build_output_stream(
         config.config(),
-        move |out: &mut [f32], _: &cpal::OutputCallbackInfo| {
+        move |out: &mut [T], _: &cpal::OutputCallbackInfo| {
+            boost_audio_thread();
             while let Ok(chunk) = rx.try_recv() {
                 tmp.clear();
                 resampler.process(&chunk, &mut tmp);
@@ -887,16 +971,10 @@ fn open_monitor(
             }
             // Nothing monitored: no chunk is being sent, so the device just needs silence.
             if queue.is_empty() {
-                out.fill(0.0);
+                out.fill(T::from_sample(0.0));
                 return;
             }
-            for frame in out.chunks_exact_mut(channels.max(1)) {
-                let l = queue.pop_front().unwrap_or(0.0);
-                let r = queue.pop_front().unwrap_or(0.0);
-                for (i, s) in frame.iter_mut().enumerate() {
-                    *s = if i % 2 == 0 { l } else { r };
-                }
-            }
+            fill_monitor_out(out, &mut queue, channels);
         },
         move |e| {
             // A lost monitor device would otherwise keep the mixer sending chunks into a stream
@@ -906,8 +984,29 @@ fn open_monitor(
         },
         None,
     )?;
-    stream.play()?;
     Ok(stream)
+}
+
+/// Writes one output block from the interleaved-stereo queue, converting to the device's sample
+/// type. Every output frame consumes exactly one stereo frame from the queue. Stereo (and
+/// multichannel, kept as L/R alternating) output is unchanged; a mono endpoint gets one
+/// downmixed sample per frame instead of dropping a side.
+fn fill_monitor_out<T>(out: &mut [T], queue: &mut VecDeque<f32>, channels: usize)
+where
+    T: Sample + FromSample<f32>,
+{
+    let channels = channels.max(1);
+    for frame in out.chunks_exact_mut(channels) {
+        let l = queue.pop_front().unwrap_or(0.0);
+        let r = queue.pop_front().unwrap_or(0.0);
+        if channels == 1 {
+            frame[0] = T::from_sample((l + r) * 0.5);
+        } else {
+            for (i, s) in frame.iter_mut().enumerate() {
+                *s = T::from_sample(if i % 2 == 0 { l } else { r });
+            }
+        }
+    }
 }
 
 fn build_stream(
@@ -945,6 +1044,7 @@ where
     let stream = device.build_input_stream(
         config.config(),
         move |data: &[T], _: &cpal::InputCallbackInfo| {
+            boost_audio_thread();
             stereo.clear();
             for frame in data.chunks_exact(channels.max(1)) {
                 let l = frame[0].to_sample::<f32>();
@@ -986,6 +1086,56 @@ mod level_tap_tests {
         assert!((l.rms[0] - 0.5).abs() < 1e-4);
         assert!((l.rms[1] - (0.5f32).sqrt()).abs() < 1e-3, "{}", l.rms[1]);
         assert!(t.take().is_none(), "take resets");
+    }
+}
+
+#[cfg(test)]
+mod monitor_tests {
+    use super::*;
+
+    #[test]
+    fn stereo_output_is_unchanged() {
+        let src = [0.1f32, -0.2, 0.3, -0.4];
+        let mut queue = VecDeque::from(src);
+        let mut out = [0f32; 4];
+        fill_monitor_out(&mut out, &mut queue, 2);
+        assert_eq!(out, src);
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn integer_endpoints_use_cpal_conversion() {
+        // 16-bit: half scale, and a full-scale positive sample saturates instead of wrapping.
+        let mut queue = VecDeque::from([0.5f32, -0.5, 0.0, 1.0]);
+        let mut out = [0i16; 4];
+        fill_monitor_out(&mut out, &mut queue, 2);
+        assert_eq!(out, [16_384, -16_384, 0, i16::MAX]);
+
+        // 24-bit: the same values in dasp's I24 representation.
+        let mut queue = VecDeque::from([0.5f32, -0.5]);
+        let mut out = [cpal::I24::new_unchecked(0); 2];
+        fill_monitor_out(&mut out, &mut queue, 2);
+        assert_eq!(out[0].inner(), 4_194_304);
+        assert_eq!(out[1].inner(), -4_194_304);
+    }
+
+    #[test]
+    fn mono_writes_one_downmixed_sample_per_frame() {
+        // Two stereo frames in, two mono frames out: one queue frame per output frame, both
+        // sides kept (not just the left one).
+        let mut queue = VecDeque::from([0.5f32, 0.25, -1.0, 0.0]);
+        let mut out = [0f32; 2];
+        fill_monitor_out(&mut out, &mut queue, 1);
+        assert_eq!(out, [0.375, -0.5]);
+        assert!(queue.is_empty(), "one stereo frame per output frame");
+    }
+
+    #[test]
+    fn short_queue_is_zero_filled_not_panicked() {
+        let mut queue = VecDeque::from([0.25f32]);
+        let mut out = [1f32; 2];
+        fill_monitor_out(&mut out, &mut queue, 2);
+        assert_eq!(out, [0.25, 0.0]);
     }
 }
 
