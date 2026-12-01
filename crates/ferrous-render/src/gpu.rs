@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use ferrous_core::VideoFrame;
 
@@ -21,6 +21,7 @@ struct Params {
     opacity: vec4<f32>,  // x = opacity, y = cos, z = sin, w = 1 if rotated (soft edges)
     canvas: vec4<f32>,   // canvas width, height
     mode: vec4<f32>,     // x = scale filter, y = blend mode (see ScaleFilter / BlendMode)
+    src: vec4<f32>,      // source texture width, height
 };
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var tex: texture_2d<f32>;
@@ -56,7 +57,7 @@ fn vs(@builtin(vertex_index) i: u32) -> VsOut {
 // lines vanish or shimmer), so shrunk layers average an n x n grid of taps over the pixel's footprint
 // (premultiplied, so transparent edges don't bleed). 1:1 and upscaled layers keep the single tap.
 fn shrink_sample(uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
-    let dims = vec2<f32>(textureDimensions(tex));
+    let dims = p.src.xy;
     let r = max(length(dx * dims), length(dy * dims));
     if (r <= 1.25) {
         return textureSampleLevel(tex, samp, uv, 0.0);
@@ -79,7 +80,7 @@ fn shrink_sample(uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
 }
 
 fn texel(ip: vec2<i32>) -> vec4<f32> {
-    let d = vec2<i32>(textureDimensions(tex));
+    let d = vec2<i32>(p.src.xy);
     return textureLoad(tex, clamp(ip, vec2<i32>(0, 0), d - vec2<i32>(1, 1)), 0);
 }
 
@@ -109,7 +110,7 @@ fn lanczos_w(x: f32) -> f32 {
 
 // Bicubic (4 x 4 taps) or Lanczos-3 (6 x 6), premultiplied so transparent edges don't bleed.
 fn kernel_sample(uv: vec2<f32>, lanczos: bool) -> vec4<f32> {
-    let d = vec2<f32>(textureDimensions(tex));
+    let d = p.src.xy;
     let pos = uv * d - 0.5;
     let base = floor(pos);
     let f = pos - base;
@@ -141,7 +142,7 @@ fn fs(i: VsOut) -> @location(0) vec4<f32> {
     var c: vec4<f32>;
     switch u32(p.mode.x + 0.5) {
         case 1u: {
-            c = texel(vec2<i32>(floor(i.uv * vec2<f32>(textureDimensions(tex)))));
+            c = texel(vec2<i32>(floor(i.uv * p.src.xy)));
         }
         case 2u: {
             c = textureSampleLevel(tex, samp, i.uv, 0.0);
@@ -182,6 +183,8 @@ struct Params {
     opacity: [f32; 4],
     canvas: [f32; 4],
     mode: [f32; 4],
+    /// Source texture size, so the shader does not have to ask the texture every tap.
+    src: [f32; 4],
 }
 
 /// The layer pipeline for one blend mode. The canvas alpha is never touched (it stays opaque, like
@@ -841,7 +844,17 @@ impl YuvPass {
 /// Source textures no longer on screen, kept for reuse: a live source
 /// brings a new frame every tick, and uploading into an existing texture
 /// is much cheaper than creating (and destroying) one per frame.
-const SPARE_TEXTURES: usize = 8;
+const SPARE_TEXTURES: usize = 4;
+
+/// Full-screen passes below overwrite every pixel of their target, so they load it instead of
+/// clearing it first. The composite pass keeps its clear (it starts the canvas from black).
+const OVERWRITE: wgpu::LoadOp<wgpu::Color> = wgpu::LoadOp::Load;
+
+/// `FERROUS_GPU_STATS` is read once for the process, not once per composition.
+fn gpu_stats() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("FERROUS_GPU_STATS").is_some())
+}
 
 /// NV12 conversion passes timed per frame (the rest still run, just unmeasured).
 const YUV_TIMED: u32 = 4;
@@ -1651,7 +1664,8 @@ impl GpuCompositor {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        // The quad covers the whole target, so there is nothing to clear first.
+                        load: OVERWRITE,
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -1934,6 +1948,7 @@ impl GpuCompositor {
                 ],
                 canvas: [cw, ch, 0.0, 0.0],
                 mode: [t.scale_filter as u8 as f32, t.blend as u8 as f32, 0.0, 0.0],
+                src: [tw, th, 0.0, 0.0],
             };
             staged.resize((bind_groups.len() + 1) * stride, 0);
             let at = bind_groups.len() * stride;
@@ -1983,7 +1998,7 @@ impl GpuCompositor {
         self.layer_binds.retain(|_, (_, used)| *used == frames);
 
         // Opt-in diagnostics for tracking GPU-resident resources across a long session.
-        if std::env::var_os("FERROUS_GPU_STATS").is_some() && frames.is_multiple_of(300) {
+        if gpu_stats() && frames.is_multiple_of(300) {
             #[cfg(windows)]
             log::info!(
                 "GPU stats: {frames} frames, cache {}, shared {}, fences {}, binds {}, spare {}/{}, encoders {}, preview gen {}",
@@ -2655,7 +2670,8 @@ impl PreviewPass {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        // The quad covers the whole target, so there is nothing to clear first.
+                        load: OVERWRITE,
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -2883,7 +2899,8 @@ impl Nv12Pass {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        // The quad covers the whole target, so there is nothing to clear first.
+                        load: OVERWRITE,
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -3355,6 +3372,44 @@ mod tests {
                 "bottom rows come only from the unfiltered layer"
             );
         }
+    }
+
+    /// A filter pass whose views did not change reuses last frame's bind group; the parameters are
+    /// supplied through the dynamic offset, so the output stays the same.
+    #[test]
+    fn filter_bind_groups_are_reused_across_frames() {
+        let Some(mut g) = gpu(96, 64) else { return };
+        let f = varied(96, 64);
+        let plan = [GpuFilter::Scroll { dx: 5.0, dy: 0.0 }];
+        let draw = |g: &mut GpuCompositor| {
+            g.compose_into(
+                &[Layer {
+                    frame: &f,
+                    transform: Transform::default(),
+                    filters: &plan,
+                }],
+                Vec::new(),
+                false,
+            )
+        };
+        let first = draw(&mut g);
+        let first_binds = g.fx.as_ref().unwrap().bind_cache_len();
+        let second = draw(&mut g);
+        let second_binds = g.fx.as_ref().unwrap().bind_cache_len();
+        assert_eq!(
+            first.data, second.data,
+            "the cached bind group changed the frame"
+        );
+        assert_eq!(
+            first_binds, second_binds,
+            "a new bind group was made for an unchanged filter pass"
+        );
+    }
+
+    /// Passes that draw a full-screen quad over their whole target must not pay for a clear.
+    #[test]
+    fn overwrite_passes_load_instead_of_clearing() {
+        assert!(matches!(OVERWRITE, wgpu::LoadOp::Load));
     }
 
     /// Each blend mode and scale filter draws the same picture on the GPU as on the CPU.
