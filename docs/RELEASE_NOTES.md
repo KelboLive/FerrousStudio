@@ -12,9 +12,9 @@ plugin. Prefer no installer? Use the portable zip and run `Ferrous Studio.exe`.
 ## Performance and latency
 
 - **Plugin editors no longer pause the sound.** The VST3 panel draws from a snapshot taken under a
-  short lock instead of holding the audio chain while it paints; loading a plugin or changing its
-  state no longer stops the mix. Editor creation is bounded, so a plugin that never answers cannot
-  hang the window, and the per-block bookkeeping is reused rather than allocated every 10 ms.
+  short lock instead of holding the audio chain while it paints, so keeping an editor open no longer
+  adds audio dropouts. Editor creation is bounded, so a plugin that never answers cannot hang the
+  window, and the per-block bookkeeping is reused rather than allocated every 10 ms.
 - **Audio stays in step with the clock.** Each channel is drift-corrected toward a 25 ms queue, and
   a gentle correction is applied only when the depth leaves a 5 ms deadband, so a sound card that
   runs slightly fast or slow no longer accumulates delay or starves. Subscriber queues hold about
@@ -52,8 +52,8 @@ plugin. Prefer no installer? Use the portable zip and run `Ferrous Studio.exe`.
   release a texture still in use; repeats now decode pixel-identical and real frames advance.
 - **Slow work leaves the window.** Setup and preset benchmarks cancel on close and refuse a second
   run; OBS import, the diagnostics ZIP and screenshots run on workers with progress and cancel;
-  scene collections are compared off the UI thread and written by one coalescing worker; and the
-  GoXLR probe runs in the background.
+  scene collections are compared at a throttled rate and written by one coalescing worker (explicit
+  saves still wait for disk); and the GoXLR probe runs in the background.
 - **Docks draw less.** Stats, Performance, Mixer and Properties cache their snapshots at the sample
   rate, pad hotkeys and the source-projector title are cached until they change, and the Petals
   background is baked into one repeating texture instead of drawing thousands of circles a frame.

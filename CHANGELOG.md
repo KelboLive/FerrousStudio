@@ -13,8 +13,7 @@ and diagnostics no longer block the window. There are no new features and no pro
 ### Performance and latency
 - **VST3**: the editor draws from a snapshot instead of holding the audio chain lock; parameter and
   state saves take short locks, per-block arrays are reused, editor creation is a detached worker
-  with a deadline, and a new filter chain is prepared then swapped in.
-- **Audio**: per-channel drift correction targets a 25 ms queue with a 5 ms deadband; subscriber
+  with a deadline, and a new filter chain is prepared then swapped in.- **Audio**: per-channel drift correction targets a 25 ms queue with a 5 ms deadband; subscriber
   queues are about 80 ms with counted drops; dead device streams clear the channel and expose the
   error; every output track gets asynchronous resampling, one write per 10 ms chunk and a write
   timeout; the Soundboard pushes nothing while idle.
