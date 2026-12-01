@@ -4164,7 +4164,7 @@ impl AuxPreviewPass {
 
 /// How many auxiliary widgets (multiview thumbs, projectors) can keep a one-call-late picture in
 /// flight at once. The engine updates a handful; the least recently used is drained past this.
-const AUX_DEFERRED_MAX: usize = 8;
+const AUX_DEFERRED_MAX: usize = 32;
 
 /// One caller's pipelined auxiliary preview: its output-sized pass and read-back buffer, the
 /// geometry the picture in flight was made for, and the submission whose mapping is pending.

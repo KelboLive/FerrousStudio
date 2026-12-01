@@ -2601,6 +2601,68 @@ fn timings_wanted(dock: bool, forced: bool) -> bool {
     dock || forced
 }
 
+/// What one deferred auxiliary preview key stands for. A multiview thumbnail is identified by its
+/// scene's name, so reordering the scene list doesn't hand a scene's picture to another thumbnail;
+/// the source projector is identified by the watched item's id, so switching sources gets a fresh
+/// key instead of the old source's picture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AuxPreviewId {
+    Multiview(String),
+    Projector(u64),
+}
+
+/// How many deferred auxiliary keys the engine keeps alive at once. It matches the renderer's own
+/// bound (`AUX_DEFERRED_MAX`, 8): the engine never grows the key set past what the renderer can keep
+/// in flight, so the renderer's LRU never evicts a key the engine still updates.
+const AUX_PREVIEW_KEYS_MAX: usize = 32;
+
+/// One stable key per auxiliary preview widget (P0-3). Keys are allocated the first time a widget
+/// asks and reused on every later frame — never one key per frame, which would be a new widget to
+/// the renderer on every call and leave its one-call-late picture never handed back. Keys are never
+/// reused for a different widget either (that would hand one widget's picture to another); a widget
+/// that fell out of the bounded live set simply primes again. The live set keeps its least recently
+/// used `AUX_PREVIEW_KEYS_MAX` widgets, like the renderer's own LRU.
+struct AuxPreviewKeys {
+    next: u64,
+    uses: u64,
+    /// `(widget, key, last use)`.
+    live: Vec<(AuxPreviewId, u64, u64)>,
+}
+
+impl AuxPreviewKeys {
+    fn new() -> Self {
+        Self {
+            next: 1,
+            uses: 0,
+            live: Vec::new(),
+        }
+    }
+
+    /// The key for `id`, allocated on first sight and stable afterwards.
+    fn key(&mut self, id: AuxPreviewId) -> u64 {
+        self.uses += 1;
+        if let Some((_, key, used)) = self.live.iter_mut().find(|(w, _, _)| *w == id) {
+            *used = self.uses;
+            return *key;
+        }
+        let key = self.next;
+        self.next += 1;
+        self.live.push((id, key, self.uses));
+        while self.live.len() > AUX_PREVIEW_KEYS_MAX {
+            let Some((i, _)) = self
+                .live
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (_, _, used))| *used)
+            else {
+                break;
+            };
+            self.live.swap_remove(i);
+        }
+        key
+    }
+}
+
 fn render_loop(
     shared: Arc<Shared>,
     audio: Arc<AudioEngine>,
@@ -2685,6 +2747,8 @@ fn render_loop(
     let mut last_sync = Instant::now();
     let (mut last_multiview, mut multiview_next) = (Instant::now(), 0usize);
     let mut last_source_view = Instant::now();
+    // The stable one-per-widget keys the deferred auxiliary previews (multiview, projector) use.
+    let mut aux_keys = AuxPreviewKeys::new();
     // Buffers the previews were last made from: an unchanged canvas (a
     // memoised static scene) needs no new preview and no texture upload.
     let mut preview_src: Option<Arc<Vec<u8>>> = None;
@@ -3740,9 +3804,16 @@ fn render_loop(
                 last_multiview = Instant::now();
                 let (n, idx) = (scenes.scenes.len(), multiview_next % scenes.scenes.len());
                 multiview_next += 1;
+                // Keep the thumb list the right shape while each thumb's first deferred picture is
+                // still in flight: a thumbs-only UI zips it with the scenes.
+                shared.multiview_thumbs.lock().resize(n, None);
                 // The size `preview_rgba(canvas, 360)` used to make (360x203 on a 1440p canvas).
                 let out = multiview_size(compositor.size());
-                if let Some((rgba, (w, h))) = compose_scene_auxiliary_preview(
+                // One key per scene, kept while it is in the live set: never a key per frame.
+                let key = aux_keys.key(AuxPreviewId::Multiview(scenes.scenes[idx].name.clone()));
+                // One call late: `None` keeps the thumb's previous picture until the next one lands.
+                if let Some((rgba, (w, h))) = compose_scene_auxiliary_preview_deferred(
+                    key,
                     &scenes.scenes[idx],
                     Some(&scenes),
                     &mut cache,
@@ -3753,7 +3824,6 @@ fn render_loop(
                     serial += 1;
                     {
                         let mut t = shared.multiview_thumbs.lock();
-                        t.resize(n, None);
                         t[idx] = Some(Arc::new(PreviewFrame {
                             width: w,
                             height: h,
@@ -3804,8 +3874,12 @@ fn render_loop(
                     let (w, h) = projector_size((sw, sh), fit, compositor.size());
                     if w > 0 && h > 0 {
                         // Only the item's own rectangle is read back, at 1:1, as RGBA: the same
-                        // pixels the old full-canvas compose + row crop cut out.
-                        if let Some((rgba, _)) = compose_scene_auxiliary_preview(
+                        // pixels the old full-canvas compose + row crop cut out. One key per watched
+                        // item, kept while it is live; `None` keeps the previous frame until the
+                        // next one lands, one 30 fps interval late.
+                        let key = aux_keys.key(AuxPreviewId::Projector(id));
+                        if let Some((rgba, _)) = compose_scene_auxiliary_preview_deferred(
+                            key,
                             &scene,
                             Some(&scenes),
                             &mut cache,
@@ -4649,17 +4723,12 @@ fn compose_nested(
 }
 
 /// Composes a scene for an auxiliary picture and reads back only an RGBA preview, without touching
-/// the program preview or the memo (see [`Renderer::compose_auxiliary_preview`]). `out_size` is the
-/// preview size; `crop` is a canvas rectangle sampled into it (`None` for the whole canvas).
-///
-/// P0-3 (deferred, engine side): the renderer now offers
-/// `Renderer::compose_auxiliary_preview_deferred(key, layers, out_size, crop)`, the non-blocking form
-/// of this call: it submits a target-sized auxiliary pass and returns the previous call's picture for
-/// `key` (one call late, exactly like the pipelined program read-back), `None` until the second call.
-/// The engine half is to keep one key per auxiliary picture (a multiview thumb index, a projector
-/// item id), call the deferred form on the same cadence, publish whatever arrives, and use a new key
-/// when the target changes — never the blocking `compose_auxiliary_preview` on the render thread.
-fn compose_scene_auxiliary_preview(
+/// the program preview or the memo. `key` is the widget's stable deferred key (see
+/// [`AuxPreviewKeys`]): the renderer submits `out_size`'s picture now and returns the previous call's
+/// for `key`, so the render thread never waits on the read-back. `out_size` is the preview size;
+/// `crop` is a canvas rectangle sampled into it (`None` for the whole canvas).
+fn compose_scene_auxiliary_preview_deferred(
+    key: u64,
     scene: &ferrous_core::Scene,
     all: Option<&SceneCollection>,
     cache: &mut HashMap<u64, CachedSource>,
@@ -4669,7 +4738,7 @@ fn compose_scene_auxiliary_preview(
 ) -> Option<(Vec<u8>, (u32, u32))> {
     let collected = collect_scene_layers(scene, all, cache, compositor, 0);
     let layers = collected.layers();
-    compositor.compose_auxiliary_preview(&layers, out_size, crop)
+    compositor.compose_auxiliary_preview_deferred(key, &layers, out_size, crop)
 }
 
 /// The multiview thumbnail width (the UI shows them at 360 pixels across).
@@ -6508,6 +6577,99 @@ mod auxiliary_preview_tests {
         // 333 * 0.75 = 249.75 -> 250; 177 * 0.75 = 132.75 -> 133 (the old crop's rounding).
         assert_eq!(projector_size((333, 177), 0.75, canvas), (250, 133));
         assert_eq!(projector_size((4000, 3000), 1.0, canvas), (1920, 1080));
+    }
+
+    /// P0-3: the engine hands the deferred renderer one key per widget, not one per frame. The same
+    /// widget keeps its key on every frame, different widgets never share one (a picture would be
+    /// handed across), and the live set never grows past the renderer's own LRU bound.
+    #[test]
+    fn deferred_preview_keys_are_per_widget_and_bounded() {
+        let mut keys = AuxPreviewKeys::new();
+        let projector = AuxPreviewId::Projector(7);
+        let cam = keys.key(projector.clone());
+        // 120 frames of the same projector keep the same key: no per-frame growth.
+        for _ in 0..120 {
+            assert_eq!(keys.key(projector.clone()), cam);
+        }
+        let thumb = AuxPreviewId::Multiview("Scene 1".to_owned());
+        let first_thumb = keys.key(thumb.clone());
+        assert_ne!(first_thumb, cam, "two widgets must not share a key");
+        for _ in 0..120 {
+            assert_eq!(keys.key(thumb.clone()), first_thumb);
+        }
+        // A rename is a different widget: it gets a new key, never the old scene's picture.
+        let renamed = AuxPreviewId::Multiview("Scene 1 (renamed)".to_owned());
+        assert_ne!(keys.key(renamed), first_thumb);
+        // Widgets past the renderer's cap do not grow the key set.
+        for i in 0..64 {
+            keys.key(AuxPreviewId::Multiview(format!("Scene {i}")));
+            assert!(
+                keys.live.len() <= AUX_PREVIEW_KEYS_MAX,
+                "{} live keys",
+                keys.live.len()
+            );
+        }
+        assert_eq!(keys.live.len(), AUX_PREVIEW_KEYS_MAX);
+    }
+
+    /// P0-3: two consecutive deferred calls for one key return nothing the first time (the widget
+    /// keeps the picture it had) and the first picture the second time, at the requested size.
+    /// Skipped without a GPU: the CPU path has nothing to pipeline and answers every call.
+    #[test]
+    fn two_deferred_preview_calls_yield_a_frame_on_the_second() {
+        std::env::set_var("FERROUS_FORCE_GPU", "1");
+        let (mut compositor, err) = Renderer::new(160, 90, true);
+        if err.is_some() || !compositor.is_gpu() {
+            eprintln!("no GPU; skipping");
+            return;
+        }
+        let mut scenes = SceneCollection::default();
+        scenes.scenes = vec![ferrous_core::Scene::new("A")];
+        scenes.add_item_to(
+            0,
+            "card",
+            SourceConfig::Color {
+                bgra: [20, 40, 60, 255],
+                width: 160,
+                height: 90,
+            },
+        );
+        let env = SourceEnv {
+            fps: 60,
+            ffmpeg: PathBuf::from("ffmpeg"),
+            mixer: Arc::new(Mixer::default()),
+        };
+        let mut cache = HashMap::new();
+        let shown = shown_items(&scenes, 0, None, None, &[]);
+        sync_sources(&mut cache, &scenes, &env, &shown);
+        for item in scenes.scenes[0].items.clone() {
+            for _ in 0..100 {
+                if item_frame(&mut cache, &item).is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        let out = multiview_size(compositor.size());
+        let frame = |c: &mut HashMap<u64, CachedSource>, r: &mut Renderer| {
+            compose_scene_auxiliary_preview_deferred(
+                1,
+                &scenes.scenes[0],
+                Some(&scenes),
+                c,
+                r,
+                out,
+                None,
+            )
+        };
+        assert!(
+            frame(&mut cache, &mut compositor).is_none(),
+            "the first deferred call must not wait for a picture"
+        );
+        let (rgba, (w, h)) = frame(&mut cache, &mut compositor)
+            .expect("the second call returns the first call's picture");
+        assert_eq!((w, h), out);
+        assert_eq!(rgba.len(), (out.0 * out.1 * 4) as usize);
     }
 }
 
