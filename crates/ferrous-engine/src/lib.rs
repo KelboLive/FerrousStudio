@@ -668,7 +668,7 @@ fn zero_copy_config(
         preset,
         keyframe_interval_frames: keyint * fps,
         lookahead: !live && matches!(rate, Rate::Quality(_) | Rate::Vbr(_)),
-        multipass: true,
+        multipass: !live,
         bframes: e.b_frames.min(4),
         // Recordings only for now (see the note in ferrous-nvenc on the TikTok freeze).
         b_ref: matches!(cfg.target, Target::File { .. }),

@@ -76,7 +76,7 @@ pub fn bench_encoder(
             "-vf",
             &format!("format={}", ferrous_encode::args::encoder_pix_fmt(enc.name)),
         ])
-        .args(ferrous_encode::args::video_args(&es, fps))
+        .args(ferrous_encode::args::video_args(&es, fps, false))
         .args(["-f", "null", "-"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
