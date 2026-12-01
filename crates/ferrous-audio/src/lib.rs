@@ -384,7 +384,12 @@ impl AudioEngine {
                             Err(e2) => log::warn!("\"{}\" unavailable: {e2}", e.name),
                         }
                     }
-                    // Monitoring output: plays the mix of channels set to monitor.
+                    // Monitoring output: plays the mix of channels set to monitor. Opened once at
+                    // startup and kept open even when nothing is being monitored (the mixer then
+                    // sends no chunks at all, so the callback just writes silence): tearing a
+                    // WASAPI stream down and reopening it per monitoring toggle would open the
+                    // device from the mixer thread, which can block for hundreds of ms and glitch
+                    // every other output.
                     let (mon_tx, mon_rx) = crossbeam_channel::bounded::<Chunk>(50);
                     match open_monitor(&host, settings.monitor_device.as_deref(), mon_rx) {
                         Ok(s) => {
@@ -467,6 +472,13 @@ fn mix_loop(
     // Keep at most 60 ms queued per channel so clock drift can't build latency.
     let max_queue = n * 6;
     let mut scratch = vec![0f32; n];
+    // This thread lives for the whole session, so the per-tick mix buffers are reused instead of
+    // allocated fresh every 10 ms (that was up to 6 track buffers plus the monitor buffer, 7
+    // mallocs + memsets 100 times a second). `Arc::make_mut` hands back the same `Vec` when no
+    // subscriber still holds the chunk we shipped last tick, which is the normal case; if one is
+    // still held it copies rather than corrupting the audio they're playing.
+    let mut chunks: Vec<Chunk> = (0..MAX_TRACKS).map(|_| Arc::new(Vec::new())).collect();
+    let mut mon: Chunk = Arc::new(Vec::new());
     while !stop.load(Ordering::Relaxed) {
         let now = Instant::now();
         if next > now {
@@ -487,27 +499,34 @@ fn mix_loop(
 
         // Only mix tracks someone consumes; track 1 always (master meters).
         let wanted = subs.lock().iter().fold(1u32, |m, sub| m | 1 << sub.track);
-        let mut tracks: Vec<Vec<f32>> = (0..MAX_TRACKS)
-            .map(|t| {
-                if wanted & (1 << t) != 0 {
-                    vec![0f32; n]
-                } else {
-                    Vec::new()
-                }
-            })
-            .collect();
-        let mut mon = vec![0f32; n];
+        for (t, chunk) in chunks.iter_mut().enumerate() {
+            let mix = Arc::make_mut(chunk);
+            if wanted & (1 << t) != 0 {
+                // `resize` then `fill` is one vectorised memset per tick; `clear`/`resize` alone
+                // zeroes element by element and measured 7x slower.
+                mix.resize(n, 0.0);
+                mix.fill(0.0);
+            } else {
+                mix.clear();
+            }
+        }
+        // Nothing to monitor means the monitor output has nothing to play, so don't even fill a
+        // buffer for it (the stream itself stays open: see the note where it is opened).
+        let monitor_open = monitor.lock().is_some();
         let mut any_monitor = false;
         for ch in &channels {
             drain(&ch.buffer, &mut scratch, max_queue);
             let delay = ch.delay_ms() as usize * SAMPLE_RATE as usize / 1000 * CHANNELS;
+            // Delay always runs: it holds audio back by time, so it has to keep consuming
+            // samples even while the channel is muted or unmuting would replay stale audio.
             ch.delay.lock().process(&mut scratch, delay);
-            ch.filters.lock().process(&mut scratch);
-            let gain = if ch.muted() {
-                0.0
-            } else {
-                ch.volume() * ch.duck()
-            };
+            let muted = ch.muted();
+            if !muted {
+                // Muted channels are scaled to zero below, so running a VST3 or RNNoise on their
+                // samples only burns CPU (RNNoise alone is a few percent of a core per mic).
+                ch.filters.lock().process(&mut scratch);
+            }
+            let gain = if muted { 0.0 } else { ch.volume() * ch.duck() };
             let mut pk = 0f32;
             for s in scratch.iter_mut() {
                 *s *= gain;
@@ -516,9 +535,15 @@ fn mix_loop(
             decay(&ch.peak, pk);
             ch.levels.feed(&scratch);
             let mode = ch.monitor();
-            if mode != MonitorMode::Off {
-                any_monitor = true;
-                for (m, s) in mon.iter_mut().zip(&scratch) {
+            if mode != MonitorMode::Off && monitor_open {
+                let out = Arc::make_mut(&mut mon);
+                if !any_monitor {
+                    // First monitored channel this tick: start from silence.
+                    out.resize(n, 0.0);
+                    out.fill(0.0);
+                    any_monitor = true;
+                }
+                for (m, s) in out.iter_mut().zip(&scratch) {
                     *m += *s;
                 }
             }
@@ -526,8 +551,9 @@ fn mix_loop(
                 continue;
             }
             let mask = ch.tracks() & wanted;
-            for (t, mix) in tracks.iter_mut().enumerate() {
+            for (t, chunk) in chunks.iter_mut().enumerate() {
                 if mask & (1 << t) != 0 {
+                    let mix = Arc::make_mut(chunk);
                     for (m, s) in mix.iter_mut().zip(&scratch) {
                         *m += *s;
                     }
@@ -535,20 +561,19 @@ fn mix_loop(
             }
         }
         let mut peaks = [0f32; 2];
-        let chunks: Vec<Chunk> = tracks
-            .into_iter()
-            .enumerate()
-            .map(|(t, mut mix)| {
-                for (i, s) in mix.iter_mut().enumerate() {
-                    *s = s.clamp(-1.0, 1.0);
-                    if t == 0 {
-                        peaks[i % 2] = peaks[i % 2].max(s.abs());
-                    }
+        for (t, chunk) in chunks.iter_mut().enumerate() {
+            if wanted & (1 << t) == 0 {
+                continue;
+            }
+            let mix = Arc::make_mut(chunk);
+            for (i, s) in mix.iter_mut().enumerate() {
+                *s = s.clamp(-1.0, 1.0);
+                if t == 0 {
+                    peaks[i % 2] = peaks[i % 2].max(s.abs());
                 }
-                Arc::new(mix)
-            })
-            .collect();
-        mixer.master_levels.feed(&chunks[0]);
+            }
+        }
+        mixer.master_levels.feed(&chunks[0][..]);
         decay(&mixer.master_peak[0], peaks[0]);
         decay(&mixer.master_peak[1], peaks[1]);
 
@@ -559,16 +584,20 @@ fn mix_loop(
             });
         let mut m = monitor.lock();
         if let Some(tx) = m.as_ref() {
-            if !any_monitor {
-                mon.fill(0.0);
-            }
-            for s in mon.iter_mut() {
-                *s = s.clamp(-1.0, 1.0);
-            }
-            if let Err(crossbeam_channel::TrySendError::Disconnected(_)) =
-                tx.try_send(Arc::new(mon))
-            {
-                *m = None;
+            // Only ship audio while something is being monitored. Sending silence every tick
+            // makes the output callback resample and queue 100 chunks/s for nothing, and those
+            // zero chunks also delay the first real audio by up to the queue's ~100 ms cap when
+            // monitoring is switched back on.
+            if any_monitor {
+                let out = Arc::make_mut(&mut mon);
+                for s in out.iter_mut() {
+                    *s = s.clamp(-1.0, 1.0);
+                }
+                if let Err(crossbeam_channel::TrySendError::Disconnected(_)) =
+                    tx.try_send(mon.clone())
+                {
+                    *m = None;
+                }
             }
         }
     }
@@ -683,6 +712,11 @@ fn open_monitor(
             let cap = (SAMPLE_RATE as usize / 10) * CHANNELS;
             while queue.len() > cap {
                 queue.pop_front();
+            }
+            // Nothing monitored: no chunk is being sent, so the device just needs silence.
+            if queue.is_empty() {
+                out.fill(0.0);
+                return;
             }
             for frame in out.chunks_exact_mut(channels.max(1)) {
                 let l = queue.pop_front().unwrap_or(0.0);
