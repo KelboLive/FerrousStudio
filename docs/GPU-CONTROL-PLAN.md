@@ -28,6 +28,35 @@ a measured bandwidth or from pass counts, `[D]` documented by Microsoft/NVIDIA/O
 tree.
 
 **Effort scale** (same as LOW-GPU-MODE §8): **S** ≤ ~150 changed lines + tests, **M** ≤ ~500, **L** more
+
+---
+
+## 0. What has landed on `perf/gpu-budget`
+
+This plan is no longer only a plan. The P0 set and several P1 items are implemented and committed on
+the branch (tip `91d5bd4`), with the quality gates below met:
+
+| Item | Result |
+|---|---|
+| P0-1 instrumentation | NV12 output conversion is timed; `yuv_ms` is real (0.012 ms 1080p, 0.023/0.053/0.035 1440p, 0.075/0.099/0.082 4K). Read-back/copy/submit counters exposed. |
+| P0-2 preview default | `gpu_preview` on for new/omitted profiles, automatic fallback; ~0.30 ms/frame read-back removed. |
+| P0-3 deferred auxiliary previews | Projector **2.345 → 0.551 ms (4.26×)**, `max_delta 0`; multiview 0.305 ms; render thread no longer polls the aux read-back. Multiview/projector publish one interval late. |
+| P0-4 Link JPEG geometry | Receiver-size JFIF, **47.03 dB** vs the canvas JPEG downscaled; wire header carries receiver size. |
+| P0-5 software NV12 | libx264/x265 read NV12 (1.5 B/px): GPU vs CPU **54.80 dB / 0.9999 / max 1 LSB**; decoded CQP-23 frame **byte-identical** to the old I420 pipe. |
+| P0-6 filtered offscreen memo | ChromaKey/Colour/LUT/Matte offscreen layers cull; a hidden live filtered source memoises (Scroll still draws). |
+| P0-7 Lanczos hoist | 84 → 24 `sin`/pixel, output hash identical. |
+| P0-8 bind cache | Layer binds kept two frames; NV12 source bind group created once; aux read one memcpy. |
+| Browser auto-size | New sources capture at the shown size with 2× supersample: **7.4 / 29.1 → 3.3 ms** decode for a 1600×900 / 4K page shown at 640×360; **51.63 dB / 0.99989** vs full-size. |
+| Media/camera shared texture | Decoded NV12 stays on the GPU: **0.73 → 0.055 ms** (1080p), **1.77 → 0.064** (1440p), **3.72 → 0.113** (4K), byte-identical (0 LSB). Camera path shares the helper, synthetic 0 LSB, hardware untested. |
+| Low-GPU mode | Off/Balanced/Low/Quality; Low caps preview 30 fps/640, multiview 2/s/240, projector 10/s, hidden grace 3 s, adaptive steps; output recipes identical. |
+| Two-plane scaled NV12 | Adaptive: fused 2-pass at ≤1.5× (11/22 MB saved, no regression), exact old path above 1.5×; no case regresses >0.02 ms. |
+| NVENC shared NV12 API | API and byte-exact NV12→NV12 copy in place; **not yet wired into the compositor** (P1-1). |
+
+Still open from this plan: P1-1 compositor wiring, P1-5 texture-first stage 1, P2 GPU transitions and
+nested scenes, vcam GPU NV12, Windows diagnostics wiring, and the existing-profile `gpu_preview`
+migration.
+
+---
 or cross-crate.
 
 ---
