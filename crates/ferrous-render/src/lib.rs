@@ -132,10 +132,21 @@ fn same_inputs(inputs: &Inputs, layers: &[Layer<'_>]) -> bool {
 
 /// Each filtered layer's frame with its filters run on the CPU (`None` for an unfiltered layer), for
 /// compositors that can't run them as GPU passes.
+///
+/// Steps that `GpuFilter::is_identity` proves cannot change a pixel are dropped first, exactly as
+/// the GPU compositor drops their passes. A chain of only identity steps is therefore `None`, so the
+/// layer draws its own source frame: bit-identical to running the steps and to no filters at all,
+/// without a full-frame copy.
 fn bake_filters(layers: &[Layer<'_>]) -> Vec<Option<VideoFrame>> {
     layers
         .iter()
-        .map(|l| (!l.filters.is_empty()).then(|| filters::apply_plan_cpu(l.frame, l.filters)))
+        .map(|l| {
+            let mut out: Option<VideoFrame> = None;
+            for op in l.filters.iter().filter(|op| !op.is_identity()) {
+                out = Some(op.apply_cpu(out.as_ref().unwrap_or(l.frame)));
+            }
+            out
+        })
         .collect()
 }
 
@@ -2628,6 +2639,65 @@ mod tests {
             filters: &three,
         }]);
         assert!(std::sync::Arc::ptr_eq(&b.data, &again.data));
+    }
+
+    /// Identity filters are dropped before the CPU chain runs: four neutral steps compose exactly
+    /// like no filters (and without baking a copy of the frame), while a real step still runs and
+    /// matches what the CPU chain produced before the skip.
+    #[test]
+    fn cpu_identity_filters_are_dropped_and_real_ones_still_run() {
+        use crate::filters::GpuFilter;
+        fn l<'a>(frame: &'a VideoFrame, filters: &'a [GpuFilter]) -> [Layer<'a>; 1] {
+            [Layer {
+                frame,
+                transform: Transform::default(),
+                filters,
+            }]
+        }
+        let mut px = vec![0u8; 8 * 4];
+        for (i, p) in px.chunks_exact_mut(4).enumerate() {
+            p[0] = (i as u8).wrapping_mul(31).wrapping_add(7);
+            p[1] = (i as u8).wrapping_mul(17).wrapping_add(3);
+            p[2] = (i as u8).wrapping_mul(11).wrapping_add(5);
+            p[3] = 255;
+        }
+        let frame = VideoFrame::new(8, 1, px);
+        let identity: Vec<GpuFilter> = (0..4)
+            .map(|_| GpuFilter::ColorCorrection {
+                gamma: 0.0,
+                contrast: 0.0,
+                brightness: 0.0,
+                saturation: 0.0,
+                hue_shift: 0.0,
+                opacity: 1.0,
+            })
+            .collect();
+        let real = [GpuFilter::Scroll { dx: 3.0, dy: 0.0 }];
+
+        // No frame is baked for an all-identity chain, so there is nothing to draw but the source.
+        assert!(
+            bake_filters(&l(&frame, &identity))[0].is_none(),
+            "an identity chain still baked a full-frame copy"
+        );
+
+        let (mut r, _) = Renderer::new(8, 1, false);
+        let plain = r.compose(&l(&frame, &[]));
+        r.force_next_draw();
+        let neutral = r.compose(&l(&frame, &identity));
+        assert_eq!(
+            plain.data, neutral.data,
+            "identity filters changed the picture"
+        );
+
+        // The real step still runs, with the same result the CPU chain gave before the skip.
+        r.force_next_draw();
+        let filtered = r.compose(&l(&frame, &real));
+        assert_eq!(
+            filtered.data,
+            filters::apply_plan_cpu(&frame, &real).data,
+            "the real filter no longer matches the CPU chain"
+        );
+        assert_ne!(filtered.data, plain.data, "the real filter did nothing");
     }
 
     /// A lone item stands in for its scene; multi-item scenes compose only the visible, even-sized
