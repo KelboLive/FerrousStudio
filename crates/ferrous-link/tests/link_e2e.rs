@@ -200,6 +200,12 @@ fn hardware_codec_stream_decodes() {
 
 #[test]
 fn discovered_by_name() {
+    // Discovery uses a fixed port. Another Ferrous instance on this PC (or a parallel test) holding
+    // it means beacons cannot be heard here: that is an environment skip, not a discovery failure.
+    if std::net::UdpSocket::bind(("0.0.0.0", 47777)).is_err() {
+        eprintln!("discovery port is already in use; skipping");
+        return;
+    }
     let s = LinkSender::start(cfg(
         "Discoverable PC",
         LinkCodec::Jpeg {
