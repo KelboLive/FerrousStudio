@@ -1824,6 +1824,32 @@ impl GpuCompositor {
         // Only what this frame drew is kept, so a bind group never holds on to a retired texture.
         self.layer_binds.retain(|_, (_, used)| *used == frames);
 
+        // Opt-in diagnostics for tracking GPU-resident resources across a long session.
+        if std::env::var_os("FERROUS_GPU_STATS").is_some() && frames.is_multiple_of(300) {
+            #[cfg(windows)]
+            log::info!(
+                "GPU stats: {frames} frames, cache {}, shared {}, fences {}, binds {}, spare {}/{}, encoders {}, preview gen {}",
+                self.cache.len(),
+                self.shared.len(),
+                self.fences.len(),
+                self.layer_binds.len(),
+                self.spare.len(),
+                self.spare_yuv.len(),
+                self.encoders.len(),
+                self.preview_generation,
+            );
+            #[cfg(not(windows))]
+            log::info!(
+                "GPU stats: {frames} frames, cache {}, shared {}, binds {}, spare {}/{}, preview gen {}",
+                self.cache.len(),
+                self.shared.len(),
+                self.layer_binds.len(),
+                self.spare.len(),
+                self.spare_yuv.len(),
+                self.preview_generation,
+            );
+        }
+
         bind_groups
     }
 

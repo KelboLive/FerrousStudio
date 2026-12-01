@@ -1237,7 +1237,9 @@ impl SceneCollection {
     }
 
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
-        crate::paths::write_atomic(path, serde_json::to_string_pretty(self)?, None)?;
+        // Keep the version that was on disk as `.json.bak`: a bad save (or a load that fell back to
+        // defaults) must not be the only copy of someone's scenes.
+        crate::paths::write_atomic(path, serde_json::to_string_pretty(self)?, Some("json.bak"))?;
         Ok(())
     }
 
@@ -1268,6 +1270,30 @@ mod tests {
         std::fs::write(dir.join("e.json"), "{\"scenes\": [], \"current\": 3}").unwrap();
         let e = SceneCollection::load(&dir.join("e.json")).unwrap();
         assert_eq!((e.scenes.len(), e.current), (1, 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saving_keeps_the_previous_version_as_a_backup() {
+        let dir = std::env::temp_dir().join("ferrous-scene-backup-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Default.json");
+
+        let mut c = SceneCollection::default();
+        c.add_scene("Two");
+        c.save(&path).unwrap();
+        let first = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !path.with_extension("json.bak").exists(),
+            "no backup on first save"
+        );
+
+        c.add_scene("Three");
+        c.save(&path).unwrap();
+        let backup = std::fs::read_to_string(path.with_extension("json.bak")).unwrap();
+        assert_eq!(backup, first, "the backup is the version before this save");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
