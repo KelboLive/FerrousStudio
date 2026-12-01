@@ -5253,12 +5253,15 @@ impl FerrousApp {
             main: main_px > 0 || self.projector_open,
             vertical: vert_px > 0,
             // Behind a game the preview is rarely looked at: 30 fps at most (a lower cap of the user's stays).
+            // An uncapped preview still can't show more frames than the window redraws, so use the UI
+            // rate as the ceiling: composing at the canvas rate for a 30 fps window doubles idle GPU.
             max_fps: match (
                 inactive && self.settings.ui.preview_slow_when_inactive,
                 self.settings.ui.preview_max_fps,
             ) {
                 (true, 0) => 30,
                 (true, n) => n.min(30),
+                (false, 0) => self.settings.ui.max_fps,
                 (false, n) => n,
             },
             width: if main_px > 0 {
