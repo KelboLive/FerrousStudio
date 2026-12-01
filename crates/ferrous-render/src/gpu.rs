@@ -846,6 +846,37 @@ impl YuvPass {
 /// is much cheaper than creating (and destroying) one per frame.
 const SPARE_TEXTURES: usize = 4;
 
+/// Frames an unused spare is kept. A scene change (or a source that went away) would otherwise leave
+/// its textures, up to a full frame each, held for the rest of the session; a few seconds is longer
+/// than any transition, multiview refresh or studio switch needs them back.
+const SPARE_LIFETIME: u64 = 300;
+
+/// Whether a spare `last_used` frames ago is still worth keeping.
+fn spare_alive(last_used: u64, now: u64) -> bool {
+    now.saturating_sub(last_used) < SPARE_LIFETIME
+}
+
+/// Adds a spare, keeping at most `SPARE_TEXTURES`: the oldest goes when the list is full, so the
+/// textures still in use are the ones that stay.
+fn keep_spare<T>(list: &mut Vec<T>, spare: T, last_used: impl Fn(&T) -> u64, now: u64) {
+    list.retain(|s| spare_alive(last_used(s), now));
+    if list.len() >= SPARE_TEXTURES {
+        if let Some((i, _)) = list.iter().enumerate().min_by_key(|(_, s)| last_used(*s)) {
+            list.swap_remove(i);
+        }
+    }
+    list.push(spare);
+}
+
+/// A source texture no layer is drawing, kept for reuse by the next frame of the same size.
+struct SpareTex {
+    size: (u32, u32),
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    /// The frame it went spare on (it is dropped once unused for `SPARE_LIFETIME` frames).
+    last_used: u64,
+}
+
 /// Full-screen passes below overwrite every pixel of their target, so they load it instead of
 /// clearing it first. The composite pass keeps its clear (it starts the canvas from black).
 const OVERWRITE: wgpu::LoadOp<wgpu::Color> = wgpu::LoadOp::Load;
@@ -854,6 +885,47 @@ const OVERWRITE: wgpu::LoadOp<wgpu::Color> = wgpu::LoadOp::Load;
 fn gpu_stats() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("FERROUS_GPU_STATS").is_some())
+}
+
+/// `FERROUS_PERF_LOG`, read the way the engine's perf log reads it (set, and not `0`).
+fn perf_log() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("FERROUS_PERF_LOG").is_some_and(|v| !v.is_empty() && v != "0")
+    })
+}
+
+/// Whether pass timings are wanted: only when something reads them (the GPU stats log or the perf
+/// log). Every composition otherwise pays for a query resolve, two buffer copies and a map that
+/// nobody looks at.
+fn timings_wanted(stats: bool, perf_log: bool) -> bool {
+    stats || perf_log
+}
+
+/// The default for [`GpuCompositor::set_timings`]: off unless the environment asked for the numbers.
+fn timings_default() -> bool {
+    timings_wanted(gpu_stats(), perf_log())
+}
+
+/// The query set, resolve buffer and timestamp period used to time the passes.
+fn new_timing(device: &wgpu::Device, queue: &wgpu::Queue) -> (wgpu::QuerySet, wgpu::Buffer, f32) {
+    let qs = device.create_query_set(&wgpu::QuerySetDescriptor {
+        label: Some("pass time"),
+        ty: wgpu::QueryType::Timestamp,
+        count: 2 + 2 * YUV_TIMED,
+    });
+    let resolve = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("ts resolve"),
+        size: YUV_TS_OFFSET + 16 * u64::from(YUV_TIMED),
+        usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    (qs, resolve, queue.get_timestamp_period())
+}
+
+/// A read-back buffer the timestamp results are copied into.
+fn timing_readback(device: &wgpu::Device) -> wgpu::Buffer {
+    map_buffer(device, "ts read", 16 + 16 * u64::from(YUV_TIMED))
 }
 
 /// NV12 conversion passes timed per frame (the rest still run, just unmeasured).
@@ -906,17 +978,20 @@ pub struct GpuCompositor {
     /// False once a shared texture could not be opened (wrong adapter, not DX12): the engine then
     /// uses CPU frames for good.
     shared_ok: bool,
-    spare: Vec<((u32, u32), wgpu::Texture, wgpu::TextureView)>,
-    /// NV12 source conversion (made when the first NV12 frame arrives) and its spare texture sets.
+    spare: Vec<SpareTex>,
+    /// NV12 source conversion (made when the first NV12 frame arrives) and its spare texture sets,
+    /// each with the frame it went spare on.
     yuv: Option<YuvPass>,
-    spare_yuv: Vec<YuvSet>,
+    spare_yuv: Vec<(YuvSet, u64)>,
     /// Video filter passes (chroma key, colour, scroll, LUT, background mask).
     /// Created the first time a layer has filters, so a driver problem with these shaders can't stop startup.
     fx: Option<Fx>,
     adapter_name: String,
     software: bool,
-    /// Timestamp queries around the compositing pass, when supported.
+    /// Timestamp queries around the compositing pass, when supported and wanted (see `timings`).
     timing: Option<(wgpu::QuerySet, wgpu::Buffer, f32)>,
+    /// Whether pass timings are collected (see [`GpuCompositor::set_timings`]); off by default.
+    timings: bool,
     last_gpu_ms: Option<f32>,
     /// Pass times for the perf log, handed out once (see `take_perf_ms`): the composite pass, and the
     /// NV12 conversion passes together.
@@ -1045,20 +1120,8 @@ impl GpuCompositor {
             adapter.get_info().backend
         );
         let timestamps = device.features().contains(wgpu::Features::TIMESTAMP_QUERY);
-        let timing = timestamps.then(|| {
-            let qs = device.create_query_set(&wgpu::QuerySetDescriptor {
-                label: Some("pass time"),
-                ty: wgpu::QueryType::Timestamp,
-                count: 2 + 2 * YUV_TIMED,
-            });
-            let resolve = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("ts resolve"),
-                size: YUV_TS_OFFSET + 16 * u64::from(YUV_TIMED),
-                usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            });
-            (qs, resolve, queue.get_timestamp_period())
-        });
+        let timings = timestamps && timings_default();
+        let timing = timings.then(|| new_timing(&device, &queue));
 
         log::info!("GPU compositor: device ready, building pipeline");
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1135,9 +1198,7 @@ impl GpuCompositor {
         let slots = (0..2)
             .map(|_| Slot {
                 bgra: map_buffer(&device, "readback", (padded_row * height) as u64),
-                ts: timing
-                    .is_some()
-                    .then(|| map_buffer(&device, "ts read", 16 + 16 * u64::from(YUV_TIMED))),
+                ts: timings.then(|| timing_readback(&device)),
                 yuv_timed: 0,
                 planes: None,
                 done: Arc::new(AtomicUsize::new(0)),
@@ -1147,6 +1208,7 @@ impl GpuCompositor {
                 has_bgra: false,
                 preview: None,
                 has_preview: false,
+                has_ts: false,
                 sub: None,
             })
             .collect();
@@ -1189,6 +1251,7 @@ impl GpuCompositor {
             adapter_name,
             software,
             timing,
+            timings,
             last_gpu_ms: None,
             perf_pass_ms: None,
             perf_yuv_ms: None,
@@ -1212,13 +1275,52 @@ impl GpuCompositor {
         })
     }
 
-    /// GPU time of the last compositing pass, if the adapter supports timestamps.
+    /// Turns GPU pass timings on or off. Off unless `FERROUS_GPU_STATS` or `FERROUS_PERF_LOG` asked
+    /// for them: each composition otherwise resolves a query, copies and maps a buffer for numbers
+    /// nobody reads. A stats dock can turn them on while it is open (they only work on adapters with
+    /// `TIMESTAMP_QUERY`).
+    pub fn set_timings(&mut self, on: bool) {
+        let on = on
+            && self
+                .device
+                .features()
+                .contains(wgpu::Features::TIMESTAMP_QUERY);
+        if on == self.timings {
+            return;
+        }
+        self.timings = on;
+        if on {
+            self.timing = Some(new_timing(&self.device, &self.queue));
+            for s in &mut self.slots {
+                if s.ts.is_none() {
+                    s.ts = Some(timing_readback(&self.device));
+                }
+            }
+        } else {
+            // The read-back buffers stay (idle), so a frame already in flight keeps its mapping.
+            self.timing = None;
+            for s in &mut self.slots {
+                s.yuv_timed = 0;
+            }
+            self.last_gpu_ms = None;
+            self.perf_pass_ms = None;
+            self.perf_yuv_ms = None;
+        }
+    }
+
+    /// Whether GPU pass timings are being collected.
+    pub fn timings_enabled(&self) -> bool {
+        self.timings
+    }
+
+    /// GPU time of the last compositing pass, when timings are enabled and the adapter supports
+    /// timestamps (see [`GpuCompositor::set_timings`]).
     pub fn last_gpu_ms(&self) -> Option<f32> {
         self.last_gpu_ms
     }
 
     /// GPU milliseconds of the composite pass and of the NV12 conversion passes since last asked
-    /// (None when nothing new, or no timestamp support).
+    /// (None when nothing new, no timestamp support, or timings off).
     pub fn take_perf_ms(&mut self) -> (Option<f32>, Option<f32>) {
         (self.perf_pass_ms.take(), self.perf_yuv_ms.take())
     }
@@ -1479,10 +1581,10 @@ impl GpuCompositor {
             depth_or_array_layers: 1,
         };
         let dims = (frame.width, frame.height);
-        let (tex, view) = match self.spare.iter().position(|(s, ..)| *s == dims) {
+        let (tex, view) = match self.spare.iter().position(|s| s.size == dims) {
             Some(i) => {
-                let (_, t, v) = self.spare.swap_remove(i);
-                (t, v)
+                let s = self.spare.swap_remove(i);
+                (s.texture, s.view)
             }
             None => {
                 let t = self.device.create_texture(&wgpu::TextureDescriptor {
@@ -1552,8 +1654,8 @@ impl GpuCompositor {
             return key;
         }
         let (w, h) = dims;
-        let set = match self.spare_yuv.iter().position(|s| s.size == dims) {
-            Some(i) => self.spare_yuv.swap_remove(i),
+        let set = match self.spare_yuv.iter().position(|(s, _)| s.size == dims) {
+            Some(i) => self.spare_yuv.swap_remove(i).0,
             None => {
                 let make = |label: &str, format, (tw, th): (u32, u32), usage| {
                     let t = self.device.create_texture(&wgpu::TextureDescriptor {
@@ -1828,6 +1930,11 @@ impl GpuCompositor {
                 })
             })
             .collect();
+        // Spares nothing has asked for in a while (a scene change, a source that went away) are
+        // dropped: they would otherwise hold a frame each for the rest of the session.
+        self.spare.retain(|s| spare_alive(s.last_used, frames));
+        self.spare_yuv
+            .retain(|(_, used)| spare_alive(*used, frames));
         // Frames no longer on screen: their textures go to the spare list.
         let gone: Vec<usize> = self
             .cache
@@ -1838,16 +1945,18 @@ impl GpuCompositor {
         for k in gone {
             if let Some(c) = self.cache.remove(&k) {
                 match c.yuv {
-                    Some(set) => {
-                        if self.spare_yuv.len() < SPARE_TEXTURES {
-                            self.spare_yuv.push(set);
-                        }
-                    }
-                    None => {
-                        if self.spare.len() < SPARE_TEXTURES {
-                            self.spare.push((c.size, c.texture, c.view));
-                        }
-                    }
+                    Some(set) => keep_spare(&mut self.spare_yuv, (set, frames), |s| s.1, frames),
+                    None => keep_spare(
+                        &mut self.spare,
+                        SpareTex {
+                            size: c.size,
+                            texture: c.texture,
+                            view: c.view,
+                            last_used: frames,
+                        },
+                        |s| s.last_used,
+                        frames,
+                    ),
                 }
             }
         }
@@ -2207,8 +2316,10 @@ impl GpuCompositor {
                 map(b);
             }
         }
-        if let Some(ts) = &s.ts {
-            map(ts);
+        if self.timing.is_some() {
+            if let Some(ts) = &s.ts {
+                map(ts);
+            }
         }
         if nv12 {
             if let Some((yb, uvb)) = &s.planes {
@@ -2221,6 +2332,7 @@ impl GpuCompositor {
         s.nv12_jfif = nv12 && self.nv12.as_ref().is_some_and(|p| p.jfif);
         s.has_bgra = bgra;
         s.has_preview = preview.is_some();
+        s.has_ts = self.timing.is_some() && s.ts.is_some();
         s.sub = Some(sub);
     }
 
@@ -2263,7 +2375,7 @@ impl GpuCompositor {
         if let (true, Some((b, ..))) = (s.has_preview, &s.preview) {
             b.unmap();
         }
-        if let Some(t) = &s.ts {
+        if let (true, Some(t)) = (s.has_ts, &s.ts) {
             t.unmap();
         }
         if let Some((y, uv)) = &s.planes {
@@ -2446,6 +2558,8 @@ struct Slot {
     /// slot's submission filled it.
     preview: Option<(wgpu::Buffer, u32, u32, u32)>,
     has_preview: bool,
+    /// The timestamp buffer was mapped for this submission (timings may have been turned off since).
+    has_ts: bool,
     sub: Option<wgpu::SubmissionIndex>,
 }
 
@@ -2992,6 +3106,73 @@ mod tests {
         let none = |_: u64| false;
         assert!(encoder_kept(None, &none), "no Link list keeps outputs");
         assert!(!encoder_kept(Some(1), &none));
+    }
+
+    /// Pass timings must not be collected unless something reads them, and collecting them must not
+    /// change what is drawn.
+    #[test]
+    fn pass_timings_are_opt_in_and_do_not_change_the_picture() {
+        assert!(!timings_wanted(false, false), "nobody reads the numbers");
+        assert!(timings_wanted(true, false), "the GPU stats log reads them");
+        assert!(timings_wanted(false, true), "the perf log reads them");
+
+        let Some(mut g) = gpu(64, 48) else { return };
+        let frames = scene();
+        g.set_timings(false);
+        assert!(!g.timings_enabled());
+        assert!(g.timing.is_none(), "an unwanted query set was created");
+        assert!(
+            g.slots.iter().all(|s| s.ts.is_none()),
+            "unwanted timestamp buffers were created"
+        );
+        let plain = g.compose_into(&[layer(&frames[0])], Vec::new(), true);
+
+        if g.device
+            .features()
+            .contains(wgpu::Features::TIMESTAMP_QUERY)
+        {
+            g.set_timings(true);
+            assert!(g.timings_enabled());
+            assert!(g.timing.is_some());
+            assert!(g.slots.iter().all(|s| s.ts.is_some()));
+            let timed = g.compose_into(&[layer(&frames[0])], Vec::new(), true);
+            assert_eq!(plain.data, timed.data, "timing changed the picture");
+            assert_eq!(plain.nv12, timed.nv12, "timing changed the conversion");
+            assert!(
+                g.last_gpu_ms().is_some(),
+                "a timed composition reported no GPU time"
+            );
+
+            // An NV12 source runs the conversion passes, whose times follow the composite's (a fresh
+            // picture each time: a cached texture would skip the conversion altogether).
+            let nv12 = |v: u8| VideoFrame::from_nv12(64, 48, Arc::new(vec![v; 64 * 48 * 3 / 2]));
+            g.set_timings(false);
+            let plain = g.compose_into(&[layer(&nv12(128))], Vec::new(), false);
+            g.set_timings(true);
+            let timed = g.compose_into(&[layer(&nv12(128))], Vec::new(), false);
+            assert_eq!(
+                plain.data, timed.data,
+                "timing changed the converted picture"
+            );
+            assert!(
+                g.slots.iter().any(|s| s.yuv_timed > 0),
+                "the NV12 conversion passes were not timed although timings were on"
+            );
+
+            g.set_timings(false);
+            assert!(g.last_gpu_ms().is_none());
+            assert!(g.timing.is_none());
+        }
+    }
+
+    /// Spares are dropped once no frame has wanted them for a while, so a scene change can't leave
+    /// full-frame textures held for the rest of the session.
+    #[test]
+    fn spare_textures_age_out() {
+        assert!(spare_alive(0, 0));
+        assert!(spare_alive(0, SPARE_LIFETIME - 1));
+        assert!(!spare_alive(0, SPARE_LIFETIME), "a stale spare is kept");
+        assert!(spare_alive(10, 5), "a reused spare stays alive");
     }
 
     #[test]
