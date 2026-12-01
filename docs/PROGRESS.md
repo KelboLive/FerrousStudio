@@ -1623,3 +1623,10 @@ job. The published asset SHA-256 values match `SHA256SUMS` and the build provena
 verifies. The winget 1.1.0 manifests are prepared in the repository; their pull request waits for
 #492917 (1.0.2) to merge.
 
+
+## Performance and latency audit (2026-12-01)
+
+The full audit is in docs/PERFORMANCE-AUDIT.md: measured idle/active GPU, VRAM and CPU numbers before and after the 1.1.1 work, plus every finding by subsystem with fixed/open status and a 1.1.2/1.1.3 roadmap.
+
+Headline measured changes: an empty scene went from ~24% 3D-engine use and 706 MB VRAM to ~1% and 197 MB; a 2560x1440 display capture with the preview at 30 fps is ~13% and 397 MB flat over minutes; the 60 fps preview/composition path is ~21% and also flat. Capture and media now run at the canvas rate, the idle preview composes only when due, and the UI no longer sleeps for its frame cap.
+

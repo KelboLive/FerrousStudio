@@ -4,7 +4,7 @@
 //! FFmpeg writes BGRA frames to stdout and, when the input has audio,
 //! 48 kHz stereo f32 to a loopback TCP socket we listen on.
 
-use std::io::{BufReader, Read};
+use std::io::{BufRead, BufReader, Read};
 use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Child, Stdio};
@@ -24,17 +24,25 @@ pub enum Input<'a> {
         input: &'a str,
         looping: bool,
         hw_decode: bool,
+        /// The canvas rate; 0 = unknown. `-r` is only added when the file is faster than this.
+        fps: u32,
+        /// The file's own video rate, from the probe (filled in by [`FfmpegSource::start`]).
+        /// `None` when it couldn't be read.
+        source_fps: Option<u32>,
     },
     Device {
         device: &'a str,
         resolution: Option<[u32; 2]>,
+        /// The rate asked of the device (its own setting), through `-framerate`.
         fps: Option<u32>,
+        /// Cap the rawvideo output to this rate (the canvas rate); 0 = the device's own.
+        canvas_fps: u32,
         audio_device: Option<&'a str>,
     },
 }
 
-/// Whether a media input has an audio stream, via `ffmpeg -i` stream listing.
-fn media_has_audio(ffmpeg_path: &Path, input: &str) -> bool {
+/// Whether a media input has an audio stream and its video frame rate, from one `ffmpeg -i` listing.
+fn probe_media(ffmpeg_path: &Path, input: &str) -> (bool, Option<u32>) {
     let out = ffmpeg::command(ffmpeg_path)
         .args(["-hide_banner", "-nostdin", "-i", input])
         .stdin(Stdio::null())
@@ -42,11 +50,37 @@ fn media_has_audio(ffmpeg_path: &Path, input: &str) -> bool {
         .stderr(Stdio::piped())
         .output();
     match out {
-        Ok(o) => String::from_utf8_lossy(&o.stderr)
-            .lines()
-            .any(|l| l.contains("Stream #") && l.contains("Audio:")),
-        Err(_) => false,
+        Ok(o) => parse_stream_info(&String::from_utf8_lossy(&o.stderr)),
+        Err(_) => (false, None),
     }
+}
+
+/// An input's audio presence and video rate, from FFmpeg's stream listing.
+fn parse_stream_info(text: &str) -> (bool, Option<u32>) {
+    let audio = text
+        .lines()
+        .any(|l| l.contains("Stream #") && l.contains("Audio:"));
+    (audio, parse_video_fps(text))
+}
+
+/// The frame rate on the first video stream line (`"..., 1920x1080, 120 fps, 120 tbr, ..."`).
+fn parse_video_fps(text: &str) -> Option<u32> {
+    let line = text
+        .lines()
+        .find(|l| l.contains("Stream #") && l.contains("Video:"))?;
+    let mut prev: Option<&str> = None;
+    for tok in line.split(|c: char| c == ',' || c.is_whitespace()) {
+        if tok.is_empty() {
+            continue;
+        }
+        if tok == "fps" {
+            let n: f64 = prev?.parse().ok()?;
+            let rounded = n.round();
+            return (n.is_finite() && rounded >= 1.0).then_some(rounded as u32);
+        }
+        prev = Some(tok);
+    }
+    None
 }
 
 /// How many times the loop list repeats the file. The source ends after the last one and is started again
@@ -93,6 +127,8 @@ pub fn input_args(input: &Input<'_>) -> Vec<String> {
             input,
             looping,
             hw_decode,
+            fps,
+            source_fps,
         } => {
             // Read at native speed, like playing it.
             a.push("-re".into());
@@ -115,11 +151,17 @@ pub fn input_args(input: &Input<'_>) -> Vec<String> {
                 ]),
                 None => a.extend(["-i".into(), input.to_string()]),
             }
+            // Only a file faster than the canvas is capped: `-r` would otherwise duplicate frames up to
+            // the canvas rate, making the decoder and pipe do more work than the file itself needs.
+            if *fps > 0 && source_fps.is_some_and(|source| source > *fps) {
+                a.extend(["-r".into(), fps.to_string()]);
+            }
         }
         Input::Device {
             device,
             resolution,
             fps,
+            canvas_fps,
             audio_device,
         } => {
             #[cfg(windows)]
@@ -149,6 +191,12 @@ pub fn input_args(input: &Input<'_>) -> Vec<String> {
             {
                 let _ = audio_device;
                 a.extend(["-i".into(), device.to_string()]);
+            }
+            // The device keeps its own rate (the `-framerate` above), but the canvas can't use more than
+            // its own: let FFmpeg drop the excess before turning it into BGRA and piping it. When the
+            // device's rate isn't set there is nothing to compare with, so it stays native.
+            if *canvas_fps > 0 && fps.is_some_and(|f| *canvas_fps < f) {
+                a.extend(["-r".into(), canvas_fps.to_string()]);
             }
         }
     }
@@ -218,14 +266,17 @@ pub struct FfmpegSource {
 impl FfmpegSource {
     pub fn start(
         ffmpeg_path: &Path,
-        input: Input<'_>,
+        mut input: Input<'_>,
         audio: Option<AudioSink>,
     ) -> anyhow::Result<Self> {
-        let want_audio = audio.is_some()
-            && match &input {
-                Input::Media { input, .. } => media_has_audio(ffmpeg_path, input),
-                Input::Device { audio_device, .. } => audio_device.is_some(),
-            };
+        let (has_audio, source_fps) = match &input {
+            Input::Media { input, .. } => probe_media(ffmpeg_path, input),
+            Input::Device { audio_device, .. } => (audio_device.is_some(), None),
+        };
+        if let Input::Media { source_fps: sf, .. } = &mut input {
+            *sf = source_fps;
+        }
+        let want_audio = audio.is_some() && has_audio;
         let restart_on_exit = matches!(
             input,
             Input::Device { .. } | Input::Media { looping: true, .. }
@@ -279,18 +330,23 @@ impl FfmpegSource {
         let log_thread = {
             let errors = errors.clone();
             thread::spawn(move || {
+                // One call per line instead of one per byte: FFmpeg's progress output is a lot of bytes.
                 let mut r = BufReader::new(stderr);
                 let mut line = Vec::new();
                 let mut in_output = false;
                 let mut sent = false;
-                let mut byte = [0u8; 1];
-                while let Ok(1) = r.read(&mut byte) {
-                    if byte[0] != b'\n' && byte[0] != b'\r' {
-                        line.push(byte[0]);
+                loop {
+                    line.clear();
+                    match r.read_until(b'\n', &mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                    let l = String::from_utf8_lossy(&line)
+                        .trim_end_matches(&['\r', '\n'][..])
+                        .to_string();
+                    if l.is_empty() {
                         continue;
                     }
-                    let l = String::from_utf8_lossy(&line).to_string();
-                    line.clear();
                     if l.starts_with("Output #0") {
                         in_output = true;
                     }
@@ -546,9 +602,16 @@ mod tests {
             input: clip.to_str().unwrap(),
             looping: true,
             hw_decode: false,
+            fps: 0,
+            source_fps: Some(30),
         });
         assert!(a.windows(2).any(|w| w == ["-f", "concat"]), "{a:?}");
         assert!(!a.iter().any(|x| x == "-stream_loop"));
+        assert!(
+            a.iter().any(|x| x == "-re"),
+            "played at native speed: {a:?}"
+        );
+        assert!(!a.iter().any(|x| x == "-r"), "native rate kept: {a:?}");
         let list = std::fs::read_to_string(a.last().unwrap()).unwrap();
         assert!(list.starts_with("ffconcat version 1.0\n"));
         assert_eq!(list.lines().count(), 1 + LOOP_REPEATS);
@@ -561,15 +624,117 @@ mod tests {
             input: "http://example.com/a.mp4",
             looping: true,
             hw_decode: false,
+            fps: 0,
+            source_fps: None,
         });
         assert!(url.iter().any(|x| x == "-stream_loop"));
         let once = input_args(&Input::Media {
             input: clip.to_str().unwrap(),
             looping: false,
             hw_decode: false,
+            fps: 0,
+            source_fps: Some(30),
         });
         assert!(!once.iter().any(|x| x == "concat" || x == "-stream_loop"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn media_is_capped_only_above_the_canvas_rate() {
+        let capped = input_args(&Input::Media {
+            input: "clip.mp4",
+            looping: false,
+            hw_decode: false,
+            fps: 60,
+            source_fps: Some(120),
+        });
+        assert!(
+            capped.windows(2).any(|w| w == ["-r", "60"]),
+            "a 120 fps file must not be decoded and piped at 120 fps: {capped:?}"
+        );
+        // A file at or below the canvas keeps its own rate: `-r` would only duplicate frames up to 60.
+        for source in [24, 30, 60] {
+            let native = input_args(&Input::Media {
+                input: "clip.mp4",
+                looping: false,
+                hw_decode: false,
+                fps: 60,
+                source_fps: Some(source),
+            });
+            assert!(
+                !native.iter().any(|x| x == "-r"),
+                "{source} fps on a 60 fps canvas must stay native: {native:?}"
+            );
+            assert!(native.iter().any(|x| x == "-re"), "{native:?}");
+        }
+        // An unknown rate (or an unknown canvas) can't be compared, so nothing is capped.
+        let unknown = input_args(&Input::Media {
+            input: "clip.mp4",
+            looping: false,
+            hw_decode: false,
+            fps: 60,
+            source_fps: None,
+        });
+        assert!(!unknown.iter().any(|x| x == "-r"), "{unknown:?}");
+        let no_canvas = input_args(&Input::Media {
+            input: "clip.mp4",
+            looping: false,
+            hw_decode: false,
+            fps: 0,
+            source_fps: Some(120),
+        });
+        assert!(!no_canvas.iter().any(|x| x == "-r"), "{no_canvas:?}");
+    }
+
+    #[test]
+    fn parses_audio_and_video_rate_from_the_probe() {
+        let text = r#"Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'clip.mp4':
+  Stream #0:0[0x1](und): Video: h264 (High), yuv420p(tv, bt709), 1920x1080, 29.97 fps, 29.97 tbr, 15360 tbn
+  Stream #0:1[0x2](und): Audio: aac (LC), 48000 Hz, stereo, fltp, 128 kb/s"#;
+        assert_eq!(parse_stream_info(text), (true, Some(30)));
+        let silent = "  Stream #0:0: Video: h264, yuv420p, 1280x720, 120 fps, 120 tbr";
+        assert_eq!(parse_stream_info(silent), (false, Some(120)));
+        assert_eq!(
+            parse_stream_info("  Stream #0:1: Audio: aac, 48000 Hz, stereo"),
+            (true, None)
+        );
+    }
+
+    #[test]
+    fn device_is_capped_to_the_canvas_rate() {
+        let capped = input_args(&Input::Device {
+            device: "HD Pro Webcam C920",
+            resolution: Some([1920, 1080]),
+            fps: Some(60),
+            canvas_fps: 30,
+            audio_device: None,
+        });
+        assert!(
+            capped.windows(2).any(|w| w == ["-framerate", "60"]),
+            "the device is still asked for its own rate: {capped:?}"
+        );
+        assert!(
+            capped.windows(2).any(|w| w == ["-r", "30"]),
+            "a 60 fps device on a 30 fps canvas must be capped: {capped:?}"
+        );
+        // A device at or below the canvas keeps its rate: no need for FFmpeg to repeat frames.
+        let native = input_args(&Input::Device {
+            device: "HD Pro Webcam C920",
+            resolution: None,
+            fps: Some(30),
+            canvas_fps: 60,
+            audio_device: None,
+        });
+        assert!(!native.iter().any(|x| x == "-r"), "{native:?}");
+        // Unset device rate or canvas: nothing to cap against.
+        let unknown = input_args(&Input::Device {
+            device: "HD Pro Webcam C920",
+            resolution: None,
+            fps: None,
+            canvas_fps: 30,
+            audio_device: None,
+        });
+        assert!(!unknown.iter().any(|x| x == "-r"), "{unknown:?}");
     }
 
     use super::*;

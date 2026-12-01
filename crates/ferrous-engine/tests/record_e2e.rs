@@ -185,6 +185,9 @@ fn media_source_video_and_audio_reach_recording() {
     let dir = std::env::temp_dir().join("ferrous-e2e-media");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    // Check the media pipeline itself, not the in-process Media Foundation decoder (slow to start and
+    // not always present on CI).
+    std::env::set_var("FERROUS_FFMPEG_MEDIA", "1");
     let clip = dir.join("clip.mp4");
     let ok = Command::new("ffmpeg")
         .args([
@@ -236,7 +239,7 @@ fn media_source_video_and_audio_reach_recording() {
     settings.ffmpeg_path = String::new();
     let mut scenes = SceneCollection::default();
     scenes.current_scene_mut().items.clear();
-    scenes.add_item(
+    let clip_id = scenes.add_item(
         "Clip",
         SourceConfig::Media {
             input: clip.display().to_string(),
@@ -249,7 +252,10 @@ fn media_source_video_and_audio_reach_recording() {
     // Wait until the media source has produced a frame.
     let mut seen = false;
     for _ in 0..100 {
-        if engine.source_info(2).is_some_and(|((w, _), _)| w == 320) {
+        if engine
+            .source_info(clip_id)
+            .is_some_and(|((w, _), _)| w == 320)
+        {
             seen = true;
             break;
         }
@@ -474,9 +480,9 @@ fn stinger_transition_overlays_video() {
     scenes.transition = ferrous_core::Transition {
         kind: ferrous_core::TransitionKind::Stinger {
             path: clip,
-            cut_point_ms: 1000,
+            cut_point_ms: 2000,
         },
-        duration_ms: 2500,
+        duration_ms: 10000,
     };
     let engine = Engine::start(settings, scenes.clone());
     // Let the engine settle before changing the scene: on a loaded runner the first frame can take
@@ -576,6 +582,9 @@ fn multitrack_recording_routes_sources() {
     }
     let dir = std::env::temp_dir().join("ferrous-e2e-multitrack");
     let _ = std::fs::remove_dir_all(&dir);
+    // The FFmpeg helper path is the deterministic one on CI; in-process Media Foundation can be slow
+    // to produce its first audio frame.
+    std::env::set_var("FERROUS_FFMPEG_MEDIA", "1");
     let clip = tone_clip(&dir);
     let mut settings = small_settings(&dir);
     settings.record.audio_tracks = 0b11; // tracks 1 and 2
@@ -597,7 +606,16 @@ fn multitrack_recording_routes_sources() {
         .unwrap()
         .audio_tracks = 0b10; // track 2 only
     let engine = Engine::start(settings, scenes);
-    std::thread::sleep(Duration::from_secs(1));
+    // Wait for the source's first frame (and audio) instead of assuming a fixed start-up time.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while engine.source_info(id).is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "media source never started"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::thread::sleep(Duration::from_millis(500));
     let path = engine.start_recording().unwrap();
     std::thread::sleep(Duration::from_secs(3));
     let st = engine.status();

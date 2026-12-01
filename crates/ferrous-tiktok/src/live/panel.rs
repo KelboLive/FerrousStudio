@@ -16,6 +16,11 @@ pub const USD_PER_DIAMOND: f64 = 0.005;
 const FEED_MAX: usize = 400;
 /// Viewer samples kept for the graph (one every 10 s = 1 hour).
 const GRAPH_MAX: usize = 360;
+/// Gift pictures kept as textures, and failed URLs remembered, before the oldest is evicted.
+const TEXTURES_MAX: usize = 256;
+const FAILED_MAX: usize = 512;
+/// Gift-image downloads running at once.
+const DOWNLOADS_MAX: usize = 4;
 
 /// What the dock remembers between runs.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -133,13 +138,20 @@ enum State {
     Problem(String),
 }
 
-/// Gift pictures, fetched once per URL and kept as textures.
+/// Gift pictures, fetched once per URL and kept as textures. Both the loaded pictures and the
+/// remembered failures are capped, so a long LIVE with many gift images can't grow memory forever.
 struct Pictures {
     textures: HashMap<String, Option<egui::TextureHandle>>,
+    /// Insertion order of `textures`, oldest first, for eviction.
+    order: VecDeque<String>,
     failed: std::collections::HashSet<String>,
+    /// Insertion order of `failed`, oldest first, for eviction.
+    failed_order: VecDeque<String>,
     tx: mpsc::Sender<(String, Option<egui::ColorImage>)>,
     rx: mpsc::Receiver<(String, Option<egui::ColorImage>)>,
     http: reqwest::Client,
+    /// At most a few gift images are fetched and decoded at once.
+    downloads: Arc<tokio::sync::Semaphore>,
 }
 
 impl Pictures {
@@ -147,10 +159,47 @@ impl Pictures {
         let (tx, rx) = mpsc::channel();
         Self {
             textures: HashMap::new(),
+            order: VecDeque::new(),
             failed: Default::default(),
+            failed_order: VecDeque::new(),
             tx,
             rx,
             http: reqwest::Client::new(),
+            downloads: Arc::new(tokio::sync::Semaphore::new(DOWNLOADS_MAX)),
+        }
+    }
+
+    /// Forgets every picture and remembered failure (a new room shouldn't show the old gifts).
+    fn clear(&mut self) {
+        self.textures.clear();
+        self.order.clear();
+        self.failed.clear();
+        self.failed_order.clear();
+    }
+
+    /// Starts tracking a URL, evicting the oldest picture when the cap is reached.
+    fn remember(&mut self, url: &str) {
+        if self.textures.contains_key(url) {
+            return;
+        }
+        self.textures.insert(url.to_string(), None);
+        self.order.push_back(url.to_string());
+        while self.order.len() > TEXTURES_MAX {
+            if let Some(old) = self.order.pop_front() {
+                self.textures.remove(&old);
+            }
+        }
+    }
+
+    fn note_failed(&mut self, url: String) {
+        if !self.failed.insert(url.clone()) {
+            return;
+        }
+        self.failed_order.push_back(url);
+        while self.failed_order.len() > FAILED_MAX {
+            if let Some(old) = self.failed_order.pop_front() {
+                self.failed.remove(&old);
+            }
         }
     }
 
@@ -160,20 +209,24 @@ impl Pictures {
         rt: &tokio::runtime::Handle,
         url: &str,
     ) -> Option<egui::TextureHandle> {
-        if url.is_empty() {
+        if url.is_empty() || self.failed.contains(url) {
             return None;
         }
         if let Some(t) = self.textures.get(url) {
             return t.clone();
         }
-        self.textures.insert(url.to_string(), None);
-        let (tx, http, url, ctx) = (
+        self.remember(url);
+        let (tx, http, url, ctx, downloads) = (
             self.tx.clone(),
             self.http.clone(),
             url.to_string(),
             ctx.clone(),
+            self.downloads.clone(),
         );
         rt.spawn(async move {
+            let Ok(_permit) = downloads.acquire_owned().await else {
+                return;
+            };
             let img = async {
                 let bytes = http.get(&url).send().await.ok()?.bytes().await.ok()?;
                 let rgba = image::load_from_memory(&bytes)
@@ -203,8 +256,12 @@ impl Pictures {
 
     fn receive(&mut self, ctx: &egui::Context) {
         while let Ok((url, img)) = self.rx.try_recv() {
+            // Dropped while downloading (evicted, or the room was reset): don't bring it back.
+            if !self.textures.contains_key(&url) {
+                continue;
+            }
             if img.is_none() {
-                self.failed.insert(url.clone());
+                self.note_failed(url.clone());
             }
             let tex = img.map(|i| {
                 ctx.load_texture(
@@ -295,6 +352,7 @@ impl LiveChat {
         self.feed.clear();
         self.stats = Stats::default();
         self.graph.clear();
+        self.pictures.clear();
         self.live_since = None;
         self.state = State::Connecting;
         self.watching = user;
@@ -304,6 +362,7 @@ impl LiveChat {
         self.room = None;
         self.state = State::Off;
         self.live_since = None;
+        self.pictures.clear();
     }
 
     /// Once a frame: takes in new events (cheap when nothing arrived).
@@ -1065,7 +1124,7 @@ impl LiveChat {
                                 Some(Some(t)) => {
                                     egui::Image::new(&t).paint_at(ui, rect.shrink(4.0));
                                 }
-                                Some(None) if self.pictures.failed(&gift.image_url) => {
+                                _ if self.pictures.failed(&gift.image_url) => {
                                     let short: String = gift.name.chars().take(6).collect();
                                     ui.painter().text(
                                         rect.center(),
@@ -1415,5 +1474,50 @@ mod tests {
         }
         assert_eq!(c.feed.len(), FEED_MAX);
         assert_eq!(group(1234567), "1,234,567");
+    }
+
+    #[test]
+    fn gift_pictures_are_capped_and_cleared() {
+        let mut p = Pictures::new();
+        for i in 0..(TEXTURES_MAX + 5) {
+            p.remember(&format!("u{i}"));
+        }
+        assert_eq!(p.textures.len(), TEXTURES_MAX);
+        assert_eq!(p.order.len(), TEXTURES_MAX);
+        assert!(!p.textures.contains_key("u0"));
+        assert!(p.textures.contains_key(&format!("u{}", TEXTURES_MAX + 4)));
+        // Asking for a URL that is already tracked doesn't grow anything.
+        p.remember(&format!("u{}", TEXTURES_MAX + 4));
+        assert_eq!(p.textures.len(), TEXTURES_MAX);
+
+        for i in 0..(FAILED_MAX + 5) {
+            p.note_failed(format!("f{i}"));
+        }
+        assert_eq!(p.failed.len(), FAILED_MAX);
+        assert_eq!(p.failed_order.len(), FAILED_MAX);
+        assert!(!p.failed.contains("f0"));
+        assert!(p.failed.contains(&format!("f{}", FAILED_MAX + 4)));
+
+        p.clear();
+        assert!(p.textures.is_empty());
+        assert!(p.order.is_empty());
+        assert!(p.failed.is_empty());
+        assert!(p.failed_order.is_empty());
+    }
+
+    #[test]
+    fn failed_and_empty_gift_urls_are_not_fetched_again() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let ctx = egui::Context::default();
+        let mut p = Pictures::new();
+        p.note_failed("https://example.invalid/gift.webp".into());
+        assert!(p
+            .get(&ctx, rt.handle(), "https://example.invalid/gift.webp")
+            .is_none());
+        assert!(p.get(&ctx, rt.handle(), "").is_none());
+        // Neither asked-for URL was started: nothing was added to the texture map.
+        assert!(p.textures.is_empty());
     }
 }

@@ -276,6 +276,8 @@ impl Drop for SharedBrowser {
 
 pub struct BrowserSource {
     latest: Arc<Mutex<Option<VideoFrame>>>,
+    /// When the engine last asked for a frame. A source nobody samples stops decoding (see `run`).
+    last_poll: Arc<Mutex<Instant>>,
     alive: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     /// Keeps the shared browser running while this source exists.
@@ -289,14 +291,20 @@ impl BrowserSource {
         let browser = SharedBrowser::acquire()?;
         let ws_url = browser.ws_url.clone();
         let latest: Arc<Mutex<Option<VideoFrame>>> = Arc::default();
+        let last_poll = Arc::new(Mutex::new(Instant::now()));
         let alive = Arc::new(AtomicBool::new(true));
         let stop = Arc::new(AtomicBool::new(false));
-        let (l2, a2, s2) = (latest.clone(), alive.clone(), stop.clone());
+        let (l2, p2, a2, s2) = (
+            latest.clone(),
+            last_poll.clone(),
+            alive.clone(),
+            stop.clone(),
+        );
         let (url, css) = (url.to_string(), css.to_string());
         let thread = std::thread::Builder::new()
             .name("browser-source".into())
             .spawn(move || {
-                if let Err(e) = run(&ws_url, &url, width, height, fps, &css, &l2, &s2) {
+                if let Err(e) = run(&ws_url, &url, width, height, fps, &css, &l2, &p2, &s2) {
                     log::warn!("browser source: {e}");
                     #[cfg(test)]
                     eprintln!("browser source error: {e}");
@@ -305,6 +313,7 @@ impl BrowserSource {
             })?;
         Ok(Self {
             latest,
+            last_poll,
             alive,
             stop,
             browser,
@@ -478,6 +487,7 @@ fn run(
     fps: u32,
     css: &str,
     latest: &Mutex<Option<VideoFrame>>,
+    last_poll: &Mutex<Instant>,
     stop: &AtomicBool,
 ) -> anyhow::Result<()> {
     let (ws, _) = tungstenite::connect(ws_url)?;
@@ -545,8 +555,9 @@ fn run(
     } else {
         "webp"
     };
+    let screencast_params = |format: &str| json!({ "format": format, "quality": 100, "maxWidth": width, "maxHeight": height, "everyNthFrame": every_nth });
     let screencast = |cdp: &mut Cdp, format: &str| {
-        cdp.call(s, "Page.startScreencast", json!({ "format": format, "quality": 100, "maxWidth": width, "maxHeight": height, "everyNthFrame": every_nth }))
+        cdp.call(s, "Page.startScreencast", screencast_params(format))
     };
     screencast(&mut cdp, format)?;
     let mut bad_frames = 0;
@@ -557,9 +568,36 @@ fn run(
     // that missed its paint) can leave the source empty. After a quiet spell, one snapshot of the page
     // fills the gap; a page that is animating never needs it.
     const QUIET: Duration = Duration::from_secs(3);
+    // A source nobody samples (hidden scene, an item that isn't drawn) needn't decode anything: after
+    // this long without a poll, frames are acknowledged and dropped undecoded, and the page's screencast
+    // is stopped until a frame is asked for again.
+    const IDLE: Duration = Duration::from_secs(1);
     let mut last_frame = Instant::now();
     let mut snapshot: Option<u64> = None;
+    let mut screencasting = true;
     while !stop.load(Ordering::Relaxed) {
+        let idle = last_poll.lock().elapsed() >= IDLE;
+        if idle {
+            if screencasting {
+                screencasting = false;
+                let _ = cdp.send(s, "Page.stopScreencast", json!({}));
+            }
+        } else if !screencasting {
+            // Sampled again: restart the screencast and take one picture straight away, since a page
+            // that sits still won't repaint for it. The last decoded frame stays available meanwhile.
+            screencasting = true;
+            // Sent rather than called: waiting for the reply here would drop (and leave unacknowledged)
+            // any frame the page painted in the meantime.
+            cdp.send(s, "Page.startScreencast", screencast_params(format))?;
+            last_frame = Instant::now();
+            if snapshot.is_none() {
+                snapshot = Some(cdp.send(
+                    s,
+                    "Page.captureScreenshot",
+                    json!({ "format": "png", "fromSurface": true }),
+                )?);
+            }
+        }
         let msg = match cdp.ws.read() {
             Ok(m) => Some(m),
             Err(tungstenite::Error::Io(e))
@@ -570,7 +608,7 @@ fn run(
             }
             Err(e) => return Err(e.into()),
         };
-        if snapshot.is_none() && last_frame.elapsed() >= QUIET {
+        if !idle && snapshot.is_none() && last_frame.elapsed() >= QUIET {
             last_frame = Instant::now();
             snapshot = Some(cdp.send(
                 s,
@@ -593,11 +631,15 @@ fn run(
             }
         }
         if v["method"] == "Page.screencastFrame" {
-            last_frame = Instant::now();
             let p = &v["params"];
             if let Some(ack) = p["sessionId"].as_i64() {
                 cdp.send(s, "Page.screencastFrameAck", json!({ "sessionId": ack }))?;
             }
+            // Nobody is sampling this source: the frame is dropped without the base64 and image decode.
+            if idle {
+                continue;
+            }
+            last_frame = Instant::now();
             if let Some(b64) = p["data"].as_str() {
                 if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
                     match decode_frame(&bytes) {
@@ -627,7 +669,15 @@ fn run(
 
 impl Source for BrowserSource {
     fn latest_frame(&mut self) -> Option<VideoFrame> {
+        *self.last_poll.lock() = Instant::now();
         self.latest.lock().clone()
+    }
+
+    /// Not a GPU-resident source, but asking for a GPU frame counts as sampling it too: the frame then
+    /// comes from `latest_frame`, as it did before this override existed.
+    fn latest_gpu_frame(&mut self) -> Option<VideoFrame> {
+        *self.last_poll.lock() = Instant::now();
+        None
     }
 
     fn is_alive(&self) -> bool {
@@ -682,6 +732,61 @@ mod tests {
         assert_eq!(&f.data[..4], &[0, 0, 255, 255], "red box at top-left");
         let i = ((150 * 320 + 300) * 4) as usize;
         assert_eq!(f.data[i + 3], 0, "page background is transparent");
+    }
+
+    #[test]
+    fn decodes_nothing_while_nobody_polls() {
+        let _one = SERIAL.lock();
+        if find_browser().is_none() {
+            eprintln!("no browser; skipping");
+            return;
+        }
+        // A page that repaints 10 times a second, its tick count in the red channel: a source that keeps
+        // decoding shows ticks from the whole wait, one that stops while unasked shows about a second's.
+        // A CSS animation needs no script (and runs off the compositor), and red = 32 + (tenths % 200).
+        let page = "data:text/html,<html><body style='margin:0'><div style='width:64px;height:64px;background:rgb(32,0,0);animation:a 20s linear infinite'></div><style>@keyframes a{from{background:rgb(32,0,0)}to{background:rgb(232,0,0)}}</style></body></html>";
+        let mut src = BrowserSource::start(page, 120, 80, 60, "").expect("start browser");
+        let mut first = None;
+        for _ in 0..100 {
+            std::thread::sleep(Duration::from_millis(100));
+            // The animated div is the only red pixel; early frames are the blank page before it loads.
+            if let Some(f) = src
+                .latest_frame()
+                .filter(|f| f.data[3] == 255 && f.data[2] > f.data[0] + 20)
+            {
+                first = Some(f);
+                break;
+            }
+        }
+        let Some(first) = first else {
+            eprintln!("no painted frame; skipping");
+            return;
+        };
+        let r0 = first.data[2] as i32;
+        // Nothing samples the source for 6 s: 1 s of decoding at most, not 6.
+        std::thread::sleep(Duration::from_secs(6));
+        let last = src.latest_frame().expect("the last picture is kept");
+        let ticks = (last.data[2] as i32 - r0).rem_euclid(200);
+        assert!(
+            ticks <= 30,
+            "frames kept being decoded while nothing sampled the source ({ticks} ticks in 6 s)"
+        );
+        // Sampling again restarts it, so a preview that wakes up isn't left on the old picture.
+        let mut resumed = false;
+        for _ in 0..30 {
+            std::thread::sleep(Duration::from_millis(100));
+            if let Some(f) = src.latest_frame() {
+                let moved = (f.data[2] as i32 - last.data[2] as i32).rem_euclid(200);
+                if (3..60).contains(&moved) {
+                    resumed = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            resumed,
+            "the picture doesn't resume once the source is sampled again"
+        );
     }
 
     #[test]

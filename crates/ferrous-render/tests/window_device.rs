@@ -136,4 +136,43 @@ fn preview_is_drawn_on_the_lent_device() {
     }]);
     let (t2, g2) = r.window_preview().expect("redrawn");
     assert_eq!((t2.width(), g2), (24, generation + 1));
+
+    // Returning to a layout that the memo already has must still redraw the preview: the texture
+    // currently holds the other layout.
+    let green = VideoFrame::solid(32, 32, [0, 255, 0, 255]);
+    let _ = r.compose(&[Layer {
+        frame: &green,
+        transform: Transform::default(),
+        filters: &[],
+    }]);
+    assert_eq!(
+        first_pixel(&r.window_preview().expect("green").0),
+        [0, 255, 0, 255]
+    );
+    let _ = r.compose(&[
+        Layer {
+            frame: &green,
+            transform: Transform::default(),
+            filters: &[],
+        },
+        Layer {
+            frame: &blue,
+            transform: Transform::default(),
+            filters: &[],
+        },
+    ]);
+    assert_eq!(
+        first_pixel(&r.window_preview().expect("blue on top").0),
+        [0, 0, 255, 255]
+    );
+    let _ = r.compose(&[Layer {
+        frame: &green,
+        transform: Transform::default(),
+        filters: &[],
+    }]);
+    assert_eq!(
+        first_pixel(&r.window_preview().expect("green again").0),
+        [0, 255, 0, 255],
+        "a memo hit must not reuse the preview of a different layer layout"
+    );
 }

@@ -217,7 +217,7 @@ pub fn run_trial(
     cmd.arg("-i")
         .arg(reference)
         .args(["-an", "-vf", &vf])
-        .args(args::video_args(es, spec.fps))
+        .args(args::video_args(es, spec.fps, false))
         .arg(&encoded);
     let out = cmd
         .stdin(Stdio::null())

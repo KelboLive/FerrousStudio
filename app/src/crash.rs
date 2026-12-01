@@ -13,7 +13,30 @@ pub fn rotate_log() -> PathBuf {
     if log.exists() {
         let _ = std::fs::rename(&log, dir.join("ferrous-studio.previous.log"));
     }
+    prune_crash_reports(&dir);
     log
+}
+
+/// Keeps the newest five `crash-<time>.txt` reports; they otherwise pile up for as long as the
+/// app has ever crashed. The names sort chronologically, so no timestamps need reading.
+fn prune_crash_reports(dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut reports: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("crash-") && n.ends_with(".txt"))
+        })
+        .collect();
+    reports.sort();
+    let extra = reports.len().saturating_sub(5);
+    for path in reports.into_iter().take(extra) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 /// Logs every panic with its thread, location and backtrace, and writes a
@@ -146,11 +169,39 @@ fn chrono_like_stamp() -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn stamp_is_well_formed() {
         let s = super::chrono_like_stamp();
         assert_eq!(s.len(), 15);
         assert!(s.starts_with("20"));
         assert_eq!(&s[8..9], "-");
+    }
+
+    #[test]
+    fn old_crash_reports_are_pruned() {
+        let dir = std::env::temp_dir().join("ferrous-crash-prune-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 1..=7 {
+            std::fs::write(
+                dir.join(format!("crash-20260101-00000{i}.txt")),
+                format!("report {i}"),
+            )
+            .unwrap();
+        }
+        std::fs::write(dir.join("native-crash.txt"), "native").unwrap();
+        std::fs::write(dir.join("notes.txt"), "not a crash report").unwrap();
+        prune_crash_reports(&dir);
+        for i in 1..=2 {
+            assert!(!dir.join(format!("crash-20260101-00000{i}.txt")).exists());
+        }
+        for i in 3..=7 {
+            assert!(dir.join(format!("crash-20260101-00000{i}.txt")).exists());
+        }
+        assert!(dir.join("native-crash.txt").exists());
+        assert!(dir.join("notes.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

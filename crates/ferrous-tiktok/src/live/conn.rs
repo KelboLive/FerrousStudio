@@ -7,6 +7,7 @@
 //! user-agent rotation to get round TikTok's blocking — when TikTok refuses, it waits and says so.
 
 use std::io::Read;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -31,10 +32,13 @@ const OFFLINE_POLL: Duration = Duration::from_secs(20);
 /// A connection that lasted this long was healthy: the backoff starts over.
 const HEALTHY: Duration = Duration::from_secs(30);
 const BLOCKED_WAIT: Duration = Duration::from_secs(300);
+/// Room events buffered for the dock. A dock that isn't being polled (a stalled or killed window)
+/// can't grow this without bound; once it is full, new events are dropped and counted.
+const EVENTS_MAX: usize = 4096;
 
 /// A running connection to one account's LIVE room. Dropping it disconnects.
 pub struct LiveRoom {
-    rx: mpsc::UnboundedReceiver<Event>,
+    rx: mpsc::Receiver<Event>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -46,9 +50,16 @@ impl LiveRoom {
         username: &str,
         notify: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(EVENTS_MAX);
         let user = username.trim().trim_start_matches('@').to_string();
-        let task = rt.spawn(run(user, Sink { tx, notify }));
+        let task = rt.spawn(run(
+            user,
+            Sink {
+                tx,
+                notify,
+                dropped: AtomicU64::new(0),
+            },
+        ));
         Self { rx, task }
     }
 
@@ -65,16 +76,34 @@ impl Drop for LiveRoom {
 }
 
 struct Sink {
-    tx: mpsc::UnboundedSender<Event>,
+    tx: mpsc::Sender<Event>,
     notify: Arc<dyn Fn() + Send + Sync>,
+    /// Events dropped because the dock wasn't keeping up.
+    dropped: AtomicU64,
 }
 
 impl Sink {
-    /// False once the receiver is gone (the room was dropped).
+    /// Queues an event for the dock. False once the receiver is gone (the room was dropped).
+    /// When the queue is full the new event is dropped (the dock is stalled, so the newest
+    /// chat line matters least) and no repaint is requested for it.
     fn send(&self, e: Event) -> bool {
-        let ok = self.tx.send(e).is_ok();
-        (self.notify)();
-        ok
+        match self.tx.try_send(e) {
+            Ok(()) => {
+                (self.notify)();
+                true
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                let n = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+                // Say so on the first drop and then on powers of two, not once per event.
+                if n == 1 || n.is_power_of_two() {
+                    log::warn!(
+                        "TikTok LIVE dock isn't keeping up: {n} event(s) dropped (queue full at {EVENTS_MAX})"
+                    );
+                }
+                true
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
     }
 }
 
@@ -396,7 +425,7 @@ async fn session(room: &str, ttwid: &str, sink: &Sink) -> End {
                     if let Some(ev) = decode(&m.method, &m.payload) {
                         if ev == Event::LiveEnded {
                             ended = true;
-                        } else if sink.tx.send(ev).is_err() {
+                        } else if !sink.send(ev) {
                             return End::Gone;
                         }
                     }
@@ -518,5 +547,30 @@ mod tests {
             Some(Event::LiveEnded)
         );
         assert_eq!(decode("WebcastSomethingElse", b""), None);
+    }
+
+    #[test]
+    fn full_event_queue_drops_new_events_without_extra_repaints() {
+        let (tx, mut rx) = mpsc::channel(2);
+        let wakes = Arc::new(AtomicU64::new(0));
+        let woken = wakes.clone();
+        let sink = Sink {
+            tx,
+            notify: Arc::new(move || {
+                woken.fetch_add(1, Ordering::Relaxed);
+            }),
+            dropped: AtomicU64::new(0),
+        };
+        assert!(sink.send(Event::Waiting));
+        assert!(sink.send(Event::Waiting));
+        // The queue is full: the new event is dropped and doesn't wake the UI again.
+        assert!(sink.send(Event::Waiting));
+        assert_eq!(sink.dropped.load(Ordering::Relaxed), 1);
+        assert_eq!(wakes.load(Ordering::Relaxed), 2);
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_ok());
+        // The room being gone still reports itself to the caller.
+        drop(rx);
+        assert!(!sink.send(Event::Waiting));
     }
 }

@@ -138,7 +138,15 @@ pub fn create_source(
             fps,
             css,
         } => Box::new(browser::BrowserSource::start(
-            url, *width, *height, *fps, css,
+            url,
+            *width,
+            *height,
+            if ctx.fps > 0 {
+                (*fps).min(ctx.fps)
+            } else {
+                *fps
+            },
+            css,
         )?),
         SourceConfig::LinkReceiver { sender, pin } => {
             let sink: Option<ferrous_link::receiver::AudioSink> = ctx.audio.clone().map(|a| {
@@ -179,8 +187,13 @@ pub fn create_source(
             // compositor's NV12 path); FFmpeg when it can't, or when FERROUS_FFMPEG_MEDIA is set.
             #[cfg(windows)]
             if std::env::var_os("FERROUS_FFMPEG_MEDIA").is_none() {
-                match mfmedia::MfMediaSource::start(input, *looping, *hw_decode, ctx.audio.clone())
-                {
+                match mfmedia::MfMediaSource::start(
+                    input,
+                    *looping,
+                    *hw_decode,
+                    ctx.audio.clone(),
+                    ctx.fps,
+                ) {
                     Ok(s) => return Ok(Box::new(s)),
                     Err(e) => log::info!(
                         "media '{input}': in-process playback unavailable ({e:#}); using FFmpeg"
@@ -193,6 +206,8 @@ pub fn create_source(
                     input,
                     looping: *looping,
                     hw_decode: *hw_decode,
+                    fps: ctx.fps,
+                    source_fps: None,
                 },
                 ctx.audio.clone(),
             )?)
@@ -222,7 +237,7 @@ pub fn create_source(
             // conversion). FFmpeg is the fallback when this can't start, or when FERROUS_FFMPEG_CAMERA is set.
             #[cfg(windows)]
             if audio_device.is_none() && std::env::var_os("FERROUS_FFMPEG_CAMERA").is_none() {
-                match mfcam::MfCamSource::start(device, *resolution, *fps) {
+                match mfcam::MfCamSource::start(device, *resolution, *fps, ctx.fps) {
                     Ok(s) => return Ok(Box::new(s)),
                     Err(e) => log::warn!(
                         "camera '{device}': in-process capture failed ({e:#}); using FFmpeg"
@@ -235,6 +250,7 @@ pub fn create_source(
                     device,
                     resolution: *resolution,
                     fps: *fps,
+                    canvas_fps: ctx.fps,
                     audio_device: audio_device.as_deref(),
                 },
                 ctx.audio.clone(),

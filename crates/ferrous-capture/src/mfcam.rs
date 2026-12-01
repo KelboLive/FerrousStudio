@@ -11,7 +11,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context};
 use ferrous_core::VideoFrame;
@@ -35,10 +35,12 @@ pub struct MfCamSource {
 impl MfCamSource {
     /// Opens the device named `device` (its friendly name, as DirectShow lists it) at about
     /// `resolution` and `fps`. Fails, without side effects, if it can't deliver pictures.
+    /// The device keeps its own rate; only a picture every 1/`canvas_fps` (0 = every picture) is published.
     pub fn start(
         device: &str,
         resolution: Option<[u32; 2]>,
         fps: Option<u32>,
+        canvas_fps: u32,
     ) -> anyhow::Result<Self> {
         let latest: Arc<Mutex<Option<Arc<Vec<u8>>>>> = Arc::default();
         let size = Arc::new(Mutex::new((0u32, 0u32)));
@@ -69,7 +71,7 @@ impl MfCamSource {
                         }
                     };
                     let _ = ready_tx.send(Ok(()));
-                    run(reader, &latest, &size, &stop);
+                    run(reader, &latest, &size, &stop, canvas_fps);
                     alive.store(false, Ordering::Relaxed);
                 })?
         };
@@ -272,10 +274,12 @@ fn run(
     latest: &Mutex<Option<Arc<Vec<u8>>>>,
     size: &Mutex<(u32, u32)>,
     stop: &AtomicBool,
+    canvas_fps: u32,
 ) {
     let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
     let mut failures = 0;
     let mut dims = (0u32, 0u32);
+    let mut pacer = FramePacer::new(canvas_fps);
     while !stop.load(Ordering::Relaxed) {
         let mut flags = 0u32;
         let mut sample: Option<IMFSample> = None;
@@ -312,6 +316,11 @@ fn run(
             };
         }
         let (w, h) = dims;
+        // Decoded at the device's rate, but the canvas can't use more than its own: drop the rest before
+        // copying them (at 3 MB a picture, this is most of the per-frame work).
+        if !pacer.due(Instant::now()) {
+            continue;
+        }
         // Reuse the previous picture's buffer once nothing else holds it (no allocation, page faults
         // or clearing per frame at 3 MB a picture).
         let mut buf = latest
@@ -323,6 +332,57 @@ fn run(
             *size.lock() = (w, h);
             *latest.lock() = Some(Arc::new(buf));
         }
+    }
+}
+
+/// Publishes frames on a fixed schedule at `fps`, independent of the rate they arrive at.
+///
+/// Testing "at least 1/fps since the last one" quantizes to the source's own frame interval: a 144 fps
+/// source on a 60 fps canvas lets one frame through every third (~48/s), and 90 fps every second (~45/s).
+/// Keeping the next slot instead lets the first frame landing in each 1/60 s window through, so a faster
+/// source still fills the canvas rate.
+pub(crate) struct FramePacer {
+    next: Option<Instant>,
+    /// `None` when `fps` is 0: every frame is published (the source's own rate).
+    gap: Option<Duration>,
+}
+
+impl FramePacer {
+    pub(crate) fn new(fps: u32) -> Self {
+        Self {
+            next: None,
+            gap: (fps > 0).then(|| {
+                Duration::from_secs_f64(1.0 / f64::from(fps)).max(Duration::from_nanos(1))
+            }),
+        }
+    }
+
+    /// Whether a frame that arrived at `now` should be published, moving the schedule on when it is.
+    pub(crate) fn due(&mut self, now: Instant) -> bool {
+        let Some(gap) = self.gap else {
+            return true;
+        };
+        let Some(next) = self.next else {
+            // The first frame is always published, and its arrival sets the phase.
+            self.next = Some(now + gap);
+            return true;
+        };
+        // A millisecond of early arrival is tolerated, as before.
+        if now + Duration::from_millis(1) < next {
+            return false;
+        }
+        // The next slot after `now`, in whole intervals. A long stall (many intervals behind, e.g. after
+        // a seek) restarts the schedule from here instead of firing a burst to catch up.
+        let mut slot = next + gap;
+        if now.saturating_duration_since(slot) > gap {
+            slot = now + gap;
+        } else {
+            while slot <= now {
+                slot += gap;
+            }
+        }
+        self.next = Some(slot);
+        true
     }
 }
 
@@ -388,4 +448,58 @@ unsafe fn copy_nv12(sample: &IMFSample, w: u32, h: u32, out: &mut Vec<u8>) -> bo
     }
     let _ = buffer.Unlock();
     ok
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_first_frame_is_published_and_the_schedule_holds() {
+        let t0 = Instant::now();
+        let gap = Duration::from_secs_f64(1.0 / 30.0);
+        let mut pacer = FramePacer::new(30);
+        // The first picture is always published, then at most one per 1/fps (1 ms early is tolerated).
+        assert!(pacer.due(t0));
+        assert!(!pacer.due(t0 + gap - Duration::from_millis(2)));
+        assert!(pacer.due(t0 + gap - Duration::from_millis(1)));
+        // That publish took the slot after it, so the same instant doesn't publish twice.
+        assert!(!pacer.due(t0 + gap));
+        // No cap: every picture is published, however close together.
+        let mut every = FramePacer::new(0);
+        assert!(every.due(t0));
+        assert!(every.due(t0));
+        assert!(every.due(t0 + Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn sources_above_the_canvas_still_publish_at_its_rate() {
+        // One second of arrivals at each source rate, against a 60 fps canvas. The old "last + gap"
+        // test gave ~37.5/s at 75 Hz, ~45/s at 90 Hz, ~48/s at 144 Hz and ~55/s at 165 Hz.
+        for hz in [75u32, 90, 144, 165] {
+            let t0 = Instant::now();
+            let step = Duration::from_secs_f64(1.0 / f64::from(hz));
+            let mut pacer = FramePacer::new(60);
+            let mut published = 0;
+            for i in 0..hz {
+                if pacer.due(t0 + step * i) {
+                    published += 1;
+                }
+            }
+            assert!(
+                (59..=61).contains(&published),
+                "a {hz} Hz source should publish ~60/s, not {published}/s"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stall_restarts_the_schedule_without_a_burst() {
+        let t0 = Instant::now();
+        let mut pacer = FramePacer::new(60);
+        assert!(pacer.due(t0));
+        // Far behind (a seek, a stall): one picture now, then the schedule starts again from it.
+        assert!(pacer.due(t0 + Duration::from_secs(2)));
+        assert!(!pacer.due(t0 + Duration::from_secs(2) + Duration::from_millis(2)));
+    }
 }

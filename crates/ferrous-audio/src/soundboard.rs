@@ -25,29 +25,69 @@ type Clip = Arc<Vec<f32>>;
 /// Bounded so a big library can't be decoded into memory all at once (least-recently-used file
 /// dropped first). Generous for a soundboard: most libraries are a few dozen short stingers.
 const CACHE_CLIPS: usize = 24;
+/// Upper bound on the decoded PCM the cache may hold. A handful of long backing-track pads can
+/// blow past what a count cap allows (24 x a 5-minute stereo clip is over 2 GB), so bytes are
+/// capped too. Decoded audio is interleaved stereo f32: 8 bytes per frame, ~46 MB per minute.
+const CACHE_BYTES: usize = 256 * 1024 * 1024;
+/// Upper bound on voices mixed at once. `Retrigger::Overlap` spawns a new voice per press, so a
+/// mashed or held-down hotkey could otherwise grow the voice list (and the 10 ms mix cost)
+/// without limit; the oldest voice is dropped instead.
+const MAX_VOICES: usize = 16;
+
+fn clip_bytes(clip: &Clip) -> usize {
+    clip.len() * std::mem::size_of::<f32>()
+}
 
 #[derive(Default)]
 struct Cache {
     /// Oldest first.
     order: Vec<PathBuf>,
     clips: HashMap<PathBuf, Clip>,
+    /// Total bytes of the clips currently in `clips`.
+    bytes: usize,
 }
 
 impl Cache {
     fn get_or_decode(&mut self, path: &Path) -> anyhow::Result<Clip> {
-        if let Some(c) = self.clips.get(path) {
-            self.order.retain(|p| p != path);
-            self.order.push(path.to_path_buf());
-            return Ok(c.clone());
+        if let Some(c) = self.clips.get(path).cloned() {
+            self.touch(path);
+            return Ok(c);
         }
         let clip = Arc::new(decode_to_pcm(path)?);
-        if self.order.len() >= CACHE_CLIPS {
-            let oldest = self.order.remove(0);
-            self.clips.remove(&oldest);
-        }
-        self.order.push(path.to_path_buf());
-        self.clips.insert(path.to_path_buf(), clip.clone());
+        self.insert(path.to_path_buf(), clip.clone());
         Ok(clip)
+    }
+
+    /// Moves `path` to the most-recently-used end of `order` (if cached).
+    fn touch(&mut self, path: &Path) {
+        if let Some(i) = self.order.iter().position(|p| p == path) {
+            let p = self.order.remove(i);
+            self.order.push(p);
+        }
+    }
+
+    /// Adds a decoded clip, evicting least-recently-used ones until both the count and the byte
+    /// caps hold. The clip passed in is never evicted, so a clip bigger than the byte budget
+    /// stays cached on its own rather than failing to play.
+    fn insert(&mut self, path: PathBuf, clip: Clip) {
+        if let Some(old) = self.clips.insert(path.clone(), clip.clone()) {
+            self.bytes = self.bytes.saturating_sub(clip_bytes(&old));
+        }
+        self.order.retain(|p| p != &path);
+        self.order.push(path);
+        self.bytes += clip_bytes(&clip);
+        self.trim(CACHE_BYTES);
+    }
+
+    /// Drops least-recently-used clips until the count and byte caps hold, always keeping the
+    /// newest entry (the one just decoded/played).
+    fn trim(&mut self, byte_cap: usize) {
+        while self.order.len() > 1 && (self.order.len() > CACHE_CLIPS || self.bytes > byte_cap) {
+            let oldest = self.order.remove(0);
+            if let Some(old) = self.clips.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(clip_bytes(&old));
+            }
+        }
     }
 }
 
@@ -251,14 +291,17 @@ fn trigger(cache: &mut Cache, voices: &mut Vec<Voice>, pad: &SoundPad) {
     let already = voices.iter().position(|v| v.pad == pad.id);
     let mut spawn = |looping: bool, held: bool| {
         if let Ok(clip) = cache.get_or_decode(Path::new(&pad.file)) {
-            voices.push(Voice {
-                pad: pad.id.clone(),
-                clip,
-                pos: 0,
-                volume: pad.volume,
-                looping,
-                held,
-            });
+            push_voice(
+                voices,
+                Voice {
+                    pad: pad.id.clone(),
+                    clip,
+                    pos: 0,
+                    volume: pad.volume,
+                    looping,
+                    held,
+                },
+            );
         } else {
             log::warn!("soundboard: couldn't decode \"{}\"", pad.file);
         }
@@ -277,6 +320,19 @@ fn trigger(cache: &mut Cache, voices: &mut Vec<Voice>, pad: &SoundPad) {
             (_, Retrigger::Overlap) | (None, _) => spawn(pad.mode == PlayMode::Loop, false),
         },
     }
+}
+
+/// Adds a voice, dropping the oldest one first if the mix is already at `MAX_VOICES`. Overlap
+/// retrigger is what makes this reachable (one press = one new voice), so a dropped old voice is
+/// the intended trade-off: the newest press is the one the user is hearing. A Hold-mode voice is
+/// skipped in favour of an older one-shot where possible, since the user is still holding its
+/// hotkey down.
+fn push_voice(voices: &mut Vec<Voice>, voice: Voice) {
+    if voices.len() >= MAX_VOICES {
+        let oldest_one_shot = voices.iter().position(|v| !v.held).unwrap_or(0);
+        voices.remove(oldest_one_shot);
+    }
+    voices.push(voice);
 }
 
 /// Decodes a sound file to 48 kHz interleaved stereo float with Media Foundation: WAV, MP3,
@@ -450,42 +506,110 @@ mod tests {
     #[test]
     fn cache_evicts_the_least_recently_used_clip_once_full() {
         let mut cache = Cache::default();
-        // Fill it with distinct paths (decode fails on this host, but a failed decode is never
-        // cached, so stub in clips directly to test eviction bookkeeping in isolation).
         for i in 0..CACHE_CLIPS {
-            let p = PathBuf::from(format!("{i}.wav"));
-            cache.clips.insert(p.clone(), Arc::new(vec![0.0; 1]));
-            cache.order.push(p);
+            cache.insert(PathBuf::from(format!("{i}.wav")), fake_clip(1));
         }
         assert_eq!(cache.clips.len(), CACHE_CLIPS);
         // Touch the oldest so it's no longer first in line for eviction...
-        let oldest = cache.order[0].clone();
-        cache.order.retain(|p| p != &oldest);
-        cache.order.push(oldest.clone());
+        let oldest = PathBuf::from("0.wav");
+        cache.touch(&oldest);
         // ...then push the cache over the bound exactly like get_or_decode does, and confirm it
         // stays bounded and evicts the new least-recently-used entry, not the one just touched.
-        let new_oldest = cache.order[0].clone();
-        if cache.order.len() >= CACHE_CLIPS {
-            let e = cache.order.remove(0);
-            cache.clips.remove(&e);
-        }
-        cache.order.push(PathBuf::from("new.wav"));
-        cache
-            .clips
-            .insert(PathBuf::from("new.wav"), Arc::new(vec![0.0; 1]));
+        cache.insert(PathBuf::from("new.wav"), fake_clip(1));
         assert_eq!(
             cache.clips.len(),
             CACHE_CLIPS,
             "a soundboard with a big library must not grow its decoded-audio cache without bound"
         );
         assert!(
-            !cache.clips.contains_key(&new_oldest),
+            !cache.clips.contains_key(&PathBuf::from("1.wav")),
             "the least-recently-used clip should have been evicted"
         );
         assert!(
             cache.clips.contains_key(&oldest),
             "the clip touched just before eviction should have survived it"
         );
+        assert!(cache.clips.contains_key(&PathBuf::from("new.wav")));
+        assert_eq!(
+            cache.bytes,
+            CACHE_CLIPS * 4,
+            "byte accounting must follow evictions"
+        );
+    }
+
+    #[test]
+    fn cache_also_evicts_by_decoded_bytes_not_just_clip_count() {
+        // Three 100-sample clips are 400 bytes each: a 1000-byte budget holds two of them, even
+        // though the count cap would allow all three.
+        let mut cache = Cache::default();
+        for i in 0..3 {
+            cache.insert(PathBuf::from(format!("{i}.wav")), fake_clip(100));
+        }
+        cache.trim(1000);
+        assert_eq!(cache.clips.len(), 2, "the byte cap must bound the cache");
+        assert!(!cache.clips.contains_key(&PathBuf::from("0.wav")));
+        assert!(cache.clips.contains_key(&PathBuf::from("2.wav")));
+        assert_eq!(cache.bytes, 800);
+
+        // A single clip larger than the whole budget stays cached on its own: it's the clip that
+        // was just asked for, so refusing to keep it would only mean decoding it again.
+        let mut cache = Cache::default();
+        cache.insert(PathBuf::from("huge.wav"), fake_clip(10_000));
+        cache.trim(1000);
+        assert_eq!(cache.clips.len(), 1);
+        assert_eq!(cache.bytes, 10_000 * 4);
+    }
+
+    #[test]
+    fn overlap_voices_are_capped_and_the_oldest_is_dropped() {
+        let mut voices = Vec::new();
+        for i in 0..MAX_VOICES + 4 {
+            push_voice(
+                &mut voices,
+                Voice {
+                    pad: format!("p{i}"),
+                    clip: fake_clip(8),
+                    pos: 0,
+                    volume: 1.0,
+                    looping: true,
+                    held: false,
+                },
+            );
+        }
+        assert_eq!(
+            voices.len(),
+            MAX_VOICES,
+            "spamming an overlap pad must not grow the voice list without bound"
+        );
+        assert_eq!(voices[0].pad, "p4", "the oldest voices go first");
+        assert_eq!(voices[MAX_VOICES - 1].pad, format!("p{}", MAX_VOICES + 3));
+
+        // A Hold-mode voice is still being held down, so eviction takes the oldest one-shot
+        // instead of cutting the pad the user's finger is on.
+        let mut voices = vec![Voice {
+            pad: "held".into(),
+            clip: fake_clip(8),
+            pos: 0,
+            volume: 1.0,
+            looping: true,
+            held: true,
+        }];
+        for i in 0..MAX_VOICES {
+            push_voice(
+                &mut voices,
+                Voice {
+                    pad: format!("o{i}"),
+                    clip: fake_clip(8),
+                    pos: 0,
+                    volume: 1.0,
+                    looping: false,
+                    held: false,
+                },
+            );
+        }
+        assert_eq!(voices.len(), MAX_VOICES);
+        assert!(voices.iter().any(|v| v.pad == "held"));
+        assert!(!voices.iter().any(|v| v.pad == "o0"));
     }
 
     #[test]

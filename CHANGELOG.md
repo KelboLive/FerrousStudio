@@ -3,6 +3,43 @@
 Newest first. Each entry lists what changed for users; the detail and test evidence live in
 [`docs/PROGRESS.md`](docs/PROGRESS.md).
 
+## v1.1.1 - the performance and field-fix release
+
+This release is about cost, not features. The compositor, captures and audio engine stop working
+when nothing can see the result, a live Link allocates less per frame, and the window stays
+responsive while idle. There are no protocol changes, so a 1.1.0 PC and a 1.1.1 PC can connect.
+
+### Performance
+- **Idle preview**: the canvas is composed only when the preview is due; an unchanged scene with a
+  GPU preview is served from the memo, and the virtual camera is fed at 30 fps instead of on every
+  composed frame.
+- **Preview cap**: an unlimited preview is held to the window's redraw rate.
+- **Capture at the canvas rate**: display/window/game capture, FFmpeg and Media Foundation media and
+  browser screencasts no longer run faster than the canvas; HDR tone-mapping reuses its source view.
+- **Browser idle**: an unpolled browser source stops its screencast and image decode after a second.
+- **Audio**: muted channels skip the VST3/RNNoise chain, mix and monitor buffers are reused,
+  monitoring pushes nothing when idle, and the Soundboard caps voices and decoded audio.
+- **Link**: lossless and JPEG codec scratch buffers are reused, and JPEG decode skips the alpha
+  write. The encoded bytes are unchanged (tested).
+- **UI**: the frame cap does not sleep the UI thread, layout is saved only when it changes, GoXLR
+  detection backs off with no device, TikTok starts on first use, shutdown has no fixed wait, an
+  idle profile is not rewritten, and effect-panel bookkeeping no longer grows.
+- **System monitor**: starts paused and samples only while Stats or Performance is open.
+
+### Fixed
+- The Windows version resource reports the real build version; it was fixed at 1.0.0.
+- Scene collections keep the previous copy as a `.bak`.
+- Crash reports are pruned to the newest five at startup.
+- The preview redraws after a scene change or a transition ends, and after a preview resize.
+- TikTok LIVE events, gift textures, failed image URLs and downloads are bounded; Link discovery
+  remembers a bounded number of names.
+- Rust dependencies updated, with the Windows crates kept on one generation.
+
+### Build and release
+- Media, multitrack and transition tests wait for the engine instead of sleeping a fixed interval.
+- CI uses `actions/checkout` 7.
+- Version 1.1.1.
+
 ## v1.1.0 - the full-source reconciliation
 
 This release brings the newer full source together with the security, UI and release work from the

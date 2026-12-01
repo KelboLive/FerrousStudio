@@ -918,10 +918,6 @@ impl Default for RemoteSettings {
 }
 
 impl Settings {
-    pub fn default_path() -> PathBuf {
-        crate::paths::config_dir().join("settings.json")
-    }
-
     /// Loads settings, falling back to defaults (and logging) on any error so
     /// a corrupt file never prevents the app from starting.
     pub fn load_or_default(path: &Path) -> Self {

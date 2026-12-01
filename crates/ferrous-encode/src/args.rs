@@ -37,7 +37,7 @@ pub fn hw_upload(encoder: &str) -> Option<(Vec<String>, &'static str)> {
 }
 
 /// Video encoder arguments (everything from `-c:v` on).
-pub fn video_args(s: &EncoderSettings, fps: u32) -> Vec<String> {
+pub fn video_args(s: &EncoderSettings, fps: u32, live: bool) -> Vec<String> {
     let mut a = Vec::new();
     let info = catalog::find(&s.encoder);
     let vendor = info.map(|i| i.vendor).unwrap_or(Vendor::Software);
@@ -58,6 +58,11 @@ pub fn video_args(s: &EncoderSettings, fps: u32) -> Vec<String> {
         "libx264" | "libx265" => {
             if !preset.is_empty() {
                 push(&mut a, &["-preset", preset]);
+            }
+            // No frame look-ahead/reordering for a live stream: it is the dominant software-encoder
+            // latency (x264 defaults to a 40-frame lookahead).
+            if live {
+                push(&mut a, &["-tune", "zerolatency"]);
             }
             match s.rate_control {
                 RateControl::Cbr => {
@@ -129,23 +134,27 @@ pub fn video_args(s: &EncoderSettings, fps: u32) -> Vec<String> {
                     &["-spatial-aq", "1", "-bf", &s.b_frames.to_string()],
                 );
                 let codec = info.map(|i| i.codec);
-                // Two-pass rate control sees the whole frame before spending
-                // bits: full-resolution first pass on the slow presets.
-                push(
-                    &mut a,
-                    &[
-                        "-multipass",
-                        if matches!(preset, "p6" | "p7") {
-                            "fullres"
-                        } else {
-                            "qres"
-                        },
-                    ],
-                );
-                // Quality/VBR runs have latency to spare: look ahead so bits
-                // go to the scenes that need them, and let AQ follow motion.
-                if matches!(s.rate_control, RateControl::Quality | RateControl::Vbr) {
-                    push(&mut a, &["-rc-lookahead", "20", "-temporal-aq", "1"]);
+                // Two-pass rate control sees the whole frame before spending bits: full-resolution
+                // first pass on the slow presets. A live stream has no latency to spare.
+                if live {
+                    push(&mut a, &["-multipass", "disabled", "-rc-lookahead", "0"]);
+                } else {
+                    push(
+                        &mut a,
+                        &[
+                            "-multipass",
+                            if matches!(preset, "p6" | "p7") {
+                                "fullres"
+                            } else {
+                                "qres"
+                            },
+                        ],
+                    );
+                    // Quality/VBR runs have latency to spare: look ahead so bits
+                    // go to the scenes that need them, and let AQ follow motion.
+                    if matches!(s.rate_control, RateControl::Quality | RateControl::Vbr) {
+                        push(&mut a, &["-rc-lookahead", "20", "-temporal-aq", "1"]);
+                    }
                 }
                 match codec {
                     // FFmpeg's default H.264 profile is Main; High is better and universal.
@@ -346,7 +355,7 @@ mod tests {
     use super::*;
 
     fn joined(s: &EncoderSettings) -> String {
-        video_args(s, 60).join(" ")
+        video_args(s, 60, false).join(" ")
     }
 
     #[test]

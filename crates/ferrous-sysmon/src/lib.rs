@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use sysinfo::{Disks, Pid, ProcessesToUpdate, System};
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -56,6 +56,8 @@ pub struct SystemMonitor {
     watched: Arc<Mutex<HashSet<u32>>>,
     disk_path: Arc<Mutex<Option<PathBuf>>>,
     stop: Arc<AtomicBool>,
+    /// Sampling gate: `false` parks the thread (see [`SystemMonitor::set_active`]).
+    active: Arc<(Mutex<bool>, Condvar)>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -73,16 +75,30 @@ fn disk_free(disks: &Disks, path: &Path) -> Option<u64> {
 }
 
 impl SystemMonitor {
+    /// Starts sampling (%CPU, memory, GPU, processes, disks) once a second.
     pub fn start() -> Self {
+        Self::start_inner(true)
+    }
+
+    /// Starts with sampling parked: nothing is measured until [`set_active`](Self::set_active)
+    /// (the app calls that while a Stats/Performance dock is visible). `snapshot` still works and
+    /// reports the empty values until the first sample.
+    pub fn start_paused() -> Self {
+        Self::start_inner(false)
+    }
+
+    fn start_inner(active: bool) -> Self {
         let snapshot: Arc<Mutex<Snapshot>> = Arc::default();
         let watched: Arc<Mutex<HashSet<u32>>> = Arc::default();
         let disk_path: Arc<Mutex<Option<PathBuf>>> = Arc::default();
         let stop = Arc::new(AtomicBool::new(false));
-        let (s2, w2, d2, st2) = (
+        let gate = Arc::new((Mutex::new(active), Condvar::new()));
+        let (s2, w2, d2, st2, g2) = (
             snapshot.clone(),
             watched.clone(),
             disk_path.clone(),
             stop.clone(),
+            gate.clone(),
         );
         let thread = std::thread::Builder::new()
             .name("sysmon".into())
@@ -118,6 +134,18 @@ impl SystemMonitor {
                 let log_gpu =
                     std::env::var_os("FERROUS_PERF_LOG").is_some_and(|v| !v.is_empty() && v != "0");
                 while !st2.load(Ordering::Relaxed) {
+                    // Park while nobody is looking at the stats. The timeout is a safety net for a
+                    // missed wake-up; activation signals the condvar so a fresh sample starts at once.
+                    {
+                        let (on, cv) = &*g2;
+                        let mut on = on.lock();
+                        while !*on && !st2.load(Ordering::Relaxed) {
+                            cv.wait_for(&mut on, Duration::from_millis(250));
+                        }
+                        if !*on {
+                            continue;
+                        }
+                    }
                     sys.refresh_cpu_usage();
                     sys.refresh_memory();
                     let mut pids: Vec<Pid> = w2.lock().iter().map(|p| Pid::from_u32(*p)).collect();
@@ -204,7 +232,13 @@ impl SystemMonitor {
                     }
                     *s2.lock() = snap;
                     tick += 1;
-                    std::thread::sleep(Duration::from_millis(1000));
+                    // Sleep until the next sample, waking early when sampling is paused or the
+                    // monitor is stopped.
+                    let (on, cv) = &*g2;
+                    let mut on = on.lock();
+                    if *on && !st2.load(Ordering::Relaxed) {
+                        cv.wait_for(&mut on, Duration::from_millis(1000));
+                    }
                 }
             })
             .expect("spawn sysmon");
@@ -213,12 +247,32 @@ impl SystemMonitor {
             watched,
             disk_path,
             stop,
+            active: gate,
             thread: Some(thread),
         }
     }
 
     pub fn snapshot(&self) -> Snapshot {
         self.snapshot.lock().clone()
+    }
+
+    /// Turns sampling on or off. While off the thread parks on a condvar: no CPU, process, GPU or
+    /// disk work is done, and the last snapshot stays readable. Sampled immediately on re-activation.
+    pub fn set_active(&self, active: bool) {
+        let (on, cv) = &*self.active;
+        let changed = {
+            let mut on = on.lock();
+            let changed = *on != active;
+            *on = active;
+            changed
+        };
+        if changed {
+            cv.notify_all();
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        *self.active.0.lock()
     }
 
     /// Processes to sample (helper processes of sources and outputs).
@@ -235,6 +289,7 @@ impl SystemMonitor {
 impl Drop for SystemMonitor {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.active.1.notify_all();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -401,5 +456,38 @@ mod tests {
         assert!(s.own.mem_bytes > 0, "{s:?}");
         assert!(s.own.cpu > 5.0, "own CPU {}", s.own.cpu);
         assert!(s.disk_free.unwrap_or(0) > 0);
+    }
+
+    #[test]
+    fn paused_monitor_keeps_last_snapshot() {
+        let m = SystemMonitor::start_paused();
+        // Parked from the start: nothing is sampled even after the thread has had time to run.
+        std::thread::sleep(Duration::from_millis(300));
+        let empty = m.snapshot();
+        assert_eq!(empty.sys_mem_total, 0);
+        assert_eq!(empty.own.mem_bytes, 0);
+        assert!(!m.is_active());
+
+        m.set_active(true);
+        assert!(m.is_active());
+        // Wait for a sample (on Windows the first one comes ~5 s after start, after GPU start-up).
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while m.snapshot().sys_mem_total == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let sampled = m.snapshot();
+        assert!(sampled.sys_mem_total > 0, "{sampled:?}");
+
+        // While paused the last snapshot stays readable and unchanged.
+        m.set_active(false);
+        std::thread::sleep(Duration::from_millis(300));
+        let a = m.snapshot();
+        std::thread::sleep(Duration::from_millis(1200));
+        let b = m.snapshot();
+        assert_eq!(a.sys_mem_total, b.sys_mem_total);
+        assert_eq!(a.sys_mem_used, b.sys_mem_used);
+        assert_eq!(a.own.cpu.to_bits(), b.own.cpu.to_bits());
+        assert_eq!(a.own.mem_bytes, b.own.mem_bytes);
+        assert!(!m.is_active());
     }
 }

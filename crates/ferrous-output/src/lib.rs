@@ -380,7 +380,8 @@ pub fn build_args_for(
     }
     if encoded.is_none() {
         push(&["-fps_mode", "cfr"]);
-        a.extend(args::video_args(&cfg.encoder, v.fps));
+        let live = matches!(cfg.target, Target::Stream { .. });
+        a.extend(args::video_args(&cfg.encoder, v.fps, live));
     }
 
     match &cfg.target {
@@ -478,6 +479,8 @@ pub struct PacketSink {
     /// Set when the output is stopping: the sink then refuses packets, and the video thread ends
     /// (closing FFmpeg's input) even though this sink still holds a sender.
     closed: Arc<AtomicBool>,
+    /// How long the encoder may block on a full queue before the output is treated as stalled.
+    timeout: Duration,
 }
 
 impl PacketSink {
@@ -487,10 +490,7 @@ impl PacketSink {
         if self.closed.load(Ordering::Relaxed) {
             return false;
         }
-        match self
-            .tx
-            .send_timeout(VideoIn::Packet(packet), Duration::from_secs(2))
-        {
+        match self.tx.send_timeout(VideoIn::Packet(packet), self.timeout) {
             Ok(()) => true,
             Err(crossbeam_channel::SendTimeoutError::Timeout(_)) => {
                 self.stats.fail("FFmpeg stopped accepting video");
@@ -532,6 +532,7 @@ impl Output {
         audio: Vec<Receiver<AudioChunk>>,
         format: &str,
     ) -> anyhow::Result<(Self, PacketSink)> {
+        let live = matches!(cfg.target, Target::Stream { .. });
         let out = Self::start_with(cfg, audio, Some(format))?;
         let tx = out
             .video_tx
@@ -541,6 +542,11 @@ impl Output {
             tx,
             stats: out.stats.clone(),
             closed: out.video_closed.clone(),
+            timeout: if live {
+                Duration::from_millis(750)
+            } else {
+                Duration::from_secs(2)
+            },
         };
         Ok((out, sink))
     }
@@ -587,9 +593,18 @@ impl Output {
                 )
             });
         // A few frames of buffer; more just adds latency and memory.
-        // (Compressed packets are small; give them more room so a muxer hiccup doesn't stall the encoder.)
-        let (video_tx, video_rx) =
-            crossbeam_channel::bounded::<VideoIn>(if encoded.is_some() { 240 } else { 8 });
+        // Compressed live streams get a small queue: a multi-second backlog makes the stream
+        // permanently late after any muxer/network hiccup. Files and replay segments can buffer more.
+        let live = matches!(cfg.target, Target::Stream { .. });
+        let (video_tx, video_rx) = crossbeam_channel::bounded::<VideoIn>(if encoded.is_some() {
+            if live {
+                16
+            } else {
+                240
+            }
+        } else {
+            8
+        });
         let mut es = encoded
             .and_then(es_mux::EsKind::from_format)
             .map(|k| es_mux::EsMux::new(k, cfg.video.fps, encoder_input_size(&cfg.video)));

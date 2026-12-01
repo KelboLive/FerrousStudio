@@ -49,6 +49,14 @@ pub struct Renderer {
     nv12_jfif: bool,
     /// See [`Renderer::set_preview_width`].
     preview: Option<u32>,
+    /// Whether the last composition was served from the memo (nothing was drawn).
+    memoized: bool,
+    /// Draw the next composition even if the memo has a matching frame (a scene change or the end
+    /// of a transition must reach the preview).
+    force_draw: bool,
+    /// Inputs of the composition the window preview texture was last drawn from. A memo hit for a
+    /// different layer set would leave the texture showing the old picture.
+    preview_inputs: Option<Inputs>,
     /// Inputs of the frame in flight on the GPU, so its result can be
     /// memoised under the right key when it arrives.
     in_flight: Option<Inputs>,
@@ -75,6 +83,18 @@ fn inputs_of(layers: &[Layer<'_>]) -> Inputs {
             )
         })
         .collect()
+}
+
+/// Whether `inputs` describes exactly these layers (the same comparison the memo uses).
+fn same_inputs(inputs: &Inputs, layers: &[Layer<'_>]) -> bool {
+    inputs.len() == layers.len()
+        && inputs.iter().zip(layers).all(|((d, w, h, t, f), l)| {
+            std::sync::Arc::ptr_eq(d, l.frame.identity())
+                && *w == l.frame.width
+                && *h == l.frame.height
+                && *t == l.transform
+                && f.as_slice() == l.filters
+        })
 }
 
 /// Each filtered layer's frame with its filters run on the CPU (`None` for an unfiltered layer), for
@@ -118,6 +138,9 @@ impl Renderer {
                 bgra: true,
                 nv12_jfif: false,
                 preview: None,
+                memoized: false,
+                force_draw: false,
+                preview_inputs: None,
                 in_flight: None,
             },
             err,
@@ -266,6 +289,17 @@ impl Renderer {
         matches!(&self.backend, Backend::Gpu(g) if g.on_window_device())
     }
 
+    /// Whether the last composition was served from the memo (nothing was drawn).
+    pub fn last_was_memoized(&self) -> bool {
+        self.memoized
+    }
+
+    /// Draw the next composition even if the memo matches (a scene change or the end of a
+    /// transition must reach the preview texture).
+    pub fn force_next_draw(&mut self) {
+        self.force_draw = true;
+    }
+
     /// The GPU-made preview of the frame last returned, if one was drawn: (width, height, RGBA).
     pub fn take_preview(&mut self) -> Option<(u32, u32, Vec<u8>)> {
         match &mut self.backend {
@@ -281,29 +315,42 @@ impl Renderer {
     pub fn compose_timed(&mut self, layers: &[Layer<'_>]) -> Composed {
         // A memoised frame only counts if it has what this frame needs.
         let gpu = matches!(self.backend, Backend::Gpu(_));
-        // (A preview from the GPU needs a fresh drawing, or a memoised frame with BGRA to scale.)
-        // A preview drawn on the window's device holds whatever was drawn last, which needn't be the
-        // memoised frame (or its size): draw it fresh then.
+        self.memoized = false;
+        // A preview on the window's own device is the texture drawn by the last real composition:
+        // an unchanged scene can reuse it as-is, so a memo hit is allowed once one exists. A
+        // read-back preview needs the picture itself, hence the BGRA requirement below.
+        let need_bgra = self.bgra || !gpu || (self.preview.is_some() && !self.on_window_device());
+        let need_nv12 = self.nv12 && gpu;
+        let preview_ready = self.preview.is_none()
+            || !gpu
+            || matches!(&self.backend, Backend::Gpu(g) if g.has_preview_width(self.preview.unwrap_or(0)));
         let window_preview = self.preview.is_some() && self.on_window_device();
-        let (need_bgra, need_nv12) = (
-            self.bgra || !gpu || self.preview.is_some(),
-            self.nv12 && gpu,
-        );
-        if let Some(frame) = self
-            .memo
-            .get(false, layers)
-            .filter(|_| !window_preview)
-            .filter(|f| {
-                (!need_bgra || !f.data.is_empty())
-                    && (!need_nv12 || (f.nv12.is_some() && f.nv12_jfif == self.nv12_jfif))
-            })
-        {
-            return Composed {
-                frame,
-                cpu_ms: vec![0.0; layers.len()],
-                gpu_ms: Vec::new(),
-                gpu_total_ms: None,
-            };
+        // A memo hit may only skip drawing if the window preview texture already holds this exact
+        // layer set. Otherwise the preview would keep an older scene/layout.
+        let preview_matches = !window_preview
+            || self
+                .preview_inputs
+                .as_ref()
+                .is_some_and(|p| same_inputs(p, layers));
+        let forced = std::mem::take(&mut self.force_draw);
+        if !forced {
+            if let Some(frame) = self
+                .memo
+                .get(false, layers)
+                .filter(|_| preview_ready && preview_matches)
+                .filter(|f| {
+                    (!need_bgra || !f.data.is_empty())
+                        && (!need_nv12 || (f.nv12.is_some() && f.nv12_jfif == self.nv12_jfif))
+                })
+            {
+                self.memoized = true;
+                return Composed {
+                    frame,
+                    cpu_ms: vec![0.0; layers.len()],
+                    gpu_ms: Vec::new(),
+                    gpu_total_ms: None,
+                };
+            }
         }
         let out = match &mut self.backend {
             Backend::Cpu(c) => {
@@ -378,6 +425,9 @@ impl Renderer {
             .any(|l| std::sync::Arc::ptr_eq(&l.frame.data, &out.frame.data))
         {
             self.pool.track(&out.frame);
+        }
+        if window_preview {
+            self.preview_inputs = Some(inputs_of(layers));
         }
         out
     }

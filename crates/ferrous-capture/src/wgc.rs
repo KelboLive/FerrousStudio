@@ -61,12 +61,36 @@ struct Shared {
     alive: Arc<AtomicBool>,
     /// GPU-resident mode was asked for and has not failed.
     gpu: Arc<AtomicBool>,
-    /// When the CPU frame was last asked for, in ms since `epoch`; in GPU mode the CPU copy only runs
-    /// while someone wants it (a filter or consumer the GPU path can't serve).
+    /// When the CPU frame was last asked for, in ms since `epoch`. In GPU mode the CPU copy only runs
+    /// while someone wants it (a filter or consumer the GPU path can't serve); window and game
+    /// capture also use it to idle the CPU copy while nobody polls them.
     cpu_wanted: Arc<AtomicU64>,
     epoch: std::time::Instant,
     /// Set when the display is in HDR: capture scRGB and tone-map it, with this SDR white (nits).
     hdr_white: Option<f32>,
+    /// The shortest gap between processed frames (canvas/source cap). Enforced in `on_frame_arrived`
+    /// (see [`accept_frame`]) rather than through the capture API's minimum update interval, which
+    /// can only quantise it to display refreshes.
+    frame_gap: std::time::Duration,
+    /// Window and game capture only: nobody polls a hidden source kept alive by `keep_running`, so
+    /// the CPU readback may idle. Display capture always makes CPU frames (its ordinary path).
+    idle_cpu: bool,
+}
+
+/// The shortest time between GPU ring rebuilds while the capture keeps changing size. A live window
+/// resize reports a new size every frame, and each ring keeps four shared textures alive for as long
+/// as the compositor holds its slots, so rebuilding per frame is not affordable.
+const RESIZE_SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Whether a frame at a new size should rebuild the ring now. `previous` is the size of the last
+/// frame (a size that repeats has settled, so it is taken at once) and `since_rebuild` how long ago
+/// the last ring was built (a churn of changing sizes rebuilds at most every [`RESIZE_SETTLE`]).
+fn resize_confirmed(
+    previous: Option<(u32, u32)>,
+    size: (u32, u32),
+    since_rebuild: std::time::Duration,
+) -> bool {
+    previous == Some(size) || since_rebuild >= RESIZE_SETTLE
 }
 
 impl Shared {
@@ -77,12 +101,20 @@ impl Shared {
         crate::gpu_capture() && self.gpu.load(Ordering::Relaxed)
     }
 
-    fn cpu_needed(&self) -> bool {
-        if !self.gpu_on() {
-            return true;
-        }
+    /// Whether anyone asked for a CPU frame recently: a filter or consumer the GPU path can't serve,
+    /// or (with GPU capture off) the compositor itself.
+    fn cpu_wanted_recently(&self) -> bool {
         let last = self.cpu_wanted.load(Ordering::Relaxed);
         last != 0 && (self.epoch.elapsed().as_millis() as u64).saturating_sub(last) < 2000
+    }
+
+    fn cpu_needed(&self) -> bool {
+        if !self.gpu_on() {
+            // An unpolled window/game source kept alive by `keep_running` needn't copy pixels; the
+            // next poll stamps `cpu_wanted` again and frames resume within one capture interval.
+            return !self.idle_cpu || self.cpu_wanted_recently();
+        }
+        self.cpu_wanted_recently()
     }
 }
 
@@ -92,6 +124,12 @@ struct Handler {
     ring: Option<Ring>,
     /// HDR displays only: scRGB -> SDR on the GPU.
     tonemap: Option<crate::hdr::ToneMapper>,
+    /// When the next frame is due (for the frame-rate cap; see [`accept_frame`]).
+    next_frame: Option<std::time::Instant>,
+    /// The size of the last frame handled, and when the ring was last built (see
+    /// [`resize_confirmed`]); together they keep a live resize from building a ring per frame.
+    resize_prev: Option<(u32, u32)>,
+    ring_built: Option<std::time::Instant>,
 }
 
 impl Handler {
@@ -101,17 +139,41 @@ impl Handler {
         frame: &Frame,
         tex: Option<&ID3D11Texture2D>,
     ) -> Result<(), BoxError> {
-        let (w, h) = (frame.width(), frame.height());
-        if self.ring.as_ref().is_none_or(|r| r.size() != (w, h)) {
-            self.ring = Some(Ring::new(frame.device(), frame.device_context(), w, h)?);
+        let size = (frame.width(), frame.height());
+        if self.ring.as_ref().is_none_or(|r| r.size() != size) {
+            if self.ring.is_some() {
+                let now = std::time::Instant::now();
+                let since = self
+                    .ring_built
+                    .map_or(std::time::Duration::MAX, |t| now.duration_since(t));
+                let confirmed = resize_confirmed(self.resize_prev, size, since);
+                self.resize_prev = Some(size);
+                if !confirmed {
+                    return Ok(()); // keep the old ring (and its last frame) until the size settles
+                }
+                self.ring_built = Some(now);
+            } else {
+                self.ring_built = Some(std::time::Instant::now());
+            }
+            self.ring = Some(Ring::new(
+                frame.device(),
+                frame.device_context(),
+                size.0,
+                size.1,
+            )?);
         }
+        self.resize_prev = Some(size);
         let ring = self.ring.as_mut().expect("ring just made");
         if let Some(f) = ring.publish(
             frame.device_context(),
             tex.unwrap_or(frame.as_raw_texture()),
         )? {
             if self.shared.latest_gpu.lock().is_none() {
-                log::info!("GPU capture: sharing captured frames on the GPU ({w}x{h})");
+                log::info!(
+                    "GPU capture: sharing captured frames on the GPU ({}x{})",
+                    size.0,
+                    size.1
+                );
             }
             *self.shared.latest_gpu.lock() = Some(f);
         }
@@ -129,6 +191,9 @@ impl GraphicsCaptureApiHandler for Handler {
             pool: ferrous_core::FramePool::default(),
             ring: None,
             tonemap: None,
+            next_frame: None,
+            resize_prev: None,
+            ring_built: None,
         })
     }
 
@@ -137,6 +202,18 @@ impl GraphicsCaptureApiHandler for Handler {
         frame: &mut Frame,
         _control: InternalCaptureControl,
     ) -> Result<(), Self::Error> {
+        // Windows delivers a frame per display refresh, so every frame is seen here and the cap is
+        // enforced on this fixed schedule (see `accept_frame`).
+        if !self.shared.frame_gap.is_zero() {
+            match accept_frame(
+                std::time::Instant::now(),
+                self.next_frame,
+                self.shared.frame_gap,
+            ) {
+                Some(next) => self.next_frame = Some(next),
+                None => return Ok(()),
+            }
+        }
         // On an HDR display the capture is scRGB: tone-map it to an ordinary BGRA picture first.
         let mapped = match self.shared.hdr_white {
             Some(white) => {
@@ -208,29 +285,63 @@ pub struct WgcSource {
     control: Option<CaptureControl<Handler, BoxError>>,
 }
 
-/// Windows delivers a frame per display refresh (144 a second on a 144 Hz
-/// monitor) however slow the canvas is, and every one costs a copy. Asking
-/// for no more than ~1.3x the canvas rate keeps all the frames a canvas can
-/// use, at any rate: at 144 fps the limit sits above the monitor's own and
-/// changes nothing. Needs Windows 11 22H2; older versions deliver every frame.
+/// The rate a capture may run at: the canvas rate, or the source's own cap when that is lower.
+fn capped_fps(canvas_fps: u32, max_fps: u32) -> u32 {
+    match (canvas_fps, max_fps) {
+        (0, 0) => 0,
+        (0, m) => m,
+        (c, 0) => c,
+        (c, m) => c.min(m),
+    }
+}
+
+/// The shortest gap between processed frames.
+fn frame_gap(canvas_fps: u32, max_fps: u32) -> std::time::Duration {
+    let fps = capped_fps(canvas_fps, max_fps);
+    if fps == 0 {
+        std::time::Duration::ZERO
+    } else {
+        std::time::Duration::from_secs_f64(1.0 / f64::from(fps))
+    }
+}
+
+/// A display frame that lands a hair before its slot still counts: without the slack a 60 fps cap
+/// on a 60 Hz display drops every other frame to refresh jitter.
+const SCHEDULE_SLACK: std::time::Duration = std::time::Duration::from_millis(1);
+
+/// Whether a frame arriving at `now` is due at the current cap. `next` is the next scheduled time
+/// (`None` before the first frame); `Some(next)` accepts the frame and gives the following
+/// schedule, `None` drops it.
 ///
-/// `max_fps` is the source's own limit (0 = none): below the canvas rate it wins, with a tenth of a
-/// frame of slack so display-refresh jitter doesn't drop every other frame.
-fn min_interval(canvas_fps: u32, max_fps: u32) -> MinimumUpdateIntervalSettings {
-    if !GraphicsCaptureApi::is_minimum_update_interval_supported().unwrap_or(false) {
-        return MinimumUpdateIntervalSettings::Default;
+/// Frames arrive on display-refresh boundaries, so comparing `now - last` to the gap quantises the
+/// cap downwards: a 60 fps target on a 144 Hz display accepted every 3rd frame (48 fps), on 90 Hz
+/// every 2nd (45 fps). Keeping a fixed schedule, advanced by the gap rather than by the accepted
+/// frame's time, absorbs that: the 60 slots still fall in every second, whichever frames they land
+/// on, and the dropped frames never pay for tone-mapping or a copy.
+fn accept_frame(
+    now: std::time::Instant,
+    next: Option<std::time::Instant>,
+    gap: std::time::Duration,
+) -> Option<std::time::Instant> {
+    if gap.is_zero() {
+        return Some(now); // uncapped
     }
-    if max_fps > 0 && (canvas_fps == 0 || max_fps < canvas_fps) {
-        return MinimumUpdateIntervalSettings::Custom(std::time::Duration::from_secs_f64(
-            0.9 / f64::from(max_fps),
-        ));
+    let Some(mut next) = next else {
+        return Some(now + gap);
+    };
+    if now + SCHEDULE_SLACK < next {
+        return None;
     }
-    if canvas_fps == 0 {
-        return MinimumUpdateIntervalSettings::Default;
+    // A frame more than a gap late means the capture stalled (a minimized window): re-base instead
+    // of accepting a burst of catch-up frames. Otherwise skip only the slots that have passed.
+    if now.saturating_duration_since(next) > gap {
+        return Some(now + gap);
     }
-    MinimumUpdateIntervalSettings::Custom(std::time::Duration::from_secs_f64(
-        0.75 / f64::from(canvas_fps),
-    ))
+    next += gap;
+    while next <= now {
+        next += gap;
+    }
+    Some(next)
 }
 
 fn cursor(on: bool) -> CursorCaptureSettings {
@@ -250,6 +361,7 @@ impl WgcSource {
         capture_cursor: bool,
         canvas_fps: u32,
         max_fps: u32,
+        idle_cpu: bool,
     ) -> anyhow::Result<Self>
     where
         T: TryInto<windows_capture::settings::GraphicsCaptureItemType> + Send + 'static,
@@ -263,6 +375,8 @@ impl WgcSource {
             cpu_wanted: Arc::new(AtomicU64::new(0)),
             epoch: std::time::Instant::now(),
             hdr_white: crate::hdr::hdr_display(),
+            frame_gap: frame_gap(canvas_fps, max_fps),
+            idle_cpu,
         };
         let color = if shared.hdr_white.is_some() {
             ColorFormat::Rgba16F
@@ -279,7 +393,10 @@ impl WgcSource {
                 DrawBorderSettings::Default
             },
             SecondaryWindowSettings::Default,
-            min_interval(canvas_fps, max_fps),
+            // Every display frame is delivered; the cap is enforced in `on_frame_arrived` (a
+            // `MinimumUpdateIntervalSettings::Custom` here quantises the rate the same way a
+            // `last + gap` check does, so it can't give a steady 60 on a 75/90/144 Hz display).
+            MinimumUpdateIntervalSettings::Default,
             DirtyRegionSettings::Default,
             color,
             shared.clone(),
@@ -305,7 +422,8 @@ impl WgcSource {
             .copied()
             .or_else(|| Monitor::primary().ok())
             .ok_or_else(|| anyhow::anyhow!("no monitor found"))?;
-        Self::start(monitor, capture_cursor, canvas_fps, max_fps)
+        // A display keeps making CPU frames when unpolled (unchanged behaviour).
+        Self::start(monitor, capture_cursor, canvas_fps, max_fps, false)
     }
 
     pub fn window(
@@ -319,19 +437,19 @@ impl WgcSource {
         }
         let window = Window::from_contains_name(title_contains)
             .map_err(|_| anyhow::anyhow!("window \"{title_contains}\" not found"))?;
-        Self::start(window, capture_cursor, canvas_fps, max_fps)
+        Self::start(window, capture_cursor, canvas_fps, max_fps, true)
     }
 }
 
 impl Source for WgcSource {
     fn latest_frame(&mut self) -> Option<VideoFrame> {
-        if self.shared.gpu_on() {
-            // A consumer that can't use the GPU frame: start (and keep) making CPU frames.
-            self.shared.cpu_wanted.store(
-                (self.shared.epoch.elapsed().as_millis() as u64).max(1),
-                Ordering::Relaxed,
-            );
-        }
+        // Someone wants the picture on the CPU: in GPU mode a consumer the GPU path can't serve, and
+        // with GPU capture off the compositor itself. Either way it keeps (or wakes) the CPU copies,
+        // and an unpolled window/game source can idle them.
+        self.shared.cpu_wanted.store(
+            (self.shared.epoch.elapsed().as_millis() as u64).max(1),
+            Ordering::Relaxed,
+        );
         self.shared.latest.lock().clone()
     }
 
@@ -451,6 +569,28 @@ fn find_game(program: &str) -> Option<Window> {
     })
 }
 
+/// How often an automatic search runs: once a second while nothing is captured or the game is in
+/// the background, and only every few seconds while the captured game is still in front (a search
+/// enumerates windows and reads titles). Death is noticed through `is_alive` every poll.
+const SEARCH_IDLE: std::time::Duration = std::time::Duration::from_secs(1);
+const SEARCH_IN_FRONT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// `latest_frame` and `latest_gpu_frame` can both be called in one frame pass; following and the
+/// audio check need not run twice that close together.
+const POLL_MEMO: std::time::Duration = std::time::Duration::from_millis(4);
+
+/// A failed audio start is retried at this rate, not once per frame (each attempt spawns a thread).
+const AUDIO_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How long to wait before searching again, given whether the captured game is still in front.
+fn search_interval(captured_in_front: bool) -> std::time::Duration {
+    if captured_in_front {
+        SEARCH_IN_FRONT
+    } else {
+        SEARCH_IDLE
+    }
+}
+
 /// Game Capture: finds the game itself and follows it, restarting the
 /// capture when the game closes, restarts or a different one comes up.
 ///
@@ -465,12 +605,16 @@ pub struct GameSource {
     inner: Option<(WgcSource, u32, String)>,
     last_check: std::time::Instant,
     last_report: Option<std::time::Instant>,
+    /// When `follow`/`sync_audio` last ran (to not run them twice in one frame pass).
+    last_poll: Option<std::time::Instant>,
     /// The search in flight, if any: its answer arrives here.
     search: Option<crossbeam_channel::Receiver<Found>>,
     /// Where the game's audio goes, when it is being captured, and the capture of the process
     /// currently followed.
     audio_sink: Option<crate::AudioSink>,
     audio: Option<(u32, crate::appaudio::AppAudioSource)>,
+    /// The process whose audio was last attempted, and when (to rate-limit retries).
+    audio_retry: Option<(u32, std::time::Instant)>,
 }
 
 /// What a search found.
@@ -499,9 +643,11 @@ impl GameSource {
             inner: None,
             last_check: std::time::Instant::now() - std::time::Duration::from_secs(10),
             last_report: None,
+            last_poll: None,
             search: None,
             audio_sink,
             audio: None,
+            audio_retry: None,
         }
     }
 
@@ -527,17 +673,39 @@ impl GameSource {
                 std::thread::spawn(move || drop(old));
             }
         }
-        if self.audio.is_none() {
-            if let Some(pid) = want {
-                match crate::appaudio::AppAudioSource::start_pid(pid, sink) {
-                    Ok(a) => self.audio = Some((pid, a)),
-                    Err(e) => log::warn!("game capture: audio: {e}"),
-                }
-            }
+        let Some(pid) = want else {
+            return;
+        };
+        if self.audio.is_some() {
+            return;
+        }
+        // A start that failed (no audio session, protected process, ...) would otherwise be retried
+        // on every frame, each attempt spawning a thread: retry at most once a second, and straight
+        // away when the followed process changed.
+        if self
+            .audio_retry
+            .is_some_and(|(p, at)| p == pid && at.elapsed() < AUDIO_RETRY)
+        {
+            return;
+        }
+        self.audio_retry = Some((pid, std::time::Instant::now()));
+        match crate::appaudio::AppAudioSource::start_pid(pid, sink) {
+            Ok(a) => self.audio = Some((pid, a)),
+            Err(e) => log::warn!("game capture: audio: {e}"),
         }
     }
 
-    /// Looks for the game about once a second (cheap, but not every frame), without waiting for it.
+    /// Whether the captured window is the one in front. Only its process id is read: asking for a
+    /// title sends the window a message a loading game may take seconds to answer.
+    fn captured_in_front(&self) -> bool {
+        let Some((_, pid, _)) = &self.inner else {
+            return false;
+        };
+        *pid != 0 && Window::foreground().ok().and_then(|w| w.process_id().ok()) == Some(*pid)
+    }
+
+    /// Looks for the game without waiting for it: once a second normally, and only every few
+    /// seconds while the captured game is still in front.
     fn follow(&mut self) {
         if let Some(rx) = &self.search {
             match rx.try_recv() {
@@ -549,12 +717,7 @@ impl GameSource {
                 Err(crossbeam_channel::TryRecvError::Disconnected) => self.search = None,
             }
         }
-        let dead = self.inner.as_ref().is_some_and(|(s, ..)| !s.is_alive());
-        if !dead && self.last_check.elapsed() < std::time::Duration::from_secs(1) {
-            return;
-        }
-        self.last_check = std::time::Instant::now();
-        if dead {
+        if self.inner.as_ref().is_some_and(|(s, ..)| !s.is_alive()) {
             self.inner = None;
         }
         // A named program is only re-searched when nothing is captured; the
@@ -562,6 +725,11 @@ impl GameSource {
         if self.inner.is_some() && !self.program.trim().is_empty() {
             return;
         }
+        let interval = search_interval(self.captured_in_front());
+        if self.last_check.elapsed() < interval {
+            return;
+        }
+        self.last_check = std::time::Instant::now();
         // Say why every few minutes, so "it isn't detecting my game" can be answered from the log.
         let report = self
             .last_report
@@ -594,7 +762,7 @@ impl GameSource {
                                     .collect::<String>()
                             );
                             Found::Started(
-                                WgcSource::start(w, cursor, fps, max_fps),
+                                WgcSource::start(w, cursor, fps, max_fps, true),
                                 ident.0,
                                 ident.1,
                             )
@@ -637,16 +805,31 @@ impl GameSource {
     }
 }
 
-impl Source for GameSource {
-    fn latest_frame(&mut self) -> Option<VideoFrame> {
+impl GameSource {
+    /// Follows the game and its audio, at most once per short interval: the engine may ask for the
+    /// CPU and the GPU picture in the same frame pass.
+    fn poll(&mut self) {
+        let now = std::time::Instant::now();
+        if self
+            .last_poll
+            .is_some_and(|last| now.duration_since(last) < POLL_MEMO)
+        {
+            return;
+        }
+        self.last_poll = Some(now);
         self.follow();
         self.sync_audio();
+    }
+}
+
+impl Source for GameSource {
+    fn latest_frame(&mut self) -> Option<VideoFrame> {
+        self.poll();
         self.inner.as_mut().and_then(|(s, ..)| s.latest_frame())
     }
 
     fn latest_gpu_frame(&mut self) -> Option<VideoFrame> {
-        self.follow();
-        self.sync_audio();
+        self.poll();
         self.inner.as_mut().and_then(|(s, ..)| s.latest_gpu_frame())
     }
 
@@ -717,4 +900,118 @@ pub fn list_windows() -> Vec<WindowInfo> {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_rate_is_capped_at_the_canvas_rate() {
+        let secs = |fps: u32| std::time::Duration::from_secs_f64(1.0 / f64::from(fps));
+        assert_eq!(capped_fps(60, 0), 60);
+        assert_eq!(capped_fps(60, 30), 30);
+        assert_eq!(capped_fps(0, 144), 144);
+        assert_eq!(capped_fps(0, 0), 0);
+        assert_eq!(frame_gap(60, 0), secs(60));
+        assert_eq!(frame_gap(60, 30), secs(30));
+        assert_eq!(frame_gap(0, 144), secs(144));
+        assert_eq!(frame_gap(0, 0), std::time::Duration::ZERO);
+    }
+
+    /// Frames accepted by the cap in a one-second window of arrivals on a `refresh_hz` display.
+    fn accepted_per_second(refresh_hz: u32, canvas_fps: u32, max_fps: u32) -> usize {
+        let gap = frame_gap(canvas_fps, max_fps);
+        let start = std::time::Instant::now();
+        let period = std::time::Duration::from_secs_f64(1.0 / f64::from(refresh_hz));
+        let (mut next, mut accepted, mut i) = (None, 0, 0u32);
+        loop {
+            let now = start + period * i;
+            if now > start + std::time::Duration::from_secs(1) {
+                return accepted;
+            }
+            if let Some(n) = accept_frame(now, next, gap) {
+                next = Some(n);
+                accepted += 1;
+            }
+            i += 1;
+        }
+    }
+
+    #[test]
+    fn a_60_fps_cap_holds_at_any_refresh_rate() {
+        for hz in [60, 75, 90, 144, 165] {
+            let n = accepted_per_second(hz, 60, 0);
+            assert!(
+                (59..=61).contains(&n),
+                "{hz} Hz display, 60 fps target: accepted {n} frames in a second, expected 60 ± 1"
+            );
+        }
+    }
+
+    #[test]
+    fn a_sources_own_max_fps_still_wins() {
+        for hz in [60, 144, 165] {
+            let n = accepted_per_second(hz, 60, 30);
+            assert!(
+                (29..=31).contains(&n),
+                "{hz} Hz display, 30 fps source limit: accepted {n} frames, expected 30 ± 1"
+            );
+        }
+        // No canvas rate: the source limit alone applies.
+        assert!((29..=31).contains(&accepted_per_second(144, 0, 30)));
+    }
+
+    #[test]
+    fn frames_inside_the_gap_are_dropped() {
+        let gap = frame_gap(60, 0);
+        let t0 = std::time::Instant::now();
+        let next = accept_frame(t0, None, gap).expect("the first frame is taken");
+        assert!(accept_frame(t0 + gap / 2, Some(next), gap).is_none());
+        assert!(accept_frame(t0 + gap, Some(next), gap).is_some());
+    }
+
+    #[test]
+    fn a_stalled_capture_re_bases_instead_of_bursting() {
+        let gap = frame_gap(60, 0);
+        let t0 = std::time::Instant::now();
+        let next = accept_frame(t0, None, gap).expect("the first frame is taken");
+        // The window was minimized for ten seconds: the first frame back is taken and the schedule
+        // starts over from it (no burst of catch-up frames).
+        let resumed = t0 + std::time::Duration::from_secs(10);
+        let next = accept_frame(resumed, Some(next), gap).expect("the frame back is taken");
+        assert!(next > resumed);
+        assert!(next - resumed <= gap);
+    }
+
+    #[test]
+    fn a_new_size_rebuilds_the_ring_once_it_settles() {
+        let ms = std::time::Duration::from_millis;
+        // The first size change after a quiet period is taken at once (no reason to drop a frame).
+        assert!(resize_confirmed(None, (800, 600), std::time::Duration::MAX));
+        assert!(resize_confirmed(
+            Some((640, 480)),
+            (800, 600),
+            RESIZE_SETTLE
+        ));
+        // While a live resize keeps changing the size, one frame of a new size is held back...
+        assert!(!resize_confirmed(None, (800, 600), ms(16)));
+        assert!(!resize_confirmed(Some((1024, 768)), (800, 600), ms(16)));
+        // ...but a size that repeats on the next frame (the resize stopped) is taken at once...
+        assert!(resize_confirmed(Some((800, 600)), (800, 600), ms(16)));
+        // ...and so is a churn that has lasted RESIZE_SETTLE, so the picture can never freeze.
+        assert!(resize_confirmed(
+            Some((801, 600)),
+            (800, 600),
+            RESIZE_SETTLE
+        ));
+    }
+
+    #[test]
+    fn a_captured_game_in_front_is_only_rechecked_slowly() {
+        assert_eq!(search_interval(false), SEARCH_IDLE);
+        assert_eq!(search_interval(true), SEARCH_IN_FRONT);
+        assert!(search_interval(true) >= std::time::Duration::from_secs(5));
+        assert!(search_interval(false) < search_interval(true));
+    }
 }
