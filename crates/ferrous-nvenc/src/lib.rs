@@ -86,7 +86,7 @@ pub enum Rate {
     Cqp(u8),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     pub codec: Codec,
     /// Canvas size (what the compositor draws).
@@ -110,6 +110,181 @@ pub struct Config {
     pub b_ref: bool,
 }
 
+/// What to do with a new [`Config`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reconfigured {
+    /// The live NVENC session was updated in place with `nvEncReconfigureEncoder`; encoding
+    /// continues without a new session (one forced IDR, then continuous PTS).
+    Reconfigured,
+    /// The change alters the session's structure (codec, size, preset, frame rate, GOP, B-frame
+    /// references, or a deeper look-ahead/B-frame pipeline than the allocated buffers): the caller
+    /// must build a new encoder. Nothing was changed, so the live session is still usable.
+    NeedsReinit,
+}
+
+impl Config {
+    /// Look-ahead depth the encoder is configured with (NVENC's usual 20, or 0).
+    pub fn lookahead_depth(&self) -> u32 {
+        if self.lookahead {
+            20
+        } else {
+            0
+        }
+    }
+
+    /// B-frames the encoder actually uses (AV1 has none; H.264/HEVC cap at 4).
+    pub fn effective_bframes(&self) -> u32 {
+        if self.codec == Codec::Av1 {
+            0
+        } else {
+            self.bframes.min(4)
+        }
+    }
+
+    /// Whether `new` can be applied to a live session that is running `self`, using
+    /// `nvEncReconfigureEncoder`, or needs a new session.
+    ///
+    /// In-place changes are the ones that only touch rate control: bitrate, rate-control mode/VBV,
+    /// look-ahead, adaptive quantisation, multipass and B-frame depth (shrinking, within the buffers
+    /// already allocated). Everything that changes the session's structure — codec, canvas/encoded
+    /// size, frame rate, preset, keyframe interval, B-frames-as-references — needs a reinit. A deeper
+    /// look-ahead/B-frame pipeline also needs a reinit, because the pool of NVENC input surfaces and
+    /// bitstream buffers is sized from the depth at session creation and cannot be resized while
+    /// pictures are in flight.
+    pub fn reconfigure_plan(&self, new: &Config) -> ReconfigurePlan {
+        // Things that describe the session itself rather than its bitrate.
+        if self.codec != new.codec
+            || self.input != new.input
+            || self.output != new.output
+            || self.fps != new.fps
+            || self.preset != new.preset
+            || self.keyframe_interval_frames != new.keyframe_interval_frames
+            || self.b_ref != new.b_ref
+        {
+            return ReconfigurePlan::NeedsReinit;
+        }
+        // The input/bitstream pool was allocated for this depth; growing it mid-stream would move
+        // buffers that submitted pictures still reference.
+        if new.lookahead_depth() + new.effective_bframes()
+            > self.lookahead_depth() + self.effective_bframes()
+        {
+            return ReconfigurePlan::NeedsReinit;
+        }
+        // A deeper B-frame reorder needs a larger DTS offset; the worker keeps the offset it started
+        // with so decode timestamps stay monotonic, so a deeper reorder can only come with a reinit.
+        if new.effective_bframes() > self.effective_bframes() {
+            return ReconfigurePlan::NeedsReinit;
+        }
+        ReconfigurePlan::InPlace
+    }
+}
+
+/// The outcome of [`Config::reconfigure_plan`], without a running encoder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReconfigurePlan {
+    /// `nvEncReconfigureEncoder` can apply the change.
+    InPlace,
+    /// A new encoder session is needed.
+    NeedsReinit,
+}
+
+/// Split-frame encoding: one compressed picture whose strips are encoded by several NVENC engines
+/// at once. Not applicable to H.264. It does not change the picture, only how fast it is produced,
+/// but the driver owns the strip layout, so `Auto` lets it decide (its default).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SplitEncode {
+    /// Let the driver decide (it only splits when it has several engines and the settings suit).
+    #[default]
+    Auto,
+    /// Force split-frame encoding when the GPU has more than one NVENC engine.
+    On,
+    /// Never split, even on a multi-engine GPU.
+    Off,
+}
+
+/// What split-frame encoding the live session negotiated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SplitMode {
+    /// Split encoding is off (configured off, one engine, or not applicable to the codec).
+    Off,
+    /// Split encoding is allowed; the driver decides per picture.
+    Auto,
+    /// Split encoding is forced across the available engines.
+    Forced,
+}
+
+/// Thread priority for the encoder's worker, the closest thing NVENC has to `NV_ENC_PRIO_HIGH`:
+/// the API exposes no session-priority parameter at all (only a reserved, ignored `priorityID` in
+/// the MVC picture params), so the OS scheduler is the lever that exists.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Priority {
+    /// High, the default (see [`EncoderOptions::priority`]).
+    #[default]
+    Auto,
+    /// Leave the thread at normal priority.
+    Normal,
+    /// Raise the worker thread to `THREAD_PRIORITY_HIGHEST`.
+    High,
+}
+
+impl Priority {
+    /// The priority that will actually be used (`Auto` means high).
+    pub fn effective(self) -> Priority {
+        match self {
+            Priority::Auto => Priority::High,
+            p => p,
+        }
+    }
+}
+
+/// Tunables that are not part of the bitstream recipe. They default to what Ferrous uses; the
+/// engine only needs to touch them to experiment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EncoderOptions {
+    /// Shared canvas slots (2–8). More slots let the renderer keep drawing while the encoder is a
+    /// little behind, at the cost of one canvas texture and up to one frame of latency each.
+    /// Measured with a 300 ms encoder stall in 4 s at 60 fps (`slot_count_repeat_rate` in
+    /// `encoder.rs`): three slots repeated 29 of 240 pictures, four 23 and six 17, with mean
+    /// submission-to-packet latency of 72, 74 and 77 ms. Four is the default: it removes a fifth of
+    /// the repeats for one extra texture and under 2 ms of latency.
+    pub slots: usize,
+    /// Split-frame encoding policy.
+    pub split_encode: SplitEncode,
+    /// Worker thread priority.
+    pub priority: Priority,
+}
+
+impl Default for EncoderOptions {
+    fn default() -> Self {
+        Self {
+            slots: DEFAULT_SLOTS,
+            split_encode: SplitEncode::Auto,
+            priority: Priority::Auto,
+        }
+    }
+}
+
+impl EncoderOptions {
+    /// Clamps the slot count into the supported range (a renderer can only hold so many textures,
+    /// and one slot cannot work at all: the encoder would always hold the slot being filled).
+    pub fn sanitized(self) -> Self {
+        Self {
+            slots: self.slots.clamp(MIN_SLOTS, MAX_SLOTS),
+            ..self
+        }
+    }
+}
+
+/// Default number of shared canvas slots. Four (rather than the previous three) was measured to
+/// remove a fifth of the repeats under a deliberately jittery encoder at 60 fps (a 300 ms stall in
+/// 4 s: 3 slots → 29 repeats of 240 pictures, 4 → 23, 6 → 17; mean latency 72, 74, 77 ms) for one
+/// extra canvas texture. Six trims more repeats but costs two more textures and ~5 ms of latency.
+pub const DEFAULT_SLOTS: usize = 4;
+/// Fewest usable canvas slots: one being written, one being converted.
+pub const MIN_SLOTS: usize = 2;
+/// Most canvas slots the renderer will be asked to keep alive.
+pub const MAX_SLOTS: usize = 8;
+
 /// Counters the engine shows and logs.
 #[derive(Default)]
 pub struct Stats {
@@ -118,6 +293,8 @@ pub struct Stats {
     /// Frames the render thread had to leave out because the encoder was behind.
     pub skipped: AtomicU64,
     pub bytes: AtomicU64,
+    /// In-place reconfigurations applied to the live session (no new session was created).
+    pub reconfigures: AtomicU64,
     pub failed: AtomicBool,
     pub error: Mutex<String>,
 }
@@ -312,5 +489,219 @@ mod tests {
         if Api::load().is_err() {
             // Expected on machines without an NVIDIA driver.
         }
+    }
+
+    /// The streaming default: H.264, 1080p, CBR, P5, 2 s GOP, no look-ahead, no B-frames.
+    fn base() -> Config {
+        Config {
+            codec: Codec::H264,
+            input: (1920, 1080),
+            output: (1920, 1080),
+            fps: 60,
+            rate: Rate::Cbr(6000),
+            preset: 5,
+            keyframe_interval_frames: 120,
+            lookahead: false,
+            multipass: false,
+            bframes: 0,
+            b_ref: false,
+        }
+    }
+
+    #[test]
+    fn bitrate_and_rate_control_changes_are_in_place() {
+        let old = base();
+        for rate in [
+            Rate::Cbr(3000),
+            Rate::Vbr(8000),
+            Rate::Quality(20),
+            Rate::Cqp(18),
+        ] {
+            let new = Config { rate, ..base() };
+            assert_eq!(
+                old.reconfigure_plan(&new),
+                ReconfigurePlan::InPlace,
+                "{:?} should be a live reconfigure",
+                new.rate
+            );
+        }
+        // VBV is part of the same rate-control block, and multipass/AQ are RC knobs too.
+        let new = Config {
+            multipass: true,
+            ..base()
+        };
+        assert_eq!(old.reconfigure_plan(&new), ReconfigurePlan::InPlace);
+    }
+
+    #[test]
+    fn structure_changes_need_a_reinit() {
+        let old = base();
+        for new in [
+            Config {
+                codec: Codec::Hevc,
+                ..base()
+            },
+            Config {
+                codec: Codec::Av1,
+                ..base()
+            },
+            Config {
+                output: (1280, 720),
+                ..base()
+            },
+            Config {
+                input: (1280, 720),
+                output: (1280, 720),
+                ..base()
+            },
+            Config {
+                preset: 7,
+                ..base()
+            },
+            Config { fps: 30, ..base() },
+            Config {
+                keyframe_interval_frames: 60,
+                ..base()
+            },
+        ] {
+            assert_eq!(
+                old.reconfigure_plan(&new),
+                ReconfigurePlan::NeedsReinit,
+                "a structural change was accepted as a live reconfigure"
+            );
+        }
+    }
+
+    #[test]
+    fn bframe_reference_change_needs_a_reinit() {
+        let old = Config {
+            codec: Codec::Hevc,
+            bframes: 2,
+            ..base()
+        };
+        let new = Config {
+            b_ref: true,
+            ..old.clone()
+        };
+        assert_eq!(old.reconfigure_plan(&new), ReconfigurePlan::NeedsReinit);
+    }
+
+    #[test]
+    fn lookahead_and_bframe_depth_can_shrink_in_place_but_not_grow() {
+        let deep = Config {
+            lookahead: true,
+            bframes: 2,
+            ..base()
+        };
+        // 20 + 2 = 22 buffers are allocated; anything that fits is fine.
+        for new in [
+            Config {
+                lookahead: false,
+                bframes: 0,
+                ..base()
+            },
+            Config {
+                lookahead: false,
+                bframes: 2,
+                ..base()
+            },
+            Config {
+                lookahead: true,
+                bframes: 0,
+                ..base()
+            },
+        ] {
+            assert_eq!(deep.reconfigure_plan(&new), ReconfigurePlan::InPlace);
+        }
+        let shallow = Config {
+            lookahead: false,
+            bframes: 0,
+            ..base()
+        };
+        let deeper = Config {
+            lookahead: true,
+            bframes: 0,
+            ..base()
+        };
+        assert_eq!(
+            shallow.reconfigure_plan(&deeper),
+            ReconfigurePlan::NeedsReinit,
+            "a deeper look-ahead needs more NVENC buffers than the session has"
+        );
+        // Two B-frames on top of the look-ahead is still 22, which fits the pre-allocated pool.
+        let same_total = Config {
+            lookahead: true,
+            bframes: 2,
+            ..base()
+        };
+        assert_eq!(deep.reconfigure_plan(&same_total), ReconfigurePlan::InPlace);
+        // Deeper reordering would need a bigger DTS offset than the worker uses for the session.
+        let shallow_lookahead = Config {
+            lookahead: true,
+            bframes: 0,
+            ..base()
+        };
+        let deeper_bframes = Config {
+            lookahead: false,
+            bframes: 2,
+            ..base()
+        };
+        assert_eq!(
+            shallow_lookahead.reconfigure_plan(&deeper_bframes),
+            ReconfigurePlan::NeedsReinit,
+            "a deeper B-frame reorder needs a reinit for the DTS offset"
+        );
+    }
+
+    #[test]
+    fn av1_ignores_the_bframe_count_when_measuring_depth() {
+        let old = Config {
+            codec: Codec::Av1,
+            bframes: 4,
+            ..base()
+        };
+        let new = Config {
+            codec: Codec::Av1,
+            bframes: 0,
+            ..base()
+        };
+        // AV1 has no B-frames, so the requested depth is irrelevant and both are 0 deep.
+        assert_eq!(old.effective_bframes(), 0);
+        assert_eq!(old.reconfigure_plan(&new), ReconfigurePlan::InPlace);
+    }
+
+    #[test]
+    fn slot_count_is_clamped_to_the_supported_range() {
+        assert_eq!(
+            EncoderOptions {
+                slots: 0,
+                ..EncoderOptions::default()
+            }
+            .sanitized()
+            .slots,
+            MIN_SLOTS
+        );
+        assert_eq!(
+            EncoderOptions {
+                slots: 1,
+                ..EncoderOptions::default()
+            }
+            .sanitized()
+            .slots,
+            MIN_SLOTS
+        );
+        assert_eq!(
+            EncoderOptions {
+                slots: 64,
+                ..EncoderOptions::default()
+            }
+            .sanitized()
+            .slots,
+            MAX_SLOTS
+        );
+        assert_eq!(EncoderOptions::default().slots, DEFAULT_SLOTS);
+        let defaults = EncoderOptions::default();
+        assert_eq!(defaults.split_encode, SplitEncode::Auto);
+        assert_eq!(defaults.priority.effective(), Priority::High);
     }
 }

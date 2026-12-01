@@ -16,6 +16,7 @@ use std::mem::ManuallyDrop;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender, TrySendError};
 use windows::core::{Interface, PCWSTR};
@@ -29,12 +30,19 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4, IDXGIResource1,
 };
+use windows::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL,
+};
 
 use crate::sys::*;
-use crate::{check, struct_ver, Api, Codec, Config, Rate, Sink, Stats};
+use crate::{
+    check, struct_ver, Api, Codec, Config, EncoderOptions, Priority, Rate, ReconfigurePlan,
+    Reconfigured, Sink, SplitEncode, SplitMode, Stats,
+};
 
-/// Shared canvas slots: one being written, one being converted, one spare.
-const SLOTS: usize = 3;
+/// How long the render thread waits for the encoder thread to acknowledge a reconfigure. The call
+/// itself takes microseconds; the bound keeps a wedged encoder from stalling rendering for long.
+const RECONFIGURE_TIMEOUT: Duration = Duration::from_secs(1);
 /// GENERIC_ALL, for shared handles.
 const GENERIC_ALL: u32 = 0x1000_0000;
 
@@ -43,6 +51,12 @@ enum Job {
     Frame { slot: usize, ready: u64, pts: u64 },
     /// No new picture this tick (a static scene): encode the previous one again.
     Repeat { pts: u64 },
+    /// The session's owner (the encoder thread) applies a new bitrate/rate-control recipe and
+    /// answers with whether it could be done in place or needs a new session.
+    Reconfigure {
+        config: Config,
+        reply: Sender<anyhow::Result<Reconfigured>>,
+    },
 }
 
 // SAFETY: D3D11/D3D12 devices, textures and fences are free-threaded COM objects; each is used by one
@@ -53,7 +67,7 @@ unsafe impl<T> Send for SendBox<T> {}
 /// The render thread's half: owns the shared slots and decides which one to fill each frame.
 pub struct GpuEncoder {
     slots: Vec<ID3D12Resource>,
-    last_use: [u64; SLOTS],
+    last_use: Vec<u64>,
     ready: ID3D12Fence,
     free: ID3D12Fence,
     value: u64,
@@ -64,6 +78,12 @@ pub struct GpuEncoder {
     thread: Option<JoinHandle<()>>,
     pub stats: Arc<Stats>,
     pub config: Config,
+    /// What split-frame encoding the session negotiated (for logs and tests).
+    pub split: SplitMode,
+    /// NVENC engines on this GPU (1 means split encoding is impossible).
+    pub engines: i32,
+    /// The worker priority in effect (`Auto` resolved to a concrete value).
+    pub priority: Priority,
 }
 
 /// A frame the render thread is about to copy into a slot.
@@ -75,8 +95,8 @@ pub struct Pending {
 /// The first render slot at or after `start` that the encoder has finished with, if any.
 ///
 /// Scanning (rather than only looking at `start`) matters when the slot in hand happens to be the
-/// one the encoder still holds: another of the three is often free and a frame can be drawn into
-/// it instead of being skipped.
+/// one the encoder still holds: another slot is often free and a frame can be drawn into it
+/// instead of being skipped.
 fn free_slot(last_use: &[u64], done: u64, start: usize) -> Option<usize> {
     let n = last_use.len();
     if n == 0 {
@@ -102,11 +122,29 @@ fn output_slot(submitted: u64, pool: usize) -> usize {
 }
 
 impl GpuEncoder {
-    /// Sets up the shared slots, the D3D11 device on the same GPU and the NVENC session.
+    /// Sets up the shared slots, the D3D11 device on the same GPU and the NVENC session, with the
+    /// default [`EncoderOptions`] (four slots, split encoding left to the driver, high-priority
+    /// worker).
     ///
     /// # Safety
     /// `d3d12` must be the compositor's live device.
     pub unsafe fn new(d3d12: &ID3D12Device, config: Config, sink: Sink) -> anyhow::Result<Self> {
+        // SAFETY: the caller guarantees the device.
+        unsafe { Self::new_with(d3d12, config, EncoderOptions::default(), sink) }
+    }
+
+    /// [`GpuEncoder::new`] with explicit [`EncoderOptions`].
+    ///
+    /// # Safety
+    /// `d3d12` must be the compositor's live device.
+    pub unsafe fn new_with(
+        d3d12: &ID3D12Device,
+        config: Config,
+        options: EncoderOptions,
+        sink: Sink,
+    ) -> anyhow::Result<Self> {
+        let options = options.sanitized();
+        let slot_count = options.slots;
         let api = Arc::new(Api::load()?);
         let luid: LUID = d3d12.GetAdapterLuid();
         let factory: IDXGIFactory4 = CreateDXGIFactory1()?;
@@ -164,7 +202,7 @@ impl GpuEncoder {
         };
         let mut slots11 = Vec::new();
         let mut slots12 = Vec::new();
-        for _ in 0..SLOTS {
+        for _ in 0..slot_count {
             let mut tex: Option<ID3D11Texture2D> = None;
             device.CreateTexture2D(&bgra_desc, None, Some(&mut tex))?;
             let tex = tex.ok_or_else(|| anyhow::anyhow!("no slot texture"))?;
@@ -223,14 +261,12 @@ impl GpuEncoder {
 
         // NVENC session on the D3D11 device, and its pool of NV12 inputs and bitstream buffers.
         let session = Session::open(api.clone(), device.as_raw())?;
-        let lookahead = if config.lookahead { 20 } else { 0 };
-        let bframes = if config.codec == Codec::Av1 {
-            0
-        } else {
-            config.bframes.min(4)
-        };
+        let lookahead = config.lookahead_depth();
+        let bframes = config.effective_bframes();
         let pool = 4 + lookahead as usize + bframes as usize;
-        let enc = session.initialize(&config, lookahead, bframes)?;
+        let enc = session.initialize(&config, lookahead, bframes, &options)?;
+        let split = enc.split;
+        let engines = enc.engines;
         let nv12_desc = D3D11_TEXTURE2D_DESC {
             Width: ow,
             Height: oh,
@@ -275,7 +311,8 @@ impl GpuEncoder {
         }
 
         let stats = Arc::new(Stats::default());
-        let (tx, rx) = crossbeam_channel::bounded::<Job>(SLOTS + 2);
+        let (tx, rx) = crossbeam_channel::bounded::<Job>(slot_count + 2);
+        let effective_priority = options.priority.effective();
         let worker = Worker {
             enc,
             context: context.clone(),
@@ -299,6 +336,7 @@ impl GpuEncoder {
             stats: stats.clone(),
             sink,
             output: (ow, oh),
+            priority: effective_priority,
             _slots11: slots11,
             _device: device,
             _api: api,
@@ -310,10 +348,11 @@ impl GpuEncoder {
                 // (Bind the box whole, so the closure captures the Send wrapper and not its fields.)
                 let boxed = job_rx;
                 let SendBox((mut w, rx)) = boxed;
+                w.prepare();
                 w.run(rx);
             })?;
         log::info!(
-            "GPU encoder: {:?} {}x{} -> {}x{} at {} fps, {:?}, p{}",
+            "GPU encoder: {:?} {}x{} -> {}x{} at {} fps, {:?}, p{}, {} canvas slots",
             config.codec,
             iw,
             ih,
@@ -321,11 +360,12 @@ impl GpuEncoder {
             oh,
             config.fps,
             config.rate,
-            config.preset
+            config.preset,
+            slot_count
         );
         Ok(Self {
             slots: slots12,
-            last_use: [0; SLOTS],
+            last_use: vec![0; slot_count],
             ready,
             free,
             value: 0,
@@ -335,7 +375,57 @@ impl GpuEncoder {
             thread: Some(thread),
             stats,
             config,
+            split,
+            engines,
+            priority: effective_priority,
         })
+    }
+
+    /// Updates the live session in place when only bitrate/rate-control/VBV/look-ahead/AQ/multipass
+    /// and B-frame depth change; otherwise answers [`Reconfigured::NeedsReinit`] without touching
+    /// the running session.
+    ///
+    /// The render thread sends the change to the encoder thread (which owns the NVENC session) and
+    /// waits a bounded time for the answer, so it never blocks indefinitely. On success the next
+    /// encoded picture is an IDR (NVENC resets rate control) and PTS continues uninterrupted.
+    pub fn reconfigure(&mut self, new: Config) -> anyhow::Result<Reconfigured> {
+        self.reconfigure_with_timeout(new, RECONFIGURE_TIMEOUT)
+    }
+
+    /// [`GpuEncoder::reconfigure`] with an explicit bound on the render thread's wait.
+    pub fn reconfigure_with_timeout(
+        &mut self,
+        new: Config,
+        timeout: Duration,
+    ) -> anyhow::Result<Reconfigured> {
+        if new.reconfigure_plan(&self.config) == ReconfigurePlan::NeedsReinit {
+            return Ok(Reconfigured::NeedsReinit);
+        }
+        if !self.is_alive() {
+            return Ok(Reconfigured::NeedsReinit);
+        }
+        let Some(tx) = &self.tx else {
+            return Ok(Reconfigured::NeedsReinit);
+        };
+        let (reply, answer) = crossbeam_channel::bounded(1);
+        let job = Job::Reconfigure {
+            config: new.clone(),
+            reply,
+        };
+        if tx.send_timeout(job, timeout).is_err() {
+            anyhow::bail!("the GPU encoder is not accepting reconfigurations");
+        }
+        match answer.recv_timeout(timeout) {
+            Ok(Ok(Reconfigured::Reconfigured)) => {
+                self.config = new;
+                Ok(Reconfigured::Reconfigured)
+            }
+            Ok(Ok(Reconfigured::NeedsReinit)) => Ok(Reconfigured::NeedsReinit),
+            Ok(Err(e)) => Err(e),
+            Err(_) => {
+                anyhow::bail!("the GPU encoder didn't acknowledge the reconfiguration in time")
+            }
+        }
     }
 
     /// The shared slot textures, for the renderer to wrap and copy into.
@@ -377,7 +467,7 @@ impl GpuEncoder {
     /// The copy for `p` has been submitted (with the ready fence signalled after it).
     pub fn submitted(&mut self, p: Pending, pts: u64) {
         self.last_use[p.slot] = p.value;
-        self.next = (p.slot + 1) % SLOTS;
+        self.next = (p.slot + 1) % self.last_use.len().max(1);
         self.send(Job::Frame {
             slot: p.slot,
             ready: p.value,
@@ -397,6 +487,8 @@ impl GpuEncoder {
     fn send(&mut self, job: Job) {
         let pts = match &job {
             Job::Frame { pts, .. } | Job::Repeat { pts } => *pts,
+            // Reconfigurations go through `reconfigure`, which has its own reply channel.
+            Job::Reconfigure { .. } => return,
         };
         let Some(tx) = &self.tx else { return };
         match tx.try_send(job) {
@@ -424,6 +516,18 @@ impl Drop for GpuEncoder {
 struct Session {
     api: Arc<Api>,
     enc: *mut c_void,
+    /// The initialize params last used, with `encodeConfig` always null: a pointer to the session's
+    /// own config would dangle as the session moves to the encoder thread. Each call points it at a
+    /// stack copy for the duration of the API call.
+    init: NV_ENC_INITIALIZE_PARAMS,
+    /// The full codec configuration that is live, ready to be edited for a reconfigure.
+    config: NV_ENC_CONFIG,
+    /// The codec the live session encodes.
+    codec: Codec,
+    /// NVENC engines on this GPU (1 means split-frame encoding is impossible).
+    engines: i32,
+    /// What split-frame encoding was negotiated at initialization.
+    split: SplitMode,
 }
 
 impl Session {
@@ -439,25 +543,69 @@ impl Session {
             .nvEncOpenEncodeSessionEx
             .ok_or_else(|| anyhow::anyhow!("NVENC: no open-session entry"))?;
         check("open session", open(&mut p, &mut enc))?;
-        Ok(Self { api, enc })
+        Ok(Self {
+            api,
+            enc,
+            init: unsafe { std::mem::zeroed() },
+            config: unsafe { std::mem::zeroed() },
+            codec: Codec::H264,
+            engines: 0,
+            split: SplitMode::Off,
+        })
     }
 
     /// An encoder capability for `codec` (0 when it can't be read).
-    unsafe fn cap(&self, codec: GUID, cap: NV_ENC_CAPS) -> i32 {
+    fn cap(&self, codec: GUID, cap: NV_ENC_CAPS) -> i32 {
         let Some(get) = self.api.f.nvEncGetEncodeCaps else {
             return 0;
         };
-        let mut param: NV_ENC_CAPS_PARAM = std::mem::zeroed();
+        let mut param: NV_ENC_CAPS_PARAM = unsafe { std::mem::zeroed() };
         param.version = struct_ver(1);
         param.capsToQuery = cap;
         let mut value: i32 = 0;
-        if check("capability", get(self.enc, codec, &mut param, &mut value)).is_err() {
+        // SAFETY: the session is live for as long as `self`; `param` is a valid caps query.
+        if check("capability", unsafe {
+            get(self.enc, codec, &mut param, &mut value)
+        })
+        .is_err()
+        {
             return 0;
         }
         value
     }
 
-    unsafe fn initialize(self, cfg: &Config, lookahead: u16, bframes: u32) -> anyhow::Result<Self> {
+    /// Codecs this GPU can encode, for the startup log.
+    fn codecs(&self) -> anyhow::Result<Vec<Codec>> {
+        let f = &self.api.f;
+        let (count_fn, list_fn) = (
+            f.nvEncGetEncodeGUIDCount
+                .ok_or_else(|| anyhow::anyhow!("no GUID count"))?,
+            f.nvEncGetEncodeGUIDs
+                .ok_or_else(|| anyhow::anyhow!("no GUID list"))?,
+        );
+        let mut n = 0u32;
+        // SAFETY: valid session; writes one u32.
+        check("codec count", unsafe { count_fn(self.enc, &mut n) })?;
+        let mut guids = vec![crate::guid(0, 0, 0, [0; 8]); n as usize];
+        let mut got = 0u32;
+        // SAFETY: the buffer holds `n` GUIDs.
+        check("codec list", unsafe {
+            list_fn(self.enc, guids.as_mut_ptr(), n, &mut got)
+        })?;
+        guids.truncate(got as usize);
+        Ok([Codec::H264, Codec::Hevc, Codec::Av1]
+            .into_iter()
+            .filter(|c| guids.iter().any(|g| crate::same(g, &c.guid())))
+            .collect())
+    }
+
+    unsafe fn initialize(
+        mut self,
+        cfg: &Config,
+        lookahead: u32,
+        bframes: u32,
+        options: &EncoderOptions,
+    ) -> anyhow::Result<Self> {
         let f = &self.api.f;
         let codec = cfg.codec.guid();
         let preset = preset_guid(cfg.preset);
@@ -477,52 +625,7 @@ impl Session {
         c.gopLength = gop;
         // B-frames: frames come out in decode order, so each packet carries its own pts/dts.
         c.frameIntervalP = bframes as i32 + 1;
-        let rc = &mut c.rcParams;
-        match cfg.rate {
-            Rate::Cbr(k) => {
-                rc.rateControlMode = _NV_ENC_PARAMS_RC_MODE_NV_ENC_PARAMS_RC_CBR;
-                rc.averageBitRate = k * 1000;
-                rc.maxBitRate = k * 1000;
-                rc.vbvBufferSize = k * 1000;
-                rc.vbvInitialDelay = k * 1000;
-            }
-            Rate::Vbr(k) => {
-                rc.rateControlMode = _NV_ENC_PARAMS_RC_MODE_NV_ENC_PARAMS_RC_VBR;
-                rc.averageBitRate = k * 1000;
-                rc.maxBitRate = k * 1500;
-                rc.vbvBufferSize = k * 2000;
-            }
-            Rate::Quality(q) => {
-                rc.rateControlMode = _NV_ENC_PARAMS_RC_MODE_NV_ENC_PARAMS_RC_VBR;
-                rc.averageBitRate = 0;
-                rc.maxBitRate = 0;
-                rc.targetQuality = q.clamp(1, 51);
-            }
-            Rate::Cqp(q) => {
-                rc.rateControlMode = _NV_ENC_PARAMS_RC_MODE_NV_ENC_PARAMS_RC_CONSTQP;
-                let q = u32::from(q.min(51));
-                rc.constQP = NV_ENC_QP {
-                    qpInterP: q,
-                    qpInterB: q,
-                    qpIntra: q,
-                };
-            }
-        }
-        rc.set_enableAQ(1);
-        if lookahead > 0 {
-            rc.set_enableLookahead(1);
-            rc.lookaheadDepth = lookahead;
-            rc.set_enableTemporalAQ(1);
-        }
-        // The same first pass FFmpeg's NVENC options pick: full resolution on the slowest presets (p6, p7),
-        // quarter resolution on the others.
-        rc.multiPass = if !cfg.multipass {
-            _NV_ENC_MULTI_PASS_NV_ENC_MULTI_PASS_DISABLED
-        } else if cfg.preset >= 6 {
-            _NV_ENC_MULTI_PASS_NV_ENC_TWO_PASS_FULL_RESOLUTION
-        } else {
-            _NV_ENC_MULTI_PASS_NV_ENC_TWO_PASS_QUARTER_RESOLUTION
-        };
+        apply_rate_control(&mut c, cfg, lookahead);
         // B-frames as references (FFmpeg's `-b_ref_mode middle`, which Ferrous asks for with HEVC and two or
         // more B-frames), when this GPU supports it: bit 1 of the capability is "middle".
         // Only where the caller asks (recordings): on a real TikTok stream (HEVC, 3 B-frames) the picture froze
@@ -577,12 +680,120 @@ impl Session {
         init.enablePTD = 1;
         init.encodeConfig = &mut c;
         init.tuningInfo = tuning;
+        // Split-frame encoding: one picture's strips across the GPU's NVENC engines. The SDK field
+        // is `splitEncodeMode` (there is no `enableSplitEncoding`); H.264 cannot be split at all.
+        let engines = self.cap(codec, _NV_ENC_CAPS_NV_ENC_CAPS_NUM_ENCODER_ENGINES);
+        let (mode, split, detail) = split_choice(cfg.codec, options.split_encode, engines);
+        init.set_splitEncodeMode(mode);
         let initialize = f
             .nvEncInitializeEncoder
             .ok_or_else(|| anyhow::anyhow!("no initialise entry"))?;
         check("initialise", initialize(self.enc, &mut init))
             .map_err(|e| anyhow::anyhow!("{e}: {}", self.last_error()))?;
+        // Keep enough state to reconfigure later, without a self-referential pointer.
+        self.init = init;
+        self.init.encodeConfig = std::ptr::null_mut();
+        self.config = c;
+        self.codec = cfg.codec;
+        self.engines = engines;
+        self.split = split;
+        log::info!(
+            "GPU encoder: split-frame encoding {:?} ({detail}; NVENC engines: {engines})",
+            split
+        );
+        self.log_startup(cfg.codec);
         Ok(self)
+    }
+
+    /// Logs the API/driver versions and the capabilities the encoder will use. Called on the encoder
+    /// thread (through [`Worker::prepare`]) so `nvidia-smi` never delays the render thread.
+    fn log_startup(&self, codec: Codec) {
+        let guid = codec.guid();
+        log::info!(
+            "GPU encoder: nvEncodeAPI {}.{} (Ferrous built against {}.{}); driver: {}",
+            self.api.driver_version.0,
+            self.api.driver_version.1,
+            NVENCAPI_MAJOR_VERSION,
+            NVENCAPI_MINOR_VERSION,
+            driver_description()
+        );
+        let codecs = self
+            .codecs()
+            .map(|c| format!("{c:?}"))
+            .unwrap_or_else(|e| format!("unavailable ({e})"));
+        log::info!(
+            "GPU encoder: caps for {:?}: {} NVENC engine(s), max {} B-frames, look-ahead {}, \
+             temporal AQ {}, in-place bitrate {}, in-place rate-control mode {}, max {}x{}; \
+             codecs {}",
+            codec,
+            self.cap(guid, _NV_ENC_CAPS_NV_ENC_CAPS_NUM_ENCODER_ENGINES),
+            self.cap(guid, _NV_ENC_CAPS_NV_ENC_CAPS_NUM_MAX_BFRAMES),
+            self.cap(guid, _NV_ENC_CAPS_NV_ENC_CAPS_SUPPORT_LOOKAHEAD),
+            self.cap(guid, _NV_ENC_CAPS_NV_ENC_CAPS_SUPPORT_TEMPORAL_AQ),
+            self.cap(guid, _NV_ENC_CAPS_NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE),
+            self.cap(guid, _NV_ENC_CAPS_NV_ENC_CAPS_SUPPORT_DYN_RCMODE_CHANGE),
+            self.cap(guid, _NV_ENC_CAPS_NV_ENC_CAPS_WIDTH_MAX),
+            self.cap(guid, _NV_ENC_CAPS_NV_ENC_CAPS_HEIGHT_MAX),
+            codecs
+        );
+    }
+
+    /// Applies a new rate-control recipe to the live session with `nvEncReconfigureEncoder`.
+    ///
+    /// Returns [`Reconfigured::NeedsReinit`] (leaving the session untouched) when the driver has no
+    /// in-place bitrate/rate-control support or rejects the change.
+    unsafe fn reconfigure(&mut self, cfg: &Config) -> anyhow::Result<Reconfigured> {
+        let f = &self.api.f;
+        let codec = cfg.codec.guid();
+        let lookahead = cfg.lookahead_depth();
+        let bframes = cfg.effective_bframes();
+        let mut c = self.config;
+        apply_rate_control(&mut c, cfg, lookahead);
+        c.frameIntervalP = bframes as i32 + 1;
+        if self.cap(codec, _NV_ENC_CAPS_NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE) == 0 {
+            log::info!("GPU encoder: this driver has no in-place bitrate change; reinitialising");
+            return Ok(Reconfigured::NeedsReinit);
+        }
+        if c.rcParams.rateControlMode != self.config.rcParams.rateControlMode
+            && self.cap(codec, _NV_ENC_CAPS_NV_ENC_CAPS_SUPPORT_DYN_RCMODE_CHANGE) == 0
+        {
+            log::info!(
+                "GPU encoder: this driver can't change rate-control mode in place; reinitialising"
+            );
+            return Ok(Reconfigured::NeedsReinit);
+        }
+        let mut init = self.init;
+        init.encodeConfig = &mut c;
+        let mut r: NV_ENC_RECONFIGURE_PARAMS = std::mem::zeroed();
+        r.version = struct_ver(2) | (1 << 31);
+        r.reInitEncodeParams = init;
+        // Restart rate control and encode the next picture as an IDR, as FFmpeg does when it
+        // rewrites a bitrate: the VBV buffer fills cleanly and no picture mixes two recipes.
+        r.set_resetEncoder(1);
+        r.set_forceIDR(1);
+        let reconfigure = f
+            .nvEncReconfigureEncoder
+            .ok_or_else(|| anyhow::anyhow!("no reconfigure entry"))?;
+        let status = reconfigure(self.enc, &mut r);
+        if status != _NVENCSTATUS_NV_ENC_SUCCESS {
+            let message = self.last_error();
+            if status == _NVENCSTATUS_NV_ENC_ERR_INVALID_PARAM
+                || status == _NVENCSTATUS_NV_ENC_ERR_UNSUPPORTED_PARAM
+            {
+                log::warn!(
+                    "GPU encoder: driver refused the in-place change ({message}); reinitialising"
+                );
+                return Ok(Reconfigured::NeedsReinit);
+            }
+            anyhow::bail!("NVENC reconfigure failed (status {status}): {message}");
+        }
+        self.config = c;
+        log::info!(
+            "GPU encoder: reconfigured in place to {:?} (look-ahead {lookahead}, B-frames {bframes}); \
+             next picture is an IDR",
+            cfg.rate
+        );
+        Ok(Reconfigured::Reconfigured)
     }
 
     fn last_error(&self) -> String {
@@ -638,6 +849,134 @@ impl Drop for Session {
             unsafe { destroy(self.enc) };
         }
     }
+}
+
+/// Writes the rate-control part of `cfg` into a full NVENC config. Used both for a fresh session
+/// and for a live reconfigure, so the two can never drift apart.
+fn apply_rate_control(c: &mut NV_ENC_CONFIG, cfg: &Config, lookahead: u32) {
+    let rc = &mut c.rcParams;
+    // Clear the fields a different rate-control mode may leave behind, so a reconfigure produces
+    // the same config a fresh session would.
+    rc.vbvBufferSize = 0;
+    rc.vbvInitialDelay = 0;
+    rc.targetQuality = 0;
+    rc.lookaheadDepth = 0;
+    rc.set_enableLookahead(0);
+    rc.set_enableTemporalAQ(0);
+    match cfg.rate {
+        Rate::Cbr(k) => {
+            rc.rateControlMode = _NV_ENC_PARAMS_RC_MODE_NV_ENC_PARAMS_RC_CBR;
+            rc.averageBitRate = k * 1000;
+            rc.maxBitRate = k * 1000;
+            rc.vbvBufferSize = k * 1000;
+            rc.vbvInitialDelay = k * 1000;
+        }
+        Rate::Vbr(k) => {
+            rc.rateControlMode = _NV_ENC_PARAMS_RC_MODE_NV_ENC_PARAMS_RC_VBR;
+            rc.averageBitRate = k * 1000;
+            rc.maxBitRate = k * 1500;
+            rc.vbvBufferSize = k * 2000;
+        }
+        Rate::Quality(q) => {
+            rc.rateControlMode = _NV_ENC_PARAMS_RC_MODE_NV_ENC_PARAMS_RC_VBR;
+            rc.averageBitRate = 0;
+            rc.maxBitRate = 0;
+            rc.targetQuality = q.clamp(1, 51);
+        }
+        Rate::Cqp(q) => {
+            rc.rateControlMode = _NV_ENC_PARAMS_RC_MODE_NV_ENC_PARAMS_RC_CONSTQP;
+            let q = u32::from(q.min(51));
+            rc.constQP = NV_ENC_QP {
+                qpInterP: q,
+                qpInterB: q,
+                qpIntra: q,
+            };
+        }
+    }
+    rc.set_enableAQ(1);
+    if lookahead > 0 {
+        rc.set_enableLookahead(1);
+        rc.lookaheadDepth = lookahead as u16;
+        rc.set_enableTemporalAQ(1);
+    }
+    // The same first pass FFmpeg's NVENC options pick: full resolution on the slowest presets (p6, p7),
+    // quarter resolution on the others.
+    rc.multiPass = if !cfg.multipass {
+        _NV_ENC_MULTI_PASS_NV_ENC_MULTI_PASS_DISABLED
+    } else if cfg.preset >= 6 {
+        _NV_ENC_MULTI_PASS_NV_ENC_TWO_PASS_FULL_RESOLUTION
+    } else {
+        _NV_ENC_MULTI_PASS_NV_ENC_TWO_PASS_QUARTER_RESOLUTION
+    };
+}
+
+/// Chooses the `splitEncodeMode` value for the requested policy and the GPU's engine count.
+///
+/// The SDK has no `enableSplitEncoding` flag: split-frame encoding is the `splitEncodeMode` bitfield
+/// of [`NV_ENC_INITIALIZE_PARAMS`], and the header says it is not applicable to H.264. `Auto` maps
+/// to the driver's own auto mode (it splits only when the preset, tuning and resolution suit), `On`
+/// forces it across whatever engines exist, and `Off` disables both paths.
+fn split_choice(codec: Codec, want: SplitEncode, engines: i32) -> (u32, SplitMode, &'static str) {
+    if codec == Codec::H264 {
+        return (
+            _NV_ENC_SPLIT_ENCODE_MODE_NV_ENC_SPLIT_DISABLE_MODE,
+            SplitMode::Off,
+            "off: not applicable to H.264",
+        );
+    }
+    match want {
+        SplitEncode::Off => (
+            _NV_ENC_SPLIT_ENCODE_MODE_NV_ENC_SPLIT_DISABLE_MODE,
+            SplitMode::Off,
+            "off: configured",
+        ),
+        SplitEncode::On if engines > 1 => (
+            _NV_ENC_SPLIT_ENCODE_MODE_NV_ENC_SPLIT_AUTO_FORCED_MODE,
+            SplitMode::Forced,
+            "forced, strip count chosen by the driver",
+        ),
+        SplitEncode::On => (
+            _NV_ENC_SPLIT_ENCODE_MODE_NV_ENC_SPLIT_DISABLE_MODE,
+            SplitMode::Off,
+            "off: the GPU has a single NVENC engine",
+        ),
+        SplitEncode::Auto if engines > 1 => (
+            _NV_ENC_SPLIT_ENCODE_MODE_NV_ENC_SPLIT_AUTO_MODE,
+            SplitMode::Auto,
+            "driver auto",
+        ),
+        SplitEncode::Auto => (
+            _NV_ENC_SPLIT_ENCODE_MODE_NV_ENC_SPLIT_DISABLE_MODE,
+            SplitMode::Off,
+            "off: the GPU has a single NVENC engine",
+        ),
+    }
+}
+
+/// The installed GPU driver, asked once per process (no NVML dependency for a log line).
+///
+/// `nvidia-smi` costs tens of milliseconds, so this runs on the encoder thread, never the render
+/// thread, and the answer is cached.
+fn driver_description() -> &'static str {
+    use std::sync::OnceLock;
+    static DRIVER: OnceLock<String> = OnceLock::new();
+    DRIVER.get_or_init(|| {
+        let output = std::process::Command::new("nvidia-smi")
+            .args(["--query-gpu=driver_version,name", "--format=csv,noheader"])
+            .output();
+        match output {
+            Ok(o) if o.status.success() => {
+                let text = String::from_utf8_lossy(&o.stdout);
+                let first = text.lines().next().unwrap_or("").trim();
+                if first.is_empty() {
+                    "unknown (nvidia-smi printed nothing)".into()
+                } else {
+                    first.replace(", ", " / ")
+                }
+            }
+            _ => "unknown (nvidia-smi unavailable)".into(),
+        }
+    })
 }
 
 fn vui709(v: &mut NV_ENC_CONFIG_H264_VUI_PARAMETERS) {
@@ -723,6 +1062,28 @@ struct OutSlot {
     /// output's own timestamp to the input that actually produced it.
     input: usize,
 }
+/// A deliberately slow, jittery encoder, for the slot-count measurement only (zero in production
+/// and in every other test). Milliseconds of extra encode time, varied per picture.
+#[cfg(test)]
+pub(crate) static TEST_ENCODE_JITTER_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+fn test_jitter(pts: u64) {
+    let base = TEST_ENCODE_JITTER_MS.load(Ordering::Relaxed);
+    if base == 0 {
+        return;
+    }
+    // One long stall in the middle of the measurement, with short encodes around it: that is what
+    // makes the pipeline depth matter (a sustained slow encoder just lowers the frame rate).
+    let hash = pts.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let ms = if pts % 240 == 120 {
+        base * 30
+    } else {
+        base / 2 + (hash >> 33) % base.max(1)
+    };
+    std::thread::sleep(Duration::from_millis(ms));
+}
 
 /// The encoder thread's half.
 struct Worker {
@@ -759,16 +1120,57 @@ struct Worker {
     stats: Arc<Stats>,
     sink: Sink,
     output: (u32, u32),
+    /// Thread priority to apply before the first picture.
+    priority: Priority,
     _slots11: Vec<ID3D11Texture2D>,
     _device: ID3D11Device,
     _api: Arc<Api>,
 }
 
 impl Worker {
+    /// Runs once on the encoder thread, before any picture: raises its priority and logs the
+    /// API/driver/caps (which may spawn `nvidia-smi`, so it must not run on the render thread).
+    fn prepare(&mut self) {
+        let level = match self.priority.effective() {
+            Priority::High => THREAD_PRIORITY_HIGHEST,
+            Priority::Normal | Priority::Auto => THREAD_PRIORITY_NORMAL,
+        };
+        // SAFETY: `GetCurrentThread` is a pseudo-handle for the calling thread and always valid;
+        // the priority is a plain scheduler hint.
+        let r = unsafe { SetThreadPriority(GetCurrentThread(), level) };
+        match r {
+            Ok(()) => log::info!(
+                "GPU encoder: worker priority {:?} (THREAD_PRIORITY_{}); NVENC has no session \
+                 priority parameter, so this is the OS scheduler's",
+                self.priority.effective(),
+                if level == THREAD_PRIORITY_HIGHEST {
+                    "HIGHEST"
+                } else {
+                    "NORMAL"
+                }
+            ),
+            Err(e) => log::warn!("GPU encoder: couldn't set the worker thread priority: {e}"),
+        }
+        let codec = self.enc.codec;
+        self.enc.log_startup(codec);
+    }
+
     fn run(&mut self, rx: Receiver<Job>) {
         let mut next_pts: Option<u64> = None;
         for job in rx {
             let pts = match job {
+                Job::Reconfigure { config, reply } => {
+                    // SAFETY: the session lives on this thread and no picture is being submitted.
+                    let r = unsafe { self.enc.reconfigure(&config) };
+                    // `self.bframes` (the DTS reorder offset) intentionally stays at the session's
+                    // initial depth: the plan only lets the depth shrink, so keeping the larger
+                    // offset is safe and keeps DTS monotonic.
+                    if matches!(r, Ok(Reconfigured::Reconfigured)) {
+                        self.stats.reconfigures.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let _ = reply.send(r);
+                    continue;
+                }
                 Job::Frame { pts, .. } | Job::Repeat { pts } => pts,
             };
             // Ticks the render thread couldn't send (it was behind): repeat, so timing stays exact.
@@ -782,6 +1184,7 @@ impl Worker {
             let r = match job {
                 Job::Frame { slot, ready, pts } => self.frame(slot, ready, pts),
                 Job::Repeat { pts } => self.repeat(pts),
+                Job::Reconfigure { .. } => Ok(()), // handled above
             };
             if let Err(e) = r {
                 return self.stats.fail(e);
@@ -906,6 +1309,8 @@ impl Worker {
 
     /// Submits one picture reading input entry `i`, into the next bitstream slot.
     fn encode(&mut self, i: usize, pts: u64) -> anyhow::Result<()> {
+        #[cfg(test)]
+        test_jitter(pts);
         let out = output_slot(self.submitted, self.outs.len());
         self.map_input(i)?;
         let encode = self
@@ -1136,7 +1541,10 @@ mod hardware {
     };
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory4};
 
-    use super::{Api, Codec, Config, GpuEncoder, Rate};
+    use super::{
+        Api, Codec, Config, EncoderOptions, GpuEncoder, Priority, Rate, Reconfigured, SplitEncode,
+        SplitMode, TEST_ENCODE_JITTER_MS,
+    };
 
     const W: u32 = 320;
     const H: u32 = 240;
@@ -1479,6 +1887,149 @@ mod hardware {
         }
     }
 
+    /// Pushes `n` real pictures through `enc`, one per PTS, waiting for each to reach the encoder.
+    fn feed(enc: &mut GpuEncoder, uploader: &mut Uploader, start_pts: u64, n: u64) {
+        for k in 0..n {
+            let pts = start_pts + k;
+            let pending = acquire(enc);
+            uploader
+                .submit(pending.slot, grey(k as usize), pending.value)
+                .expect("upload a canvas frame");
+            enc.submitted(pending, pts);
+            wait_pictures(enc, pts + 1);
+        }
+    }
+
+    fn sleep_until(t: Instant) {
+        let now = Instant::now();
+        if t > now {
+            std::thread::sleep(t - now);
+        }
+    }
+
+    /// Extra, deliberately uneven encode time for the slot-count measurement.
+    struct Jitter;
+
+    impl Jitter {
+        fn set(ms: u64) -> Self {
+            TEST_ENCODE_JITTER_MS.store(ms, Ordering::Relaxed);
+            Self
+        }
+    }
+
+    impl Drop for Jitter {
+        fn drop(&mut self) {
+            TEST_ENCODE_JITTER_MS.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// One slot-count run: how many pictures were repeats and how long each real picture took from
+    /// submission to its packet.
+    struct SlotRun {
+        slots: usize,
+        frames: u64,
+        repeats: u64,
+        skipped: u64,
+        mean_latency_ms: f64,
+        max_latency_ms: f64,
+    }
+
+    /// Feeds a fixed 60 fps schedule without ever waiting for a canvas slot (the way the renderer
+    /// runs), with a jittery encoder, and counts the repeats the worker had to insert.
+    fn measure_slots(device: &ID3D12Device, slots: usize, ticks: u64) -> SlotRun {
+        let _jitter = Jitter::set(10);
+        let arrivals: Arc<Mutex<Vec<Option<Instant>>>> =
+            Arc::new(Mutex::new(vec![None; ticks as usize]));
+        let sink_arrivals = arrivals.clone();
+        let sink: crate::Sink = Box::new(move |p| {
+            // PTS 0 is the warm-up picture; the measured schedule starts at 1.
+            if let Some(i) = p.pts.checked_sub(1) {
+                if let Some(slot) = sink_arrivals.lock().unwrap().get_mut(i as usize) {
+                    *slot = Some(Instant::now());
+                }
+            }
+            true
+        });
+        // SAFETY: `device` outlives the encoder (dropped before the test returns).
+        let mut enc = unsafe {
+            GpuEncoder::new_with(
+                device,
+                config(false, 0),
+                EncoderOptions {
+                    slots,
+                    ..Default::default()
+                },
+                sink,
+            )
+        }
+        .expect("in-process NVENC session");
+        let mut uploader = unsafe { Uploader::new(device, &enc) }.expect("canvas uploader");
+
+        // One warm-up picture: the worker's one-time startup (driver log, nvidia-smi) and the first
+        // encode must not be charged to the slot-count measurement.
+        let pending = acquire(&mut enc);
+        uploader
+            .submit(pending.slot, grey(0), pending.value)
+            .expect("upload the warm-up frame");
+        enc.submitted(pending, 0);
+        wait_pictures(&enc, 1);
+        let stats = enc.stats.clone();
+        stats.frames.store(0, Ordering::Relaxed);
+        stats.repeats.store(0, Ordering::Relaxed);
+        stats.skipped.store(0, Ordering::Relaxed);
+
+        let mut submitted_at: Vec<Option<Instant>> = vec![None; ticks as usize];
+        let period = Duration::from_micros(16_667);
+        let start = Instant::now();
+        for pts in 1..=ticks {
+            sleep_until(start + period * (pts - 1) as u32);
+            if let Some(p) = enc.begin() {
+                uploader
+                    .submit(p.slot, grey(pts as usize), p.value)
+                    .expect("upload a canvas frame");
+                enc.submitted(p, pts);
+                submitted_at[pts as usize - 1] = Some(Instant::now());
+            }
+            enc.tick(pts);
+        }
+        // The queue may have been full on the last tick; make sure the final picture is delivered.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while enc.sent_pts.is_none_or(|s| s < ticks) && Instant::now() < deadline {
+            enc.tick(ticks);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        wait_pictures(&enc, ticks);
+        let frames = stats.frames.load(Ordering::Relaxed);
+        let repeats = stats.repeats.load(Ordering::Relaxed);
+        let skipped = stats.skipped.load(Ordering::Relaxed);
+        drop(enc);
+
+        let arrivals = Arc::try_unwrap(arrivals)
+            .expect("sink released")
+            .into_inner()
+            .unwrap();
+        let mut latencies: Vec<f64> = submitted_at
+            .iter()
+            .zip(&arrivals)
+            .filter_map(|(sent, arrived)| Some(((*arrived)? - (*sent)?).as_secs_f64() * 1000.0))
+            .collect();
+        latencies.sort_by(|a, b| a.total_cmp(b));
+        let mean = if latencies.is_empty() {
+            f64::NAN
+        } else {
+            latencies.iter().sum::<f64>() / latencies.len() as f64
+        };
+        let max = latencies.last().copied().unwrap_or(f64::NAN);
+        SlotRun {
+            slots,
+            frames,
+            repeats,
+            skipped,
+            mean_latency_ms: mean,
+            max_latency_ms: max,
+        }
+    }
+
     /// Feeds the moving grey pattern through the real encoder: 30 real frames, two explicit repeat
     /// bursts, and one PTS gap the worker fills with a catch-up burst; then flushes on drop.
     fn run(device: &ID3D12Device, config: Config) -> Run {
@@ -1722,6 +2273,41 @@ mod hardware {
     /// Serialises the hardware tests: one NVENC session at a time keeps the run deterministic.
     static HARDWARE: Mutex<()> = Mutex::new(());
 
+    /// Captures the crate's `log` output so the hardware tests can show (and assert) the startup
+    /// log even though the test harness has no logger installed.
+    static CAPTURED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    struct CaptureLogger;
+
+    impl log::Log for CaptureLogger {
+        fn enabled(&self, metadata: &log::Metadata) -> bool {
+            metadata.target().starts_with("ferrous_nvenc")
+        }
+
+        fn log(&self, record: &log::Record) {
+            if self.enabled(record.metadata()) {
+                CAPTURED
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(record.args().to_string());
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
+    static CAPTURE_LOGGER: CaptureLogger = CaptureLogger;
+
+    fn capture_logs() {
+        use std::sync::Once;
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            let _ = log::set_logger(&CAPTURE_LOGGER);
+            log::set_max_level(log::LevelFilter::Trace);
+        });
+        CAPTURED.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    }
+
     #[test]
     #[ignore = "needs an NVIDIA GPU with NVENC"]
     fn repeat_reencodes_the_last_registered_input() {
@@ -1800,5 +2386,308 @@ mod hardware {
             "every display PTS must appear exactly once"
         );
         check_pictures(&run);
+    }
+
+    /// Reconfigures the bitrate of a live session mid-stream: the packets must continue with the
+    /// same PTS numbering (a reinit would restart at 0), the encoder thread must stay alive, and
+    /// the stream must still produce one packet per frame. Run both without and with B-frames and
+    /// look-ahead, where pictures are in flight when the session is reconfigured. Prints the
+    /// session-init and reconfigure times and checks that a structural change says "reinit" without
+    /// disturbing the live session.
+    #[test]
+    #[ignore = "needs an NVIDIA GPU with NVENC"]
+    fn reconfigure_bitrate_mid_stream() {
+        const FRAMES: u64 = 48;
+        const CHANGE_AT: u64 = 24;
+        let _guard = HARDWARE.lock().unwrap_or_else(|poison| poison.into_inner());
+        assert!(
+            Api::load().is_ok(),
+            "this test needs the NVIDIA NVENC driver"
+        );
+        let device = open_device().expect("D3D12 device on an NVIDIA adapter");
+
+        for (lookahead, bframes) in [(false, 0), (true, 2)] {
+            let packets: Arc<Mutex<Vec<OwnedPacket>>> = Arc::default();
+            let sink_packets = packets.clone();
+            let sink: crate::Sink = Box::new(move |p| {
+                sink_packets.lock().unwrap().push(OwnedPacket {
+                    data: p.data.to_vec(),
+                    pts: p.pts,
+                    dts: p.dts,
+                    keyframe: p.keyframe,
+                });
+                true
+            });
+            let mut cfg = Config {
+                rate: Rate::Cbr(4000),
+                ..config(lookahead, bframes)
+            };
+            let init_start = Instant::now();
+            // SAFETY: `device` is live for the whole test.
+            let mut enc = unsafe {
+                GpuEncoder::new_with(&device, cfg.clone(), EncoderOptions::default(), sink)
+            }
+            .expect("in-process NVENC session");
+            let init_time = init_start.elapsed();
+            let stats = enc.stats.clone();
+            let mut uploader = unsafe { Uploader::new(&device, &enc) }.expect("canvas uploader");
+
+            // A structural change is refused up front, leaving the live session alone.
+            let structural = Config {
+                output: (W / 2 & !1, H / 2 & !1),
+                ..cfg.clone()
+            };
+            assert_eq!(
+                enc.reconfigure(structural).expect("structural plan"),
+                Reconfigured::NeedsReinit
+            );
+            assert_eq!(
+                enc.config.output,
+                (W, H),
+                "a refused reconfigure must not change the live config"
+            );
+
+            let mut reconfigure_time = Duration::ZERO;
+            for pts in 0..FRAMES {
+                if pts == CHANGE_AT {
+                    let new = Config {
+                        rate: Rate::Cbr(1500),
+                        ..cfg.clone()
+                    };
+                    let start = Instant::now();
+                    let outcome = enc.reconfigure(new.clone()).expect("live reconfigure");
+                    reconfigure_time = start.elapsed();
+                    assert_eq!(
+                        outcome,
+                        Reconfigured::Reconfigured,
+                        "a bitrate-only change must not create a new session"
+                    );
+                    cfg = new;
+                    assert_eq!(enc.config.rate, Rate::Cbr(1500));
+                    assert_eq!(stats.reconfigures.load(Ordering::Relaxed), 1);
+                    assert!(
+                        enc.is_alive(),
+                        "the encoder thread must survive a reconfigure"
+                    );
+                }
+                let pending = acquire(&mut enc);
+                uploader
+                    .submit(pending.slot, grey(pts as usize), pending.value)
+                    .expect("upload a canvas frame");
+                enc.submitted(pending, pts);
+                wait_pictures(&enc, pts + 1);
+            }
+            assert!(
+                !stats.failed.load(Ordering::Relaxed),
+                "encoder failed: {}",
+                stats.error.lock()
+            );
+            let packets = {
+                drop(enc); // flush look-ahead / B-frame pictures, releasing the sink
+                Arc::try_unwrap(packets)
+                    .expect("sink released")
+                    .into_inner()
+                    .unwrap()
+            };
+
+            assert_eq!(
+                stats.frames.load(Ordering::Relaxed),
+                FRAMES,
+                "every frame after the reconfigure must still be encoded"
+            );
+            assert_eq!(packets.len() as u64, FRAMES, "one packet per picture");
+            let mut seen = vec![false; FRAMES as usize];
+            let mut last_dts = i64::MIN;
+            for p in &packets {
+                assert!(!p.data.is_empty(), "empty packet at pts {}", p.pts);
+                assert!(
+                    p.pts < FRAMES,
+                    "PTS restarted at {} across the reconfigure",
+                    p.pts
+                );
+                assert!(!seen[p.pts as usize], "pts {} appeared twice", p.pts);
+                seen[p.pts as usize] = true;
+                assert!(
+                    p.dts > last_dts,
+                    "decode order must stay monotonic across a reconfigure"
+                );
+                last_dts = p.dts;
+            }
+            assert!(seen.iter().all(|&s| s), "a PTS was lost in the reconfigure");
+            // `resetEncoder` + `forceIDR` makes the first picture after the change an IDR.
+            let key = packets
+                .iter()
+                .position(|p| p.pts >= CHANGE_AT && p.keyframe)
+                .expect("the reconfigure must force a keyframe");
+            assert!(
+                packets[key].pts <= CHANGE_AT + 1,
+                "the forced IDR is at pts {}, not next to the reconfigure",
+                packets[key].pts
+            );
+            eprintln!(
+                "hardware (look-ahead {lookahead}, {bframes} B-frames): session init \
+                 {init_time:?}, in-place reconfigure {reconfigure_time:?} at frame {CHANGE_AT} \
+                 of {FRAMES}, keyframe at pts {}, {} packets continuous",
+                packets[key].pts,
+                packets.len()
+            );
+        }
+    }
+
+    /// Requests split-frame encoding off, on and auto, and checks what the session negotiated.
+    /// Split encoding is not applicable to H.264, so HEVC is used to exercise it.
+    #[test]
+    #[ignore = "needs an NVIDIA GPU with NVENC"]
+    fn split_encode_modes() {
+        let _guard = HARDWARE.lock().unwrap_or_else(|poison| poison.into_inner());
+        assert!(
+            Api::load().is_ok(),
+            "this test needs the NVIDIA NVENC driver"
+        );
+        let device = open_device().expect("D3D12 device on an NVIDIA adapter");
+        let cfg = Config {
+            codec: Codec::Hevc,
+            ..config(false, 0)
+        };
+        for want in [SplitEncode::Off, SplitEncode::On, SplitEncode::Auto] {
+            // SAFETY: `device` outlives the encoder.
+            let sink: crate::Sink = Box::new(|_| true);
+            let mut enc = unsafe {
+                GpuEncoder::new_with(
+                    &device,
+                    cfg.clone(),
+                    EncoderOptions {
+                        split_encode: want,
+                        ..Default::default()
+                    },
+                    sink,
+                )
+            }
+            .expect("in-process NVENC session");
+            let mut uploader = unsafe { Uploader::new(&device, &enc) }.expect("canvas uploader");
+            feed(&mut enc, &mut uploader, 0, 4);
+            let expected = if enc.engines <= 1 {
+                SplitMode::Off
+            } else {
+                match want {
+                    SplitEncode::Off => SplitMode::Off,
+                    SplitEncode::On => SplitMode::Forced,
+                    SplitEncode::Auto => SplitMode::Auto,
+                }
+            };
+            eprintln!(
+                "hardware: split {want:?} -> {:?} ({} NVENC engines)",
+                enc.split, enc.engines
+            );
+            assert_eq!(enc.split, expected, "split mode for {want:?}");
+            drop(enc);
+        }
+    }
+
+    /// The worker's priority is applied even though NVENC has no session-priority API. Also forces
+    /// the startup log (driver version + caps) to run before the test ends.
+    #[test]
+    #[ignore = "needs an NVIDIA GPU with NVENC"]
+    fn worker_priority_and_startup_log() {
+        let _guard = HARDWARE.lock().unwrap_or_else(|poison| poison.into_inner());
+        assert!(
+            Api::load().is_ok(),
+            "this test needs the NVIDIA NVENC driver"
+        );
+        let device = open_device().expect("D3D12 device on an NVIDIA adapter");
+        capture_logs();
+        for (asked, expected) in [
+            (Priority::Auto, Priority::High),
+            (Priority::Normal, Priority::Normal),
+        ] {
+            let sink: crate::Sink = Box::new(|_| true);
+            // SAFETY: `device` outlives the encoder.
+            let mut enc = unsafe {
+                GpuEncoder::new_with(
+                    &device,
+                    config(false, 0),
+                    EncoderOptions {
+                        priority: asked,
+                        ..Default::default()
+                    },
+                    sink,
+                )
+            }
+            .expect("in-process NVENC session");
+            let mut uploader = unsafe { Uploader::new(&device, &enc) }.expect("canvas uploader");
+            feed(&mut enc, &mut uploader, 0, 2);
+            eprintln!("hardware: priority {asked:?} -> {:?}", enc.priority);
+            assert_eq!(enc.priority, expected);
+            drop(enc);
+        }
+        let logs = CAPTURED.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        for line in &logs {
+            eprintln!("log: {line}");
+        }
+        for (what, needle) in [
+            ("the loaded encoder API version", "nvEncodeAPI"),
+            ("the driver description", "driver:"),
+            ("the capability summary", "caps for"),
+            ("split-frame encoding", "split-frame encoding"),
+            ("the worker priority", "worker priority"),
+        ] {
+            assert!(
+                logs.iter().any(|l| l.contains(needle)),
+                "the startup log never mentioned {what} ({needle:?})"
+            );
+        }
+    }
+
+    /// Measures the repeat rate at 3, 4 and 6 shared canvas slots with a deliberately jittery
+    /// encoder. The render loop never waits for a slot: when `begin()` has none, the frame is
+    /// skipped and the worker turns that PTS into a repeat, exactly as the compositor does.
+    #[test]
+    #[ignore = "needs an NVIDIA GPU with NVENC"]
+    fn slot_count_repeat_rate() {
+        const TICKS: u64 = 240;
+        let _guard = HARDWARE.lock().unwrap_or_else(|poison| poison.into_inner());
+        assert!(
+            Api::load().is_ok(),
+            "this test needs the NVIDIA NVENC driver"
+        );
+        let device = open_device().expect("D3D12 device on an NVIDIA adapter");
+
+        let runs: Vec<SlotRun> = [3usize, 4, 6]
+            .into_iter()
+            .map(|slots| measure_slots(&device, slots, TICKS))
+            .collect();
+        eprintln!(
+            "hardware: slots repeat-rate measurement (4 s at 60 fps, 5-14 ms pictures with one \
+             300 ms stall, 320x240)"
+        );
+        eprintln!("  slots  frames  repeats  skipped  mean ms  max ms");
+        for r in &runs {
+            eprintln!(
+                "  {:5}  {:6}  {:7}  {:7}  {:7.2}  {:6.2}",
+                r.slots, r.frames, r.repeats, r.skipped, r.mean_latency_ms, r.max_latency_ms
+            );
+        }
+        for r in &runs {
+            assert_eq!(
+                r.frames + r.repeats,
+                TICKS,
+                "every display PTS must be encoded at {} slots",
+                r.slots
+            );
+        }
+        let three = &runs[0];
+        let six = &runs[2];
+        assert!(
+            six.repeats <= three.repeats,
+            "six slots ({} repeats) should not repeat more than three ({} repeats)",
+            six.repeats,
+            three.repeats
+        );
+        // The extra slots must not cost a large amount of latency; a few frames is the trade.
+        eprintln!(
+            "hardware: default is {} slots; 6 slots added {:.2} ms mean latency over 3",
+            crate::DEFAULT_SLOTS,
+            six.mean_latency_ms - three.mean_latency_ms
+        );
     }
 }
