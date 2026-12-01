@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample};
 use crossbeam_channel::{Receiver, Sender};
+use ferrous_core::filters::AudioFilters;
 use ferrous_core::AudioSettings;
 use parking_lot::Mutex;
 
@@ -344,6 +345,30 @@ impl AudioChannel {
     pub fn set_monitor(&self, m: MonitorMode) {
         self.monitor.store(m as u32, Ordering::Relaxed)
     }
+    /// Replaces this channel's filter chain.
+    ///
+    /// A VST3 state can load a DLL and restore its whole saved state, so the new chain is built
+    /// outside the lock the mixer takes every 10 ms: the running chain is taken out, prepared, and
+    /// only the swap happens under the lock. The old chain is dropped after releasing it as well,
+    /// since dropping it unloads the plugin.
+    pub fn set_filters(&self, cfg: &AudioFilters) {
+        let mut old = {
+            let mut chain = self.filters.lock();
+            if chain.config() == cfg {
+                return;
+            }
+            // Until the prepared chain is installed, this runs no filters (see
+            // `FilterChain::prepare`), which is the same as `FilterChain::set` without the lock.
+            std::mem::take(&mut *chain)
+        };
+        let prepared = old.prepare(cfg);
+        let replaced = {
+            let mut chain = self.filters.lock();
+            chain.install(prepared)
+        };
+        drop(old);
+        drop(replaced);
+    }
     /// Feeds interleaved 48 kHz stereo samples (for sources that already
     /// produce 48 kHz, e.g. FFmpeg-decoded media).
     pub fn push(&self, samples: &[f32]) {
@@ -469,7 +494,7 @@ impl AudioEngine {
                 let ch = mixer.add_permanent(&e.id, &e.name, e.volume);
                 ch.set_muted(e.muted);
                 ch.set_tracks(e.tracks);
-                ch.filters.lock().set(&e.filters);
+                ch.set_filters(&e.filters);
                 (ch, e.clone())
             })
             .collect();
@@ -1322,5 +1347,39 @@ mod subscriber_tests {
         assert_eq!(dropped.load(Ordering::Relaxed), 1);
         drop(rx);
         assert!(!send_chunk(&sub, chunk, &dropped));
+    }
+}
+
+#[cfg(test)]
+mod filter_tests {
+    use super::*;
+    use ferrous_core::filters::{AudioFilter, Filter};
+
+    fn gain(db: f32) -> AudioFilters {
+        vec![Filter::new(AudioFilter::Gain { db })]
+    }
+
+    fn process(ch: &AudioChannel) -> Vec<f32> {
+        let mut b = vec![1.0f32; 8];
+        ch.filters.lock().process(&mut b);
+        b
+    }
+
+    #[test]
+    fn set_filters_installs_the_chain_and_replaces_it() {
+        let ch = AudioChannel::new("test", "Test", false);
+        ch.set_filters(&gain(-6.0));
+        let b = process(&ch);
+        assert!((b[0] - 0.501).abs() < 0.01, "{}", b[0]);
+
+        // The same config leaves the running chain alone.
+        ch.set_filters(&gain(-6.0));
+        let b = process(&ch);
+        assert!((b[0] - 0.501).abs() < 0.01, "{}", b[0]);
+
+        // A new config installs exactly the new filters.
+        ch.set_filters(&gain(0.0));
+        assert_eq!(process(&ch), vec![1.0; 8]);
+        assert_eq!(ch.filters.lock().config(), &gain(0.0));
     }
 }

@@ -3,7 +3,7 @@
 //! outputs (stream auto-reconnect, error reporting).
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -657,8 +657,10 @@ fn zero_copy_config(
         .and_then(|p| p.parse::<u8>().ok())
         .filter(|p| (1..=7).contains(p))
         .unwrap_or(5);
-    // Look-ahead spends latency for quality: recordings yes, live streams no.
-    let live = matches!(cfg.target, Target::Stream { .. });
+    // Look-ahead spends latency for quality: recordings yes, live streams and the replay buffer no.
+    // The replay buffer is a rolling capture of the recent past, not a quality master, and its cut
+    // points are already keyframes, so waiting for future frames would only add delay.
+    let live = matches!(cfg.target, Target::Stream { .. } | Target::Replay { .. });
     let config = Config {
         codec,
         input: (v.base_width, v.base_height),
@@ -788,6 +790,113 @@ fn chrono_like_now() -> String {
 }
 const RECONNECT_DELAY: Duration = Duration::from_secs(5);
 
+/// Installs `new` into `slot` only if it still holds `expected`, the snapshot the caller compared
+/// against. Returns whether it swapped: an update that landed in between is newer, so it wins.
+fn install_scenes(
+    slot: &Mutex<Arc<SceneCollection>>,
+    expected: &Arc<SceneCollection>,
+    new: Arc<SceneCollection>,
+) -> bool {
+    let mut current = slot.lock();
+    if !Arc::ptr_eq(&current, expected) {
+        return false;
+    }
+    *current = new;
+    true
+}
+
+/// Replaces `slot`'s collection when the content differs, without holding the lock for the deep
+/// comparison or the clone.
+fn replace_scenes(slot: &Mutex<Arc<SceneCollection>>, scenes: &SceneCollection) {
+    let current = slot.lock().clone();
+    if *current == *scenes {
+        return;
+    }
+    install_scenes(slot, &current, Arc::new(scenes.clone()));
+}
+
+/// The PID in a replay buffer folder's name (`replay-<pid>`, or `replay-<pid>.vertical`).
+fn replay_dir_pid(name: &str) -> Option<u32> {
+    name.strip_prefix("replay-")?
+        .split('.')
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// Removes `replay-*` folders in `dir` that belonged to a process that is no longer running, so a
+/// crashed instance's buffer doesn't sit in the settings folder forever. `me` is never removed, and
+/// `running` decides whether any other PID is still alive.
+fn remove_stale_replay_dirs(dir: &Path, me: u32, running: impl Fn(u32) -> bool) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(pid) = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(replay_dir_pid)
+        else {
+            continue;
+        };
+        if pid == me || running(pid) || !path.is_dir() {
+            continue;
+        }
+        if let Err(e) = std::fs::remove_dir_all(&path) {
+            log::warn!(
+                "could not remove the stale replay buffer {}: {e}",
+                path.display()
+            );
+        } else {
+            log::info!("removed the stale replay buffer {}", path.display());
+        }
+    }
+}
+
+/// Sweeps old replay buffers on a helper thread: it reads the whole config folder, which must never
+/// hold up the first frame.
+fn sweep_stale_replay_dirs() {
+    let _ = thread::Builder::new()
+        .name("replay-sweep".into())
+        .spawn(|| {
+            remove_stale_replay_dirs(
+                &ferrous_core::paths::config_dir(),
+                std::process::id(),
+                process_running,
+            );
+        });
+}
+
+/// Whether a replay folder's PID is still running.
+///
+/// Reproduced PIDs are rare and only mean an old buffer is kept a while longer, which is harmless;
+/// deleting a running instance's buffer is not.
+#[cfg(windows)]
+fn process_running(pid: u32) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER};
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    // SAFETY: `OpenProcess` returns an owned handle (closed below) or an error; it takes no other
+    // pointers.
+    unsafe {
+        match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(handle) => {
+                let _ = CloseHandle(handle);
+                true
+            }
+            // "No such process". Anything else (access denied for a system process, for one) means
+            // the PID is in use, which is enough to leave the folder alone.
+            Err(e) => (e.code().0 as u32) != ERROR_INVALID_PARAMETER.0,
+        }
+    }
+}
+
+/// Only Windows is shipped; elsewhere the check can't be made, so never sweep.
+#[cfg(not(windows))]
+fn process_running(_pid: u32) -> bool {
+    true
+}
+
 impl Engine {
     pub fn start(settings: Settings, scenes: SceneCollection) -> Self {
         // Bounded: events are tiny and drained every UI frame; if nobody reads them, the newest are dropped.
@@ -835,6 +944,9 @@ impl Engine {
             settings.soundboard.duck_channels.clone(),
         );
         shared.sysmon.set_disk_path(&settings.record.folder);
+        // Replay buffers of earlier instances that crashed. Off-thread: the scan reads the config
+        // folder and must not delay the first frame.
+        sweep_stale_replay_dirs();
         let render = Some(spawn_render(shared.clone(), audio.clone(), &settings));
         // After the render thread is up. A Hardware Link only starts listening here: its in-process
         // GPU encoder is requested from the render loop once a receiver connects, so an enabled Link
@@ -907,10 +1019,9 @@ impl Engine {
     }
 
     pub fn set_scenes(&self, scenes: &SceneCollection) {
-        let mut s = self.shared.scenes.lock();
-        if **s != *scenes {
-            *s = Arc::new(scenes.clone());
-        }
+        // The deep comparison and the clone happen outside the lock: the render loop takes this
+        // lock every frame and a collection can hold many items.
+        replace_scenes(&self.shared.scenes, scenes);
     }
 
     /// Called from the render thread whenever a new preview frame is ready.
@@ -919,6 +1030,9 @@ impl Engine {
     }
 
     /// Timings of the most recent frames, oldest first.
+    ///
+    /// Only populated while `FERROUS_PERF_LOG` is set: the render loop doesn't keep the ring
+    /// otherwise, since nothing in the app reads it.
     pub fn frame_times(&self) -> Vec<FrameSample> {
         self.shared.frame_times.lock().iter().copied().collect()
     }
@@ -1612,7 +1726,7 @@ fn apply_device_audio(audio: &AudioEngine, settings: &Settings) {
     if let Some(c) = audio.mixer.channel("desktop") {
         c.set_volume(a.desktop_volume);
         c.set_muted(a.desktop_muted);
-        c.filters.lock().set(&a.desktop_filters);
+        c.set_filters(&a.desktop_filters);
         c.set_tracks(a.desktop_tracks);
         c.set_monitor(monitor_mode(a.desktop_monitor));
         c.set_delay_ms(a.desktop_delay_ms);
@@ -1620,7 +1734,7 @@ fn apply_device_audio(audio: &AudioEngine, settings: &Settings) {
     if let Some(c) = audio.mixer.channel("mic") {
         c.set_volume(a.mic_volume);
         c.set_muted(a.mic_muted);
-        c.filters.lock().set(&a.mic_filters);
+        c.set_filters(&a.mic_filters);
         c.set_tracks(a.mic_tracks);
         c.set_monitor(monitor_mode(a.mic_monitor));
         c.set_delay_ms(a.mic_delay_ms);
@@ -1631,7 +1745,7 @@ fn apply_device_audio(audio: &AudioEngine, settings: &Settings) {
         if let Some(c) = audio.mixer.channel(&e.id) {
             c.set_volume(e.volume);
             c.set_muted(e.muted);
-            c.filters.lock().set(&e.filters);
+            c.set_filters(&e.filters);
             c.set_tracks(e.tracks);
             c.set_monitor(monitor_mode(e.monitor));
             c.set_delay_ms(e.delay_ms);
@@ -1703,10 +1817,12 @@ fn spawn_render(
                 .num_threads(threads)
                 .use_current_thread()
                 .thread_name(|i| format!("compose-{i}"))
-                .start_handler(|_| raise_thread_priority())
                 .build()
                 .map_err(|e| log::warn!("render pool: {e}; using the shared pool"))
                 .ok();
+            // Only this thread runs above normal priority. Raising the whole pool made every
+            // compose worker compete with the sources it feeds (and with the OS), while the work
+            // here is already bounded to one frame.
             raise_thread_priority();
             match &pool {
                 Some(p) => p.install(|| render_loop(shared, audio, video, ffmpeg)),
@@ -2108,7 +2224,9 @@ fn render_loop(
         let t0 = Instant::now();
         let interval_ms = last_start.map_or(0.0, |l: Instant| (t0 - l).as_secs_f32() * 1000.0);
         last_start = Some(t0);
-        let mut laps = Laps::new();
+        // Stage timing only feeds `FERROUS_PERF_LOG`; without it every `lap` is two clock reads
+        // the app never shows.
+        let mut laps = perf_log.is_some().then(Laps::new);
         frame_no += 1;
         // GPU encoders for outputs that just started (the compositor lives on this thread).
         let requests = std::mem::take(&mut *shared.encoder_requests.lock());
@@ -2620,7 +2738,9 @@ fn render_loop(
             compositor.encoders_tick(frame_no);
         }
 
-        laps.lap(0);
+        if let Some(l) = &mut laps {
+            l.lap(0);
+        }
         // Vertical canvas: same program scene, its own layout.
         // Like the program picture: the full vertical picture is read back only when an output (or a
         // transition) needs it, and its preview is drawn at preview size on the GPU.
@@ -2749,7 +2869,9 @@ fn render_loop(
             canvas_use = drawn;
             last_sync = Instant::now() - Duration::from_secs(1);
         }
-        laps.lap(1);
+        if let Some(l) = &mut laps {
+            l.lap(1);
+        }
         let v_gpu_preview_publish = v_preview_due && transition.is_none();
         if let (true, Some((texture, generation))) = (v_gpu_preview_publish, v_window_preview) {
             serial += 1;
@@ -2782,7 +2904,9 @@ fn render_loop(
             }
         }
 
-        laps.lap(4);
+        if let Some(l) = &mut laps {
+            l.lap(4);
+        }
         {
             let mut o = shared.outputs.lock();
             for e in &o.extras {
@@ -2826,7 +2950,9 @@ fn render_loop(
             }
         }
 
-        laps.lap(2);
+        if let Some(l) = &mut laps {
+            l.lap(2);
+        }
         // Ferrous Link outputs.
         {
             let mut links = shared.links.lock();
@@ -2874,7 +3000,9 @@ fn render_loop(
             }
         }
 
-        laps.lap(3);
+        if let Some(l) = &mut laps {
+            l.lap(3);
+        }
         // Program preview: every rendered frame unless capped. A memoised composition drew nothing,
         // so there is no new preview texture to publish.
         let window_tex = program_window_preview;
@@ -3057,7 +3185,9 @@ fn render_loop(
         // The next frame's program picture must use the pipelined path again.
         compositor.set_auxiliary(false);
 
-        laps.lap(4);
+        if let Some(l) = &mut laps {
+            l.lap(4);
+        }
 
         if last_supervise.elapsed() >= Duration::from_millis(500) {
             last_supervise = Instant::now();
@@ -3124,9 +3254,13 @@ fn render_loop(
                 c.perf.composite_ms *= 0.9;
             }
         }
-        laps.lap(5);
+        if let Some(l) = &mut laps {
+            l.lap(5);
+        }
         let ms = t0.elapsed().as_secs_f32() * 1000.0;
-        {
+        // The ring is only kept for `FERROUS_PERF_LOG`/`Engine::frame_times`; the app doesn't read
+        // it, so it isn't worth a mutex and a push every frame otherwise.
+        if perf_log.is_some() {
             let mut ft = shared.frame_times.lock();
             if ft.len() == FRAME_HISTORY {
                 ft.pop_front();
@@ -3134,7 +3268,7 @@ fn render_loop(
             ft.push_back(FrameSample {
                 interval_ms,
                 work_ms: ms,
-                stages_ms: laps.ms,
+                stages_ms: laps.as_ref().map_or([0.0; 6], |l| l.ms),
             });
         }
         max_frame_ms = max_frame_ms.max(ms);
@@ -3146,7 +3280,13 @@ fn render_loop(
                 .map(|(_, vr)| vr.take_perf_ms())
                 .unwrap_or((None, None));
             p.gpu_passes([main_pass, vert_pass, main_yuv, vert_yuv]);
-            p.frame(interval_ms, ms, laps.ms, compositor.gpu_wait_ms(), lagged);
+            p.frame(
+                interval_ms,
+                ms,
+                laps.as_ref().map_or([0.0; 6], |l| l.ms),
+                compositor.gpu_wait_ms(),
+                lagged,
+            );
         }
         let (in_a_row, total) = compositor.gpu_stalls();
         if total != stalls_seen {
@@ -4106,7 +4246,7 @@ fn sync_sources(
             }
         }
         if let Some(ch) = &entry.audio {
-            ch.filters.lock().set(&item.audio_filters);
+            ch.set_filters(&item.audio_filters);
             ch.set_tracks(item.audio_tracks);
             ch.set_monitor(monitor_mode(item.audio_monitor));
             ch.set_delay_ms(item.audio_sync_ms);
@@ -4901,6 +5041,85 @@ mod perf_log_tests {
 }
 
 #[cfg(test)]
+mod scene_swap_tests {
+    use super::*;
+
+    fn slot(c: SceneCollection) -> Mutex<Arc<SceneCollection>> {
+        Mutex::new(Arc::new(c))
+    }
+
+    fn named(name: &str) -> SceneCollection {
+        let mut c = SceneCollection::default();
+        c.scenes[0].name = name.into();
+        c
+    }
+
+    #[test]
+    fn unchanged_scenes_keep_the_arc_the_render_loop_holds() {
+        let c = named("A");
+        let slot = slot(c.clone());
+        let before = slot.lock().clone();
+        replace_scenes(&slot, &c);
+        assert!(
+            Arc::ptr_eq(&slot.lock(), &before),
+            "an equal collection is not replaced"
+        );
+    }
+
+    #[test]
+    fn changed_scenes_are_installed_and_a_newer_update_wins() {
+        let a = named("A");
+        let slot = slot(a);
+        // The snapshot a caller compared against before it was descheduled.
+        let seen = slot.lock().clone();
+
+        replace_scenes(&slot, &named("B"));
+        assert_eq!(slot.lock().scenes[0].name, "B");
+
+        // Installing a collection compared against the now-stale A must not undo B.
+        assert!(!install_scenes(&slot, &seen, Arc::new(named("C"))));
+        assert_eq!(slot.lock().scenes[0].name, "B");
+    }
+}
+
+#[cfg(test)]
+mod replay_sweep_tests {
+    use super::*;
+
+    #[test]
+    fn replay_folder_names_yield_their_pid() {
+        assert_eq!(replay_dir_pid("replay-1234"), Some(1234));
+        assert_eq!(replay_dir_pid("replay-1234.vertical"), Some(1234));
+        assert_eq!(replay_dir_pid("replay-"), None);
+        assert_eq!(replay_dir_pid("replay-abc"), None);
+        assert_eq!(replay_dir_pid("profiles"), None);
+    }
+
+    #[test]
+    fn only_replay_folders_of_dead_processes_are_removed() {
+        let dir = std::env::temp_dir().join(format!("ferrous-replay-sweep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for n in [
+            "replay-11",
+            "replay-12",
+            "replay-12.vertical",
+            "replay-13",
+            "profiles",
+        ] {
+            std::fs::create_dir_all(dir.join(n)).unwrap();
+        }
+        // 11 is gone; 12 is still running; 13 is this test process.
+        remove_stale_replay_dirs(&dir, 13, |pid| pid == 12);
+        assert!(!dir.join("replay-11").exists(), "dead PID's folder removed");
+        assert!(dir.join("replay-12").is_dir(), "a running PID is kept");
+        assert!(dir.join("replay-12.vertical").is_dir());
+        assert!(dir.join("replay-13").is_dir(), "our own PID is kept");
+        assert!(dir.join("profiles").is_dir(), "unrelated folders are kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
 mod zero_copy_tests {
     use super::*;
 
@@ -4956,6 +5175,28 @@ mod zero_copy_tests {
             ferrous_render::ferrous_nvenc::Rate::Cbr(10000)
         ));
         assert!(!config.lookahead, "a live stream doesn't look ahead");
+    }
+
+    #[test]
+    fn the_replay_buffer_is_encoded_without_lookahead() {
+        let mut cfg = tiktok(1080, 1920);
+        cfg.target = Target::Replay {
+            dir: PathBuf::from("replay"),
+            segment_secs: 2,
+            count: 3,
+        };
+        // Quality would otherwise turn look-ahead on.
+        cfg.encoder.rate_control = ferrous_core::RateControl::Quality;
+        let (config, _) = zero_copy_config(&cfg).expect("zero copy applies");
+        assert!(
+            !config.lookahead,
+            "the replay buffer must not wait for future frames"
+        );
+        assert!(!config.multipass);
+        assert_eq!(
+            config.keyframe_interval_frames, 120,
+            "a keyframe at every segment boundary"
+        );
     }
 
     #[test]
