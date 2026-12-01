@@ -21,3 +21,7 @@ image.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true
+
+[dev-dependencies]
+# The CPU reference the scaled GPU NV12 output is compared against (tests only).
+ferrous-output.workspace = true

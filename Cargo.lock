@@ -1927,6 +1927,7 @@ dependencies = [
  "socket2",
  "turbojpeg",
  "windows",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -2027,6 +2028,7 @@ dependencies = [
  "ferrous-core",
  "ferrous-matte",
  "ferrous-nvenc",
+ "ferrous-output",
  "ferrous-plugins",
  "image",
  "log",

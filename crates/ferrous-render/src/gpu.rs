@@ -308,6 +308,33 @@ impl GpuCompositor {
         self.nv12_jfif = on;
     }
 
+    /// Convert the NV12 picture to this size instead of the canvas: the composed canvas is scaled
+    /// with a separable triangle filter as part of the conversion, so an encoder can take a
+    /// 1440p -> 1080p/720p stream straight from the GPU with no full-size BGRA read-back and no
+    /// CPU scale. Sides are rounded down to even (4:2:0 needs them; [`Self::nv12_output_size`]
+    /// reports the result). Passing the canvas size keeps the direct conversion, bit for bit.
+    pub fn set_nv12_size(&mut self, width: u32, height: u32) {
+        self.nv12_size = Some((width, height));
+    }
+
+    /// Convert the NV12 picture at the canvas size again (see [`Self::set_nv12_size`]).
+    pub fn clear_nv12_size(&mut self) {
+        self.nv12_size = None;
+    }
+
+    /// The size the NV12 picture is converted to: the one requested with [`Self::set_nv12_size`]
+    /// (rounded down to even sides), or the canvas size.
+    pub fn nv12_output_size(&self) -> (u32, u32) {
+        self.nv12_target_size()
+    }
+
+    fn nv12_target_size(&self) -> (u32, u32) {
+        match self.nv12_size {
+            Some((w, h)) => ((w & !1).max(2), (h & !1).max(2)),
+            None => (self.width, self.height),
+        }
+    }
+
     /// Draw a preview-sized RGBA copy at most this wide (keeping the aspect) with the next
     /// compositions, read back instead of the full picture for the UI. `None` stops it.
     pub fn set_preview_width(&mut self, width: Option<u32>) {
@@ -1015,6 +1042,8 @@ pub struct GpuCompositor {
     want_bgra: bool,
     /// Make the NV12 in JPEG's YCbCr (for the JPEG Link) instead of video's.
     nv12_jfif: bool,
+    /// NV12 output size when it must differ from the canvas (see [`GpuCompositor::set_nv12_size`]).
+    nv12_size: Option<(u32, u32)>,
     /// Also draw a preview-sized RGBA copy of this width and read only that back (see
     /// `set_preview_width`); the UI preview then needs no full-size BGRA and no CPU downscale.
     preview_width: Option<u32>,
@@ -1205,6 +1234,7 @@ impl GpuCompositor {
                 ts: timings.then(|| timing_readback(&device)),
                 yuv_timed: 0,
                 planes: None,
+                planes_mapped: false,
                 done: Arc::new(AtomicUsize::new(0)),
                 expect: 0,
                 has_nv12: false,
@@ -1268,6 +1298,7 @@ impl GpuCompositor {
             encode_pts: None,
             want_bgra: true,
             nv12_jfif: false,
+            nv12_size: None,
             preview_width: None,
             preview_pass: None,
             aux_preview: None,
@@ -2215,37 +2246,82 @@ impl GpuCompositor {
 
     /// Whether the NV12 passes are ready (the canvas needs even sides).
     fn ensure_nv12(&mut self) -> bool {
-        if let Some(p) = &self.nv12 {
-            if p.jfif != self.nv12_jfif {
-                // Other colour formula, same sizes: the slots' buffers stay.
-                self.nv12 = Some(Nv12Pass::new(
-                    &self.device,
-                    &self.target,
-                    self.width,
-                    self.height,
-                    self.nv12_jfif,
-                ));
-            }
-            return true;
-        }
-        let (w, h) = (self.width, self.height);
-        if !w.is_multiple_of(2) || !h.is_multiple_of(2) || w < 2 || h < 2 {
+        let (ow, oh) = self.nv12_target_size();
+        let (cw, ch) = (self.width, self.height);
+        if ow < 2 || oh < 2 {
             return false;
         }
-        let pass = Nv12Pass::new(&self.device, &self.target, w, h, self.nv12_jfif);
-        for s in &mut self.slots {
-            s.planes = Some((
-                map_buffer(&self.device, "nv12 y", (pass.y_row * h) as u64),
-                map_buffer(&self.device, "nv12 uv", (pass.uv_row * (h / 2)) as u64),
-            ));
+        // Direct conversion reads the canvas 1:1; a scaled one can start from any canvas size.
+        let direct = ow == cw && oh == ch;
+        if direct && (!cw.is_multiple_of(2) || !ch.is_multiple_of(2)) {
+            return false;
         }
-        self.nv12 = Some(pass);
+        if let Some(p) = &self.nv12 {
+            if p.out == (ow, oh) && p.jfif == self.nv12_jfif {
+                return true;
+            }
+        }
+        self.nv12 = Some(if direct {
+            Nv12Pass::new(&self.device, &self.target, cw, ch, self.nv12_jfif)
+        } else {
+            Nv12Pass::new_scaled(
+                &self.device,
+                &self.target,
+                (cw, ch),
+                (ow, oh),
+                self.nv12_jfif,
+            )
+        });
         true
+    }
+
+    /// Makes sure `slot`'s plane read-back buffers match the conversion's output size.
+    fn ensure_planes(&mut self, slot: usize, size: (u32, u32), y_row: u32, uv_row: u32) {
+        if self.slots[slot]
+            .planes
+            .as_ref()
+            .is_some_and(|p| p.size == size)
+        {
+            return;
+        }
+        {
+            let s = &mut self.slots[slot];
+            if s.planes_mapped {
+                if let Some(p) = &s.planes {
+                    p.y.unmap();
+                    p.uv.unmap();
+                }
+                s.planes_mapped = false;
+            }
+            s.has_nv12 = false;
+        }
+        let y = map_buffer(&self.device, "nv12 y", u64::from(y_row) * u64::from(size.1));
+        let uv = map_buffer(
+            &self.device,
+            "nv12 uv",
+            u64::from(uv_row) * u64::from(size.1 / 2),
+        );
+        self.slots[slot].planes = Some(Nv12Planes {
+            y,
+            uv,
+            size,
+            y_row,
+            uv_row,
+        });
     }
 
     /// Draws the layers into the canvas and queues the copies into `slot`.
     fn record(&mut self, groups: &[(wgpu::BindGroup, usize)], slot: usize, want_nv12: bool) {
         let nv12 = want_nv12 && self.ensure_nv12();
+        if nv12 {
+            let (size, y_row, uv_row) = match &self.nv12 {
+                Some(p) => (p.out, p.y_row, p.uv_row),
+                None => ((0, 0), 0, 0),
+            };
+            if size.0 >= 2 && size.1 >= 2 {
+                self.ensure_planes(slot, size, y_row, uv_row);
+            }
+        }
         let view = self.target_view.clone();
         let mut enc = self.device.create_command_encoder(&Default::default());
         {
@@ -2306,8 +2382,8 @@ impl GpuCompositor {
             );
         }
         if nv12 {
-            if let (Some(n), Some((yb, uvb))) = (&self.nv12, &s.planes) {
-                n.encode(&mut enc, yb, uvb, w, h);
+            if let (Some(n), Some(p)) = (&self.nv12, &s.planes) {
+                n.encode(&mut enc, &p.y, &p.uv);
             }
         }
         let preview = self.preview_size();
@@ -2400,13 +2476,14 @@ impl GpuCompositor {
             }
         }
         if nv12 {
-            if let Some((yb, uvb)) = &s.planes {
-                map(yb);
-                map(uvb);
+            if let Some(p) = &s.planes {
+                map(&p.y);
+                map(&p.uv);
             }
         }
         s.expect = expect;
         s.has_nv12 = nv12;
+        s.planes_mapped = nv12;
         s.nv12_jfif = nv12 && self.nv12.as_ref().is_some_and(|p| p.jfif);
         s.has_bgra = bgra;
         s.has_preview = preview.is_some();
@@ -2445,8 +2522,8 @@ impl GpuCompositor {
         s.done = Arc::new(AtomicUsize::new(0));
     }
 
-    fn unmap_slot(&self, slot: usize) {
-        let s = &self.slots[slot];
+    fn unmap_slot(&mut self, slot: usize) {
+        let s = &mut self.slots[slot];
         if s.has_bgra {
             s.bgra.unmap();
         }
@@ -2456,11 +2533,10 @@ impl GpuCompositor {
         if let (true, Some(t)) = (s.has_ts, &s.ts) {
             t.unmap();
         }
-        if let Some((y, uv)) = &s.planes {
-            if s.has_nv12 {
-                y.unmap();
-                uv.unmap();
-            }
+        if let (true, Some(p)) = (s.planes_mapped, &s.planes) {
+            p.y.unmap();
+            p.uv.unmap();
+            s.planes_mapped = false;
         }
     }
 
@@ -2494,9 +2570,10 @@ impl GpuCompositor {
         }
         self.last_wait_ms = waited.elapsed().as_secs_f32() * 1000.0;
         self.stalls = 0;
+        let nv12_size = self.slots[slot].planes.as_ref().map_or((0, 0), |p| p.size);
         let nv12_buf = self.slots[slot]
             .has_nv12
-            .then(|| self.nv12_buffer(self.width as usize * self.height as usize * 3 / 2));
+            .then(|| self.nv12_buffer(nv12_size.0 as usize * nv12_size.1 as usize * 3 / 2));
         if nv12_buf.is_none() {
             // Nothing wants NV12 any more (the Link stopped, its receiver left): let the spare buffers go.
             self.nv12_pool.clear();
@@ -2551,13 +2628,11 @@ impl GpuCompositor {
             }
         };
         let mut handed = None;
-        if let (true, Some(n), Some((yb, uvb)), Some(mut v)) =
-            (s.has_nv12, &self.nv12, &s.planes, nv12_buf)
-        {
-            let (w, h) = (self.width as usize, self.height as usize);
+        if let (true, Some(p), Some(mut v)) = (s.has_nv12, &s.planes, nv12_buf) {
+            let (w, h) = (p.size.0 as usize, p.size.1 as usize);
             if let (Ok(y), Ok(uv)) = (
-                yb.slice(..).get_mapped_range(),
-                uvb.slice(..).get_mapped_range(),
+                p.y.slice(..).get_mapped_range(),
+                p.uv.slice(..).get_mapped_range(),
             ) {
                 let copy = |v: &mut Vec<u8>, src: &[u8], stride: usize, rows: usize| {
                     if stride == w {
@@ -2568,8 +2643,8 @@ impl GpuCompositor {
                         }
                     }
                 };
-                copy(&mut v, &y, n.y_row as usize, h);
-                copy(&mut v, &uv, n.uv_row as usize, h / 2);
+                copy(&mut v, &y, p.y_row as usize, h);
+                copy(&mut v, &uv, p.uv_row as usize, h / 2);
                 let arc = Arc::new(v);
                 handed = Some(arc.clone());
                 frame.nv12 = Some(arc);
@@ -2623,7 +2698,9 @@ struct Slot {
     /// How many NV12 conversion passes were timed for the frame in this slot (their results follow
     /// the composite pass's in `ts`).
     yuv_timed: u32,
-    planes: Option<(wgpu::Buffer, wgpu::Buffer)>,
+    planes: Option<Nv12Planes>,
+    /// The plane buffers are mapped right now (they are mapped at record and unmapped by collect).
+    planes_mapped: bool,
     /// Mappings finished since the last submit, against how many were asked.
     done: Arc<AtomicUsize>,
     expect: usize,
@@ -2639,6 +2716,18 @@ struct Slot {
     /// The timestamp buffer was mapped for this submission (timings may have been turned off since).
     has_ts: bool,
     sub: Option<wgpu::SubmissionIndex>,
+}
+
+/// The NV12 planes read back from one slot, with the size and strides they were converted at.
+/// Kept per slot (and not on the pass) so a size change between recording and collecting a frame
+/// can't mix the two.
+struct Nv12Planes {
+    y: wgpu::Buffer,
+    uv: wgpu::Buffer,
+    /// Converted size in pixels (both sides even).
+    size: (u32, u32),
+    y_row: u32,
+    uv_row: u32,
 }
 
 /// How long a read-back may wait for the GPU before the frame is given up. A healthy GPU finishes a
@@ -3195,18 +3284,47 @@ fn map_buffer(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer {
 /// and a half-size chroma pass, whose bilinear sample at each 2x2 block's
 /// centre averages the block. Reads back 1.5 bytes per pixel and spares the
 /// CPU the conversion.
+///
+/// When the output size differs from the canvas ([`GpuCompositor::set_nv12_size`]) the pass scales
+/// the composed canvas as part of the conversion: a horizontal separable-triangle pass into an
+/// intermediate RGB picture, then the same vertical filter that produces luma, and the 2x2 average
+/// of the vertically filtered picture for chroma. The filter is the CPU converter's (triangle
+/// widened by the scale when shrinking, Q14 weights), so a GPU 1440p -> 1080p/720p output is the
+/// CPU's scale-and-convert without the full-size BGRA read-back.
 struct Nv12Pass {
     y_tex: wgpu::Texture,
     uv_tex: wgpu::Texture,
     y_view: wgpu::TextureView,
     uv_view: wgpu::TextureView,
-    y_pipe: wgpu::RenderPipeline,
-    uv_pipe: wgpu::RenderPipeline,
-    bind: wgpu::BindGroup,
+    /// The canvas -> NV12 conversion when the output is the canvas size.
+    direct: Option<DirectNv12>,
+    /// The canvas -> scaled NV12 conversion when the output size differs.
+    scaled: Option<ScaledNv12>,
     y_row: u32,
     uv_row: u32,
     /// JPEG's YCbCr instead of video's.
     jfif: bool,
+    /// The converted size (both sides even).
+    out: (u32, u32),
+}
+
+/// The direct (1:1) NV12 conversion.
+struct DirectNv12 {
+    y_pipe: wgpu::RenderPipeline,
+    uv_pipe: wgpu::RenderPipeline,
+    bind: wgpu::BindGroup,
+}
+
+/// A separable triangle-filter scale (the CPU converter's filter) feeding the NV12 conversion.
+struct ScaledNv12 {
+    /// The canvas after the horizontal pass: `out.0` x `src.1` RGB.
+    h_view: wgpu::TextureView,
+    h_pipe: wgpu::RenderPipeline,
+    y_pipe: wgpu::RenderPipeline,
+    uv_pipe: wgpu::RenderPipeline,
+    h_bind: wgpu::BindGroup,
+    y_bind: wgpu::BindGroup,
+    uv_bind: wgpu::BindGroup,
 }
 
 const NV12_SHADER: &str = r#"
@@ -3240,38 +3358,305 @@ fn fs_uv(v: V) -> @location(0) vec4<f32> {
 
 /// The NV12 shader for video (BT.709, limited range) or for JPEG (BT.601, full range: JFIF).
 fn nv12_shader(jfif: bool) -> String {
+    nv12_consts(jfif) + NV12_SHADER
+}
+
+/// The scaled NV12 shader for video (BT.709, limited range) or for JPEG (BT.601, full range).
+fn nv12_scaled_shader(jfif: bool) -> String {
+    nv12_consts(jfif) + NV12_SCALED_SHADER
+}
+
+/// BT.709 (or BT.601 for JFIF) constants shared by the direct and scaled NV12 shaders.
+fn nv12_consts(jfif: bool) -> String {
     let (kr, kg, kb, yoff, yscale, cscale, cbdiv, crdiv) = if jfif {
         (0.299, 0.587, 0.114, 0.0, 255.0, 255.0, 1.772, 1.402)
     } else {
         (0.2126, 0.7152, 0.0722, 16.0, 219.0, 224.0, 1.8556, 1.5748)
     };
-    let consts = format!(
+    format!(
         "const KR: f32 = {kr:?};\nconst KG: f32 = {kg:?};\nconst KB: f32 = {kb:?};\nconst YOFF: f32 = {yoff:?};\nconst YSCALE: f32 = {yscale:?};\nconst CSCALE: f32 = {cscale:?};\nconst CBDIV: f32 = {cbdiv:?};\nconst CRDIV: f32 = {crdiv:?};\n"
+    )
+}
+
+/// The scaled NV12 shader: each output pixel averages the source texels its footprint covers with
+/// the triangle taps of one axis (`starts`/`offsets`/`weights`), so the horizontal pass feeds the
+/// vertical one and both are exactly the CPU converter's separable triangle filter.
+const NV12_SCALED_SHADER: &str = r#"
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var<storage, read> starts: array<u32>;
+@group(0) @binding(2) var<storage, read> offsets: array<u32>;
+@group(0) @binding(3) var<storage, read> weights: array<f32>;
+
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let x = f32(i & 1u);
+    let y = f32((i >> 1u) & 1u);
+    return vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+}
+
+fn luma(c: vec3<f32>) -> f32 { return KR * c.r + KG * c.g + KB * c.b; }
+
+/// Triangle-filtered output position `along` along x, at row `y` (the horizontal pass' taps).
+fn filtered_x(y: i32, along: u32) -> vec4<f32> {
+    let lo = i32(starts[along]);
+    let a = offsets[along];
+    let b = offsets[along + 1u];
+    var s = vec4<f32>(0.0);
+    for (var k = a; k < b; k = k + 1u) {
+        s += textureLoad(src, vec2<i32>(lo + i32(k - a), y), 0) * weights[k];
+    }
+    return s;
+}
+
+/// Triangle-filtered output position `along` along y, at column `x` (the vertical pass' taps).
+fn filtered_y(x: i32, along: u32) -> vec4<f32> {
+    let lo = i32(starts[along]);
+    let a = offsets[along];
+    let b = offsets[along + 1u];
+    var s = vec4<f32>(0.0);
+    for (var k = a; k < b; k = k + 1u) {
+        s += textureLoad(src, vec2<i32>(x, lo + i32(k - a)), 0) * weights[k];
+    }
+    return s;
+}
+
+/// The horizontal pass: src is the canvas (canvas width taps), out is out.0 x canvas height.
+@fragment
+fn fs_h(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    return filtered_x(i32(pos.y), u32(pos.x));
+}
+
+@fragment
+fn fs_y(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let c = filtered_y(i32(pos.x), u32(pos.y)).rgb;
+    return vec4<f32>((YOFF + YSCALE * luma(c)) / 255.0, 0.0, 0.0, 1.0);
+}
+
+@fragment
+fn fs_uv(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let x0 = i32(pos.x) * 2;
+    let y0 = u32(pos.y) * 2u;
+    let c = (filtered_y(x0, y0) + filtered_y(x0 + 1, y0) + filtered_y(x0, y0 + 1u)
+        + filtered_y(x0 + 1, y0 + 1u)).rgb * 0.25;
+    let y = luma(c);
+    let cb = (c.b - y) / CBDIV;
+    let cr = (c.r - y) / CRDIV;
+    return vec4<f32>((128.0 + CSCALE * cb) / 255.0, (128.0 + CSCALE * cr) / 255.0, 0.0, 1.0);
+}
+"#;
+
+/// Triangle-filter taps for one axis, quantised exactly like the CPU converter's `Axis` (Q14,
+/// each output position's weights summing to 16384), so a GPU downscale is the CPU's filter.
+struct AxisTaps {
+    /// First source index per output position.
+    starts: Vec<u32>,
+    /// Weight range per output position: `offsets[i]..offsets[i + 1]`.
+    offsets: Vec<u32>,
+    /// Q14 weights, as fractions of 16384.
+    weights: Vec<f32>,
+}
+
+impl AxisTaps {
+    fn new(src: usize, dst: usize) -> Self {
+        let scale = src as f32 / dst as f32;
+        let support = scale.max(1.0);
+        let mut starts = Vec::with_capacity(dst);
+        let mut offsets = Vec::with_capacity(dst + 1);
+        let mut weights = Vec::new();
+        offsets.push(0);
+        for o in 0..dst {
+            let center = (o as f32 + 0.5) * scale - 0.5;
+            let lo = ((center - support).floor() as isize + 1).max(0) as usize;
+            let hi = ((center + support).ceil() as isize - 1)
+                .min(src as isize - 1)
+                .max(lo as isize) as usize;
+            let mut w: Vec<f32> = (lo..=hi)
+                .map(|i| (1.0 - (i as f32 - center).abs() / support).max(0.0))
+                .collect();
+            let sum: f32 = w.iter().sum();
+            if sum <= 0.0 {
+                w.iter_mut().for_each(|x| *x = 0.0);
+                w[0] = 1.0;
+            } else {
+                w.iter_mut().for_each(|x| *x /= sum);
+            }
+            // Quantise so each row sums to exactly 1 << 14, the error going to the largest tap.
+            let mut q: Vec<i32> = w.iter().map(|x| (x * 16384.0).round() as i32).collect();
+            let err = 16384 - q.iter().sum::<i32>();
+            let big = q
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, v)| **v)
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            q[big] += err;
+            starts.push(lo as u32);
+            weights.extend(q.iter().map(|v| *v as f32 / 16384.0));
+            offsets.push(weights.len() as u32);
+        }
+        Self {
+            starts,
+            offsets,
+            weights,
+        }
+    }
+}
+
+/// A storage buffer holding the NV12 scale's tap tables.
+fn storage_buffer<T: bytemuck::Pod>(
+    device: &wgpu::Device,
+    label: &str,
+    data: &[T],
+) -> wgpu::Buffer {
+    let bytes: &[u8] = bytemuck::cast_slice(data);
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: bytes.len().max(4) as u64,
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: true,
+    });
+    if !bytes.is_empty() {
+        buffer
+            .slice(..)
+            .get_mapped_range_mut()
+            .expect("fresh buffer maps")
+            .copy_from_slice(bytes);
+    }
+    buffer.unmap();
+    buffer
+}
+
+/// An NV12 plane texture (renderable, readable back).
+fn nv12_texture(
+    device: &wgpu::Device,
+    label: &str,
+    w: u32,
+    h: u32,
+    format: wgpu::TextureFormat,
+) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    })
+}
+
+/// A full-quad conversion pipeline (the vertex shader covers the target).
+fn nv12_pipe(
+    device: &wgpu::Device,
+    pl: &wgpu::PipelineLayout,
+    module: &wgpu::ShaderModule,
+    entry: &str,
+    format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("nv12"),
+        layout: Some(pl),
+        vertex: wgpu::VertexState {
+            module,
+            entry_point: Some("vs"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some(entry),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleStrip,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: Default::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+/// Draws one full-quad conversion pass into `view`.
+fn nv12_draw(
+    enc: &mut wgpu::CommandEncoder,
+    view: &wgpu::TextureView,
+    pipe: &wgpu::RenderPipeline,
+    bind: &wgpu::BindGroup,
+) {
+    let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("nv12"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                // The quad covers the whole target, so there is nothing to clear first.
+                load: OVERWRITE,
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        ..Default::default()
+    });
+    pass.set_pipeline(pipe);
+    pass.set_bind_group(0, bind, &[]);
+    pass.draw(0..4, 0..1);
+}
+
+/// Copies a plane texture back into its read-back buffer.
+fn nv12_copy(
+    enc: &mut wgpu::CommandEncoder,
+    tex: &wgpu::Texture,
+    buf: &wgpu::Buffer,
+    row: u32,
+    w: u32,
+    h: u32,
+) {
+    enc.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: buf,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row),
+                rows_per_image: Some(h),
+            },
+        },
+        wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
     );
-    consts + NV12_SHADER
 }
 
 impl Nv12Pass {
     fn new(device: &wgpu::Device, target: &wgpu::Texture, w: u32, h: u32, jfif: bool) -> Self {
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let tex = |label: &str, w: u32, h: u32, format| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d {
-                    width: w,
-                    height: h,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            })
-        };
-        let y_tex = tex("nv12 y", w, h, wgpu::TextureFormat::R8Unorm);
-        let uv_tex = tex("nv12 uv", w / 2, h / 2, wgpu::TextureFormat::Rg8Unorm);
+        let y_tex = nv12_texture(device, "nv12 y", w, h, wgpu::TextureFormat::R8Unorm);
+        let uv_tex = nv12_texture(
+            device,
+            "nv12 uv",
+            w / 2,
+            h / 2,
+            wgpu::TextureFormat::Rg8Unorm,
+        );
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("nv12"),
             source: wgpu::ShaderSource::Wgsl(nv12_shader(jfif).into()),
@@ -3302,36 +3687,8 @@ impl Nv12Pass {
             bind_group_layouts: &[Some(&layout)],
             ..Default::default()
         });
-        let pipe = |entry: &str, format| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("nv12"),
-                layout: Some(&pl),
-                vertex: wgpu::VertexState {
-                    module: &module,
-                    entry_point: Some("vs"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &module,
-                    entry_point: Some(entry),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleStrip,
-                    ..Default::default()
-                },
-                depth_stencil: None,
-                multisample: Default::default(),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
+        let y_pipe = nv12_pipe(device, &pl, &module, "fs_y", wgpu::TextureFormat::R8Unorm);
+        let uv_pipe = nv12_pipe(device, &pl, &module, "fs_uv", wgpu::TextureFormat::Rg8Unorm);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
@@ -3358,74 +3715,217 @@ impl Nv12Pass {
         Self {
             y_view: y_tex.create_view(&Default::default()),
             uv_view: uv_tex.create_view(&Default::default()),
-            y_pipe: pipe("fs_y", wgpu::TextureFormat::R8Unorm),
-            uv_pipe: pipe("fs_uv", wgpu::TextureFormat::Rg8Unorm),
-            y_tex,
-            uv_tex,
-            bind,
+            direct: Some(DirectNv12 {
+                y_pipe,
+                uv_pipe,
+                bind,
+            }),
+            scaled: None,
             y_row: w.div_ceil(align) * align,
             uv_row: w.div_ceil(align) * align,
             jfif,
+            out: (w, h),
+            y_tex,
+            uv_tex,
         }
     }
 
+    fn new_scaled(
+        device: &wgpu::Device,
+        target: &wgpu::Texture,
+        src: (u32, u32),
+        out: (u32, u32),
+        jfif: bool,
+    ) -> Self {
+        let (sw, sh) = src;
+        let (ow, oh) = out;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let y_tex = nv12_texture(device, "nv12 y", ow, oh, wgpu::TextureFormat::R8Unorm);
+        let uv_tex = nv12_texture(
+            device,
+            "nv12 uv",
+            ow / 2,
+            oh / 2,
+            wgpu::TextureFormat::Rg8Unorm,
+        );
+        // The horizontal pass' output: one 8-bit RGB row per canvas row. 8 bits is also what the
+        // CPU converter keeps between its two passes, so the two filters stay close.
+        let h_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("nv12 scale"),
+            size: wgpu::Extent3d {
+                width: ow,
+                height: sh,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let h_view = h_tex.create_view(&Default::default());
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("nv12 scaled"),
+            source: wgpu::ShaderSource::Wgsl(nv12_scaled_shader(jfif).into()),
+        });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("nv12 scaled"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        // Fetched with textureLoad: no sampler and no filtering anywhere.
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("nv12 scaled"),
+            bind_group_layouts: &[Some(&layout)],
+            ..Default::default()
+        });
+        let h_pipe = nv12_pipe(
+            device,
+            &pl,
+            &module,
+            "fs_h",
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+        let y_pipe = nv12_pipe(device, &pl, &module, "fs_y", wgpu::TextureFormat::R8Unorm);
+        let uv_pipe = nv12_pipe(device, &pl, &module, "fs_uv", wgpu::TextureFormat::Rg8Unorm);
+        let xt = AxisTaps::new(sw as usize, ow as usize);
+        let yt = AxisTaps::new(sh as usize, oh as usize);
+        let bind = |view: &wgpu::TextureView, taps: &AxisTaps| {
+            // The bind group keeps the three tables alive; no need to hold them here.
+            let starts = storage_buffer(device, "nv12 taps starts", &taps.starts);
+            let offsets = storage_buffer(device, "nv12 taps offsets", &taps.offsets);
+            let weights = storage_buffer(device, "nv12 taps weights", &taps.weights);
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("nv12 scaled"),
+                layout: &layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Buffer(starts.as_entire_buffer_binding()),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Buffer(offsets.as_entire_buffer_binding()),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::Buffer(weights.as_entire_buffer_binding()),
+                    },
+                ],
+            })
+        };
+        let target_view = target.create_view(&Default::default());
+        let h_bind = bind(&target_view, &xt);
+        let y_bind = bind(&h_view, &yt);
+        let uv_bind = bind(&h_view, &yt);
+        Self {
+            y_view: y_tex.create_view(&Default::default()),
+            uv_view: uv_tex.create_view(&Default::default()),
+            direct: None,
+            scaled: Some(ScaledNv12 {
+                h_view,
+                h_pipe,
+                y_pipe,
+                uv_pipe,
+                h_bind,
+                y_bind,
+                uv_bind,
+            }),
+            y_row: ow.div_ceil(align) * align,
+            uv_row: ow.div_ceil(align) * align,
+            jfif,
+            out,
+            y_tex,
+            uv_tex,
+        }
+    }
+
+    fn encode(&self, enc: &mut wgpu::CommandEncoder, y_buf: &wgpu::Buffer, uv_buf: &wgpu::Buffer) {
+        if let Some(s) = &self.scaled {
+            s.encode(
+                enc,
+                (&self.y_tex, &self.y_view),
+                (&self.uv_tex, &self.uv_view),
+                (y_buf, self.y_row),
+                (uv_buf, self.uv_row),
+            );
+        } else if let Some(d) = &self.direct {
+            for (pipe, view) in [(&d.y_pipe, &self.y_view), (&d.uv_pipe, &self.uv_view)] {
+                nv12_draw(enc, view, pipe, &d.bind);
+            }
+            nv12_copy(enc, &self.y_tex, y_buf, self.y_row, self.out.0, self.out.1);
+            nv12_copy(
+                enc,
+                &self.uv_tex,
+                uv_buf,
+                self.uv_row,
+                self.out.0 / 2,
+                self.out.1 / 2,
+            );
+        }
+    }
+}
+
+impl ScaledNv12 {
+    /// Horizontal pass into `h_tex`, then the vertical one into luma and chroma, then both copies.
     fn encode(
         &self,
         enc: &mut wgpu::CommandEncoder,
-        y_buf: &wgpu::Buffer,
-        uv_buf: &wgpu::Buffer,
-        w: u32,
-        h: u32,
+        (y_tex, y_view): (&wgpu::Texture, &wgpu::TextureView),
+        (uv_tex, uv_view): (&wgpu::Texture, &wgpu::TextureView),
+        (y_buf, y_row): (&wgpu::Buffer, u32),
+        (uv_buf, uv_row): (&wgpu::Buffer, u32),
     ) {
-        for (pipe, view) in [(&self.y_pipe, &self.y_view), (&self.uv_pipe, &self.uv_view)] {
-            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("nv12"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        // The quad covers the whole target, so there is nothing to clear first.
-                        load: OVERWRITE,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-            pass.set_pipeline(pipe);
-            pass.set_bind_group(0, &self.bind, &[]);
-            pass.draw(0..4, 0..1);
-        }
-        let copy = |enc: &mut wgpu::CommandEncoder,
-                    tex: &wgpu::Texture,
-                    buf: &wgpu::Buffer,
-                    row: u32,
-                    w: u32,
-                    h: u32| {
-            enc.copy_texture_to_buffer(
-                wgpu::TexelCopyTextureInfo {
-                    texture: tex,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                wgpu::TexelCopyBufferInfo {
-                    buffer: buf,
-                    layout: wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(row),
-                        rows_per_image: Some(h),
-                    },
-                },
-                wgpu::Extent3d {
-                    width: w,
-                    height: h,
-                    depth_or_array_layers: 1,
-                },
-            );
-        };
-        copy(enc, &self.y_tex, y_buf, self.y_row, w, h);
-        copy(enc, &self.uv_tex, uv_buf, self.uv_row, w / 2, h / 2);
+        nv12_draw(enc, &self.h_view, &self.h_pipe, &self.h_bind);
+        nv12_draw(enc, y_view, &self.y_pipe, &self.y_bind);
+        nv12_draw(enc, uv_view, &self.uv_pipe, &self.uv_bind);
+        nv12_copy(enc, y_tex, y_buf, y_row, y_tex.width(), y_tex.height());
+        nv12_copy(enc, uv_tex, uv_buf, uv_row, uv_tex.width(), uv_tex.height());
     }
 }
 
@@ -3433,6 +3933,7 @@ impl Nv12Pass {
 mod tests {
     use super::*;
     use ferrous_core::Transform;
+    use ferrous_output::convert::{Converter, YuvLayout};
 
     fn gpu(w: u32, h: u32) -> Option<GpuCompositor> {
         match GpuCompositor::new(w, h) {
@@ -3486,6 +3987,125 @@ mod tests {
             (samples[n / 2 - 1] + samples[n / 2]) / 2.0
         } else {
             samples[n / 2]
+        }
+    }
+
+    /// A busy, deterministic picture with thin "text" strokes, a 2px checkerboard and smooth ramps:
+    /// a downscale that skips source pixels (plain bilinear) visibly loses the strokes from it.
+    fn detailed(w: u32, h: u32) -> VideoFrame {
+        let mut data = vec![0u8; (w as usize * h as usize * 4) as usize];
+        for (y, row) in data.chunks_exact_mut(w as usize * 4).enumerate() {
+            for (x, px) in row.chunks_exact_mut(4).enumerate() {
+                let (x, y) = (x as u32, y as u32);
+                let stroke = x % 17 < 2 || y % 23 < 2;
+                let checker = ((x / 2) ^ (y / 2)) & 1;
+                let r = (x * 255 / w.max(1)) as u8;
+                let g = (y * 255 / h.max(1)) as u8;
+                let b = ((x + y) * 255 / (w + h).max(1)) as u8;
+                let (r, g, b) = if stroke {
+                    (240, 240, 240)
+                } else if checker != 0 {
+                    (r, g, b)
+                } else {
+                    (r / 2, 255 - g, b / 2)
+                };
+                px.copy_from_slice(&[b, g, r, 255]);
+            }
+        }
+        VideoFrame::new(w, h, data)
+    }
+
+    /// Peak signal-to-noise ratio of two 8-bit planes (inf when identical).
+    fn psnr(a: &[u8], b: &[u8]) -> f64 {
+        let mse = a
+            .iter()
+            .zip(b)
+            .map(|(&x, &y)| {
+                let d = x as f64 - y as f64;
+                d * d
+            })
+            .sum::<f64>()
+            / a.len().max(1) as f64;
+        if mse <= f64::EPSILON {
+            f64::INFINITY
+        } else {
+            10.0 * (255.0 * 255.0 / mse).log10()
+        }
+    }
+
+    /// Mean/max absolute difference of two 8-bit planes.
+    fn deltas(a: &[u8], b: &[u8]) -> (f64, i32) {
+        let mut sum = 0u64;
+        let mut worst = 0i32;
+        for (&x, &y) in a.iter().zip(b) {
+            let d = (x as i32 - y as i32).abs();
+            sum += d as u64;
+            worst = worst.max(d);
+        }
+        (sum as f64 / a.len().max(1) as f64, worst)
+    }
+
+    /// Windowed SSIM (8x8 windows, 4px stride) of two 8-bit planes. A plane smaller than one window
+    /// is compared as a whole.
+    fn ssim(a: &[u8], b: &[u8], w: usize, h: usize) -> f64 {
+        let (win, stride) = (8, 4);
+        let c1 = (0.01 * 255.0f64).powi(2);
+        let c2 = (0.03 * 255.0f64).powi(2);
+        let window = |x0: usize, y0: usize, ww: usize, hh: usize| {
+            let (mut sa, mut sb, mut saa, mut sbb, mut sab) = (0.0, 0.0, 0.0, 0.0, 0.0);
+            for y in y0..y0 + hh {
+                for x in x0..x0 + ww {
+                    let (p, q) = (a[y * w + x] as f64, b[y * w + x] as f64);
+                    sa += p;
+                    sb += q;
+                    saa += p * p;
+                    sbb += q * q;
+                    sab += p * q;
+                }
+            }
+            let n = (ww * hh) as f64;
+            let (ma, mb) = (sa / n, sb / n);
+            let (va, vb) = (saa / n - ma * ma, sbb / n - mb * mb);
+            let cov = sab / n - ma * mb;
+            ((2.0 * ma * mb + c1) * (2.0 * cov + c2)) / ((ma * ma + mb * mb + c1) * (va + vb + c2))
+        };
+        if w < win || h < win {
+            return window(0, 0, w, h);
+        }
+        let (mut total, mut n): (f64, f64) = (0.0, 0.0);
+        let mut y = 0;
+        while y + win <= h {
+            let mut x = 0;
+            while x + win <= w {
+                total += window(x, y, win, win);
+                n += 1.0;
+                x += stride;
+            }
+            y += stride;
+        }
+        total / n.max(1.0)
+    }
+
+    /// The scaled NV12 against the CPU converter on the same composed picture: the parts at or
+    /// above the conversion's own 8-bit noise floor must not show a different (softer) filter.
+    fn assert_scaled_matches_cpu(got: &[u8], cpu: &[u8], w: u32, h: u32, psnr_floor: f64) {
+        let (w, h) = (w as usize, h as usize);
+        let y_len = w * h;
+        let (g_y, g_uv) = got.split_at(y_len);
+        let (c_y, c_uv) = cpu.split_at(y_len);
+        let cases: [(&[u8], &[u8], &str, usize, usize); 2] =
+            [(g_y, c_y, "Y", w, h), (g_uv, c_uv, "UV", w, h / 2)];
+        for (g, c, name, pw, ph) in cases {
+            let (mean, max) = deltas(g, c);
+            let p = psnr(g, c);
+            let s = ssim(g, c, pw, ph);
+            println!(
+                "scaled-nv12\t{name}\t{w}x{h}\tpsnr={p:.2} dB\tssim={s:.4}\tmean={mean:.3}\tmax={max}"
+            );
+            assert!(
+                p >= psnr_floor && s >= 0.99,
+                "{name} {w}x{h}: PSNR {p:.2} dB / SSIM {s:.4} below the target"
+            );
         }
     }
 
@@ -3723,6 +4343,137 @@ mod tests {
         assert!(spare_alive(0, SPARE_LIFETIME - 1));
         assert!(!spare_alive(0, SPARE_LIFETIME), "a stale spare is kept");
         assert!(spare_alive(10, 5), "a reused spare stays alive");
+    }
+
+    /// Asking for the canvas size must keep the direct conversion: the same bytes as not asking.
+    #[test]
+    fn nv12_same_size_output_is_byte_identical() {
+        let (w, h) = (640, 360);
+        let Some(mut plain) = gpu(w, h) else { return };
+        let Some(mut sized) = gpu(w, h) else { return };
+        let frame = detailed(w, h);
+        let layers = [layer(&frame)];
+
+        let without = plain.compose_into(&layers, Vec::new(), true);
+        sized.set_nv12_size(w, h);
+        assert_eq!(sized.nv12_output_size(), (w, h), "canvas size was rounded");
+        let with = sized.compose_into(&layers, Vec::new(), true);
+
+        assert_eq!(without.data, with.data, "the BGRA path changed");
+        let a = without.nv12.as_deref().expect("nv12 requested");
+        let b = with.nv12.as_deref().expect("nv12 requested");
+        assert_eq!(a, b, "the same-size NV12 conversion changed");
+        let pass = sized.nv12.as_ref().expect("nv12 pass");
+        assert!(
+            pass.direct.is_some() && pass.scaled.is_none(),
+            "the canvas size went through the scaler instead of the direct conversion"
+        );
+
+        // Clearing the request goes back to the canvas path.
+        sized.clear_nv12_size();
+        assert_eq!(sized.nv12_output_size(), (w, h));
+        let cleared = sized.compose_into(&layers, Vec::new(), true);
+        assert_eq!(cleared.nv12.as_deref(), Some(a));
+    }
+
+    /// 1440p -> 1080p/720p: the scaled GPU NV12 against the CPU `Converter` on the same composed
+    /// picture (the target is that CPU conversion, without its full-frame read-back and CPU time).
+    #[test]
+    fn scaled_nv12_matches_the_cpu_converter() {
+        let (cw, ch) = (2560, 1440);
+        let Some(mut g) = gpu(cw, ch) else { return };
+        let frame = detailed(cw, ch);
+        let layers = [layer(&frame)];
+        for (ow, oh) in [(1920u32, 1080u32), (1280, 720)] {
+            g.set_nv12_size(ow, oh);
+            assert_eq!(g.nv12_output_size(), (ow, oh));
+            let out = g.compose_into(&layers, Vec::new(), true);
+            let gpu_nv12 = out.nv12.as_deref().expect("nv12 requested");
+            let conv = Converter::new((cw, ch), (ow, oh), YuvLayout::Nv12);
+            let mut cpu = Vec::new();
+            conv.convert(&out.data, &mut cpu);
+            assert_eq!(gpu_nv12.len(), cpu.len(), "wrong NV12 length");
+            assert_eq!(gpu_nv12.len(), (ow * oh * 3 / 2) as usize);
+            assert_scaled_matches_cpu(gpu_nv12, &cpu, ow, oh, 45.0);
+        }
+        g.clear_nv12_size();
+    }
+
+    /// Odd, and very small, output sizes: the sides are rounded down to even (4:2:0) and still match
+    /// the CPU converter's own rounding, and a tiny target still uses every source pixel.
+    #[test]
+    fn scaled_nv12_handles_odd_and_small_outputs() {
+        let (cw, ch) = (2560, 1440);
+        let Some(mut g) = gpu(cw, ch) else { return };
+        let frame = detailed(cw, ch);
+        let layers = [layer(&frame)];
+        for (requested, expected, floor) in [
+            ((1919u32, 1079u32), (1918u32, 1078u32), 45.0),
+            ((33, 19), (32, 18), 45.0),
+            ((2, 2), (2, 2), 40.0),
+        ] {
+            g.set_nv12_size(requested.0, requested.1);
+            assert_eq!(g.nv12_output_size(), expected, "wrong even rounding");
+            let out = g.compose_into(&layers, Vec::new(), true);
+            let gpu_nv12 = out.nv12.as_deref().expect("nv12 requested");
+            assert_eq!(gpu_nv12.len(), (expected.0 * expected.1 * 3 / 2) as usize);
+            let conv = Converter::new((cw, ch), requested, YuvLayout::Nv12);
+            assert_eq!(conv.output_size(), expected, "the CPU rounds differently");
+            let mut cpu = Vec::new();
+            conv.convert(&out.data, &mut cpu);
+            assert_scaled_matches_cpu(gpu_nv12, &cpu, expected.0, expected.1, floor);
+        }
+        g.clear_nv12_size();
+    }
+
+    /// GPU scaled-NV12 output against the full BGRA read-back plus CPU convert, at 1440p -> 1080p
+    /// and 720p (median of 50, after 10 warm-up frames).
+    #[test]
+    #[ignore]
+    fn bench_scaled_nv12_against_bgra_readback_1440p() {
+        let (cw, ch) = (2560, 1440);
+        let Some(mut g) = gpu(cw, ch) else { return };
+        let frame = detailed(cw, ch);
+        let layers = [layer(&frame)];
+        for (ow, oh) in [(1920u32, 1080u32), (1280, 720)] {
+            g.clear_nv12_size();
+            g.set_nv12_size(ow, oh);
+            g.set_want_bgra(false);
+            for _ in 0..10 {
+                let f = g.compose_into(&layers, Vec::new(), true);
+                assert!(f.nv12.is_some());
+            }
+            let mut gpu_ms = Vec::with_capacity(50);
+            for _ in 0..50 {
+                let t = std::time::Instant::now();
+                let f = g.compose_into(&layers, Vec::new(), true);
+                gpu_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+                assert!(f.nv12.is_some());
+            }
+            let gpu_ms = median_ms(&mut gpu_ms);
+
+            g.clear_nv12_size();
+            g.set_want_bgra(true);
+            let conv = Converter::new((cw, ch), (ow, oh), YuvLayout::Nv12);
+            let mut cpu = Vec::new();
+            for _ in 0..10 {
+                let f = g.compose_into(&layers, Vec::new(), false);
+                conv.convert(&f.data, &mut cpu);
+            }
+            let mut cpu_ms = Vec::with_capacity(50);
+            for _ in 0..50 {
+                let t = std::time::Instant::now();
+                let f = g.compose_into(&layers, Vec::new(), false);
+                conv.convert(&f.data, &mut cpu);
+                cpu_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            let cpu_ms = median_ms(&mut cpu_ms);
+            println!(
+                "perf\t1440p -> {ow}x{oh}\tGPU scaled NV12 {gpu_ms:.3} ms\tBGRA readback + CPU convert {cpu_ms:.3} ms\t{:.2}x",
+                cpu_ms / gpu_ms
+            );
+        }
+        g.set_want_bgra(true);
     }
 
     #[test]
