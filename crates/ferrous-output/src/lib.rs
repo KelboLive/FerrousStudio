@@ -173,18 +173,15 @@ pub fn set_gpu_nv12(on: bool) {
     GPU_NV12.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// [`resolved_conversion`] for a particular encoder: Ferrous also wins on
-/// "Auto" when the GPU hands over finished NV12 (no CPU work left to save
-/// by letting FFmpeg do it).
-pub fn effective_conversion(
-    v: &VideoSettings,
-    es: &ferrous_core::EncoderSettings,
-) -> ConversionMode {
+/// [`resolved_conversion`] for these settings: Ferrous also wins on "Auto"
+/// when the GPU hands over finished NV12 (no CPU work left to save by letting
+/// FFmpeg do it), whichever encoder reads the pipe.
+pub fn effective_conversion(v: &VideoSettings) -> ConversionMode {
     match resolved_conversion(v) {
         ConversionMode::Ffmpeg
             if v.conversion == ConversionMode::Auto
                 && GPU_NV12.load(std::sync::atomic::Ordering::Relaxed)
-                && gpu_nv12_applies(v, es) =>
+                && gpu_nv12_applies(v) =>
         {
             ConversionMode::Ferrous
         }
@@ -210,18 +207,33 @@ pub fn resolved_conversion(v: &VideoSettings) -> ConversionMode {
     }
 }
 
-/// Whether the GPU compositor can hand this encoder its input directly:
-/// NV12 at the encoder's input size, converted in Ferrous. The size may differ from the canvas: the
-/// compositor scales to it in the same GPU pass (see `GpuCompositor::set_nv12_size`), and the output
-/// takes the picture only when the frame carries NV12 of exactly `encoder_input_size` (see
-/// [`convert::Converter::ready_made`]). If another consumer wants a different size the engine falls
-/// back to a BGRA read-back and the CPU conversion for this one.
-pub fn gpu_nv12_applies(v: &VideoSettings, es: &ferrous_core::EncoderSettings) -> bool {
+/// Whether the GPU compositor can hand this encoder its input directly: NV12 at the encoder's input
+/// size, converted in Ferrous. The size may differ from the canvas: the compositor scales to it in
+/// the same GPU pass (see `GpuCompositor::set_nv12_size`), and the output takes the picture only when
+/// the frame carries NV12 of exactly `encoder_input_size` (see [`convert::Converter::ready_made`]).
+///
+/// Every encoder takes NV12, not just the hardware ones: hardware encoders read it as it is, and a
+/// software encoder (libx264/x265, SVT-AV1, ...) gets `format=yuv420p` in front of FFmpeg, which only
+/// splits the interleaved chroma planes — no colour work. So the pipe carries 1.5 bytes a pixel
+/// instead of BGRA's 4 even when the encoder is on the CPU. If another consumer wants a different
+/// geometry the engine falls back to a BGRA read-back and the CPU conversion for that one.
+pub fn gpu_nv12_applies(v: &VideoSettings) -> bool {
     v.renderer != ferrous_core::RendererMode::Cpu
         && v.conversion != ConversionMode::Ffmpeg
-        && encoder_layout(es) == convert::YuvLayout::Nv12
         && v.base_width.is_multiple_of(2)
         && v.base_height.is_multiple_of(2)
+}
+
+/// The pixel layout the output's pipe carries: the GPU's NV12 when the compositor can make it (see
+/// [`gpu_nv12_applies`]), otherwise the encoder's own layout converted on the CPU. The converter and
+/// the FFmpeg input arguments both use this, so a CPU fallback produces exactly the bytes the pipe
+/// promises.
+fn pipe_layout(v: &VideoSettings, es: &ferrous_core::EncoderSettings) -> convert::YuvLayout {
+    if gpu_nv12_applies(v) {
+        convert::YuvLayout::Nv12
+    } else {
+        encoder_layout(es)
+    }
 }
 
 /// Size of the frames Ferrous converts for the encoder (4:2:0 needs even sizes).
@@ -334,7 +346,7 @@ pub fn build_args_for(
     // Input 0: raw frames, either the BGRA canvas or, converted by Ferrous,
     // YUV at the output size.
     let fps = v.fps.to_string();
-    let converted = effective_conversion(v, &cfg.encoder) == ConversionMode::Ferrous;
+    let converted = effective_conversion(v) == ConversionMode::Ferrous;
     if let Some(fmt) = encoded {
         // The frames arrive wrapped in a small container that carries their exact timestamps
         // (see `es_mux`); a bare stream has none, and newer FFmpeg then starves the audio input.
@@ -344,15 +356,11 @@ pub fn build_args_for(
     } else if converted {
         let (w, h) = encoder_input_size(v);
         let size = format!("{w}x{h}");
+        let layout = pipe_layout(v, &cfg.encoder);
         push(
             &[
                 tqs(live),
-                &[
-                    "-f",
-                    "rawvideo",
-                    "-pix_fmt",
-                    encoder_layout(&cfg.encoder).ffmpeg_pix_fmt(),
-                ],
+                &["-f", "rawvideo", "-pix_fmt", layout.ffmpeg_pix_fmt()],
             ]
             .concat(),
         );
@@ -399,8 +407,18 @@ pub fn build_args_for(
     if encoded.is_some() {
         push(&["-c:v", "copy"]);
     } else if converted {
-        if let Some(f) = upload {
-            push(&["-vf", f]);
+        match (upload, pipe_layout(v, &cfg.encoder)) {
+            (Some(f), _) => push(&["-vf", f]),
+            // NV12 in, planar out: FFmpeg's `format` only deinterleaves the chroma planes, no colour
+            // work. Software encoders take the GPU's conversion this way (x264/x265/SVT-AV1 et al.
+            // would otherwise be fed a 4-byte-a-pixel BGRA canvas).
+            (None, convert::YuvLayout::Nv12)
+                if encoder_layout(&cfg.encoder) != convert::YuvLayout::Nv12 =>
+            {
+                let planar = encoder_layout(&cfg.encoder).ffmpeg_pix_fmt();
+                push(&["-vf", &format!("format={planar}")]);
+            }
+            (None, _) => {}
         }
     } else {
         let downscale = v.output_width < v.base_width || v.output_height < v.base_height;
@@ -879,14 +897,13 @@ impl Output {
         let owed = Arc::new(AtomicU64::new(0));
         let audio_stop = Arc::new(AtomicBool::new(false));
         let frame_bytes = cfg.video.base_width as usize * cfg.video.base_height as usize * 4;
-        let converter = (effective_conversion(&cfg.video, &cfg.encoder) == ConversionMode::Ferrous)
-            .then(|| {
-                convert::Converter::new(
-                    (cfg.video.base_width, cfg.video.base_height),
-                    encoder_input_size(&cfg.video),
-                    encoder_layout(&cfg.encoder),
-                )
-            });
+        let converter = (effective_conversion(&cfg.video) == ConversionMode::Ferrous).then(|| {
+            convert::Converter::new(
+                (cfg.video.base_width, cfg.video.base_height),
+                encoder_input_size(&cfg.video),
+                pipe_layout(&cfg.video, &cfg.encoder),
+            )
+        });
         // A few frames of buffer; more just adds latency and memory.
         // Compressed live streams get a small queue: a multi-second backlog makes the stream
         // permanently late after any muxer/network hiccup. Files and replay segments can buffer more.
@@ -1084,8 +1101,8 @@ impl Output {
             video_tx: Some(video_tx),
             encoded: encoded.is_some(),
             nv12_input: encoded.is_none()
-                && effective_conversion(&cfg.video, &cfg.encoder) == ConversionMode::Ferrous
-                && gpu_nv12_applies(&cfg.video, &cfg.encoder),
+                && effective_conversion(&cfg.video) == ConversionMode::Ferrous
+                && gpu_nv12_applies(&cfg.video),
             nv12_size: encoder_input_size(&cfg.video),
             video_closed,
             owed_frames: owed,
@@ -1150,7 +1167,7 @@ impl Output {
     }
 
     /// Whether frames must carry BGRA pixels: not for a GPU-encoded output, nor for one that takes
-    /// the GPU compositor's NV12 as it is.
+    /// the GPU compositor's NV12 as it is (a hardware encoder, or a software encoder fed NV12).
     pub fn needs_bgra(&self) -> bool {
         !self.encoded && !self.nv12_input
     }
@@ -1561,13 +1578,13 @@ mod tests {
         assert!(j.ends_with("-f matroska out.mkv"));
     }
 
-    /// The GPU's NV12 applies when the encoder takes NV12 and the conversion is Ferrous's, whether the
-    /// output size is the canvas or a scaled one; a JPEG/BGRA encoder or the FFmpeg converter does
-    /// not.
+    /// Every encoder takes the GPU's NV12 when the conversion is Ferrous's, whether the output size
+    /// is the canvas or a scaled one. Software encoders (libx264/x265) get it too, with `format=` for
+    /// their planar input; only the FFmpeg converter, the CPU renderer and odd canvases don't.
     #[test]
     fn gpu_nv12_applies_to_scaled_and_same_size_outputs() {
         use ferrous_core::RendererMode;
-        let mk = |bw: u32, bh: u32, ow: u32, oh: u32, renderer, conversion, encoder: &str| {
+        let mk = |bw: u32, bh: u32, ow: u32, oh: u32, renderer, conversion| {
             let mut v = VideoSettings {
                 base_width: bw,
                 base_height: bh,
@@ -1578,57 +1595,40 @@ mod tests {
                 ..Default::default()
             };
             v.fps = 60;
-            let es = EncoderSettings {
-                encoder: encoder.into(),
-                ..EncoderSettings::recording_default()
-            };
-            gpu_nv12_applies(&v, &es)
+            gpu_nv12_applies(&v)
         };
         let gpu = RendererMode::Auto;
         let ferrous = ConversionMode::Ferrous;
         // Same size: the old behaviour.
-        assert!(mk(1920, 1080, 1920, 1080, gpu, ferrous, "h264_nvenc"));
+        assert!(mk(1920, 1080, 1920, 1080, gpu, ferrous));
         // Scaled: 1440p canvas, 1080p output, made in the GPU conversion pass.
-        assert!(mk(2560, 1440, 1920, 1080, gpu, ferrous, "h264_nvenc"));
-        assert!(mk(2560, 1440, 1280, 720, gpu, ferrous, "hevc_nvenc"));
-        // Not on the CPU renderer, not when FFmpeg converts, not for I420 encoders.
-        assert!(!mk(
-            2560,
-            1440,
-            1920,
-            1080,
-            RendererMode::Cpu,
-            ferrous,
-            "h264_nvenc"
-        ));
-        assert!(!mk(
-            2560,
-            1440,
-            1920,
-            1080,
-            gpu,
-            ConversionMode::Ffmpeg,
-            "h264_nvenc"
-        ));
-        assert!(!mk(2560, 1440, 1920, 1080, gpu, ferrous, "libx264"));
+        assert!(mk(2560, 1440, 1920, 1080, gpu, ferrous));
+        assert!(mk(2560, 1440, 1280, 720, gpu, ferrous));
+        // Not on the CPU renderer and not when FFmpeg converts.
+        assert!(!mk(2560, 1440, 1920, 1080, RendererMode::Cpu, ferrous));
+        assert!(!mk(2560, 1440, 1920, 1080, gpu, ConversionMode::Ffmpeg));
         // An odd canvas can't feed NV12 at the canvas size (the existing rule).
-        assert!(!mk(1919, 1079, 1920, 1080, gpu, ferrous, "h264_nvenc"));
+        assert!(!mk(1919, 1079, 1920, 1080, gpu, ferrous));
     }
 
     #[test]
     fn args_ferrous_conversion_pipes_yuv_at_output_size() {
+        // Software encoders get the same NV12 as hardware ones; FFmpeg only deinterleaves the chroma
+        // planes for its planar input, so the pipe is still 1.5 bytes a pixel.
         let j = build_args(&cfg("libx264", ConversionMode::Ferrous), &[5000]).join(" ");
         assert!(
-            j.contains("-pix_fmt yuv420p -color_range tv -colorspace bt709"),
+            j.contains("-pix_fmt nv12 -color_range tv -colorspace bt709"),
             "{j}"
         );
         assert!(
             j.contains("-video_size 1280x720 -framerate 60 -i pipe:0"),
             "{j}"
         );
+        assert!(j.contains("-vf format=yuv420p"), "{j}");
         assert!(!j.contains("scale="), "{j}");
         let j = build_args(&cfg("h264_nvenc", ConversionMode::Ferrous), &[5000]).join(" ");
         assert!(j.contains("-pix_fmt nv12"), "{j}");
+        assert!(!j.contains("-vf format="), "{j}");
     }
 
     #[test]
@@ -1822,6 +1822,102 @@ mod tests {
         assert!(psnr > 30.0, "PSNR {psnr:.1} dB");
     }
 
+    /// A software encoder reads the same picture on the new NV12 pipe as on the old planar I420 one:
+    /// same converter, same samples, same CQP. The NV12 pipe is what lets the GPU compositor hand
+    /// libx264/libx265 1.5 bytes a pixel instead of a 4-byte BGRA read-back.
+    #[test]
+    fn software_encoder_reads_nv12_without_a_quality_change() {
+        if std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            eprintln!("no ffmpeg; skipping");
+            return;
+        }
+        let dir =
+            std::env::temp_dir().join(format!("ferrous-nv12-software-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (w, h) = (640u32, 360u32);
+        let mut data = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let r = (x * 255 / w) as u8;
+                let g = (y * 255 / h) as u8;
+                let b = if (x / 8 + y / 8) % 2 == 0 { 220 } else { 40 };
+                data.extend_from_slice(&[b, g, r, 255]);
+            }
+        }
+        let frame = VideoFrame::new(w, h, data);
+        let record = |renderer: ferrous_core::RendererMode, name: &str| -> (Vec<u8>, bool, bool) {
+            let mut c = cfg("libx264", ConversionMode::Ferrous);
+            c.video = VideoSettings {
+                base_width: w,
+                base_height: h,
+                output_width: w,
+                output_height: h,
+                fps: 30,
+                renderer,
+                conversion: ConversionMode::Ferrous,
+                ..Default::default()
+            };
+            c.encoder.rate_control = ferrous_core::RateControl::Cqp;
+            c.encoder.quality = 23;
+            let path = dir.join(name);
+            c.target = Target::File {
+                path: path.clone(),
+                format: RecordingFormat::Mkv,
+            };
+            let out = Output::start(c, vec![]).unwrap();
+            let (nv12, bgra) = (out.takes_nv12(), out.needs_bgra());
+            for _ in 0..20 {
+                out.push_frame(&frame);
+                std::thread::sleep(std::time::Duration::from_millis(33));
+            }
+            out.stop().unwrap();
+            let o = std::process::Command::new("ffmpeg")
+                .args(["-v", "error", "-i"])
+                .arg(&path)
+                .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+                .output()
+                .unwrap();
+            assert_eq!(
+                o.stdout.len(),
+                (w * h * 3) as usize,
+                "{}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+            (o.stdout, nv12, bgra)
+        };
+        // Renderer Auto: the GPU-style pipe (NV12 from the converter, no BGRA needed).
+        let (nv12, takes_nv12, needs_bgra) = record(ferrous_core::RendererMode::Auto, "nv12.mkv");
+        assert!(takes_nv12 && !needs_bgra, "the software output takes NV12");
+        // The CPU renderer keeps the old path: planar I420 converted from BGRA.
+        let (i420, takes_nv12, needs_bgra) = record(ferrous_core::RendererMode::Cpu, "i420.mkv");
+        assert!(
+            !takes_nv12 && needs_bgra,
+            "the CPU renderer keeps the BGRA/I420 path"
+        );
+        let mse = nv12
+            .iter()
+            .zip(&i420)
+            .map(|(a, b)| (*a as f64 - *b as f64).powi(2))
+            .sum::<f64>()
+            / nv12.len() as f64;
+        let psnr = if mse == 0.0 {
+            f64::INFINITY
+        } else {
+            10.0 * (255.0f64 * 255.0 / mse).log10()
+        };
+        println!("software NV12 vs I420 at CQP 23: {psnr:.2} dB");
+        assert!(
+            psnr >= 45.0,
+            "the NV12 pipe changed the decoded picture: {psnr:.2} dB"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Throughput of the converter on a 1080p and a 4K canvas.
     #[test]
     fn converter_throughput() {
@@ -1840,8 +1936,11 @@ mod tests {
                 c.convert(&src, &mut out);
             }
             let ms = t.elapsed().as_secs_f64() * 1000.0 / n as f64;
-            println!("{w}x{h} -> {ow}x{oh} NV12: {ms:.2} ms/frame, pipe {:.1} MB/frame (BGRA would be {:.1})",
-                out.len() as f64 / 1e6, (w * h * 4) as f64 / 1e6);
+            println!(
+                "{w}x{h} -> {ow}x{oh} NV12: {ms:.2} ms/frame, pipe {:.1} MB/frame (BGRA would be {:.1})",
+                out.len() as f64 / 1e6,
+                (w * h * 4) as f64 / 1e6
+            );
         }
     }
 

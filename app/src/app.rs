@@ -8630,13 +8630,28 @@ fn fit_rotated(t: &Transform, src_w: u32, src_h: u32, cw: f32, ch: f32) -> Trans
     }
 }
 
-/// With *GPU preview* on, lends the window's GPU device to the compositor (before the engine starts),
-/// so the preview is drawn where the window shows it. Only on DX12 on Windows, where capture sharing
-/// and in-process encoding work; otherwise the compositor keeps its own device.
+/// With *GPU preview* on (the default), lends the window's GPU device to the compositor (before the
+/// engine starts), so the preview is drawn where the window shows it. Only on DX12 on Windows, where
+/// capture sharing and in-process encoding work; otherwise the compositor keeps its own device and
+/// the preview is read back as before. Returns nothing: the compositor logs the path it actually
+/// took, and the engine falls back per frame if the window texture is never published.
 fn share_window_device(cc: &eframe::CreationContext<'_>, settings: &Settings) {
     let wanted =
         settings.video.gpu_preview && settings.video.renderer != ferrous_core::RendererMode::Cpu;
-    let Some(rs) = cc.wgpu_render_state.as_ref().filter(|_| wanted) else {
+    if !wanted {
+        log::info!(
+            "GPU preview: off ({}); the preview is read back to the CPU",
+            if settings.video.gpu_preview {
+                "CPU renderer"
+            } else {
+                "disabled in settings"
+            }
+        );
+        ferrous_render::share_window_device(None);
+        return;
+    }
+    let Some(rs) = cc.wgpu_render_state.as_ref() else {
+        log::info!("GPU preview: no window GPU device available; the preview is read back");
         ferrous_render::share_window_device(None);
         return;
     };
@@ -8648,6 +8663,7 @@ fn share_window_device(cc: &eframe::CreationContext<'_>, settings: &Settings) {
         ferrous_render::share_window_device(None);
         return;
     }
+    log::info!("GPU preview: lending the window's {backend:?} device to the compositor");
     // Resizing the window waits for the GPU to go idle and fails if another thread submitted work
     // meanwhile, which the compositor on this device does every frame. That failure is harmless
     // (the surface is reconfigured on a later frame) but wgpu's default handler panics on every

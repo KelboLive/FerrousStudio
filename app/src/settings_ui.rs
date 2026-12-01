@@ -827,7 +827,7 @@ impl SettingsWindow {
         // open themselves if any of them was changed from its default.
         egui::CollapsingHeader::new(RichText::new("Advanced rendering").small().color(theme::muted()))
             .id_salt("video_advanced")
-            .default_open(!v.gpu_priority || !v.zero_copy_encoding || !v.gpu_link_frames || v.gpu_preview)
+            .default_open(!v.gpu_priority || !v.zero_copy_encoding || !v.gpu_link_frames || !v.gpu_preview)
             .show(ui, |ui| {
                 egui::Grid::new("video_adv").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
                     crate::widgets::row_label(ui, "GPU priority");
@@ -843,8 +843,8 @@ impl SettingsWindow {
                         .on_hover_text("A Link picture decoded by the graphics card is converted to colour and drawn without being copied to system memory and back, which saves memory traffic and a little GPU work. Only for hardware (H.264/HEVC) Links with the GPU renderer, on the same graphics card. Anything that goes wrong uses the normal path by itself. Takes effect when the Link reconnects or on restart.");
                     ui.end_row();
                     crate::widgets::row_label(ui, "GPU preview");
-                    ui.checkbox(&mut v.gpu_preview, "Show the preview straight from the GPU (experimental)")
-                        .on_hover_text("The window and the renderer share one graphics device, so the preview is drawn where the window shows it and never copied to system memory, as in OBS. Turn off if the preview looks wrong or the window misbehaves. Takes effect on restart.");
+                    ui.checkbox(&mut v.gpu_preview, "Show the preview straight from the GPU")
+                        .on_hover_text("The window and the renderer share one graphics device, so the preview is drawn where the window shows it and never copied to system memory, as in OBS. On by default; anything that prevents sharing (the CPU renderer, a window that is not Direct3D 12) falls back to the normal preview automatically, and the log says which path was taken. Turn off if the preview looks wrong. Takes effect on restart.");
                     ui.end_row();
                 });
             });

@@ -159,6 +159,16 @@ enum Video {
 
 type Clients = Arc<Mutex<Vec<Client>>>;
 
+/// The GPU's JPEG-ready YCbCr for this Link, when the frame carries it at the Link's size. The frame's
+/// own size stays the canvas: the planes were scaled to `w x h` by the same conversion that made them
+/// (the engine asks for them at the receiver's geometry), so the length is the test, not the frame's
+/// dimensions. JFIF and full-chroma links are not video's YCbCr; those fall back to the BGRA scale.
+fn jfif_planes_at(f: &VideoFrame, w: u32, h: u32, full_chroma: bool) -> Option<&[u8]> {
+    let planes = f.nv12.as_deref()?;
+    (f.nv12_jfif && !full_chroma && planes.len() == ferrous_output::convert::frame_bytes(w, h))
+        .then_some(planes.as_slice())
+}
+
 pub struct LinkSender {
     pub port: u16,
     pub stats: Arc<SenderStats>,
@@ -713,17 +723,20 @@ impl LinkSender {
                             Err(e) => return log::error!("Ferrous Link: JPEG encoder: {e}"),
                         };
                         for (seq, ts, f, q) in job_rx {
-                            // The GPU already made JPEG's YCbCr at this size (as OBS hands obs-teleport
-                            // its I420): compress that, no BGRA involved.
-                            let r = match f.nv12.as_ref() {
-                                Some(yuv) if f.nv12_jfif && !full_chroma && (f.width, f.height) == (w, h) => {
+                            // The GPU already made JPEG's YCbCr at this size (as OBS hands
+                            // obs-teleport its I420): compress that, no BGRA involved and no CPU
+                            // scale, whether the canvas is the receiver's size or bigger.
+                            let r = match jfif_planes_at(&f, w, h, full_chroma) {
+                                Some(yuv) => {
                                     static ONCE: std::sync::Once = std::sync::Once::new();
-                                    ONCE.call_once(|| log::info!("Ferrous Link: JPEG straight from the GPU's YCbCr (no BGRA read-back)"));
+                                    ONCE.call_once(|| log::info!("Ferrous Link: JPEG straight from the GPU's YCbCr (no BGRA read-back, scaled to the receiver's size when it differs)"));
                                     wstats.frames_from_gpu_yuv.fetch_add(1, Ordering::Relaxed);
                                     enc.encode_jfif_nv12_link(w, h, yuv, q, ts)
                                 }
-                                _ if f.data.is_empty() => Err(anyhow::anyhow!("frame has no pixels")),
-                                _ => enc.encode_link(&codec::scale(&f, w, h), q, ts),
+                                None if f.data.is_empty() => {
+                                    Err(anyhow::anyhow!("frame has no pixels"))
+                                }
+                                None => enc.encode_link(&codec::scale(&f, w, h), q, ts),
                             };
                             match r {
                                 // Already a complete message (kind byte included): no copy here.
@@ -1755,6 +1768,60 @@ mod perf_tests {
             saved * 60.0,
             saved * 60.0 / 10.0
         );
+    }
+}
+
+#[cfg(test)]
+mod jfif_geometry_tests {
+    use super::*;
+
+    fn frame_with_jfif(canvas: (u32, u32), planes: (u32, u32), jfif: bool) -> VideoFrame {
+        let mut f = VideoFrame::solid(canvas.0, canvas.1, [20, 40, 60, 255]);
+        f.nv12 = Some(Arc::new(vec![
+            128u8;
+            ferrous_output::convert::frame_bytes(
+                planes.0, planes.1
+            )
+        ]));
+        f.nv12_jfif = jfif;
+        f
+    }
+
+    /// The GPU's JFIF planes are taken at the Link's size even though the frame is the canvas: that
+    /// is what lets a 1440p canvas feed a 1080p receiver without a canvas-sized JPEG.
+    #[test]
+    fn a_scaled_jfif_picture_is_taken_at_the_link_size() {
+        let (cw, ch) = (64u32, 48u32);
+        let (w, h) = (32u32, 24u32);
+        let f = frame_with_jfif((cw, ch), (w, h), true);
+        let planes = jfif_planes_at(&f, w, h, false).expect("scaled JFIF planes");
+        assert_eq!(planes.len(), ferrous_output::convert::frame_bytes(w, h));
+        // The canvas-size length does not serve a different Link size.
+        assert!(jfif_planes_at(&f, cw, ch, false).is_none());
+        // JPEG's YCbCr flag and 4:2:0 are required.
+        assert!(jfif_planes_at(&frame_with_jfif((cw, ch), (w, h), false), w, h, false).is_none());
+        assert!(jfif_planes_at(&f, w, h, true).is_none());
+        // Same-size (the historical fast path) still applies.
+        let same = frame_with_jfif((cw, ch), (cw, ch), true);
+        assert!(jfif_planes_at(&same, cw, ch, false).is_some());
+    }
+
+    /// The JPEG is encoded at the receiver's geometry: the wire header carries the Link's size, not
+    /// the canvas's, and the bytes are a single JPEG (no per-frame container change).
+    #[test]
+    fn the_jpeg_message_carries_the_receiver_size() {
+        let (cw, ch) = (64u32, 48u32);
+        let (w, h) = (32u32, 24u32);
+        let f = frame_with_jfif((cw, ch), (w, h), true);
+        let planes = jfif_planes_at(&f, w, h, false).expect("scaled JFIF planes");
+        let mut enc = codec::JpegEncoder::new().expect("JPEG encoder");
+        let body = enc
+            .encode_jfif_nv12_link(w, h, planes, 80, 7)
+            .expect("encode");
+        assert_eq!(body[0], crate::protocol::kind::VIDEO);
+        let (ts, ew, eh, jpeg) = codec::parse_header(&body[1..]).expect("header");
+        assert_eq!((ts, ew, eh), (7, w, h));
+        assert!(jpeg.len() > 2 && jpeg.starts_with(&[0xFF, 0xD8]), "a JPEG");
     }
 }
 

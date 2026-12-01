@@ -181,8 +181,10 @@ pub struct VideoSettings {
     #[serde(default = "yes")]
     pub zero_copy_encoding: bool,
     /// The compositor draws on the window's own GPU device and the window shows the preview straight
-    /// from it (as OBS does), with nothing copied to the CPU. Experimental; takes effect on restart.
-    #[serde(default)]
+    /// from it (as OBS does), with nothing copied to the CPU. On by default: when the window and the
+    /// compositor cannot share a device (the CPU renderer, a non-DX12 window) the preview falls back
+    /// to the usual read-back automatically. The switch is the opt-out. Takes effect on restart.
+    #[serde(default = "yes")]
     pub gpu_preview: bool,
     /// Ferrous Link pictures decoded by the GPU stay there: converted to colour and handed to the compositor
     /// without being copied to memory and back. Off until it has been proven on more machines.
@@ -221,7 +223,7 @@ impl Default for VideoSettings {
             conversion: ConversionMode::Auto,
             gpu_priority: true,
             zero_copy_encoding: true,
-            gpu_preview: false,
+            gpu_preview: true,
             gpu_link_frames: false,
         }
     }
@@ -1089,6 +1091,19 @@ pub const STREAM_SERVICES: &[(&str, &str)] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The window-device preview is the default path (with an automatic read-back fallback); the
+    /// switch is only there to opt out of it.
+    #[test]
+    fn the_window_device_preview_is_on_by_default() {
+        assert!(VideoSettings::default().gpu_preview);
+        // A file written before the switch existed still turns it on through the serde default.
+        let s: Settings = serde_json::from_str(r#"{"video":{"fps":60}}"#).unwrap();
+        assert!(s.video.gpu_preview);
+        // An explicit opt-out is kept.
+        let s: Settings = serde_json::from_str(r#"{"video":{"gpu_preview":false}}"#).unwrap();
+        assert!(!s.video.gpu_preview);
+    }
 
     /// Old or hand-edited files with missing fields keep everything they do set.
     #[test]

@@ -2433,23 +2433,27 @@ fn frame_with_nv12(
 }
 
 /// The NV12 a Program Link gets from the program picture: video NV12 at the canvas for a Hardware
-/// Link fed the canvas (not an external stream input), or JPEG's YCbCr at the canvas for a 4:2:0
-/// JPEG Link. Every other Link keeps its own conversion from BGRA (its size differs, it needs full
-/// chroma, or it is lossless).
+/// Link fed the canvas (not an external stream input), and JPEG's YCbCr at the Link's own output
+/// size for a 4:2:0 JPEG Link. The compositor scales that conversion in the same GPU pass, so a
+/// 1440p canvas can feed a 1080p receiver without a canvas-sized JPEG and without a BGRA read-back
+/// and CPU scale. Every other Link keeps its own conversion from BGRA (full chroma, or lossless).
 fn program_link_nv12(
     cfg: &ferrous_core::LinkOutputSettings,
     external_input: bool,
     canvas: (u32, u32),
 ) -> Option<Nv12Request> {
-    let canvas_size =
-        cfg.width == 0 || cfg.height == 0 || ((cfg.width & !1), (cfg.height & !1)) == canvas;
+    let target = if cfg.width == 0 || cfg.height == 0 {
+        canvas
+    } else {
+        even_size((cfg.width, cfg.height))
+    };
     match cfg.codec {
-        ferrous_core::LinkCodec::Hardware { .. } if !external_input && canvas_size => {
+        ferrous_core::LinkCodec::Hardware { .. } if !external_input && target == canvas => {
             Some(Nv12Request::video(canvas))
         }
         ferrous_core::LinkCodec::Jpeg {
             full_chroma: false, ..
-        } if canvas_size => Some(Nv12Request::jfif(canvas)),
+        } => Some(Nv12Request::jfif(target)),
         _ => None,
     }
 }
@@ -2985,21 +2989,18 @@ fn render_loop(
         let mut program_bgra = false;
         if on_gpu {
             // What the program picture has to come back as, this frame:
-            // - video NV12 (BT.709) for outputs that take the GPU's NV12, and Hardware links fed
-            //   frames at canvas size: each consumer at its own size (a scaled GPU conversion when
-            //   that is the output size, e.g. 1440p -> 1080p), shared per geometry;
-            // - JPEG's YCbCr for JPEG links at canvas size (as OBS does for obs-teleport); this is a
-            //   second geometry even at the same size, because the bytes differ;
+            // - video NV12 (BT.709) for outputs that take the GPU's NV12 (hardware or software
+            //   encoders), and Hardware links fed frames at canvas size: each consumer at its own
+            //   size (a scaled GPU conversion when that is the output size, e.g. 1440p -> 1080p),
+            //   shared per geometry;
+            // - JPEG's YCbCr for 4:2:0 JPEG links at the Link's own output size (as OBS does for
+            //   obs-teleport, but scaled in the same GPU pass instead of encoding the canvas); this
+            //   is a second geometry even at the same size, because the bytes differ;
             // - BGRA (4 bytes a pixel, the GPU path's biggest per-frame cost) only when something on
-            //   the CPU looks at the picture itself (a CPU encoder, the virtual camera on a frame it
-            //   takes a picture), or for a Link that cannot take the canvas as it is (its size
-            //   differs, it needs full chroma, or it is lossless).
+            //   the CPU looks at the picture itself (the virtual camera on a frame it takes a
+            //   picture, a CPU conversion), or for a Link that cannot take the canvas as it is (full
+            //   chroma, or lossless).
             let canvas = (video.base_width, video.base_height);
-            let canvas_size = |l: &ActiveLink| {
-                l.cfg.width == 0
-                    || l.cfg.height == 0
-                    || ((l.cfg.width & !1), (l.cfg.height & !1)) == canvas
-            };
             let (link_requests, links_bgra) = {
                 let ls = shared.links.lock();
                 let mut requests = Vec::new();
@@ -3009,21 +3010,15 @@ fn render_loop(
                     matches!(l.cfg.target, ferrous_core::LinkSourceTarget::Program)
                         && l.sender.has_clients()
                 }) {
-                    match l.cfg.codec {
-                        // An externally fed Hardware Link gets its stream elsewhere; it asks for no
-                        // picture from this canvas at all (the historical behaviour).
-                        ferrous_core::LinkCodec::Hardware { .. }
-                            if l.sender.stream_input().is_some() => {}
-                        ferrous_core::LinkCodec::Hardware { .. } if canvas_size(l) => {
-                            requests.push(Nv12Request::video(canvas));
-                        }
-                        ferrous_core::LinkCodec::Hardware { .. } => bgra = true,
-                        ferrous_core::LinkCodec::Jpeg {
-                            full_chroma: false, ..
-                        } if canvas_size(l) => {
-                            requests.push(Nv12Request::jfif(canvas));
-                        }
-                        _ => bgra = true,
+                    match program_link_nv12(&l.cfg, l.sender.stream_input().is_some(), canvas) {
+                        Some(req) => requests.push(req),
+                        // An externally fed Hardware Link asks for no picture from this canvas at
+                        // all (the historical behaviour); every other Link without a GPU geometry
+                        // (full chroma, lossless, a Hardware Link at another size) converts from
+                        // BGRA.
+                        None if matches!(l.cfg.codec, ferrous_core::LinkCodec::Hardware { .. })
+                            && l.sender.stream_input().is_some() => {}
+                        None => bgra = true,
                     }
                 }
                 (requests, bgra)
@@ -4656,6 +4651,14 @@ fn compose_nested(
 /// Composes a scene for an auxiliary picture and reads back only an RGBA preview, without touching
 /// the program preview or the memo (see [`Renderer::compose_auxiliary_preview`]). `out_size` is the
 /// preview size; `crop` is a canvas rectangle sampled into it (`None` for the whole canvas).
+///
+/// P0-3 (deferred, engine side): the renderer now offers
+/// `Renderer::compose_auxiliary_preview_deferred(key, layers, out_size, crop)`, the non-blocking form
+/// of this call: it submits a target-sized auxiliary pass and returns the previous call's picture for
+/// `key` (one call late, exactly like the pipelined program read-back), `None` until the second call.
+/// The engine half is to keep one key per auxiliary picture (a multiview thumb index, a projector
+/// item id), call the deferred form on the same cadence, publish whatever arrives, and use a new key
+/// when the target changes — never the blocking `compose_auxiliary_preview` on the render thread.
 fn compose_scene_auxiliary_preview(
     scene: &ferrous_core::Scene,
     all: Option<&SceneCollection>,
@@ -5685,8 +5688,8 @@ mod preview_and_vertical_tests {
     }
 
     /// Each NV12 consumer gets its own geometry: sizes are distinct keys, the JFIF flag is part of
-    /// the key, odd sizes round like the GPU, and Links only ask for canvas-sized NV12 (video or
-    /// JFIF) and otherwise keep their own BGRA conversion.
+    /// the key, odd sizes round like the GPU, and Links ask for what they can take (JPEG at the
+    /// receiver's geometry, Hardware at the canvas) and otherwise keep their own BGRA conversion.
     #[test]
     fn nv12_geometries_are_distinct_per_size_and_jfif() {
         let canvas = (2560, 1440);
@@ -5755,6 +5758,16 @@ mod preview_and_vertical_tests {
             program_link_nv12(&jpeg, false, canvas),
             Some(Nv12Request::jfif(canvas)),
             "a 4:2:0 JPEG Link takes the GPU's JFIF YCbCr"
+        );
+        let jpeg_scaled = ferrous_core::LinkOutputSettings {
+            width: 1281,
+            height: 721,
+            ..Default::default()
+        };
+        assert_eq!(
+            program_link_nv12(&jpeg_scaled, false, canvas),
+            Some(Nv12Request::jfif((1280, 720))),
+            "a JPEG Link asks for its receiver's geometry, even-rounded, not the canvas"
         );
         let full = ferrous_core::LinkOutputSettings {
             codec: ferrous_core::LinkCodec::Jpeg {
@@ -6495,5 +6508,90 @@ mod auxiliary_preview_tests {
         // 333 * 0.75 = 249.75 -> 250; 177 * 0.75 = 132.75 -> 133 (the old crop's rounding).
         assert_eq!(projector_size((333, 177), 0.75, canvas), (250, 133));
         assert_eq!(projector_size((4000, 3000), 1.0, canvas), (1920, 1080));
+    }
+}
+
+#[cfg(test)]
+mod jpeg_link_geometry_tests {
+    use ferrous_core::{Transform, VideoFrame};
+    use ferrous_link::codec::{self, JpegDecoder, JpegEncoder};
+    use ferrous_render::{GpuCompositor, Layer};
+
+    fn psnr(a: &[u8], b: &[u8]) -> f64 {
+        let (mut sum, mut n) = (0.0f64, 0u64);
+        for (pa, pb) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0.iter()) {
+            for c in 0..3 {
+                let d = f64::from(pa[c]) - f64::from(pb[c]);
+                sum += d * d;
+                n += 1;
+            }
+        }
+        if sum == 0.0 {
+            f64::INFINITY
+        } else {
+            10.0 * (255.0f64 * 255.0 / (sum / n as f64)).log10()
+        }
+    }
+
+    /// The quality gate for P0-4: a JPEG made from the GPU's scaled JFIF planes at the receiver's
+    /// size must be the picture the old canvas-sized JPEG downscaled to that size was. A smooth
+    /// picture with detail at a few scales, so a wrong scaler or colour matrix shows.
+    #[test]
+    fn a_scaled_jfif_jpeg_matches_the_canvas_jpeg_downscaled() {
+        let (cw, ch) = (640u32, 360u32);
+        let (ow, oh) = (320u32, 180u32);
+        let Ok(mut gpu) = GpuCompositor::new(cw, ch) else {
+            eprintln!("no GPU adapter; skipping");
+            return;
+        };
+        let mut px = vec![0u8; (cw * ch * 4) as usize];
+        let tau = std::f32::consts::TAU;
+        for (i, p) in px.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (x, y) = (
+                (i as u32 % cw) as f32 / cw as f32,
+                (i as u32 / cw) as f32 / ch as f32,
+            );
+            p[0] = (127.5 + 100.0 * ((x + y) * 3.0 * tau).sin()) as u8;
+            p[1] = (127.5 + 100.0 * ((y * 1.5 - x) * tau).cos()) as u8;
+            p[2] = (127.5 + 100.0 * (x * 2.0 * tau).sin()) as u8;
+            p[3] = 255;
+        }
+        let src = VideoFrame::new(cw, ch, px);
+        // The JPEG Link's request: JFIF YCbCr, scaled to the receiver's size in the conversion pass.
+        gpu.set_want_bgra(true);
+        gpu.set_nv12_size(ow, oh);
+        gpu.set_nv12_jfif(true);
+        let out = gpu.compose_into(
+            &[Layer {
+                frame: &src,
+                transform: Transform::default(),
+                filters: &[],
+            }],
+            Vec::new(),
+            true,
+        );
+        let planes = out.nv12.as_ref().expect("scaled JFIF planes");
+        assert!(out.nv12_jfif);
+        assert_eq!(
+            planes.len(),
+            ferrous_output::convert::frame_bytes(ow, oh),
+            "the planes are the receiver's size, not the canvas's"
+        );
+        let mut enc = JpegEncoder::new().expect("JPEG encoder");
+        let new_msg = enc.encode_jfif_nv12(ow, oh, planes, 85, 1).expect("encode");
+        // The path this replaces: the canvas read back as BGRA, scaled on the CPU, then encoded.
+        let old_frame = codec::scale(&out, ow, oh);
+        let old_msg = enc.encode(&old_frame, 85, 1).expect("encode");
+        let (_, _, _, new_jpeg) = codec::parse_header(&new_msg).expect("header");
+        let (_, _, _, old_jpeg) = codec::parse_header(&old_msg).expect("header");
+        let mut dec = JpegDecoder::new().expect("JPEG decoder");
+        let a = dec.decode(new_jpeg, ow, oh).expect("decode new");
+        let b = dec.decode(old_jpeg, ow, oh).expect("decode old");
+        let db = psnr(&a.data, &b.data);
+        println!("receiver-size JFIF JPEG vs canvas JPEG downscaled: {db:.2} dB");
+        assert!(
+            db >= 45.0,
+            "receiver-size JPEG is only {db:.2} dB from the old canvas JPEG downscaled"
+        );
     }
 }
