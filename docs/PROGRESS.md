@@ -1610,3 +1610,16 @@ Still open:
 - `SoundboardEngine::drop` still joins its worker. A decode in flight can hold it for minutes on this machine, so app shutdown while a Soundboard file is decoding is still a real (pre-existing) latency risk.
 - Dependency advisories RUSTSEC-2026-0594 (`cookie`) and RUSTSEC-2026-0592 (`url`) were fixed by updating to 0.18.3 and 2.5.9. `chrono` is unmaintained (RUSTSEC-2026-0543) but not vulnerable; it is ignored in `deny.toml` with that note.
 
+## 1.1.0 released (2026-12-01)
+
+`main` now carries the reconciled full-featured tree: merge `8bf4351` has the same tree as the
+CI-verified `801f810`, and the old lean main is preserved as `legacy/lean-1.0.3` (`cb96292`).
+A follow-up restored files that only existed on that line: the winget manifests, Dependabot
+config, `.git-blame-ignore-revs`, and the README/social images.
+
+GitHub Actions run `46561948887` on tag `v1.1.0` passed workflow lint, docs links, release-tool
+tests, format, clippy, deny, rustdoc, all 300 tests, the installer/portable build and the release
+job. The published asset SHA-256 values match `SHA256SUMS` and the build provenance attestation
+verifies. The winget 1.1.0 manifests are prepared in the repository; their pull request waits for
+#492917 (1.0.2) to merge.
+

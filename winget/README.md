@@ -13,7 +13,7 @@ required, silent install supported by the `inno` installer type).
 ## Validate
 
 ```powershell
-winget validate --manifest .\winget\manifests\k\KelboLive\FerrousStudio\1.0.2
+winget validate --manifest .\winget\manifests\k\KelboLive\FerrousStudio\1.1.0
 ```
 
 `winget validate` checks the manifest against the schema. `winget install --manifest` downloads the
