@@ -533,7 +533,9 @@ unsafe fn read_floats(sample: &IMFSample, out: &mut Vec<f32>) {
     let whole = len as usize / 8 * 8; // complete stereo frames
     out.extend(
         std::slice::from_raw_parts(data as *const u8, whole)
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
     );
     let _ = buffer.Unlock();

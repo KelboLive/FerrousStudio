@@ -203,7 +203,7 @@ impl JpegDecoder {
         self.d.decompress(jpeg, image).ok()?;
         // The decoder writes B, G, R and padding; make the padding opaque.
         buf.par_chunks_exact_mut(4 * 1024)
-            .for_each(|c| c.chunks_exact_mut(4).for_each(|p| p[3] = 255));
+            .for_each(|c| c.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p[3] = 255));
         let f = VideoFrame::new(w, h, buf);
         self.pool.track(&f);
         Some(f)
@@ -386,13 +386,15 @@ mod tests {
         assert_eq!((ts, w, h), (42, 320, 180));
         let d = JpegDecoder::new().unwrap().decode(rest, w, h).unwrap();
         assert!(
-            d.data.chunks_exact(4).all(|p| p[3] == 255),
+            d.data.as_chunks::<4>().0.iter().all(|p| p[3] == 255),
             "decoded frames are opaque"
         );
         let err: f64 = f
             .data
-            .chunks_exact(4)
-            .zip(d.data.chunks_exact(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(d.data.as_chunks::<4>().0.iter())
             .map(|(a, b)| {
                 (0..3)
                     .map(|c| (a[c] as f64 - b[c] as f64).abs())
@@ -498,8 +500,10 @@ mod tests {
         // Chroma is shared by 2x2 pixels, so compare a smooth area's average.
         let err: f64 = f
             .data
-            .chunks_exact(4)
-            .zip(back.chunks_exact(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(back.as_chunks::<4>().0.iter())
             .skip(16 * w as usize)
             .map(|(a, b)| {
                 (0..3)
@@ -513,9 +517,12 @@ mod tests {
         conv.convert(&grey.data, &mut nv12);
         nv12_to_bgra(&nv12, w as usize, h as usize, &mut back);
         assert!(
-            back.chunks_exact(4).all(|p| p[0].abs_diff(128) <= 1
-                && p[1].abs_diff(128) <= 1
-                && p[2].abs_diff(128) <= 1),
+            back.as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| p[0].abs_diff(128) <= 1
+                    && p[1].abs_diff(128) <= 1
+                    && p[2].abs_diff(128) <= 1),
             "grey stays grey"
         );
     }

@@ -8,7 +8,7 @@ use std::time::Instant;
 fn frame(w: u32, h: u32) -> VideoFrame {
     let mut s = 0x9e3779b9u32;
     let mut d = vec![0u8; (w * h * 4) as usize];
-    for (i, p) in d.chunks_exact_mut(4).enumerate() {
+    for (i, p) in d.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         s ^= s << 13;
         s ^= s >> 17;
         s ^= s << 5;

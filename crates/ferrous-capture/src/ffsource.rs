@@ -372,7 +372,9 @@ impl FfmpegSource {
                             samples.clear();
                             samples.extend(
                                 pending[..whole]
-                                    .chunks_exact(4)
+                                    .as_chunks::<4>()
+                                    .0
+                                    .iter()
                                     .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
                             );
                             pending.drain(..whole);
@@ -522,11 +524,13 @@ mod tests {
         let held = shared.clone();
         pool.give_back(shared);
         // Still held elsewhere: a fresh buffer, and the old one keeps waiting.
-        assert_ne!(pool.take(16).as_ptr(), ptr);
+        let fresh = pool.take(16);
+        assert_ne!(fresh.as_ptr(), ptr);
         drop(held);
         // Released: the same memory comes back.
         let again = pool.take(16);
         assert_eq!(again.as_ptr(), ptr);
+        drop(fresh);
         // A different size is never reused.
         pool.give_back(Arc::new(again));
         assert_eq!(pool.take(32).len(), 32);

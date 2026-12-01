@@ -772,7 +772,9 @@ fn text_source_renders() {
     let p = engine.preview().unwrap();
     let white = p
         .rgba
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .filter(|c| c[0] > 230 && c[1] > 230 && c[2] > 230)
         .count();
     assert!(white > 300, "{white} white pixels");

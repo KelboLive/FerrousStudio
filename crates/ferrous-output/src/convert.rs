@@ -261,7 +261,12 @@ impl Converter {
                 tmp.iter_mut().for_each(|t| *t = 0);
                 for (j, w) in wy.iter().enumerate() {
                     let src = &bgra[(y0 + j) * sw * 4..(y0 + j + 1) * sw * 4];
-                    for (t, px) in tmp.chunks_exact_mut(3).zip(src.chunks_exact(4)) {
+                    for (t, px) in tmp
+                        .as_chunks_mut::<3>()
+                        .0
+                        .iter_mut()
+                        .zip(src.as_chunks::<4>().0.iter())
+                    {
                         t[0] += px[2] as i32 * w;
                         t[1] += px[1] as i32 * w;
                         t[2] += px[0] as i32 * w;
@@ -270,7 +275,12 @@ impl Converter {
                 tmp.iter_mut().for_each(|t| *t = (*t + 32) >> 6);
                 for (ox, (x0, wx)) in ax.taps.iter().enumerate() {
                     let mut s = [0i32; 3];
-                    for (p, w) in tmp[x0 * 3..(x0 + wx.len()) * 3].chunks_exact(3).zip(wx) {
+                    for (p, w) in tmp[x0 * 3..(x0 + wx.len()) * 3]
+                        .as_chunks::<3>()
+                        .0
+                        .iter()
+                        .zip(wx)
+                    {
                         s[0] += p[0] * w;
                         s[1] += p[1] * w;
                         s[2] += p[2] * w;
@@ -304,9 +314,16 @@ fn direct_pair(
     let (r0, r1) = src.split_at(row);
     let (y0, y1) = yr.split_at_mut(dw);
     for (cx, ((a, b), (ya, yb))) in r0
-        .chunks_exact(8)
-        .zip(r1.chunks_exact(8))
-        .zip(y0.chunks_exact_mut(2).zip(y1.chunks_exact_mut(2)))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .zip(r1.as_chunks::<8>().0.iter())
+        .zip(
+            y0.as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(y1.as_chunks_mut::<2>().0.iter_mut()),
+        )
         .enumerate()
     {
         let (b0, g0, r0_) = (a[0] as i32, a[1] as i32, a[2] as i32);
@@ -352,7 +369,7 @@ mod tests {
             return;
         };
         let mut px = vec![0u8; 96 * 64 * 4];
-        for (i, p) in px.chunks_exact_mut(4).enumerate() {
+        for (i, p) in px.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let (x, y) = (i % 96, i / 96);
             p.copy_from_slice(&[(x * 2) as u8, (y * 3) as u8, ((x ^ y) * 4) as u8, 255]);
         }

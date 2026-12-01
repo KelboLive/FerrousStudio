@@ -27,7 +27,7 @@ fn cfg(name: &str, codec: LinkCodec, pin: &str) -> SenderConfig {
 
 fn frame(t: u8) -> VideoFrame {
     let mut d = vec![0u8; 320 * 180 * 4];
-    for (i, px) in d.chunks_exact_mut(4).enumerate() {
+    for (i, px) in d.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         px.copy_from_slice(&[t, (i % 320) as u8, 200, if i % 320 < 20 { 64 } else { 255 }]);
     }
     VideoFrame::new(320, 180, d)

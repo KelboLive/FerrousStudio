@@ -275,7 +275,7 @@ unsafe extern "C" fn on_draw(param: P, _cx: u32, _cy: u32) {
             }
             (a.gs_stagesurface_unmap)(g.stage);
             // Blending left the colour premultiplied; Ferrous composites straight alpha.
-            for px in buf.chunks_exact_mut(4) {
+            for px in buf.as_chunks_mut::<4>().0.iter_mut() {
                 let al = px[3] as u32;
                 if al > 0 && al < 255 {
                     for c in &mut px[..3] {

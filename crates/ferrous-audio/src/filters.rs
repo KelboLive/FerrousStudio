@@ -166,7 +166,7 @@ impl State {
                 out,
             } => {
                 // RNNoise works on 480-sample mono frames in 16-bit scale.
-                for fr in buf.chunks_exact(2) {
+                for fr in buf.as_chunks::<2>().0 {
                     inl.push(fr[0] * 32768.0);
                     inr.push(fr[1] * 32768.0);
                 }
@@ -201,7 +201,7 @@ impl State {
                 is_open,
                 level,
             } => {
-                for fr in buf.chunks_exact_mut(2) {
+                for fr in buf.as_chunks_mut::<2>().0 {
                     let peak = fr[0].abs().max(fr[1].abs());
                     if peak >= *open {
                         *is_open = true;
@@ -230,7 +230,7 @@ impl State {
                 env_db,
             } => {
                 let limiter = ratio.is_infinite();
-                for fr in buf.chunks_exact_mut(2) {
+                for fr in buf.as_chunks_mut::<2>().0 {
                     let peak_db = lin_to_db(fr[0].abs().max(fr[1].abs()));
                     let c = if peak_db > *env_db { *attack } else { *release };
                     *env_db = c * *env_db + (1.0 - c) * peak_db;
@@ -426,7 +426,7 @@ mod tests {
         for i in 0..200 {
             // Fan/hum-like noise: low-passed white noise, -30 dBFS-ish.
             let mut b = vec![0f32; 960];
-            for fr in b.chunks_exact_mut(2) {
+            for fr in b.as_chunks_mut::<2>().0 {
                 lp = lp * 0.97 + rnd() * 0.03;
                 fr[0] = lp * 0.5;
                 fr[1] = lp * 0.5;

@@ -100,7 +100,7 @@ fn decode_frame(bytes: &[u8]) -> Option<VideoFrame> {
     let img = image::load_from_memory(bytes).ok()?.to_rgba8();
     let (w, h) = img.dimensions();
     let mut data = img.into_raw();
-    for px in data.chunks_exact_mut(4) {
+    for px in data.as_chunks_mut::<4>().0.iter_mut() {
         px.swap(0, 2);
     }
     Some(VideoFrame::new(w, h, data))

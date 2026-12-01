@@ -2713,7 +2713,7 @@ fn render_loop(
                         let mut rgba = Vec::with_capacity((w * h * 4) as usize);
                         for y in 0..h as usize {
                             let row = &f.data[y * f.width as usize * 4..][..w as usize * 4];
-                            for px in row.chunks_exact(4) {
+                            for px in row.as_chunks::<4>().0.iter() {
                                 rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
                             }
                         }

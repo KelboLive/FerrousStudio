@@ -296,6 +296,18 @@ pub fn aggregate_gpu_on(
     (per_pid, total)
 }
 
+/// Whether this process runs with administrator rights (what lets Windows give it the top GPU
+/// scheduling priority).
+#[cfg(windows)]
+fn is_elevated() -> bool {
+    #[link(name = "shell32")]
+    extern "system" {
+        fn IsUserAnAdmin() -> i32;
+    }
+    // SAFETY: a parameterless Win32 query.
+    unsafe { IsUserAnAdmin() != 0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -377,16 +389,4 @@ mod tests {
         assert!(s.own.cpu > 5.0, "own CPU {}", s.own.cpu);
         assert!(s.disk_free.unwrap_or(0) > 0);
     }
-}
-
-/// Whether this process runs with administrator rights (what lets Windows give it the top GPU
-/// scheduling priority).
-#[cfg(windows)]
-fn is_elevated() -> bool {
-    #[link(name = "shell32")]
-    extern "system" {
-        fn IsUserAnAdmin() -> i32;
-    }
-    // SAFETY: a parameterless Win32 query.
-    unsafe { IsUserAnAdmin() != 0 }
 }

@@ -1,0 +1,24 @@
+[profile.default]
+fail-fast = false
+
+[profile.ci]
+fail-fast = false
+
+# The Link end-to-end tests each start senders and receivers on a small port range and encode
+# continuously. Running several at once on a two-core runner made one test take 8 minutes and
+# starved the headless-browser test; one at a time is both faster and steadier.
+[test-groups]
+link-e2e = { max-threads = 1 }
+
+[[profile.ci.overrides]]
+filter = 'binary(link_e2e)'
+test-group = 'link-e2e'
+
+# The headless browser has to paint its first frame; sharing a two-core runner with the encoding
+# tests made it miss a 90 s deadline once. Give it the whole runner.
+[[profile.ci.overrides]]
+filter = 'test(browser::tests)'
+threads-required = "num-cpus"
+
+[profile.ci.junit]
+path = "junit.xml"

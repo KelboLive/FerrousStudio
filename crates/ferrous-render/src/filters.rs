@@ -97,13 +97,13 @@ fn chroma(r: f32, g: f32, b: f32) -> (f32, f32) {
 fn map_pixels(frame: &VideoFrame, f: impl Fn(&mut [u8]) + Sync) -> VideoFrame {
     let mut data = frame.data.as_ref().clone();
     data.par_chunks_exact_mut(4 * 256).for_each(|chunk| {
-        for px in chunk.chunks_exact_mut(4) {
+        for px in chunk.as_chunks_mut::<4>().0.iter_mut() {
             f(px)
         }
     });
     let rem = data.len() % (4 * 256);
     let len = data.len();
-    for px in data[len - rem..].chunks_exact_mut(4) {
+    for px in data[len - rem..].as_chunks_mut::<4>().0.iter_mut() {
         f(px)
     }
     VideoFrame::new(frame.width, frame.height, data)

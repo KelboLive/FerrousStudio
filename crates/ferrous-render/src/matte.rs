@@ -171,7 +171,7 @@ pub fn apply_mask(frame: &VideoFrame, mask: &Mask, threshold: f32, softness: f32
             &mask.cells[y0 * SIZE..(y0 + 1) * SIZE],
             &mask.cells[y1 * SIZE..(y1 + 1) * SIZE],
         );
-        for (px, &(x0, x1, fx)) in row.chunks_exact_mut(4).zip(&xs) {
+        for (px, &(x0, x1, fx)) in row.as_chunks_mut::<4>().0.iter_mut().zip(&xs) {
             let top = r0[x0] + (r0[x1] - r0[x0]) * fx;
             let bot = r1[x0] + (r1[x1] - r1[x0]) * fx;
             let m = smoothstep(lo, hi, top + (bot - top) * fy);

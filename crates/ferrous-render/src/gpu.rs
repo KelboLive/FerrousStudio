@@ -398,7 +398,7 @@ impl GpuCompositor {
             }
             // Every 5 s at 60 fps: what each encoder has done, so a stream that looks wrong can be told
             // apart (frames repeated or skipped, no bytes coming out) from the log.
-            if pts > 0 && pts % 300 == 0 {
+            if pts > 0 && pts.is_multiple_of(300) {
                 for a in &self.encoders {
                     let st = &a.enc.stats;
                     use std::sync::atomic::Ordering::Relaxed;
@@ -2752,7 +2752,7 @@ mod tests {
 
     fn scene() -> Vec<VideoFrame> {
         let mut a = vec![0u8; 64 * 48 * 4];
-        for (i, px) in a.chunks_exact_mut(4).enumerate() {
+        for (i, px) in a.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let (x, y) = (i % 64, i / 64);
             px.copy_from_slice(&[(x * 4) as u8, (y * 5) as u8, ((x + y) * 2) as u8, 255]);
         }
@@ -2859,7 +2859,7 @@ mod tests {
     fn downscaling_averages_instead_of_skipping_pixels() {
         let Some(mut g) = gpu(64, 64) else { return };
         let mut src = vec![0u8; 256 * 256 * 4];
-        for (i, px) in src.chunks_exact_mut(4).enumerate() {
+        for (i, px) in src.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let v = if (i % 256) % 4 == 0 { 255 } else { 0 };
             px.copy_from_slice(&[v, v, v, 255]);
         }
@@ -2880,7 +2880,9 @@ mod tests {
         );
         let inner: Vec<u8> = out
             .data
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .enumerate()
             .filter(|(i, _)| (4..60).contains(&(i % 64)) && (4..60).contains(&(i / 64)))
             .map(|(_, p)| p[0])
@@ -3126,7 +3128,7 @@ mod tests {
         let Some(mut g) = gpu(64, 48) else { return };
         let frames = scene();
         let mut top = vec![0u8; 16 * 12 * 4];
-        for (i, px) in top.chunks_exact_mut(4).enumerate() {
+        for (i, px) in top.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let (x, y) = (i % 16, i / 16);
             px.copy_from_slice(&[
                 (x * 16) as u8,
@@ -3178,7 +3180,7 @@ mod tests {
     fn bicubic_and_lanczos_are_sharper_than_bilinear() {
         let Some(mut g) = gpu(64, 8) else { return };
         let mut edge = vec![0u8; 8 * 2 * 4];
-        for (i, px) in edge.chunks_exact_mut(4).enumerate() {
+        for (i, px) in edge.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let v = if i % 8 < 4 { 0 } else { 255 };
             px.copy_from_slice(&[v, v, v, 255]);
         }
@@ -3201,7 +3203,9 @@ mod tests {
             );
             // How far the ramp's pixels sit from mid-grey: a sharper edge has fewer in-between values.
             let row: Vec<u8> = out.data[2 * 64 * 4..3 * 64 * 4]
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .map(|p| p[0])
                 .collect();
             row[24..40]

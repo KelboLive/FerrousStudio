@@ -72,7 +72,7 @@ impl VideoFrame {
 
     pub fn solid(width: u32, height: u32, bgra: [u8; 4]) -> Self {
         let mut data = vec![0u8; (width * height * 4) as usize];
-        for px in data.chunks_exact_mut(4) {
+        for px in data.as_chunks_mut::<4>().0.iter_mut() {
             px.copy_from_slice(&bgra);
         }
         Self::new(width, height, data)
@@ -145,7 +145,7 @@ pub fn nv12_to_bgra(nv12: &[u8], w: usize, h: usize, out: &mut [u8]) {
             let uv = &uv_plane[pair * w..pair * w + w];
             for (dy, row) in rows.chunks_exact_mut(w * 4).enumerate() {
                 let y_row = &y_plane[(pair * 2 + dy) * w..][..w];
-                for (x, px) in row.chunks_exact_mut(4).enumerate() {
+                for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                     let c = (y_row[x] as i32 - 16) * 9539;
                     let d = uv[x & !1] as i32 - 128;
                     let e = uv[(x & !1) + 1] as i32 - 128;

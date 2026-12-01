@@ -236,7 +236,9 @@ mod tests {
         assert!(f.width > 80 && f.height > 30, "{f:?}");
         let ink = f
             .data
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|p| p[3] > 200 && p[0] > 200)
             .count();
         assert!(ink > 200, "only {ink} opaque white pixels");
@@ -249,7 +251,9 @@ mod tests {
         let o = render_text(&font, "Hello", &st);
         let black = o
             .data
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|p| p[3] > 200 && p[0] < 30)
             .count();
         assert!(black > 100);

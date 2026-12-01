@@ -148,7 +148,13 @@ pub fn split_matte(f: &VideoFrame, layout: MatteLayout) -> (Option<VideoFrame>, 
     let to_matte = |m: &VideoFrame| Matte {
         width: m.width,
         height: m.height,
-        luma: m.data.chunks_exact(4).map(luma_of).collect(),
+        luma: m
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| luma_of(p))
+            .collect(),
     };
     match layout {
         MatteLayout::Luma => (None, to_matte(f)),
@@ -506,8 +512,14 @@ mod tests {
                 "{wipe} ends on the incoming scene"
             );
             let mid = apply(&k, &a, &b, 0.5);
-            let lit =
-                mid.data.chunks_exact(4).filter(|p| p[0] > 128).count() as f32 / (64.0 * 36.0);
+            let lit = mid
+                .data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|p| p[0] > 128)
+                .count() as f32
+                / (64.0 * 36.0);
             assert!(
                 (0.2..0.8).contains(&lit),
                 "{wipe}: {lit} of the frame switched at the midpoint"
@@ -549,7 +561,9 @@ mod tests {
         let partial = |k: &TransitionKind| {
             apply(k, &a, &b, 0.5)
                 .data
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .filter(|p| p[0] > 10 && p[0] < 245)
                 .count()
         };

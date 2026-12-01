@@ -4,7 +4,7 @@
 //! The decoder is asked for NV12 and hands each picture back as a Direct3D texture; the texture is copied
 //! to a CPU-readable one and from there into an NV12 buffer. With "Keep Link pictures on the GPU" on, the
 //! texture is instead converted to BGRA by the video processor and shared with the compositor, so the
-//! picture never visits memory (see `to_shared`); any failure there falls back to the memory path.
+//! picture never visits memory (see `publish_shared`); any failure there falls back to the memory path.
 
 use std::mem::ManuallyDrop;
 
@@ -222,7 +222,7 @@ impl MfDecoder {
             }
             // Kept on the GPU: converted to colour there and shared, never visiting memory.
             if self.luid.is_some() && self.luid == crate::gpu_frames() && !self.gpu_failed {
-                match self.to_shared(&tex, sub) {
+                match self.publish_shared(&tex, sub) {
                     Ok(f) => return Ok(Decoded::Gpu(f)),
                     Err(e) => {
                         log::warn!("Link picture on the GPU failed ({e:#}); reading pictures into memory instead");
@@ -285,7 +285,11 @@ impl MfDecoder {
 
     /// Converts the decoded texture to BGRA with the video processor (BT.709 limited range, like the
     /// compositor's own conversion) and publishes it through the shared ring.
-    unsafe fn to_shared(&mut self, tex: &ID3D11Texture2D, sub: u32) -> anyhow::Result<VideoFrame> {
+    unsafe fn publish_shared(
+        &mut self,
+        tex: &ID3D11Texture2D,
+        sub: u32,
+    ) -> anyhow::Result<VideoFrame> {
         let (w, h) = (self.w, self.h);
         if self.gpu.is_none() {
             self.gpu = Some(GpuOut::new(&self.device, &self.ctx, w, h)?);

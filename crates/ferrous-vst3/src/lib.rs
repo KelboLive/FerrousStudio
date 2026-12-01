@@ -1036,7 +1036,7 @@ impl Plugin {
 
     fn process_block(&mut self, buf: &mut [f32], n: usize) {
         // De-interleave into the main input bus.
-        for (i, fr) in buf.chunks_exact(2).enumerate() {
+        for (i, fr) in buf.as_chunks::<2>().0.iter().enumerate() {
             if self.in_channels >= 2 {
                 self.planar[0][i] = fr[0];
                 self.planar[1][i] = fr[1];
@@ -1128,7 +1128,7 @@ impl Plugin {
             }
         }
         // Interleave the main output bus back.
-        for (i, fr) in buf.chunks_exact_mut(2).enumerate() {
+        for (i, fr) in buf.as_chunks_mut::<2>().0.iter_mut().enumerate() {
             if self.out_channels >= 2 {
                 fr[0] = self.scratch[0][i];
                 fr[1] = self.scratch[1][i];

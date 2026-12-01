@@ -604,7 +604,7 @@ impl Compositor {
         let (mut canvas, fresh) = pool.take(cw * ch * 4);
         if !(fresh && self.background == [0, 0, 0, 0]) {
             canvas.par_chunks_exact_mut(cw * 4).for_each(|row| {
-                for px in row.chunks_exact_mut(4) {
+                for px in row.as_chunks_mut::<4>().0.iter_mut() {
                     px.copy_from_slice(&self.background);
                 }
             });
@@ -633,7 +633,7 @@ impl Compositor {
             && !t.is_rotated()
             && f.data
                 .par_chunks(1 << 16)
-                .all(|c| c.chunks_exact(4).all(|p| p[3] == 255))
+                .all(|c| c.as_chunks::<4>().0.iter().all(|p| p[3] == 255))
     }
 
     fn draw(&self, canvas: &mut [u8], layer: &Layer<'_>) {
@@ -722,7 +722,7 @@ impl Compositor {
                 {
                     let (a0, n) = (cols[0].0, cols.len());
                     let s = &src[r0 + a0 * 4..r0 + (a0 + n) * 4];
-                    if s.chunks_exact(4).all(|p| p[3] == 255) {
+                    if s.as_chunks::<4>().0.iter().all(|p| p[3] == 255) {
                         row[x0 as usize * 4..(x0 as usize + n) * 4].copy_from_slice(s);
                         return;
                     }
@@ -1435,7 +1435,7 @@ mod tests {
     #[test]
     fn shrunk_layers_average_on_cpu_and_gpu() {
         let mut src = vec![0u8; 256 * 256 * 4];
-        for (i, px) in src.chunks_exact_mut(4).enumerate() {
+        for (i, px) in src.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let v = if (i % 256) % 4 == 0 { 255 } else { 0 };
             px.copy_from_slice(&[v, v, v, 255]);
         }
@@ -1453,7 +1453,9 @@ mod tests {
         let cpu = Compositor::new(64, 64).compose(&layers);
         let inner = |v: &ferrous_core::VideoFrame| -> Vec<f32> {
             v.data
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .enumerate()
                 .filter(|(i, _)| (4..60).contains(&(i % 64)) && (4..60).contains(&(i / 64)))
                 .map(|(_, p)| p[0] as f32)
@@ -1575,7 +1577,7 @@ mod tests {
             return;
         };
         let mut data = vec![0u8; 64 * 48 * 4];
-        for (i, px) in data.chunks_exact_mut(4).enumerate() {
+        for (i, px) in data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let (x, y) = (i % 64, i / 64);
             px.copy_from_slice(&[(x * 4) as u8, (y * 5) as u8, ((x + y) * 2) as u8, 255]);
         }
@@ -1693,7 +1695,7 @@ mod tests {
             return;
         };
         let mut data = vec![0u8; 32 * 24 * 4];
-        for (i, p) in data.chunks_exact_mut(4).enumerate() {
+        for (i, p) in data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let (x, y) = (i % 32, i / 32);
             p.copy_from_slice(&[(x * 8) as u8, (y * 10) as u8, 128, 255]);
         }

@@ -76,7 +76,7 @@ unsafe extern "C" fn invert_render(_: *mut c_void, f: *mut FerrousFrame, _: u64)
             f.data.add((y * f.stride) as usize),
             (f.width * 4) as usize,
         );
-        for px in row.chunks_exact_mut(4) {
+        for px in row.as_chunks_mut::<4>().0.iter_mut() {
             px[0] = 255 - px[0];
             px[1] = 255 - px[1];
             px[2] = 255 - px[2];

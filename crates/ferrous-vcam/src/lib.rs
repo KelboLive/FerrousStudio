@@ -142,7 +142,7 @@ pub fn idle_frame() -> Vec<u8> {
     let mut f = vec![0u8; FRAME_BYTES];
     let (y, uv) = f.split_at_mut(w * h);
     y.fill(40);
-    uv.chunks_exact_mut(2).for_each(|c| {
+    uv.as_chunks_mut::<2>().0.iter_mut().for_each(|c| {
         c[0] = 128;
         c[1] = 128;
     });

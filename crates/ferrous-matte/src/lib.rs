@@ -96,7 +96,7 @@ mod tests {
         let img = image::load_from_memory(&bytes).unwrap().to_rgba8();
         let (w, h) = (img.width() as usize, img.height() as usize);
         let mut bgra = img.into_raw();
-        for p in bgra.chunks_exact_mut(4) {
+        for p in bgra.as_chunks_mut::<4>().0.iter_mut() {
             p.swap(0, 2);
         }
         let mut s = Segmenter::new().unwrap();

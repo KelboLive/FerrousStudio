@@ -244,7 +244,7 @@ fn open(
                 };
             let compressed = u64::from(sub == MFVideoFormat_MJPG);
             let score = size_miss * 1_000_000 + rate_miss * 10 + compressed;
-            if best.as_ref().map_or(true, |(s, _)| score < *s) {
+            if best.as_ref().is_none_or(|(s, _)| score < *s) {
                 best = Some((score, t));
             }
         }
