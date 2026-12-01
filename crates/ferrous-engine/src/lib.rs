@@ -599,6 +599,8 @@ struct Shared {
     stop: AtomicBool,
     /// Outputs waiting for the render thread to start their GPU encoder (it owns the compositor).
     encoder_requests: Mutex<Vec<EncoderRequest>>,
+    /// Live shared encoders, keyed by canvas and exact encoded recipe (see [`EncoderKey`]).
+    encoder_hubs: Mutex<Vec<EncoderHubEntry>>,
     /// See [`Engine::nv12_stats`].
     nv12_stats: Nv12Counters,
     events: Sender<EngineEvent>,
@@ -623,6 +625,96 @@ pub struct Engine {
 
 const MAX_RECONNECTS: u32 = 10;
 const REPLAY_SEGMENT_SECS: u32 = 2;
+/// Packets a shared-encoder subscriber may fall behind before it is skipped to the next keyframe.
+/// Sized like the output's own queue (see `Output::start_with`) so normal write jitter never drops.
+const HUB_QUEUE_LIVE: usize = 16;
+const HUB_QUEUE_FILE: usize = 240;
+/// A Link receiver is expected to be slower than a file; its own join state handles gaps.
+const HUB_QUEUE_LINK: usize = 64;
+
+/// The exact identity of an encoder's bitstream recipe: two outputs share one encoder only when
+/// every field here is equal. It is `ferrous_nvenc::Config` after the same clamps
+/// `Session::initialize` applies, so two requests that differ only in a value the encoder ignores
+/// (or clamps away) still share.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EncoderKey {
+    codec: u8,
+    input: (u32, u32),
+    /// Encoded size, even and non-zero (the video processor requires even dimensions).
+    output: (u32, u32),
+    fps: u32,
+    /// Rate-control mode and its bitrate/quality, clamped like `apply_rate_control`.
+    rate: (u8, u32),
+    preset: u8,
+    keyframe_interval_frames: u32,
+    /// 0 or 20 (`Config::lookahead_depth`), not the boolean.
+    lookahead_depth: u32,
+    multipass: bool,
+    /// Effective B-frames (`Config::effective_bframes`: AV1 has none, others cap at 4).
+    bframes: u32,
+    /// Whether B-frames are used as references; only HEVC with two or more B-frames.
+    b_ref: bool,
+}
+
+impl EncoderKey {
+    fn new(c: &ferrous_render::ferrous_nvenc::Config) -> Self {
+        use ferrous_render::ferrous_nvenc::{Codec, Rate};
+        let codec = match c.codec {
+            Codec::H264 => 0,
+            Codec::Hevc => 1,
+            Codec::Av1 => 2,
+        };
+        let rate = match c.rate {
+            Rate::Cbr(k) => (0, k),
+            Rate::Vbr(k) => (1, k),
+            Rate::Quality(q) => (2, u32::from(q.clamp(1, 51))),
+            Rate::Cqp(q) => (3, u32::from(q.min(51))),
+        };
+        let even = |v: u32| (v & !1).max(2);
+        let bframes = c.effective_bframes();
+        Self {
+            codec,
+            input: (c.input.0.max(1), c.input.1.max(1)),
+            output: (even(c.output.0), even(c.output.1)),
+            fps: c.fps.max(1),
+            rate,
+            preset: c.preset.clamp(1, 7),
+            keyframe_interval_frames: c.keyframe_interval_frames.max(1),
+            lookahead_depth: c.lookahead_depth(),
+            multipass: c.multipass,
+            bframes,
+            b_ref: c.b_ref && c.codec == Codec::Hevc && bframes >= 2,
+        }
+    }
+}
+
+/// One live shared encoder: a `GpuEncoder` whose packets fan out through `hub`.
+struct EncoderHubEntry {
+    /// The program and vertical compositors are different pictures and never share.
+    vertical: bool,
+    key: EncoderKey,
+    hub: Arc<ferrous_output::PacketHub>,
+}
+
+impl EncoderHubEntry {
+    fn matches(&self, vertical: bool, key: &EncoderKey) -> bool {
+        self.vertical == vertical && &self.key == key
+    }
+}
+
+/// The hub a new consumer can join, if a live encoder already has exactly this recipe. Dead hubs
+/// (no subscribers left) are pruned first, so a later start never attaches to a stopped encoder.
+fn shared_hub(
+    entries: &mut Vec<EncoderHubEntry>,
+    vertical: bool,
+    key: &EncoderKey,
+) -> Option<Arc<ferrous_output::PacketHub>> {
+    entries.retain(|e| e.hub.has_live_subscribers());
+    entries
+        .iter()
+        .find(|e| e.matches(vertical, key))
+        .map(|e| e.hub.clone())
+}
 
 /// A GPU encoder for the render thread to start on its compositor.
 struct EncoderRequest {
@@ -733,46 +825,77 @@ fn start_zero_copy(
     format: &str,
     vertical: bool,
 ) -> anyhow::Result<Output> {
-    let state = Arc::new(Mutex::new(SinkState::Waiting(Vec::new())));
-    let sink: ferrous_render::ferrous_nvenc::Sink = {
-        let state = state.clone();
-        Box::new(move |p: ferrous_render::ferrous_nvenc::Packet<'_>| {
-            let owned = || ferrous_output::EncodedFrame {
-                data: p.data.to_vec(),
-                pts: p.pts,
-                dts: p.dts,
-                keyframe: p.keyframe,
-            };
-            let mut st = state.lock();
-            match &mut *st {
-                SinkState::Waiting(early) => {
-                    early.push(owned());
-                    // A muxer that never comes: give up after ~10 s of video.
-                    early.len() < 600
-                }
-                SinkState::Ready(out) => out.send(owned()),
-                SinkState::Cancelled => false,
-            }
-        })
+    let key = EncoderKey::new(&config);
+    let queue = if cfg.target.is_live() {
+        HUB_QUEUE_LIVE
+    } else {
+        HUB_QUEUE_FILE
     };
-    let (reply, rx) = crossbeam_channel::bounded(1);
-    shared.encoder_requests.lock().push(EncoderRequest {
-        vertical,
-        tag: None,
-        config,
-        sink,
-        reply,
-    });
-    match rx.recv_timeout(Duration::from_secs(3)) {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => anyhow::bail!(e),
-        Err(_) => {
-            *state.lock() = SinkState::Cancelled;
-            anyhow::bail!("the render thread didn't start it in time")
+    let state = Arc::new(Mutex::new(SinkState::Waiting(Vec::new())));
+    // Find or create the shared encoder under the registry lock, and subscribe while holding it:
+    // another output starting at the same time must see this hub as live, never race it empty.
+    let (hub, lease, created) = {
+        let mut hubs = shared.encoder_hubs.lock();
+        match shared_hub(&mut hubs, vertical, &key) {
+            Some(hub) => {
+                let lease = subscribe_output(&hub, &state, queue);
+                (hub, lease, false)
+            }
+            None => {
+                let hub = ferrous_output::PacketHub::new();
+                let lease = subscribe_output(&hub, &state, queue);
+                hubs.push(EncoderHubEntry {
+                    vertical,
+                    key,
+                    hub: hub.clone(),
+                });
+                (hub, lease, true)
+            }
         }
+    };
+    if created {
+        let sink: ferrous_render::ferrous_nvenc::Sink = {
+            let hub = hub.clone();
+            Box::new(move |p: ferrous_render::ferrous_nvenc::Packet<'_>| {
+                hub.publish(ferrous_output::EncodedFrame {
+                    data: Arc::from(p.data),
+                    pts: p.pts,
+                    dts: p.dts,
+                    keyframe: p.keyframe,
+                })
+            })
+        };
+        let (reply, rx) = crossbeam_channel::bounded(1);
+        shared.encoder_requests.lock().push(EncoderRequest {
+            vertical,
+            tag: None,
+            config,
+            sink,
+            reply,
+        });
+        match rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                drop(lease);
+                forget_hub_if_idle(shared, &hub);
+                *state.lock() = SinkState::Cancelled;
+                anyhow::bail!(e);
+            }
+            Err(_) => {
+                drop(lease);
+                forget_hub_if_idle(shared, &hub);
+                *state.lock() = SinkState::Cancelled;
+                anyhow::bail!("the render thread didn't start it in time");
+            }
+        }
+    } else {
+        log::info!(
+            "{}: sharing a GPU encoder with an output that has the same settings",
+            cfg.encoder.encoder
+        );
     }
     match Output::start_encoded(cfg.clone(), subscribe_all(audio, cfg), format) {
-        Ok((out, packets)) => {
+        Ok((mut out, packets)) => {
             let mut st = state.lock();
             if let SinkState::Waiting(early) = std::mem::replace(&mut *st, SinkState::Cancelled) {
                 for p in early {
@@ -782,6 +905,10 @@ fn start_zero_copy(
                 }
             }
             *st = SinkState::Ready(packets);
+            drop(st);
+            // The output owns the subscription from here on: stopping it detaches this sink, and
+            // the encoder stops only after the last output using it has gone.
+            out.add_stop_hook(Box::new(move || drop(lease)));
             log::info!(
                 "{}: encoding on the GPU inside Ferrous Studio (zero copy)",
                 cfg.encoder.encoder
@@ -789,10 +916,46 @@ fn start_zero_copy(
             Ok(out)
         }
         Err(e) => {
+            drop(lease);
+            forget_hub_if_idle(shared, &hub);
             *state.lock() = SinkState::Cancelled;
             Err(e)
         }
     }
+}
+
+/// Subscribes an output's per-sink state to a shared encoder. Delivery happens on the hub's
+/// per-subscriber thread, so a slow muxer or FFmpeg never stalls the encoder or other outputs.
+fn subscribe_output(
+    hub: &Arc<ferrous_output::PacketHub>,
+    state: &Arc<Mutex<SinkState>>,
+    queue: usize,
+) -> ferrous_output::HubLease {
+    let state = state.clone();
+    hub.subscribe(queue, move |frame| {
+        let mut st = state.lock();
+        match &mut *st {
+            SinkState::Waiting(early) => {
+                early.push(frame);
+                // A muxer that never comes: give up after ~10 s of video.
+                early.len() < 600
+            }
+            SinkState::Ready(out) => out.send(frame),
+            SinkState::Cancelled => false,
+        }
+    })
+}
+
+/// Removes a hub from the registry once no subscriber is left (its encoder stops on the next
+/// packet). A hub another output is still using is kept.
+fn forget_hub_if_idle(shared: &Shared, hub: &Arc<ferrous_output::PacketHub>) {
+    if hub.has_live_subscribers() {
+        return;
+    }
+    shared
+        .encoder_hubs
+        .lock()
+        .retain(|e| !Arc::ptr_eq(&e.hub, hub));
 }
 
 fn subscribe_all(
@@ -961,6 +1124,7 @@ impl Engine {
             source_view: Mutex::new(None),
             stop: AtomicBool::new(false),
             encoder_requests: Mutex::new(Vec::new()),
+            encoder_hubs: Mutex::new(Vec::new()),
             nv12_stats: Nv12Counters::default(),
             events: tx,
         });
@@ -1229,6 +1393,14 @@ impl Engine {
     pub fn is_streaming(&self) -> bool {
         let o = self.shared.outputs.lock();
         o.stream.is_some() || o.stream_retry.is_some() || !o.extras.is_empty()
+    }
+
+    /// How many shared GPU encoders are live (one per unique encoded recipe in use). Zero when no
+    /// output is on the in-process path, and smaller than the output count when settings match.
+    pub fn gpu_encoder_hub_count(&self) -> usize {
+        let mut hubs = self.shared.encoder_hubs.lock();
+        hubs.retain(|e| e.hub.has_live_subscribers());
+        hubs.len()
     }
 
     /// Extra destinations: (name, live, reconnecting, kbps, skipped).
@@ -2366,16 +2538,34 @@ fn render_loop(
                     }
                 } else if link_gpu_encoder_due(l.sender.has_clients(), l.gpu) {
                     if let Some(plan) = l.gpu_plan.take() {
-                        let (reply, rx) = crossbeam_channel::bounded(1);
-                        shared.encoder_requests.lock().push(EncoderRequest {
-                            vertical: false,
-                            tag: Some(l.tag),
-                            config: plan.config.clone(),
-                            sink: link_encoder_sink(&plan),
-                            reply,
-                        });
-                        l.gpu = LinkGpuState::Starting;
-                        l.gpu_reply = Some(rx);
+                        // Reuse a local encoder only for the Program picture and only when its
+                        // effective recipe is byte-for-byte the same. A Link with a different
+                        // bitrate, preset, size or GOP keeps its own low-latency encoder: sharing
+                        // it would change what the receiver sees.
+                        let key = EncoderKey::new(&plan.config);
+                        let existing = {
+                            let mut hubs = shared.encoder_hubs.lock();
+                            shared_hub(&mut hubs, false, &key)
+                        };
+                        if let Some(hub) = existing {
+                            l.gpu_lease = Some(hub.subscribe(HUB_QUEUE_LINK, link_hub_sink(&plan)));
+                            l.gpu = LinkGpuState::Attached;
+                            log::info!(
+                                "Ferrous Link \"{}\": sharing a local GPU encoder with the same settings",
+                                l.cfg.name
+                            );
+                        } else {
+                            let (reply, rx) = crossbeam_channel::bounded(1);
+                            shared.encoder_requests.lock().push(EncoderRequest {
+                                vertical: false,
+                                tag: Some(l.tag),
+                                config: plan.config.clone(),
+                                sink: link_encoder_sink(&plan),
+                                reply,
+                            });
+                            l.gpu = LinkGpuState::Starting;
+                            l.gpu_reply = Some(rx);
+                        }
                     } else {
                         l.gpu = LinkGpuState::Ffmpeg;
                     }
@@ -3449,6 +3639,9 @@ struct ActiveLink {
     gpu_plan: Option<LinkGpuPlan>,
     /// The render thread's reply while `Starting`.
     gpu_reply: Option<Receiver<Result<(), String>>>,
+    /// Set when this Link shares an output's encoder (no NVENC session of its own). Dropping the
+    /// lease detaches only this Link; the shared encoder keeps running for the output.
+    gpu_lease: Option<ferrous_output::HubLease>,
 }
 
 impl Drop for ActiveLink {
@@ -3582,6 +3775,7 @@ fn sync_links(shared: &Shared, audio: &AudioEngine, settings: &Settings) {
                     },
                     gpu_plan: plan,
                     gpu_reply: None,
+                    gpu_lease: None,
                 });
             }
             Err(e) => {
@@ -3654,16 +3848,26 @@ fn start_link_sender(
     Ok((ferrous_link::LinkSender::start(sc)?, None))
 }
 
-/// The sink for a Link's in-process encoder: MPEG-TS into its sender's stream input.
-fn link_encoder_sink(plan: &LinkGpuPlan) -> ferrous_render::ferrous_nvenc::Sink {
+/// An `EsMux` and the sender stream input for a Link's in-process encoder.
+fn link_mux_parts(
+    plan: &LinkGpuPlan,
+) -> (
+    ferrous_output::es_mux::EsMux,
+    crossbeam_channel::Sender<Vec<u8>>,
+) {
     use ferrous_render::ferrous_nvenc::Codec;
     let kind = if plan.config.codec == Codec::Hevc {
         ferrous_output::es_mux::EsKind::Hevc
     } else {
         ferrous_output::es_mux::EsKind::H264
     };
-    let mut mux = ferrous_output::es_mux::EsMux::new(kind, plan.config.fps, plan.config.output);
-    let input = plan.input.clone();
+    let mux = ferrous_output::es_mux::EsMux::new(kind, plan.config.fps, plan.config.output);
+    (mux, plan.input.clone())
+}
+
+/// The sink for a Link's in-process encoder: MPEG-TS into its sender's stream input.
+fn link_encoder_sink(plan: &LinkGpuPlan) -> ferrous_render::ferrous_nvenc::Sink {
+    let (mut mux, input) = link_mux_parts(plan);
     Box::new(move |p| {
         let mut buf = Vec::with_capacity(p.data.len() + p.data.len() / 180 * 8 + 1024);
         mux.frame(p.data, p.pts, p.dts, p.keyframe, &mut buf);
@@ -3673,6 +3877,23 @@ fn link_encoder_sink(plan: &LinkGpuPlan) -> ferrous_render::ferrous_nvenc::Sink 
             Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => false,
         }
     })
+}
+
+/// The same sink for a Link that shares an output's encoder: packets arrive already owned by the
+/// hub (and rebased to this Link's join keyframe).
+fn link_hub_sink(
+    plan: &LinkGpuPlan,
+) -> impl FnMut(ferrous_output::EncodedFrame) -> bool + Send + 'static {
+    let (mut mux, input) = link_mux_parts(plan);
+    move |p: ferrous_output::EncodedFrame| {
+        let mut buf = Vec::with_capacity(p.data.len() + p.data.len() / 180 * 8 + 1024);
+        mux.frame(&p.data, p.pts, p.dts, p.keyframe, &mut buf);
+        match input.send_timeout(buf, Duration::from_millis(500)) {
+            Ok(()) => true,
+            Err(crossbeam_channel::SendTimeoutError::Timeout(_)) => true, // a stalled receiver; it rejoins at a keyframe
+            Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => false,
+        }
+    }
 }
 
 /// Restarts a Link through FFmpeg when its in-process GPU encoder couldn't start, on a worker so the
@@ -3737,6 +3958,7 @@ fn restart_link_with_ffmpeg(
                     gpu: LinkGpuState::Ffmpeg,
                     gpu_plan: None,
                     gpu_reply: None,
+                    gpu_lease: None,
                 });
             }
             let _ = shared.events.try_send(EngineEvent::Info(format!(
@@ -5443,6 +5665,211 @@ mod zero_copy_tests {
         cfg.encoder.custom_args.clear();
         cfg.video.zero_copy_encoding = false;
         assert!(zero_copy_config(&cfg).is_none());
+    }
+
+    // ---- shared encoder keys -------------------------------------------------------------
+
+    fn base_config() -> ferrous_render::ferrous_nvenc::Config {
+        use ferrous_render::ferrous_nvenc::{Codec, Config, Rate};
+        Config {
+            codec: Codec::H264,
+            input: (1920, 1080),
+            output: (1920, 1080),
+            fps: 60,
+            rate: Rate::Cbr(6000),
+            preset: 5,
+            keyframe_interval_frames: 120,
+            lookahead: false,
+            multipass: false,
+            bframes: 2,
+            b_ref: false,
+        }
+    }
+
+    #[test]
+    fn encoder_key_ignores_values_the_encoder_clamps_away() {
+        use ferrous_render::ferrous_nvenc::{Codec, Rate};
+        let base = base_config();
+        let key = EncoderKey::new(&base);
+
+        // fps is `max(1)`.
+        let (mut a, mut b) = (base.clone(), base.clone());
+        a.fps = 0;
+        b.fps = 1;
+        assert_eq!(EncoderKey::new(&a), EncoderKey::new(&b));
+        // Keyframe interval is `max(1)`.
+        a.keyframe_interval_frames = 0;
+        b.keyframe_interval_frames = 1;
+        assert_eq!(EncoderKey::new(&a), EncoderKey::new(&b));
+        // Preset is clamped to 1–7.
+        a.preset = 99;
+        b.preset = 7;
+        assert_eq!(EncoderKey::new(&a), EncoderKey::new(&b));
+        // Output is even (the video processor requires it).
+        a.output = (1921, 1079);
+        b.output = (1920, 1078);
+        assert_eq!(EncoderKey::new(&a), EncoderKey::new(&b));
+        // H.264/HEVC cap at four B-frames.
+        a.bframes = 9;
+        b.bframes = 4;
+        assert_eq!(EncoderKey::new(&a), EncoderKey::new(&b));
+        assert_ne!(EncoderKey::new(&a), key, "four B-frames is not two");
+
+        // Quality clamps to 1–51 and CQP to 51, exactly like `apply_rate_control`.
+        let mut q = base.clone();
+        q.rate = Rate::Quality(0);
+        let mut q2 = base.clone();
+        q2.rate = Rate::Quality(1);
+        assert_eq!(EncoderKey::new(&q), EncoderKey::new(&q2));
+        let mut cqp = base.clone();
+        cqp.rate = Rate::Cqp(80);
+        let mut cqp2 = base.clone();
+        cqp2.rate = Rate::Cqp(51);
+        assert_eq!(EncoderKey::new(&cqp), EncoderKey::new(&cqp2));
+        assert_ne!(EncoderKey::new(&q), EncoderKey::new(&cqp));
+
+        // AV1 has no B-frames, so a requested depth does not make a distinct recipe.
+        let mut av1 = base.clone();
+        av1.codec = Codec::Av1;
+        av1.bframes = 3;
+        let mut av1b = av1.clone();
+        av1b.bframes = 0;
+        assert_eq!(EncoderKey::new(&av1), EncoderKey::new(&av1b));
+    }
+
+    #[test]
+    fn encoder_key_separates_every_effective_difference() {
+        use ferrous_render::ferrous_nvenc::{Codec, Rate};
+        let base = base_config();
+        let key = EncoderKey::new(&base);
+        let changes: Vec<(
+            &str,
+            Box<dyn Fn(&mut ferrous_render::ferrous_nvenc::Config)>,
+        )> = vec![
+            ("codec", Box::new(|c| c.codec = Codec::Hevc)),
+            ("canvas", Box::new(|c| c.input = (1280, 720))),
+            ("encoded size", Box::new(|c| c.output = (1280, 720))),
+            ("fps", Box::new(|c| c.fps = 30)),
+            ("rate mode", Box::new(|c| c.rate = Rate::Vbr(6000))),
+            ("bitrate", Box::new(|c| c.rate = Rate::Cbr(8000))),
+            ("quality", Box::new(|c| c.rate = Rate::Quality(20))),
+            ("preset", Box::new(|c| c.preset = 6)),
+            ("gop", Box::new(|c| c.keyframe_interval_frames = 240)),
+            ("look-ahead", Box::new(|c| c.lookahead = true)),
+            ("multipass", Box::new(|c| c.multipass = true)),
+            ("b-frames", Box::new(|c| c.bframes = 3)),
+        ];
+        for (what, change) in changes {
+            let mut c = base.clone();
+            change(&mut c);
+            assert_ne!(EncoderKey::new(&c), key, "{what} must not share");
+        }
+    }
+
+    #[test]
+    fn b_frame_references_only_count_for_hevc_with_two_b_frames() {
+        use ferrous_render::ferrous_nvenc::Codec;
+        let mut base = base_config();
+        base.b_ref = true;
+        let h264 = EncoderKey::new(&base);
+        base.codec = Codec::Hevc;
+        let hevc = EncoderKey::new(&base);
+        assert!(!h264.b_ref, "H.264 never uses B-frame references");
+        assert!(hevc.b_ref);
+        base.bframes = 1;
+        assert!(!EncoderKey::new(&base).b_ref, "needs two B-frames");
+    }
+
+    #[test]
+    fn a_cbr_stream_and_replay_share_while_the_recording_stays_separate() {
+        let stream = tiktok(1080, 1920);
+        let mut replay = stream.clone();
+        replay.target = Target::Replay {
+            dir: PathBuf::from("replay"),
+            segment_secs: 2,
+            count: 3,
+        };
+        let mut record = stream.clone();
+        record.target = Target::File {
+            path: PathBuf::from("out.mkv"),
+            format: ferrous_core::RecordingFormat::Mkv,
+        };
+        let (stream, _) = zero_copy_config(&stream).expect("zero copy applies");
+        let (replay, _) = zero_copy_config(&replay).expect("zero copy applies");
+        let (record, _) = zero_copy_config(&record).expect("zero copy applies");
+        let keys = [
+            EncoderKey::new(&stream),
+            EncoderKey::new(&replay),
+            EncoderKey::new(&record),
+        ];
+        // With CBR, 2 s GOP, no look-ahead and the same B-frames, the replay buffer's recipe is
+        // exactly the stream's, so it attaches instead of opening a third session.
+        assert_eq!(keys[0], keys[1], "replay shares the stream's exact recipe");
+        // A recording uses B-frame references and multipass, so it keeps its own encoder.
+        assert_ne!(keys[0], keys[2]);
+        let mut unique: Vec<&EncoderKey> = Vec::new();
+        for k in &keys {
+            if !unique.iter().any(|u| *u == k) {
+                unique.push(k);
+            }
+        }
+        assert_eq!(unique.len(), 2, "three consumers, two encoder sessions");
+
+        // Two identical extra destinations share one encoder as well.
+        let extra = tiktok(1080, 1920);
+        let (extra_a, _) = zero_copy_config(&extra).expect("zero copy applies");
+        let (extra_b, _) = zero_copy_config(&extra).expect("zero copy applies");
+        assert_eq!(EncoderKey::new(&extra_a), EncoderKey::new(&extra_b));
+    }
+
+    #[test]
+    fn shared_hub_matches_only_the_same_canvas_and_recipe() {
+        use ferrous_render::ferrous_nvenc::{Codec, Rate};
+        let base = base_config();
+        let key = EncoderKey::new(&base);
+        let hub = ferrous_output::PacketHub::new();
+        let lease = hub.subscribe(4, |_| true);
+        let mut entries = vec![EncoderHubEntry {
+            vertical: false,
+            key: key.clone(),
+            hub: hub.clone(),
+        }];
+
+        let found = shared_hub(&mut entries, false, &key).expect("same recipe shares");
+        assert!(Arc::ptr_eq(&found, &hub));
+
+        // A different bitrate is a different encoder (a Link must never downgrade to share).
+        let mut faster = base.clone();
+        faster.rate = Rate::Vbr(40000);
+        assert!(shared_hub(&mut entries, false, &EncoderKey::new(&faster)).is_none());
+        // Program and vertical are different pictures even at the same size.
+        assert!(shared_hub(&mut entries, true, &key).is_none());
+        // A Link's low-latency config at the same bitrate is still distinct (no B-frames here).
+        let mut link = base.clone();
+        link.codec = Codec::H264;
+        link.rate = Rate::Vbr(6000);
+        link.preset = 6;
+        link.keyframe_interval_frames = 120;
+        link.bframes = 0;
+        assert!(shared_hub(&mut entries, false, &EncoderKey::new(&link)).is_none());
+
+        // A Link whose config is exactly a running output's does share it (Program only).
+        let link_hub = ferrous_output::PacketHub::new();
+        let link_lease = link_hub.subscribe(4, |_| true);
+        let link_key = EncoderKey::new(&link);
+        entries.push(EncoderHubEntry {
+            vertical: false,
+            key: link_key.clone(),
+            hub: link_hub.clone(),
+        });
+        let found = shared_hub(&mut entries, false, &link_key).expect("an exact match shares");
+        assert!(Arc::ptr_eq(&found, &link_hub));
+        drop(link_lease);
+
+        // Once the last subscriber leaves, the dead hubs are pruned and never joined.
+        drop(lease);
+        assert!(shared_hub(&mut entries, false, &key).is_none());
+        assert!(entries.is_empty(), "dead hubs are pruned");
     }
 }
 

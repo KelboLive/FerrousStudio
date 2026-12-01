@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, Sender, TrySendError};
+use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
 use ferrous_core::{
     AudioCodec, ConversionMode, EncoderSettings, RecordingFormat, VideoFrame, VideoSettings,
 };
@@ -545,8 +545,11 @@ enum VideoIn {
 }
 
 /// One compressed frame from Ferrous's own encoder, in decode order (see [`es_mux::EsMux::frame`]).
+///
+/// `data` is shared between every sink of a [`PacketHub`], so an encoder's packet is copied once.
+#[derive(Clone, Debug)]
 pub struct EncodedFrame {
-    pub data: Vec<u8>,
+    pub data: Arc<[u8]>,
     pub pts: u64,
     pub dts: i64,
     pub keyframe: bool,
@@ -564,6 +567,17 @@ pub struct PacketSink {
     timeout: Duration,
 }
 
+/// The result of a non-blocking [`PacketSink::try_send`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Offer {
+    /// Queued for the output.
+    Accepted,
+    /// The output is behind; the caller must drop this packet and resume at a keyframe.
+    Full,
+    /// The output has stopped.
+    Closed,
+}
+
 impl PacketSink {
     /// Queues one compressed frame. Blocks briefly if FFmpeg is behind (the encoder must not lose
     /// packets: every later frame depends on the earlier ones). False once the output has stopped.
@@ -579,6 +593,201 @@ impl PacketSink {
             }
             Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => false,
         }
+    }
+
+    /// Queues one compressed frame without waiting. A full queue means the output is behind; the
+    /// caller (a shared encoder's sink) drops the rest of the GOP rather than stalling the encoder
+    /// and every other output fed by it.
+    pub fn try_send(&self, packet: EncodedFrame) -> Offer {
+        if self.closed.load(Ordering::Relaxed) {
+            return Offer::Closed;
+        }
+        match self.tx.try_send(VideoIn::Packet(packet)) {
+            Ok(()) => Offer::Accepted,
+            Err(TrySendError::Full(_)) => Offer::Full,
+            Err(TrySendError::Disconnected(_)) => Offer::Closed,
+        }
+    }
+
+    /// Whether the output has begun stopping, so a shared encoder can drop this subscriber.
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Relaxed)
+    }
+}
+
+/// A subscriber's handle to a [`PacketHub`]. Dropping it detaches the subscriber (the encoder keeps
+/// running while any other subscriber remains, and stops when the last one leaves).
+pub struct HubLease {
+    hub: std::sync::Weak<PacketHub>,
+    id: u64,
+}
+
+impl Drop for HubLease {
+    fn drop(&mut self) {
+        if let Some(hub) = self.hub.upgrade() {
+            hub.unsubscribe(self.id);
+        }
+    }
+}
+
+impl std::fmt::Debug for HubLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HubLease").field("id", &self.id).finish()
+    }
+}
+
+/// Fans one encoder's compressed packets out to several sinks.
+///
+/// The encoder thread calls [`publish`](PacketHub::publish) and must never block: each subscriber
+/// has its own bounded queue and delivery thread, so a slow (or dead) output cannot stall the
+/// others. Packets are copied once (`Arc<[u8]>`) and every subscriber gets the same bytes.
+///
+/// A subscriber starts on a keyframe and at its own zero PTS, which is what lets an output (or a
+/// replay) join an encoder that has been running for a while without seeing timestamps jump. A
+/// subscriber that falls a whole queue behind resumes at the next keyframe, never mid-GOP.
+pub struct PacketHub {
+    inner: Mutex<HubInner>,
+}
+
+struct HubInner {
+    subs: Vec<HubSub>,
+    next_id: u64,
+}
+
+struct HubSub {
+    id: u64,
+    tx: Sender<EncodedFrame>,
+    alive: Arc<AtomicBool>,
+    need_keyframe: bool,
+    base_pts: Option<u64>,
+    skipped: Arc<AtomicU64>,
+}
+
+impl PacketHub {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(HubInner {
+                subs: Vec::new(),
+                next_id: 1,
+            }),
+        })
+    }
+
+    /// Subscribes `sink` (called on its own thread, never on the encoder thread). `queue` bounds
+    /// how many packets it may fall behind before being skipped to the next keyframe.
+    pub fn subscribe<S>(self: &Arc<Self>, queue: usize, mut sink: S) -> HubLease
+    where
+        S: FnMut(EncodedFrame) -> bool + Send + 'static,
+    {
+        let (tx, rx) = bounded(queue.max(1));
+        let alive = Arc::new(AtomicBool::new(true));
+        let thread_alive = alive.clone();
+        let spawned = thread::Builder::new()
+            .name("hub-sink".into())
+            .spawn(move || {
+                while let Ok(frame) = rx.recv() {
+                    if !sink(frame) {
+                        break;
+                    }
+                }
+                thread_alive.store(false, Ordering::Relaxed);
+            });
+        let id = {
+            let mut inner = self.inner.lock();
+            let id = inner.next_id;
+            inner.next_id += 1;
+            inner.subs.push(HubSub {
+                id,
+                tx,
+                alive,
+                need_keyframe: true,
+                base_pts: None,
+                skipped: Arc::new(AtomicU64::new(0)),
+            });
+            id
+        };
+        if spawned.is_err() {
+            // Without a delivery thread the queue would never drain: detach it.
+            self.unsubscribe(id);
+        }
+        HubLease {
+            hub: Arc::downgrade(self),
+            id,
+        }
+    }
+
+    /// Delivers one packet to every live subscriber. Returns false when nobody is left, which is
+    /// the signal for the encoder to stop.
+    pub fn publish(&self, frame: EncodedFrame) -> bool {
+        let mut inner = self.inner.lock();
+        if inner.subs.is_empty() {
+            return false;
+        }
+        for sub in &mut inner.subs {
+            if !sub.alive.load(Ordering::Relaxed) {
+                continue;
+            }
+            if sub.need_keyframe {
+                if !frame.keyframe {
+                    sub.skipped.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                sub.need_keyframe = false;
+                sub.base_pts = Some(frame.pts);
+            }
+            let base = sub.base_pts.unwrap_or(frame.pts);
+            let out = EncodedFrame {
+                data: frame.data.clone(),
+                pts: frame.pts.saturating_sub(base),
+                dts: frame.dts - base as i64,
+                keyframe: frame.keyframe,
+            };
+            match sub.tx.try_send(out) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) => {
+                    // Drop the rest of the GOP: forwarding a P-frame whose references were
+                    // skipped would corrupt everything after it. The next keyframe resumes.
+                    sub.need_keyframe = true;
+                    sub.skipped.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    sub.alive.store(false, Ordering::Relaxed);
+                }
+            }
+        }
+        inner.subs.retain(|s| s.alive.load(Ordering::Relaxed));
+        !inner.subs.is_empty()
+    }
+
+    /// Detaches one subscriber (idempotent; dropping its [`HubLease`] does this).
+    pub fn unsubscribe(&self, id: u64) {
+        let mut inner = self.inner.lock();
+        if let Some(i) = inner.subs.iter().position(|s| s.id == id) {
+            inner.subs.remove(i); // dropping the sender ends its delivery thread
+        }
+    }
+
+    /// Whether any subscriber is still attached (callers use this to stop joining dead encoders).
+    pub fn has_live_subscribers(&self) -> bool {
+        let mut inner = self.inner.lock();
+        inner.subs.retain(|s| s.alive.load(Ordering::Relaxed));
+        !inner.subs.is_empty()
+    }
+
+    pub fn subscriber_count(&self) -> usize {
+        let mut inner = self.inner.lock();
+        inner.subs.retain(|s| s.alive.load(Ordering::Relaxed));
+        inner.subs.len()
+    }
+
+    /// Packets skipped for one subscriber so far (a slow output or the wait for a join keyframe).
+    pub fn skipped(&self, lease: &HubLease) -> u64 {
+        let inner = self.inner.lock();
+        inner
+            .subs
+            .iter()
+            .find(|s| s.id == lease.id)
+            .map_or(0, |s| s.skipped.load(Ordering::Relaxed))
     }
 }
 
@@ -599,6 +808,8 @@ pub struct Output {
     child: Arc<Mutex<Child>>,
     audio_stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
+    /// Run exactly once when this output stops (a shared encoder's subscription lease lives here).
+    stop_hooks: Vec<Box<dyn FnOnce() + Send>>,
     pub target: Target,
     started: Instant,
 }
@@ -886,6 +1097,7 @@ impl Output {
                 t.extend(audio_threads);
                 t
             },
+            stop_hooks: Vec::new(),
             target: cfg.target,
             started: Instant::now(),
         })
@@ -948,6 +1160,19 @@ impl Output {
         self.nv12_input
     }
 
+    /// Registers a callback that runs exactly once when the output stops (gracefully or because it
+    /// is dropped). A shared encoder keeps its subscription lease here so the last output to stop
+    /// is the one that ends the encoder.
+    pub fn add_stop_hook(&mut self, hook: Box<dyn FnOnce() + Send>) {
+        self.stop_hooks.push(hook);
+    }
+
+    fn run_stop_hooks(&mut self) {
+        for hook in self.stop_hooks.drain(..) {
+            hook();
+        }
+    }
+
     /// The size of the NV12 picture this output takes from the compositor when it takes one
     /// (the encoder input size, which may be a scaled version of the canvas).
     pub fn nv12_size(&self) -> (u32, u32) {
@@ -969,6 +1194,9 @@ impl Output {
     }
 
     fn shutdown(&mut self) -> anyhow::Result<()> {
+        // Detach from a shared encoder first: the output is stopping, so its subscriber must not
+        // hold the encoder open while FFmpeg drains (and the last one to stop ends the encoder).
+        self.run_stop_hooks();
         self.video_tx.take();
         self.video_closed.store(true, Ordering::Relaxed);
         self.audio_stop.store(true, Ordering::Relaxed);
@@ -1682,5 +1910,186 @@ mod tests {
             .collect();
         assert_eq!(got, vec![1.0, -2.5, 3.25]);
         writer.join().unwrap();
+    }
+
+    // ---- shared encoder hub -------------------------------------------------------------
+
+    fn frame(pts: u64, keyframe: bool, tag: u8) -> (EncodedFrame, Arc<[u8]>) {
+        let data: Arc<[u8]> = Arc::from(vec![tag; 8]);
+        let f = EncodedFrame {
+            data: data.clone(),
+            pts,
+            dts: pts as i64,
+            keyframe,
+        };
+        (f, data)
+    }
+
+    /// Collects `want` packets from a hub subscriber, waiting for its delivery thread.
+    fn collect(rx: &Receiver<EncodedFrame>, want: usize) -> Vec<EncodedFrame> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut out = Vec::new();
+        while out.len() < want && Instant::now() < deadline {
+            if let Ok(p) = rx.recv_timeout(Duration::from_millis(20)) {
+                out.push(p);
+            }
+        }
+        out
+    }
+
+    /// Two sinks get byte-identical packets from one publish, and both share the one allocation.
+    #[test]
+    fn hub_delivers_identical_packets_to_every_sink() {
+        let hub = PacketHub::new();
+        let (tx_a, rx_a) = bounded(16);
+        let (tx_b, rx_b) = bounded(16);
+        let _a = hub.subscribe(16, move |p| tx_a.send(p).is_ok());
+        let _b = hub.subscribe(16, move |p| tx_b.send(p).is_ok());
+        let (f, alloc) = frame(0, true, 7);
+        assert!(hub.publish(f));
+        let (f, _) = frame(1, false, 9);
+        assert!(hub.publish(f));
+        let a = collect(&rx_a, 2);
+        let b = collect(&rx_b, 2);
+        assert_eq!(a.len(), 2);
+        assert_eq!(b.len(), 2);
+        for (x, y) in a.iter().zip(&b) {
+            assert_eq!(x.data, y.data);
+            assert_eq!((x.pts, x.dts, x.keyframe), (y.pts, y.dts, y.keyframe));
+        }
+        assert!(Arc::ptr_eq(&a[0].data, &alloc), "one packet, one copy");
+        assert!(Arc::ptr_eq(&a[0].data, &b[0].data));
+    }
+    /// A sink that is already slow (its delivery thread is blocked) never stalls `publish`, and it
+    /// resumes on a keyframe with its own zero PTS while the fast sink sees every packet.
+    #[test]
+    fn hub_slow_sink_does_not_block_and_resumes_at_a_keyframe() {
+        let hub = PacketHub::new();
+        let (release, released) = bounded::<()>(1);
+        let (started, running) = bounded::<()>(1);
+        let (slow_tx, slow_rx) = bounded(16);
+        let mut first = true;
+        let _slow = hub.subscribe(1, move |p| {
+            if first {
+                first = false;
+                let _ = started.send(());
+                let _ = released.recv(); // block this subscriber's delivery thread
+            }
+            slow_tx.send(p).is_ok()
+        });
+        let (fast_tx, fast_rx) = bounded(64);
+        let _fast = hub.subscribe(64, move |p| fast_tx.send(p).is_ok());
+
+        let (f, _) = frame(0, true, 1);
+        assert!(hub.publish(f));
+        running.recv_timeout(Duration::from_secs(1)).unwrap();
+        let started = Instant::now();
+        for pts in 1..40 {
+            let (f, _) = frame(pts, false, 1);
+            assert!(hub.publish(f), "the slow sink must not stall the hub");
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "publish blocked on a stalled subscriber"
+        );
+        assert_eq!(
+            collect(&fast_rx, 40).len(),
+            40,
+            "the fast sink got every packet"
+        );
+        assert!(
+            hub.publish(frame(100, false, 1).0),
+            "drops until a keyframe"
+        );
+        assert!(hub.publish(frame(101, true, 1).0), "a full queue drops it");
+        release.send(()).unwrap();
+        // The slow sink drains what it queued: the join keyframe, then one P-frame.
+        let drained = collect(&slow_rx, 2);
+        assert_eq!(drained.len(), 2);
+        assert_eq!(drained[0].pts, 0);
+        assert_eq!(drained[1].pts, 1);
+        // With room again, the next keyframe resumes it at its own zero.
+        assert!(hub.publish(frame(200, true, 1).0));
+        let resumed = collect(&slow_rx, 1);
+        assert_eq!(resumed.len(), 1);
+        assert!(resumed[0].keyframe);
+        assert_eq!(resumed[0].pts, 0, "a resumed sink starts at its own zero");
+        assert!(hub.publish(frame(201, false, 1).0));
+        let next = collect(&slow_rx, 1);
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].pts, 1);
+    }
+
+    /// A sink that reports failure is removed; the other keeps running. The hub reports "empty"
+    /// only after the last one leaves, which is what stops the encoder.
+    #[test]
+    fn hub_sink_failure_leaves_the_other_running() {
+        let hub = PacketHub::new();
+        let (keep_tx, keep_rx) = bounded(16);
+        let keep = hub.subscribe(16, move |p| keep_tx.send(p).is_ok());
+        let fails = hub.subscribe(16, |_| false);
+        assert!(hub.publish(frame(0, true, 1).0));
+        // Give the failing delivery thread a moment to observe the packet and exit.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while hub.subscriber_count() != 1 {
+            assert!(Instant::now() < deadline, "failed sink was not removed");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            hub.publish(frame(1, false, 2).0),
+            "the survivor keeps going"
+        );
+        assert_eq!(collect(&keep_rx, 2).len(), 2);
+        drop(fails);
+        drop(keep);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while hub.has_live_subscribers() {
+            assert!(
+                Instant::now() < deadline,
+                "lease did not detach the last sink"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !hub.publish(frame(2, false, 3).0),
+            "no sink -> stop encoder"
+        );
+    }
+
+    /// A subscriber that joins mid-stream waits for a keyframe and then starts at PTS 0, while the
+    /// streams already attached keep their timestamps untouched.
+    #[test]
+    fn hub_late_sink_starts_on_a_keyframe_at_zero() {
+        let hub = PacketHub::new();
+        let (first_tx, first_rx) = bounded(64);
+        let _first = hub.subscribe(64, move |p| first_tx.send(p).is_ok());
+        for pts in 0..10 {
+            assert!(hub.publish(frame(pts, pts == 0, 1).0));
+        }
+        let (late_tx, late_rx) = bounded(64);
+        let _late = hub.subscribe(64, move |p| late_tx.send(p).is_ok());
+        for pts in 10..20 {
+            assert!(hub.publish(frame(pts, false, 2).0));
+        }
+        assert_eq!(
+            std::iter::from_fn(|| late_rx.try_recv().ok()).count(),
+            0,
+            "no join mid-GOP"
+        );
+        assert!(hub.publish(frame(20, true, 3).0));
+        for pts in 21..23 {
+            assert!(hub.publish(frame(pts, false, 3).0));
+        }
+        let late = collect(&late_rx, 3);
+        assert_eq!(late[0].pts, 0);
+        assert!(late[0].keyframe);
+        assert_eq!(late[1].pts, 1);
+        let first = collect(&first_rx, 23);
+        assert_eq!(first[0].pts, 0);
+        assert_eq!(
+            first.last().unwrap().pts,
+            22,
+            "the first sink is not rebased"
+        );
     }
 }
