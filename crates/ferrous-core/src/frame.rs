@@ -204,6 +204,7 @@ impl FramePool {
     /// The buffer's bytes are uninitialised. The caller must write every one of the `len` bytes
     /// before reading any of them; reading uninitialised memory is undefined behaviour. A recycled
     /// buffer instead holds an old frame, so it must be overwritten just the same.
+    #[allow(clippy::uninit_vec)] // intentional: the caller overwrites every byte before reading
     pub unsafe fn take_uninit(&mut self, len: usize) -> Vec<u8> {
         match self.recycle(len) {
             Some(v) => v,
