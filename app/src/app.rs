@@ -13,6 +13,7 @@ use ferrous_core::{
     TransitionDirection, TransitionKind,
 };
 use ferrous_engine::{Engine, EngineEvent};
+use parking_lot::{Condvar, Mutex};
 
 use crate::settings_ui::{self, ProbeState, SettingsAction, SettingsWindow, SharedProbe};
 use crate::widgets::{self, fmt_duration};
@@ -20,6 +21,14 @@ use crate::{fx, theme};
 
 /// GoXLR detection backs off to a slow probe after this many misses in a row (a minute).
 const GOXLR_MISSES_BEFORE_BACKOFF: u32 = 20;
+
+/// How often the scene autosave may compare the whole collection (deep `PartialEq`): often enough
+/// to notice the last edit quickly, cheap enough to stay off every frame.
+const SCENE_COMPARE_INTERVAL: Duration = Duration::from_millis(250);
+
+/// The shortest gap between scene autosaves: a burst of edits is written once, 2 s after the
+/// previous write.
+const SCENE_SAVE_DEBOUNCE: Duration = Duration::from_secs(2);
 
 /// The window's frame cap, shared with the threads that wake the UI (the engine's preview
 /// frames).
@@ -79,6 +88,297 @@ impl FramePace {
         } else {
             ctx.request_repaint_after(wait);
         }
+    }
+}
+
+/// Throttles the scene autosave: the deep comparison runs at most 4 times a second, and a write
+/// waits 2 s after the previous one.
+struct SceneSaveGate {
+    last_compare: Instant,
+    last_save: Instant,
+}
+
+impl SceneSaveGate {
+    fn new(now: Instant) -> Self {
+        Self {
+            last_compare: now,
+            last_save: now,
+        }
+    }
+
+    /// Whether this frame should compare `scenes` with the last written snapshot.
+    fn compare_due(&mut self, now: Instant) -> bool {
+        if now.saturating_duration_since(self.last_compare) < SCENE_COMPARE_INTERVAL {
+            return false;
+        }
+        self.last_compare = now;
+        true
+    }
+
+    /// Whether a changed collection may be written now (the 2 s debounce has elapsed).
+    fn save_due(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.last_save) >= SCENE_SAVE_DEBOUNCE
+    }
+
+    /// A write was scheduled (or an explicit save happened).
+    fn saved(&mut self, now: Instant) {
+        self.last_save = now;
+        self.last_compare = now;
+    }
+}
+
+/// One scene collection snapshot for the writer thread.
+struct SceneSaveJob {
+    path: std::path::PathBuf,
+    scenes: Arc<SceneCollection>,
+    /// Explicit saves and exit fsync before the rename; autosaves only need the atomic rename.
+    sync: bool,
+}
+
+type SceneWriter = dyn Fn(&SceneSaveJob) + Send + Sync;
+
+#[derive(Default)]
+struct SceneSaverState {
+    /// The newest snapshot waiting to be written. A newer edit replaces it, so a burst of edits
+    /// coalesces into one write instead of growing a queue.
+    pending: Option<(u64, SceneSaveJob)>,
+    /// The id of the newest job the writer has finished.
+    finished: u64,
+    closed: bool,
+}
+
+/// Writes scene collections on one background thread. The UI thread only clones the collection
+/// once when it schedules a write; serialising and the file I/O happen here.
+struct SceneSaver {
+    state: Arc<(Mutex<SceneSaverState>, Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    /// Id of the newest scheduled job (only touched by the UI thread).
+    queued: u64,
+    /// Kept for the no-worker fallback; the thread owns a clone.
+    writer: Arc<SceneWriter>,
+}
+
+impl SceneSaver {
+    fn new() -> Self {
+        Self::with_writer(Arc::new(write_scene_job))
+    }
+
+    fn with_writer(writer: Arc<SceneWriter>) -> Self {
+        let state: Arc<(Mutex<SceneSaverState>, Condvar)> = Arc::new(Default::default());
+        let thread = {
+            let state = state.clone();
+            let writer = writer.clone();
+            std::thread::Builder::new()
+                .name("ferrous-scene-save".into())
+                .spawn(move || scene_writer_loop(state, writer))
+                .map_err(|e| log::warn!("couldn't start the scene writer: {e}"))
+                .ok()
+        };
+        Self {
+            state,
+            thread,
+            queued: 0,
+            writer,
+        }
+    }
+
+    /// Queues `job`, replacing any older snapshot not yet being written.
+    fn schedule(&mut self, job: SceneSaveJob) {
+        let id = self.queued + 1;
+        self.queued = id;
+        let (lock, wake) = &*self.state;
+        let mut state = lock.lock();
+        if self.thread.is_none() {
+            // The worker couldn't start: write here rather than lose the edit.
+            state.finished = id;
+            drop(state);
+            (self.writer)(&job);
+            return;
+        }
+        state.pending = Some((id, job));
+        wake.notify_one();
+    }
+
+    /// Waits until every scheduled write has finished. Explicit saves and exit use this so a stale
+    /// background snapshot can't land after the newest one (or after a rename).
+    fn flush(&mut self) {
+        let target = self.queued;
+        if target == 0 {
+            return;
+        }
+        let (lock, wake) = &*self.state;
+        let mut state = lock.lock();
+        while state.finished < target {
+            if self.thread.as_ref().is_some_and(|t| t.is_finished()) {
+                // The worker stopped unexpectedly: write what is still pending here so the last
+                // edit isn't lost.
+                if let Some((id, job)) = state.pending.take() {
+                    state.finished = id;
+                    drop(state);
+                    (self.writer)(&job);
+                }
+                break;
+            }
+            wake.wait_for(&mut state, Duration::from_millis(200));
+        }
+    }
+}
+
+impl Drop for SceneSaver {
+    fn drop(&mut self) {
+        self.flush();
+        {
+            let (lock, wake) = &*self.state;
+            lock.lock().closed = true;
+            wake.notify_all();
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn scene_writer_loop(state: Arc<(Mutex<SceneSaverState>, Condvar)>, writer: Arc<SceneWriter>) {
+    let (lock, wake) = &*state;
+    loop {
+        let (id, job) = {
+            let mut state = lock.lock();
+            loop {
+                if state.closed && state.pending.is_none() {
+                    return;
+                }
+                if let Some(job) = state.pending.take() {
+                    break job;
+                }
+                wake.wait(&mut state);
+            }
+        };
+        // A malformed collection (or a surprising serialiser panic) must not kill the writer.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| writer(&job)));
+        let mut state = lock.lock();
+        state.finished = state.finished.max(id);
+        wake.notify_all();
+    }
+}
+
+fn write_scene_job(job: &SceneSaveJob) {
+    let json = match serde_json::to_string_pretty(job.scenes.as_ref()) {
+        Ok(json) => json,
+        Err(e) => {
+            log::warn!("saving scenes: {e}");
+            return;
+        }
+    };
+    let result = if job.sync {
+        ferrous_core::paths::write_atomic(&job.path, json, Some("json.bak"))
+    } else {
+        ferrous_core::paths::write_atomic_unsynced(&job.path, json, Some("json.bak"))
+    };
+    if let Err(e) = result {
+        log::warn!("saving scenes to {}: {e}", job.path.display());
+    }
+}
+
+#[derive(Default)]
+struct GoxlrProbeState {
+    requested: bool,
+    closed: bool,
+}
+
+#[derive(Default)]
+struct GoxlrPublished {
+    generation: u64,
+    result: Option<Option<ferrous_audio::goxlr::GoxlrDevice>>,
+}
+
+type GoxlrDetect = dyn Fn() -> Option<ferrous_audio::goxlr::GoxlrDevice> + Send + Sync;
+
+/// Finds GoXLR devices on its own thread. Audio endpoint enumeration can take a while on a busy
+/// machine, so the UI only asks for a probe and reads the latest published result.
+struct GoxlrProbe {
+    state: Arc<(Mutex<GoxlrProbeState>, Condvar)>,
+    published: Arc<Mutex<GoxlrPublished>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl GoxlrProbe {
+    fn new() -> Self {
+        Self::with_detect(Arc::new(|| ferrous_audio::goxlr::detect()))
+    }
+
+    fn with_detect(detect: Arc<GoxlrDetect>) -> Self {
+        let state = Arc::new((Mutex::new(GoxlrProbeState::default()), Condvar::new()));
+        let published = Arc::new(Mutex::new(GoxlrPublished::default()));
+        let thread = {
+            let state = state.clone();
+            let published = published.clone();
+            std::thread::Builder::new()
+                .name("ferrous-goxlr-probe".into())
+                .spawn(move || goxlr_probe_loop(detect, state, published))
+                .map_err(|e| log::warn!("couldn't start the GoXLR probe: {e}"))
+                .ok()
+        };
+        Self {
+            state,
+            published,
+            thread,
+        }
+    }
+
+    /// Asks for a fresh detection. A request made while one is running is coalesced into the next.
+    fn request(&self) {
+        let (lock, wake) = &*self.state;
+        lock.lock().requested = true;
+        wake.notify_one();
+    }
+
+    /// The newest result, if it is newer than `seen` (generation, plus the device or `None`).
+    fn latest_since(&self, seen: u64) -> Option<(u64, Option<ferrous_audio::goxlr::GoxlrDevice>)> {
+        let published = self.published.lock();
+        if published.generation == seen {
+            return None;
+        }
+        Some((published.generation, published.result.clone().flatten()))
+    }
+}
+
+impl Drop for GoxlrProbe {
+    fn drop(&mut self) {
+        {
+            let (lock, wake) = &*self.state;
+            lock.lock().closed = true;
+            wake.notify_all();
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn goxlr_probe_loop(
+    detect: Arc<GoxlrDetect>,
+    state: Arc<(Mutex<GoxlrProbeState>, Condvar)>,
+    published: Arc<Mutex<GoxlrPublished>>,
+) {
+    let (lock, wake) = &*state;
+    loop {
+        {
+            let mut state = lock.lock();
+            loop {
+                if state.closed {
+                    return;
+                }
+                if state.requested {
+                    state.requested = false;
+                    break;
+                }
+                wake.wait(&mut state);
+            }
+        }
+        let found = detect();
+        let mut published = published.lock();
+        published.result = Some(found);
+        published.generation = published.generation.wrapping_add(1);
     }
 }
 
@@ -323,9 +623,12 @@ pub struct FerrousApp {
     /// `settings` as last written to the active profile, so the autosave can skip unchanged writes.
     saved_settings: Option<String>,
     pub(crate) scenes: SceneCollection,
-    saved_scenes: SceneCollection,
+    saved_scenes: Arc<SceneCollection>,
     history: crate::history::History,
-    last_scene_save: Instant,
+    /// Throttles the autosave's deep comparison and its 2 s debounce.
+    scene_gate: SceneSaveGate,
+    /// Writes scene collections off the UI thread.
+    scene_saver: SceneSaver,
     ui_rate: Option<(Instant, u64)>,
     /// The window's FPS cap, shared with the engine's preview frames (see [`FramePace`]).
     pace: Arc<FramePace>,
@@ -455,6 +758,9 @@ pub struct FerrousApp {
     pending_place: HashMap<u64, Place>,
     /// Last GoXLR detection (device names only; cheap to re-check periodically) and when it ran.
     goxlr: Option<ferrous_audio::goxlr::GoxlrDevice>,
+    /// The background detection thread, and the generation of its result the UI has read.
+    goxlr_probe: GoxlrProbe,
+    goxlr_seen: u64,
     goxlr_checked: std::time::Instant,
     /// Misses in a row: after a minute of them detection slows down (see `GOXLR_MISSES_BEFORE_BACKOFF`).
     goxlr_misses: u32,
@@ -515,12 +821,12 @@ impl FerrousApp {
         }
         let scenes = library.load_collection(&active.collection);
         let probe = settings_ui::start_probe(&settings.ffmpeg_path, cc.egui_ctx.clone());
-        ferrous_link::discovery::start_listening();
         share_window_device(cc, &settings);
         // A saved "use TikTok for the next stream" has to work without opening the dock first.
         let tiktok_enabled = crate::tiktok::saved_enabled();
-        let goxlr = ferrous_audio::goxlr::detect();
-        let goxlr_misses = u32::from(goxlr.is_none());
+        // Enumeration happens on the probe thread, so startup never waits for the audio stack.
+        let goxlr_probe = GoxlrProbe::new();
+        goxlr_probe.request();
         let pace = Arc::new(FramePace::new());
         pace.set_max_fps(settings.ui.max_fps);
         let engine = Engine::start(settings.clone(), scenes.clone());
@@ -542,12 +848,13 @@ impl FerrousApp {
             strips: HashMap::new(),
             mixer_cache: MixerCache::default(),
             engine,
-            saved_scenes: scenes.clone(),
+            saved_scenes: Arc::new(scenes.clone()),
             history: crate::history::History::new(&scenes),
+            scene_gate: SceneSaveGate::new(Instant::now()),
+            scene_saver: SceneSaver::new(),
             scenes,
             settings,
             saved_settings: None,
-            last_scene_save: Instant::now(),
             ui_rate: None,
             pace,
             window_checked: false,
@@ -621,9 +928,11 @@ impl FerrousApp {
             troubleshooting_filter: String::new(),
             scale_applied: 1.0,
             pending_place: HashMap::new(),
-            goxlr,
+            goxlr: None,
+            goxlr_probe,
+            goxlr_seen: 0,
             goxlr_checked: std::time::Instant::now(),
-            goxlr_misses,
+            goxlr_misses: 0,
             // The engine starts the monitor active; the first UI frame pauses it when no dock needs it.
             sysmon_active: true,
             pad_editor: None,
@@ -814,18 +1123,40 @@ impl FerrousApp {
     }
 
     fn save_scenes_if_changed(&mut self, force: bool) {
-        if self.scenes != self.saved_scenes
-            && (force || self.last_scene_save.elapsed() > Duration::from_secs(2))
-        {
-            if let Err(e) = self
-                .library
-                .save_collection(&self.active.collection, &self.scenes)
-            {
-                log::warn!("saving scenes: {e}");
+        if force {
+            // An explicit save (rename, collection switch, exit) must be on disk before the
+            // caller continues: wait for autosaves still in flight, then write the newest snapshot
+            // with fsync.
+            if self.scenes != *self.saved_scenes {
+                let snapshot = Arc::new(self.scenes.clone());
+                self.scene_saver.schedule(SceneSaveJob {
+                    path: self.library.collection_path(&self.active.collection),
+                    scenes: snapshot.clone(),
+                    sync: true,
+                });
+                self.saved_scenes = snapshot;
             }
-            self.saved_scenes = self.scenes.clone();
-            self.last_scene_save = Instant::now();
+            self.scene_saver.flush();
+            self.scene_gate.saved(Instant::now());
+            return;
         }
+        let now = Instant::now();
+        // Comparing a whole collection is deep work; do it at 4 Hz, not every frame.
+        if !self.scene_gate.compare_due(now) {
+            return;
+        }
+        if self.scenes == *self.saved_scenes || !self.scene_gate.save_due(now) {
+            return;
+        }
+        // Clone once: the writer owns this snapshot while the UI keeps editing `self.scenes`.
+        let snapshot = Arc::new(self.scenes.clone());
+        self.scene_saver.schedule(SceneSaveJob {
+            path: self.library.collection_path(&self.active.collection),
+            scenes: snapshot.clone(),
+            sync: false,
+        });
+        self.saved_scenes = snapshot;
+        self.scene_gate.saved(now);
     }
 
     // ---------------------------------------------------------------- frame
@@ -930,11 +1261,12 @@ impl FerrousApp {
             }
         }
         self.place_pending();
-        // Cheap (device names only, no stream opened), but it still enumerates every audio device:
-        // on a machine that has never had a GoXLR (most of them) there's no reason to do that every
-        // 3 s forever. After a minute of misses, probe once every 30 s instead — still enough to
-        // notice one being plugged in later. A GoXLR that is there, or the Settings window being
-        // open (where plugging it in shows up), keeps the fast probe.
+        // Cheap (device names only, no stream opened), but it still enumerates every audio device,
+        // so it runs on the probe thread: the UI only schedules a probe and reads its latest
+        // result. On a machine that has never had a GoXLR (most of them) there's no reason to do
+        // that every 3 s forever. After a minute of misses, probe once every 30 s instead — still
+        // enough to notice one being plugged in later. A GoXLR that is there, or the Settings
+        // window being open (where plugging it in shows up), keeps the fast probe.
         let probe_every = if self.goxlr.is_some()
             || self.settings_win.open
             || self.goxlr_misses < GOXLR_MISSES_BEFORE_BACKOFF
@@ -945,7 +1277,11 @@ impl FerrousApp {
         };
         if self.goxlr_checked.elapsed() >= probe_every {
             self.goxlr_checked = Instant::now();
-            self.goxlr = ferrous_audio::goxlr::detect();
+            self.goxlr_probe.request();
+        }
+        if let Some((generation, found)) = self.goxlr_probe.latest_since(self.goxlr_seen) {
+            self.goxlr_seen = generation;
+            self.goxlr = found;
             if self.goxlr.is_some() {
                 self.goxlr_misses = 0;
             } else {
@@ -2023,6 +2359,9 @@ impl FerrousApp {
         if !self.add_source.open {
             return;
         }
+        // Only discovery users need the listener: opening Add Source (to add a Link source) is
+        // one of them; it no longer runs on every launch.
+        ferrous_link::discovery::start_listening();
         let own = self.edit_scene().name.clone();
         let existing: Vec<Existing> = self
             .scenes
@@ -2753,7 +3092,7 @@ impl FerrousApp {
             }
             ferrous_core::library::Kind::Collection => {
                 self.scenes = self.library.load_collection(&name);
-                self.saved_scenes = self.scenes.clone();
+                self.saved_scenes = Arc::new(self.scenes.clone());
                 self.history.reset(&self.scenes);
                 self.active.collection = name;
                 self.selected = None;
@@ -5036,6 +5375,8 @@ impl FerrousApp {
                         });
                     }
                     SourceConfig::LinkReceiver { sender, pin } => {
+                        // The sender picker needs discovery; start it the first time this is shown.
+                        ferrous_link::discovery::start_listening();
                         let found = ferrous_link::discovered();
                         egui::ComboBox::from_id_salt("linksrc").selected_text(if sender.is_empty() { "Select a sender" } else { sender.as_str() }).width(220.0).show_ui(ui, |ui| {
                             for a in &found {
@@ -8327,5 +8668,145 @@ mod tests {
         cache.rebuild(&[], &settings);
         assert!(cache.matches(&[], &settings));
         assert_eq!(cache.collapsed, vec!["Group".to_string()]);
+    }
+
+    #[test]
+    fn scene_save_gate_throttles_comparisons_and_debounces_writes() {
+        let t0 = Instant::now();
+        let mut gate = SceneSaveGate::new(t0);
+        assert!(!gate.compare_due(t0 + Duration::from_millis(249)));
+        assert!(gate.compare_due(t0 + SCENE_COMPARE_INTERVAL));
+        assert!(!gate.compare_due(t0 + Duration::from_millis(499)));
+        assert!(gate.compare_due(t0 + Duration::from_millis(500)));
+        assert!(!gate.save_due(t0 + Duration::from_millis(1999)));
+        assert!(gate.save_due(t0 + SCENE_SAVE_DEBOUNCE));
+        gate.saved(t0 + SCENE_SAVE_DEBOUNCE);
+        assert!(!gate.save_due(t0 + Duration::from_millis(2500)));
+        assert!(!gate.compare_due(t0 + SCENE_SAVE_DEBOUNCE));
+        assert!(gate.compare_due(t0 + SCENE_SAVE_DEBOUNCE + SCENE_COMPARE_INTERVAL));
+    }
+
+    #[test]
+    fn scene_saver_coalesces_a_burst_into_the_newest_snapshot() {
+        let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
+        let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+        let writes = Arc::new(AtomicU32::new(0));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (w, s) = (writes.clone(), seen.clone());
+        let writer: Arc<SceneWriter> = Arc::new(move |job: &SceneSaveJob| {
+            let n = w.fetch_add(1, Ordering::SeqCst);
+            s.lock().push(job.scenes.current);
+            if n == 0 {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            }
+        });
+        let job = |current: usize| {
+            let mut scenes = SceneCollection::default();
+            scenes.current = current;
+            SceneSaveJob {
+                path: std::path::PathBuf::from("unused.json"),
+                scenes: Arc::new(scenes),
+                sync: false,
+            }
+        };
+        let mut saver = SceneSaver::with_writer(writer);
+        saver.schedule(job(0));
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the writer should start the first snapshot");
+        // While the first write is busy, these two replace each other instead of queueing.
+        saver.schedule(job(1));
+        saver.schedule(job(2));
+        release_tx.send(()).unwrap();
+        saver.flush();
+        assert_eq!(
+            writes.load(Ordering::SeqCst),
+            2,
+            "one write per snapshot kept"
+        );
+        assert_eq!(
+            *seen.lock(),
+            vec![0, 2],
+            "only the newest pending snapshot is written"
+        );
+    }
+
+    #[test]
+    fn scene_saver_flushes_the_last_edit_and_keeps_the_previous_file() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "ferrous-scene-saver-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scenes.json");
+        let mut first = SceneCollection::default();
+        first.add_scene("Second");
+        let mut second = first.clone();
+        second.current = 1;
+
+        let mut saver = SceneSaver::new();
+        saver.schedule(SceneSaveJob {
+            path: path.clone(),
+            scenes: Arc::new(first),
+            sync: true,
+        });
+        saver.flush();
+        assert_eq!(SceneCollection::load(&path).unwrap().current, 0);
+
+        saver.schedule(SceneSaveJob {
+            path: path.clone(),
+            scenes: Arc::new(second),
+            sync: false,
+        });
+        saver.flush();
+        assert_eq!(
+            SceneCollection::load(&path).unwrap().current,
+            1,
+            "the last edit reached disk"
+        );
+        assert_eq!(
+            SceneCollection::load(&dir.join("scenes.json.bak"))
+                .unwrap()
+                .current,
+            0,
+            "the previous version is kept as .bak"
+        );
+        drop(saver);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn goxlr_probe_publishes_its_result_off_the_ui_thread() {
+        let calls = Arc::new(AtomicU32::new(0));
+        let c = calls.clone();
+        let probe = GoxlrProbe::with_detect(Arc::new(move || {
+            c.fetch_add(1, Ordering::SeqCst);
+            Some(ferrous_audio::goxlr::GoxlrDevice {
+                mini: true,
+                channels: Vec::new(),
+                mic: None,
+            })
+        }));
+        probe.request();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let (generation, found) = loop {
+            if let Some(published) = probe.latest_since(0) {
+                break published;
+            }
+            assert!(Instant::now() < deadline, "the probe published nothing");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(generation, 1);
+        assert!(found.is_some_and(|d| d.mini));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            probe.latest_since(generation).is_none(),
+            "an already-read result is not reported twice"
+        );
     }
 }

@@ -28,6 +28,26 @@ pub fn write_atomic(
     data: impl AsRef<[u8]>,
     keep_previous_as: Option<&str>,
 ) -> std::io::Result<()> {
+    write_atomic_inner(path, data, keep_previous_as, true)
+}
+
+/// [`write_atomic`] for frequent autosaves: the temporary file is still renamed over the original
+/// (so a reader never sees half a file), but it isn't flushed to disk first. A power cut can then
+/// lose the newest autosave, never corrupt the file. Explicit saves and exit use [`write_atomic`].
+pub fn write_atomic_unsynced(
+    path: &Path,
+    data: impl AsRef<[u8]>,
+    keep_previous_as: Option<&str>,
+) -> std::io::Result<()> {
+    write_atomic_inner(path, data, keep_previous_as, false)
+}
+
+fn write_atomic_inner(
+    path: &Path,
+    data: impl AsRef<[u8]>,
+    keep_previous_as: Option<&str>,
+    sync: bool,
+) -> std::io::Result<()> {
     use std::io::Write;
     let mut tmp_name = path
         .file_name()
@@ -38,7 +58,9 @@ pub fn write_atomic(
     let result = (|| {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(data.as_ref())?;
-        f.sync_all()?;
+        if sync {
+            f.sync_all()?;
+        }
         drop(f);
         if let Some(ext) = keep_previous_as {
             if path.is_file() {
@@ -118,6 +140,23 @@ mod atomic_tests {
             "one"
         );
         assert!(!dir.join("settings.json.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unsynced_write_still_renames_and_keeps_the_previous_file() {
+        let dir =
+            std::env::temp_dir().join(format!("ferrous-atomic-unsynced-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("scenes.json");
+        write_atomic_unsynced(&f, "one", Some("json.bak")).unwrap();
+        write_atomic_unsynced(&f, "two", Some("json.bak")).unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "two");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("scenes.json.bak")).unwrap(),
+            "one"
+        );
+        assert!(!dir.join("scenes.json.tmp").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
