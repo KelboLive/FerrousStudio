@@ -8,7 +8,8 @@ pub mod convert;
 pub mod es_mux;
 mod stats;
 
-use std::io::{BufRead, BufReader, Write};
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
@@ -43,6 +44,14 @@ pub enum Target {
         segment_secs: u32,
         count: u32,
     },
+}
+
+impl Target {
+    /// A live target sends to a remote ingest: buffering media there turns a stall into
+    /// permanent delay instead of a skipped frame.
+    pub fn is_live(&self) -> bool {
+        matches!(self, Target::Stream { .. })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -255,11 +264,30 @@ fn probe_input_queue_option(ffmpeg: &std::path::Path) {
     }
 }
 
-fn tqs() -> &'static [&'static str] {
+/// Frames of read-ahead in front of a live FFmpeg input. 1024 raw frames is 17 s at 60 fps, so
+/// any hiccup came back as a permanently late stream; a few frames keep it at the live edge.
+const INPUT_QUEUE_LIVE: &[&str] = &["-thread_queue_size", "32"];
+/// Files and replay segments get the large queue: it only adds throughput there, not latency.
+const INPUT_QUEUE_FILE: &[&str] = &["-thread_queue_size", "1024"];
+
+/// Packets FFmpeg may buffer in the muxer before it starts dropping (packets, not frames).
+const MAX_MUXING_QUEUE_LIVE: &str = "256";
+const MAX_MUXING_QUEUE_FILE: &str = "4096";
+
+/// The read-ahead for an input: live streams must not buffer, files and replay may.
+fn input_queue(live: bool) -> &'static [&'static str] {
+    if live {
+        INPUT_QUEUE_LIVE
+    } else {
+        INPUT_QUEUE_FILE
+    }
+}
+
+fn tqs(live: bool) -> &'static [&'static str] {
     if INPUT_QUEUE_OPT.load(Ordering::Relaxed) == 2 {
         &[]
     } else {
-        &["-thread_queue_size", "1024"]
+        input_queue(live)
     }
 }
 
@@ -277,6 +305,7 @@ pub fn build_args_for(
     encoded: Option<&str>,
 ) -> Vec<String> {
     let v = &cfg.video;
+    let live = cfg.target.is_live();
     let mut a: Vec<String> = Vec::new();
     let mut push = |items: &[&str]| a.extend(items.iter().map(|s| s.to_string()));
 
@@ -308,13 +337,13 @@ pub fn build_args_for(
         // (see `es_mux`); a bare stream has none, and newer FFmpeg then starves the audio input.
         let container =
             es_mux::EsKind::from_format(fmt).map_or("mpegts", es_mux::EsKind::ffmpeg_format);
-        push(&[tqs(), &["-f", container, "-i", "pipe:0"]].concat());
+        push(&[tqs(live), &["-f", container, "-i", "pipe:0"]].concat());
     } else if converted {
         let (w, h) = encoder_input_size(v);
         let size = format!("{w}x{h}");
         push(
             &[
-                tqs(),
+                tqs(live),
                 &[
                     "-f",
                     "rawvideo",
@@ -337,7 +366,7 @@ pub fn build_args_for(
         push(&["-video_size", &size, "-framerate", &fps, "-i", "pipe:0"]);
     } else {
         let size = format!("{}x{}", v.base_width, v.base_height);
-        push(&[tqs(), &["-f", "rawvideo", "-pix_fmt", "bgra"]].concat());
+        push(&[tqs(live), &["-f", "rawvideo", "-pix_fmt", "bgra"]].concat());
         push(&["-video_size", &size, "-framerate", &fps, "-i", "pipe:0"]);
     }
     // Inputs 1..: one mixed audio track each.
@@ -345,7 +374,7 @@ pub fn build_args_for(
         let audio_url = format!("tcp://127.0.0.1:{port}?listen=1");
         push(
             &[
-                tqs(),
+                tqs(live),
                 &["-f", "f32le", "-ar", "48000", "-ac", "2", "-i", &audio_url],
             ]
             .concat(),
@@ -354,6 +383,13 @@ pub fn build_args_for(
     push(&["-map", "0:v"]);
     for i in 0..audio_ports.len() {
         push(&["-map", &format!("{}:a", i + 1)]);
+    }
+    // The mixer owns the audio clock and may drop a 10 ms chunk if an output stalls. Let
+    // libavfilter reconcile every audio stream with the muxer's clock so a hiccup becomes a
+    // sample-level insert/drop at the point it happened, not a permanent A/V offset.
+    for i in 0..audio_ports.len() {
+        let opt = format!("-filter:a:{i}");
+        push(&[opt.as_str(), "aresample=async=1:first_pts=0"]);
     }
 
     let upload = hw.as_ref().map(|(_, f)| *f);
@@ -380,7 +416,6 @@ pub fn build_args_for(
     }
     if encoded.is_none() {
         push(&["-fps_mode", "cfr"]);
-        let live = matches!(cfg.target, Target::Stream { .. });
         a.extend(args::video_args(&cfg.encoder, v.fps, live));
     }
 
@@ -388,7 +423,7 @@ pub fn build_args_for(
         Target::File { path, format } => {
             a.extend(args::audio_args(cfg.audio_codec, cfg.audio_bitrate_kbps));
             let mut push = |items: &[&str]| a.extend(items.iter().map(|s| s.to_string()));
-            push(&["-max_muxing_queue_size", "4096"]);
+            push(&["-max_muxing_queue_size", MAX_MUXING_QUEUE_FILE]);
             match format {
                 RecordingFormat::Mp4 | RecordingFormat::Mov => push(&["-movflags", "+faststart"]),
                 RecordingFormat::FragmentedMp4 => {
@@ -418,7 +453,7 @@ pub fn build_args_for(
                 let kf = format!("expr:gte(t,n_forced*{segment_secs})");
                 push(&["-force_key_frames", &kf]);
             }
-            push(&["-max_muxing_queue_size", "4096"]);
+            push(&["-max_muxing_queue_size", MAX_MUXING_QUEUE_FILE]);
             push(&["-f", "segment", "-segment_time", &segment_secs.to_string()]);
             // Timestamps run on across segments (no reset): saving joins the segments end to end, and
             // per-segment timestamps left a ~50 ms hole at every 2 s boundary (a visible hitch).
@@ -440,7 +475,8 @@ pub fn build_args_for(
             };
             a.extend(args::audio_args(codec, cfg.audio_bitrate_kbps));
             let mut push = |items: &[&str]| a.extend(items.iter().map(|s| s.to_string()));
-            push(&["-max_muxing_queue_size", "4096"]);
+            // A live muxer only needs to ride out a short hiccup: a deep queue is stream delay.
+            push(&["-max_muxing_queue_size", MAX_MUXING_QUEUE_LIVE]);
             if mux == "flv" {
                 push(&["-flvflags", "no_duration_filesize"]);
             }
@@ -450,11 +486,53 @@ pub fn build_args_for(
     a
 }
 
+/// Writes interleaved f32 samples to FFmpeg's `f32le` input as one little-endian byte slice.
+///
+/// The old per-sample `to_le_bytes` loop paid a bounds-checked 4-byte copy for every sample on
+/// every 10 ms chunk. On a little-endian target the in-memory representation already is what
+/// `f32le` wants, so the whole chunk goes to the socket in a single write.
+#[cfg(target_endian = "little")]
+fn write_audio(sock: &mut TcpStream, samples: &[f32]) -> std::io::Result<()> {
+    // SAFETY: f32 is 4 bytes with no padding and every bit pattern is a valid f32, so the
+    // reborrow as bytes is in bounds and aligned no more strictly than the original slice.
+    let bytes = unsafe {
+        std::slice::from_raw_parts(
+            samples.as_ptr().cast::<u8>(),
+            std::mem::size_of_val(samples),
+        )
+    };
+    sock.write_all(bytes)
+}
+
+#[cfg(not(target_endian = "little"))]
+fn write_audio(sock: &mut TcpStream, samples: &[f32]) -> std::io::Result<()> {
+    let mut bytes = Vec::with_capacity(std::mem::size_of_val(samples));
+    for s in samples {
+        bytes.extend_from_slice(&s.to_le_bytes());
+    }
+    sock.write_all(&bytes)
+}
+
+/// Audio kept while FFmpeg opens the input: 20 chunks = 200 ms of lead.
+const EARLY_MAX_CHUNKS: usize = 20;
+
 /// How long Stop waits for FFmpeg to finish writing before killing it.
 #[cfg(not(test))]
 const STOP_GRACE: Duration = Duration::from_secs(15);
 #[cfg(test)]
 const STOP_GRACE: Duration = Duration::from_millis(1500);
+
+/// Most frames the video writer replays after the encoder was backed up. Each skipped frame is
+/// owed one write, but replaying a long stall would send a burst of stale pictures; past this cap
+/// the extra debts are dropped and video jumps to the live edge.
+const MAX_OWED_FRAMES: u64 = 12;
+
+/// A loopback write to FFmpeg should never take this long. If it does, FFmpeg has stopped
+/// consuming audio and the track should end rather than pin its thread forever.
+const AUDIO_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long saving a replay may take before FFmpeg is killed.
+const REPLAY_SAVE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// What the output's video thread writes to FFmpeg.
 enum VideoIn {
@@ -532,7 +610,7 @@ impl Output {
         audio: Vec<Receiver<AudioChunk>>,
         format: &str,
     ) -> anyhow::Result<(Self, PacketSink)> {
-        let live = matches!(cfg.target, Target::Stream { .. });
+        let live = cfg.target.is_live();
         let out = Self::start_with(cfg, audio, Some(format))?;
         let tx = out
             .video_tx
@@ -595,7 +673,7 @@ impl Output {
         // A few frames of buffer; more just adds latency and memory.
         // Compressed live streams get a small queue: a multi-second backlog makes the stream
         // permanently late after any muxer/network hiccup. Files and replay segments can buffer more.
-        let live = matches!(cfg.target, Target::Stream { .. });
+        let live = cfg.target.is_live();
         let (video_tx, video_rx) = crossbeam_channel::bounded::<VideoIn>(if encoded.is_some() {
             if live {
                 16
@@ -680,11 +758,13 @@ impl Output {
                     stats.frames_written.fetch_add(1, Ordering::Relaxed);
                     stats.bytes_piped.fetch_add(bytes.len() as u64, Ordering::Relaxed);
                     // Repay frames skipped while the encoder was backed up, so
-                    // video duration keeps tracking wall-clock (and audio).
+                    // video duration keeps tracking wall-clock (and audio). `owed` is capped, so a
+                    // long stall cannot turn into a burst of stale pictures.
                     while video_rx.is_empty() && owed.load(Ordering::Relaxed) > 0 {
                         owed.fetch_sub(1, Ordering::Relaxed);
                         if stdin.write_all(bytes).is_err() {
-                            break;
+                            stats.fail("FFmpeg stopped accepting video");
+                            return; // dropping `stdin` closes the pipe -> FFmpeg finalises
                         }
                     }
                 }
@@ -701,12 +781,15 @@ impl Output {
                 move || {
                     let deadline = Instant::now() + Duration::from_secs(15);
                     // FFmpeg opens this input only after it has read the start of the video, which can take
-                    // seconds. Keep the audio from that wait (instead of letting the mixer drop it) so the
-                    // sound starts with the first picture rather than seconds ahead of it.
-                    let mut early: Vec<AudioChunk> = Vec::new();
+                    // seconds. Keep a short lead so sound starts with the first picture, but cap it: banking
+                    // seconds of audio only to flush it later is extra latency, not sync.
+                    let mut early: VecDeque<AudioChunk> = VecDeque::with_capacity(EARLY_MAX_CHUNKS);
                     let mut sock = loop {
                         while let Ok(chunk) = rx.try_recv() {
-                            early.push(chunk);
+                            if early.len() == EARLY_MAX_CHUNKS {
+                                early.pop_front();
+                            }
+                            early.push_back(chunk);
                         }
                         match TcpStream::connect(("127.0.0.1", port)) {
                             Ok(s) => break s,
@@ -724,13 +807,13 @@ impl Output {
                         }
                     };
                     let _ = sock.set_nodelay(true);
-                    let mut bytes = Vec::with_capacity(480 * 2 * 4);
+                    // A stalled FFmpeg must not pin this thread (and its chunks) forever.
+                    let _ = sock.set_write_timeout(Some(AUDIO_WRITE_TIMEOUT));
                     for chunk in early.drain(..) {
-                        bytes.clear();
-                        for s in chunk.iter() {
-                            bytes.extend_from_slice(&s.to_le_bytes());
-                        }
-                        if sock.write_all(&bytes).is_err() {
+                        if write_audio(&mut sock, &chunk).is_err() {
+                            if !stop.load(Ordering::Relaxed) {
+                                stats.fail("FFmpeg stopped accepting audio");
+                            }
                             return;
                         }
                     }
@@ -738,11 +821,10 @@ impl Output {
                         let Ok(chunk) = rx.recv_timeout(Duration::from_millis(100)) else {
                             continue;
                         };
-                        bytes.clear();
-                        for s in chunk.iter() {
-                            bytes.extend_from_slice(&s.to_le_bytes());
-                        }
-                        if sock.write_all(&bytes).is_err() {
+                        if write_audio(&mut sock, &chunk).is_err() {
+                            if !stop.load(Ordering::Relaxed) {
+                                stats.fail("FFmpeg stopped accepting audio");
+                            }
                             break;
                         }
                     }
@@ -812,7 +894,13 @@ impl Output {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => {
                 self.stats.frames_skipped.fetch_add(1, Ordering::Relaxed);
-                self.owed_frames.fetch_add(1, Ordering::Relaxed);
+                // Cap the debt: replaying every skipped frame after a long stall would be a burst
+                // of stale pictures. Past the cap the debt stops growing and video stays live.
+                let _ = self
+                    .owed_frames
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                        (n < MAX_OWED_FRAMES).then_some(n + 1)
+                    });
             }
             Err(TrySendError::Disconnected(_)) => {}
         }
@@ -972,8 +1060,16 @@ pub fn save_replay(
         .stderr(Stdio::piped())
         .spawn()?;
     let mut stdin = child.stdin.take().expect("piped stdin");
+    // Drain stderr while waiting: a failing save must not fill the pipe and block FFmpeg.
+    let stderr = child.stderr.take().expect("piped stderr");
+    let log = thread::spawn(move || {
+        let mut reader = BufReader::new(stderr);
+        let mut s = String::new();
+        let _ = reader.read_to_string(&mut s);
+        s
+    });
     let files: Vec<PathBuf> = chosen.iter().map(|(_, p)| p.clone()).collect();
-    let feeder = std::thread::spawn(move || {
+    let feeder = thread::spawn(move || {
         for f in files {
             // The segment being written now may be cut short mid-packet; FFmpeg resyncs on the next one.
             if let Ok(mut r) = std::fs::File::open(&f) {
@@ -983,15 +1079,51 @@ pub fn save_replay(
             }
         }
     });
-    let o = child.wait_with_output()?;
-    let _ = feeder.join();
-    if !o.status.success() {
+    // A hung FFmpeg must not pin the caller (and its thread) forever: past the deadline it is
+    // killed, and saving reports the failure.
+    let mut status = None;
+    let deadline = Instant::now() + REPLAY_SAVE_TIMEOUT;
+    loop {
+        if let Some(s) = child.try_wait()? {
+            status = Some(s);
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let timed_out = status.is_none();
+    // The feeder may still be blocked on a pipe nobody reads: it ends once its write fails, but
+    // never join it (or the log reader) without a bound.
+    let _ = join_bounded(feeder, Duration::from_secs(5));
+    let stderr = join_bounded(log, Duration::from_secs(5)).unwrap_or_default();
+    if timed_out {
         anyhow::bail!(
-            "saving replay failed: {}",
-            String::from_utf8_lossy(&o.stderr).trim()
+            "saving replay timed out after {} s",
+            REPLAY_SAVE_TIMEOUT.as_secs()
         );
     }
+    let status = status.expect("a status was recorded above");
+    if !status.success() {
+        anyhow::bail!("saving replay failed: {}", stderr.trim());
+    }
     Ok(())
+}
+
+/// Waits for `handle` for at most `timeout`. `None` means the thread is still running and has
+/// been detached: it ends on its own once its write to the dead child fails.
+fn join_bounded<T>(handle: JoinHandle<T>, timeout: Duration) -> Option<T> {
+    let deadline = Instant::now() + timeout;
+    while !handle.is_finished() {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    handle.join().ok()
 }
 
 /// Longest FFmpeg message line kept (anything longer is cut).
@@ -1226,6 +1358,63 @@ mod tests {
         assert!(j.contains("format=nv12,hwupload"), "{j}");
     }
 
+    /// Live streams must not buffer seconds of input: only files and replay segments may.
+    #[test]
+    fn live_targets_buffer_far_less_than_files() {
+        let mut c = cfg("libx264", ConversionMode::Ffmpeg);
+        assert_eq!(input_queue(false), &["-thread_queue_size", "1024"]);
+        assert_eq!(input_queue(true), &["-thread_queue_size", "32"]);
+        assert!(!Target::File {
+            path: "out.mkv".into(),
+            format: RecordingFormat::Mkv,
+        }
+        .is_live());
+
+        let file = build_args(&c, &[5000]).join(" ");
+        assert!(file.contains("-max_muxing_queue_size 4096"), "{file}");
+        if file.contains("-thread_queue_size") {
+            assert!(file.contains("-thread_queue_size 1024"), "{file}");
+        }
+
+        c.target = Target::Stream {
+            url: "rtmp://live.example.com/app/key".into(),
+        };
+        assert!(c.target.is_live());
+        let live = build_args(&c, &[5000]).join(" ");
+        assert!(live.contains("-max_muxing_queue_size 256"), "{live}");
+        assert!(!live.contains("-max_muxing_queue_size 4096"), "{live}");
+        assert!(!live.contains("-thread_queue_size 1024"), "{live}");
+        // Both the video and the audio input get the small queue (when this FFmpeg takes it).
+        if live.contains("-thread_queue_size") {
+            assert_eq!(live.matches("-thread_queue_size 32").count(), 2, "{live}");
+        }
+    }
+
+    /// Replay segments are written locally, so they keep the file-sized queues.
+    #[test]
+    fn replay_segments_keep_the_file_queue_sizes() {
+        let mut c = cfg("libx264", ConversionMode::Ffmpeg);
+        c.target = Target::Replay {
+            dir: "segments".into(),
+            segment_secs: 2,
+            count: 30,
+        };
+        assert!(!c.target.is_live());
+        let j = build_args(&c, &[5000]).join(" ");
+        assert!(j.contains("-max_muxing_queue_size 4096"), "{j}");
+        if j.contains("-thread_queue_size") {
+            assert!(j.contains("-thread_queue_size 1024"), "{j}");
+        }
+    }
+
+    /// A long encoder stall must not turn into an unbounded burst of stale frames.
+    #[test]
+    fn stalled_encoder_debt_and_replay_save_are_bounded() {
+        assert!((8..=16).contains(&MAX_OWED_FRAMES));
+        assert!(REPLAY_SAVE_TIMEOUT >= Duration::from_secs(30));
+        assert!(AUDIO_WRITE_TIMEOUT <= Duration::from_secs(5));
+    }
+
     /// An FFmpeg that stops reading its input (a stalled stream) must not make Stop hang.
     #[cfg(unix)]
     #[test]
@@ -1392,5 +1581,39 @@ mod tests {
     fn redacts_keys() {
         let r = redact(&["rtmp://live.twitch.tv/app/live_123_secret".into()]);
         assert_eq!(r[0], "rtmp://live.twitch.tv/app/****");
+    }
+
+    #[test]
+    fn every_audio_track_gets_async_resampling() {
+        let j = build_args(&cfg("libx264", ConversionMode::Ffmpeg), &[5000, 5001]).join(" ");
+        for i in 0..2 {
+            assert!(
+                j.contains(&format!("-filter:a:{i} aresample=async=1:first_pts=0")),
+                "{j}"
+            );
+        }
+        assert!((10..=20).contains(&EARLY_MAX_CHUNKS));
+    }
+
+    #[test]
+    fn audio_is_piped_as_little_endian_f32() {
+        use std::io::Read as _;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let writer = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            write_audio(&mut sock, &[1.0, -2.5, 3.25]).unwrap();
+        });
+        let mut sock = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut bytes = [0u8; 12];
+        sock.read_exact(&mut bytes).unwrap();
+        let got: Vec<f32> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect();
+        assert_eq!(got, vec![1.0, -2.5, 3.25]);
+        writer.join().unwrap();
     }
 }
