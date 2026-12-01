@@ -290,7 +290,7 @@ pub struct EngineStatus {
     pub recording: OutputStatus,
     pub streaming: OutputStatus,
     pub recording_path: Option<PathBuf>,
-    /// "GPU: <adapter>" or "CPU".
+    /// "GPU: `<adapter>`" or "CPU".
     pub renderer: String,
     /// GPU time of the main compositing pass (GPU compositor with timestamp support).
     pub gpu_ms: Option<f32>,
