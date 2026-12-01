@@ -479,19 +479,24 @@ fn stinger_transition_overlays_video() {
         duration_ms: 2500,
     };
     let engine = Engine::start(settings, scenes.clone());
-    std::thread::sleep(Duration::from_millis(300));
+    // Let the engine settle before changing the scene: on a loaded runner the first frame can take
+    // seconds, and the stinger's clock starts when the scene changes.
+    wait_for("the first frame", || engine.preview());
     scenes.current = 1;
     engine.set_scenes(&scenes);
-    let mut saw_red = false;
-    for _ in 0..20 {
-        std::thread::sleep(Duration::from_millis(100));
-        let p = wait_for("a preview frame", || engine.preview());
-        if p.rgba[0] > 200 && p.rgba[1] < 50 {
-            saw_red = true;
-            break;
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(p) = engine.preview() {
+            if p.rgba[0] > 200 && p.rgba[1] < 50 {
+                break;
+            }
         }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "stinger never appeared"
+        );
+        std::thread::sleep(Duration::from_millis(50));
     }
-    assert!(saw_red, "stinger never appeared");
 }
 
 fn tone_clip(dir: &std::path::Path) -> std::path::PathBuf {
