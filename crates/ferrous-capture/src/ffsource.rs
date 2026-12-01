@@ -30,7 +30,10 @@ pub enum Input<'a> {
     Device {
         device: &'a str,
         resolution: Option<[u32; 2]>,
+        /// The rate asked of the device (its own setting), through `-framerate`.
         fps: Option<u32>,
+        /// Cap the rawvideo output to this rate (the canvas rate); 0 = the device's own.
+        canvas_fps: u32,
         audio_device: Option<&'a str>,
     },
 }
@@ -127,6 +130,7 @@ pub fn input_args(input: &Input<'_>) -> Vec<String> {
             device,
             resolution,
             fps,
+            canvas_fps,
             audio_device,
         } => {
             #[cfg(windows)]
@@ -156,6 +160,12 @@ pub fn input_args(input: &Input<'_>) -> Vec<String> {
             {
                 let _ = audio_device;
                 a.extend(["-i".into(), device.to_string()]);
+            }
+            // The device keeps its own rate (the `-framerate` above), but the canvas can't use more than
+            // its own: let FFmpeg drop the excess before turning it into BGRA and piping it. When the
+            // device's rate isn't set there is nothing to compare with, so it stays native.
+            if *canvas_fps > 0 && fps.is_some_and(|f| *canvas_fps < f) {
+                a.extend(["-r".into(), canvas_fps.to_string()]);
             }
         }
     }
@@ -606,6 +616,43 @@ mod tests {
             fps: 0,
         });
         assert!(!native.iter().any(|x| x == "-r"));
+    }
+
+    #[test]
+    fn device_is_capped_to_the_canvas_rate() {
+        let capped = input_args(&Input::Device {
+            device: "HD Pro Webcam C920",
+            resolution: Some([1920, 1080]),
+            fps: Some(60),
+            canvas_fps: 30,
+            audio_device: None,
+        });
+        assert!(
+            capped.windows(2).any(|w| w == ["-framerate", "60"]),
+            "the device is still asked for its own rate: {capped:?}"
+        );
+        assert!(
+            capped.windows(2).any(|w| w == ["-r", "30"]),
+            "a 60 fps device on a 30 fps canvas must be capped: {capped:?}"
+        );
+        // A device at or below the canvas keeps its rate: no need for FFmpeg to repeat frames.
+        let native = input_args(&Input::Device {
+            device: "HD Pro Webcam C920",
+            resolution: None,
+            fps: Some(30),
+            canvas_fps: 60,
+            audio_device: None,
+        });
+        assert!(!native.iter().any(|x| x == "-r"), "{native:?}");
+        // Unset device rate or canvas: nothing to cap against.
+        let unknown = input_args(&Input::Device {
+            device: "HD Pro Webcam C920",
+            resolution: None,
+            fps: None,
+            canvas_fps: 30,
+            audio_device: None,
+        });
+        assert!(!unknown.iter().any(|x| x == "-r"), "{unknown:?}");
     }
 
     use super::*;

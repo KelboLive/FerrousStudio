@@ -236,7 +236,7 @@ pub fn create_source(
             // conversion). FFmpeg is the fallback when this can't start, or when FERROUS_FFMPEG_CAMERA is set.
             #[cfg(windows)]
             if audio_device.is_none() && std::env::var_os("FERROUS_FFMPEG_CAMERA").is_none() {
-                match mfcam::MfCamSource::start(device, *resolution, *fps) {
+                match mfcam::MfCamSource::start(device, *resolution, *fps, ctx.fps) {
                     Ok(s) => return Ok(Box::new(s)),
                     Err(e) => log::warn!(
                         "camera '{device}': in-process capture failed ({e:#}); using FFmpeg"
@@ -249,6 +249,7 @@ pub fn create_source(
                     device,
                     resolution: *resolution,
                     fps: *fps,
+                    canvas_fps: ctx.fps,
                     audio_device: audio_device.as_deref(),
                 },
                 ctx.audio.clone(),

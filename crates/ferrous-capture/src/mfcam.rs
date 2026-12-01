@@ -11,7 +11,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context};
 use ferrous_core::VideoFrame;
@@ -35,10 +35,12 @@ pub struct MfCamSource {
 impl MfCamSource {
     /// Opens the device named `device` (its friendly name, as DirectShow lists it) at about
     /// `resolution` and `fps`. Fails, without side effects, if it can't deliver pictures.
+    /// The device keeps its own rate; only a picture every 1/`canvas_fps` (0 = every picture) is published.
     pub fn start(
         device: &str,
         resolution: Option<[u32; 2]>,
         fps: Option<u32>,
+        canvas_fps: u32,
     ) -> anyhow::Result<Self> {
         let latest: Arc<Mutex<Option<Arc<Vec<u8>>>>> = Arc::default();
         let size = Arc::new(Mutex::new((0u32, 0u32)));
@@ -69,7 +71,7 @@ impl MfCamSource {
                         }
                     };
                     let _ = ready_tx.send(Ok(()));
-                    run(reader, &latest, &size, &stop);
+                    run(reader, &latest, &size, &stop, canvas_fps);
                     alive.store(false, Ordering::Relaxed);
                 })?
         };
@@ -272,10 +274,12 @@ fn run(
     latest: &Mutex<Option<Arc<Vec<u8>>>>,
     size: &Mutex<(u32, u32)>,
     stop: &AtomicBool,
+    canvas_fps: u32,
 ) {
     let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
     let mut failures = 0;
     let mut dims = (0u32, 0u32);
+    let mut last_published: Option<Instant> = None;
     while !stop.load(Ordering::Relaxed) {
         let mut flags = 0u32;
         let mut sample: Option<IMFSample> = None;
@@ -312,6 +316,13 @@ fn run(
             };
         }
         let (w, h) = dims;
+        // Decoded at the device's rate, but the canvas can't use more than its own: drop the rest before
+        // copying them (at 3 MB a picture, this is most of the per-frame work).
+        let now = Instant::now();
+        if !publish_due(last_published, now, canvas_fps) {
+            continue;
+        }
+        last_published = Some(now);
         // Reuse the previous picture's buffer once nothing else holds it (no allocation, page faults
         // or clearing per frame at 3 MB a picture).
         let mut buf = latest
@@ -324,6 +335,16 @@ fn run(
             *latest.lock() = Some(Arc::new(buf));
         }
     }
+}
+
+/// Whether a picture read now should be published: at most one every 1/`fps`, with the 1 ms tolerance
+/// media playback uses, or every picture when `fps` is 0 (the device's own rate).
+fn publish_due(last: Option<Instant>, now: Instant, fps: u32) -> bool {
+    if fps == 0 {
+        return true;
+    }
+    let gap = Duration::from_secs_f64(1.0 / f64::from(fps));
+    last.is_none_or(|last| now.duration_since(last) + Duration::from_millis(1) >= gap)
 }
 
 /// The sample's NV12 planes, packed without row padding.
@@ -388,4 +409,31 @@ unsafe fn copy_nv12(sample: &IMFSample, w: u32, h: u32, out: &mut Vec<u8>) -> bo
     }
     let _ = buffer.Unlock();
     ok
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn camera_is_capped_to_the_canvas_rate() {
+        let gap = Duration::from_secs_f64(1.0 / 30.0);
+        let t0 = Instant::now();
+        // The first picture is always published, then at most one per 1/fps (1 ms early is tolerated).
+        assert!(publish_due(None, t0, 30));
+        assert!(!publish_due(
+            Some(t0),
+            t0 + gap - Duration::from_millis(2),
+            30
+        ));
+        assert!(publish_due(
+            Some(t0),
+            t0 + gap - Duration::from_millis(1),
+            30
+        ));
+        assert!(publish_due(Some(t0), t0 + gap, 30));
+        // No cap: every picture the device produces is published, however close together.
+        assert!(publish_due(Some(t0), t0, 0));
+        assert!(publish_due(Some(t0), t0 + Duration::from_millis(1), 0));
+    }
 }
