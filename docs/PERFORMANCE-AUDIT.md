@@ -10,6 +10,9 @@ desktop build with optimized codegen, not a release installer.
 Status tags: **fixed (1.1.1)** = landed in 1.1.1; **fixed (1.1.2)** = committed on `release/1.1.2`;
 **open** = still to do, grouped by priority at the end.
 
+The companion deep dive into OBS Studio's rendering path and how it compares is
+[OBS-RENDERING.md](OBS-RENDERING.md).
+
 ---
 
 ## 1. Measured before/after
