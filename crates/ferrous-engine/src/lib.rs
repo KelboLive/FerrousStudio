@@ -2471,7 +2471,9 @@ fn render_loop(
                 &mut cache,
                 &mut compositor,
                 0,
+                None,
             )
+            .0
         };
         compositor.set_encode_pts(None);
         // Everything composed after the program picture (studio preview, multiview, scenes for links)
@@ -2508,8 +2510,15 @@ fn render_loop(
                     }
                     to
                 } else {
-                    let from =
-                        compose_nested(&t.from, Some(&scenes), &mut cache, &mut compositor, 0);
+                    let from = compose_nested(
+                        &t.from,
+                        Some(&scenes),
+                        &mut cache,
+                        &mut compositor,
+                        0,
+                        None,
+                    )
+                    .0;
                     match &t.cfg.kind {
                         ferrous_core::TransitionKind::Stinger { cut_point_ms, .. } => {
                             let under = if elapsed < *cut_point_ms as f32 {
@@ -2834,8 +2843,15 @@ fn render_loop(
                     ferrous_core::LinkSourceTarget::Program => l.sender.push_frame(&canvas),
                     ferrous_core::LinkSourceTarget::Scene { name } => {
                         if let Some(sc) = scenes.scenes.iter().find(|s| s.name == *name) {
-                            let f =
-                                compose_nested(sc, Some(&scenes), &mut cache, &mut compositor, 0);
+                            let f = compose_nested(
+                                sc,
+                                Some(&scenes),
+                                &mut cache,
+                                &mut compositor,
+                                0,
+                                None,
+                            )
+                            .0;
                             l.sender.push_frame(&f);
                         }
                     }
@@ -2900,7 +2916,9 @@ fn render_loop(
                     &mut cache,
                     &mut compositor,
                     0,
-                );
+                    None,
+                )
+                .0;
                 if !same_buffer(&studio_src, &f) {
                     studio_src = Some(f.data.clone());
                     serial += 1;
@@ -2926,7 +2944,9 @@ fn render_loop(
                     &mut cache,
                     &mut compositor,
                     0,
-                );
+                    None,
+                )
+                .0;
                 let (w, h, rgba) = ferrous_render::preview_rgba(&f, 360);
                 serial += 1;
                 {
@@ -2982,7 +3002,9 @@ fn render_loop(
                         vertical: Vec::new(),
                         transition: None,
                     };
-                    let f = compose_nested(&scene, Some(&scenes), &mut cache, &mut compositor, 0);
+                    let f =
+                        compose_nested(&scene, Some(&scenes), &mut cache, &mut compositor, 0, None)
+                            .0;
                     let (w, h) = (
                         ((sw as f32 * fit).round() as u32).min(f.width),
                         ((sh as f32 * fit).round() as u32).min(f.height),
@@ -3617,6 +3639,10 @@ fn run_filters(
 }
 
 /// Samples, filters and composes one scene's visible items.
+///
+/// `outer` is the transform of the item that references this scene, so a nested result can be
+/// bounded to what the parent shows. The second value, when set, is the transform to draw the
+/// returned frame with instead of `outer` (the frame is smaller and already folded its placement).
 /// Max depth for scenes nested in scenes (also stops cycles).
 const MAX_NESTING: usize = 4;
 
@@ -3626,7 +3652,8 @@ fn compose_nested(
     cache: &mut HashMap<u64, CachedSource>,
     compositor: &mut Renderer,
     depth: usize,
-) -> VideoFrame {
+    outer: Option<ferrous_core::Transform>,
+) -> (VideoFrame, Option<ferrous_core::Transform>) {
     // One slot per drawn item, in order; filtered frames are dropped into
     // their slots once every chain has run.
     let mut slots: Vec<(
@@ -3644,11 +3671,20 @@ fn compose_nested(
         if let (SourceConfig::Scene { name }, Some(all)) = (&item.source, all) {
             if depth < MAX_NESTING && *name != scene.name {
                 if let Some(inner) = all.scenes.iter().find(|s| s.name == *name) {
-                    let f = compose_nested(inner, Some(all), cache, compositor, depth + 1);
+                    let (f, fitted) = compose_nested(
+                        inner,
+                        Some(all),
+                        cache,
+                        compositor,
+                        depth + 1,
+                        Some(transform),
+                    );
                     if let Some(c) = cache.get_mut(&item.id) {
-                        c.size = (f.width, f.height);
+                        // The nested scene's own canvas, not the (possibly bounded) picture it
+                        // composed to: hit-testing and show/hide transitions use this size.
+                        c.size = compositor.size();
                     }
-                    slots.push((f, transform, Vec::new()));
+                    slots.push((f, fitted.unwrap_or(transform), Vec::new()));
                     ids.push(item.id);
                 }
             }
@@ -3712,11 +3748,18 @@ fn compose_nested(
         })
         .collect();
     if depth > 0 {
-        compositor.compose_transparent(&layers)
+        match outer {
+            Some(outer) => {
+                let nf = compositor.compose_nested(&layers, compositor.size(), outer);
+                (nf.frame, Some(nf.transform))
+            }
+            // A nested scene drawn by the vertical layout gets no parent transform to fold in.
+            None => (compositor.compose_transparent(&layers), None),
+        }
     } else {
         let out = compositor.compose_timed(&layers);
         attribute(cache, &ids, &out);
-        out.frame
+        (out.frame, None)
     }
 }
 
@@ -3837,7 +3880,7 @@ fn compose_vertical(
             all.scenes
                 .iter()
                 .find(|s| s.name == *name && s.name != scene.name)
-                .map(|inner| compose_nested(inner, Some(all), cache, compositor, 1))
+                .map(|inner| compose_nested(inner, Some(all), cache, compositor, 1, None).0)
         } else {
             let gpu = (compositor.takes_gpu_frames() || compositor.takes_nv12_frames())
                 && gpu_resident_ok(&item.video_filters);
@@ -4524,8 +4567,8 @@ mod idle_tests {
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
-        let a = compose_nested(&c.scenes[0], Some(&c), &mut cache, &mut gpu, 0);
-        let b = compose_nested(&c.scenes[0], Some(&c), &mut cache, &mut cpu, 0);
+        let a = compose_nested(&c.scenes[0], Some(&c), &mut cache, &mut gpu, 0, None).0;
+        let b = compose_nested(&c.scenes[0], Some(&c), &mut cache, &mut cpu, 0, None).0;
         let worst = a
             .data
             .iter()
