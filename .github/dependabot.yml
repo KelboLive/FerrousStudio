@@ -9,6 +9,11 @@ updates:
     groups:
       cargo:
         patterns: ["*"]
+    ignore:
+      # The `windows*` crates are versioned in lockstep and their APIs change with every 0.x
+      # release; bump them together by hand rather than letting a group PR split them.
+      - dependency-name: "windows*"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
 
   - package-ecosystem: github-actions
     directory: "/"

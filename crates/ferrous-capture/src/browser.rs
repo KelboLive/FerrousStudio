@@ -393,7 +393,7 @@ fn sweep_orphans() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
-        let mut sys = System::new();
+        let Ok(mut sys) = System::new() else { return };
         sys.refresh_processes_specifics(
             ProcessesToUpdate::All,
             true,
@@ -448,7 +448,7 @@ fn sweep_orphans() {
 /// is no longer under the launched process).
 fn kill_profile(profile: &std::path::Path) {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
-    let mut sys = System::new();
+    let Ok(mut sys) = System::new() else { return };
     sys.refresh_processes_specifics(
         ProcessesToUpdate::All,
         true,

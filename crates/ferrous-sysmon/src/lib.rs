@@ -66,7 +66,6 @@ fn disk_free(disks: &Disks, path: &Path) -> Option<u64> {
     let path = path.to_string_lossy();
     let path = Path::new(path.strip_prefix(r"\\?\").unwrap_or(&path));
     disks
-        .list()
         .iter()
         .filter(|d| path.starts_with(d.mount_point()))
         .max_by_key(|d| d.mount_point().as_os_str().len())
@@ -88,8 +87,16 @@ impl SystemMonitor {
         let thread = std::thread::Builder::new()
             .name("sysmon".into())
             .spawn(move || {
-                let mut sys = System::new();
-                let mut disks = Disks::new_with_refreshed_list();
+                let mut sys = match System::new() {
+                    Ok(sys) => sys,
+                    Err(e) => {
+                        log::warn!("system monitor unavailable: {e}");
+                        return;
+                    }
+                };
+                let mut disks = Disks::new_with_refreshed_list()
+                    .map_err(|e| log::info!("disk list unavailable: {e}"))
+                    .ok();
                 let own_pid = sysinfo::get_current_pid().ok();
                 // Opening NVIDIA's and Windows' GPU counters while the renderer is creating its own GPU
                 // device has crashed the driver on some machines, so wait until start-up is over.
@@ -188,10 +195,12 @@ impl SystemMonitor {
                         }
                     }
                     if tick.is_multiple_of(5) {
-                        disks.refresh(true);
+                        if let Some(d) = &mut disks {
+                            d.refresh(true);
+                        }
                     }
                     if let Some(p) = d2.lock().as_ref() {
-                        snap.disk_free = disk_free(&disks, p);
+                        snap.disk_free = disks.as_ref().and_then(|d| disk_free(d, p));
                     }
                     *s2.lock() = snap;
                     tick += 1;
