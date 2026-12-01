@@ -4,6 +4,9 @@ all-features = true
 [advisories]
 version = 2
 yanked = "warn"
+# `chrono` is unmaintained (RUSTSEC-2026-0543), not vulnerable. It is used only to format recording
+# file names; replacing it with `jiff` is a separate change. The weekly audit still reports it.
+ignore = ["RUSTSEC-2026-0543"]
 
 [licenses]
 version = 2
