@@ -263,15 +263,30 @@ mod tests {
     #[test]
     fn worker_wakes_for_the_latest_settings() {
         let mb = Arc::new(Mailbox::default());
+        // Two posts before the worker takes anything: the second replaces the first.
+        mb.post(json!({"v": 1}));
+        mb.post(json!({"v": 2}));
         let (tx, rx) = std::sync::mpsc::channel();
         let w = mb.clone();
         let worker = std::thread::spawn(move || tx.send(w.next()).unwrap());
-        std::thread::sleep(Duration::from_millis(20));
-        mb.post(json!({"v": 1}));
-        mb.post(json!({"v": 2}));
         assert_eq!(
             rx.recv_timeout(Duration::from_secs(2)).unwrap(),
             Some(json!({"v": 2}))
+        );
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn worker_wakes_for_a_post() {
+        let mb = Arc::new(Mailbox::default());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let w = mb.clone();
+        let worker = std::thread::spawn(move || tx.send(w.next()).unwrap());
+        std::thread::sleep(Duration::from_millis(100));
+        mb.post(json!({"v": 1}));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Some(json!({"v": 1}))
         );
         worker.join().unwrap();
     }

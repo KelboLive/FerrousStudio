@@ -381,13 +381,11 @@ impl CanvasUse {
     };
 
     fn from_frame(main_drawn: bool, vertical_drawn: bool) -> Self {
-        if main_drawn || vertical_drawn {
-            Self {
-                main: main_drawn,
-                vertical: vertical_drawn,
-            }
-        } else {
-            Self::BOTH
+        // Nothing drawn is a real state after the first frame (minimised/preview off): sources can
+        // rest. The caller starts with `BOTH` before it knows what will be drawn.
+        Self {
+            main: main_drawn,
+            vertical: vertical_drawn,
         }
     }
 }
@@ -1706,7 +1704,10 @@ fn spawn_render(
                 .map_err(|e| log::warn!("render pool: {e}; using the shared pool"))
                 .ok();
             raise_thread_priority();
-            render_loop(shared, audio, video, ffmpeg);
+            match &pool {
+                Some(p) => p.install(|| render_loop(shared, audio, video, ffmpeg)),
+                None => render_loop(shared, audio, video, ffmpeg),
+            }
             drop(pool);
         })
         .expect("spawn render thread")
@@ -2172,11 +2173,10 @@ fn render_loop(
         let program_pipelined = pipelined_readback
             && transition.is_none()
             && shared.studio_scene.lock().is_none()
-            && !shared
-                .links
-                .lock()
-                .iter()
-                .any(|l| matches!(l.cfg.target, ferrous_core::LinkSourceTarget::Scene { .. }));
+            && !shared.links.lock().iter().any(|l| {
+                l.sender.has_clients()
+                    && matches!(l.cfg.target, ferrous_core::LinkSourceTarget::Scene { .. })
+            });
         if on_gpu {
             // What the program picture has to come back as, this frame:
             // - video NV12 (BT.709) for outputs that take the GPU's NV12, and Hardware links fed
@@ -4032,8 +4032,9 @@ mod idle_tests {
         );
         let b = run(CanvasUse::BOTH);
         assert!(b.contains(&main_only) && b.contains(&vert_only) && b.contains(&both));
-        // Nothing drawn at all reads as both, so nothing is stopped by accident.
-        assert_eq!(CanvasUse::from_frame(false, false), CanvasUse::BOTH);
+        // Nothing drawn is a real state after the first frame: nothing needs to run.
+        let none = CanvasUse::from_frame(false, false);
+        assert!(!none.main && !none.vertical);
     }
 
     /// A filtered source composes to the same picture whether its filters run as GPU passes or on the
