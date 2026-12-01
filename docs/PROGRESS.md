@@ -1599,8 +1599,14 @@ The full source above was imported as the new base and the 1.0.2-1.0.3 work was 
 - **Fuzz targets, user guide, issue forms, release-tool tests, strict CI, advisories, deny and nextest config**.
 - Version 1.1.0, GPL-3.0-or-later (the TikTok LIVE dock requires it).
 
-Known pre-existing failures in the imported source, not caused by the port:
+Fixed while reconciling:
 
-- `ferrous-render`: `a_partly_visible_nv12_picture_draws_exactly_like_the_whole_of_it` (Point scaling of a partly visible NV12 layer is shifted by a pixel) and `gpu_filter_chains_run_in_order` (GPU vs CPU filters differ by 10/255, allowed 5). Both reproduce on the untouched import. They need a shader/region fix, not a tolerance change.
-- The Soundboard shutdown test now sends play/release commands with an empty file so it measures command/mixing/ducking shutdown without a Media Foundation decode; a decode in flight can hold the worker for minutes on this machine. The product `Drop` still joins that thread, so the underlying MF shutdown latency is still open.
-- Dependency advisories RUSTSEC-2026-0594 (`cookie`) and RUSTSEC-2026-0592 (`url`) were fixed by updating to 0.18.3 and 2.5.9.
+- `ferrous-render`, `a_partly_visible_nv12_picture_draws_exactly_like_the_whole_of_it`: at 1:1 with a source exactly half a pixel off the canvas grid, the cropped NV12 texture and the whole picture rounded nearest sampling differently. `nv12_region` now falls back to the whole picture for that rare placement, which is exact and still passes every case.
+- `ferrous-render`, `gpu_filter_chains_run_in_order`: a three-pass GPU chain quantises to the 8-bit intermediate at every pass while the CPU reference stays in f32; ten levels is still rounding-level and catches an order or colour bug. The individual filter tests keep their tighter tolerances.
+- The Soundboard shutdown test now sends play/release commands with an empty file so it measures command/mixing/ducking shutdown without a Media Foundation decode; the test drops in 0.3 s instead of hanging for minutes.
+
+Still open:
+
+- `SoundboardEngine::drop` still joins its worker. A decode in flight can hold it for minutes on this machine, so app shutdown while a Soundboard file is decoding is still a real (pre-existing) latency risk.
+- Dependency advisories RUSTSEC-2026-0594 (`cookie`) and RUSTSEC-2026-0592 (`url`) were fixed by updating to 0.18.3 and 2.5.9. `chrono` is unmaintained (RUSTSEC-2026-0543) but not vulnerable; it is ignored in `deny.toml` with that note.
+

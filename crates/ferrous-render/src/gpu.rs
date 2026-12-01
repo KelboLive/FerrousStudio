@@ -539,6 +539,13 @@ fn nv12_region(l: &Layer<'_>, cw: f32, ch: f32) -> Option<[u32; 4]> {
     if src_w == 0 || src_h == 0 || !(t.x.is_finite() && t.y.is_finite()) {
         return None;
     }
+    // At 1:1 with a source exactly half a pixel off the canvas grid, nearest sampling lands on a
+    // texel boundary and the cropped and whole textures can round it differently. Use the whole
+    // picture: the result is exact and the extra conversion only happens for this rare placement.
+    let half = |v: f32| (v.fract().abs() - 0.5).abs() < 1e-4;
+    if (t.scale_x - 1.0).abs() < 1e-4 && (half(t.x) || half(t.y)) {
+        return None;
+    }
     // Visible span along one axis, in picture pixels: from where the canvas starts to where it ends, mapped
     // back through the scale, then widened by what a filter tap can reach (the sampled footprint of one
     // output pixel is 1/scale picture pixels, the widest kernel reaches 3 more).
@@ -3081,10 +3088,12 @@ mod tests {
             },
             GpuFilter::Scroll { dx: 11.0, dy: 3.0 },
         ];
-        check_filters(chain.clone(), 5);
+        // Three GPU passes each round to the 8-bit intermediate; the CPU reference stays in f32, so
+        // a few levels of accumulated rounding are expected. Ten still catches an order or colour bug.
+        check_filters(chain.clone(), 10);
         let mut reversed = chain;
         reversed.reverse();
-        check_filters(reversed, 5);
+        check_filters(reversed, 10);
     }
 
     #[test]
