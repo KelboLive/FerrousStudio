@@ -727,6 +727,9 @@ pub struct FerrousApp {
     studio_tex: Option<TextureHandle>,
     /// Extra windows: a program projector and the scenes multiview.
     projector_open: bool,
+    /// The projector window was on screen in its last frame. A minimized or
+    /// fully covered projector doesn't need the engine to keep composing.
+    projector_shown: bool,
     multiview_open: bool,
     multiview_tex: Vec<Option<(u64, TextureHandle)>>,
     logo: TextureHandle,
@@ -910,6 +913,7 @@ impl FerrousApp {
             studio_scene: 0,
             studio_tex: None,
             projector_open: false,
+            projector_shown: false,
             multiview_open: false,
             multiview_tex: Vec::new(),
             logo: crate::brand::logo_texture(&cc.egui_ctx),
@@ -1396,9 +1400,14 @@ impl FerrousApp {
         }
         self.engine
             .set_studio_scene(self.studio_mode.then(|| self.edit_index()));
-        self.engine.set_multiview(self.multiview_open);
+        // The multiview's window can be minimized or covered too; don't ask the engine for
+        // scene pictures that nobody can see.
+        let multiview_shown =
+            viewport_visible(ctx, egui::ViewportId::from_hash_of("ferrous-multiview"));
+        self.engine
+            .set_multiview(self.multiview_open && multiview_shown);
         self.tick_source_view(ctx);
-        let thumbs = if self.multiview_open {
+        let thumbs = if self.multiview_open && multiview_shown {
             self.engine.multiview_thumbs()
         } else {
             Vec::new()
@@ -2447,6 +2456,13 @@ impl FerrousApp {
                 if ctx.input(|i| i.viewport().close_requested()) {
                     close = true;
                 }
+                // A minimized or fully covered projector shows nothing. Skip the image and
+                // the preview request, which would otherwise keep the engine composing.
+                let shown = ctx.input(|i| i.viewport().visible().unwrap_or(true));
+                self.projector_shown = shown;
+                if !shown {
+                    return;
+                }
                 let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE.fill(Color32::BLACK))
@@ -2483,6 +2499,7 @@ impl FerrousApp {
         );
         if close {
             self.projector_open = false;
+            self.projector_shown = false;
         }
     }
 
@@ -2547,12 +2564,19 @@ impl FerrousApp {
                 );
             }
         }
-        let watch = self
-            .source_projector
-            .or(self.pending_shot.map(|(id, _)| id));
+        // The source projector's window can be minimized or fully covered: nothing is
+        // watching its picture then, so stop asking the engine for one (dropping the
+        // texture in the process). A pending screenshot still needs its picture.
+        let projector = self.source_projector.filter(|_| {
+            viewport_visible(
+                ctx,
+                egui::ViewportId::from_hash_of("ferrous-source-projector"),
+            )
+        });
+        let watch = projector.or(self.pending_shot.map(|(id, _)| id));
         self.engine.watch_source(watch);
         let Some(p) = watch.and_then(|_| self.engine.source_view()) else {
-            if watch.is_none() {
+            if watch.is_none() && self.source_projector.is_none() {
                 self.source_tex = None;
             }
             return;
@@ -2638,44 +2662,49 @@ impl FerrousApp {
                     close = true;
                 }
                 let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::NONE.fill(Color32::BLACK))
-                    .show_inside(root, |ui| {
-                        let avail = ui.max_rect();
-                        if let Some((_, tex)) = &self.source_tex {
-                            let [w, h] = tex.size();
-                            let scale = (avail.width() / w as f32)
-                                .min(avail.height() / h as f32)
-                                .max(0.01);
-                            let rect = Rect::from_center_size(
-                                avail.center(),
-                                Vec2::new(w as f32 * scale, h as f32 * scale),
+                // A minimized or fully covered window is not shown: skip its picture.
+                let shown = ctx.input(|i| i.viewport().visible().unwrap_or(true));
+                if shown {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE.fill(Color32::BLACK))
+                        .show_inside(root, |ui| {
+                            let avail = ui.max_rect();
+                            if let Some((_, tex)) = &self.source_tex {
+                                let [w, h] = tex.size();
+                                let scale = (avail.width() / w as f32)
+                                    .min(avail.height() / h as f32)
+                                    .max(0.01);
+                                let rect = Rect::from_center_size(
+                                    avail.center(),
+                                    Vec2::new(w as f32 * scale, h as f32 * scale),
+                                );
+                                ui.painter().image(
+                                    tex.id(),
+                                    rect,
+                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                    Color32::WHITE,
+                                );
+                            } else {
+                                ui.centered_and_justified(|ui| {
+                                    ui.label(
+                                        RichText::new("Waiting for the source…")
+                                            .color(Color32::GRAY),
+                                    )
+                                });
+                            }
+                            let r = ui.interact(
+                                avail,
+                                egui::Id::new("source_projector_area"),
+                                Sense::click(),
                             );
-                            ui.painter().image(
-                                tex.id(),
-                                rect,
-                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                Color32::WHITE,
-                            );
-                        } else {
-                            ui.centered_and_justified(|ui| {
-                                ui.label(
-                                    RichText::new("Waiting for the source…").color(Color32::GRAY),
-                                )
-                            });
-                        }
-                        let r = ui.interact(
-                            avail,
-                            egui::Id::new("source_projector_area"),
-                            Sense::click(),
-                        );
-                        if r.double_clicked() {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!full));
-                        }
-                        if full {
-                            ctx.set_cursor_icon(egui::CursorIcon::None);
-                        }
-                    });
+                            if r.double_clicked() {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!full));
+                            }
+                            if full {
+                                ctx.set_cursor_icon(egui::CursorIcon::None);
+                            }
+                        });
+                }
                 if full && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
                 }
@@ -2703,6 +2732,10 @@ impl FerrousApp {
             |root, _| {
                 if root.ctx().input(|i| i.viewport().close_requested()) {
                     close = true;
+                }
+                let shown = root.ctx().input(|i| i.viewport().visible().unwrap_or(true));
+                if !shown {
+                    return;
                 }
                 egui::CentralPanel::default()
                     .frame(
@@ -5963,16 +5996,19 @@ impl FerrousApp {
         let (main_px, vert_px) = std::mem::take(&mut self.preview_px);
         let (cw, _) = self.canvas_size();
         let vw = self.vertical_size().map(|(w, _)| w).unwrap_or(1080.0);
+        // An open projector only counts while its window is on screen (not minimized or
+        // covered); its frame skips asking for a picture otherwise.
+        let projector = self.projector_open && self.projector_shown;
         // Rounded up to 64 px so resizing a dock doesn't change it every frame.
         let fit =
             |px: u32, max: f32| -> u32 { (px.div_ceil(64) * 64).clamp(160, (max as u32).max(160)) };
         let cfg = ferrous_engine::PreviewConfig {
             enabled: self.settings.ui.preview_enabled
-                && (!minimised || self.projector_open)
-                && (main_px > 0 || vert_px > 0 || self.projector_open),
+                && (!minimised || projector)
+                && (main_px > 0 || vert_px > 0 || projector),
             // Nothing on screen shows the main canvas (its Preview dock closed, vertical-only): don't
             // draw its preview at all.
-            main: main_px > 0 || self.projector_open,
+            main: main_px > 0 || projector,
             vertical: vert_px > 0,
             // Behind a game the preview is rarely looked at: 30 fps at most (a lower cap of the user's stays).
             // An uncapped preview still can't show more frames than the window redraws, so use the UI
@@ -7433,6 +7469,40 @@ impl eframe::App for FerrousApp {
         std::time::Duration::from_secs(10)
     }
 
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // `logic` also runs before every normal pass, so only act when the whole
+        // app is hidden: the main window minimized or covered and no projector,
+        // multiview or other extra window on screen. Nothing can show a preview
+        // then, and eframe runs no UI pass, so stop the engine's preview work
+        // until the window comes back. A pending source screenshot still needs
+        // its picture, so keep watching that source.
+        let something_visible =
+            ctx.input(|i| i.raw.viewports.values().any(|v| v.visible() != Some(false)));
+        if something_visible {
+            return;
+        }
+        if self
+            .pending_shot
+            .is_some_and(|(_, at)| at.elapsed() > Duration::from_secs(4))
+        {
+            self.pending_shot = None;
+        }
+        self.preview_px = (0, 0);
+        let cfg = ferrous_engine::PreviewConfig {
+            enabled: false,
+            main: false,
+            vertical: false,
+            ..self.preview_sent.unwrap_or_default()
+        };
+        if self.preview_sent != Some(cfg) {
+            self.engine.set_preview_config(cfg);
+            self.preview_sent = Some(cfg);
+        }
+        self.engine
+            .watch_source(self.pending_shot.map(|(id, _)| id));
+        self.engine.set_multiview(false);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.fix_tiny_window(ui.ctx());
         // The window redraws at most `max_fps` times a second, however many things ask for a
@@ -7693,6 +7763,20 @@ impl Drop for FerrousApp {
             .library
             .save_profile(&self.active.profile, &self.settings);
     }
+}
+
+/// Whether one of the app's extra windows (an immediate viewport) is on
+/// screen. Minimized and fully covered windows show nothing, so their frame
+/// can skip drawing and asking the engine for a picture. Unknown (a platform
+/// that doesn't report it, or a window not created yet) counts as visible.
+fn viewport_visible(ctx: &egui::Context, id: egui::ViewportId) -> bool {
+    ctx.input(|i| {
+        i.raw
+            .viewports
+            .get(&id)
+            .and_then(|v| v.visible())
+            .unwrap_or(true)
+    })
 }
 
 /// Kind, duration and the kind's own options.

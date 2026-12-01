@@ -90,6 +90,18 @@ pub fn focus_stroke() -> egui::Stroke {
     )
 }
 
+/// The size to draw [`action_button_h`]'s text at: `font` when it fits, else
+/// shrunk to fit `room` and floored to a half point. egui's font atlas keeps a
+/// glyph set per size, so the old fractional size made a new one for every
+/// dock width; half-point steps let nearby widths share a glyph set.
+fn fit_font_size(font: f32, text_width: f32, room: f32) -> f32 {
+    if text_width <= room || room <= 0.0 || text_width <= 0.0 {
+        return font;
+    }
+    let fitted = (font * room / text_width).max(9.0);
+    ((fitted * 2.0).floor() / 2.0).max(9.0)
+}
+
 /// Big primary action button (Start Streaming / Start Recording).
 /// (At a given height: shorter when its dock is short.)
 pub fn action_button_h(ui: &mut egui::Ui, text: &str, active: bool, height: f32) -> egui::Response {
@@ -151,8 +163,9 @@ pub fn action_button_h(ui: &mut egui::Ui, text: &str, active: bool, height: f32)
     let mut font = 15.0f32;
     let mut galley = p.layout_no_wrap(text.to_string(), egui::FontId::proportional(font), colour);
     let room = rect.width() - 16.0;
-    if galley.size().x > room && room > 0.0 {
-        font = (font * room / galley.size().x).max(9.0);
+    let fitted = fit_font_size(font, galley.size().x, room);
+    if fitted != font {
+        font = fitted;
         galley = p.layout_no_wrap(text.to_string(), egui::FontId::proportional(font), colour);
     }
     p.galley(rect.center() - galley.size() / 2.0, galley, colour);
@@ -248,5 +261,38 @@ pub fn tip(r: egui::Response, label: &str) -> egui::Response {
     match hint(label) {
         Some(t) => r.on_hover_text(t),
         None => r,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fit_font_size;
+
+    #[test]
+    fn a_fitting_font_keeps_its_size() {
+        assert_eq!(fit_font_size(15.0, 80.0, 100.0), 15.0);
+        assert_eq!(fit_font_size(15.0, 100.0, 100.0), 15.0);
+        // No room to shrink into: leave the size alone (the clip hides it).
+        assert_eq!(fit_font_size(15.0, 200.0, 0.0), 15.0);
+    }
+
+    #[test]
+    fn a_shrunk_font_lands_on_a_half_point() {
+        // 15 * 100/140 = 10.714 -> 10.5
+        assert_eq!(fit_font_size(15.0, 140.0, 100.0), 10.5);
+        // Never below 9, even for a very narrow button.
+        assert_eq!(fit_font_size(15.0, 1000.0, 10.0), 9.0);
+        // Neighbouring widths share a size: one atlas glyph set serves both.
+        assert_eq!(
+            fit_font_size(15.0, 128.0, 100.0),
+            fit_font_size(15.0, 130.0, 100.0)
+        );
+        // Every shrunken size is an exact half point and stays readable.
+        for width in 101..400 {
+            let size = fit_font_size(15.0, width as f32, 100.0);
+            assert_eq!(size * 2.0, (size * 2.0).round(), "width {width}");
+            assert!(size >= 9.0, "width {width}");
+            assert!(size < 15.0, "width {width}");
+        }
     }
 }

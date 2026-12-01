@@ -2,17 +2,20 @@
 //! once an edit has settled (button released, field left), so dragging a
 //! source or a slider is one step, not hundreds.
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use ferrous_core::SceneCollection;
 
+/// Most snapshots kept in each direction. A snapshot can carry large VST3
+/// state strings, so both stacks are bounded rather than just undo.
 const LIMIT: usize = 100;
 /// How often the collection is compared with the last snapshot.
 const CHECK_EVERY: Duration = Duration::from_millis(150);
 
 pub struct History {
-    undo: Vec<SceneCollection>,
-    redo: Vec<SceneCollection>,
+    undo: VecDeque<SceneCollection>,
+    redo: VecDeque<SceneCollection>,
     base: SceneCollection,
     checked: Instant,
 }
@@ -22,11 +25,21 @@ fn same(a: &SceneCollection, b: &SceneCollection) -> bool {
     a.scenes == b.scenes && a.transition == b.transition
 }
 
+/// Appends a snapshot, dropping the oldest once the stack is full. Undo and
+/// redo share the bound so undoing and redoing in turn can't grow either
+/// without limit.
+fn push(stack: &mut VecDeque<SceneCollection>, snapshot: SceneCollection) {
+    stack.push_back(snapshot);
+    while stack.len() > LIMIT {
+        stack.pop_front();
+    }
+}
+
 impl History {
     pub fn new(now: &SceneCollection) -> Self {
         Self {
-            undo: Vec::new(),
-            redo: Vec::new(),
+            undo: VecDeque::new(),
+            redo: VecDeque::new(),
             base: now.clone(),
             checked: Instant::now(),
         }
@@ -46,11 +59,8 @@ impl History {
         }
         self.checked = Instant::now();
         if !same(now, &self.base) {
-            self.undo
-                .push(std::mem::replace(&mut self.base, now.clone()));
-            if self.undo.len() > LIMIT {
-                self.undo.remove(0);
-            }
+            let previous = std::mem::replace(&mut self.base, now.clone());
+            push(&mut self.undo, previous);
             self.redo.clear();
         }
     }
@@ -65,14 +75,14 @@ impl History {
 
     /// Restores the previous snapshot into `now`, keeping the live scene.
     pub fn undo(&mut self, now: &mut SceneCollection) -> bool {
-        let Some(prev) = self.undo.pop() else {
+        let Some(prev) = self.undo.pop_back() else {
             return false;
         };
         self.step(now, prev, true)
     }
 
     pub fn redo(&mut self, now: &mut SceneCollection) -> bool {
-        let Some(next) = self.redo.pop() else {
+        let Some(next) = self.redo.pop_back() else {
             return false;
         };
         self.step(now, next, false)
@@ -86,12 +96,12 @@ impl History {
         } else {
             now.clone()
         };
-        if undoing {
+        let stack = if undoing {
             &mut self.redo
         } else {
             &mut self.undo
-        }
-        .push(from);
+        };
+        push(stack, from);
         let live = now.current;
         *now = target;
         now.current = live.min(now.scenes.len().saturating_sub(1));
@@ -109,30 +119,26 @@ mod tests {
         h.observe(c, false);
     }
 
+    fn add(c: &mut SceneCollection, name: &str) {
+        c.add_item_to(
+            0,
+            name,
+            SourceConfig::Color {
+                bgra: [0; 4],
+                width: 4,
+                height: 4,
+            },
+        );
+    }
+
     #[test]
     fn edits_undo_and_redo_in_order_and_keep_the_live_scene() {
         let mut c = SceneCollection::default();
         let mut h = History::new(&c);
         let n = c.scenes[0].items.len();
-        c.add_item_to(
-            0,
-            "a",
-            SourceConfig::Color {
-                bgra: [0; 4],
-                width: 4,
-                height: 4,
-            },
-        );
+        add(&mut c, "a");
         settle(&mut h, &c);
-        c.add_item_to(
-            0,
-            "b",
-            SourceConfig::Color {
-                bgra: [0; 4],
-                width: 4,
-                height: 4,
-            },
-        );
+        add(&mut c, "b");
         settle(&mut h, &c);
         assert!(h.can_undo() && !h.can_redo());
         assert!(h.undo(&mut c));
@@ -182,5 +188,39 @@ mod tests {
         c.current = 1;
         settle(&mut h, &c);
         assert!(!h.can_undo());
+    }
+
+    #[test]
+    fn both_stacks_keep_only_the_last_100_steps() {
+        let mut c = SceneCollection::default();
+        let mut h = History::new(&c);
+        let n = c.scenes[0].items.len();
+        for i in 0..LIMIT + 20 {
+            add(&mut c, &format!("source {i}"));
+            settle(&mut h, &c);
+        }
+        assert_eq!(h.undo.len(), LIMIT);
+        // Undoing every kept step lands just after the oldest kept snapshot.
+        let mut steps = 0;
+        while h.undo(&mut c) {
+            steps += 1;
+        }
+        assert_eq!(steps, LIMIT);
+        assert_eq!(c.scenes[0].items.len(), n + 20);
+        assert_eq!(h.redo.len(), LIMIT);
+        // Redoing them all returns to the newest picture, with undo refilled.
+        while h.redo(&mut c) {}
+        assert_eq!(c.scenes[0].items.len(), n + LIMIT + 20);
+        assert_eq!(h.undo.len(), LIMIT);
+        assert_eq!(h.redo.len(), 0);
+        // Repeating the cycle never grows either stack past the limit.
+        for _ in 0..3 {
+            while h.undo(&mut c) {
+                assert!(h.redo.len() <= LIMIT);
+            }
+            while h.redo(&mut c) {
+                assert!(h.undo.len() <= LIMIT);
+            }
+        }
     }
 }
