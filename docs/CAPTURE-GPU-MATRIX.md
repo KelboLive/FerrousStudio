@@ -30,17 +30,37 @@ each engine, not the whole card. `dwm.exe` was sampled separately where noted.
 | Source `max_fps` / canvas caps | No meaningful change | Lowering the capture or canvas rate did not reduce 3D, so the cost is not simply per composited frame. |
 | OS WGC minimum update interval | `delivered` fell from 240/s to ~60/s, 3D unchanged | Throttling WGC delivery did not lower 3D. At this granularity the cost does not track the delivered frame rate. |
 | SDR vs HDR | −0.86 percentage points | The HDR tone-map is not the cause; the difference is too small to explain the baseline. |
-| Window Capture (WGC) | **10.7 % 3D avg**, max 14.6 %, on an animated 2560×1392 terminal at ~60 fps | WGC window capture is roughly half the display-capture cost. Part of the gap is content rate: the window supplied ~60 fps, not 240. |
-| DXGI Display Capture (prototype) | **6.9 % 3D avg**, max 9.1 %, min 4.9 %; Copy/Encode/Decode 0 | DXGI Desktop Duplication is about a third of the WGC display baseline at 60 Hz acquisition. The picture was correct but the pointer is not composed. |
-| Game Capture (WGC window + auto-follow) | **7.2 % 3D avg**, max 10.4 %, min 5.4 %; Copy/Encode/Decode 0 | Ferrous's game path on a borderless 2560×1440 animated SDR stand-in (~30 fps damage). It matches the DXGI order of cost, not the display-capture baseline, so the expense is specific to capturing the whole monitor through WGC. |
+| Window Capture (WGC) | **10.7 %** on a partly occluded 2560×1392 terminal at ~60 fps; **31.9 %** on a full-screen 60 fps `ffplay` window (two runs) | Window cost tracks what the window actually presents. The terminal was mostly static behind the app; the full-screen 60 fps window is not cheap. |
+| DXGI Display Capture (prototype) | **6.9 %** on a mostly static desktop (60/s published); **17.6 %** on a full-screen animated stand-in (60/s published) | The 6.9 % row was a low-damage desktop. At full-screen 60 fps content DXGI is in the same range as WGC, not three times cheaper. |
+| DXGI with full-screen `ffplay` | **0 frames acquired**, 61 timeouts/s, yet 3D showed 24–30 % | The `windows_capture` wrapper holds the duplicated surface until the next acquire; with a full-screen DirectFlip-style presenter the next frame never arrives. This is a starvation/robustness bug, not a cost measurement. |
+| Game Capture (WGC window + auto-follow) | **7.2 %** at ~30 fps damage; **19.6 %** at 40/s delivered; **31.9 %** at 60 fps `ffplay` | Cost scales with the captured content. The early 7.2 % was a low-rate stand-in, not evidence that Game Capture is cheap at 60. |
 
 All 3D figures above are for the Ferrous process. `Copy`/`Encode`/`Decode` at 0 means the work is
 not a GPU copy or a hardware codec queue.
 
-The pattern is consistent: window-scoped captures and DXGI sit near 7 %, while WGC monitor capture is
-roughly three times that. The cost therefore belongs to WGC's full-monitor composition, not to
-Ferrous's frame handling. The practical paths are to prefer Game/Window Capture for a game, and to
-offer DXGI as a Display Capture method once the pointer and lifecycle issues are closed.
+## Content-rate dependence
+
+The first rows are easy to misread as API constants. They are not. Every capture path costs more when
+the captured content changes more often, and the early low numbers came from low-rate or low-damage
+content:
+
+| Path | Low-content measurement | Full-screen 60 fps measurement |
+|---|---|---|
+| WGC Game/Window | 7.2 % (~30 fps stand-in) | **31.9 %** (`ffplay` testsrc 60 fps) |
+| DXGI Display | 6.9 % (static desktop) | **17.6 %** (animated stand-in, 60/s published) |
+| WGC Display | 20.6 % (60/s delivered) | not remeasured |
+
+So the honest statement is: at 60 fps full-screen content, both APIs are in the **high-teens to
+low-thirties** percent 3D range in this environment, and DXGI's early advantage was low damage, not a
+different API cost. Absolute numbers also varied run to run, so treat them as ranges until a game
+frame-time A/B confirms the in-game cost.
+
+What remains firm:
+- Empty scene is ~0.1–0.2 %, so the counter is not inventing the capture cost.
+- Copy/Encode/Decode stay at 0; the work is on the 3D engine.
+- The HDR tone-map is not the driver (−0.86 pp).
+- DXGI starves when a full-screen app presents through the DirectFlip path, because the wrapper holds
+  the surface for a whole interval. Immediate `ReleaseFrame` (OBS's design) is required.
 
 ## Pending
 
@@ -53,10 +73,8 @@ Do not fill these in from expectation or from another application's numbers. Eac
 | OBS Window Capture (WGC) | The same window path as Ferrous Game Capture, from another implementation. |
 | OBS Game Capture | A graphics-hook path, not WGC, so it answers a different question. |
 
-The Window and DXGI rows were not run at the same content rate as the display baseline: the window
-supplied ~60 fps and the DXGI prototype acquires at 60 Hz. The gap is not explained by rate alone,
-because WGC's 20.6 % did not move when its delivery was throttled to ~60/s, and a source `max_fps`
-cap also had no effect. A direct 60 fps WGC-vs-DXGI display run would still be the cleanest control.
+One attempted WGC stand-in run captured nothing because the scene still targeted `ffplay.exe`; its
+3D figure is excluded. The valid rows above are the ones where the log shows the source capturing.
 
 ## Why the OBS rows are not one-to-one
 
@@ -135,12 +153,15 @@ change that alters timing or filtering is in [BENCHMARKS.md](BENCHMARKS.md).
 
 ## Target
 
-Find a capture path that is safe at 240 Hz and lowers the 20.6 % 3D baseline without reducing
+Find a capture path that is safe at 240 Hz and lowers the 60 fps full-screen cost without reducing
 delivered frames under load or changing the picture. A candidate counts only if it:
 
-- lowers 3D materially against the same 60 s sample, with Copy/Encode/Decode still accounted for;
-- keeps `delivered`/`accepted` at the rate the source can supply, with no added frame drops;
-- passes the quality procedure if it changes scaling, filtering, colour conversion or frame timing.
+- lowers 3D materially against the **same content and frame rate**, with Copy/Encode/Decode still
+  accounted for; comparing a static desktop to a 60 fps game is not a result;
+- keeps `delivered`/`accepted` at 60/s or the rate the source can supply, with no added frame drops;
+- passes the quality procedure if it changes scaling, filtering, colour conversion or frame timing;
+- is confirmed by in-game frame time with capture off vs on, because the per-process GPU counter
+  varies too much to be the only evidence.
 
 A 60 Hz workaround is not a fix. `display-refresh.ps1` exists only to A/B a mode while measuring, is
 session-only, and restores the previous mode; the product target stays 240 Hz.
