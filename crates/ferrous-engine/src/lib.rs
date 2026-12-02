@@ -2685,10 +2685,14 @@ fn render_loop(
                 if !l.sender.has_clients() {
                     continue;
                 }
-                if l.last_push.elapsed() + Duration::from_millis(2) < l.interval {
+                // Tick-based cadence: equal fps pushes every frame; 30 fps pushes every second frame.
+                // Wall-clock gating could skip a whole 16.7 ms slot when a tick ran slower than the
+                // previous one, which Link would see as a 33 ms gap.
+                let due = frame_no.saturating_mul(u64::from(l.fps)) / u64::from(l.canvas_fps);
+                if due == l.last_due {
                     continue;
                 }
-                l.last_push = Instant::now();
+                l.last_due = due;
                 match &l.cfg.target {
                     ferrous_core::LinkSourceTarget::Program => l.sender.push_frame(&canvas),
                     ferrous_core::LinkSourceTarget::Scene { name } => {
@@ -2990,8 +2994,11 @@ fn render_loop(
 struct ActiveLink {
     cfg: ferrous_core::LinkOutputSettings,
     sender: Arc<ferrous_link::LinkSender>,
-    interval: Duration,
-    last_push: Instant,
+    /// Link frames per second and the canvas rate they are sampled from. The push is driven by
+    /// `frame_no`, not wall-clock elapsed time, so a slow tick cannot silently skip a 16.7 ms slot.
+    fps: u32,
+    canvas_fps: u32,
+    last_due: u64,
     audio_stop: Arc<AtomicBool>,
 }
 
@@ -3066,8 +3073,9 @@ fn sync_links(shared: &Shared, audio: &AudioEngine, settings: &Settings) {
                 links.push(ActiveLink {
                     cfg: cfg.clone(),
                     sender,
-                    interval: Duration::from_secs_f64(1.0 / fps.max(1) as f64),
-                    last_push: Instant::now() - Duration::from_secs(1),
+                    fps: fps.max(1),
+                    canvas_fps: v.fps.max(1),
+                    last_due: u64::MAX,
                     audio_stop,
                 });
             }
