@@ -1868,6 +1868,14 @@ impl FerrousApp {
                     max_fps: 0,
                 },
             ),
+            Kind::DisplayDxgi => (
+                "Display Capture (DXGI)".into(),
+                SourceConfig::DxgiDisplayCapture {
+                    monitor_index: 0,
+                    capture_cursor: true,
+                    max_fps: 0,
+                },
+            ),
             Kind::Game => (
                 "Game Capture".into(),
                 SourceConfig::GameCapture {
@@ -4782,6 +4790,7 @@ impl FerrousApp {
         let Some(item) = self.item_mut(id) else {
             return;
         };
+        let dxgi = matches!(item.source, SourceConfig::DxgiDisplayCapture { .. });
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             if part == PropsPart::All {
@@ -4809,7 +4818,11 @@ impl FerrousApp {
                             }
                         });
                         ui.checkbox(capture_cursor, "Capture cursor");
-                        capture_limit_ui(ui, max_fps);
+                        if dxgi {
+                            capture_limit_ui_dxgi(ui, max_fps);
+                        } else {
+                            capture_limit_ui(ui, max_fps);
+                        }
                     }
                     SourceConfig::WindowCapture { title_contains, capture_cursor, max_fps } => {
                         ui.horizontal(|ui| {
@@ -6380,7 +6393,10 @@ impl FerrousApp {
                 visible: i.visible,
                 error: self.engine.source_info(i.id).and_then(|(_, e)| e),
                 display: match &i.source {
-                    SourceConfig::DisplayCapture { monitor_index, .. } => Some(*monitor_index),
+                    SourceConfig::DisplayCapture { monitor_index, .. }
+                    | SourceConfig::DxgiDisplayCapture { monitor_index, .. } => {
+                        Some(*monitor_index)
+                    }
                     _ => None,
                 },
                 video: !matches!(i.source, SourceConfig::ApplicationAudio { .. }),
@@ -6823,6 +6839,7 @@ impl FerrousApp {
         for k in Kind::BUILTIN {
             let words = match k {
                 Kind::Display => "screen monitor desktop",
+                Kind::DisplayDxgi => "screen monitor desktop dxgi low gpu",
                 Kind::Window => "program app",
                 Kind::Game => "fullscreen gameplay",
                 Kind::Camera => "webcam capture card video device",
@@ -8246,4 +8263,36 @@ fn capture_limit_ui(ui: &mut egui::Ui, max_fps: &mut u32) {
             ui.add(egui::DragValue::new(max_fps).range(1..=240).suffix(" fps"));
         }
     });
+}
+
+/// "Limit capture framerate" for DXGI: Desktop Duplication acquires at most 60
+/// pictures a second, so automatic means 60 (not the canvas rate), and the
+/// control stops at 60 instead of promising more.
+fn capture_limit_ui_dxgi(ui: &mut egui::Ui, max_fps: &mut u32) {
+    ui.horizontal(|ui| {
+        let mut on = *max_fps > 0;
+        if ui
+            .checkbox(&mut on, "Limit capture framerate")
+            .on_hover_text("Captures no more pictures a second than this. DXGI captures up to 60 a second. Off: automatic, 60 a second. Every captured picture costs a copy on the graphics card, so a monitor that needs less than the full canvas rate is cheaper at 30 or less.")
+            .changed()
+        {
+            *max_fps = if on { 30 } else { 0 };
+        }
+        if *max_fps > 0 {
+            ui.add(egui::DragValue::new(max_fps).range(1..=60).suffix(" fps"));
+        } else {
+            ui.label(
+                RichText::new("Automatic (60 fps)")
+                    .small()
+                    .color(theme::muted()),
+            );
+        }
+    });
+    if *max_fps > 60 {
+        ui.label(
+            RichText::new("DXGI captures up to 60 pictures a second; higher values are capped.")
+                .small()
+                .color(theme::muted()),
+        );
+    }
 }

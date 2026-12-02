@@ -14,6 +14,7 @@ pub enum Kind {
     Browser,
     Color,
     Display,
+    DisplayDxgi,
     Game,
     Link,
     Image,
@@ -31,11 +32,12 @@ pub enum Kind {
 
 impl Kind {
     /// The built-in kinds, in the order the list shows them.
-    pub const BUILTIN: [Kind; 13] = [
+    pub const BUILTIN: [Kind; 14] = [
         Kind::AppAudio,
         Kind::Browser,
         Kind::Color,
         Kind::Display,
+        Kind::DisplayDxgi,
         Kind::Game,
         Kind::Link,
         Kind::Image,
@@ -53,6 +55,7 @@ impl Kind {
             Kind::Browser => "Browser".into(),
             Kind::Color => "Color".into(),
             Kind::Display => "Display Capture".into(),
+            Kind::DisplayDxgi => "Display Capture (DXGI)".into(),
             Kind::Game => "Game Capture".into(),
             Kind::Link => "Ferrous Link".into(),
             Kind::Image => "Image".into(),
@@ -71,7 +74,7 @@ impl Kind {
             Kind::AppAudio => "🔈",
             Kind::Browser => "🌐",
             Kind::Color => "■",
-            Kind::Display => "🖥",
+            Kind::Display | Kind::DisplayDxgi => "🖥",
             Kind::Game => "🎮",
             Kind::Link => "🔗",
             Kind::Image => "🖼",
@@ -92,6 +95,7 @@ impl Kind {
             Kind::Browser => "A web page, with transparency: chat, alerts, overlays.",
             Kind::Color => "A solid colour block.",
             Kind::Display => "Everything on one monitor.",
+            Kind::DisplayDxgi => "Lowest GPU cost; keeps the monitor awake; needs the display on",
             Kind::Game => "Finds and follows your game. Light on the GPU, safe with anti-cheat.",
             Kind::Link => "Another PC's picture over your network.",
             Kind::Image => "A picture file (PNG, JPG, GIF, WebP).",
@@ -119,8 +123,7 @@ impl Kind {
     pub fn of(cfg: &SourceConfig) -> Option<Kind> {
         Some(match cfg {
             SourceConfig::DisplayCapture { .. } => Kind::Display,
-            // The DXGI prototype is created by editing the scene file, not from this list.
-            SourceConfig::DxgiDisplayCapture { .. } => return None,
+            SourceConfig::DxgiDisplayCapture { .. } => Kind::DisplayDxgi,
             SourceConfig::GameCapture { .. } => Kind::Game,
             SourceConfig::WindowCapture { .. } => Kind::Window,
             SourceConfig::Image { .. } => Kind::Image,
