@@ -44,6 +44,7 @@ pub fn save(inputs: &Inputs<'_>, path: &Path) -> anyhow::Result<()> {
         &settings_json(inputs.settings)?,
     )?;
     text(&mut zip, options, "encoders.txt", &encoders(inputs.probe))?;
+    text(&mut zip, options, "gpu.txt", &gpu())?;
     text(&mut zip, options, "scenes.txt", &scenes(inputs.scenes))?;
 
     let config = ferrous_core::paths::config_dir();
@@ -109,7 +110,8 @@ fn readme() -> String {
         "Ferrous Studio diagnostics\n\n\
          Created by Help -> Save diagnostics. It is meant to be attached to a bug report.\n\n\
          Removed: stream keys, pairing PINs, passwords, tokens and other account secrets.\n\
-         Kept: the version, Windows and adapter information, monitors, encoder results, settings\n\
+         Kept: the version, Windows and adapter information, monitors, encoder results, GPU\n\
+         scheduling and capture adapters (read-only: no setting is changed), settings\n\
          (with the secrets above replaced by [redacted]), scene and source counts, and the current\n\
          and previous logs plus up to five crash reports.\n\n\
          Paths, device names and log lines can still contain your Windows user name or the names of\n\
@@ -243,6 +245,31 @@ fn scenes(scenes: &[Scene]) -> String {
     out
 }
 
+/// GPU scheduling (HAGS, driver, adapters, priorities, NVENC sessions) plus which capture path
+/// Ferrous is using. Read-only: nothing here changes scheduling, priority or capture settings.
+fn gpu() -> String {
+    let diag = ferrous_sysmon::gpu::GpuDiagnostics::collect();
+    let mut out = diag.report();
+    let _ = writeln!(out);
+    let _ = writeln!(out, "Capture path");
+    let _ = writeln!(
+        out,
+        "  GPU capture switch: {}",
+        if ferrous_capture::gpu_capture() {
+            "on (captures may hand the compositor shared GPU textures)"
+        } else {
+            "off (captures make CPU frames)"
+        }
+    );
+    let _ = writeln!(
+        out,
+        "  Per source: GPU-resident where the compositor can open the capture's shared texture; \
+         otherwise CPU readback (a source on a different adapter than the compositor always \
+         falls back)."
+    );
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -307,6 +334,18 @@ mod tests {
             .expect("read settings");
         assert!(settings.contains("[redacted]"));
         assert!(!settings.contains("\"pin\": \"\"") && !settings.contains("\"key\": \"\""));
+        let mut gpu = String::new();
+        archive
+            .by_name("gpu.txt")
+            .expect("gpu section")
+            .read_to_string(&mut gpu)
+            .expect("read gpu section");
+        assert!(
+            gpu.starts_with("GPU\n")
+                && gpu.contains("Capture path")
+                && gpu.contains("GPU capture switch"),
+            "unexpected GPU section:\n{gpu}"
+        );
         drop(archive);
         let _ = std::fs::remove_file(&path);
     }

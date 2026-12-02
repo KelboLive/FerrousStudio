@@ -152,6 +152,52 @@ pub enum RendererMode {
     Cpu,
 }
 
+/// How much Ferrous Studio may cut its own preview and monitoring work to keep the GPU free.
+///
+/// It never changes the stream, recording or any other output: previews, multiview thumbnails and
+/// projector windows are drawn for the person at the PC, not encoded into the file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PerformanceMode {
+    /// No automatic caps: the preview settings apply unchanged.
+    Off,
+    /// Cap the preview and slow the monitors, for a PC that shares its GPU with a game.
+    Low,
+    /// Today's preview rates and sizes (the default).
+    #[default]
+    Balanced,
+    /// Full dock-size previews and the full monitor rates.
+    Quality,
+}
+
+impl PerformanceMode {
+    pub const ALL: [Self; 4] = [Self::Off, Self::Low, Self::Balanced, Self::Quality];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Low => "Low",
+            Self::Balanced => "Balanced",
+            Self::Quality => "Quality",
+        }
+    }
+
+    /// The one line shown under the setting: what this mode does to preview work, not to output.
+    pub fn summary(self) -> &'static str {
+        match self {
+            Self::Off => "No automatic caps; the preview and monitors use your own rates and sizes.",
+            Self::Low => {
+                "Preview at 30 fps / 640 px, multiview at 2/s / 240 px, projectors at 10/s, hidden sources pause after 3 s."
+            }
+            Self::Balanced => {
+                "Today's preview: your cap and dock size, multiview at 10/s, projectors at 30/s."
+            }
+            Self::Quality => {
+                "Full dock-size preview and the fastest monitors; never reduced automatically."
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VideoSettings {
@@ -181,8 +227,10 @@ pub struct VideoSettings {
     #[serde(default = "yes")]
     pub zero_copy_encoding: bool,
     /// The compositor draws on the window's own GPU device and the window shows the preview straight
-    /// from it (as OBS does), with nothing copied to the CPU. Experimental; takes effect on restart.
-    #[serde(default)]
+    /// from it (as OBS does), with nothing copied to the CPU. On by default: when the window and the
+    /// compositor cannot share a device (the CPU renderer, a non-DX12 window) the preview falls back
+    /// to the usual read-back automatically. The switch is the opt-out. Takes effect on restart.
+    #[serde(default = "yes")]
     pub gpu_preview: bool,
     /// Ferrous Link pictures decoded by the GPU stay there: converted to colour and handed to the compositor
     /// without being copied to memory and back. Off until it has been proven on more machines.
@@ -221,7 +269,7 @@ impl Default for VideoSettings {
             conversion: ConversionMode::Auto,
             gpu_priority: true,
             zero_copy_encoding: true,
-            gpu_preview: false,
+            gpu_preview: true,
             gpu_link_frames: false,
         }
     }
@@ -600,6 +648,9 @@ pub struct Settings {
     pub recording_presets: Vec<RecordingPreset>,
     #[serde(default)]
     pub soundboard: SoundboardSettings,
+    /// Caps preview and monitoring work only; streams and recordings are unchanged.
+    #[serde(default)]
+    pub performance: PerformanceMode,
 }
 
 /// How a pad behaves on repeated presses (ignored by `Hold`).
@@ -1090,6 +1141,19 @@ pub const STREAM_SERVICES: &[(&str, &str)] = &[
 mod tests {
     use super::*;
 
+    /// The window-device preview is the default path (with an automatic read-back fallback); the
+    /// switch is only there to opt out of it.
+    #[test]
+    fn the_window_device_preview_is_on_by_default() {
+        assert!(VideoSettings::default().gpu_preview);
+        // A file written before the switch existed still turns it on through the serde default.
+        let s: Settings = serde_json::from_str(r#"{"video":{"fps":60}}"#).unwrap();
+        assert!(s.video.gpu_preview);
+        // An explicit opt-out is kept.
+        let s: Settings = serde_json::from_str(r#"{"video":{"gpu_preview":false}}"#).unwrap();
+        assert!(!s.video.gpu_preview);
+    }
+
     /// Old or hand-edited files with missing fields keep everything they do set.
     #[test]
     fn partial_settings_merge_with_defaults() {
@@ -1101,6 +1165,30 @@ mod tests {
         assert_eq!(s.video.fps, 30);
         assert_eq!(s.video.base_width, 1920);
         assert_eq!(s.stream.encoder.encoder, "libx264");
+        // Files written before the setting existed load with today's behaviour.
+        assert_eq!(s.performance, PerformanceMode::Balanced);
+    }
+
+    /// The performance mode defaults to Balanced (today's preview) and is serde-stable: an old file
+    /// keeps the default, an explicit value is honoured, and a save round-trips.
+    #[test]
+    fn the_performance_mode_defaults_to_balanced_and_round_trips() {
+        assert_eq!(Settings::default().performance, PerformanceMode::Balanced);
+        for mode in PerformanceMode::ALL {
+            let s: Settings =
+                serde_json::from_str(&format!(r#"{{"performance":"{mode:?}"}}"#)).unwrap();
+            assert_eq!(s.performance, mode);
+            let text = serde_json::to_string(&s).unwrap();
+            let back: Settings = serde_json::from_str(&text).unwrap();
+            assert_eq!(back.performance, mode);
+        }
+        // Sanitising a hand-edited file never changes the mode.
+        let mut s = Settings {
+            performance: PerformanceMode::Low,
+            ..Settings::default()
+        };
+        s.sanitize();
+        assert_eq!(s.performance, PerformanceMode::Low);
     }
 }
 

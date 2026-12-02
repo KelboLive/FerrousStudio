@@ -843,6 +843,12 @@ impl FerrousApp {
             engine.set_frame_notify(Arc::new(move || pace.wake(&ctx)));
         }
         let layout = crate::layout::Layout::load_migrated(&mut settings.ui);
+        // Sampling and the GPU pass timings the Stats/Performance docks read follow the docks from
+        // the very first frame, including one that was already open when the app was closed. The
+        // engine's monitor starts active, so this also pauses it when no dock needs it.
+        let sysmon = layout.is_open(crate::layout::Dock::Stats)
+            || layout.is_open(crate::layout::Dock::Performance);
+        engine.set_system_monitor_active(sysmon);
         let mut app = Self {
             layout,
             layout_name: String::new(),
@@ -940,8 +946,8 @@ impl FerrousApp {
             goxlr_seen: 0,
             goxlr_checked: std::time::Instant::now(),
             goxlr_misses: 0,
-            // The engine starts the monitor active; the first UI frame pauses it when no dock needs it.
-            sysmon_active: true,
+            // The engine's monitor and timings were set to match the loaded docks above.
+            sysmon_active: sysmon,
             pad_editor: None,
             pads_holding: HashSet::new(),
         };
@@ -2307,6 +2313,9 @@ impl FerrousApp {
                     height: 600,
                     fps: 30,
                     css: String::new(),
+                    // New sources follow the size they're shown at (up to the page's own size),
+                    // so a page shown small doesn't decode the whole page every frame.
+                    auto_size: true,
                 },
             ),
             Kind::Scene => {
@@ -5475,14 +5484,21 @@ impl FerrousApp {
                             }
                         });
                     }
-                    SourceConfig::Browser { url, width, height, fps, css } => {
+                    SourceConfig::Browser { url, width, height, fps, css, auto_size } => {
                         ui.add(egui::TextEdit::singleline(url).hint_text("https://…").desired_width(f32::INFINITY));
                         ui.horizontal(|ui| {
+                            ui.label(RichText::new("Page size").small().color(theme::muted()));
                             ui.add(egui::DragValue::new(width).range(16..=3840));
                             ui.label("×");
                             ui.add(egui::DragValue::new(height).range(16..=2160));
                             ui.add(egui::DragValue::new(fps).range(1..=60).suffix(" fps"));
                         });
+                        ui.checkbox(auto_size, "Capture at the size it's shown on screen");
+                        ui.label(RichText::new(if *auto_size {
+                            "The page keeps this layout size; only the captured picture follows the item on the canvas. Shrinking the item costs less with no visible change, and resizing it updates live without reloading the page."
+                        } else {
+                            "The page is captured at its full page size. Turn this on to capture only what the item shows; a large page shown small costs much less."
+                        }).small().color(theme::muted()));
                         ui.label(RichText::new("Custom CSS").small().color(theme::muted()));
                         ui.add(egui::TextEdit::multiline(css).desired_rows(2).desired_width(f32::INFINITY).hint_text("body { background: transparent; }"));
                         ui.label(RichText::new("Rendered by Microsoft Edge (headless), transparent background.").small().color(theme::muted()));
@@ -8624,13 +8640,28 @@ fn fit_rotated(t: &Transform, src_w: u32, src_h: u32, cw: f32, ch: f32) -> Trans
     }
 }
 
-/// With *GPU preview* on, lends the window's GPU device to the compositor (before the engine starts),
-/// so the preview is drawn where the window shows it. Only on DX12 on Windows, where capture sharing
-/// and in-process encoding work; otherwise the compositor keeps its own device.
+/// With *GPU preview* on (the default), lends the window's GPU device to the compositor (before the
+/// engine starts), so the preview is drawn where the window shows it. Only on DX12 on Windows, where
+/// capture sharing and in-process encoding work; otherwise the compositor keeps its own device and
+/// the preview is read back as before. Returns nothing: the compositor logs the path it actually
+/// took, and the engine falls back per frame if the window texture is never published.
 fn share_window_device(cc: &eframe::CreationContext<'_>, settings: &Settings) {
     let wanted =
         settings.video.gpu_preview && settings.video.renderer != ferrous_core::RendererMode::Cpu;
-    let Some(rs) = cc.wgpu_render_state.as_ref().filter(|_| wanted) else {
+    if !wanted {
+        log::info!(
+            "GPU preview: off ({}); the preview is read back to the CPU",
+            if settings.video.gpu_preview {
+                "CPU renderer"
+            } else {
+                "disabled in settings"
+            }
+        );
+        ferrous_render::share_window_device(None);
+        return;
+    }
+    let Some(rs) = cc.wgpu_render_state.as_ref() else {
+        log::info!("GPU preview: no window GPU device available; the preview is read back");
         ferrous_render::share_window_device(None);
         return;
     };
@@ -8642,6 +8673,7 @@ fn share_window_device(cc: &eframe::CreationContext<'_>, settings: &Settings) {
         ferrous_render::share_window_device(None);
         return;
     }
+    log::info!("GPU preview: lending the window's {backend:?} device to the compositor");
     // Resizing the window waits for the GPU to go idle and fails if another thread submitted work
     // meanwhile, which the compositor on this device does every frame. That failure is harmless
     // (the surface is reconfigured on a later frame) but wgpu's default handler panics on every

@@ -104,65 +104,97 @@ impl EsMux {
         let fps = i64::from(self.fps);
         let to90 = |n: i64| (45_000 + n * 90_000 / fps).max(0) as u64;
         let (pts, dts) = (to90(pts as i64), to90(dts.min(pts as i64)));
-        let mut pes = Vec::with_capacity(data.len() + 19);
-        pes.extend_from_slice(&[0, 0, 1, 0xE0, 0, 0]); // video stream, unbounded length
-        if dts == pts {
-            pes.extend_from_slice(&[0x80, 0x80, 5]);
-            pes.extend_from_slice(&pts_bytes(0x2, pts));
-        } else {
-            pes.extend_from_slice(&[0x80, 0xC0, 10]);
-            pes.extend_from_slice(&pts_bytes(0x3, pts));
-            pes.extend_from_slice(&pts_bytes(0x1, dts));
-        }
-        pes.extend_from_slice(data);
 
-        let mut rest: &[u8] = &pes;
+        // PES header on the stack: start code, stream id, flags/length, then PTS (and DTS).
+        let mut head_buf = [0u8; 19];
+        head_buf[..4].copy_from_slice(&[0, 0, 1, 0xE0]); // video stream, unbounded length
+        let head_len = if dts == pts {
+            head_buf[6..9].copy_from_slice(&[0x80, 0x80, 5]);
+            head_buf[9..14].copy_from_slice(&pts_bytes(0x2, pts));
+            14
+        } else {
+            head_buf[6..9].copy_from_slice(&[0x80, 0xC0, 10]);
+            head_buf[9..14].copy_from_slice(&pts_bytes(0x3, pts));
+            head_buf[14..19].copy_from_slice(&pts_bytes(0x1, dts));
+            19
+        };
+        // The PES header, then the frame, taken in order without building the joined PES buffer.
+        let mut head: &[u8] = &head_buf[..head_len];
+        let mut body = data;
+        let mut left = head_len + data.len();
         let mut first = true;
-        while !rest.is_empty() {
-            let mut pkt = [0xFFu8; TS];
+
+        while left > 0 {
+            // Adaptation field: the PCR on a PES start, stuffing when the payload doesn't fill the
+            // packet. `payload_at == 4` means none at all.
+            let (af_len, payload_at) = if first {
+                // PCR, and the random-access flag on keyframes (where a receiver can start).
+                (
+                    7 + 176usize.saturating_sub(left),
+                    12 + 176usize.saturating_sub(left),
+                )
+            } else if left >= 184 {
+                (0, 4)
+            } else {
+                // An adaptation field of length L takes L+1 bytes; length 0 is just the length byte.
+                let need = 184 - left;
+                if need == 1 {
+                    (0, 5)
+                } else {
+                    (need - 1, 4 + need)
+                }
+            };
+            let n = (TS - payload_at).min(left);
+
+            if payload_at == 4 && n == 184 && head.is_empty() {
+                // A full packet: header and 184 payload bytes, no stuffing to fill in first.
+                let cc = self.cc_video & 0x0F;
+                out.extend_from_slice(&[
+                    0x47,
+                    (PID_VIDEO >> 8) as u8 & 0x1F,
+                    PID_VIDEO as u8,
+                    0x10 | cc,
+                ]);
+                out.extend_from_slice(&body[..184]);
+                body = &body[184..];
+                left -= 184;
+                self.cc_video = self.cc_video.wrapping_add(1);
+                first = false;
+                continue;
+            }
+
+            // Write the rest straight into `out`, prefilled with the 0xFF stuffing.
+            let at = out.len();
+            out.resize(at + TS, 0xFF);
+            let pkt = &mut out[at..at + TS];
             pkt[0] = 0x47;
             pkt[1] = (if first { 0x40 } else { 0 }) | ((PID_VIDEO >> 8) as u8 & 0x1F);
             pkt[2] = PID_VIDEO as u8;
-            // Adaptation field: the PCR on a PES start, stuffing when the payload doesn't fill it.
-            let mut af: Vec<u8> = Vec::new();
             if first {
-                // PCR, and the random-access flag on keyframes (where a receiver can start).
-                af.push(if keyframe { 0x50 } else { 0x10 });
-                af.extend_from_slice(&pcr_bytes(dts.saturating_sub(90_000 / 20)));
+                pkt[5] = if keyframe { 0x50 } else { 0x10 };
+                pkt[6..12].copy_from_slice(&pcr_bytes(dts.saturating_sub(90_000 / 20)));
+            } else if af_len > 0 {
+                pkt[5] = 0x00;
             }
-            let room = |af: &Vec<u8>| TS - 4 - if af.is_empty() { 0 } else { 1 + af.len() };
-            if rest.len() < room(&af) {
-                let need = room(&af) - rest.len();
-                if af.is_empty() {
-                    // An adaptation field of length L takes L+1 bytes.
-                    if need == 1 {
-                        // Length 0: just the length byte.
-                        pkt[3] = 0x30 | (self.cc_video & 0x0F);
-                        pkt[4] = 0;
-                        pkt[5..5 + rest.len()].copy_from_slice(rest);
-                        out.extend_from_slice(&pkt);
-                        self.cc_video = self.cc_video.wrapping_add(1);
-                        break;
-                    }
-                    af.push(0x00);
-                    af.extend(std::iter::repeat_n(0xFF, need - 2));
-                } else {
-                    af.extend(std::iter::repeat_n(0xFF, need));
-                }
+            let afc = if payload_at == 4 { 0x10 } else { 0x30 };
+            pkt[3] = afc | (self.cc_video & 0x0F);
+            if payload_at != 4 {
+                pkt[4] = af_len as u8;
             }
-            let payload_at = if af.is_empty() {
-                pkt[3] = 0x10 | (self.cc_video & 0x0F);
-                4
-            } else {
-                pkt[3] = 0x30 | (self.cc_video & 0x0F);
-                pkt[4] = af.len() as u8;
-                pkt[5..5 + af.len()].copy_from_slice(&af);
-                5 + af.len()
-            };
-            let n = (TS - payload_at).min(rest.len());
-            pkt[payload_at..payload_at + n].copy_from_slice(&rest[..n]);
-            rest = &rest[n..];
-            out.extend_from_slice(&pkt);
+
+            let mut written = 0;
+            if !head.is_empty() {
+                let k = n.min(head.len());
+                pkt[payload_at..payload_at + k].copy_from_slice(&head[..k]);
+                head = &head[k..];
+                written = k;
+            }
+            if written < n {
+                let k = n - written;
+                pkt[payload_at + written..payload_at + n].copy_from_slice(&body[..k]);
+                body = &body[k..];
+            }
+            left -= n;
             self.cc_video = self.cc_video.wrapping_add(1);
             first = false;
         }
@@ -278,6 +310,209 @@ fn crc32_mpeg2(data: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The muxer's previous `ts`/`frame`/`next` path, frozen as a reference. The optimised one writes
+    /// straight into `out`; this one still builds the PES (and a fresh packet buffer) per frame, so
+    /// comparing against it proves the bytes did not change.
+    fn legacy_ts(
+        m: &mut EsMux,
+        data: &[u8],
+        pts: u64,
+        dts: i64,
+        keyframe: bool,
+        out: &mut Vec<u8>,
+    ) {
+        if m.frame.is_multiple_of(u64::from(m.fps.div_ceil(2))) {
+            m.tables(out);
+        }
+        let fps = i64::from(m.fps);
+        let to90 = |n: i64| (45_000 + n * 90_000 / fps).max(0) as u64;
+        let (pts, dts) = (to90(pts as i64), to90(dts.min(pts as i64)));
+        let mut pes = Vec::with_capacity(data.len() + 19);
+        pes.extend_from_slice(&[0, 0, 1, 0xE0, 0, 0]);
+        if dts == pts {
+            pes.extend_from_slice(&[0x80, 0x80, 5]);
+            pes.extend_from_slice(&pts_bytes(0x2, pts));
+        } else {
+            pes.extend_from_slice(&[0x80, 0xC0, 10]);
+            pes.extend_from_slice(&pts_bytes(0x3, pts));
+            pes.extend_from_slice(&pts_bytes(0x1, dts));
+        }
+        pes.extend_from_slice(data);
+
+        let mut rest: &[u8] = &pes;
+        let mut first = true;
+        while !rest.is_empty() {
+            let mut pkt = [0xFFu8; TS];
+            pkt[0] = 0x47;
+            pkt[1] = (if first { 0x40 } else { 0 }) | ((PID_VIDEO >> 8) as u8 & 0x1F);
+            pkt[2] = PID_VIDEO as u8;
+            let mut af: Vec<u8> = Vec::new();
+            if first {
+                af.push(if keyframe { 0x50 } else { 0x10 });
+                af.extend_from_slice(&pcr_bytes(dts.saturating_sub(90_000 / 20)));
+            }
+            let room = |af: &Vec<u8>| TS - 4 - if af.is_empty() { 0 } else { 1 + af.len() };
+            if rest.len() < room(&af) {
+                let need = room(&af) - rest.len();
+                if af.is_empty() {
+                    if need == 1 {
+                        pkt[3] = 0x30 | (m.cc_video & 0x0F);
+                        pkt[4] = 0;
+                        pkt[5..5 + rest.len()].copy_from_slice(rest);
+                        out.extend_from_slice(&pkt);
+                        m.cc_video = m.cc_video.wrapping_add(1);
+                        break;
+                    }
+                    af.push(0x00);
+                    af.extend(std::iter::repeat_n(0xFF, need - 2));
+                } else {
+                    af.extend(std::iter::repeat_n(0xFF, need));
+                }
+            }
+            let payload_at = if af.is_empty() {
+                pkt[3] = 0x10 | (m.cc_video & 0x0F);
+                4
+            } else {
+                pkt[3] = 0x30 | (m.cc_video & 0x0F);
+                pkt[4] = af.len() as u8;
+                pkt[5..5 + af.len()].copy_from_slice(&af);
+                5 + af.len()
+            };
+            let n = (TS - payload_at).min(rest.len());
+            pkt[payload_at..payload_at + n].copy_from_slice(&rest[..n]);
+            rest = &rest[n..];
+            out.extend_from_slice(&pkt);
+            m.cc_video = m.cc_video.wrapping_add(1);
+            first = false;
+        }
+    }
+
+    fn legacy_frame(
+        m: &mut EsMux,
+        data: &[u8],
+        pts: u64,
+        dts: i64,
+        keyframe: bool,
+        out: &mut Vec<u8>,
+    ) {
+        match m.kind {
+            EsKind::Av1 => m.ivf(data, pts, out),
+            EsKind::H264 | EsKind::Hevc => legacy_ts(m, data, pts, dts, keyframe, out),
+        }
+        m.frame += 1;
+    }
+
+    fn legacy_next(m: &mut EsMux, data: &[u8], keyframe: bool, out: &mut Vec<u8>) {
+        let n = m.frame;
+        legacy_frame(m, data, n, n as i64, keyframe, out);
+    }
+
+    fn fnv1a(bytes: &[u8]) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    }
+
+    /// The optimised muxer must emit exactly the bytes the previous one did, for every container,
+    /// frame size, keyframe and timestamp shape (including B-frame DTS != PTS).
+    #[test]
+    fn the_optimised_muxer_matches_the_previous_one_byte_for_byte() {
+        for (kind, fps) in [(EsKind::H264, 60), (EsKind::Hevc, 30), (EsKind::Av1, 60)] {
+            let mut new = EsMux::new(kind, fps, (1280, 720));
+            let mut old = EsMux::new(kind, fps, (1280, 720));
+            let mut got = Vec::new();
+            let mut want = Vec::new();
+            let sizes = [1usize, 2, 183, 184, 185, 1000, 50_000, 200_000];
+            for (i, &n) in sizes.iter().enumerate() {
+                let data = vec![(i as u8).wrapping_mul(37); n];
+                let key = i % 3 == 0;
+                let pts = i as u64 * 2;
+                let dts = if i % 2 == 0 {
+                    pts as i64
+                } else {
+                    pts as i64 - 1
+                };
+                new.frame(&data, pts, dts, key, &mut got);
+                legacy_frame(&mut old, &data, pts, dts, key, &mut want);
+                assert_eq!(got, want, "{kind:?} fps {fps} frame {i} ({n} bytes)");
+            }
+            // Run long enough for the tables to repeat and the continuity counters to wrap.
+            for i in 0..140u64 {
+                let n = [1usize, 100, 183, 184, 500, 20_000][(i % 6) as usize];
+                let data = vec![(i % 251) as u8; n];
+                let key = i % 40 == 0;
+                let pts = i * 3;
+                new.frame(&data, pts, pts as i64 - 1, key, &mut got);
+                legacy_frame(&mut old, &data, pts, pts as i64 - 1, key, &mut want);
+                assert_eq!(got, want, "{kind:?} fps {fps} frame {i}");
+            }
+        }
+    }
+
+    /// Pins the exact bytes for a known input, so a future muxer change can't silently alter the
+    /// wire format even if the frozen reference above is removed.
+    #[test]
+    fn known_input_output_is_pinned() {
+        const PINNED: u64 = 4_120_573_339_963_405_924;
+        let mut m = EsMux::new(EsKind::H264, 60, (320, 180));
+        let mut out = Vec::new();
+        for (i, n) in [1usize, 183, 184, 185, 5000, 200_000].iter().enumerate() {
+            let data = vec![(i as u8 + 1).wrapping_mul(11); *n];
+            m.next(&data, i == 0, &mut out);
+        }
+        let mut old = EsMux::new(EsKind::H264, 60, (320, 180));
+        let mut want = Vec::new();
+        for (i, n) in [1usize, 183, 184, 185, 5000, 200_000].iter().enumerate() {
+            let data = vec![(i as u8 + 1).wrapping_mul(11); *n];
+            legacy_next(&mut old, &data, i == 0, &mut want);
+        }
+        assert_eq!(out, want);
+        assert_eq!(fnv1a(&out), PINNED, "the MPEG-TS bytes changed");
+    }
+
+    /// Mux cost per frame at 1440p60 (52 KB frames, a keyframe every 2 s), old vs new.
+    #[test]
+    #[ignore = "perf measurement; run with --ignored --nocapture"]
+    fn ts_cost_per_frame_at_1440p60() {
+        const FRAMES: usize = 240;
+        const FRAME_BYTES: usize = 52_000;
+        let frames: Vec<Vec<u8>> = (0..FRAMES)
+            .map(|i| {
+                let n = if i % 120 == 0 { 180_000 } else { FRAME_BYTES };
+                (0..n)
+                    .map(|j| (i.wrapping_mul(31) ^ j.wrapping_mul(7)) as u8)
+                    .collect()
+            })
+            .collect();
+
+        let mut old = EsMux::new(EsKind::H264, 60, (2560, 1440));
+        let t = std::time::Instant::now();
+        for (i, f) in frames.iter().enumerate() {
+            let mut out = Vec::with_capacity(f.len() + f.len() / 184 * 8 + 1024);
+            legacy_next(&mut old, f, i % 120 == 0, &mut out);
+            std::hint::black_box(&out);
+        }
+        let old_ms = t.elapsed().as_secs_f64() * 1000.0 / FRAMES as f64;
+
+        let mut new = EsMux::new(EsKind::H264, 60, (2560, 1440));
+        let t = std::time::Instant::now();
+        for (i, f) in frames.iter().enumerate() {
+            let mut out = Vec::with_capacity(f.len() + f.len() / 184 * 8 + 1024);
+            new.next(f, i % 120 == 0, &mut out);
+            std::hint::black_box(&out);
+        }
+        let new_ms = t.elapsed().as_secs_f64() * 1000.0 / FRAMES as f64;
+        println!(
+            "TS mux at 1440p60: before {old_ms:.4} ms/frame, after {new_ms:.4} ms/frame, \
+             delta {:.4} ms/frame = {:.2} ms/s at 60 fps",
+            old_ms - new_ms,
+            (old_ms - new_ms) * 60.0
+        );
+    }
 
     #[test]
     fn crc_matches_the_standard_check_value() {

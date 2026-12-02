@@ -3,6 +3,80 @@
 Newest first. Each entry lists what changed for users; the detail and test evidence live in
 [`docs/PROGRESS.md`](docs/PROGRESS.md).
 
+## 1.1.4 - the performance and resource release
+
+The patch after 1.1.2. The renderer keeps the preview on the window's GPU device, composes auxiliary
+previews at their target size, culls filtered-offscreen layers before the memo, converts NV12 on the
+GPU at the output geometry and pools conversions by geometry; software encoders and media sources
+read NV12 instead of BGRA, Link JPEGs are sent at the receiver's size, and encoder sessions
+reconfigure in place. There are no new editing features and no protocol changes, so a 1.1.2 PC and
+a 1.1.4 PC can still connect.
+
+### Renderer and GPU
+- **Preview**: profiles without an explicit setting default to the window-device preview when the
+  window and compositor share a D3D12 device, with automatic fallback to the preview-sized read-back;
+  about 0.30 ms per preview frame is removed.
+- **Auxiliary previews**: projector and multiview draw at their own target size instead of composing
+  the full canvas and downscaling on the CPU (projector 2.345 -> 0.551 ms, 4.26x; multiview
+  0.305 ms), publish one preview late, and no longer poll the aux read-back on the render thread.
+- **Culling and memo**: Chroma Key, Colour, LUT and Matte layers that are fully offscreen are culled
+  before the memo and compose; only Scroll may paint outside its box.
+- **Lanczos and binds**: separable weights are hoisted (84 -> 24 `sin` per pixel, identical hash),
+  layer binds are kept two frames, the NV12 source bind group is created once, and the aux read is
+  one memcpy.
+- **NV12 output**: conversion is timed (`yuv_ms` is real, 0.012 ms at 1080p) and read-back bytes,
+  read-backs per 100 frames, NV12 conversions and GPU copies are counted.
+- **Scaled NV12**: the GPU converts straight to the output geometry (1440p -> 1080p
+  4.278 -> 0.730 ms, 5.86x; 1440p -> 720p 4.334 -> 0.555 ms, 7.80x); end to end
+  4.975 -> 0.574 ms CPU (8.67x) and 14.7 -> 3.1 MB read back, with 60 scaled frames and 0 BGRA
+  read-backs. Multiple geometries share one compose and a pooled conversion (13.259 -> 2.430 ms,
+  5.46x).
+- **Adaptive two-plane scaling**: a fused pass at up to 1.5x saves 11/22 MB of intermediate memory
+  with no regression; above 1.5x the exact previous path is kept, and no case regresses by more than
+  0.02 ms.
+- **Low GPU mode**: Off/Balanced/Low/Quality caps the preview, multiview and projector cadence and
+  the hidden-source grace period, with adaptive steps; output recipes are untouched.
+
+### Pipeline and encoders
+- **Software NV12**: libx264 and libx265 read the compositor's NV12 instead of BGRA plus a CPU
+  conversion; 54.80 dB / 0.9999 SSIM / max 1 LSB, and a decoded CQP-23 frame is byte-identical to
+  the old I420 pipe.
+- **Link JPEG**: JFIF NV12 is requested at the receiver's geometry, 47.03 dB against the canvas
+  JPEG downscaled; the wire header carries the receiver size and Link stays protocol v4.
+- **Link TS**: the sender scans and frames TS packets in one pass (0.010 -> 0.0035 ms per 1440p60
+  frame) and the muxer writes in place (0.0057 -> 0.0035 ms), byte-identical.
+- **CPU converter**: BGRA -> NV12 is 2.73 -> 2.00 ms at 1440p -> 1080p (-27%) and 1.23 -> 1.02 ms
+  at 1080p -> 720p (-17%), byte-identical to the frozen scalar formula.
+- **Browser**: new sources capture at their displayed size with 2x supersampling (7.4 / 29.1 ->
+  3.3 ms decode for a 1600x900 / 4K page shown at 640x360, 51.63 dB / 0.99989), and UI frames decode
+  from PNG by default (7.91 -> 2.59 ms; flat 3.11 -> 1.71; alpha 2.26 -> 1.13; pixel-identical).
+- **Media and cameras**: hardware-decoded NV12 stays on the GPU: 0.73 -> 0.055 ms at 1080p,
+  1.77 -> 0.064 at 1440p and 3.72 -> 0.113 at 4K, 0 LSB; the camera path shares the helper.
+- **Encoder sessions**: single-output sessions reconfigure in place (1.95 ms without B-frames,
+  3.85 ms with look-ahead and 2 B-frames, versus 37-54 ms to initialise), with one IDR and
+  continuous PTS; shared-hub and multi-consumer plans still restart. The slot ring moves from 3 to 4
+  (28 -> 23 repeats under a 300 ms stall, about 20% fewer, for 1.9 ms mean latency), workers get the
+  right priority, and split-frame encoding uses two NVENC engines for HEVC/AV1 where allowed,
+  quality-neutral.
+- **Encoder sharing**: exact-config consumers share one encoder; 3 consumers resolve to 2 hubs,
+  saving a session, device/context, four BGRA slots, the NV12 pool, one video-processor pass and one
+  canvas copy per frame, with one `Arc` packet per frame for every sink.
+- **P6/P7 multipass**: the surface pool and priming follow FFmpeg/OBS, fixing the status-8 failure:
+  264.9 fps at 1080p and 143 fps at 1440p, with P5 at 301.8 fps.
+
+### Quality
+- The projector auxiliary preview is bit-identical (max delta 0, PSNR inf); identity filters and
+  offscreen culling leave visible pixels untouched; the Lanczos change is hash-identical; the CPU
+  converter and Link TS paths are byte-identical; browser PNG output is pixel-identical;
+  media/camera textures are 0 LSB; scaled NV12 is 54.8 dB / 0.9999 SSIM with a 1 LSB maximum.
+
+### Fixed
+- P6/P7 full-resolution multipass no longer fails with status 8 in the in-process NVENC encoder.
+- The NV12 output stage reports real timings instead of `NaN`, so its cost is measurable.
+
+### Build and release
+- Version 1.1.4. Full suite: 565 passed, 60 skipped; format, clippy and rustdoc clean.
+
 ## 1.1.2 - the latency and robustness release
 
 The follow-up to 1.1.1. The path from source to screen and speakers is shorter, a live Link session

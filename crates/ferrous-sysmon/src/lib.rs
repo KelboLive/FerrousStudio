@@ -4,6 +4,10 @@
 //!   processes (FFmpeg encoders/decoders, the headless browser) via sysinfo.
 //! - On Windows, GPU utilisation and dedicated VRAM, system-wide and per
 //!   process, from the same "GPU Engine" performance counters Task Manager uses.
+//! - [`gpu::GpuDiagnostics`]: a read-only snapshot of GPU scheduling (HAGS, driver, adapter,
+//!   priorities) and capture/compositor adapters for the diagnostics report.
+
+pub mod gpu;
 
 #[cfg(windows)]
 mod gpu_win;

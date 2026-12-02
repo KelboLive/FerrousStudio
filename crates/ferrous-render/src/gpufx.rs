@@ -146,6 +146,9 @@ pub(crate) struct Fx {
     binds:
         HashMap<(wgpu::TextureView, wgpu::TextureView, wgpu::TextureView), (wgpu::BindGroup, u64)>,
     frame: u64,
+    /// Tests only: `false` forces identity filters through a pass, to measure what skipping saves.
+    #[cfg(test)]
+    skip_identity: bool,
 }
 
 fn params_buffer(device: &wgpu::Device, stride: u64, slots: usize) -> wgpu::Buffer {
@@ -158,7 +161,12 @@ fn params_buffer(device: &wgpu::Device, stride: u64, slots: usize) -> wgpu::Buff
 }
 
 fn target_usage() -> wgpu::TextureUsages {
-    wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING
+    let base = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+    // Tests read the final pass back to compare against the CPU/source; production never does, so
+    // the extra usage (and any tiling it implies on real drivers) stays out of shipped builds.
+    #[cfg(test)]
+    let base = base | wgpu::TextureUsages::COPY_SRC;
+    base
 }
 
 impl Fx {
@@ -287,6 +295,8 @@ impl Fx {
             staged: Vec::new(),
             binds: HashMap::new(),
             frame: 0,
+            #[cfg(test)]
+            skip_identity: true,
         }
     }
 
@@ -499,8 +509,16 @@ impl Fx {
         p
     }
 
+    /// Whether an op needs a pass: identity filters cannot change a pixel, so they are dropped before
+    /// a target, a uniform slot or a bind group is made for them. The rest keep their relative order.
+    /// (Tests can pass `false` to measure the cost the skip avoids.)
+    fn needs_pass(op: &GpuFilter, skip_identity: bool) -> bool {
+        !(skip_identity && op.is_identity())
+    }
+
     /// Runs `ops` over `src` (size `size`), returning the final texture view. Each step draws into a
-    /// fresh or recycled target; the encoder is the caller's.
+    /// fresh or recycled target; the encoder is the caller's. A chain that (after dropping identity
+    /// filters) has no passes returns `src` itself, so the layer samples its source directly.
     pub(crate) fn run(
         &mut self,
         device: &wgpu::Device,
@@ -510,17 +528,26 @@ impl Fx {
         size: (u32, u32),
         ops: &[GpuFilter],
     ) -> wgpu::TextureView {
-        if ops.is_empty() {
+        #[cfg(test)]
+        let skip = self.skip_identity;
+        #[cfg(not(test))]
+        let skip = true;
+        let live = ops.iter().filter(|op| Self::needs_pass(op, skip)).count();
+        if live == 0 {
             return src.clone();
         }
-        self.reserve_slots(device, self.next_slot + ops.len());
+        self.reserve_slots(device, self.next_slot + live);
         let first_slot = self.next_slot;
         let stride = self.ubo_stride as usize;
         self.staged.clear();
-        self.staged.resize(ops.len() * stride, 0);
+        self.staged.resize(live * stride, 0);
         let frame = self.frame;
         let mut cur = src.clone();
-        for (i, op) in ops.iter().enumerate() {
+        for (i, op) in ops
+            .iter()
+            .filter(|op| Self::needs_pass(op, skip))
+            .enumerate()
+        {
             let params = Self::params(op, size);
             let at = i * stride;
             self.staged[at..at + std::mem::size_of::<Params>()]
@@ -604,7 +631,7 @@ impl Fx {
             cur = out;
         }
         queue.write_buffer(&self.ubo, first_slot as u64 * self.ubo_stride, &self.staged);
-        self.next_slot += ops.len();
+        self.next_slot += live;
         cur
     }
 }
@@ -612,6 +639,8 @@ impl Fx {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ferrous_core::VideoFrame;
+    use std::time::{Duration, Instant};
 
     /// The shader reads its source and mask sizes from the uniform instead of `textureDimensions`,
     /// so the Rust side must fill them in for every op.
@@ -622,5 +651,348 @@ mod tests {
         // Scroll still wraps within that size.
         assert_eq!(p.ints[1], 7);
         assert_eq!(p.ints[2], 1080 - 5);
+    }
+
+    fn neutral_color() -> GpuFilter {
+        GpuFilter::ColorCorrection {
+            gamma: 0.0,
+            contrast: 0.0,
+            brightness: 0.0,
+            saturation: 0.0,
+            hue_shift: 0.0,
+            opacity: 1.0,
+        }
+    }
+
+    /// A valid 2×2×2 LUT (identity, though at amount 0 the entries do not matter).
+    fn zero_amount_lut() -> GpuFilter {
+        let mut text = String::from("LUT_3D_SIZE 2\n");
+        for b in 0..2 {
+            for g in 0..2 {
+                for r in 0..2 {
+                    text.push_str(&format!("{r} {g} {b}\n"));
+                }
+            }
+        }
+        GpuFilter::Lut {
+            lut: Arc::new(crate::filters::Lut3d::parse(&text).unwrap()),
+            amount: 0.0,
+        }
+    }
+
+    fn identity_chain() -> Vec<GpuFilter> {
+        vec![
+            neutral_color(),
+            GpuFilter::Scroll { dx: 0.0, dy: 0.0 },
+            zero_amount_lut(),
+            neutral_color(),
+        ]
+    }
+
+    #[test]
+    fn only_identity_ops_are_dropped() {
+        let chain = identity_chain();
+        assert_eq!(
+            chain.iter().filter(|op| Fx::needs_pass(op, true)).count(),
+            0,
+            "an all-identity chain must cost no passes"
+        );
+        assert_eq!(
+            chain.iter().filter(|op| Fx::needs_pass(op, false)).count(),
+            4,
+            "the test knob restores the pre-change pass count"
+        );
+
+        // One real filter in the middle keeps its place and is the only pass.
+        let real = GpuFilter::Scroll { dx: 3.0, dy: 0.0 };
+        let chain = [neutral_color(), real.clone(), zero_amount_lut()];
+        let live: Vec<&GpuFilter> = chain.iter().filter(|op| Fx::needs_pass(op, true)).collect();
+        assert_eq!(live.len(), 1);
+        assert!(*live[0] == real);
+    }
+
+    fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+        if cfg!(windows) && std::env::var_os("WGPU_BACKEND").is_none() {
+            // As in `gpu.rs`: never OpenGL, whose adapter probe opens a hidden window.
+            desc.backends = wgpu::Backends::VULKAN | wgpu::Backends::DX12;
+        }
+        let instance = wgpu::Instance::new(desc);
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: false,
+            compatible_surface: None,
+            ..Default::default()
+        }))
+        .map_err(|e| {
+            eprintln!("no GPU adapter ({e}); skipping");
+            e
+        })
+        .ok()?;
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
+    }
+
+    fn pattern(w: u32, h: u32) -> Vec<u8> {
+        let mut d = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                d.extend_from_slice(&[
+                    (x * 7 % 256) as u8,
+                    (y * 5 % 256) as u8,
+                    ((x * 13 + y * 3) % 256) as u8,
+                    255 - (x % 4) as u8,
+                ]);
+            }
+        }
+        d
+    }
+
+    fn upload(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        size: (u32, u32),
+        data: &[u8],
+    ) -> (wgpu::Texture, wgpu::TextureView) {
+        let tex = device.create_texture_with_data(
+            queue,
+            &wgpu::TextureDescriptor {
+                label: Some("fx test source"),
+                size: wgpu::Extent3d {
+                    width: size.0,
+                    height: size.1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Bgra8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            data,
+        );
+        let view = tex.create_view(&Default::default());
+        (tex, view)
+    }
+
+    /// The BGRA bytes of a texture view (row padding removed).
+    fn read_back(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        view: &wgpu::TextureView,
+        size: (u32, u32),
+    ) -> Vec<u8> {
+        let unpadded = size.0 * 4;
+        let padded = unpadded.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+            * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fx test readback"),
+            size: u64::from(padded) * u64::from(size.1),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: view.texture(),
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: Some(size.1),
+                },
+            },
+            wgpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([enc.finish()]);
+        let slice = buf.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        let _ = device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(Duration::from_secs(10)),
+        });
+        let data = slice.get_mapped_range().expect("map fx readback");
+        let mut out = Vec::with_capacity((unpadded * size.1) as usize);
+        for row in data.chunks(padded as usize) {
+            out.extend_from_slice(&row[..unpadded as usize]);
+        }
+        out
+    }
+
+    /// Runs `ops` once through a fresh frame and returns the picture that reached the composite.
+    fn run_once(
+        fx: &mut Fx,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        src: &wgpu::TextureView,
+        size: (u32, u32),
+        ops: &[GpuFilter],
+    ) -> Vec<u8> {
+        let live: Vec<usize> = ops
+            .iter()
+            .filter_map(|f| match f {
+                GpuFilter::Lut { lut, .. } => Some(Arc::as_ptr(lut) as usize),
+                _ => None,
+            })
+            .collect();
+        fx.begin_frame(&live);
+        let mut enc = device.create_command_encoder(&Default::default());
+        let out = fx.run(device, queue, &mut enc, src, size, ops);
+        queue.submit([enc.finish()]);
+        read_back(device, queue, &out, size)
+    }
+
+    /// A chain of identity filters is the unfiltered source, bit for bit: skipping their passes
+    /// must not introduce a copy, a clear or an 8-bit round trip. The CPU reference agrees within
+    /// its usual rounding (the CPU curve is `pow`-based, so a neutral value can land 1 level off).
+    #[test]
+    fn gpu_identity_filter_chain_matches_the_source_exactly() {
+        let Some((device, queue)) = gpu() else { return };
+        let size = (96, 64);
+        let source = pattern(size.0, size.1);
+        let (_tex, src) = upload(&device, &queue, size, &source);
+        let mut fx = Fx::new(&device, &queue);
+
+        let chain = identity_chain();
+        let out = run_once(&mut fx, &device, &queue, &src, size, &chain);
+        assert_eq!(out, source, "an identity filter chain changed a pixel");
+
+        let frame = VideoFrame::new(size.0, size.1, source.clone());
+        let cpu = crate::filters::apply_plan_cpu(&frame, &chain);
+        let worst = out
+            .iter()
+            .zip(cpu.data.iter())
+            .map(|(a, b)| (*a as i32 - *b as i32).abs())
+            .max()
+            .unwrap();
+        assert!(worst <= 1, "GPU and CPU identity chains differ by {worst}");
+    }
+
+    /// Dropping identity filters must leave the real ones running: the same chain with one real
+    /// colour filter is bit-identical to that filter on its own, and differs from the source.
+    #[test]
+    fn gpu_chain_with_one_real_filter_still_runs_it() {
+        let Some((device, queue)) = gpu() else { return };
+        let size = (96, 64);
+        let source = pattern(size.0, size.1);
+        let (_tex, src) = upload(&device, &queue, size, &source);
+        let mut fx = Fx::new(&device, &queue);
+
+        let real = GpuFilter::ColorCorrection {
+            gamma: 0.3,
+            contrast: 0.2,
+            brightness: 0.1,
+            saturation: 0.4,
+            hue_shift: 40.0,
+            opacity: 0.8,
+        };
+        let chain = vec![
+            neutral_color(),
+            GpuFilter::Scroll { dx: 0.0, dy: 0.0 },
+            real.clone(),
+            zero_amount_lut(),
+        ];
+        let alone = vec![real];
+        let with_identities = run_once(&mut fx, &device, &queue, &src, size, &chain);
+        let real_only = run_once(&mut fx, &device, &queue, &src, size, &alone);
+        assert_eq!(
+            with_identities, real_only,
+            "identity filters around a real one changed its output"
+        );
+        assert_ne!(with_identities, source, "the real filter did not run");
+    }
+
+    fn median(mut times: Vec<f64>) -> f64 {
+        times.sort_by(f64::total_cmp);
+        times[times.len() / 2]
+    }
+
+    /// Timing report (ignored by default). Run with:
+    /// `cargo test -p ferrous-render --lib -- --ignored --nocapture bench_identity_filters_1440p`
+    ///
+    /// A 1440p layer with four identity filters: 50 timed runs after 10 warm-up runs, median wall
+    /// time from `run` through submission and GPU completion. "before" forces the old behaviour (all
+    /// four passes) with the test knob; "after" is this change. The real-filter case shows a pass
+    /// still costs what it did.
+    #[test]
+    #[ignore = "timing report; run with --ignored --nocapture"]
+    fn bench_identity_filters_1440p() {
+        let Some((device, queue)) = gpu() else { return };
+        let size = (2560u32, 1440u32);
+        let source = pattern(size.0, size.1);
+        let (_tex, src) = upload(&device, &queue, size, &source);
+        let mut fx = Fx::new(&device, &queue);
+
+        let identities = identity_chain();
+        let real = vec![
+            neutral_color(),
+            GpuFilter::ColorCorrection {
+                gamma: 0.2,
+                contrast: 0.1,
+                brightness: 0.05,
+                saturation: 0.3,
+                hue_shift: 25.0,
+                opacity: 0.9,
+            },
+            GpuFilter::Scroll { dx: 0.0, dy: 0.0 },
+            zero_amount_lut(),
+        ];
+
+        let measure = |fx: &mut Fx, ops: &[GpuFilter], skip: bool| -> f64 {
+            fx.skip_identity = skip;
+            let live: Vec<usize> = ops
+                .iter()
+                .filter_map(|f| match f {
+                    GpuFilter::Lut { lut, .. } => Some(Arc::as_ptr(lut) as usize),
+                    _ => None,
+                })
+                .collect();
+            for _ in 0..10 {
+                fx.begin_frame(&live);
+                let mut enc = device.create_command_encoder(&Default::default());
+                let _ = fx.run(&device, &queue, &mut enc, &src, size, ops);
+                queue.submit([enc.finish()]);
+                let _ = device.poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: Some(Duration::from_secs(10)),
+                });
+            }
+            let mut times = Vec::with_capacity(50);
+            for _ in 0..50 {
+                fx.begin_frame(&live);
+                let start = Instant::now();
+                let mut enc = device.create_command_encoder(&Default::default());
+                let _ = fx.run(&device, &queue, &mut enc, &src, size, ops);
+                queue.submit([enc.finish()]);
+                let _ = device.poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: Some(Duration::from_secs(10)),
+                });
+                times.push(start.elapsed().as_secs_f64() * 1e3);
+            }
+            median(times)
+        };
+
+        let before = measure(&mut fx, &identities, false);
+        let after = measure(&mut fx, &identities, true);
+        let real = measure(&mut fx, &real, true);
+        println!(
+            "1440p, 4 identity filters: before {before:.3} ms (4 passes), after {after:.3} ms (0 \
+             passes); with 1 real colour filter {real:.3} ms"
+        );
+        assert!(
+            after < before,
+            "skipping identity passes saved nothing ({after:.3} vs {before:.3} ms)"
+        );
     }
 }

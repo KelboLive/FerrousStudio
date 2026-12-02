@@ -13,4 +13,7 @@ crossbeam-channel.workspace = true
 parking_lot.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows = { workspace = true, features = ["Win32_Graphics_Direct3D"] }
+windows = { workspace = true, features = [
+    "Win32_Graphics_Direct3D",
+    "Win32_System_Threading",
+] }

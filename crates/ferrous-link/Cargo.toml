@@ -28,6 +28,11 @@ if-addrs = "0.15.0"
 socket2 = "0.6.5"
 turbojpeg = { version = "1.5", default-features = false, features = ["cmake", "require-simd"] }
 
+[dev-dependencies]
+# Benchmark-only decoder candidate (tests/jpeg_decode_bench.rs). It measured
+# ~10% faster than libjpeg-turbo, short of the 20% needed to replace it.
+zune-jpeg = "0.5"
+
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = ["Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Dxgi", "Win32_System_Variant", "Win32_UI_Shell_PropertiesSystem"] }
 

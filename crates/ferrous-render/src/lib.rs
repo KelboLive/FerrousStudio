@@ -16,7 +16,7 @@ use rayon::prelude::*;
 
 pub use ferrous_core::frame::FramePool;
 pub use ferrous_nvenc;
-pub use gpu::{share_window_device, GpuCompositor};
+pub use gpu::{share_window_device, FrameCounters, GpuCompositor, Nv12View};
 pub use wgpu;
 
 pub struct Composed {
@@ -26,6 +26,10 @@ pub struct Composed {
     /// Per layer; empty when GPU timing isn't available.
     pub gpu_ms: Vec<f32>,
     pub gpu_total_ms: Option<f32>,
+    /// What this composition moved and issued (read-back bytes, read-backs, copies, submits). Integer
+    /// counters only, so they are reported whether or not pass timings are on; zero on the CPU path
+    /// and on a memo hit (nothing was composed or read back).
+    pub counters: FrameCounters,
 }
 
 /// What a nested scene composed into its parent: the picture, the transform the parent draws it
@@ -78,6 +82,8 @@ pub struct Renderer {
     bgra: bool,
     /// See [`Renderer::set_nv12_jfif`].
     nv12_jfif: bool,
+    /// See [`Renderer::set_nv12_size`]: the size the GPU converts NV12 to instead of the canvas.
+    nv12_size: Option<(u32, u32)>,
     /// See [`Renderer::set_preview_width`].
     preview: Option<u32>,
     /// Whether the last composition was served from the memo (nothing was drawn).
@@ -130,10 +136,21 @@ fn same_inputs(inputs: &Inputs, layers: &[Layer<'_>]) -> bool {
 
 /// Each filtered layer's frame with its filters run on the CPU (`None` for an unfiltered layer), for
 /// compositors that can't run them as GPU passes.
+///
+/// Steps that `GpuFilter::is_identity` proves cannot change a pixel are dropped first, exactly as
+/// the GPU compositor drops their passes. A chain of only identity steps is therefore `None`, so the
+/// layer draws its own source frame: bit-identical to running the steps and to no filters at all,
+/// without a full-frame copy.
 fn bake_filters(layers: &[Layer<'_>]) -> Vec<Option<VideoFrame>> {
     layers
         .iter()
-        .map(|l| (!l.filters.is_empty()).then(|| filters::apply_plan_cpu(l.frame, l.filters)))
+        .map(|l| {
+            let mut out: Option<VideoFrame> = None;
+            for op in l.filters.iter().filter(|op| !op.is_identity()) {
+                out = Some(op.apply_cpu(out.as_ref().unwrap_or(l.frame)));
+            }
+            out
+        })
         .collect()
 }
 
@@ -255,6 +272,95 @@ pub fn plan_nested(layers: &[Layer<'_>], canvas: (u32, u32), outer: &Transform) 
     }
 }
 
+/// Whether `layer` can paint at least one pixel on a `canvas`-sized picture.
+///
+/// This is an exact premultiplication of the CPU `draw`'s early-outs for the common case: the same
+/// crop/scale/opacity checks, then the same rounded rectangle (`floor` of the top-left, `ceil` of
+/// the bottom-right, clipped to the canvas) that decides whether any row is drawn at all. So a layer
+/// this rejects would have cost an upload, filter passes and a draw call to paint nothing.
+///
+/// Two cases are deliberately left in even when their unrotated box is off the canvas:
+///
+/// - a **rotated** layer: the box turns about its centre, so its real bounds reach outside the
+///   unrotated one; only the box would be a wrong (not just conservative) answer, and the rotated
+///   rasteriser also softens edges a pixel past it;
+/// - a **`Scroll`-filtered** layer: it is the one filter that wraps picture content back into the
+///   layer, so the box is not treated as the whole story.
+///
+/// Any other filter (chroma key, colour correction, LUT, matte) only shapes the layer's own
+/// texture: it runs as a same-size pass and the layer is drawn as the same quad, so a layer whose
+/// box is entirely off the canvas still cannot paint a pixel. Those are culled, which lets a live
+/// offscreen webcam/browser layer stop defeating the memo.
+///
+/// Non-finite geometry is kept: the shader stays the authority on what it draws.
+fn layer_contributes(layer: &Layer<'_>, canvas: (u32, u32)) -> bool {
+    let t = &layer.transform;
+    if t.opacity <= 0.0 {
+        return false;
+    }
+    let [cl, ct, cr, cb] = t.crop;
+    let src_w = layer.frame.width.saturating_sub(cl.saturating_add(cr));
+    let src_h = layer.frame.height.saturating_sub(ct.saturating_add(cb));
+    if src_w == 0 || src_h == 0 || t.scale_x <= 0.0 || t.scale_y <= 0.0 {
+        return false;
+    }
+    if t.is_rotated()
+        || layer
+            .filters
+            .iter()
+            .any(|f| matches!(f, crate::filters::GpuFilter::Scroll { .. }))
+    {
+        return true;
+    }
+    let dst_w = src_w as f32 * t.scale_x;
+    let dst_h = src_h as f32 * t.scale_y;
+    if !(dst_w.is_finite() && dst_h.is_finite()) {
+        return true;
+    }
+    // The rectangle `Compositor::draw` would actually fill, in whole pixels.
+    let x0 = t.x.max(0.0).floor();
+    let y0 = t.y.max(0.0).floor();
+    let x1 = (t.x + dst_w).ceil().min(canvas.0 as f32);
+    let y1 = (t.y + dst_h).ceil().min(canvas.1 as f32);
+    x1 > x0 && y1 > y0
+}
+
+/// The layers of `layers` that can paint a pixel on `canvas`, in order (see [`layer_contributes`]).
+///
+/// The result is a subsequence of the input, so the picture is unchanged: the dropped layers would
+/// have drawn nothing over it. Callers keep their own z-order and memo keys: the kept list depends
+/// only on the frames' sizes, the transforms, whether a layer has filters, and the canvas, all of
+/// which are part of the memo key.
+fn cull_layers<'a>(layers: &[Layer<'a>], canvas: (u32, u32)) -> Vec<Layer<'a>> {
+    layers
+        .iter()
+        .filter(|l| layer_contributes(l, canvas))
+        .map(|l| Layer {
+            frame: l.frame,
+            transform: l.transform,
+            filters: l.filters,
+        })
+        .collect()
+}
+
+/// Expands timings measured for the culled (drawn) layers back to one entry per input layer, zero
+/// for the culled ones, so `Composed`'s vectors stay aligned with the caller's layers.
+fn expand_ms(all: &[Layer<'_>], canvas: (u32, u32), ms: Vec<f32>) -> Vec<f32> {
+    if ms.len() == all.len() {
+        return ms;
+    }
+    let mut ms = ms.into_iter();
+    all.iter()
+        .map(|l| {
+            if layer_contributes(l, canvas) {
+                ms.next().unwrap_or(0.0)
+            } else {
+                0.0
+            }
+        })
+        .collect()
+}
+
 /// A nested layer's transform on the bounded canvas: the parent's crop moves the origin and its
 /// scale multiplies positions and sizes.
 fn fold_transform(t: &Transform, scale: (f32, f32), offset: (f32, f32)) -> Transform {
@@ -269,6 +375,13 @@ fn fold_transform(t: &Transform, scale: (f32, f32), offset: (f32, f32)) -> Trans
         scale_filter: t.scale_filter,
         blend: t.blend,
     }
+}
+
+/// Bytes in an NV12 picture at `size`, with 4:2:0's even sides (what the GPU's conversion produces
+/// for [`Renderer::set_nv12_size`], which rounds down like [`GpuCompositor::set_nv12_size`]).
+fn nv12_bytes(size: (u32, u32)) -> usize {
+    let (w, h) = ((size.0 & !1).max(2), (size.1 & !1).max(2));
+    (w * h + 2 * (w / 2) * (h / 2)) as usize
 }
 
 pub enum Backend {
@@ -290,6 +403,7 @@ impl Renderer {
                 nv12: false,
                 bgra: true,
                 nv12_jfif: false,
+                nv12_size: None,
                 preview: None,
                 memoized: false,
                 force_draw: false,
@@ -324,6 +438,90 @@ impl Renderer {
         self.compose_timed(layers).frame
     }
 
+    /// Composes `layers` for an auxiliary picture (a multiview thumbnail, a source projector) and
+    /// returns only an RGBA preview at `out_size`: `(rgba, (width, height))`.
+    ///
+    /// On the GPU this uses the auxiliary slot and the auxiliary preview pass
+    /// ([`GpuCompositor::compose_auxiliary_preview`]): only the preview is read back, and the
+    /// program frame in flight, the memo, the frame pool and the program preview are all left
+    /// untouched. On the CPU it composes on the CPU canvas and scales (and crops) the result with
+    /// [`preview_rgba`].
+    ///
+    /// `crop` is `(x, y, width, height)` in canvas pixels, sampled into the whole output; `None`
+    /// scales the whole canvas and adds no letterbox. Layers that cannot paint a pixel are culled
+    /// exactly as in [`Renderer::compose_timed`].
+    pub fn compose_auxiliary_preview(
+        &mut self,
+        layers: &[Layer<'_>],
+        out_size: (u32, u32),
+        crop: Option<(u32, u32, u32, u32)>,
+    ) -> Option<(Vec<u8>, (u32, u32))> {
+        let canvas = self.size();
+        let culled = layers
+            .iter()
+            .any(|l| !layer_contributes(l, canvas))
+            .then(|| cull_layers(layers, canvas));
+        let drawn = culled.as_deref().unwrap_or(layers);
+        match &mut self.backend {
+            Backend::Gpu(g) => {
+                // The frame only names the canvas size; its pixels are for the preview.
+                let (_frame, rgba, dims) = g.compose_auxiliary_preview(drawn, out_size, crop);
+                Some((rgba, dims))
+            }
+            Backend::Cpu(c) => {
+                // No preview pass on the CPU: compose the canvas, then scale (and crop) it.
+                let baked = bake_filters(drawn);
+                let plain = baked_layers(drawn, &baked);
+                let (frame, _) = c.compose_timed(&plain);
+                Some(preview_rgba_region(&frame, crop, out_size))
+            }
+        }
+    }
+
+    /// The non-blocking form of [`Renderer::compose_auxiliary_preview`] for a widget that updates
+    /// every tick: it submits this call's picture and returns the **previous** call's for the same
+    /// `key`, one call late (exactly like the pipelined program picture), so the render thread never
+    /// waits for the auxiliary read-back.
+    ///
+    /// `key` identifies the caller (a multiview thumb id, a source projector id); pictures are never
+    /// handed between keys. `None` is returned until the second call with a key, and after that
+    /// key's `out_size`/`crop` changes. On the CPU path the picture is composed and scaled
+    /// synchronously, so the current result is returned every call.
+    ///
+    /// This is the exact signature the engine should call instead of `compose_auxiliary_preview`:
+    /// ```text
+    /// compose_auxiliary_preview_deferred(
+    ///     key: u64,
+    ///     layers: &[Layer<'_>],
+    ///     out_size: (u32, u32),
+    ///     crop: Option<(u32, u32, u32, u32)>,
+    /// ) -> Option<(Vec<u8>, (u32, u32))>
+    /// ```
+    pub fn compose_auxiliary_preview_deferred(
+        &mut self,
+        key: u64,
+        layers: &[Layer<'_>],
+        out_size: (u32, u32),
+        crop: Option<(u32, u32, u32, u32)>,
+    ) -> Option<(Vec<u8>, (u32, u32))> {
+        let canvas = self.size();
+        let culled = layers
+            .iter()
+            .any(|l| !layer_contributes(l, canvas))
+            .then(|| cull_layers(layers, canvas));
+        let drawn = culled.as_deref().unwrap_or(layers);
+        match &mut self.backend {
+            Backend::Gpu(g) => g.compose_auxiliary_preview_deferred(key, drawn, out_size, crop),
+            Backend::Cpu(c) => {
+                // No GPU pipeline to fill while the CPU reads: compose and scale now.
+                let baked = bake_filters(drawn);
+                let plain = baked_layers(drawn, &baked);
+                let (frame, _) = c.compose_timed(&plain);
+                Some(preview_rgba_region(&frame, crop, out_size))
+            }
+        }
+    }
+
     /// True when compositing on the GPU.
     pub fn is_gpu(&self) -> bool {
         matches!(self.backend, Backend::Gpu(_))
@@ -353,6 +551,29 @@ impl Renderer {
         // its first picture and FFmpeg would wait for video forever: draw the next frame for real.
         self.memo.entries.clear();
         r
+    }
+
+    /// Applies `config` to the attached GPU encoder for `tag` (`None` for an output) in place (see
+    /// [`GpuCompositor::reconfigure_encoder`]). `None` on the CPU path or when no such encoder is
+    /// attached.
+    pub fn reconfigure_encoder(
+        &mut self,
+        tag: Option<u64>,
+        config: ferrous_nvenc::Config,
+    ) -> Option<anyhow::Result<ferrous_nvenc::Reconfigured>> {
+        match &mut self.backend {
+            Backend::Gpu(g) => g.reconfigure_encoder(tag, config),
+            Backend::Cpu(_) => None,
+        }
+    }
+
+    /// The configs of the GPU encoders attached to outputs (see
+    /// [`GpuCompositor::output_encoder_configs`]).
+    pub fn output_encoder_configs(&self) -> Vec<ferrous_nvenc::Config> {
+        match &self.backend {
+            Backend::Gpu(g) => g.output_encoder_configs(),
+            Backend::Cpu(_) => Vec::new(),
+        }
     }
 
     /// Once per output frame, after the program picture (see [`GpuCompositor::encoders_tick`]).
@@ -430,6 +651,38 @@ impl Renderer {
         self.nv12_jfif = on;
     }
 
+    /// Convert the NV12 picture to this size instead of the canvas (see
+    /// [`GpuCompositor::set_nv12_size`]): the composed canvas is scaled to the output size as part of
+    /// the GPU conversion, so an encoder takes a 1440p -> 1080p stream without a full BGRA read-back
+    /// and a CPU scale. `None` (or the canvas size) converts directly at the canvas size, bit for
+    /// bit. No effect on the CPU path: there the output converter scales from BGRA as before.
+    pub fn set_nv12_size(&mut self, size: Option<(u32, u32)>) {
+        self.nv12_size = size;
+        if let Backend::Gpu(g) = &mut self.backend {
+            match size {
+                Some((w, h)) => g.set_nv12_size(w, h),
+                None => g.clear_nv12_size(),
+            }
+        }
+    }
+
+    /// GPU path: the NV12 picture of the composition just submitted at `size` (a scaled conversion
+    /// when it is not the canvas), shared by every consumer of that geometry this frame (see
+    /// [`GpuCompositor::convert_nv12_for`]). `None` on the CPU path, before anything was composed,
+    /// or for an impossible size.
+    ///
+    /// It belongs to the canvas as it is now. With the pipelined read-back that is one frame newer
+    /// than the BGRA the last composition returned, so call it right after composing the program
+    /// picture (before any auxiliary composition draws over the canvas) and pair it with that
+    /// picture's timestamp. Callers that need both pictures of one frame should compose without
+    /// [`Renderer::set_pipelined`] for that frame.
+    pub fn convert_nv12_for(&mut self, size: (u32, u32), jfif: bool) -> Option<Nv12View> {
+        match &mut self.backend {
+            Backend::Gpu(g) => g.convert_nv12_for(size, jfif),
+            Backend::Cpu(_) => None,
+        }
+    }
+
     /// GPU path: with the next compositions, also draw an RGBA copy at most `width` wide for the UI
     /// preview and read back only that (see [`Renderer::take_preview`]). `None` stops it.
     pub fn set_preview_width(&mut self, width: Option<u32>) {
@@ -479,11 +732,24 @@ impl Renderer {
         let pipelined = self.pipelined && !self.auxiliary;
         let canvas = self.size();
         self.memoized = false;
+        // Drop layers that cannot paint a pixel before the backend sees them: no upload, no filter
+        // pass, no draw, and a hidden live source no longer defeats the memo. `drawn` is a
+        // subsequence of `layers`, so the picture (and its z-order) is unchanged, and every input
+        // that can change the cull is part of the key used everywhere below.
+        let culled = layers
+            .iter()
+            .any(|l| !layer_contributes(l, canvas))
+            .then(|| cull_layers(layers, canvas));
+        let drawn = culled.as_deref().unwrap_or(layers);
         // A preview on the window's own device is the texture drawn by the last real composition:
         // an unchanged scene can reuse it as-is, so a memo hit is allowed once one exists. A
         // read-back preview needs the picture itself, hence the BGRA requirement below.
         let need_bgra = self.bgra || !gpu || (self.preview.is_some() && !self.on_window_device());
         let need_nv12 = self.nv12 && gpu;
+        // The NV12 a memo hit must carry: at the requested output size when one was set (a scaled
+        // conversion), otherwise at the canvas. A frame made for a different size is redrawn rather
+        // than handed out (its length wouldn't match the encoder's expectation).
+        let nv12_len = nv12_bytes(self.nv12_size.unwrap_or(canvas));
         let preview_ready = self.preview.is_none()
             || !gpu
             || matches!(&self.backend, Backend::Gpu(g) if g.has_preview_width(self.preview.unwrap_or(0)));
@@ -494,16 +760,18 @@ impl Renderer {
             || self
                 .preview_inputs
                 .as_ref()
-                .is_some_and(|p| same_inputs(p, layers));
+                .is_some_and(|p| same_inputs(p, drawn));
         let forced = std::mem::take(&mut self.force_draw);
         if !forced {
             if let Some(frame) = self
                 .memo
-                .get(false, canvas, layers)
+                .get(false, canvas, drawn)
                 .filter(|_| preview_ready && preview_matches)
                 .filter(|f| {
                     (!need_bgra || !f.data.is_empty())
-                        && (!need_nv12 || (f.nv12.is_some() && f.nv12_jfif == self.nv12_jfif))
+                        && (!need_nv12
+                            || (f.nv12.as_ref().is_some_and(|n| n.len() == nv12_len)
+                                && f.nv12_jfif == self.nv12_jfif))
                 })
             {
                 self.memoized = true;
@@ -512,19 +780,21 @@ impl Renderer {
                     cpu_ms: vec![0.0; layers.len()],
                     gpu_ms: Vec::new(),
                     gpu_total_ms: None,
+                    counters: FrameCounters::default(),
                 };
             }
         }
         let out = match &mut self.backend {
             Backend::Cpu(c) => {
-                let baked = bake_filters(layers);
-                let plain = baked_layers(layers, &baked);
+                let baked = bake_filters(drawn);
+                let plain = baked_layers(drawn, &baked);
                 let (frame, cpu_ms) = c.compose_timed_with(&plain, &mut self.pool);
                 Composed {
                     frame,
-                    cpu_ms,
+                    cpu_ms: expand_ms(layers, canvas, cpu_ms),
                     gpu_ms: Vec::new(),
                     gpu_total_ms: None,
+                    counters: FrameCounters::default(),
                 }
             }
             Backend::Gpu(g) => {
@@ -532,6 +802,11 @@ impl Renderer {
                 let (w, h) = g.size();
                 g.set_want_bgra(self.bgra);
                 g.set_nv12_jfif(self.nv12_jfif);
+                if let Some((nw, nh)) = self.nv12_size {
+                    g.set_nv12_size(nw, nh);
+                } else {
+                    g.clear_nv12_size();
+                }
                 g.set_preview_width(self.preview);
                 let (buf, _) = if self.bgra {
                     self.pool.take((w * h * 4) as usize)
@@ -539,29 +814,29 @@ impl Renderer {
                     (Vec::new(), false)
                 };
                 let frame = if pipelined {
-                    let (frame, is_current) = g.compose_pipelined(layers, buf, self.nv12);
+                    let (frame, is_current) = g.compose_pipelined(drawn, buf, self.nv12);
                     // The frame that came back belongs to the inputs it was
                     // submitted with; remember it under those.
                     let owner = if is_current {
-                        Some(inputs_of(layers))
+                        Some(inputs_of(drawn))
                     } else {
                         self.in_flight.take()
                     };
                     if let Some(inputs) = owner {
                         self.memo.put_inputs(false, canvas, inputs, &frame);
                     }
-                    self.in_flight = Some(inputs_of(layers));
+                    self.in_flight = Some(inputs_of(drawn));
                     frame
                 } else if self.auxiliary {
                     // Leave the program frame in flight untouched (see `set_auxiliary`).
-                    g.compose_auxiliary(layers, buf, self.nv12)
+                    g.compose_auxiliary(drawn, buf, self.nv12)
                 } else {
                     g.discard_pending();
                     self.in_flight = None;
-                    g.compose_into(layers, buf, self.nv12)
+                    g.compose_into(drawn, buf, self.nv12)
                 };
                 let wall = t.elapsed().as_secs_f32() * 1000.0;
-                let areas: Vec<f32> = layers
+                let areas: Vec<f32> = drawn
                     .iter()
                     .map(|l| {
                         let (w, h) = l.transform.output_size(l.frame.width, l.frame.height);
@@ -571,29 +846,38 @@ impl Renderer {
                 let total_area: f32 = areas.iter().sum::<f32>().max(1.0);
                 let gpu_total = g.last_gpu_ms();
                 let share = |a: &f32| a / total_area;
+                let cpu_ms = expand_ms(
+                    layers,
+                    canvas,
+                    areas.iter().map(|a| wall * share(a)).collect(),
+                );
+                let gpu_ms = gpu_total
+                    .map(|g| {
+                        expand_ms(layers, canvas, areas.iter().map(|a| g * share(a)).collect())
+                    })
+                    .unwrap_or_default();
                 Composed {
                     frame,
                     // Upload + submit + readback CPU time, shared the same way.
-                    cpu_ms: areas.iter().map(|a| wall * share(a)).collect(),
-                    gpu_ms: gpu_total
-                        .map(|g| areas.iter().map(|a| g * share(a)).collect())
-                        .unwrap_or_default(),
+                    cpu_ms,
+                    gpu_ms,
                     gpu_total_ms: gpu_total,
+                    counters: g.counters(),
                 }
             }
         };
         if !pipelined || matches!(self.backend, Backend::Cpu(_)) {
-            self.memo.put(false, canvas, layers, &out.frame);
+            self.memo.put(false, canvas, drawn, &out.frame);
         }
         // A passed-through source frame isn't ours to recycle.
-        if !layers
+        if !drawn
             .iter()
             .any(|l| std::sync::Arc::ptr_eq(&l.frame.data, &out.frame.data))
         {
             self.pool.track(&out.frame);
         }
         if window_preview {
-            self.preview_inputs = Some(inputs_of(layers));
+            self.preview_inputs = Some(inputs_of(drawn));
         }
         out
     }
@@ -622,6 +906,13 @@ impl Renderer {
     /// [`Renderer::compose_transparent`] on a canvas of `size` (a nested scene bounded to what the
     /// parent's transform shows). Memoised by the input frames/transforms/filters and the size.
     fn compose_transparent_at(&mut self, layers: &[Layer<'_>], size: (u32, u32)) -> VideoFrame {
+        // Same cull as `compose_timed`: nothing that cannot paint a pixel on this canvas reaches the
+        // compositor, and the memo is keyed on exactly the layers that are drawn.
+        let culled = layers
+            .iter()
+            .any(|l| !layer_contributes(l, size))
+            .then(|| cull_layers(layers, size));
+        let layers = culled.as_deref().unwrap_or(layers);
         if let Some(frame) = self.memo.get(true, size, layers) {
             return frame;
         }
@@ -690,6 +981,23 @@ impl Renderer {
         match &self.backend {
             Backend::Cpu(c) => c.size(),
             Backend::Gpu(g) => g.size(),
+        }
+    }
+
+    /// Turns GPU pass timings on or off (a no-op on the CPU path). Off by default, unless
+    /// `FERROUS_GPU_STATS` or `FERROUS_PERF_LOG` asked for them; a stats dock can turn them on
+    /// while it is open so `gpu_ms` keeps flowing (see [`Renderer::last_gpu_ms`]).
+    pub fn set_timings(&mut self, on: bool) {
+        if let Backend::Gpu(g) = &mut self.backend {
+            g.set_timings(on);
+        }
+    }
+
+    /// Whether GPU pass timings are being collected (always false on the CPU path).
+    pub fn timings_enabled(&self) -> bool {
+        match &self.backend {
+            Backend::Gpu(g) => g.timings_enabled(),
+            Backend::Cpu(_) => false,
         }
     }
 
@@ -838,6 +1146,7 @@ impl Memo {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct Layer<'a> {
     pub frame: &'a VideoFrame,
     pub transform: Transform,
@@ -1257,6 +1566,17 @@ fn blend(out: &mut [u8], px: [u32; 4], alpha: u32) {
     }
 }
 
+/// The size [`preview_rgba`] produces for a `width` x `height` frame at `max_width`: one uniform
+/// scale (the width capped at `max_width`), both sides rounded to whole pixels. A 1440p canvas at
+/// 360 wide is 360x203, not 360x202.
+pub fn preview_size(width: u32, height: u32, max_width: u32) -> (u32, u32) {
+    let scale = (max_width.max(1) as f32 / width as f32).min(1.0);
+    (
+        ((width as f32 * scale).round() as u32).max(1),
+        ((height as f32 * scale).round() as u32).max(1),
+    )
+}
+
 /// Downscales a BGRA frame for the UI preview and converts it to RGBA.
 /// Returns `(width, height, rgba)`.
 ///
@@ -1265,8 +1585,7 @@ fn blend(out: &mut [u8], px: [u32; 4], alpha: u32) {
 /// crawl as it moved, which reads as a choppy preview.
 pub fn preview_rgba(frame: &VideoFrame, max_width: u32) -> (u32, u32, Vec<u8>) {
     let scale = (max_width.max(1) as f32 / frame.width as f32).min(1.0);
-    let w = ((frame.width as f32 * scale).round() as u32).max(1);
-    let h = ((frame.height as f32 * scale).round() as u32).max(1);
+    let (w, h) = preview_size(frame.width, frame.height, max_width);
     let (sw, sh) = (frame.width as usize, frame.height as usize);
     let src = frame.data.as_slice();
     let mut out = vec![0u8; (w * h * 4) as usize];
@@ -1310,6 +1629,124 @@ pub fn preview_rgba(frame: &VideoFrame, max_width: u32) -> (u32, u32, Vec<u8>) {
             }
         });
     (w, h, out)
+}
+
+/// [`preview_rgba`] of a region of `frame`, for the CPU side of
+/// [`Renderer::compose_auxiliary_preview`].
+///
+/// `crop` is `(x, y, width, height)` in frame pixels (`None` is the whole frame) and `out` the
+/// requested output size. With no crop and `out` equal to [`preview_size`] this is exactly
+/// [`preview_rgba`]; a crop already at `out`'s size is the straight BGRA -> RGBA row copy the
+/// engine's source projector made (alpha forced opaque, as the GPU preview does).
+fn preview_rgba_region(
+    frame: &VideoFrame,
+    crop: Option<(u32, u32, u32, u32)>,
+    out: (u32, u32),
+) -> (Vec<u8>, (u32, u32)) {
+    let (fw, fh) = (frame.width as usize, frame.height as usize);
+    let (ow, oh) = (out.0.max(1) as usize, out.1.max(1) as usize);
+    if fw == 0 || fh == 0 || frame.data.len() < fw * fh * 4 {
+        return (vec![0u8; ow * oh * 4], (ow as u32, oh as u32));
+    }
+    // The crop clipped to the frame.
+    let (x0, y0, cw, ch) = match crop {
+        Some((x, y, w, h)) => {
+            let x = (x as usize).min(fw - 1);
+            let y = (y as usize).min(fh - 1);
+            (
+                x,
+                y,
+                (w as usize).min(fw - x).max(1),
+                (h as usize).min(fh - y).max(1),
+            )
+        }
+        None => (0, 0, fw, fh),
+    };
+    if cw == ow && ch == oh {
+        // Already the output size: take the pixels as they are (this is the projector's region).
+        let row = ow * 4;
+        let mut rgba = vec![0u8; row * oh];
+        for (y, dst) in rgba.chunks_exact_mut(row).enumerate() {
+            let at = ((y0 + y) * fw + x0) * 4;
+            let src = &frame.data[at..at + row];
+            for (px, px_out) in src
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(dst.as_chunks_mut::<4>().0)
+            {
+                px_out[0] = px[2];
+                px_out[1] = px[1];
+                px_out[2] = px[0];
+                px_out[3] = 255;
+            }
+        }
+        return (rgba, (ow as u32, oh as u32));
+    }
+    if crop.is_none() {
+        // The usual fallback: the same downscale `preview_rgba` has always made.
+        let (w, h, rgba) = preview_rgba(frame, out.0);
+        if (w as usize, h as usize) == (ow, oh) {
+            return (rgba, (w, h));
+        }
+    }
+    // A crop, or an output aspect that isn't `preview_size`'s: area-average the region into the
+    // requested size, the same sampling as `preview_rgba`, one axis at a time.
+    scale_rgba_region(frame, (x0, y0, cw, ch), (ow, oh))
+}
+
+/// Area-averages a `cw` x `ch` BGRA region at `(x0, y0)` into exactly `ow` x `oh` RGBA. The CPU
+/// equivalent of the GPU auxiliary preview's crop-and-scale.
+fn scale_rgba_region(
+    frame: &VideoFrame,
+    (x0, y0, cw, ch): (usize, usize, usize, usize),
+    (ow, oh): (usize, usize),
+) -> (Vec<u8>, (u32, u32)) {
+    let sw = frame.width as usize;
+    let src = frame.data.as_slice();
+    let rx = cw as f32 / ow as f32;
+    let ry = ch as f32 / oh as f32;
+    let tx = (rx.ceil() as usize).clamp(1, 4);
+    let ty = (ry.ceil() as usize).clamp(1, 4);
+    // Sample positions inside each output pixel's footprint, per axis.
+    let positions = |n: usize, taps: usize, first: usize, span: usize, ratio: f32| {
+        (0..n)
+            .map(|o| {
+                let mut p = [0usize; 4];
+                for (t, slot) in p.iter_mut().enumerate().take(taps) {
+                    let f = first as f32 + (o as f32 + (t as f32 + 0.5) / taps as f32) * ratio;
+                    *slot = (f as usize).min(first + span - 1);
+                }
+                p
+            })
+            .collect::<Vec<_>>()
+    };
+    let xs = positions(ow, tx, x0, cw, rx);
+    let ys = positions(oh, ty, y0, ch, ry);
+    let n = (tx * ty) as u32;
+    let mut out = vec![0u8; ow * oh * 4];
+    out.par_chunks_exact_mut(ow * 4)
+        .zip(ys.par_iter())
+        .for_each(|(row, sy)| {
+            for (x, sx) in xs.iter().enumerate() {
+                let mut acc = [0u32; 3];
+                for &yy in &sy[..ty] {
+                    let base = yy * sw;
+                    for &xx in &sx[..tx] {
+                        let i = (base + xx) * 4;
+                        acc[0] += src[i + 2] as u32;
+                        acc[1] += src[i + 1] as u32;
+                        acc[2] += src[i] as u32;
+                    }
+                }
+                let d = &mut row[x * 4..x * 4 + 4];
+                d[0] = ((acc[0] + n / 2) / n) as u8;
+                d[1] = ((acc[1] + n / 2) / n) as u8;
+                d[2] = ((acc[2] + n / 2) / n) as u8;
+                d[3] = 255;
+            }
+        });
+    (out, (ow as u32, oh as u32))
 }
 
 #[cfg(test)]
@@ -1615,6 +2052,498 @@ mod tests {
         assert_eq!(g.cached_textures(), 2);
     }
 
+    /// The cull keeps exactly the layers that can paint: invisible and fully offscreen unrotated
+    /// layers go, while anything on the edge, filtered, or rotated stays (a filter can bleed past its
+    /// box and a rotated box turns outside the unrotated one). Order is preserved.
+    #[test]
+    fn cull_layers_keeps_exactly_what_can_paint() {
+        use crate::filters::GpuFilter;
+        let canvas = (64u32, 48u32);
+        let f = VideoFrame::solid(32, 24, [255, 0, 0, 255]);
+        let one = |x: f32, y: f32, t: Transform| Layer {
+            frame: &f,
+            transform: Transform { x, y, ..t },
+            filters: &[],
+        };
+
+        // Entirely right of, left of, below and above the canvas: not a pixel.
+        for (x, y) in [
+            (64.0, 0.0),
+            (-32.0, 0.0),
+            (0.0, 48.0),
+            (0.0, -24.0),
+            (500.0, 500.0),
+        ] {
+            let l = one(x, y, Transform::default());
+            assert!(!layer_contributes(&l, canvas), "offscreen at {x},{y}");
+            assert!(
+                cull_layers(std::slice::from_ref(&l), canvas).is_empty(),
+                "culled at {x},{y}"
+            );
+        }
+
+        // Partly on the canvas (a fraction of an edge pixel still rounds into one): kept.
+        for (x, y) in [(63.0, 10.0), (10.0, 47.0), (-31.5, 10.0), (10.0, -23.5)] {
+            let l = one(x, y, Transform::default());
+            assert!(layer_contributes(&l, canvas), "partly visible at {x},{y}");
+        }
+
+        // Zero opacity paints nothing, even with a filter plan.
+        let scroll = GpuFilter::Scroll { dx: 1.0, dy: 0.0 };
+        for filters in [&[][..], std::slice::from_ref(&scroll)] {
+            let l = Layer {
+                frame: &f,
+                transform: Transform {
+                    opacity: 0.0,
+                    ..Default::default()
+                },
+                filters,
+            };
+            assert!(!layer_contributes(&l, canvas), "zero opacity");
+        }
+
+        // A crop that eats the whole picture, or a zero scale, has no area.
+        let cropped = Layer {
+            frame: &f,
+            transform: Transform {
+                crop: [32, 0, 0, 0],
+                ..Default::default()
+            },
+            filters: &[],
+        };
+        assert!(!layer_contributes(&cropped, canvas), "empty crop");
+        let flat = Layer {
+            frame: &f,
+            transform: Transform {
+                scale_y: 0.0,
+                ..Default::default()
+            },
+            filters: &[],
+        };
+        assert!(!layer_contributes(&flat, canvas), "zero height");
+
+        // A Scroll-filtered layer offscreen is kept: Scroll wraps picture content back in, so it is
+        // the one filter for which the layer's box is not treated as the whole story.
+        let filtered = Layer {
+            frame: &f,
+            transform: Transform {
+                x: 500.0,
+                ..Default::default()
+            },
+            filters: std::slice::from_ref(&scroll),
+        };
+        assert!(layer_contributes(&filtered, canvas), "scroll stays");
+
+        // Every other filter is a same-size pass and the layer is still one quad: an entirely
+        // offscreen ChromaKey / ColourCorrection / LUT / Matte layer cannot paint, so it is culled.
+        let key = GpuFilter::ChromaKey {
+            key_rgb: [0, 255, 0],
+            similarity: 30,
+            smoothness: 10,
+            spill: 0,
+        };
+        let colour = GpuFilter::ColorCorrection {
+            gamma: 0.0,
+            contrast: 0.0,
+            brightness: 0.0,
+            saturation: 0.0,
+            hue_shift: 0.0,
+            opacity: 1.0,
+        };
+        for (filter, name) in [(key, "chroma key"), (colour, "colour correction")] {
+            let l = Layer {
+                frame: &f,
+                transform: Transform {
+                    x: 500.0,
+                    ..Default::default()
+                },
+                filters: std::slice::from_ref(&filter),
+            };
+            assert!(
+                !layer_contributes(&l, canvas),
+                "an offscreen {name} layer must be culled"
+            );
+        }
+
+        // A rotated layer offscreen is kept: its box turns outside the unrotated one.
+        let rotated = one(
+            500.0,
+            500.0,
+            Transform {
+                rotation: 33.0,
+                ..Default::default()
+            },
+        );
+        assert!(layer_contributes(&rotated, canvas), "rotated stays");
+
+        // Mixed list: only the droppable ones go, and the rest keep their z-order.
+        let off = one(500.0, 0.0, Transform::default());
+        let a = one(1.0, 2.0, Transform::default());
+        let hidden = one(
+            3.0,
+            4.0,
+            Transform {
+                opacity: 0.0,
+                ..Default::default()
+            },
+        );
+        let b = one(5.0, 6.0, Transform::default());
+        let mixed = [off, a, hidden, filtered, rotated, b];
+        let kept = cull_layers(&mixed, canvas);
+        let order: Vec<(f32, f32)> = kept
+            .iter()
+            .map(|l| (l.transform.x, l.transform.y))
+            .collect();
+        assert_eq!(
+            order,
+            vec![(1.0, 2.0), (500.0, 0.0), (500.0, 500.0), (5.0, 6.0)],
+            "kept layers stay in order"
+        );
+    }
+
+    /// P0-6: a live filtered layer dragged fully off the canvas changes its buffer every tick, but
+    /// it cannot paint there, so it must not defeat the memo. Scroll is the exception (it can wrap
+    /// content back in), and a Scroll layer offscreen still forces a redraw.
+    #[test]
+    fn offscreen_live_filtered_layer_memoises() {
+        use crate::filters::GpuFilter;
+        let (w, h) = (64u32, 48u32);
+        let (mut r, _) = Renderer::new(w, h, false);
+        let base = VideoFrame::solid(w, h, [10, 20, 30, 255]);
+        let key = GpuFilter::ChromaKey {
+            key_rgb: [0, 255, 0],
+            similarity: 30,
+            smoothness: 10,
+            spill: 0,
+        };
+        let scroll = GpuFilter::Scroll { dx: 1.0, dy: 0.0 };
+        let compose = |r: &mut Renderer, live: &VideoFrame, filters: &[GpuFilter]| {
+            let layers = [
+                Layer {
+                    frame: &base,
+                    transform: Transform::default(),
+                    filters: &[],
+                },
+                Layer {
+                    frame: live,
+                    transform: Transform {
+                        x: 500.0,
+                        y: 0.0,
+                        ..Default::default()
+                    },
+                    filters,
+                },
+            ];
+            r.compose(&layers)
+        };
+        // A fresh live buffer every tick (a webcam/browser frame): different allocation, so the
+        // memo key changes unless the layer is culled.
+        let a = VideoFrame::solid(16, 12, [1, 0, 0, 255]);
+        let b = VideoFrame::solid(16, 12, [2, 0, 0, 255]);
+        let first = compose(&mut r, &a, std::slice::from_ref(&key));
+        let second = compose(&mut r, &b, std::slice::from_ref(&key));
+        assert_eq!(first.data.as_slice(), second.data.as_slice());
+        assert!(
+            r.last_was_memoized(),
+            "an offscreen chroma-keyed live layer defeated the memo"
+        );
+        assert!(std::sync::Arc::ptr_eq(&first.data, &second.data));
+
+        // The same layer with Scroll is kept: it is live and offscreen, so every tick composes.
+        let c = VideoFrame::solid(16, 12, [3, 0, 0, 255]);
+        let d = VideoFrame::solid(16, 12, [4, 0, 0, 255]);
+        let third = compose(&mut r, &c, std::slice::from_ref(&scroll));
+        let fourth = compose(&mut r, &d, std::slice::from_ref(&scroll));
+        assert!(
+            !r.last_was_memoized(),
+            "a live Scroll layer must still draw"
+        );
+        assert_eq!(third.data.as_slice(), fourth.data.as_slice());
+    }
+
+    /// Culling is invisible: a scene with offscreen and zero-opacity layers composes exactly like
+    /// the same scene without them, on the CPU, and GPU and CPU still agree with them present.
+    #[test]
+    fn offscreen_layers_do_not_change_the_picture() {
+        let (w, h) = (96u32, 72u32);
+        let base = VideoFrame::solid(w, h, [30, 60, 90, 255]);
+        let red = VideoFrame::solid(20, 16, [0, 0, 255, 255]);
+        let blue = VideoFrame::solid(24, 18, [255, 0, 0, 255]);
+        let off = VideoFrame::solid(20, 16, [0, 255, 0, 255]);
+        let visible = [
+            Layer {
+                frame: &base,
+                transform: Transform::default(),
+                filters: &[],
+            },
+            Layer {
+                frame: &red,
+                transform: Transform {
+                    x: 10.0,
+                    y: 8.0,
+                    opacity: 0.6,
+                    ..Default::default()
+                },
+                filters: &[],
+            },
+            Layer {
+                frame: &blue,
+                transform: Transform {
+                    x: 40.0,
+                    y: 30.0,
+                    rotation: 30.0,
+                    ..Default::default()
+                },
+                filters: &[],
+            },
+        ];
+        let mut with_offscreen = visible.to_vec();
+        with_offscreen.extend([
+            Layer {
+                frame: &off,
+                transform: Transform {
+                    x: 500.0,
+                    y: 10.0,
+                    ..Default::default()
+                },
+                filters: &[],
+            },
+            Layer {
+                frame: &off,
+                transform: Transform {
+                    opacity: 0.0,
+                    ..Default::default()
+                },
+                filters: &[],
+            },
+            Layer {
+                frame: &off,
+                transform: Transform {
+                    x: -40.0,
+                    y: -40.0,
+                    rotation: 45.0,
+                    ..Default::default()
+                },
+                filters: &[],
+            },
+            Layer {
+                frame: &off,
+                transform: Transform {
+                    x: 0.0,
+                    y: 72.0,
+                    ..Default::default()
+                },
+                filters: &[],
+            },
+        ]);
+
+        let (mut cpu, _) = Renderer::new(w, h, false);
+        let reference = cpu.compose(&visible).data.to_vec();
+        let culled = cpu.compose(&with_offscreen).data.to_vec();
+        assert_eq!(
+            culled, reference,
+            "the offscreen layers must not change the CPU picture"
+        );
+        // The memo is keyed on the visible layers, so an offscreen layer coming and going between
+        // otherwise identical scenes still hits it (a hidden live source no longer forces redraws).
+        let mut with_culled = visible.to_vec();
+        with_culled.extend([
+            Layer {
+                frame: &off,
+                transform: Transform {
+                    x: 500.0,
+                    y: 10.0,
+                    ..Default::default()
+                },
+                filters: &[],
+            },
+            Layer {
+                frame: &off,
+                transform: Transform {
+                    opacity: 0.0,
+                    ..Default::default()
+                },
+                filters: &[],
+            },
+        ]);
+        // The memo is keyed on the visible layers, so an offscreen layer coming and going between
+        // otherwise identical scenes still hits it (a hidden live source no longer forces redraws).
+        let first = cpu.compose(&visible);
+        let second = cpu.compose(&with_culled);
+        assert_eq!(first.data.as_slice(), second.data.as_slice());
+        assert!(
+            cpu.last_was_memoized(),
+            "the visible scene was not memoised"
+        );
+        assert!(
+            std::sync::Arc::ptr_eq(&first.data, &second.data),
+            "a culled layer must not defeat the memo"
+        );
+
+        std::env::set_var("FERROUS_FORCE_GPU", "1");
+        let (mut gpu, err) = Renderer::new(w, h, true);
+        if err.is_some() || !matches!(gpu.backend, Backend::Gpu(_)) {
+            eprintln!("no GPU; skipping the GPU half");
+            return;
+        }
+        let on_gpu = gpu.compose(&with_offscreen).data.to_vec();
+        let diffs: Vec<i32> = reference
+            .iter()
+            .zip(&on_gpu)
+            .map(|(a, b)| (*a as i32 - *b as i32).abs())
+            .collect();
+        let mean = diffs.iter().sum::<i32>() as f32 / diffs.len() as f32;
+        let max = *diffs.iter().max().unwrap();
+        assert!(mean < 0.5, "GPU vs CPU mean diff {mean}");
+        assert!(max <= 8, "GPU vs CPU max diff {max}");
+    }
+
+    /// Measure for the cull: 20 layers at 1440p, half of them entirely offscreen. "before" draws
+    /// all 20 through a bare `Compositor` (what the renderer did before the pre-pass); "after" is
+    /// `Renderer::compose_timed`, which drops the offscreen half. Median of 50 draws after warmup.
+    /// Run with:
+    /// `cargo test -p ferrous-render --lib measure_cull_offscreen_layers -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn measure_cull_offscreen_layers() {
+        use std::time::Instant;
+
+        fn picture(seed: u32, w: u32, h: u32) -> VideoFrame {
+            let mut d = vec![255u8; (w * h * 4) as usize];
+            for (i, p) in d.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let (x, y) = (i as u32 % w, i as u32 / w);
+                p[0] = ((x + seed * 37) % 256) as u8;
+                p[1] = ((y + seed * 53) % 256) as u8;
+                p[2] = ((x + y + seed * 71) % 256) as u8;
+            }
+            VideoFrame::new(w, h, d)
+        }
+
+        let (w, h) = (2560u32, 1440u32);
+        let frames: Vec<VideoFrame> = (0..20).map(|i| picture(i, 640, 360)).collect();
+        let layers: Vec<Layer<'_>> = frames
+            .iter()
+            .enumerate()
+            .map(|(i, frame)| Layer {
+                frame,
+                transform: if i % 2 == 0 {
+                    Transform {
+                        x: 3000.0 + (i as f32) * 60.0,
+                        y: 1900.0 + (i as f32) * 40.0,
+                        ..Default::default()
+                    }
+                } else {
+                    Transform {
+                        x: ((i as f32) * 233.0) % 1800.0,
+                        y: ((i as f32) * 157.0) % 1000.0,
+                        ..Default::default()
+                    }
+                },
+                filters: &[],
+            })
+            .collect();
+        assert_eq!(
+            cull_layers(&layers, (w, h)).len(),
+            10,
+            "half the layers must be culled"
+        );
+
+        fn median(mut v: Vec<f32>) -> f32 {
+            v.sort_by(f32::total_cmp);
+            v[v.len() / 2]
+        }
+
+        // Before: the compositor sees all 20.
+        let plain = Compositor::new(w, h);
+        let mut pool = FramePool::default();
+        let mut before = Vec::with_capacity(50);
+        for i in 0..60 {
+            let t = Instant::now();
+            let (f, _) = plain.compose_timed_with(&layers, &mut pool);
+            let ms = t.elapsed().as_secs_f32() * 1000.0;
+            pool.track(&f);
+            if i >= 10 {
+                before.push(ms);
+            }
+        }
+
+        // After: the renderer culls the offscreen half. Forced draws keep the memo out of it.
+        let (mut r, _) = Renderer::new(w, h, false);
+        let mut after = Vec::with_capacity(50);
+        for i in 0..60 {
+            r.force_next_draw();
+            let t = Instant::now();
+            let out = r.compose_timed(&layers);
+            let ms = t.elapsed().as_secs_f32() * 1000.0;
+            drop(out);
+            if i >= 10 {
+                after.push(ms);
+            }
+        }
+        let (b, a) = (median(before), median(after));
+        println!(
+            "20 layers at 1440p, 10 offscreen: before {b:.2} ms, after {a:.2} ms ({:.2}x)",
+            b / a
+        );
+
+        // The other payoff: the memo is keyed on the visible layers, so a hidden *live* source
+        // changing every tick no longer forces a recomposition. `before` is the same scene through
+        // the bare compositor (which never memoises); `after` is the renderer, which hits the memo
+        // from the second frame on because the visible layer did not change.
+        let visible = Layer {
+            frame: &frames[1],
+            transform: layers[1].transform,
+            filters: &[],
+        };
+        let off = Transform {
+            x: 3000.0,
+            y: 1900.0,
+            ..Default::default()
+        };
+        let live: Vec<VideoFrame> = (0..60).map(|i| picture(200 + i, 640, 360)).collect();
+        let mut live_before = Vec::with_capacity(50);
+        for (i, hidden) in live.iter().enumerate() {
+            let scene = [
+                visible,
+                Layer {
+                    frame: hidden,
+                    transform: off,
+                    filters: &[],
+                },
+            ];
+            let t = Instant::now();
+            let (f, _) = plain.compose_timed_with(&scene, &mut pool);
+            let ms = t.elapsed().as_secs_f32() * 1000.0;
+            pool.track(&f);
+            if i >= 10 {
+                live_before.push(ms);
+            }
+        }
+        let mut live_after = Vec::with_capacity(50);
+        for (i, hidden) in live.iter().enumerate() {
+            let scene = [
+                visible,
+                Layer {
+                    frame: hidden,
+                    transform: off,
+                    filters: &[],
+                },
+            ];
+            let t = Instant::now();
+            let out = r.compose_timed(&scene);
+            let ms = t.elapsed().as_secs_f32() * 1000.0;
+            drop(out);
+            if i >= 10 {
+                live_after.push(ms);
+            }
+        }
+        let (lb, la) = (median(live_before), median(live_after));
+        println!(
+            "hidden live source (its buffer changes every tick): before {lb:.2} ms, after {la:.3} ms ({:.2}x)",
+            lb / la
+        );
+    }
+
     fn noise(seed: u64, n: usize) -> Vec<u8> {
         let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         (0..n)
@@ -1770,6 +2699,53 @@ mod tests {
 
     use super::*;
 
+    /// [`Renderer::set_nv12_size`] scales the GPU's NV12 conversion to the output size: the picture
+    /// is `output_bytes` long even though the frame is still the canvas, and a memo made at one size
+    /// is not served for another. Back at the canvas size the conversion is direct again.
+    #[test]
+    fn gpu_nv12_can_be_scaled_to_an_output_size() {
+        std::env::set_var("FERROUS_FORCE_GPU", "1");
+        let (mut r, err) = Renderer::new(96, 64, true);
+        if err.is_some() || !matches!(r.backend, Backend::Gpu(_)) {
+            eprintln!("no GPU; skipping");
+            return;
+        }
+        let a = VideoFrame::solid(96, 64, [255, 0, 0, 255]);
+        let l = [Layer {
+            frame: &a,
+            transform: Transform::default(),
+            filters: &[],
+        }];
+        r.set_nv12(true);
+        r.set_bgra(false);
+        // Canvas size: NV12 for 96x64 (the direct conversion, as before).
+        let f = r.compose(&l);
+        assert_eq!(f.nv12.as_ref().unwrap().len(), nv12_bytes((96, 64)));
+        assert_eq!(
+            (f.width, f.height),
+            (96, 64),
+            "the frame is still the canvas"
+        );
+        // 1080p -> 720p-like: half size, made by the GPU in the same pass.
+        r.set_nv12_size(Some((48, 32)));
+        let g = r.compose(&l);
+        assert_eq!(
+            g.nv12.as_ref().unwrap().len(),
+            nv12_bytes((48, 32)),
+            "scaled to the output size"
+        );
+        assert_eq!((g.width, g.height), (96, 64));
+        assert!(g.data.is_empty(), "no full BGRA read-back");
+        // The memo must not hand the 48x32 picture out once the canvas size is asked for again.
+        r.set_nv12_size(None);
+        let h = r.compose(&l);
+        assert_eq!(h.nv12.as_ref().unwrap().len(), nv12_bytes((96, 64)));
+        // A size that differs does not block a memo hit of the same size; and the CPU path ignores it.
+        let (mut cpu, _) = Renderer::new(96, 64, false);
+        cpu.set_nv12_size(Some((48, 32)));
+        assert!(cpu.compose(&l).nv12.is_none());
+    }
+
     fn px(f: &VideoFrame, x: u32, y: u32) -> [u8; 4] {
         let i = ((y * f.width + x) * 4) as usize;
         f.data[i..i + 4].try_into().unwrap()
@@ -1856,6 +2832,65 @@ mod tests {
             filters: &three,
         }]);
         assert!(std::sync::Arc::ptr_eq(&b.data, &again.data));
+    }
+
+    /// Identity filters are dropped before the CPU chain runs: four neutral steps compose exactly
+    /// like no filters (and without baking a copy of the frame), while a real step still runs and
+    /// matches what the CPU chain produced before the skip.
+    #[test]
+    fn cpu_identity_filters_are_dropped_and_real_ones_still_run() {
+        use crate::filters::GpuFilter;
+        fn l<'a>(frame: &'a VideoFrame, filters: &'a [GpuFilter]) -> [Layer<'a>; 1] {
+            [Layer {
+                frame,
+                transform: Transform::default(),
+                filters,
+            }]
+        }
+        let mut px = vec![0u8; 8 * 4];
+        for (i, p) in px.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            p[0] = (i as u8).wrapping_mul(31).wrapping_add(7);
+            p[1] = (i as u8).wrapping_mul(17).wrapping_add(3);
+            p[2] = (i as u8).wrapping_mul(11).wrapping_add(5);
+            p[3] = 255;
+        }
+        let frame = VideoFrame::new(8, 1, px);
+        let identity: Vec<GpuFilter> = (0..4)
+            .map(|_| GpuFilter::ColorCorrection {
+                gamma: 0.0,
+                contrast: 0.0,
+                brightness: 0.0,
+                saturation: 0.0,
+                hue_shift: 0.0,
+                opacity: 1.0,
+            })
+            .collect();
+        let real = [GpuFilter::Scroll { dx: 3.0, dy: 0.0 }];
+
+        // No frame is baked for an all-identity chain, so there is nothing to draw but the source.
+        assert!(
+            bake_filters(&l(&frame, &identity))[0].is_none(),
+            "an identity chain still baked a full-frame copy"
+        );
+
+        let (mut r, _) = Renderer::new(8, 1, false);
+        let plain = r.compose(&l(&frame, &[]));
+        r.force_next_draw();
+        let neutral = r.compose(&l(&frame, &identity));
+        assert_eq!(
+            plain.data, neutral.data,
+            "identity filters changed the picture"
+        );
+
+        // The real step still runs, with the same result the CPU chain gave before the skip.
+        r.force_next_draw();
+        let filtered = r.compose(&l(&frame, &real));
+        assert_eq!(
+            filtered.data,
+            filters::apply_plan_cpu(&frame, &real).data,
+            "the real filter no longer matches the CPU chain"
+        );
+        assert_ne!(filtered.data, plain.data, "the real filter did nothing");
     }
 
     /// A lone item stands in for its scene; multi-item scenes compose only the visible, even-sized
@@ -2461,6 +3496,53 @@ mod tests {
         }
     }
 
+    /// A stats dock turns GPU pass timings on through the renderer while it is open, so the numbers
+    /// it shows keep arriving; the CPU renderer has none and ignores the switch.
+    #[test]
+    fn a_stats_dock_can_turn_gpu_timings_on_and_off() {
+        let (mut cpu, _) = Renderer::new(32, 32, false);
+        assert!(!cpu.timings_enabled());
+        cpu.set_timings(true);
+        assert!(!cpu.timings_enabled(), "the CPU path has no GPU pass times");
+        assert!(cpu.last_gpu_ms().is_none());
+
+        std::env::set_var("FERROUS_FORCE_GPU", "1");
+        let (mut r, err) = Renderer::new(32, 32, true);
+        if err.is_some() || !matches!(r.backend, Backend::Gpu(_)) {
+            eprintln!("no GPU; skipping");
+            return;
+        }
+        let red = VideoFrame::solid(32, 32, [255, 0, 0, 255]);
+        let blue = VideoFrame::solid(32, 32, [0, 0, 255, 255]);
+        fn layers(f: &VideoFrame) -> [Layer<'_>; 1] {
+            [Layer {
+                frame: f,
+                transform: Transform::default(),
+                filters: &[],
+            }]
+        }
+        r.set_timings(false);
+        assert!(!r.timings_enabled());
+        let _ = r.compose_timed(&layers(&red));
+        assert!(
+            r.last_gpu_ms().is_none(),
+            "timings ran while the dock was closed"
+        );
+        r.set_timings(true);
+        if r.timings_enabled() {
+            let composed = r.compose_timed(&layers(&blue));
+            assert!(
+                composed.gpu_total_ms.is_some() && r.last_gpu_ms().is_some(),
+                "the Stats dock got no gpu_ms although timings were on"
+            );
+        } else {
+            eprintln!("adapter has no timestamp queries; skipping gpu_ms check");
+        }
+        r.set_timings(false);
+        assert!(!r.timings_enabled());
+        assert!(r.last_gpu_ms().is_none());
+    }
+
     #[test]
     fn rotated_layer_lands_rotated_with_soft_edges() {
         // A 40x10 white bar rotated 90° about its centre (50,50) becomes a
@@ -2563,6 +3645,325 @@ mod tests {
         assert_eq!(&rgba[..4], &[30, 20, 10, 255]);
     }
 
+    /// The size `preview_rgba` makes is what the multiview thumbnails must keep using: a 1440p
+    /// canvas at 360 wide is 360x203 (202.5 rounded up), and the 480p case rounds down.
+    #[test]
+    fn the_multiview_size_matches_preview_rgba() {
+        assert_eq!(preview_size(2560, 1440, 360), (360, 203));
+        assert_eq!(preview_size(1920, 1080, 360), (360, 203));
+        assert_eq!(preview_size(1280, 720, 360), (360, 203));
+        assert_eq!(preview_size(854, 480, 360), (360, 202));
+        assert_eq!(preview_size(320, 180, 360), (320, 180), "never upscaled");
+        for (w, h) in [(2560, 1440), (1920, 1080), (854, 480)] {
+            let f = VideoFrame::solid(w, h, [1, 2, 3, 255]);
+            let (pw, ph, _) = preview_rgba(&f, 360);
+            assert_eq!(preview_size(w, h, 360), (pw, ph));
+        }
+    }
+
+    /// A deterministic picture with detail at several scales (band-limited, so the GPU's bilinear
+    /// taps and `preview_rgba`'s box filter see the same content).
+    fn detailed(w: u32, h: u32) -> VideoFrame {
+        let mut data = vec![0u8; w as usize * h as usize * 4];
+        for (y, row) in data.chunks_exact_mut(w as usize * 4).enumerate() {
+            for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let (fx, fy) = (x as f32 / w as f32, y as f32 / h as f32);
+                let tau = std::f32::consts::TAU;
+                let r = 0.5 + 0.25 * (fx * 31.0 * tau).sin() + 0.25 * (fy * 17.0 * tau).cos();
+                let g = 0.5 + 0.25 * ((fx + fy) * 23.0 * tau).sin();
+                let b = 0.5 + 0.25 * ((fx * 7.0 - fy * 11.0) * tau).cos();
+                px[0] = (r.clamp(0.0, 1.0) * 255.0) as u8;
+                px[1] = (g.clamp(0.0, 1.0) * 255.0) as u8;
+                px[2] = (b.clamp(0.0, 1.0) * 255.0) as u8;
+                px[3] = 255;
+            }
+        }
+        VideoFrame::new(w, h, data)
+    }
+
+    fn psnr(a: &[u8], b: &[u8]) -> f64 {
+        let mse = a
+            .iter()
+            .zip(b)
+            .map(|(x, y)| {
+                let d = *x as f64 - *y as f64;
+                d * d
+            })
+            .sum::<f64>()
+            / a.len().max(1) as f64;
+        if mse == 0.0 {
+            f64::INFINITY
+        } else {
+            10.0 * (255.0f64 * 255.0 / mse).log10()
+        }
+    }
+
+    /// `compose_auxiliary_preview` against the old path (`compose` then `preview_rgba`, or a pixel
+    /// crop out of the full canvas).
+    #[test]
+    fn auxiliary_preview_matches_compose_preview_rgba() {
+        let (w, h) = (1280u32, 720u32);
+        let (mut r, _) = Renderer::new(w, h, true);
+        let back = detailed(w, h);
+        let mut small_data = detailed(320, 180).data.as_ref().clone();
+        for p in small_data.as_chunks_mut::<4>().0.iter_mut() {
+            p[3] = 160;
+        }
+        let small = VideoFrame::new(320, 180, small_data);
+        let layers = [
+            Layer {
+                frame: &back,
+                transform: Transform::default(),
+                filters: &[],
+            },
+            Layer {
+                frame: &small,
+                transform: Transform {
+                    x: 400.0,
+                    y: 210.0,
+                    scale_x: 1.5,
+                    scale_y: 1.5,
+                    ..Default::default()
+                },
+                filters: &[],
+            },
+        ];
+        let composed = r.compose(&layers);
+
+        // The multiview path: same size `preview_rgba(&composed, 360)` makes. The GPU preview pass
+        // (bilinear taps) and `preview_rgba` (box of nearest taps) are different filters, so the
+        // thumbnail is compared by PSNR, not exactly.
+        let (out_w, out_h) = preview_size(w, h, 360);
+        assert_eq!((out_w, out_h), (360, 203));
+        let (want_w, want_h, want) = preview_rgba(&composed, 360);
+        let (got, (gw, gh)) = r
+            .compose_auxiliary_preview(&layers, (out_w, out_h), None)
+            .expect("a preview");
+        assert_eq!(
+            (gw, gh, want_w, want_h),
+            (out_w, out_h, out_w, out_h),
+            "wrong preview size"
+        );
+        assert_eq!(got.len(), want.len(), "wrong RGBA length");
+        let db = psnr(&got, &want);
+        assert!(
+            db >= 30.0,
+            "auxiliary preview is {db:.2} dB from preview_rgba"
+        );
+
+        // The source projector path: an opaque item alone, cropped at its own size. That is the
+        // canvas region pixel for pixel (within the preview pass's one-pixel sampling tolerance).
+        let (cx, cy, cw, ch) = (100u32, 50u32, 640u32, 360u32);
+        let alone = [Layer {
+            frame: &back,
+            transform: Transform::default(),
+            filters: &[],
+        }];
+        let canvas = r.compose(&alone);
+        let (got, dims) = r
+            .compose_auxiliary_preview(&alone, (cw, ch), Some((cx, cy, cw, ch)))
+            .expect("a cropped preview");
+        assert_eq!(dims, (cw, ch));
+        let mut worst = 0i32;
+        for y in 0..ch as usize {
+            for x in 0..cw as usize {
+                let at = ((cy as usize + y) * w as usize + cx as usize + x) * 4;
+                let want = [
+                    canvas.data[at + 2],
+                    canvas.data[at + 1],
+                    canvas.data[at],
+                    255,
+                ];
+                let dst = (y * cw as usize + x) * 4;
+                for c in 0..4 {
+                    worst = worst.max((got[dst + c] as i32 - want[c] as i32).abs());
+                }
+            }
+        }
+        assert!(worst <= 1, "cropped region differs by {worst}");
+
+        // And it really is that region: its top-left is the canvas's pixel at (cx, cy), not (0, 0).
+        let src = ((cy * w + cx) * 4) as usize;
+        assert_eq!(
+            &got[..4],
+            &[
+                canvas.data[src + 2],
+                canvas.data[src + 1],
+                canvas.data[src],
+                255
+            ][..4]
+        );
+        assert_ne!(
+            &got[..4],
+            &[canvas.data[2], canvas.data[1], canvas.data[0], 255][..4]
+        );
+    }
+
+    /// `Composed` hands out the per-frame counters (P0-1), and a memo hit composes nothing so it
+    /// reports all zeros.
+    #[test]
+    fn composed_reports_the_frame_counters() {
+        std::env::set_var("FERROUS_FORCE_GPU", "1");
+        let (mut r, err) = Renderer::new(64, 48, true);
+        if err.is_some() || !matches!(r.backend, Backend::Gpu(_)) {
+            eprintln!("no GPU; skipping");
+            return;
+        }
+        let f = VideoFrame::solid(64, 48, [12, 34, 56, 255]);
+        let layers = [Layer {
+            frame: &f,
+            transform: Transform::default(),
+            filters: &[],
+        }];
+        let first = r.compose_timed(&layers);
+        let c = first.counters;
+        assert!(c.submits >= 1, "{c:?}");
+        assert!(c.copies >= 1, "{c:?}");
+        assert_eq!(c.bgra_readback_bytes, 64 * 48 * 4);
+        assert!(c.nv12_readback_bytes == 0, "NV12 was not asked for");
+        // A memo hit draws nothing and reads nothing back.
+        let second = r.compose_timed(&layers);
+        assert!(r.last_was_memoized());
+        assert_eq!(second.counters, FrameCounters::default());
+    }
+
+    /// The deferred auxiliary preview is the non-blocking form of the blocking call: its second call
+    /// for a key is the first call's picture, and it matches the blocking path.
+    #[test]
+    fn deferred_auxiliary_preview_matches_the_blocking_path() {
+        let (w, h) = (320u32, 180u32);
+        let (mut r, err) = Renderer::new(w, h, true);
+        if err.is_some() || !matches!(r.backend, Backend::Gpu(_)) {
+            eprintln!("no GPU; skipping");
+            return;
+        }
+        let back = detailed(w, h);
+        let layers = [Layer {
+            frame: &back,
+            transform: Transform::default(),
+            filters: &[],
+        }];
+        let out = preview_size(w, h, 160);
+        assert!(r
+            .compose_auxiliary_preview_deferred(7, &layers, out, None)
+            .is_none());
+        let (got, dims) = r
+            .compose_auxiliary_preview_deferred(7, &layers, out, None)
+            .expect("the second call returns the first picture");
+        assert_eq!(dims, out);
+        let (want, want_dims) = r
+            .compose_auxiliary_preview(&layers, out, None)
+            .expect("a blocking auxiliary preview");
+        assert_eq!(want_dims, out);
+        assert_eq!(
+            got, want,
+            "the deferred picture differs from the blocking one"
+        );
+    }
+
+    /// 1440p multiview (360 wide) and an 800x600 source projector: the old full-canvas path
+    /// (`compose` + `preview_rgba` / a row crop) against the auxiliary-preview wrapper, median of 50.
+    #[test]
+    #[ignore]
+    fn bench_auxiliary_preview_vs_full_canvas() {
+        let (w, h) = (2560u32, 1440u32);
+        let (mut r, _) = Renderer::new(w, h, true);
+        println!("perf\tbackend\t{}", if r.is_gpu() { "gpu" } else { "cpu" });
+        let back = detailed(w, h);
+        let mut small_data = detailed(640, 360).data.as_ref().clone();
+        for p in small_data.as_chunks_mut::<4>().0.iter_mut() {
+            p[3] = 180;
+        }
+        let small = VideoFrame::new(640, 360, small_data);
+        let layers = [
+            Layer {
+                frame: &back,
+                transform: Transform::default(),
+                filters: &[],
+            },
+            Layer {
+                frame: &small,
+                transform: Transform {
+                    x: 800.0,
+                    y: 420.0,
+                    scale_x: 1.5,
+                    scale_y: 1.5,
+                    ..Default::default()
+                },
+                filters: &[],
+            },
+        ];
+        fn median(mut v: Vec<f64>) -> f64 {
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        }
+        let (mw, mh) = preview_size(w, h, 360);
+        for _ in 0..10 {
+            r.force_next_draw();
+            let f = r.compose(&layers);
+            let _ = preview_rgba(&f, mw);
+            let _ = r.compose_auxiliary_preview(&layers, (mw, mh), None);
+        }
+        let (mut old, mut new) = (Vec::new(), Vec::new());
+        for _ in 0..50 {
+            let t = std::time::Instant::now();
+            r.force_next_draw();
+            let f = r.compose(&layers);
+            let _ = preview_rgba(&f, mw);
+            old.push(t.elapsed().as_secs_f64() * 1000.0);
+
+            let t = std::time::Instant::now();
+            let _ = r.compose_auxiliary_preview(&layers, (mw, mh), None);
+            new.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        println!(
+            "perf\t1440p multiview {mw}x{mh}\told={:.3}ms\tnew={:.3}ms",
+            median(old),
+            median(new)
+        );
+
+        // A source projector: an 800x600 picture at the canvas's top-left.
+        let (pw, ph) = (800u32, 600u32);
+        let crop = Some((0, 0, pw, ph));
+        for _ in 0..10 {
+            r.force_next_draw();
+            let _ = r.compose(&layers);
+            let _ = r.compose_auxiliary_preview(&layers, (pw, ph), crop);
+        }
+        let (mut old, mut new) = (Vec::new(), Vec::new());
+        for _ in 0..50 {
+            let t = std::time::Instant::now();
+            r.force_next_draw();
+            let f = r.compose(&layers);
+            let mut rgba = vec![0u8; (pw * ph * 4) as usize];
+            let row = (pw * 4) as usize;
+            for (y, dst) in rgba.chunks_exact_mut(row).enumerate() {
+                let src = &f.data[y * f.width as usize * 4..][..row];
+                for (px, out) in src
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst.as_chunks_mut::<4>().0)
+                {
+                    out[0] = px[2];
+                    out[1] = px[1];
+                    out[2] = px[0];
+                    out[3] = 255;
+                }
+            }
+            old.push(t.elapsed().as_secs_f64() * 1000.0);
+
+            let t = std::time::Instant::now();
+            let _ = r.compose_auxiliary_preview(&layers, (pw, ph), crop);
+            new.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        println!(
+            "perf\t1440p projector {pw}x{ph}\told={:.3}ms\tnew={:.3}ms",
+            median(old),
+            median(new)
+        );
+    }
+
     #[test]
     fn recycled_buffers_never_show_the_previous_frame() {
         let (w, h) = (64u32, 32u32);
@@ -2599,7 +4000,10 @@ mod tests {
                 } else {
                     [0, 0, 0, 255]
                 };
-                assert_eq!(px, expect, "transparent={transparent} round {round}: the uncovered half must be background");
+                assert_eq!(
+                    px, expect,
+                    "transparent={transparent} round {round}: the uncovered half must be background"
+                );
                 drop(out); // let the pool have it back
             }
         }

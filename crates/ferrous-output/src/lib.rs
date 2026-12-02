@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, Sender, TrySendError};
+use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
 use ferrous_core::{
     AudioCodec, ConversionMode, EncoderSettings, RecordingFormat, VideoFrame, VideoSettings,
 };
@@ -173,18 +173,15 @@ pub fn set_gpu_nv12(on: bool) {
     GPU_NV12.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// [`resolved_conversion`] for a particular encoder: Ferrous also wins on
-/// "Auto" when the GPU hands over finished NV12 (no CPU work left to save
-/// by letting FFmpeg do it).
-pub fn effective_conversion(
-    v: &VideoSettings,
-    es: &ferrous_core::EncoderSettings,
-) -> ConversionMode {
+/// [`resolved_conversion`] for these settings: Ferrous also wins on "Auto"
+/// when the GPU hands over finished NV12 (no CPU work left to save by letting
+/// FFmpeg do it), whichever encoder reads the pipe.
+pub fn effective_conversion(v: &VideoSettings) -> ConversionMode {
     match resolved_conversion(v) {
         ConversionMode::Ffmpeg
             if v.conversion == ConversionMode::Auto
                 && GPU_NV12.load(std::sync::atomic::Ordering::Relaxed)
-                && gpu_nv12_applies(v, es) =>
+                && gpu_nv12_applies(v) =>
         {
             ConversionMode::Ferrous
         }
@@ -210,15 +207,33 @@ pub fn resolved_conversion(v: &VideoSettings) -> ConversionMode {
     }
 }
 
-/// Whether the GPU compositor can hand this encoder its input directly:
-/// NV12 at the canvas size, converted in Ferrous.
-pub fn gpu_nv12_applies(v: &VideoSettings, es: &ferrous_core::EncoderSettings) -> bool {
+/// Whether the GPU compositor can hand this encoder its input directly: NV12 at the encoder's input
+/// size, converted in Ferrous. The size may differ from the canvas: the compositor scales to it in
+/// the same GPU pass (see `GpuCompositor::set_nv12_size`), and the output takes the picture only when
+/// the frame carries NV12 of exactly `encoder_input_size` (see [`convert::Converter::ready_made`]).
+///
+/// Every encoder takes NV12, not just the hardware ones: hardware encoders read it as it is, and a
+/// software encoder (libx264/x265, SVT-AV1, ...) gets `format=yuv420p` in front of FFmpeg, which only
+/// splits the interleaved chroma planes — no colour work. So the pipe carries 1.5 bytes a pixel
+/// instead of BGRA's 4 even when the encoder is on the CPU. If another consumer wants a different
+/// geometry the engine falls back to a BGRA read-back and the CPU conversion for that one.
+pub fn gpu_nv12_applies(v: &VideoSettings) -> bool {
     v.renderer != ferrous_core::RendererMode::Cpu
         && v.conversion != ConversionMode::Ffmpeg
-        && encoder_layout(es) == convert::YuvLayout::Nv12
-        && encoder_input_size(v) == (v.base_width, v.base_height)
         && v.base_width.is_multiple_of(2)
         && v.base_height.is_multiple_of(2)
+}
+
+/// The pixel layout the output's pipe carries: the GPU's NV12 when the compositor can make it (see
+/// [`gpu_nv12_applies`]), otherwise the encoder's own layout converted on the CPU. The converter and
+/// the FFmpeg input arguments both use this, so a CPU fallback produces exactly the bytes the pipe
+/// promises.
+fn pipe_layout(v: &VideoSettings, es: &ferrous_core::EncoderSettings) -> convert::YuvLayout {
+    if gpu_nv12_applies(v) {
+        convert::YuvLayout::Nv12
+    } else {
+        encoder_layout(es)
+    }
 }
 
 /// Size of the frames Ferrous converts for the encoder (4:2:0 needs even sizes).
@@ -331,7 +346,7 @@ pub fn build_args_for(
     // Input 0: raw frames, either the BGRA canvas or, converted by Ferrous,
     // YUV at the output size.
     let fps = v.fps.to_string();
-    let converted = effective_conversion(v, &cfg.encoder) == ConversionMode::Ferrous;
+    let converted = effective_conversion(v) == ConversionMode::Ferrous;
     if let Some(fmt) = encoded {
         // The frames arrive wrapped in a small container that carries their exact timestamps
         // (see `es_mux`); a bare stream has none, and newer FFmpeg then starves the audio input.
@@ -341,15 +356,11 @@ pub fn build_args_for(
     } else if converted {
         let (w, h) = encoder_input_size(v);
         let size = format!("{w}x{h}");
+        let layout = pipe_layout(v, &cfg.encoder);
         push(
             &[
                 tqs(live),
-                &[
-                    "-f",
-                    "rawvideo",
-                    "-pix_fmt",
-                    encoder_layout(&cfg.encoder).ffmpeg_pix_fmt(),
-                ],
+                &["-f", "rawvideo", "-pix_fmt", layout.ffmpeg_pix_fmt()],
             ]
             .concat(),
         );
@@ -396,8 +407,18 @@ pub fn build_args_for(
     if encoded.is_some() {
         push(&["-c:v", "copy"]);
     } else if converted {
-        if let Some(f) = upload {
-            push(&["-vf", f]);
+        match (upload, pipe_layout(v, &cfg.encoder)) {
+            (Some(f), _) => push(&["-vf", f]),
+            // NV12 in, planar out: FFmpeg's `format` only deinterleaves the chroma planes, no colour
+            // work. Software encoders take the GPU's conversion this way (x264/x265/SVT-AV1 et al.
+            // would otherwise be fed a 4-byte-a-pixel BGRA canvas).
+            (None, convert::YuvLayout::Nv12)
+                if encoder_layout(&cfg.encoder) != convert::YuvLayout::Nv12 =>
+            {
+                let planar = encoder_layout(&cfg.encoder).ffmpeg_pix_fmt();
+                push(&["-vf", &format!("format={planar}")]);
+            }
+            (None, _) => {}
         }
     } else {
         let downscale = v.output_width < v.base_width || v.output_height < v.base_height;
@@ -542,8 +563,11 @@ enum VideoIn {
 }
 
 /// One compressed frame from Ferrous's own encoder, in decode order (see [`es_mux::EsMux::frame`]).
+///
+/// `data` is shared between every sink of a [`PacketHub`], so an encoder's packet is copied once.
+#[derive(Clone, Debug)]
 pub struct EncodedFrame {
-    pub data: Vec<u8>,
+    pub data: Arc<[u8]>,
     pub pts: u64,
     pub dts: i64,
     pub keyframe: bool,
@@ -559,6 +583,17 @@ pub struct PacketSink {
     closed: Arc<AtomicBool>,
     /// How long the encoder may block on a full queue before the output is treated as stalled.
     timeout: Duration,
+}
+
+/// The result of a non-blocking [`PacketSink::try_send`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Offer {
+    /// Queued for the output.
+    Accepted,
+    /// The output is behind; the caller must drop this packet and resume at a keyframe.
+    Full,
+    /// The output has stopped.
+    Closed,
 }
 
 impl PacketSink {
@@ -577,6 +612,201 @@ impl PacketSink {
             Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => false,
         }
     }
+
+    /// Queues one compressed frame without waiting. A full queue means the output is behind; the
+    /// caller (a shared encoder's sink) drops the rest of the GOP rather than stalling the encoder
+    /// and every other output fed by it.
+    pub fn try_send(&self, packet: EncodedFrame) -> Offer {
+        if self.closed.load(Ordering::Relaxed) {
+            return Offer::Closed;
+        }
+        match self.tx.try_send(VideoIn::Packet(packet)) {
+            Ok(()) => Offer::Accepted,
+            Err(TrySendError::Full(_)) => Offer::Full,
+            Err(TrySendError::Disconnected(_)) => Offer::Closed,
+        }
+    }
+
+    /// Whether the output has begun stopping, so a shared encoder can drop this subscriber.
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Relaxed)
+    }
+}
+
+/// A subscriber's handle to a [`PacketHub`]. Dropping it detaches the subscriber (the encoder keeps
+/// running while any other subscriber remains, and stops when the last one leaves).
+pub struct HubLease {
+    hub: std::sync::Weak<PacketHub>,
+    id: u64,
+}
+
+impl Drop for HubLease {
+    fn drop(&mut self) {
+        if let Some(hub) = self.hub.upgrade() {
+            hub.unsubscribe(self.id);
+        }
+    }
+}
+
+impl std::fmt::Debug for HubLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HubLease").field("id", &self.id).finish()
+    }
+}
+
+/// Fans one encoder's compressed packets out to several sinks.
+///
+/// The encoder thread calls [`publish`](PacketHub::publish) and must never block: each subscriber
+/// has its own bounded queue and delivery thread, so a slow (or dead) output cannot stall the
+/// others. Packets are copied once (`Arc<[u8]>`) and every subscriber gets the same bytes.
+///
+/// A subscriber starts on a keyframe and at its own zero PTS, which is what lets an output (or a
+/// replay) join an encoder that has been running for a while without seeing timestamps jump. A
+/// subscriber that falls a whole queue behind resumes at the next keyframe, never mid-GOP.
+pub struct PacketHub {
+    inner: Mutex<HubInner>,
+}
+
+struct HubInner {
+    subs: Vec<HubSub>,
+    next_id: u64,
+}
+
+struct HubSub {
+    id: u64,
+    tx: Sender<EncodedFrame>,
+    alive: Arc<AtomicBool>,
+    need_keyframe: bool,
+    base_pts: Option<u64>,
+    skipped: Arc<AtomicU64>,
+}
+
+impl PacketHub {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(HubInner {
+                subs: Vec::new(),
+                next_id: 1,
+            }),
+        })
+    }
+
+    /// Subscribes `sink` (called on its own thread, never on the encoder thread). `queue` bounds
+    /// how many packets it may fall behind before being skipped to the next keyframe.
+    pub fn subscribe<S>(self: &Arc<Self>, queue: usize, mut sink: S) -> HubLease
+    where
+        S: FnMut(EncodedFrame) -> bool + Send + 'static,
+    {
+        let (tx, rx) = bounded(queue.max(1));
+        let alive = Arc::new(AtomicBool::new(true));
+        let thread_alive = alive.clone();
+        let spawned = thread::Builder::new()
+            .name("hub-sink".into())
+            .spawn(move || {
+                while let Ok(frame) = rx.recv() {
+                    if !sink(frame) {
+                        break;
+                    }
+                }
+                thread_alive.store(false, Ordering::Relaxed);
+            });
+        let id = {
+            let mut inner = self.inner.lock();
+            let id = inner.next_id;
+            inner.next_id += 1;
+            inner.subs.push(HubSub {
+                id,
+                tx,
+                alive,
+                need_keyframe: true,
+                base_pts: None,
+                skipped: Arc::new(AtomicU64::new(0)),
+            });
+            id
+        };
+        if spawned.is_err() {
+            // Without a delivery thread the queue would never drain: detach it.
+            self.unsubscribe(id);
+        }
+        HubLease {
+            hub: Arc::downgrade(self),
+            id,
+        }
+    }
+
+    /// Delivers one packet to every live subscriber. Returns false when nobody is left, which is
+    /// the signal for the encoder to stop.
+    pub fn publish(&self, frame: EncodedFrame) -> bool {
+        let mut inner = self.inner.lock();
+        if inner.subs.is_empty() {
+            return false;
+        }
+        for sub in &mut inner.subs {
+            if !sub.alive.load(Ordering::Relaxed) {
+                continue;
+            }
+            if sub.need_keyframe {
+                if !frame.keyframe {
+                    sub.skipped.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                sub.need_keyframe = false;
+                sub.base_pts = Some(frame.pts);
+            }
+            let base = sub.base_pts.unwrap_or(frame.pts);
+            let out = EncodedFrame {
+                data: frame.data.clone(),
+                pts: frame.pts.saturating_sub(base),
+                dts: frame.dts - base as i64,
+                keyframe: frame.keyframe,
+            };
+            match sub.tx.try_send(out) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) => {
+                    // Drop the rest of the GOP: forwarding a P-frame whose references were
+                    // skipped would corrupt everything after it. The next keyframe resumes.
+                    sub.need_keyframe = true;
+                    sub.skipped.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    sub.alive.store(false, Ordering::Relaxed);
+                }
+            }
+        }
+        inner.subs.retain(|s| s.alive.load(Ordering::Relaxed));
+        !inner.subs.is_empty()
+    }
+
+    /// Detaches one subscriber (idempotent; dropping its [`HubLease`] does this).
+    pub fn unsubscribe(&self, id: u64) {
+        let mut inner = self.inner.lock();
+        if let Some(i) = inner.subs.iter().position(|s| s.id == id) {
+            inner.subs.remove(i); // dropping the sender ends its delivery thread
+        }
+    }
+
+    /// Whether any subscriber is still attached (callers use this to stop joining dead encoders).
+    pub fn has_live_subscribers(&self) -> bool {
+        let mut inner = self.inner.lock();
+        inner.subs.retain(|s| s.alive.load(Ordering::Relaxed));
+        !inner.subs.is_empty()
+    }
+
+    pub fn subscriber_count(&self) -> usize {
+        let mut inner = self.inner.lock();
+        inner.subs.retain(|s| s.alive.load(Ordering::Relaxed));
+        inner.subs.len()
+    }
+
+    /// Packets skipped for one subscriber so far (a slow output or the wait for a join keyframe).
+    pub fn skipped(&self, lease: &HubLease) -> u64 {
+        let inner = self.inner.lock();
+        inner
+            .subs
+            .iter()
+            .find(|s| s.id == lease.id)
+            .map_or(0, |s| s.skipped.load(Ordering::Relaxed))
+    }
 }
 
 /// A running output. Dropping it stops it cleanly.
@@ -588,11 +818,16 @@ pub struct Output {
     video_closed: Arc<AtomicBool>,
     /// Takes the GPU compositor's NV12 as it is, so frames don't need their BGRA read back.
     nv12_input: bool,
+    /// The encoder's input size when [`Self::nv12_input`]: the NV12 the compositor must make (it may
+    /// be a scaled conversion of the canvas).
+    nv12_size: (u32, u32),
     owed_frames: Arc<AtomicU64>,
     pub stats: Arc<OutputStats>,
     child: Arc<Mutex<Child>>,
     audio_stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
+    /// Run exactly once when this output stops (a shared encoder's subscription lease lives here).
+    stop_hooks: Vec<Box<dyn FnOnce() + Send>>,
     pub target: Target,
     started: Instant,
 }
@@ -662,14 +897,13 @@ impl Output {
         let owed = Arc::new(AtomicU64::new(0));
         let audio_stop = Arc::new(AtomicBool::new(false));
         let frame_bytes = cfg.video.base_width as usize * cfg.video.base_height as usize * 4;
-        let converter = (effective_conversion(&cfg.video, &cfg.encoder) == ConversionMode::Ferrous)
-            .then(|| {
-                convert::Converter::new(
-                    (cfg.video.base_width, cfg.video.base_height),
-                    encoder_input_size(&cfg.video),
-                    encoder_layout(&cfg.encoder),
-                )
-            });
+        let converter = (effective_conversion(&cfg.video) == ConversionMode::Ferrous).then(|| {
+            convert::Converter::new(
+                (cfg.video.base_width, cfg.video.base_height),
+                encoder_input_size(&cfg.video),
+                pipe_layout(&cfg.video, &cfg.encoder),
+            )
+        });
         // A few frames of buffer; more just adds latency and memory.
         // Compressed live streams get a small queue: a multi-second backlog makes the stream
         // permanently late after any muxer/network hiccup. Files and replay segments can buffer more.
@@ -867,8 +1101,9 @@ impl Output {
             video_tx: Some(video_tx),
             encoded: encoded.is_some(),
             nv12_input: encoded.is_none()
-                && effective_conversion(&cfg.video, &cfg.encoder) == ConversionMode::Ferrous
-                && gpu_nv12_applies(&cfg.video, &cfg.encoder),
+                && effective_conversion(&cfg.video) == ConversionMode::Ferrous
+                && gpu_nv12_applies(&cfg.video),
+            nv12_size: encoder_input_size(&cfg.video),
             video_closed,
             owed_frames: owed,
             stats,
@@ -879,6 +1114,7 @@ impl Output {
                 t.extend(audio_threads);
                 t
             },
+            stop_hooks: Vec::new(),
             target: cfg.target,
             started: Instant::now(),
         })
@@ -931,7 +1167,7 @@ impl Output {
     }
 
     /// Whether frames must carry BGRA pixels: not for a GPU-encoded output, nor for one that takes
-    /// the GPU compositor's NV12 as it is.
+    /// the GPU compositor's NV12 as it is (a hardware encoder, or a software encoder fed NV12).
     pub fn needs_bgra(&self) -> bool {
         !self.encoded && !self.nv12_input
     }
@@ -939,6 +1175,25 @@ impl Output {
     /// Whether this output reads the GPU compositor's (video) NV12.
     pub fn takes_nv12(&self) -> bool {
         self.nv12_input
+    }
+
+    /// Registers a callback that runs exactly once when the output stops (gracefully or because it
+    /// is dropped). A shared encoder keeps its subscription lease here so the last output to stop
+    /// is the one that ends the encoder.
+    pub fn add_stop_hook(&mut self, hook: Box<dyn FnOnce() + Send>) {
+        self.stop_hooks.push(hook);
+    }
+
+    fn run_stop_hooks(&mut self) {
+        for hook in self.stop_hooks.drain(..) {
+            hook();
+        }
+    }
+
+    /// The size of the NV12 picture this output takes from the compositor when it takes one
+    /// (the encoder input size, which may be a scaled version of the canvas).
+    pub fn nv12_size(&self) -> (u32, u32) {
+        self.nv12_size
     }
 
     pub fn pid(&self) -> u32 {
@@ -956,6 +1211,9 @@ impl Output {
     }
 
     fn shutdown(&mut self) -> anyhow::Result<()> {
+        // Detach from a shared encoder first: the output is stopping, so its subscriber must not
+        // hold the encoder open while FFmpeg drains (and the last one to stop ends the encoder).
+        self.run_stop_hooks();
         self.video_tx.take();
         self.video_closed.store(true, Ordering::Relaxed);
         self.audio_stop.store(true, Ordering::Relaxed);
@@ -1320,20 +1578,57 @@ mod tests {
         assert!(j.ends_with("-f matroska out.mkv"));
     }
 
+    /// Every encoder takes the GPU's NV12 when the conversion is Ferrous's, whether the output size
+    /// is the canvas or a scaled one. Software encoders (libx264/x265) get it too, with `format=` for
+    /// their planar input; only the FFmpeg converter, the CPU renderer and odd canvases don't.
+    #[test]
+    fn gpu_nv12_applies_to_scaled_and_same_size_outputs() {
+        use ferrous_core::RendererMode;
+        let mk = |bw: u32, bh: u32, ow: u32, oh: u32, renderer, conversion| {
+            let mut v = VideoSettings {
+                base_width: bw,
+                base_height: bh,
+                output_width: ow,
+                output_height: oh,
+                renderer,
+                conversion,
+                ..Default::default()
+            };
+            v.fps = 60;
+            gpu_nv12_applies(&v)
+        };
+        let gpu = RendererMode::Auto;
+        let ferrous = ConversionMode::Ferrous;
+        // Same size: the old behaviour.
+        assert!(mk(1920, 1080, 1920, 1080, gpu, ferrous));
+        // Scaled: 1440p canvas, 1080p output, made in the GPU conversion pass.
+        assert!(mk(2560, 1440, 1920, 1080, gpu, ferrous));
+        assert!(mk(2560, 1440, 1280, 720, gpu, ferrous));
+        // Not on the CPU renderer and not when FFmpeg converts.
+        assert!(!mk(2560, 1440, 1920, 1080, RendererMode::Cpu, ferrous));
+        assert!(!mk(2560, 1440, 1920, 1080, gpu, ConversionMode::Ffmpeg));
+        // An odd canvas can't feed NV12 at the canvas size (the existing rule).
+        assert!(!mk(1919, 1079, 1920, 1080, gpu, ferrous));
+    }
+
     #[test]
     fn args_ferrous_conversion_pipes_yuv_at_output_size() {
+        // Software encoders get the same NV12 as hardware ones; FFmpeg only deinterleaves the chroma
+        // planes for its planar input, so the pipe is still 1.5 bytes a pixel.
         let j = build_args(&cfg("libx264", ConversionMode::Ferrous), &[5000]).join(" ");
         assert!(
-            j.contains("-pix_fmt yuv420p -color_range tv -colorspace bt709"),
+            j.contains("-pix_fmt nv12 -color_range tv -colorspace bt709"),
             "{j}"
         );
         assert!(
             j.contains("-video_size 1280x720 -framerate 60 -i pipe:0"),
             "{j}"
         );
+        assert!(j.contains("-vf format=yuv420p"), "{j}");
         assert!(!j.contains("scale="), "{j}");
         let j = build_args(&cfg("h264_nvenc", ConversionMode::Ferrous), &[5000]).join(" ");
         assert!(j.contains("-pix_fmt nv12"), "{j}");
+        assert!(!j.contains("-vf format="), "{j}");
     }
 
     #[test]
@@ -1527,6 +1822,102 @@ mod tests {
         assert!(psnr > 30.0, "PSNR {psnr:.1} dB");
     }
 
+    /// A software encoder reads the same picture on the new NV12 pipe as on the old planar I420 one:
+    /// same converter, same samples, same CQP. The NV12 pipe is what lets the GPU compositor hand
+    /// libx264/libx265 1.5 bytes a pixel instead of a 4-byte BGRA read-back.
+    #[test]
+    fn software_encoder_reads_nv12_without_a_quality_change() {
+        if std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            eprintln!("no ffmpeg; skipping");
+            return;
+        }
+        let dir =
+            std::env::temp_dir().join(format!("ferrous-nv12-software-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (w, h) = (640u32, 360u32);
+        let mut data = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let r = (x * 255 / w) as u8;
+                let g = (y * 255 / h) as u8;
+                let b = if (x / 8 + y / 8) % 2 == 0 { 220 } else { 40 };
+                data.extend_from_slice(&[b, g, r, 255]);
+            }
+        }
+        let frame = VideoFrame::new(w, h, data);
+        let record = |renderer: ferrous_core::RendererMode, name: &str| -> (Vec<u8>, bool, bool) {
+            let mut c = cfg("libx264", ConversionMode::Ferrous);
+            c.video = VideoSettings {
+                base_width: w,
+                base_height: h,
+                output_width: w,
+                output_height: h,
+                fps: 30,
+                renderer,
+                conversion: ConversionMode::Ferrous,
+                ..Default::default()
+            };
+            c.encoder.rate_control = ferrous_core::RateControl::Cqp;
+            c.encoder.quality = 23;
+            let path = dir.join(name);
+            c.target = Target::File {
+                path: path.clone(),
+                format: RecordingFormat::Mkv,
+            };
+            let out = Output::start(c, vec![]).unwrap();
+            let (nv12, bgra) = (out.takes_nv12(), out.needs_bgra());
+            for _ in 0..20 {
+                out.push_frame(&frame);
+                std::thread::sleep(std::time::Duration::from_millis(33));
+            }
+            out.stop().unwrap();
+            let o = std::process::Command::new("ffmpeg")
+                .args(["-v", "error", "-i"])
+                .arg(&path)
+                .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+                .output()
+                .unwrap();
+            assert_eq!(
+                o.stdout.len(),
+                (w * h * 3) as usize,
+                "{}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+            (o.stdout, nv12, bgra)
+        };
+        // Renderer Auto: the GPU-style pipe (NV12 from the converter, no BGRA needed).
+        let (nv12, takes_nv12, needs_bgra) = record(ferrous_core::RendererMode::Auto, "nv12.mkv");
+        assert!(takes_nv12 && !needs_bgra, "the software output takes NV12");
+        // The CPU renderer keeps the old path: planar I420 converted from BGRA.
+        let (i420, takes_nv12, needs_bgra) = record(ferrous_core::RendererMode::Cpu, "i420.mkv");
+        assert!(
+            !takes_nv12 && needs_bgra,
+            "the CPU renderer keeps the BGRA/I420 path"
+        );
+        let mse = nv12
+            .iter()
+            .zip(&i420)
+            .map(|(a, b)| (*a as f64 - *b as f64).powi(2))
+            .sum::<f64>()
+            / nv12.len() as f64;
+        let psnr = if mse == 0.0 {
+            f64::INFINITY
+        } else {
+            10.0 * (255.0f64 * 255.0 / mse).log10()
+        };
+        println!("software NV12 vs I420 at CQP 23: {psnr:.2} dB");
+        assert!(
+            psnr >= 45.0,
+            "the NV12 pipe changed the decoded picture: {psnr:.2} dB"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Throughput of the converter on a 1080p and a 4K canvas.
     #[test]
     fn converter_throughput() {
@@ -1545,8 +1936,11 @@ mod tests {
                 c.convert(&src, &mut out);
             }
             let ms = t.elapsed().as_secs_f64() * 1000.0 / n as f64;
-            println!("{w}x{h} -> {ow}x{oh} NV12: {ms:.2} ms/frame, pipe {:.1} MB/frame (BGRA would be {:.1})",
-                out.len() as f64 / 1e6, (w * h * 4) as f64 / 1e6);
+            println!(
+                "{w}x{h} -> {ow}x{oh} NV12: {ms:.2} ms/frame, pipe {:.1} MB/frame (BGRA would be {:.1})",
+                out.len() as f64 / 1e6,
+                (w * h * 4) as f64 / 1e6
+            );
         }
     }
 
@@ -1615,5 +2009,186 @@ mod tests {
             .collect();
         assert_eq!(got, vec![1.0, -2.5, 3.25]);
         writer.join().unwrap();
+    }
+
+    // ---- shared encoder hub -------------------------------------------------------------
+
+    fn frame(pts: u64, keyframe: bool, tag: u8) -> (EncodedFrame, Arc<[u8]>) {
+        let data: Arc<[u8]> = Arc::from(vec![tag; 8]);
+        let f = EncodedFrame {
+            data: data.clone(),
+            pts,
+            dts: pts as i64,
+            keyframe,
+        };
+        (f, data)
+    }
+
+    /// Collects `want` packets from a hub subscriber, waiting for its delivery thread.
+    fn collect(rx: &Receiver<EncodedFrame>, want: usize) -> Vec<EncodedFrame> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut out = Vec::new();
+        while out.len() < want && Instant::now() < deadline {
+            if let Ok(p) = rx.recv_timeout(Duration::from_millis(20)) {
+                out.push(p);
+            }
+        }
+        out
+    }
+
+    /// Two sinks get byte-identical packets from one publish, and both share the one allocation.
+    #[test]
+    fn hub_delivers_identical_packets_to_every_sink() {
+        let hub = PacketHub::new();
+        let (tx_a, rx_a) = bounded(16);
+        let (tx_b, rx_b) = bounded(16);
+        let _a = hub.subscribe(16, move |p| tx_a.send(p).is_ok());
+        let _b = hub.subscribe(16, move |p| tx_b.send(p).is_ok());
+        let (f, alloc) = frame(0, true, 7);
+        assert!(hub.publish(f));
+        let (f, _) = frame(1, false, 9);
+        assert!(hub.publish(f));
+        let a = collect(&rx_a, 2);
+        let b = collect(&rx_b, 2);
+        assert_eq!(a.len(), 2);
+        assert_eq!(b.len(), 2);
+        for (x, y) in a.iter().zip(&b) {
+            assert_eq!(x.data, y.data);
+            assert_eq!((x.pts, x.dts, x.keyframe), (y.pts, y.dts, y.keyframe));
+        }
+        assert!(Arc::ptr_eq(&a[0].data, &alloc), "one packet, one copy");
+        assert!(Arc::ptr_eq(&a[0].data, &b[0].data));
+    }
+    /// A sink that is already slow (its delivery thread is blocked) never stalls `publish`, and it
+    /// resumes on a keyframe with its own zero PTS while the fast sink sees every packet.
+    #[test]
+    fn hub_slow_sink_does_not_block_and_resumes_at_a_keyframe() {
+        let hub = PacketHub::new();
+        let (release, released) = bounded::<()>(1);
+        let (started, running) = bounded::<()>(1);
+        let (slow_tx, slow_rx) = bounded(16);
+        let mut first = true;
+        let _slow = hub.subscribe(1, move |p| {
+            if first {
+                first = false;
+                let _ = started.send(());
+                let _ = released.recv(); // block this subscriber's delivery thread
+            }
+            slow_tx.send(p).is_ok()
+        });
+        let (fast_tx, fast_rx) = bounded(64);
+        let _fast = hub.subscribe(64, move |p| fast_tx.send(p).is_ok());
+
+        let (f, _) = frame(0, true, 1);
+        assert!(hub.publish(f));
+        running.recv_timeout(Duration::from_secs(1)).unwrap();
+        let started = Instant::now();
+        for pts in 1..40 {
+            let (f, _) = frame(pts, false, 1);
+            assert!(hub.publish(f), "the slow sink must not stall the hub");
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "publish blocked on a stalled subscriber"
+        );
+        assert_eq!(
+            collect(&fast_rx, 40).len(),
+            40,
+            "the fast sink got every packet"
+        );
+        assert!(
+            hub.publish(frame(100, false, 1).0),
+            "drops until a keyframe"
+        );
+        assert!(hub.publish(frame(101, true, 1).0), "a full queue drops it");
+        release.send(()).unwrap();
+        // The slow sink drains what it queued: the join keyframe, then one P-frame.
+        let drained = collect(&slow_rx, 2);
+        assert_eq!(drained.len(), 2);
+        assert_eq!(drained[0].pts, 0);
+        assert_eq!(drained[1].pts, 1);
+        // With room again, the next keyframe resumes it at its own zero.
+        assert!(hub.publish(frame(200, true, 1).0));
+        let resumed = collect(&slow_rx, 1);
+        assert_eq!(resumed.len(), 1);
+        assert!(resumed[0].keyframe);
+        assert_eq!(resumed[0].pts, 0, "a resumed sink starts at its own zero");
+        assert!(hub.publish(frame(201, false, 1).0));
+        let next = collect(&slow_rx, 1);
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].pts, 1);
+    }
+
+    /// A sink that reports failure is removed; the other keeps running. The hub reports "empty"
+    /// only after the last one leaves, which is what stops the encoder.
+    #[test]
+    fn hub_sink_failure_leaves_the_other_running() {
+        let hub = PacketHub::new();
+        let (keep_tx, keep_rx) = bounded(16);
+        let keep = hub.subscribe(16, move |p| keep_tx.send(p).is_ok());
+        let fails = hub.subscribe(16, |_| false);
+        assert!(hub.publish(frame(0, true, 1).0));
+        // Give the failing delivery thread a moment to observe the packet and exit.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while hub.subscriber_count() != 1 {
+            assert!(Instant::now() < deadline, "failed sink was not removed");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            hub.publish(frame(1, false, 2).0),
+            "the survivor keeps going"
+        );
+        assert_eq!(collect(&keep_rx, 2).len(), 2);
+        drop(fails);
+        drop(keep);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while hub.has_live_subscribers() {
+            assert!(
+                Instant::now() < deadline,
+                "lease did not detach the last sink"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !hub.publish(frame(2, false, 3).0),
+            "no sink -> stop encoder"
+        );
+    }
+
+    /// A subscriber that joins mid-stream waits for a keyframe and then starts at PTS 0, while the
+    /// streams already attached keep their timestamps untouched.
+    #[test]
+    fn hub_late_sink_starts_on_a_keyframe_at_zero() {
+        let hub = PacketHub::new();
+        let (first_tx, first_rx) = bounded(64);
+        let _first = hub.subscribe(64, move |p| first_tx.send(p).is_ok());
+        for pts in 0..10 {
+            assert!(hub.publish(frame(pts, pts == 0, 1).0));
+        }
+        let (late_tx, late_rx) = bounded(64);
+        let _late = hub.subscribe(64, move |p| late_tx.send(p).is_ok());
+        for pts in 10..20 {
+            assert!(hub.publish(frame(pts, false, 2).0));
+        }
+        assert_eq!(
+            std::iter::from_fn(|| late_rx.try_recv().ok()).count(),
+            0,
+            "no join mid-GOP"
+        );
+        assert!(hub.publish(frame(20, true, 3).0));
+        for pts in 21..23 {
+            assert!(hub.publish(frame(pts, false, 3).0));
+        }
+        let late = collect(&late_rx, 3);
+        assert_eq!(late[0].pts, 0);
+        assert!(late[0].keyframe);
+        assert_eq!(late[1].pts, 1);
+        let first = collect(&first_rx, 23);
+        assert_eq!(first[0].pts, 0);
+        assert_eq!(
+            first.last().unwrap().pts,
+            22,
+            "the first sink is not rebased"
+        );
     }
 }

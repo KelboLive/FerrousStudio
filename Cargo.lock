@@ -1758,7 +1758,7 @@ checksum = "b97b65636e5b9ef369943878ac74335ba1c55c1cb6adbf1e2c293c624248d693"
 
 [[package]]
 name = "ferrous"
-version = "1.1.2"
+version = "1.1.4"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -1798,7 +1798,7 @@ dependencies = [
 
 [[package]]
 name = "ferrous-audio"
-version = "1.1.2"
+version = "1.1.4"
 dependencies = [
  "anyhow",
  "cpal",
@@ -1814,7 +1814,7 @@ dependencies = [
 
 [[package]]
 name = "ferrous-bench"
-version = "1.1.2"
+version = "1.1.4"
 dependencies = [
  "anyhow",
  "ferrous-core",
@@ -1827,7 +1827,7 @@ dependencies = [
 
 [[package]]
 name = "ferrous-capture"
-version = "1.1.2"
+version = "1.1.4"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -1851,7 +1851,7 @@ dependencies = [
 
 [[package]]
 name = "ferrous-core"
-version = "1.1.2"
+version = "1.1.4"
 dependencies = [
  "anyhow",
  "dirs",
@@ -1863,7 +1863,7 @@ dependencies = [
 
 [[package]]
 name = "ferrous-encode"
-version = "1.1.2"
+version = "1.1.4"
 dependencies = [
  "anyhow",
  "ferrous-core",
@@ -1872,7 +1872,7 @@ dependencies = [
 
 [[package]]
 name = "ferrous-engine"
-version = "1.1.2"
+version = "1.1.4"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -1895,7 +1895,7 @@ dependencies = [
 
 [[package]]
 name = "ferrous-example-plugin"
-version = "1.1.2"
+version = "1.1.4"
 dependencies = [
  "ferrous-plugin-api",
  "serde_json",
@@ -1903,7 +1903,7 @@ dependencies = [
 
 [[package]]
 name = "ferrous-link"
-version = "1.1.2"
+version = "1.1.4"
 dependencies = [
  "anyhow",
  "chacha20poly1305",
@@ -1927,11 +1927,12 @@ dependencies = [
  "socket2",
  "turbojpeg",
  "windows",
+ "zune-jpeg",
 ]
 
 [[package]]
 name = "ferrous-matte"
-version = "1.1.2"
+version = "1.1.4"
 dependencies = [
  "anyhow",
  "image",
@@ -1952,7 +1953,7 @@ dependencies = [
 
 [[package]]
 name = "ferrous-obs"
-version = "1.1.2"
+version = "1.1.4"
 dependencies = [
  "anyhow",
  "ferrous-core",
@@ -1964,7 +1965,7 @@ dependencies = [
 
 [[package]]
 name = "ferrous-obs-host"
-version = "1.1.2"
+version = "1.1.4"
 dependencies = [
  "anyhow",
  "ferrous-obs",
@@ -1974,7 +1975,7 @@ dependencies = [
 
 [[package]]
 name = "ferrous-output"
-version = "1.1.2"
+version = "1.1.4"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1989,11 +1990,11 @@ dependencies = [
 
 [[package]]
 name = "ferrous-plugin-api"
-version = "1.1.2"
+version = "1.1.4"
 
 [[package]]
 name = "ferrous-plugins"
-version = "1.1.2"
+version = "1.1.4"
 dependencies = [
  "anyhow",
  "ferrous-core",
@@ -2005,7 +2006,7 @@ dependencies = [
 
 [[package]]
 name = "ferrous-remote"
-version = "1.1.2"
+version = "1.1.4"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -2020,13 +2021,14 @@ dependencies = [
 
 [[package]]
 name = "ferrous-render"
-version = "1.1.2"
+version = "1.1.4"
 dependencies = [
  "anyhow",
  "bytemuck",
  "ferrous-core",
  "ferrous-matte",
  "ferrous-nvenc",
+ "ferrous-output",
  "ferrous-plugins",
  "image",
  "log",
@@ -2039,7 +2041,7 @@ dependencies = [
 
 [[package]]
 name = "ferrous-sysmon"
-version = "1.1.2"
+version = "1.1.4"
 dependencies = [
  "libloading 0.9.1",
  "log",
@@ -2050,7 +2052,7 @@ dependencies = [
 
 [[package]]
 name = "ferrous-tiktok"
-version = "1.1.2"
+version = "1.1.4"
 dependencies = [
  "base64 0.23.1",
  "egui",
@@ -2074,7 +2076,7 @@ dependencies = [
 
 [[package]]
 name = "ferrous-vcam"
-version = "1.1.2"
+version = "1.1.4"
 dependencies = [
  "anyhow",
  "memmap2",
@@ -2083,7 +2085,7 @@ dependencies = [
 
 [[package]]
 name = "ferrous-vcam-source"
-version = "1.1.2"
+version = "1.1.4"
 dependencies = [
  "ferrous-vcam",
  "windows",
@@ -2092,7 +2094,7 @@ dependencies = [
 
 [[package]]
 name = "ferrous-vst3"
-version = "1.1.2"
+version = "1.1.4"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -6286,7 +6288,7 @@ dependencies = [
 
 [[package]]
 name = "vst3-test-gain"
-version = "1.1.2"
+version = "1.1.4"
 dependencies = [
  "vst3",
 ]

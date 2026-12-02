@@ -1637,3 +1637,61 @@ Tag v1.1.1 was cut on main merge e78f6b1. Run 46591398285 passed checks, all 339
 
 The first main run after the merge had two recording tests time out while the tag build was running concurrently; the tag run of the same tree passed them. The main test job was re-run on an idle runner.
 
+
+## 1.1.2 released (2026-12-01)
+
+Tag v1.1.2 on main merge e040e05 (PR #8). The release run passed the checks, 443 tests, the
+installer/portable build and published the release in 13m51s; both assets match SHA256SUMS and the
+installer attestation verifies. 1.1.2 was the latency/robustness release: VST3 lock/editor fixes,
+audio drift and bounded queues, Link audio sync/keepalive/encoder lifecycle, vertical NV12, preview
+gating, non-draining auxiliary composition, output live queues and replay deadline, UI work
+off-thread, the child-process job object, bounded frame pools and the NVENC repeat/B-frame fix.
+Measured: empty scene ~1% 3D and 197 MB VRAM, display capture ~13% at 30 fps and ~21% at 60 fps
+(397 MB). The winget 1.1.2 manifests are prepared and await #492917.
+
+
+## 1.1.4 performance pass (2026-12-01)
+
+Branch `perf/gpu-budget`, the performance/resource patch after 1.1.2. It changes what the renderer
+reads back and what encoders and sources consume, not the frame model, settings schema or Link
+protocol. Measured on the RTX 4070 Ti SUPER / Windows 11 / D3D12 development machine in `--release`.
+The harness reports are in `docs/OBS-WINS.md`, `docs/GPU-CONTROL-PLAN.md` and `docs/STREAM-PATH.md`;
+per-stage costs and the source/GPU audit are in `docs/GPU-COST-AUDIT.md` and
+`docs/SOURCE-GPU-COST.md`.
+
+Headline measured wins:
+
+- **Preview** defaults to the window device when it shares the compositor's D3D12 device, with
+  automatic fallback; about 0.30 ms per preview frame of read-back and re-upload is removed.
+- **Auxiliary previews** compose at their target size and publish one preview late: projector
+  2.345 -> 0.551 ms (4.26x, bit-identical, max delta 0), multiview 0.305 ms.
+- **Scaled NV12** on the GPU: 1440p -> 1080p 4.278 -> 0.730 ms (5.86x), 1440p -> 720p
+  4.334 -> 0.555 ms (7.80x); end to end a 1440p -> 1080p recording is 4.975 -> 0.574 ms CPU
+  (8.67x) with 14.7 -> 3.1 MB read back and 0 BGRA read-backs. Multi-geometry pooling is
+  13.259 -> 2.430 ms (5.46x) in the harness; the adaptive two-plane path saves 11/22 MB and never
+  regresses by more than 0.02 ms.
+- **Software encoders** read NV12: 54.80 dB / 0.9999 SSIM / max 1 LSB, decoded CQP-23
+  byte-identical to the old I420 pipe. The CPU converter itself is -27% at 1440p -> 1080p.
+- **Link** JPEG is sent at the receiver's geometry (47.03 dB against the canvas JPEG downscaled);
+  the TS scan/framing is 0.010 -> 0.0035 ms per 1440p60 frame and the in-place mux
+  0.0057 -> 0.0035 ms, both byte-identical.
+- **Browser** auto-sizing cuts decode from 7.4 / 29.1 ms to 3.3 ms for a 1600x900 / 4K page shown at
+  640x360 (51.63 dB / 0.99989), and PNG decode is 7.91 -> 2.59 ms, pixel-identical.
+- **Media/camera** shared textures keep hardware-decoded NV12 on the GPU: 0.73 -> 0.055 ms at 1080p,
+  1.77 -> 0.064 at 1440p, 3.72 -> 0.113 at 4K, 0 LSB.
+- **Encoders** reconfigure in place for a single output in 1.95 ms (3.85 ms with look-ahead and
+  2 B-frames) instead of 37-54 ms, while shared-hub plans still restart; 4 slots cut stall repeats
+  28 -> 23; P6/P7 full-res multipass now encodes at 264.9 fps
+  (1080p) / 143 fps (1440p); exact-config consumers share a hub (3 consumers -> 2 hubs).
+- **Low GPU mode** adds Off/Balanced/Low/Quality preview caps and adaptive steps without touching
+  output recipes.
+- **Quality**: the projector preview is bit-identical, identity filters and offscreen culling leave
+  the visible picture unchanged, the Lanczos change is hash-identical, the CPU converter and Link
+  TS paths are byte-identical, browser PNG output is pixel-identical, and scaled NV12 is
+  54.8 dB / 0.9999 SSIM / max 1 LSB. No quality regression is claimed outside those gates.
+- **Tests**: the full suite reports 565 passed and 60 skipped; format, clippy and rustdoc are clean.
+
+Still open, and not claimed as verified here: 4K and AMD/Intel Links, GoXLR and TikTok hardware,
+VST3 editors, a real camera, long 4K/HDR runs, the virtual camera's GPU NV12 path, texture-first
+stage 1, GPU transitions and nested scenes as textures.
+

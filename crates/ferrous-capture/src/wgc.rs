@@ -18,9 +18,105 @@ use windows_capture::window::Window;
 
 use crate::gpu_ring::Ring;
 use crate::{MonitorInfo, Source, WindowInfo};
-use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// The two adapters involved in GPU-resident capture. Read-only: logged on capture start and
+/// available to the diagnostics report once `ferrous-capture` re-exports it (this module is
+/// private today).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CaptureAdapterInfo {
+    /// The adapter WGC's D3D11 device (and so its frames) runs on.
+    pub capture_luid: Option<i64>,
+    /// The renderer's adapter, when the app supplies it via
+    /// [`set_compositor_adapter_luid`].
+    pub compositor_luid: Option<i64>,
+}
+
+impl CaptureAdapterInfo {
+    /// `Some(true)` when both LUIDs are known and differ: a shared texture from the capture
+    /// adapter cannot be opened on the compositor's, so that source falls back to CPU frames.
+    /// `None` while either LUID is unknown.
+    pub fn cross_adapter(self) -> Option<bool> {
+        Some(self.capture_luid? != self.compositor_luid?)
+    }
+}
+
+static CAPTURE_ADAPTER: Mutex<CaptureAdapterInfo> = Mutex::new(CaptureAdapterInfo {
+    capture_luid: None,
+    compositor_luid: None,
+});
+
+/// Supplies the compositor's adapter LUID so a capture on a different GPU can say why its shared
+/// frames will be refused instead of just falling back. (The app has no route to this module yet;
+/// see the note on [`capture_adapter_info`].)
+#[allow(dead_code)] // no caller until `ferrous-capture` re-exports this module
+pub fn set_compositor_adapter_luid(luid: Option<i64>) {
+    let mut info = CAPTURE_ADAPTER.lock();
+    if info.compositor_luid == luid {
+        return;
+    }
+    info.compositor_luid = luid;
+    report_adapters(&info);
+}
+
+/// The LUIDs known to GPU capture, for the diagnostics report.
+#[allow(dead_code)] // no caller until `ferrous-capture` re-exports this module
+pub fn capture_adapter_info() -> CaptureAdapterInfo {
+    *CAPTURE_ADAPTER.lock()
+}
+
+/// Notes the adapter a source's frames come from, logging once per distinct LUID and saying
+/// whether it matches the compositor's. Never changes whether GPU capture is used.
+fn observe_capture_adapter(luid: i64) {
+    let mut info = CAPTURE_ADAPTER.lock();
+    if info.capture_luid == Some(luid) {
+        return;
+    }
+    info.capture_luid = Some(luid);
+    report_adapters(&info);
+}
+
+fn report_adapters(info: &CaptureAdapterInfo) {
+    let Some(capture) = info.capture_luid else {
+        return;
+    };
+    match info.cross_adapter() {
+        Some(true) => log::warn!(
+            "GPU capture: capture adapter LUID {capture:#x} is not the compositor's {:#x}; shared \
+             textures cannot cross adapters, so this source's GPU frames will be refused and it \
+             will use CPU frames",
+            info.compositor_luid.unwrap_or(0)
+        ),
+        Some(false) => {
+            log::info!("GPU capture: capture and compositor share adapter LUID {capture:#x}")
+        }
+        None => log::info!(
+            "GPU capture: capture adapter LUID {capture:#x} (compositor adapter not supplied)"
+        ),
+    }
+}
+
+/// Packs a LUID the way the renderer and shared frames do: high part in the top 32 bits.
+fn luid_value(luid: windows::Win32::Foundation::LUID) -> i64 {
+    (i64::from(luid.HighPart) << 32) | i64::from(luid.LowPart)
+}
+
+/// The adapter a capture D3D11 device runs on; `None` if DXGI will not say.
+fn adapter_luid(device: &ID3D11Device) -> Option<i64> {
+    use windows::core::Interface as _;
+    use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+    let dxgi: IDXGIDevice = device.cast().ok()?;
+    // SAFETY: plain COM calls on live objects.
+    unsafe {
+        dxgi.GetAdapter()
+            .ok()?
+            .GetDesc()
+            .ok()
+            .map(|desc| luid_value(desc.AdapterLuid))
+    }
+}
 
 /// The name of the program that owns a window, e.g. `cod.exe`. `Window::process_name` asks Windows for
 /// rights that anti-cheat protected and elevated games refuse, so those games never showed up; the
@@ -140,6 +236,13 @@ impl Handler {
         tex: Option<&ID3D11Texture2D>,
     ) -> Result<(), BoxError> {
         let size = (frame.width(), frame.height());
+        // Read-only: say which GPU the capture is on (and whether that is the compositor's) once
+        // per source, so a cross-adapter fallback is not silent.
+        if self.ring.is_none() {
+            if let Some(luid) = adapter_luid(frame.device()) {
+                observe_capture_adapter(luid);
+            }
+        }
         if self.ring.as_ref().is_none_or(|r| r.size() != size) {
             if self.ring.is_some() {
                 let now = std::time::Instant::now();
@@ -1018,5 +1121,30 @@ mod tests {
         assert_eq!(search_interval(true), SEARCH_IN_FRONT);
         assert!(search_interval(true) >= std::time::Duration::from_secs(5));
         assert!(search_interval(false) < search_interval(true));
+    }
+
+    #[test]
+    fn cross_adapter_needs_both_luids() {
+        let capture_only = CaptureAdapterInfo {
+            capture_luid: Some(0x10),
+            compositor_luid: None,
+        };
+        assert_eq!(capture_only.cross_adapter(), None);
+        assert_eq!(
+            CaptureAdapterInfo {
+                capture_luid: Some(0x10),
+                compositor_luid: Some(0x10),
+            }
+            .cross_adapter(),
+            Some(false)
+        );
+        assert_eq!(
+            CaptureAdapterInfo {
+                capture_luid: Some(0x10),
+                compositor_luid: Some(0x20),
+            }
+            .cross_adapter(),
+            Some(true)
+        );
     }
 }

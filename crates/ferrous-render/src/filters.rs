@@ -342,6 +342,51 @@ impl PartialEq for GpuFilter {
 }
 
 impl GpuFilter {
+    /// Whether this step provably cannot change a single pixel, so the compositor can drop its GPU
+    /// pass (and sample the previous step's texture directly instead).
+    ///
+    /// The comparisons are exact. The engine writes the neutral values literally (see
+    /// `VideoFilter::defaults` in `ferrous-core`), and at exactly these values each shader in
+    /// `gpufx.rs` reduces to a copy. A value merely *close* to neutral
+    /// still runs: the filters deliberately treat those as real (e.g. hue dead-zone), and rounding
+    /// through an 8-bit target is not the same as sampling the source, so skipping them would
+    /// change the picture.
+    ///
+    /// `gamma`, `contrast` and `saturation` are deltas here (OBS's neutral 1.0 / gain 1.0 is `0.0`
+    /// in [`ferrous_core::filters::VideoFilter`]), so `0.0` is the neutral value for each.
+    pub fn is_identity(&self) -> bool {
+        match self {
+            // Similarity 0 / smoothness 0 / spill 0 still keys on the exact key colour and pulls
+            // colours towards grey: the shader is not a copy (see `chroma_key`).
+            GpuFilter::ChromaKey { .. } => false,
+            GpuFilter::ColorCorrection {
+                gamma,
+                contrast,
+                brightness,
+                saturation,
+                hue_shift,
+                opacity,
+            } => {
+                *gamma == 0.0
+                    && *contrast == 0.0
+                    && *brightness == 0.0
+                    && *saturation == 0.0
+                    && *hue_shift == 0.0
+                    && *opacity == 1.0
+            }
+            // A sub-pixel scroll still samples the same texel for most pixels, and the wrap maths
+            // rounds, so only exactly stationary is a copy. A whole-frame offset would also be one,
+            // but that needs the layer size, which this filter does not carry.
+            GpuFilter::Scroll { dx, dy } => *dx == 0.0 && *dy == 0.0,
+            // `apply_lut`/the shader clamp the amount, so anything at or below zero is a copy;
+            // amount 0.0 is what the UI produces when the LUT is dialled out.
+            GpuFilter::Lut { amount, .. } => amount.clamp(0.0, 1.0) == 0.0,
+            // The mask multiplies alpha through a threshold curve: never a copy, whatever the
+            // settings (a mask of all 1.0 is not something this type can prove).
+            GpuFilter::Matte { .. } => false,
+        }
+    }
+
     /// The CPU version of this step (used when there is no GPU compositor).
     pub fn apply_cpu(&self, frame: &VideoFrame) -> VideoFrame {
         match self {
@@ -712,6 +757,107 @@ mod tests {
         let grey = color_correction(&f, 0.0, 0.0, 0.0, -1.0, 0.0, 1.0);
         let p = px(&grey, 0);
         assert!(p[0] == p[1] && p[1] == p[2], "{p:?}");
+    }
+
+    fn cc(v: [f32; 6]) -> GpuFilter {
+        GpuFilter::ColorCorrection {
+            gamma: v[0],
+            contrast: v[1],
+            brightness: v[2],
+            saturation: v[3],
+            hue_shift: v[4],
+            opacity: v[5],
+        }
+    }
+
+    fn identity_lut() -> std::sync::Arc<Lut3d> {
+        let mut text = String::from("LUT_3D_SIZE 2\n");
+        for b in 0..2 {
+            for g in 0..2 {
+                for r in 0..2 {
+                    text.push_str(&format!("{r} {g} {b}\n"));
+                }
+            }
+        }
+        std::sync::Arc::new(Lut3d::parse(&text).unwrap())
+    }
+
+    /// The exact neutral values are identity; the smallest real setting is not.
+    #[test]
+    fn identity_truth_table() {
+        // Colour correction: gamma/contrast/saturation are deltas, so 0.0 is neutral.
+        let neutral = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+        assert!(cc(neutral).is_identity());
+        let near: [(&str, [f32; 6]); 6] = [
+            ("gamma", [1e-6, 0.0, 0.0, 0.0, 0.0, 1.0]),
+            ("contrast", [0.0, 1e-6, 0.0, 0.0, 0.0, 1.0]),
+            ("brightness", [0.0, 0.0, -1e-6, 0.0, 0.0, 1.0]),
+            ("saturation", [0.0, 0.0, 0.0, 1e-6, 0.0, 1.0]),
+            ("hue_shift", [0.0, 0.0, 0.0, 0.0, 0.01, 1.0]),
+            ("opacity", [0.0, 0.0, 0.0, 0.0, 0.0, 0.999]),
+        ];
+        for (name, v) in near {
+            assert!(
+                !cc(v).is_identity(),
+                "{name} close to neutral counted as identity"
+            );
+        }
+
+        // Scroll: only exactly stationary.
+        assert!(GpuFilter::Scroll { dx: 0.0, dy: 0.0 }.is_identity());
+        assert!(GpuFilter::Scroll { dx: -0.0, dy: 0.0 }.is_identity());
+        assert!(!GpuFilter::Scroll { dx: 1e-6, dy: 0.0 }.is_identity());
+        assert!(!GpuFilter::Scroll { dx: 0.0, dy: 0.001 }.is_identity());
+        // A whole-frame scroll is a copy too, but proving it needs the layer size, which the filter
+        // does not carry: it stays a pass.
+        assert!(!GpuFilter::Scroll {
+            dx: 3840.0,
+            dy: 0.0
+        }
+        .is_identity());
+
+        // LUT: zero (or less, which clamps to zero) contributes nothing; any real amount does.
+        let lut = || GpuFilter::Lut {
+            lut: identity_lut(),
+            amount: 0.0,
+        };
+        assert!(lut().is_identity());
+        assert!(GpuFilter::Lut {
+            lut: identity_lut(),
+            amount: -0.5
+        }
+        .is_identity());
+        for amount in [1e-6, 0.001, 1.0] {
+            assert!(
+                !GpuFilter::Lut {
+                    lut: identity_lut(),
+                    amount
+                }
+                .is_identity(),
+                "LUT amount {amount} counted as identity"
+            );
+        }
+
+        // Chroma key at all-zero settings still keys the exact colour and spills towards grey.
+        assert!(!GpuFilter::ChromaKey {
+            key_rgb: [0, 255, 0],
+            similarity: 0,
+            smoothness: 0,
+            spill: 0,
+        }
+        .is_identity());
+
+        // A mask always multiplies alpha through the threshold curve.
+        let mask = std::sync::Arc::new(crate::matte::Mask {
+            cells: vec![1.0; ferrous_matte::SIZE * ferrous_matte::SIZE],
+            version: 1,
+        });
+        assert!(!GpuFilter::Matte {
+            mask,
+            threshold: 0.0,
+            softness: 0.01,
+        }
+        .is_identity());
     }
 
     #[test]

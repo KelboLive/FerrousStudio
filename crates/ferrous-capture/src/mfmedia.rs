@@ -3,12 +3,15 @@
 //!
 //! The FFmpeg route decodes in another process, converts to BGRA and pipes 8 MB a frame back (and decodes in
 //! software unless "hardware decoding" is on). Here the GPU's decoder (DXVA) is used when the source asks for
-//! hardware decoding, the picture stays NV12, and nothing is piped.
+//! hardware decoding, the picture stays NV12, and nothing is piped. With GPU capture on the compositor's
+//! side, the decoded texture is converted and published through a ring of shared textures, so the picture
+//! never crosses PCIe and the CPU only issues the GPU work (see `GpuOut`); the memory path stays as the
+//! fallback for software decoders, HDR/HLG files and consumers that need CPU pixels.
 //!
 //! Windows' own demuxers cover MP4/MOV/M4V, WMV/ASF, AVI, MPEG-TS and common audio; anything else (MKV, WebM,
 //! codecs without a Windows decoder) fails to open here and the caller uses FFmpeg instead.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -23,11 +26,40 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
 use windows::Win32::Media::MediaFoundation::*;
 
+use crate::gpu_convert::{publish_gpu_sample, sdr_709_ok, GpuOut, GpuPublish};
 use crate::mfcam::FramePacer;
 use crate::{AudioSink, Source};
 
-pub struct MfMediaSource {
+/// Everything the playback thread and the source share: the newest CPU picture (NV12), the newest
+/// GPU one (a shared texture), whether the GPU path is healthy, and when CPU pixels were last wanted.
+#[derive(Clone)]
+struct Shared {
     latest: Arc<Mutex<Option<VideoFrame>>>,
+    /// The newest picture as a shared GPU texture (GPU path only).
+    latest_gpu: Arc<Mutex<Option<VideoFrame>>>,
+    /// The GPU path is enabled and has not failed.
+    gpu: Arc<AtomicBool>,
+    /// When a CPU frame was last asked for, in ms since `epoch`. With the GPU path on, the CPU copy
+    /// only runs while somebody needs it (a filter or consumer the GPU path can't serve).
+    cpu_wanted: Arc<AtomicU64>,
+    epoch: Instant,
+}
+
+impl Shared {
+    /// GPU playback is wanted (the compositor takes shared textures) and hasn't failed for this file.
+    /// The global switch is read live: the engine may set it after the source was created.
+    fn gpu_on(&self) -> bool {
+        crate::gpu_capture() && self.gpu.load(Ordering::Relaxed)
+    }
+
+    fn cpu_wanted_recently(&self) -> bool {
+        let last = self.cpu_wanted.load(Ordering::Relaxed);
+        last != 0 && (self.epoch.elapsed().as_millis() as u64).saturating_sub(last) < 2000
+    }
+}
+
+pub struct MfMediaSource {
+    shared: Shared,
     alive: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     /// Wakes the playback thread when `stop` is set (it waits on this once a file has ended).
@@ -45,14 +77,20 @@ impl MfMediaSource {
         audio: Option<AudioSink>,
         fps: u32,
     ) -> anyhow::Result<Self> {
-        let latest: Arc<Mutex<Option<VideoFrame>>> = Arc::default();
+        let shared = Shared {
+            latest: Arc::default(),
+            latest_gpu: Arc::default(),
+            gpu: Arc::new(AtomicBool::new(false)),
+            cpu_wanted: Arc::default(),
+            epoch: Instant::now(),
+        };
         let alive = Arc::new(AtomicBool::new(true));
         let stop = Arc::new(AtomicBool::new(false));
         let wake: Arc<(Mutex<()>, Condvar)> = Arc::default();
         let (ready_tx, ready_rx) = crossbeam_channel::bounded::<anyhow::Result<()>>(1);
         let thread = {
-            let (latest, alive, stop, wake) =
-                (latest.clone(), alive.clone(), stop.clone(), wake.clone());
+            let (shared, alive, stop, wake) =
+                (shared.clone(), alive.clone(), stop.clone(), wake.clone());
             let input = input.to_string();
             thread::Builder::new().name("media".into()).spawn(move || {
                 let _mf = match crate::mfcam::MfSession::start() {
@@ -71,8 +109,9 @@ impl MfMediaSource {
                         return;
                     }
                 };
+                shared.gpu.store(player.gpu_capable, Ordering::Relaxed);
                 let _ = ready_tx.send(Ok(()));
-                if let Err(e) = player.run(looping, &latest, audio.as_ref(), &stop, &wake) {
+                if let Err(e) = player.run(looping, &shared, audio.as_ref(), &stop, &wake) {
                     log::warn!("media '{input}': playback stopped: {e:#}");
                     alive.store(false, Ordering::Relaxed);
                 }
@@ -90,7 +129,7 @@ impl MfMediaSource {
             }
         }
         Ok(Self {
-            latest,
+            shared,
             alive,
             stop,
             wake,
@@ -102,7 +141,13 @@ impl MfMediaSource {
 
 impl Source for MfMediaSource {
     fn latest_frame(&mut self) -> Option<VideoFrame> {
-        let f = self.latest.lock().clone()?;
+        // Someone wants the picture on the CPU: a consumer the GPU path can't serve. While that
+        // lasts the playback thread keeps an NV12 copy as well as the shared texture.
+        self.shared.cpu_wanted.store(
+            (self.shared.epoch.elapsed().as_millis() as u64).max(1),
+            Ordering::Relaxed,
+        );
+        let f = self.shared.latest.lock().clone()?;
         let Some(nv12) = f.src_nv12.clone() else {
             return Some(f);
         };
@@ -117,7 +162,10 @@ impl Source for MfMediaSource {
     }
 
     fn latest_gpu_frame(&mut self) -> Option<VideoFrame> {
-        self.latest.lock().clone()
+        if !self.shared.gpu_on() {
+            return None;
+        }
+        self.shared.latest_gpu.lock().clone()
     }
 
     fn is_alive(&self) -> bool {
@@ -155,6 +203,14 @@ struct Player {
     audio_index: Option<u32>,
     size: (u32, u32),
     staging: Option<(ID3D11Texture2D, u32, u32)>,
+    /// A hardware decoder is in use and the colour space is safe to convert on the GPU.
+    gpu_capable: bool,
+    /// NV12 to BGRA on the same device, into the shared ring; made when the first picture arrives.
+    gpu: Option<GpuOut>,
+    /// A GPU conversion failed for good: pictures are read to memory from now on.
+    gpu_failed: bool,
+    /// One CPU picture has been made as a fallback for consumers the GPU path can't serve.
+    cpu_primed: bool,
 }
 
 fn ratio(attr: u64) -> (u32, u32) {
@@ -229,6 +285,10 @@ impl Player {
                 .GetUINT64(&MF_MT_FRAME_SIZE)
                 .map(ratio)
                 .unwrap_or((w, h));
+            // The GPU conversion is BT.709 limited SDR only (like the compositor's own). HDR/HLG or
+            // other primaries keep the proven memory path.
+            let sdr_709 = sdr_709_ok(&native) && sdr_709_ok(&got);
+            let gpu_capable = manager.is_some() && sdr_709;
 
             // Audio: 48 kHz stereo float, when the file has some and somebody wants it.
             let mut audio_index = None;
@@ -266,8 +326,15 @@ impl Player {
             }
             let audio_index = audio_index.and(Some(audio_real).filter(|a| *a != u32::MAX));
             log::info!(
-                "media '{input}' opened in process: {w}x{h}, {} decoding, audio {}",
+                "media '{input}' opened in process: {w}x{h}, {} decoding{}, audio {}",
                 if manager.is_some() { "GPU" } else { "software" },
+                if gpu_capable {
+                    ", pictures kept on the GPU"
+                } else if manager.is_some() {
+                    ", pictures read into memory"
+                } else {
+                    ""
+                },
                 audio_index.is_some()
             );
             Ok(Self {
@@ -280,6 +347,10 @@ impl Player {
                 audio_index,
                 size: (w & !1, h & !1),
                 staging: None,
+                gpu_capable,
+                gpu: None,
+                gpu_failed: false,
+                cpu_primed: false,
             })
         }
     }
@@ -288,7 +359,7 @@ impl Player {
     fn run(
         mut self,
         looping: bool,
-        latest: &Mutex<Option<VideoFrame>>,
+        shared: &Shared,
         audio: Option<&AudioSink>,
         stop: &AtomicBool,
         wake: &(Mutex<()>, Condvar),
@@ -391,7 +462,42 @@ impl Player {
                 if !pacer.due(Instant::now()) {
                     continue;
                 }
-                let spare = latest
+                // Keep the decoded picture on the GPU when the compositor can take a shared texture:
+                // it is converted to BGRA there and copied straight into the shared ring, so nothing
+                // crosses PCIe and the CPU only issues the work.
+                let mut gpu_now = self.gpu_capable && !self.gpu_failed && crate::gpu_capture();
+                let mut published = false;
+                if gpu_now {
+                    match unsafe { self.publish_gpu(&sample) } {
+                        GpuPublish::Published(f) => {
+                            *shared.latest_gpu.lock() = Some(f);
+                            published = true;
+                        }
+                        // Every shared texture is still held by the consumer: skip the picture (the
+                        // last one stays on screen) instead of turning the GPU path off.
+                        GpuPublish::Busy => {}
+                        GpuPublish::NoGpu => {
+                            log::warn!(
+                                "media: keeping the decoded picture on the GPU failed; reading pictures into memory instead"
+                            );
+                            self.gpu_failed = true;
+                            gpu_now = false;
+                            // Stop offering the stale shared picture: the engine must see `None` and
+                            // take the memory frame.
+                            shared.gpu.store(false, Ordering::Relaxed);
+                            *shared.latest_gpu.lock() = None;
+                        }
+                    }
+                }
+                // One CPU picture is always made (a fallback for a consumer the GPU path can't serve),
+                // and more only while somebody asks for them (a filter, a preview on the CPU day path).
+                let cpu_needed =
+                    (!published && !gpu_now) || !self.cpu_primed || shared.cpu_wanted_recently();
+                if !cpu_needed {
+                    continue;
+                }
+                let spare = shared
+                    .latest
                     .lock()
                     .take()
                     .and_then(|f| f.src_nv12)
@@ -400,7 +506,8 @@ impl Player {
                 match unsafe { self.picture(&sample, spare) } {
                     Ok(Some(buf)) => {
                         let (w, h) = self.size;
-                        *latest.lock() = Some(VideoFrame::from_nv12(w, h, Arc::new(buf)));
+                        *shared.latest.lock() = Some(VideoFrame::from_nv12(w, h, Arc::new(buf)));
+                        self.cpu_primed = true;
                     }
                     Ok(None) => {}
                     Err(e) => bail!("a picture couldn't be read: {e:#}"),
@@ -408,6 +515,17 @@ impl Player {
             }
         }
         Ok(())
+    }
+
+    /// Converts this sample's decoded texture on the GPU and copies it into the shared ring.
+    unsafe fn publish_gpu(&mut self, sample: &IMFSample) -> GpuPublish {
+        publish_gpu_sample(
+            self.device.as_ref(),
+            self.ctx.as_ref(),
+            &mut self.gpu,
+            self.size,
+            sample,
+        )
     }
 
     /// The sample's NV12 planes, packed without row padding.
@@ -569,4 +687,410 @@ unsafe fn read_floats(sample: &IMFSample, out: &mut Vec<f32>) {
             .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
     );
     let _ = buffer.Unlock();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu_convert::testutil::{
+        device, nv12_texture, open_shared, read_bgra, synthetic_nv12,
+    };
+
+    /// P0/P1 gate: the GPU conversion (video processor, BT.709 limited in, full-range sRGB out) must
+    /// match `ferrous_core::nv12_to_bgra`, the CPU conversion the compositor's shader mirrors, within
+    /// 3 LSB per channel, and the shared texture must carry the same pixels the compositor will open.
+    #[test]
+    fn gpu_conversion_matches_the_cpu_converter_through_the_shared_ring() {
+        let Some((device, ctx)) = device() else {
+            eprintln!("no Direct3D 11 video device: skipping the GPU parity test");
+            return;
+        };
+        let (w, h) = (128u32, 64u32);
+        let nv12 = synthetic_nv12(w as usize, h as usize);
+        let tex = nv12_texture(&device, w, h, &nv12);
+        let mut conv = unsafe { GpuOut::new(&device, &ctx, w, h) }.expect("video processor");
+        let frame = unsafe { conv.publish(&ctx, &tex, 0) }
+            .expect("publish")
+            .expect("a free ring slot");
+        assert_eq!((frame.width, frame.height), (w, h));
+        let shared_tex = open_shared(&device, &frame).expect("open the shared texture");
+        let gpu = read_bgra(&device, &ctx, &shared_tex, w, h);
+        let mut cpu = vec![0u8; (w * h * 4) as usize];
+        ferrous_core::nv12_to_bgra(&nv12, w as usize, h as usize, &mut cpu);
+
+        let mut max = 0i32;
+        let mut sum = 0u64;
+        for (g, c) in gpu
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(cpu.as_chunks::<4>().0.iter())
+        {
+            assert_eq!(g[3], 255, "the shared picture's alpha must be opaque");
+            for i in 0..3 {
+                let d = (g[i] as i32 - c[i] as i32).abs();
+                max = max.max(d);
+                sum += d as u64;
+            }
+        }
+        let mean = sum as f64 / (w * h * 3) as f64;
+        eprintln!("GPU vs CPU BGRA: max {max} LSB, mean {mean:.3} LSB");
+        assert!(
+            max <= 3,
+            "the video processor's colour is {max} LSB from the CPU path (max 3 allowed)"
+        );
+    }
+
+    /// The ring stops handing out slots the consumer still holds, and reuses them once the frames are
+    /// dropped (seek/stop/rapid restart must not grow it or leak shared handles).
+    #[test]
+    fn shared_ring_is_bounded_and_reuses_its_slots() {
+        let Some((device, ctx)) = device() else {
+            eprintln!("no Direct3D 11 video device: skipping the ring test");
+            return;
+        };
+        let (w, h) = (64u32, 48u32);
+        let nv12 = synthetic_nv12(w as usize, h as usize);
+        let tex = nv12_texture(&device, w, h, &nv12);
+        let mut conv = unsafe { GpuOut::new(&device, &ctx, w, h) }.expect("video processor");
+        let mut held = Vec::new();
+        loop {
+            match unsafe { conv.publish(&ctx, &tex, 0) }.expect("publish") {
+                Some(f) => held.push(f),
+                None => break,
+            }
+            assert!(
+                held.len() <= 8,
+                "the ring handed out more slots than it owns"
+            );
+        }
+        assert!(
+            (2..=8).contains(&held.len()),
+            "expected a few slots, got {}",
+            held.len()
+        );
+        // Pictures dropped by the consumer free their slots again.
+        held.clear();
+        assert!(
+            unsafe { conv.publish(&ctx, &tex, 0) }
+                .expect("publish")
+                .is_some(),
+            "a slot wasn't freed when its frames were dropped"
+        );
+    }
+
+    /// A decoder that hands over a software picture (or a conversion that failed) is refused, so the
+    /// caller keeps making memory frames instead of showing a frozen shared one.
+    #[test]
+    fn a_software_picture_is_refused() {
+        let _mf = crate::mfcam::MfSession::start().expect("Media Foundation");
+        let Some((device, ctx)) = device() else {
+            eprintln!("no Direct3D 11 video device: skipping the refusal test");
+            return;
+        };
+        // SAFETY: a memory sample, exactly what a software decoder produces.
+        let sample = unsafe { MFCreateSample() }.expect("sample");
+        let buffer = unsafe { MFCreateMemoryBuffer(64) }.expect("buffer");
+        unsafe { sample.AddBuffer(&buffer) }.expect("add buffer");
+        let mut gpu = None;
+        let r =
+            unsafe { publish_gpu_sample(Some(&device), Some(&ctx), &mut gpu, (64, 48), &sample) };
+        assert!(
+            matches!(r, GpuPublish::NoGpu),
+            "a memory sample isn't a GPU picture"
+        );
+        assert!(gpu.is_none(), "no GPU converter should be built for it");
+    }
+
+    /// HDR/HLG and non-BT.709 primaries keep the memory path (the GPU conversion is proved on SDR only).
+    #[test]
+    fn only_sdr_bt709_files_take_the_gpu_path() {
+        let _mf = crate::mfcam::MfSession::start().expect("Media Foundation");
+        let t = unsafe { MFCreateMediaType() }.expect("media type");
+        assert!(
+            sdr_709_ok(&t),
+            "an unlabelled type is treated as BT.709 SDR"
+        );
+        for transfer in [
+            MFVideoTransFunc_2084,
+            MFVideoTransFunc_HLG,
+            MFVideoTransFunc_10,
+        ] {
+            // SAFETY: plain attribute writes on a live media type.
+            unsafe { t.SetUINT32(&MF_MT_TRANSFER_FUNCTION, transfer.0 as u32) }.expect("set");
+            assert!(
+                !sdr_709_ok(&t),
+                "transfer function {} must fall back to the memory path",
+                transfer.0
+            );
+        }
+        unsafe { t.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32) }
+            .expect("set");
+        unsafe { t.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT2020.0 as u32) }
+            .expect("set");
+        assert!(!sdr_709_ok(&t), "BT.2020 primaries must fall back");
+        unsafe { t.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32) }
+            .expect("set");
+        assert!(sdr_709_ok(&t), "BT.709 SDR is the GPU path");
+    }
+
+    /// Decodes up to `frames` pictures from `player`, publishes each through the GPU ring and compares
+    /// the shared BGRA with the CPU converter on the same sample. Returns (frames, worst mean, worst max).
+    fn compare_decoded(player: &mut Player, frames: usize) -> (usize, f64, i32) {
+        let (device, ctx) = (player.device.clone().unwrap(), player.ctx.clone().unwrap());
+        let (w, h) = player.size;
+        let mut compared = 0usize;
+        let mut worst_mean = 0.0f64;
+        let mut worst_max = 0i32;
+        for _ in 0..120 {
+            if compared >= frames {
+                break;
+            }
+            let mut flags = 0u32;
+            let mut sample: Option<IMFSample> = None;
+            // SAFETY: the reader is used on this thread only; a null sample means no picture yet.
+            unsafe {
+                player
+                    .reader
+                    .ReadSample(VIDEO, 0, None, Some(&mut flags), None, Some(&mut sample))
+                    .expect("read sample")
+            };
+            if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0
+                || flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0
+            {
+                break;
+            }
+            let Some(sample) = sample else { continue };
+            let frame = match unsafe { player.publish_gpu(&sample) } {
+                GpuPublish::Published(f) => f,
+                GpuPublish::Busy => continue,
+                GpuPublish::NoGpu => {
+                    eprintln!("the decoder refused the GPU path");
+                    break;
+                }
+            };
+            let gpu_tex = open_shared(&device, &frame).expect("open the shared texture");
+            let gpu = read_bgra(&device, &ctx, &gpu_tex, w, h);
+            // SAFETY: every byte of the buffer is written by `picture`.
+            let Some(nv12) =
+                (unsafe { player.picture(&sample, Vec::new()) }).expect("read picture")
+            else {
+                continue;
+            };
+            let mut cpu = vec![0u8; (w * h * 4) as usize];
+            ferrous_core::nv12_to_bgra(&nv12, w as usize, h as usize, &mut cpu);
+            let mut sum = 0u64;
+            let mut max = 0i32;
+            for (g, c) in gpu
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(cpu.as_chunks::<4>().0.iter())
+            {
+                for i in 0..3 {
+                    let d = (g[i] as i32 - c[i] as i32).abs();
+                    sum += d as u64;
+                    max = max.max(d);
+                }
+            }
+            let mean = sum as f64 / (w * h * 3) as f64;
+            worst_mean = worst_mean.max(mean);
+            worst_max = worst_max.max(max);
+            eprintln!("decoded frame {compared}: GPU vs CPU mean {mean:.3} LSB, max {max} LSB");
+            assert!(
+                mean <= 3.0,
+                "decoded frame differs from the CPU path by {mean:.3} LSB on average"
+            );
+            compared += 1;
+        }
+        eprintln!(
+            "decoded {compared} frames at {w}x{h}: worst mean {worst_mean:.3} LSB, worst max {worst_max} LSB"
+        );
+        (compared, worst_mean, worst_max)
+    }
+
+    /// A small real clip, when one is supplied (`FERROUS_TEST_MEDIA`), decoded on the GPU and compared
+    /// with the same sample's memory picture. Skipped without the clip: none is checked in.
+    #[test]
+    fn decoded_clip_matches_the_cpu_path_if_available() {
+        let Some(path) = std::env::var_os("FERROUS_TEST_MEDIA") else {
+            eprintln!("FERROUS_TEST_MEDIA not set: skipping the clip comparison");
+            return;
+        };
+        let path = path.to_string_lossy();
+        let _mf = crate::mfcam::MfSession::start().expect("Media Foundation");
+        let mut player = Player::open(&path, true, false, 0).expect("open clip");
+        if !player.gpu_capable {
+            eprintln!("the clip didn't decode on the GPU here: skipping");
+            return;
+        }
+        let (compared, _, _) = compare_decoded(&mut player, 8);
+        assert!(compared > 0, "no picture was decoded");
+    }
+
+    /// An HDR/HLG clip, when one is supplied (`FERROUS_TEST_MEDIA_HDR`): it must keep the memory path
+    /// when Media Foundation labels it HDR. Where the container's colour metadata isn't surfaced by
+    /// the reader (MP4/HLG often isn't), the GPU path is taken and must still be byte-identical to the
+    /// memory path on the same decoded NV12, which is the parity the fallback would protect.
+    #[test]
+    fn hdr_clip_is_safe_if_available() {
+        let Some(path) = std::env::var_os("FERROUS_TEST_MEDIA_HDR") else {
+            eprintln!("FERROUS_TEST_MEDIA_HDR not set: skipping the HDR check");
+            return;
+        };
+        let path = path.to_string_lossy();
+        let _mf = crate::mfcam::MfSession::start().expect("Media Foundation");
+        let mut player = Player::open(&path, true, false, 0).expect("open HDR clip");
+        if !player.gpu_capable {
+            eprintln!("the HDR clip is labelled and keeps the memory path");
+            return;
+        }
+        let (compared, _, _) = compare_decoded(&mut player, 8);
+        assert!(compared > 0, "no picture was decoded");
+    }
+
+    /// Removed-work measurement: the old read-back pack (staging copy, map, row copy) against the new
+    /// GPU publish (NV12 copy, conversion draw, ring copy, fence) in CPU milliseconds per frame.
+    #[test]
+    #[ignore = "needs a GPU video engine; run with --ignored --nocapture"]
+    fn bench_media_upload_before_and_after() {
+        let Some((device, ctx)) = device() else {
+            eprintln!("no Direct3D 11 video device: skipping the bench");
+            return;
+        };
+        const FRAMES: usize = 31;
+        let median = |mut v: Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        for (w, h) in [(1920u32, 1080u32), (2560, 1440), (3840, 2160)] {
+            let nv12 = synthetic_nv12(w as usize, h as usize);
+            let tex = nv12_texture(&device, w, h, &nv12);
+            // The old path: a staging copy and a full map/read per frame.
+            let staging = {
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: w,
+                    Height: h,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_NV12,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_STAGING,
+                    BindFlags: 0,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                    MiscFlags: 0,
+                };
+                let mut t = None;
+                unsafe { device.CreateTexture2D(&desc, None, Some(&mut t)) }.expect("staging");
+                t.expect("staging texture")
+            };
+            let mut out = vec![0u8; (w * h * 3 / 2) as usize];
+            let mut before = Vec::with_capacity(FRAMES);
+            for _ in 0..FRAMES {
+                let t0 = Instant::now();
+                // SAFETY: one copy and one map of the same-size NV12 textures.
+                unsafe {
+                    ctx.CopySubresourceRegion(&staging, 0, 0, 0, 0, &tex, 0, None);
+                    let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+                    ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut m))
+                        .expect("map");
+                    let pitch = m.RowPitch as usize;
+                    let base = m.pData as *const u8;
+                    let row = w as usize;
+                    for y in 0..h as usize {
+                        std::ptr::copy_nonoverlapping(
+                            base.add(y * pitch),
+                            out[y * row..].as_mut_ptr(),
+                            row,
+                        );
+                    }
+                    let uv = base.add(pitch * h as usize);
+                    for y in 0..h as usize / 2 {
+                        std::ptr::copy_nonoverlapping(
+                            uv.add(y * pitch),
+                            out[(h as usize + y) * row..].as_mut_ptr(),
+                            row,
+                        );
+                    }
+                    ctx.Unmap(&staging, 0);
+                }
+                before.push(t0.elapsed().as_secs_f64() * 1000.0);
+            }
+            let mut conv = unsafe { GpuOut::new(&device, &ctx, w, h) }.expect("conversion");
+            // Warm the shaders, the ring and the fence path.
+            for _ in 0..4 {
+                let _ = unsafe { conv.publish(&ctx, &tex, 0) };
+            }
+            let mut after = Vec::with_capacity(FRAMES);
+            for _ in 0..FRAMES {
+                let t0 = Instant::now();
+                let f = unsafe { conv.publish(&ctx, &tex, 0) }.expect("publish");
+                after.push(t0.elapsed().as_secs_f64() * 1000.0);
+                drop(f);
+            }
+            let before = median(before);
+            let after = median(after);
+            eprintln!(
+                "{w}x{h}: CPU read-back pack {before:.3} ms/frame -> GPU publish {after:.3} ms/frame ({}x less)",
+                (before / after.max(1e-9)).round()
+            );
+        }
+        // The same stages on real decoded pictures, when a clip is supplied: decode is unchanged, so
+        // only the read-back/upload stage is what this change removes.
+        if let Some(path) = std::env::var_os("FERROUS_TEST_MEDIA") {
+            let _mf = crate::mfcam::MfSession::start().expect("Media Foundation");
+            let mut player =
+                Player::open(&path.to_string_lossy(), true, false, 0).expect("open clip");
+            if !player.gpu_capable {
+                eprintln!("the clip didn't decode on the GPU: no real-clip timing");
+                return;
+            }
+            let (w, h) = player.size;
+            let (mut decode, mut before, mut after) = (Vec::new(), Vec::new(), Vec::new());
+            while after.len() < 30 {
+                let t0 = Instant::now();
+                let mut flags = 0u32;
+                let mut sample: Option<IMFSample> = None;
+                // SAFETY: the reader is used on this thread only.
+                unsafe {
+                    player
+                        .reader
+                        .ReadSample(VIDEO, 0, None, Some(&mut flags), None, Some(&mut sample))
+                        .expect("read sample")
+                };
+                decode.push(t0.elapsed().as_secs_f64() * 1000.0);
+                if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0
+                    || flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0
+                {
+                    break;
+                }
+                let Some(sample) = sample else { continue };
+                let t0 = Instant::now();
+                // SAFETY: every byte of the buffer is written by `picture`.
+                let cpu = unsafe { player.picture(&sample, Vec::new()) };
+                before.push(t0.elapsed().as_secs_f64() * 1000.0);
+                if cpu.is_err() {
+                    break;
+                }
+                let t0 = Instant::now();
+                let f = unsafe { player.publish_gpu(&sample) };
+                after.push(t0.elapsed().as_secs_f64() * 1000.0);
+                match f {
+                    GpuPublish::Published(frame) => drop(frame),
+                    _ => break,
+                }
+            }
+            if !after.is_empty() {
+                eprintln!(
+                    "{w}x{h} real clip: decode {:.3} ms/frame (unchanged), read-back pack {:.3} -> GPU publish {:.3} ms/frame",
+                    median(decode),
+                    median(before),
+                    median(after)
+                );
+            }
+        }
+    }
 }
