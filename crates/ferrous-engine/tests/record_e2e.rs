@@ -1283,6 +1283,35 @@ fn have_encoder(name: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// `h264_mf` is listed by FFmpeg even on runners where Media Foundation cannot open a hardware
+/// encoder; a real one-frame NV12 encode is the only reliable check. A CI runner without a GPU
+/// should skip the recording tests rather than fail them.
+fn encoder_can_encode(name: &str) -> bool {
+    have_encoder(name)
+        && Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=64x64:rate=1",
+                "-frames:v",
+                "1",
+                "-pix_fmt",
+                "nv12",
+                "-c:v",
+                name,
+                "-f",
+                "null",
+                "-",
+            ])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+}
+
 /// A static 1440p BMP with smooth detail at several scales (band-limited, so the GPU's triangular
 /// scaler and the CPU converter see the same content), identical in both runs.
 fn static_pattern_bmp(dir: &Path) -> PathBuf {
@@ -1456,7 +1485,7 @@ fn scaled_gpu_nv12_records_1440p_canvas_to_1080p() {
     }
     // The zero-copy path is NV12, which only hardware encoders take. Media Foundation's runs on this
     // host; skip where FFmpeg wasn't built with it.
-    if !have_encoder("h264_mf") {
+    if !encoder_can_encode("h264_mf") {
         eprintln!("no NV12-capable software-accessible encoder (h264_mf); skipping");
         return;
     }
@@ -1545,7 +1574,7 @@ fn two_gpu_nv12_outputs_get_their_own_size_in_one_frame() {
         eprintln!("ffmpeg not found; skipping");
         return;
     }
-    if !have_encoder("h264_mf") {
+    if !encoder_can_encode("h264_mf") {
         eprintln!("no NV12-capable software-accessible encoder (h264_mf); skipping");
         return;
     }

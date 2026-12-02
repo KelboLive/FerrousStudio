@@ -11,7 +11,7 @@
 //! - Priorities: the Windows process class and current-thread priority, the granted WDDM GPU
 //!   scheduling class (`D3DKMTGetProcessSchedulingPriorityClass`), and the MMCSS `GPU Priority`
 //!   value (reported, never set: Microsoft documents it as unused).
-//! - NVENC: the session count from NVML (via the existing [`crate::nvml`] wrapper); the driver
+//! - NVENC: the session count from NVML (via the existing `crate::nvml` wrapper); the driver
 //!   does not expose a session limit, so that field stays `None` instead of guessing.
 //! - Cross-adapter: the caller supplies the two LUIDs it knows (see [`CrossAdapter`]).
 //!
