@@ -108,9 +108,6 @@ impl TikTok {
 
     /// Once a frame: the room, when it's ready (or failed).
     pub fn poll_start(&mut self) -> Option<ferrous_tiktok::Result<RtmpCredentials>> {
-        if !self.pending {
-            return None;
-        }
         let r = self.dock.poll_start()?;
         self.pending = false;
         self.live_stream = r.is_ok();
@@ -133,6 +130,8 @@ impl TikTok {
         if self.live_stream && !streaming_or_starting {
             self.live_stream = false;
             self.live_at = None;
+            // The room is ending: stop polling its chat instead of leaving a zombie connection.
+            self.chat.disconnect();
             self.dock.stream_stopped();
         }
     }

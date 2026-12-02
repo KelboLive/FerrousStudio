@@ -188,3 +188,87 @@ async fn session_id_is_persisted_cleared_and_orphans_recovered() {
     live.end().await.unwrap();
     assert!(!file.exists());
 }
+
+#[tokio::test]
+async fn failed_end_keeps_the_session_id_and_file_for_a_retry() {
+    let srv = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/tiktok/info"))
+        .respond_with(json(serde_json::json!({"can_be_live": true})))
+        .mount(&srv)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/tiktok/stream/start"))
+        .respond_with(json(serde_json::json!({
+            "id": "stuck",
+            "rtmp": "rtmp://x",
+            "key": "k"
+        })))
+        .mount(&srv)
+        .await;
+    // Every end attempt fails: the client retries, then keeps the room so the next launch can try.
+    Mock::given(method("POST"))
+        .and(path("/tiktok/stream/stuck/end"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("try later"))
+        .expect(3)
+        .mount(&srv)
+        .await;
+
+    let file = std::env::temp_dir().join(format!(
+        "ferrous-tiktok-end-fail-{}.session",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&file);
+    let mut live = TikTokLive::new(StreamlabsClient::with_base("t", srv.uri()).unwrap())
+        .with_session_file(&file);
+    live.go_live(&LiveParams::default()).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "stuck");
+
+    let err = live.end().await.unwrap_err();
+    assert!(matches!(err, Error::Api { status: 500, .. }), "{err:?}");
+    // The id stays in memory and on disk, so a retry or recover_orphan can still close it.
+    assert!(live.is_live());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "stuck");
+
+    let _ = std::fs::remove_file(&file);
+}
+
+#[tokio::test]
+async fn end_404_counts_as_already_ended_and_clears_the_session() {
+    let srv = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/tiktok/info"))
+        .respond_with(json(serde_json::json!({"can_be_live": true})))
+        .mount(&srv)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/tiktok/stream/start"))
+        .respond_with(json(serde_json::json!({
+            "id": "gone",
+            "rtmp": "rtmp://x",
+            "key": "k"
+        })))
+        .mount(&srv)
+        .await;
+    // 404 means the room no longer exists: success, with no retries.
+    Mock::given(method("POST"))
+        .and(path("/tiktok/stream/gone/end"))
+        .respond_with(ResponseTemplate::new(404).set_body_string("not found"))
+        .expect(1)
+        .mount(&srv)
+        .await;
+
+    let file = std::env::temp_dir().join(format!(
+        "ferrous-tiktok-end-404-{}.session",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&file);
+    let mut live = TikTokLive::new(StreamlabsClient::with_base("t", srv.uri()).unwrap())
+        .with_session_file(&file);
+    live.go_live(&LiveParams::default()).await.unwrap();
+    assert!(file.exists());
+
+    live.end().await.unwrap();
+    assert!(!live.is_live());
+    assert!(!file.exists());
+}

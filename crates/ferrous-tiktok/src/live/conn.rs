@@ -190,9 +190,22 @@ async fn run(user: String, sink: Sink) {
     }
 }
 
-/// Waits 2, 4, 8 … up to 30 s, saying so first. False if the room was dropped.
+/// How long to wait before reconnect `attempt`: 1, 2, 4, … up to 30 s, plus up to a quarter of the
+/// base in jitter. Desynchronises reconnects from other clients (and from our own retry loop)
+/// without a rand dependency; `seed` is the clock's sub-second part. Always within 1..=30 s.
+fn backoff_delay(attempt: u32, seed: u32) -> Duration {
+    let base = 1u64.checked_shl(attempt.min(5)).unwrap_or(30).min(30);
+    let jitter = u64::from(seed) % (base / 4 + 1);
+    Duration::from_secs((base + jitter).min(30))
+}
+
+/// Waits 2, 4, 8 … up to 30 s (plus a little jitter), saying so first. False if the room was dropped.
 async fn backoff(sink: &Sink, attempt: u32) -> bool {
-    let delay = Duration::from_secs(1u64.checked_shl(attempt.min(5)).unwrap_or(30).min(30));
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos();
+    let delay = backoff_delay(attempt, seed);
     if !sink.send(Event::Reconnecting {
         attempt,
         delay_secs: delay.as_secs(),
@@ -547,6 +560,24 @@ mod tests {
             Some(Event::LiveEnded)
         );
         assert_eq!(decode("WebcastSomethingElse", b""), None);
+    }
+
+    #[test]
+    fn reconnect_backoff_is_jittered_but_within_one_to_thirty_seconds() {
+        for attempt in 0..=12 {
+            for seed in [0, 1, 7, 999_999_999, u32::MAX] {
+                let secs = backoff_delay(attempt, seed).as_secs();
+                assert!(
+                    (1..=30).contains(&secs),
+                    "attempt {attempt}, seed {seed}: {secs} s"
+                );
+            }
+        }
+        // Below the cap the clock seed can lengthen the delay...
+        assert_eq!(backoff_delay(4, 0).as_secs(), 16);
+        assert!(backoff_delay(4, 3).as_secs() > 16);
+        // ...but the delay never exceeds 30 s.
+        assert_eq!(backoff_delay(12, u32::MAX).as_secs(), 30);
     }
 
     #[test]

@@ -182,7 +182,12 @@ impl TikTokDock {
     /// Begin creating the LIVE room. Hold the output back until `poll_start` yields.
     pub fn request_start(&mut self) {
         self.pump();
-        if !matches!(self.status, Status::Idle | Status::Error(_)) {
+        if matches!(self.status, Status::Working(_)) {
+            // A create is already running; it will deliver its own result. Overwriting `ready` here
+            // would discard a success that the app still needs.
+            return;
+        }
+        if self.status == Status::Live {
             self.ready = Some(Err(Error::AlreadyLive));
             return;
         }
@@ -191,7 +196,15 @@ impl TikTokDock {
             return;
         };
         if !self.is_ready() {
-            self.ready = Some(Err(Error::NotEligible));
+            let err = match &self.account {
+                Account::Checking => Error::Unexpected(
+                    "still checking this account's TikTok LIVE access; try again in a moment"
+                        .into(),
+                ),
+                Account::Failed(msg) => Error::Login(msg.clone()),
+                _ => Error::NotEligible,
+            };
+            self.ready = Some(Err(err));
             return;
         }
         self.status = Status::Working("Creating TikTok LIVE room…");

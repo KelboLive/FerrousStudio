@@ -116,3 +116,61 @@ async fn dock_signs_in_from_store_starts_and_stops_and_renders_every_state() {
         Some(Err(ferrous_tiktok::Error::NotSignedIn))
     ));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn request_start_while_working_keeps_the_in_flight_result() {
+    let srv = MockServer::start().await;
+    let ok = |v: serde_json::Value| ResponseTemplate::new(200).set_body_json(v);
+    Mock::given(method("GET"))
+        .and(path("/tiktok/info"))
+        .respond_with(ok(
+            serde_json::json!({"user":{"username":"me"},"can_be_live":true}),
+        ))
+        .mount(&srv)
+        .await;
+    // Hold the room creation open so the dock is still Working when the second request arrives.
+    Mock::given(method("POST"))
+        .and(path("/tiktok/stream/start"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(400))
+                .set_body_json(serde_json::json!({"id": 6, "rtmp": "rtmp://srv/live", "key": "k"})),
+        )
+        .expect(1)
+        .mount(&srv)
+        .await;
+
+    let store = Arc::new(MemoryStore::default());
+    store.save("tok").unwrap();
+    let ctx = egui::Context::default();
+    let mut dock = TikTokDock::new(
+        ctx.clone(),
+        tokio::runtime::Handle::current(),
+        store,
+        DockSettings {
+            enabled: true,
+            ..Default::default()
+        },
+        DockConfig {
+            api_base: Some(srv.uri()),
+            ..Default::default()
+        },
+    );
+
+    until(&ctx, &mut dock, |d| d.is_ready()).await;
+
+    dock.request_start();
+    // A create is already running: this must not overwrite the pending success with an error.
+    dock.request_start();
+
+    let mut creds = None;
+    until(&ctx, &mut dock, |d| {
+        creds = d.poll_start();
+        creds.is_some()
+    })
+    .await;
+    let creds = creds
+        .expect("poll_start yielded")
+        .expect("original success");
+    assert_eq!(creds.key, "k");
+}

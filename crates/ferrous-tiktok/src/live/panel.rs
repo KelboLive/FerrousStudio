@@ -21,6 +21,8 @@ const TEXTURES_MAX: usize = 256;
 const FAILED_MAX: usize = 512;
 /// Gift-image downloads running at once.
 const DOWNLOADS_MAX: usize = 4;
+/// A gift picture is a small sticker; anything larger is not worth decoding on the chat runtime.
+const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
 
 /// What the dock remembers between runs.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -164,7 +166,11 @@ impl Pictures {
             failed_order: VecDeque::new(),
             tx,
             rx,
-            http: reqwest::Client::new(),
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(10))
+                .connect_timeout(Duration::from_secs(5))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
             downloads: Arc::new(tokio::sync::Semaphore::new(DOWNLOADS_MAX)),
         }
     }
@@ -203,6 +209,11 @@ impl Pictures {
         }
     }
 
+    /// Whether this URL still needs a download (not loaded and not already known to fail).
+    fn needs(&self, url: &str) -> bool {
+        !url.is_empty() && !self.textures.contains_key(url) && !self.failed.contains(url)
+    }
+
     fn get(
         &mut self,
         ctx: &egui::Context,
@@ -228,15 +239,31 @@ impl Pictures {
                 return;
             };
             let img = async {
-                let bytes = http.get(&url).send().await.ok()?.bytes().await.ok()?;
-                let rgba = image::load_from_memory(&bytes)
-                    .ok()?
-                    .thumbnail(64, 64)
-                    .to_rgba8();
-                Some(egui::ColorImage::from_rgba_unmultiplied(
-                    [rgba.width() as usize, rgba.height() as usize],
-                    rgba.as_raw(),
-                ))
+                let resp = http.get(&url).send().await.ok()?;
+                if resp
+                    .content_length()
+                    .is_some_and(|n| n > MAX_IMAGE_BYTES as u64)
+                {
+                    return None;
+                }
+                let bytes = resp.bytes().await.ok()?;
+                if bytes.len() > MAX_IMAGE_BYTES {
+                    return None;
+                }
+                // Decoding is CPU work; it must not run on the single chat/network runtime thread.
+                tokio::task::spawn_blocking(move || {
+                    let rgba = image::load_from_memory(&bytes)
+                        .ok()?
+                        .thumbnail(64, 64)
+                        .to_rgba8();
+                    Some(egui::ColorImage::from_rgba_unmultiplied(
+                        [rgba.width() as usize, rgba.height() as usize],
+                        rgba.as_raw(),
+                    ))
+                })
+                .await
+                .ok()
+                .flatten()
             }
             .await;
             let _ = tx.send((url, img));
@@ -281,6 +308,8 @@ pub struct LiveChat {
     ctx: egui::Context,
     room: Option<LiveRoom>,
     watching: String,
+    /// `@mention` to look for, lowercased once per connect instead of per chat line.
+    mention: String,
     state: State,
     feed: VecDeque<Item>,
     stats: Stats,
@@ -310,6 +339,7 @@ impl LiveChat {
             ctx,
             room: None,
             watching: String::new(),
+            mention: String::new(),
             state: State::Off,
             feed: VecDeque::new(),
             stats: Stats::default(),
@@ -355,6 +385,7 @@ impl LiveChat {
         self.pictures.clear();
         self.live_since = None;
         self.state = State::Connecting;
+        self.mention = format!("@{}", user.to_ascii_lowercase());
         self.watching = user;
     }
 
@@ -363,6 +394,7 @@ impl LiveChat {
         self.state = State::Off;
         self.live_since = None;
         self.pictures.clear();
+        self.mention.clear();
     }
 
     /// Once a frame: takes in new events (cheap when nothing arrived).
@@ -441,11 +473,8 @@ impl LiveChat {
                 self.push(Kind::Note("TikTok ended the LIVE".into()));
             }
             Event::Chat { viewer, text } => {
-                let me = &self.watching;
-                let mention = !me.is_empty()
-                    && text
-                        .to_ascii_lowercase()
-                        .contains(&format!("@{}", me.to_ascii_lowercase()));
+                let mention =
+                    !self.mention.is_empty() && text.to_ascii_lowercase().contains(&self.mention);
                 self.push(Kind::Chat {
                     viewer,
                     text,
@@ -961,9 +990,18 @@ impl LiveChat {
             return;
         }
         let ctx = ui.ctx().clone();
-        for &i in &visible {
+        // Fill the newest gift pictures first, a few per frame. Requesting every URL in a 400-item
+        // feed at once queued hundreds of download tasks on the single chat runtime.
+        let mut budget = 8;
+        for &i in visible.iter().rev() {
+            if budget == 0 {
+                break;
+            }
             if let Kind::Gift { gift, .. } = &self.feed[i].kind {
-                self.pictures.get(&ctx, &self.rt, &gift.image_url);
+                if self.pictures.needs(&gift.image_url) {
+                    self.pictures.get(&ctx, &self.rt, &gift.image_url);
+                    budget -= 1;
+                }
             }
         }
         let now = Instant::now();
@@ -1436,6 +1474,7 @@ mod tests {
             .unwrap();
         let mut c = chat(&rt);
         c.watching = "kelbolive".into();
+        c.mention = "@kelbolive".into();
         c.apply(Event::Viewers {
             now: 40,
             total: 100,

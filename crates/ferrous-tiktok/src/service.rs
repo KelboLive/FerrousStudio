@@ -6,6 +6,7 @@
 //!   * dock fields                     -> `search_categories` (debounce keystrokes in the UI)
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use crate::api::{AccountInfo, Category, LiveSession, StartRequest, StreamlabsClient};
 use crate::error::{Error, Result};
@@ -73,8 +74,29 @@ impl TikTokLive {
         self
     }
 
-    /// End a room left over from a previous run. Returns `true` if one was found.
-    /// The file is removed either way, so a stale id can't be retried forever.
+    /// End a room, retrying transient failures. The id is kept until the server confirms (or says
+    /// the room no longer exists), so a failed end can still be recovered on the next launch.
+    async fn end_confirmed(&self, id: &str) -> Result<()> {
+        let mut delay = Duration::from_secs(1);
+        let mut last = None;
+        for attempt in 0..3 {
+            match self.client.end(id).await {
+                Ok(()) => return Ok(()),
+                Err(Error::Api { status: 404, .. }) => return Ok(()),
+                Err(e) => {
+                    last = Some(e);
+                    if attempt < 2 {
+                        tokio::time::sleep(delay).await;
+                        delay *= 2;
+                    }
+                }
+            }
+        }
+        Err(last.unwrap_or_else(|| Error::Unexpected("stream end failed".into())))
+    }
+
+    /// End a room left over from a previous run. Returns `true` if one was found and ended.
+    /// The file is removed only after the server confirms, so a failed end is retried next launch.
     pub async fn recover_orphan(&self) -> Result<bool> {
         let Some(path) = &self.session_file else {
             return Ok(false);
@@ -83,11 +105,12 @@ impl TikTokLive {
             return Ok(false);
         };
         let id = id.trim().to_owned();
-        let _ = std::fs::remove_file(path);
         if id.is_empty() {
+            let _ = std::fs::remove_file(path);
             return Ok(false);
         }
-        self.client.end(&id).await?;
+        self.end_confirmed(&id).await?;
+        let _ = std::fs::remove_file(path);
         Ok(true)
     }
 
@@ -140,14 +163,16 @@ impl TikTokLive {
         Ok(())
     }
 
-    /// End the LIVE room. The local session is cleared even if the server call fails,
-    /// so a dead room can't wedge the dock in "already live".
+    /// End the LIVE room. The local session is kept if the server cannot confirm the end, so a
+    /// retry (or `recover_orphan` on the next launch) can still close it instead of orphaning it.
     pub async fn end(&mut self) -> Result<()> {
-        let s = self.session.take().ok_or(Error::NotLive)?;
+        let id = self.session.as_ref().ok_or(Error::NotLive)?.id.clone();
+        self.end_confirmed(&id).await?;
+        self.session = None;
         if let Some(path) = &self.session_file {
             let _ = std::fs::remove_file(path);
         }
-        self.client.end(&s.id).await
+        Ok(())
     }
 
     pub async fn end_into(&mut self, host: &mut dyn RtmpHost) -> Result<()> {
