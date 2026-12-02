@@ -459,6 +459,16 @@ fn frame_gap(canvas_fps: u32, max_fps: u32) -> std::time::Duration {
     }
 }
 
+/// The OS-side capture throttle. `accept_frame` still paces exactly; this only stops Windows from
+/// producing and copying every display refresh when the cap is lower. Uncapped keeps the default.
+fn minimum_update_interval(gap: std::time::Duration) -> MinimumUpdateIntervalSettings {
+    if gap.is_zero() {
+        MinimumUpdateIntervalSettings::Default
+    } else {
+        MinimumUpdateIntervalSettings::Custom(gap)
+    }
+}
+
 /// A display frame that lands a hair before its slot still counts: without the slack a 60 fps cap
 /// on a 60 Hz display drops every other frame to refresh jitter.
 const SCHEDULE_SLACK: std::time::Duration = std::time::Duration::from_millis(1);
@@ -538,6 +548,10 @@ impl WgcSource {
         } else {
             ColorFormat::Bgra8
         };
+        // Ask Windows not to produce/copy frames faster than the source cap. `accept_frame` still
+        // does the exact pacing, but without this the WGC frame pool copies every display refresh
+        // (a 1440p/144 Hz copy is real GPU work) even though most frames are dropped here.
+        let min_interval = minimum_update_interval(shared.frame_gap);
         let settings = Settings::new(
             item,
             cursor(capture_cursor),
@@ -548,10 +562,7 @@ impl WgcSource {
                 DrawBorderSettings::Default
             },
             SecondaryWindowSettings::Default,
-            // Every display frame is delivered; the cap is enforced in `on_frame_arrived` (a
-            // `MinimumUpdateIntervalSettings::Custom` here quantises the rate the same way a
-            // `last + gap` check does, so it can't give a steady 60 on a 75/90/144 Hz display).
-            MinimumUpdateIntervalSettings::Default,
+            min_interval,
             DirtyRegionSettings::Default,
             color,
             shared.clone(),
@@ -1060,6 +1071,20 @@ pub fn list_windows() -> Vec<WindowInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_os_capture_is_throttled_to_the_requested_gap() {
+        assert!(matches!(
+            minimum_update_interval(std::time::Duration::ZERO),
+            MinimumUpdateIntervalSettings::Default
+        ));
+        match minimum_update_interval(std::time::Duration::from_millis(16)) {
+            MinimumUpdateIntervalSettings::Custom(gap) => {
+                assert_eq!(gap, std::time::Duration::from_millis(16));
+            }
+            _ => panic!("expected a custom capture interval"),
+        }
+    }
 
     #[test]
     fn capture_rate_is_capped_at_the_canvas_rate() {

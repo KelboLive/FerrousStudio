@@ -188,6 +188,11 @@ log:
 | Static vs moving game | Capture, compositing and encoding work that only appears when the picture changes. |
 | Hardware Link vs JPEG | GPU video encoding versus CPU JPEG encoding, and the copies each path needs. |
 
+For a repeatable sample outside the app, `tools/gpu-watch.ps1` samples Ferrous's own engines and
+writes `%TEMP%\ferrous-gpu-watch-<pid>.csv` with a per-engine summary; run it with
+`pwsh -File tools/gpu-watch.ps1 -ProcessName "Ferrous Studio" -Seconds 180`. See
+[Watch GPU usage](PERFORMANCE.md#watch-gpu-usage) for how to read the four engines.
+
 For a written trace, set these environment variables before starting Ferrous Studio:
 
 - `FERROUS_PERF_LOG=1` writes a summary every 5 seconds: frame rate, where frame time went

@@ -110,6 +110,32 @@ lead, not a verdict: use it to choose the next test rather than assuming that en
 | Static vs moving game | Capture `delivered`/`accepted`, encoder work and frame time; only a changing picture should raise them. |
 | Hardware Link vs JPEG | GPU `Video Encode` versus CPU encoding cost, plus the copies each path needs. |
 
+### Watch GPU usage
+
+`tools/gpu-watch.ps1` samples only Ferrous Studio's own `GPU Engine` counters, keeps the engines
+apart and writes a time series you can inspect afterwards:
+
+```powershell
+pwsh -File tools/gpu-watch.ps1 -ProcessName "Ferrous Studio" -Seconds 180 -Warn3D 30
+```
+
+It logs to `%TEMP%\ferrous-gpu-watch-<pid>.csv` and prints a min/avg/max summary per engine. The
+four columns match the Stats dock: **3D** is drawing, compositing and the HDR tone-map; **Copy** is
+texture copies and read-backs; **Video Encode** and **Video Decode** are the hardware codec engines.
+Read them together: a high **Copy** figure means copies/read-backs, a high **3D** figure means
+render/composite/tone-map. A still or idle scene should sit near zero; a moving scene raises **3D**
+first, with **Copy** following only if frames are copied or read back. `-Warn3D 30` makes the
+script exit with code 2 if 3D goes above 30 % (average or maximum), so it can be used as a
+regression check.
+
+The script deliberately uses one `Get-Counter` query for the whole run: Windows needs two samples
+before it reports a rate, and repeated one-shot calls produced bogus spikes.
+
+An early reading from 1.1.6, as measurement guidance rather than a diagnosis: a 2560×1440 Display
+Capture on a 240 Hz HDR display measured about 19–23 % **3D** with **Copy**, **Video Encode** and
+**Video Decode** at 0, and lowering the source or canvas cap did not reduce it. Treat that as a
+baseline and compare a change against it rather than assuming it identifies a cause.
+
 For logs, set the environment variables before starting the app:
 
 - `FERROUS_PERF_LOG=1` writes a 5-second summary with frame rate, where frame time went (including

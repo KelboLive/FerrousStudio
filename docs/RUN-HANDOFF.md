@@ -98,6 +98,23 @@ Local artifacts:
 - Installer/uninstaller prompt was **not** exercised: Windows Sandbox is unavailable on this
   machine (`Class not registered`). Run the setup when at the PC, or in a VM.
 
+## Display capture GPU probe (2026-12-02)
+
+- Display Capture (2560×1440, 240 Hz HDR display) + preview: **3D avg 19–23%, max ~28%**;
+  Copy/Encode/Decode all **0%**. Empty scene + preview is ~0.1% 3D.
+- The source `max_fps` cap and canvas FPS 30 did not meaningfully reduce it.
+- The WGC OS minimum update interval worked: delivered fell **240 → ~60/s**, accepted ~60/s, but
+  3D stayed ~19–23%.
+- Forcing the SDR capture path (diagnostic, now removed) changed 3D by only **−0.86 pp**
+  (21.98 vs 21.12), so HDR tone-mapping is **not** the cost.
+- `FERROUS_PERF_LOG=1` on the same scene: **main canvas composite 0.02 ms**, engine work 0.05 ms,
+  preview render 25% of frames. The 19–23% is therefore **capture-side WGC work**, not the
+  compositor and not tone-mapping. The single-layer compose-bypass idea would not recover it.
+- Next hardware comparisons: Game Capture vs Display Capture, display refresh 60/120 vs 240,
+  and OBS display capture on the same scene/card. A capture card or streaming directly from the
+  gaming PC are the likely zero-capture-cost alternatives.
+- Reusable probe: `tools/gpu-watch.ps1` (see PERFORMANCE/GUIDE).
+
 ## Important environment note
 
 This OpenCode session starts every process with affinity `0xFFFF0000` (system mask is all 32 CPUs,
