@@ -110,10 +110,18 @@ Local artifacts:
 - `FERROUS_PERF_LOG=1` on the same scene: **main canvas composite 0.02 ms**, engine work 0.05 ms,
   preview render 25% of frames. The 19–23% is therefore **capture-side WGC work**, not the
   compositor and not tone-mapping. The single-layer compose-bypass idea would not recover it.
-- Next hardware comparisons: Game Capture vs Display Capture, display refresh 60/120 vs 240,
-  and OBS display capture on the same scene/card. A capture card or streaming directly from the
-  gaming PC are the likely zero-capture-cost alternatives.
-- Reusable probe: `tools/gpu-watch.ps1` (see PERFORMANCE/GUIDE).
+- Next hardware comparisons (the monitor must stay **240 Hz**; refresh reduction is not an option):
+  Game Capture vs Display Capture, DXGI Desktop Duplication, WGC dirty-region settings, and OBS
+  display capture on the same scene/card. A capture card or streaming directly from the gaming PC
+  are the likely zero-capture-cost alternatives.
+- Reusable probes: `tools/gpu-watch.ps1` (see PERFORMANCE/GUIDE) and `tools/display-refresh.ps1`
+  (diagnostic only; not a recommended fix for a 240 Hz gaming monitor). The refresh A/B attempt
+  kept the display at 240 Hz, so it provided no trade-off data.
+- Refresh tool: `pwsh -File tools/display-refresh.ps1 -List` is read-only and prints the primary
+  display's current mode plus every available mode (240 Hz panels often enumerate as 239/240; the
+  script matches within 2 Hz). Do not use `-Refresh` as a gaming fix; 240 Hz is fixed. The probe is
+  session-only and restores the original mode in `finally`; if force-killed, `-Restore` reapplies
+  the snapshot under `%TEMP%`.
 
 ## Important environment note
 
