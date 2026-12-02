@@ -57,6 +57,37 @@ would not prove that WGC is the cause. Treat OBS Game Capture as a reference for
 
 Likewise, OBS Display Capture ships both DXGI and WGC variants; record which one produced a number.
 
+### OBS reference setup
+
+OBS Studio **33.0.1** is installed at `C:\Program Files\obs-studio`. It exposes Display Capture
+with **DXGI** and **WGC**, Window Capture with BitBlt and **WGC**, and Game Capture as a
+**graphics-hook injection** (`graphics-hook64.dll`). Only Window Capture (WGC) is the same path as
+Ferrous game capture; Game Capture is the hook reference only.
+
+Run it as a disposable portable copy so the real profile and scenes are untouched:
+
+```powershell
+$src = 'C:\Program Files\obs-studio'
+$dst = Join-Path $env:TEMP 'obs-ref-33.0.1'
+robocopy $src $dst /E /NFL /NDL /NJH /NJS /NP
+Start-Process (Join-Path $dst 'bin\64bit\obs64.exe') `
+  -WorkingDirectory (Join-Path $dst 'bin\64bit') `
+  -ArgumentList '--portable','--safe-mode','--disable-updater'
+```
+
+- `--safe-mode` skips the installed third-party plugins (`obs-teleport`, `gpu_monitor`) so the
+  baseline is stock OBS.
+- Do not create `portable_mode.txt` in the real install, and do not apply the first-run wizard: it
+  can change resolution or refresh.
+- Preview must stay on; OBS stops Display Capture when it has no preview or output. Measure an empty
+  scene with preview on and subtract it.
+- This install cannot emit 10-bit/HDR (`P010 texture support not available`). It is a valid
+  **HDR source → SDR canvas** reference, not an HDR-output comparison.
+- Game Capture is unproven here; the existing logs show failed hooks. Validate the log says the hook
+  loaded before trusting a number, and prefer 3DMark over an anti-cheat-protected game.
+- The hook's cost is partly inside the game process, so sample the game PID and `dwm.exe` too, not
+  just `obs64`.
+
 ## Metrics and how to reproduce
 
 Record, for every row:
