@@ -32,9 +32,15 @@ each engine, not the whole card. `dwm.exe` was sampled separately where noted.
 | SDR vs HDR | −0.86 percentage points | The HDR tone-map is not the cause; the difference is too small to explain the baseline. |
 | Window Capture (WGC) | **10.7 % 3D avg**, max 14.6 %, on an animated 2560×1392 terminal at ~60 fps | WGC window capture is roughly half the display-capture cost. Part of the gap is content rate: the window supplied ~60 fps, not 240. |
 | DXGI Display Capture (prototype) | **6.9 % 3D avg**, max 9.1 %, min 4.9 %; Copy/Encode/Decode 0 | DXGI Desktop Duplication is about a third of the WGC display baseline at 60 Hz acquisition. The picture was correct but the pointer is not composed. |
+| Game Capture (WGC window + auto-follow) | **7.2 % 3D avg**, max 10.4 %, min 5.4 %; Copy/Encode/Decode 0 | Ferrous's game path on a borderless 2560×1440 animated SDR stand-in (~30 fps damage). It matches the DXGI order of cost, not the display-capture baseline, so the expense is specific to capturing the whole monitor through WGC. |
 
 All 3D figures above are for the Ferrous process. `Copy`/`Encode`/`Decode` at 0 means the work is
 not a GPU copy or a hardware codec queue.
+
+The pattern is consistent: window-scoped captures and DXGI sit near 7 %, while WGC monitor capture is
+roughly three times that. The cost therefore belongs to WGC's full-monitor composition, not to
+Ferrous's frame handling. The practical paths are to prefer Game/Window Capture for a game, and to
+offer DXGI as a Display Capture method once the pointer and lifecycle issues are closed.
 
 ## Pending
 
@@ -43,7 +49,6 @@ Do not fill these in from expectation or from another application's numbers. Eac
 
 | Path | What it would separate |
 |---|---|
-| Game Capture (WGC window + auto-follow) | Ferrous's game path; whether the cost belongs to WGC window capture generally, not to something game-specific. |
 | OBS Display Capture (DXGI and WGC) | A third-party reference for the same two monitor paths; run both variants. |
 | OBS Window Capture (WGC) | The same window path as Ferrous Game Capture, from another implementation. |
 | OBS Game Capture | A graphics-hook path, not WGC, so it answers a different question. |
