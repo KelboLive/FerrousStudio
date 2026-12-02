@@ -10,9 +10,10 @@ use windows::core::{s, PCSTR};
 use windows::Win32::Devices::Display::{
     DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
     DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
-    DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_HEADER,
-    DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
-    DISPLAYCONFIG_SDR_WHITE_LEVEL, QDC_ONLY_ACTIVE_PATHS,
+    DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO,
+    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SDR_WHITE_LEVEL,
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
 };
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{ID3DBlob, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST};
@@ -24,7 +25,7 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 /// Whether any active display is in HDR, and its SDR white level in nits (Windows' "SDR content
 /// brightness"). `None` when no display is in HDR (capture stays 8-bit).
 pub fn hdr_display() -> Option<f32> {
-    let r = query_hdr();
+    let r = query_hdr(None);
     static LOGGED: std::sync::Once = std::sync::Once::new();
     LOGGED.call_once(|| match r {
         Some(n) => log::info!(
@@ -35,7 +36,21 @@ pub fn hdr_display() -> Option<f32> {
     r
 }
 
-fn query_hdr() -> Option<f32> {
+/// HDR state of one monitor, matched by its GDI device name (for example `\\.\DISPLAY1`). Unlike
+/// [`hdr_display`] this does not let one HDR display decide the format for an SDR one.
+pub fn hdr_display_for(device_name: &str) -> Option<f32> {
+    let r = query_hdr(Some(device_name));
+    log::info!(
+        "monitor {device_name}: {}",
+        match r {
+            Some(n) => format!("HDR (SDR white {n:.0} nits)"),
+            None => "standard range".into(),
+        }
+    );
+    r
+}
+
+fn query_hdr(only_device: Option<&str>) -> Option<f32> {
     // SAFETY: plain Win32 queries into buffers sized by the API itself.
     unsafe {
         let (mut np, mut nm) = (0u32, 0u32);
@@ -56,6 +71,24 @@ fn query_hdr() -> Option<f32> {
         .ok()?;
         paths.truncate(np as usize);
         for p in &paths {
+            if let Some(want) = only_device {
+                let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+                    header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                        r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                        size: std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                        adapterId: p.sourceInfo.adapterId,
+                        id: p.sourceInfo.id,
+                    },
+                    ..Default::default()
+                };
+                if DisplayConfigGetDeviceInfo(&mut source.header) != 0 {
+                    continue;
+                }
+                let name = String::from_utf16_lossy(&source.viewGdiDeviceName);
+                if !name.trim_end_matches('\0').eq_ignore_ascii_case(want) {
+                    continue;
+                }
+            }
             let header = |kind, size: usize| DISPLAYCONFIG_DEVICE_INFO_HEADER {
                 r#type: kind,
                 size: size as u32,
@@ -250,6 +283,24 @@ impl ToneMapper {
             self.out = Some((w, h, tex.ok_or("no HDR target")?, rtv.ok_or("no HDR view")?));
         }
         let (_, _, out, rtv) = self.out.as_ref().expect("made above");
+        let (out, rtv) = (out.clone(), rtv.clone());
+        self.run_into(device, ctx, src, w, h, &rtv)?;
+        Ok(out)
+    }
+
+    /// Tone-maps `src` (R16G16B16A16_FLOAT) into `dst` with the same shader/params as `run`.
+    ///
+    /// Unlike [`run`](Self::run) this performs no copy to an owned texture, so the caller must
+    /// signal its fence (and wait on it) after this returns: the draw is not followed by a copy.
+    pub fn run_into(
+        &mut self,
+        device: &ID3D11Device,
+        ctx: &ID3D11DeviceContext,
+        src: &ID3D11Texture2D,
+        w: u32,
+        h: u32,
+        dst: &ID3D11RenderTargetView,
+    ) -> Result<(), BoxError> {
         let params = Params {
             scale: 80.0 / self.white_nits,
             knee: 0.75,
@@ -283,7 +334,7 @@ impl ToneMapper {
             ctx.PSSetShader(&self.ps, None);
             ctx.PSSetShaderResources(0, Some(&[Some(srv)]));
             ctx.PSSetConstantBuffers(0, Some(&[Some(self.cbuf.clone())]));
-            ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+            ctx.OMSetRenderTargets(Some(&[Some(dst.clone())]), None);
             ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
                 TopLeftX: 0.0,
                 TopLeftY: 0.0,
@@ -296,7 +347,7 @@ impl ToneMapper {
             ctx.PSSetShaderResources(0, Some(&[None]));
             ctx.OMSetRenderTargets(None, None);
         }
-        Ok(out.clone())
+        Ok(())
     }
 
     /// Copies the last tone-mapped picture to the CPU: calls `row(y, bytes)` for every row (BGRA).
@@ -304,12 +355,25 @@ impl ToneMapper {
         &mut self,
         device: &ID3D11Device,
         ctx: &ID3D11DeviceContext,
-        mut row: impl FnMut(usize, &[u8]),
+        row: impl FnMut(usize, &[u8]),
     ) -> Result<(), BoxError> {
         let Some((w, h, out, _)) = self.out.as_ref() else {
             return Ok(());
         };
-        let (w, h) = (*w, *h);
+        let (w, h, out) = (*w, *h, out.clone());
+        self.read_texture(device, ctx, &out, w, h, row)
+    }
+
+    /// Copies `tex` (BGRA8) to a reusable staging texture and calls `row(y, bytes)` for every row.
+    pub fn read_texture(
+        &mut self,
+        device: &ID3D11Device,
+        ctx: &ID3D11DeviceContext,
+        tex: &ID3D11Texture2D,
+        w: u32,
+        h: u32,
+        mut row: impl FnMut(usize, &[u8]),
+    ) -> Result<(), BoxError> {
         if self
             .staging
             .as_ref()
@@ -330,16 +394,16 @@ impl ToneMapper {
                 CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
                 MiscFlags: 0,
             };
-            let mut tex = None;
+            let mut staging_tex = None;
             // SAFETY: plain resource creation.
-            unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex))? };
-            self.staging = Some((w, h, tex.ok_or("no staging texture")?));
+            unsafe { device.CreateTexture2D(&desc, None, Some(&mut staging_tex))? };
+            self.staging = Some((w, h, staging_tex.ok_or("no staging texture")?));
         }
         let (_, _, staging) = self.staging.as_ref().expect("made above");
         // SAFETY: the staging texture is mapped for reading and unmapped before returning; rows are
         // read within the mapped pitch.
         unsafe {
-            ctx.CopyResource(staging, out);
+            ctx.CopyResource(staging, tex);
             let mut m = D3D11_MAPPED_SUBRESOURCE::default();
             ctx.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
             let base = m.pData as *const u8;

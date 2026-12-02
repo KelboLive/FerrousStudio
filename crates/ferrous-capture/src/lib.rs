@@ -13,6 +13,9 @@ pub mod text;
 #[cfg(windows)]
 pub(crate) use ferrous_link::gpu_ring;
 #[cfg(windows)]
+mod cursor;
+mod dxgi;
+#[cfg(windows)]
 mod hdr;
 #[cfg(windows)]
 mod wgc;
@@ -277,6 +280,17 @@ pub fn create_source(
             *max_fps,
         )?),
         #[cfg(windows)]
+        SourceConfig::DxgiDisplayCapture {
+            monitor_index,
+            capture_cursor,
+            max_fps,
+        } => Box::new(dxgi::DxgiDisplaySource::monitor(
+            *monitor_index,
+            *capture_cursor,
+            ctx.fps,
+            *max_fps,
+        )?),
+        #[cfg(windows)]
         SourceConfig::WindowCapture {
             title_contains,
             capture_cursor,
@@ -302,6 +316,7 @@ pub fn create_source(
         )),
         #[cfg(not(windows))]
         SourceConfig::DisplayCapture { .. }
+        | SourceConfig::DxgiDisplayCapture { .. }
         | SourceConfig::WindowCapture { .. }
         | SourceConfig::GameCapture { .. } => {
             anyhow::bail!("screen and window capture are only available on Windows")

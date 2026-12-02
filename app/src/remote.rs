@@ -96,7 +96,9 @@ fn input_kind(src: &SourceConfig) -> std::borrow::Cow<'static, str> {
     std::borrow::Cow::Borrowed(match src {
         // OBS plugin sources report their real OBS kind.
         SourceConfig::ObsPlugin { type_id, .. } => return std::borrow::Cow::Owned(type_id.clone()),
-        SourceConfig::DisplayCapture { .. } => "monitor_capture",
+        SourceConfig::DisplayCapture { .. } | SourceConfig::DxgiDisplayCapture { .. } => {
+            "monitor_capture"
+        }
         SourceConfig::WindowCapture { .. } => "window_capture",
         SourceConfig::GameCapture { .. } => "game_capture",
         SourceConfig::Image { .. } => "image_source",

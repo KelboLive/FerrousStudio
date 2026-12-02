@@ -19,6 +19,8 @@ Local artifacts:
   once a second while the canvas is still; the receiver's 3 s stall watchdog stays satisfied.
 - Recordings/streams keep constant-rate repeats; only Links hold.
 - Catch-up is capped at 8 frames, so a paused/held output cannot burst a backlog of repeats.
+- The Link push gate is tick-based with no wall-clock skip, so a slow tick cannot leave a 33 ms gap
+  between sends.
 - Encoder log now includes `held`:
   `GPU encoder: 2560x1440: … frames encoded, … repeated, … held, … skipped, … KB out`.
 - Link JPEG/Lossless workers are sized to the frequency CCD and run below normal priority.
@@ -125,6 +127,24 @@ Local artifacts:
   script matches within 2 Hz). Do not use `-Refresh` as a gaming fix; 240 Hz is fixed. The probe is
   session-only and restores the original mode in `finally`; if force-killed, `-Restore` reapplies
   the snapshot under `%TEMP%`.
+
+### Raw DXGI follow-up (2026-12-02)
+
+- The earlier full-screen DXGI zero-frame run was a **sleeping display**, not wrapper starvation:
+  DXGI Desktop Duplication delivers `acquired 0/s` and `timeouts 60/s` while the panel is off, while
+  WGC keeps composing off-screen and still captures. The `windows-capture` wrapper was not the cause.
+- Raw `IDXGIOutputDuplication` (non-blocking `AcquireNextFrame(0)`, immediate `ReleaseFrame`, the
+  adapter that owns the output, per-monitor HDR, tone-map into the ring slot, GDI cursor) at
+  2560×1440, 240 Hz HDR, 60 fps canvas, display awake, full-screen `ffplay` testsrc:
+  `dxgi capture: 2560x1440 acquired 60/s, published 60/s, dropped 0/s, timeouts 0/s, lost 0/s, tone-mapped 60/s, HDR, max gap 17.4 ms, path gpu`.
+- The DXGI source holds `ES_DISPLAY_REQUIRED` while it runs. That prevents a new sleep but does not
+  wake an already-off panel; an off display still needs a wake, a dummy plug, or a WGC fallback.
+- Regression: `tools/dxgi-capture-check.ps1` (pass = published ≥ 55/s, no 3 consecutive zero
+  samples; `-WithFFplay` is the full-screen reproducer). It wakes the display first because DXGI
+  stops when the panel is off.
+- The 6.9 %/7.2 % rows were low-damage/low-rate content, not API constants. At full-screen 60 fps,
+  WGC window was ~31.9 % and DXGI ~17.6 % in the older content; the decisive metric is game frame
+  time with capture off vs on.
 
 ## Important environment note
 

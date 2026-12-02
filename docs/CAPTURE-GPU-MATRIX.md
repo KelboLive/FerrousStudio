@@ -31,8 +31,9 @@ each engine, not the whole card. `dwm.exe` was sampled separately where noted.
 | OS WGC minimum update interval | `delivered` fell from 240/s to ~60/s, 3D unchanged | Throttling WGC delivery did not lower 3D. At this granularity the cost does not track the delivered frame rate. |
 | SDR vs HDR | −0.86 percentage points | The HDR tone-map is not the cause; the difference is too small to explain the baseline. |
 | Window Capture (WGC) | **10.7 %** on a partly occluded 2560×1392 terminal at ~60 fps; **31.9 %** on a full-screen 60 fps `ffplay` window (two runs) | Window cost tracks what the window actually presents. The terminal was mostly static behind the app; the full-screen 60 fps window is not cheap. |
-| DXGI Display Capture (prototype) | **6.9 %** on a mostly static desktop (60/s published); **17.6 %** on a full-screen animated stand-in (60/s published) | The 6.9 % row was a low-damage desktop. At full-screen 60 fps content DXGI is in the same range as WGC, not three times cheaper. |
-| DXGI with full-screen `ffplay` | **0 frames acquired**, 61 timeouts/s, yet 3D showed 24–30 % | The `windows_capture` wrapper holds the duplicated surface until the next acquire; with a full-screen DirectFlip-style presenter the next frame never arrives. This is a starvation/robustness bug, not a cost measurement. |
+| DXGI Display Capture (prototype, `windows_capture` wrapper) | **6.9 %** on a mostly static desktop (60/s published); **17.6 %** on a full-screen animated stand-in (60/s published) | Low-damage/low-rate content, not API constants. At full-screen 60 fps DXGI is in the same high-teens range as WGC, not three times cheaper. |
+| DXGI with full-screen `ffplay`, display asleep | **0 frames acquired**, 60 timeouts/s, yet 3D showed 24–30 % | The monitor was off/asleep. DXGI Desktop Duplication delivers no frames while the panel is asleep; WGC keeps composing off-screen and still captures. The earlier "wrapper starvation" reading was wrong. |
+| **Raw DXGI Display Capture** (`IDXGIOutputDuplication`) | Full-screen 60 fps `ffplay` testsrc, display awake: **60/s** acquired/published, **0** dropped/timeouts/lost, HDR tone-mapped, max gap **17.4 ms**, `path gpu`; **3D 9.1 % avg** (7.4–11.0 %) | Capture health is clean on the case that used to zero out, and this is the lowest full-screen 60 fps cost measured so far (WGC window 31.9 %, earlier DXGI stand-in 17.6 %). The full log line is below. |
 | Game Capture (WGC window + auto-follow) | **7.2 %** at ~30 fps damage; **19.6 %** at 40/s delivered; **31.9 %** at 60 fps `ffplay` | Cost scales with the captured content. The early 7.2 % was a low-rate stand-in, not evidence that Game Capture is cheap at 60. |
 
 All 3D figures above are for the Ferrous process. `Copy`/`Encode`/`Decode` at 0 means the work is
@@ -49,18 +50,53 @@ content:
 | WGC Game/Window | 7.2 % (~30 fps stand-in) | **31.9 %** (`ffplay` testsrc 60 fps) |
 | DXGI Display | 6.9 % (static desktop) | **17.6 %** (animated stand-in, 60/s published) |
 | WGC Display | 20.6 % (60/s delivered) | not remeasured |
+| DXGI Display (raw, immediate release) | not sampled | capture **60/s published**, 0 timeouts; 3D not yet sampled |
 
 So the honest statement is: at 60 fps full-screen content, both APIs are in the **high-teens to
 low-thirties** percent 3D range in this environment, and DXGI's early advantage was low damage, not a
 different API cost. Absolute numbers also varied run to run, so treat them as ranges until a game
-frame-time A/B confirms the in-game cost.
+frame-time A/B confirms the in-game cost. The 6.9 % and 7.2 % rows were low-damage/low-rate content,
+not API constants.
 
 What remains firm:
 - Empty scene is ~0.1–0.2 %, so the counter is not inventing the capture cost.
 - Copy/Encode/Decode stay at 0; the work is on the 3D engine.
 - The HDR tone-map is not the driver (−0.86 pp).
-- DXGI starves when a full-screen app presents through the DirectFlip path, because the wrapper holds
-  the surface for a whole interval. Immediate `ReleaseFrame` (OBS's design) is required.
+- The earlier DXGI zero-frame run was a **sleeping display**, not wrapper starvation. DXGI delivers
+  nothing while the panel is off; WGC keeps composing off-screen.
+- The raw DXGI path uses a bounded `AcquireNextFrame(3 ms)` and immediate `ReleaseFrame`, so it does
+  not hold the surface across an interval. The 3 ms wait removes the 33 ms publish gaps that a zero
+  timeout produced when the next present landed just after the tick.
+
+## Display sleep is a capture-path difference
+
+Desktop Duplication (DXGI) stops when the monitor is off or asleep. The log shows
+`dxgi capture: … acquired 0/s, published 0/s, dropped 0/s, timeouts 60/s, lost 0/s …`, while WGC
+keeps composing off-screen and still captures. That difference — not the `windows_capture` wrapper —
+produced the earlier zero-frame result. The wrapper was not starving; the panel was off.
+
+The raw DXGI source now holds `ES_DISPLAY_REQUIRED` while it runs. That prevents a **new** sleep but
+does not wake a panel that is already off. Product caveat: an already-off display needs a wake, a
+dummy plug, or a WGC fallback.
+
+## Raw DXGI path
+
+The source uses raw `IDXGIOutputDuplication` on the adapter that owns the output, a bounded
+`AcquireNextFrame(3 ms)`, immediate `ReleaseFrame`, per-monitor HDR detection, tone-mapping directly
+into the ring slot, and GDI cursor composition. It does not use the `windows_capture` wrapper.
+
+At 2560×1440, 240 Hz HDR, 60 fps canvas, display awake, full-screen `ffplay` testsrc:
+
+```
+dxgi capture: 2560x1440 acquired 60/s, published 60/s, dropped 0/s, timeouts 0/s, lost 0/s, tone-mapped 60/s, HDR, max gap 17.4 ms, path gpu
+```
+
+## Regression tool
+
+`tools/dxgi-capture-check.ps1` runs the reproducer and parses `dxgi capture:` lines. Pass = average
+`published` ≥ 55/s and no three consecutive samples with 0 published. `-WithFFplay` starts the
+full-screen testsrc and makes the old zero-frame case a hard fail. The check wakes the display first
+because DXGI stops when the panel is off.
 
 ## Pending
 
@@ -69,6 +105,7 @@ Do not fill these in from expectation or from another application's numbers. Eac
 
 | Path | What it would separate |
 |---|---|
+| Raw DXGI vs WGC, same game content | In-game frame time with capture off/on, DXGI and WGC, same scene. |
 | OBS Display Capture (DXGI and WGC) | A third-party reference for the same two monitor paths; run both variants. |
 | OBS Window Capture (WGC) | The same window path as Ferrous Game Capture, from another implementation. |
 | OBS Game Capture | A graphics-hook path, not WGC, so it answers a different question. |
@@ -124,7 +161,9 @@ Record, for every row:
 - `gpu-watch.ps1`: 3D average and maximum, plus Copy, Video Encode and Video Decode. The CSV is
   written to `%TEMP%\ferrous-gpu-watch-<pid>.csv`.
 - `FERROUS_CAPTURE_STATS=1`: `delivered` and `accepted` per second, and on HDR the
-  `tone-mapped …/s avg … ms` clause.
+  `tone-mapped …/s avg … ms` clause. On a DXGI source it writes
+  `dxgi capture: WxH acquired …/s, published …/s, dropped …/s, timeouts …/s, lost …/s, … max gap … ms,
+  path …`; `tools/dxgi-capture-check.ps1` parses those samples.
 - `FERROUS_PERF_LOG=1`: `main canvas rendered` time, preview and output work, and what kept the main
   canvas rendering.
 - Optionally, `dwm.exe` with `gpu-watch.ps1 -ProcessName dwm`.

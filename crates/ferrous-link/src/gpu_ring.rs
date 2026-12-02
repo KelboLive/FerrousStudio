@@ -9,9 +9,10 @@ use windows::core::{Interface, BOOL};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11Device, ID3D11Device5, ID3D11DeviceContext, ID3D11DeviceContext4, ID3D11Fence,
-    ID3D11Query, ID3D11Texture2D, D3D11_BIND_SHADER_RESOURCE, D3D11_FENCE_FLAG_SHARED,
-    D3D11_QUERY_DESC, D3D11_QUERY_EVENT, D3D11_RESOURCE_MISC_SHARED,
-    D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    ID3D11Query, ID3D11RenderTargetView, ID3D11Texture2D, D3D11_BIND_RENDER_TARGET,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_FENCE_FLAG_SHARED, D3D11_QUERY_DESC, D3D11_QUERY_EVENT,
+    D3D11_RESOURCE_MISC_SHARED, D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGIResource1};
@@ -64,6 +65,8 @@ unsafe impl Sync for SlotGuard {}
 struct Slot {
     id: u64,
     guard: Arc<SlotGuard>,
+    /// The same texture as a render target, so a capture can draw straight into the slot.
+    rtv: ID3D11RenderTargetView,
     seq: u64,
 }
 
@@ -140,7 +143,7 @@ impl Ring {
                 Quality: 0,
             },
             Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
             CPUAccessFlags: 0,
             MiscFlags: (D3D11_RESOURCE_MISC_SHARED.0 | D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0)
                 as u32,
@@ -157,6 +160,9 @@ impl Ring {
             let handle = unsafe {
                 resource.CreateSharedHandle(None, 0x8000_0001, windows::core::PCWSTR::null())?
             };
+            let mut rtv: Option<ID3D11RenderTargetView> = None;
+            // SAFETY: `tex` is a valid BGRA8 texture with BIND_RENDER_TARGET on this device.
+            unsafe { device.CreateRenderTargetView(&tex, None, Some(&mut rtv))? };
             slots.push(Slot {
                 id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                 guard: Arc::new(SlotGuard {
@@ -164,6 +170,7 @@ impl Ring {
                     handle,
                     _fence: fence.as_ref().map(|(f, _)| f.clone()),
                 }),
+                rtv: rtv.ok_or_else(windows::core::Error::empty)?,
                 seq: 0,
             });
         }
@@ -193,6 +200,27 @@ impl Ring {
         self.size
     }
 
+    /// Reserves the next slot nobody is still using. `None` when every slot is busy (the consumer is
+    /// far behind): the frame should then be dropped without doing any GPU work.
+    pub fn acquire(&mut self) -> Option<usize> {
+        let n = self.slots.len();
+        let i = (0..n)
+            .map(|k| (self.next + k) % n)
+            .find(|&i| Arc::strong_count(&self.slots[i].guard) == 1)?;
+        self.next = (i + 1) % n;
+        Some(i)
+    }
+
+    /// The texture of a reserved slot, so a capture can copy into it.
+    pub fn slot_texture(&self, i: usize) -> ID3D11Texture2D {
+        self.slots[i].guard._texture.clone()
+    }
+
+    /// The render target of a reserved slot, so a capture can draw into it directly.
+    pub fn slot_rtv(&self, i: usize) -> ID3D11RenderTargetView {
+        self.slots[i].rtv.clone()
+    }
+
     /// Copies `src` into the next slot nobody is still using and returns it as a frame. `None` when
     /// every slot is busy (the consumer is far behind): the frame is simply dropped.
     pub fn publish(
@@ -200,24 +228,28 @@ impl Ring {
         context: &ID3D11DeviceContext,
         src: &ID3D11Texture2D,
     ) -> windows::core::Result<Option<VideoFrame>> {
-        let n = self.slots.len();
-        let Some(i) = (0..n)
-            .map(|k| (self.next + k) % n)
-            .find(|&i| Arc::strong_count(&self.slots[i].guard) == 1)
-        else {
+        let Some(i) = self.acquire() else {
             return Ok(None);
         };
-        self.next = (i + 1) % n;
-        let slot = &mut self.slots[i];
         // SAFETY: both are textures of the same size and format on the same device and context.
         unsafe {
-            let dst: ID3D11Texture2D = slot.guard._texture.clone();
-            context.CopyResource(&dst, src);
+            context.CopyResource(&self.slot_texture(i), src);
         }
+        Ok(Some(self.publish_current(i, context)?))
+    }
+
+    /// Publishes a slot the caller has already drawn into (see [`Ring::acquire`]): signals the fence
+    /// and flushes, or waits for the draw when the device has no shared fence. No copy is made.
+    pub fn publish_current(
+        &mut self,
+        i: usize,
+        context: &ID3D11DeviceContext,
+    ) -> windows::core::Result<VideoFrame> {
+        let shared_fence = self.fence.as_ref().map(|(f, c4)| (f.clone(), c4.clone()));
         let mut fence = None;
-        if let Some((f, c4)) = &self.fence {
+        if let Some((f, c4)) = shared_fence {
             self.fence_value += 1;
-            // SAFETY: the fence belongs to this device; the flush sends the copy and the signal on
+            // SAFETY: the fence belongs to this device; the flush sends the draw and the signal on
             // their way, and the consumer's GPU waits for the value before reading the texture.
             unsafe {
                 c4.Signal(&f.fence, self.fence_value)?;
@@ -241,7 +273,7 @@ impl Ring {
             guard: slot.guard.clone(),
             fence,
         };
-        Ok(Some(VideoFrame::from_gpu(self.size.0, self.size.1, shared)))
+        Ok(VideoFrame::from_gpu(self.size.0, self.size.1, shared))
     }
 
     /// Without a shared fence: other devices only see the copy once the GPU has finished it.

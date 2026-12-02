@@ -2996,8 +2996,16 @@ impl FerrousApp {
                             ferrous_tiktok::PanelAction::GoLive => {
                                 self.request_start(crate::preflight::Kind::Stream)
                             }
-                            ferrous_tiktok::PanelAction::EndLive if streaming => {
-                                self.perform(HotkeyAction::ToggleStreaming)
+                            ferrous_tiktok::PanelAction::EndLive => {
+                                if streaming {
+                                    self.perform(HotkeyAction::ToggleStreaming)
+                                } else {
+                                    // A room can exist while the output is not streaming (creating, or
+                                    // waiting for the key). End it explicitly; otherwise End LIVE is a
+                                    // dead button in that state.
+                                    t.pending = false;
+                                    t.dock.stream_stopped();
+                                }
                             }
                             _ => {}
                         }
@@ -4783,7 +4791,8 @@ impl FerrousApp {
             }
             if part != PropsPart::Filters {
                 match &mut item.source {
-                    SourceConfig::DisplayCapture { monitor_index, capture_cursor, max_fps } => {
+                    SourceConfig::DisplayCapture { monitor_index, capture_cursor, max_fps }
+                    | SourceConfig::DxgiDisplayCapture { monitor_index, capture_cursor, max_fps } => {
                         ui.horizontal(|ui| {
                             let text = monitors
                                 .get(*monitor_index)

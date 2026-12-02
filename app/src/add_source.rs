@@ -119,6 +119,8 @@ impl Kind {
     pub fn of(cfg: &SourceConfig) -> Option<Kind> {
         Some(match cfg {
             SourceConfig::DisplayCapture { .. } => Kind::Display,
+            // The DXGI prototype is created by editing the scene file, not from this list.
+            SourceConfig::DxgiDisplayCapture { .. } => return None,
             SourceConfig::GameCapture { .. } => Kind::Game,
             SourceConfig::WindowCapture { .. } => Kind::Window,
             SourceConfig::Image { .. } => Kind::Image,

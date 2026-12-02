@@ -15,6 +15,17 @@ pub enum SourceConfig {
         #[serde(default)]
         max_fps: u32,
     },
+    /// Capture a whole monitor with DXGI Desktop Duplication instead of Windows Graphics Capture.
+    /// Prototype alternative to [`SourceConfig::DisplayCapture`].
+    DxgiDisplayCapture {
+        monitor_index: usize,
+        /// Accepted for parity; the prototype does not compose the cursor (Desktop Duplication
+        /// leaves it out of the desktop surface).
+        capture_cursor: bool,
+        /// Most pictures a second to acquire; 0 = automatic (60 Hz, capped at 60 Hz).
+        #[serde(default)]
+        max_fps: u32,
+    },
     /// Capture a single window (matched by a substring of its title).
     WindowCapture {
         title_contains: String,
@@ -140,6 +151,7 @@ impl SourceConfig {
     pub fn kind_label(&self) -> &'static str {
         match self {
             SourceConfig::DisplayCapture { .. } => "Display Capture",
+            SourceConfig::DxgiDisplayCapture { .. } => "Display Capture (DXGI)",
             SourceConfig::WindowCapture { .. } => "Window Capture",
             SourceConfig::GameCapture { .. } => "Game Capture",
             SourceConfig::Image { .. } => "Image",
@@ -1138,6 +1150,7 @@ impl SceneCollection {
             let live = matches!(
                 item.source,
                 SourceConfig::DisplayCapture { .. }
+                    | SourceConfig::DxgiDisplayCapture { .. }
                     | SourceConfig::WindowCapture { .. }
                     | SourceConfig::GameCapture { .. }
                     | SourceConfig::VideoDevice { .. }

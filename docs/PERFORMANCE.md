@@ -38,6 +38,10 @@ one-off measurements so they do not slow CI.
 
 ## Fixed in this pass
 
+- **DXGI capture holds the display awake while it runs.** A DXGI Desktop Duplication source requests
+  `ES_DISPLAY_REQUIRED`, so it cannot enter the sleep state where DXGI stops delivering frames while
+  WGC keeps composing off-screen. This prevents a new sleep; it does not wake an already-off panel,
+  so that still needs a wake, a dummy plug or a WGC fallback.
 - **An idle Link no longer keeps the compositor awake.** A Program Link with no connected receiver
   used to force a full 60 fps composite, and a zero-copy Hardware Link created its GPU encoder at
   startup, which the engine counted as "encoding" even before anyone connected. The engine now treats
@@ -138,6 +142,12 @@ baseline and compare a change against it rather than assuming it identifies a ca
 rows, the capture paths still to measure and the reproduction steps are in
 [`CAPTURE-GPU-MATRIX.md`](CAPTURE-GPU-MATRIX.md).
 
+A raw `IDXGIOutputDuplication` path now publishes cleanly on the full-screen reproducer
+(`dxgi capture: … acquired 60/s, published 60/s, … timeouts 0/s … path gpu`), but its 3D cost is not
+yet sampled. DXGI stops delivering when the display sleeps; WGC does not. Treat the 6.9 %/7.2 % early
+rows as low-damage content, not API constants, and compare game frame time with capture off vs on
+rather than trusting the per-process 3D share.
+
 For logs, set the environment variables before starting the app:
 
 - `FERROUS_PERF_LOG=1` writes a 5-second summary with frame rate, where frame time went (including
@@ -145,9 +155,13 @@ For logs, set the environment variables before starting the app:
   rendering.
 - `FERROUS_CAPTURE_STATS=1` writes
   `capture: WxH delivered …/s, accepted …/s, tone-mapped …/s avg … ms, path gpu|cpu`; the tone-mapped
-  clause appears only on an HDR capture.
+  clause appears only on an HDR capture. On a DXGI source it writes
+  `dxgi capture: WxH acquired …/s, published …/s, dropped …/s, timeouts …/s, lost …/s, … max gap … ms, path …`.
 - The GPU encoder summary now includes `held`, for ticks where a static Hardware Link reused its
   last picture instead of encoding again.
+- `tools/dxgi-capture-check.ps1` is the DXGI regression check: pass is average `published` ≥ 55/s
+  with no three consecutive zero samples, and `-WithFFplay` runs the full-screen reproducer. It wakes
+  the display first because DXGI delivers nothing while the panel is off.
 
 The log is `%APPDATA%\Ferrous Studio\ferrous-studio.log`.
 
