@@ -60,6 +60,10 @@ param(
     [int]$Width = 0,
     [int]$Height = 0,
 
+    # Stand-in damage rate. 60 matches the capture standard; 30 is cheaper.
+    [ValidateRange(1, 240)]
+    [int]$StandInFps = 60,
+
     # Ferrous client area after launch (the baseline uses 1280x760).
     [ValidateRange(640, 3840)]
     [int]$ClientWidth = 1280,
@@ -79,6 +83,9 @@ param(
 
     # gpu-watch exits 2 if 3D average or max exceeds this; 0 = no check.
     [double]$Warn3D = 0,
+
+    # Also log capture delivered/accepted rates and the perf breakdown.
+    [switch]$CaptureStats,
 
     # Require the primary display at this refresh rate (0 = do not check).
     [int]$RequireHz = 240,
@@ -461,6 +468,7 @@ if ($startStandIn) {
         "-Title", "`"$StandInTitle`"",
         "-Width", "$Width",
         "-Height", "$Height",
+        "-Fps", "$StandInFps",
         "-ParentPid", "$PID"
     )
     $standInProcess = Start-Process -FilePath $PwshPath -ArgumentList $standInArgs -PassThru -WindowStyle Hidden
@@ -544,7 +552,7 @@ $header = @(
     ("scene:     {0}" -f $scenePath),
     ("program:   '{0}'" -f $Program),
     ("title:     '{0}'" -f $Title),
-    ("stand-in:  {0}" -f ($(if ($standInWindow) { "'$StandInTitle' $($standInWindow.Width)x$($standInWindow.Height)" } else { "none" }))),
+    ("stand-in:  {0}" -f ($(if ($standInWindow) { "'$StandInTitle' $($standInWindow.Width)x$($standInWindow.Height) @ $StandInFps fps" } else { "none" }))),
     ("display:   {0}x{1} @ {2} Hz" -f $displayWidth, $displayHeight, $displayHz),
     ("client:    {0}x{1}" -f $ClientWidth, $ClientHeight),
     ("sampling:  {0} s every {1} s" -f $Seconds, $Interval),
@@ -560,22 +568,37 @@ $watchExit = 0
 $appProcess = $null
 try {
     Write-Step "launching $ExePath (FERROUS_CONFIG_DIR=$ConfigDir)"
+    $appEnv = @{ FERROUS_CONFIG_DIR = $ConfigDir }
+    if ($CaptureStats) {
+        $appEnv.FERROUS_CAPTURE_STATS = "1"
+        $appEnv.FERROUS_PERF_LOG = "1"
+    }
     $startParams = @{
         FilePath         = $ExePath
         WorkingDirectory = $RepoRoot
         PassThru         = $true
     }
     if ((Get-Command Start-Process).Parameters.ContainsKey("Environment")) {
-        $startParams.Environment = @{ FERROUS_CONFIG_DIR = $ConfigDir }
+        $startParams.Environment = $appEnv
         $appProcess = Start-Process @startParams
     } else {
         $previousConfigDir = $env:FERROUS_CONFIG_DIR
+        $previousStats = $env:FERROUS_CAPTURE_STATS
+        $previousPerf = $env:FERROUS_PERF_LOG
         try {
             $env:FERROUS_CONFIG_DIR = $ConfigDir
+            if ($CaptureStats) {
+                $env:FERROUS_CAPTURE_STATS = "1"
+                $env:FERROUS_PERF_LOG = "1"
+            }
             $appProcess = Start-Process @startParams
         } finally {
             if ($null -eq $previousConfigDir) { Remove-Item Env:FERROUS_CONFIG_DIR -ErrorAction SilentlyContinue }
             else { $env:FERROUS_CONFIG_DIR = $previousConfigDir }
+            if ($null -eq $previousStats) { Remove-Item Env:FERROUS_CAPTURE_STATS -ErrorAction SilentlyContinue }
+            else { $env:FERROUS_CAPTURE_STATS = $previousStats }
+            if ($null -eq $previousPerf) { Remove-Item Env:FERROUS_PERF_LOG -ErrorAction SilentlyContinue }
+            else { $env:FERROUS_PERF_LOG = $previousPerf }
         }
     }
 
