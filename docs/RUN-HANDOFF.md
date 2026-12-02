@@ -81,6 +81,23 @@ Local artifacts:
   `%TEMP%\ferrous-ui-test\ui-capture-new2.png` (the unrelated Windows Security prompt for the OBS
   host covers the preview centre).
 
+## Portable 1.1.6 validation (2026-12-02)
+
+- Extracted the portable zip to `%TEMP%\ferrous-rc-1.1.6` and ran it with a temp config (no
+  install, registry, shortcut or firewall changes to the real app). `FileVersion/ProductVersion`
+  are **1.1.6**.
+- Clean `PrintWindow` capture (excludes the Windows secure-desktop prompt):
+  `%TEMP%\ferrous-rc-1.1.6\rc-printwindow.png`. Shows the 1.1.6 chip, Studio Glass, visible tab
+  bars, new controls order, vertical mixer strips, rounded preview and status bar.
+- 10-minute idle soak, 10 s samples: CPU **0.01–0.81% of all cores (avg 0.14%)**, working set
+  **353.2–353.6 MB**, private **573.0–574.7 MB**, threads 65→63, handles 913→910, always
+  responding. No crash or leak trend.
+- Idle 3D engine on repeated direct `Get-Counter` samples: **0.08–0.21%**. Note: one wildcard
+  sample in the soak produced impossible >100% spikes; direct 2 s samples confirm the low figure.
+  Treat the soak CSV’s GPU max column as unreliable, not as real load.
+- Installer/uninstaller prompt was **not** exercised: Windows Sandbox is unavailable on this
+  machine (`Class not registered`). Run the setup when at the PC, or in a VM.
+
 ## Important environment note
 
 This OpenCode session starts every process with affinity `0xFFFF0000` (system mask is all 32 CPUs,
