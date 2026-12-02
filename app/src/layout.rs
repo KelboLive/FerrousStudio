@@ -484,11 +484,17 @@ pub fn parse(s: &str) -> Option<DockState<Dock>> {
 // -------------------------------------------------------------------- style
 
 /// Dock chrome matched to the Ferrous theme, with accent-coloured snap guides.
+///
+/// Every shell (Graphite, Glass, Broadcast) shares this one tab header: the same
+/// 34px bar, a clean active label marked by a 2px accent underline rather than a
+/// pill, muted inactive labels and a tinted hover. Only the radii and colours
+/// differ per shell, because the theme tokens they come from do; the tab body
+/// beneath the header is a hairline-bordered tile using the theme's radius.
 pub fn style(egui_style: &egui::Style) -> Style {
     let mut s = Style::from_egui(egui_style);
     let accent = theme::accent();
     // Tight, so tiles use the screen rather than gaps (tabs only where a tile holds several docks).
-    s.dock_area_padding = Some(Margin::same(3));
+    s.dock_area_padding = Some(Margin::same(4));
     s.main_surface_border_stroke = Stroke::NONE;
 
     s.separator.width = 3.0;
@@ -498,11 +504,11 @@ pub fn style(egui_style: &egui::Style) -> Style {
     s.separator.color_dragged = accent;
 
     s.tab_bar.bg_fill = theme::chrome();
-    s.tab_bar.height = 22.0;
+    s.tab_bar.height = theme::tab_height();
     s.tab_bar.hline_color = theme::border();
     s.tab_bar.corner_radius = CornerRadius {
-        nw: 5,
-        ne: 5,
+        nw: theme::radius_sm() as u8,
+        ne: theme::radius_sm() as u8,
         sw: 0,
         se: 0,
     };
@@ -510,35 +516,37 @@ pub fn style(egui_style: &egui::Style) -> Style {
     let tab = |bg: Color32, text: Color32, outline: Color32| egui_stack::TabInteractionStyle {
         outline_color: outline,
         corner_radius: CornerRadius {
-            nw: 4,
-            ne: 4,
+            nw: theme::radius_sm() as u8,
+            ne: theme::radius_sm() as u8,
             sw: 0,
             se: 0,
         },
         bg_fill: bg,
         text_color: text,
     };
+    // The active tab is a plain label over the bar; the accent underline drawn by
+    // `hline_below_active_tab_name` is what marks it, so no outline and no heavy fill.
     s.tab.active = tab(
-        theme::tint(theme::panel(), 0.5),
+        theme::tint(theme::panel(), 0.35),
         theme::text(),
-        theme::border(),
+        Color32::TRANSPARENT,
     );
     s.tab.focused = tab(
-        theme::tint(theme::panel(), 0.5),
+        theme::tint(theme::panel(), 0.35),
         Color32::WHITE,
         accent.linear_multiply(0.8),
     );
     s.tab.hovered = tab(
-        theme::tint(theme::surface(), 0.7),
+        theme::tint(theme::surface(), 0.55),
         theme::text(),
-        theme::border(),
+        Color32::TRANSPARENT,
     );
-    s.tab.inactive = tab(theme::chrome(), theme::muted(), Color32::TRANSPARENT);
+    s.tab.inactive = tab(Color32::TRANSPARENT, theme::muted(), Color32::TRANSPARENT);
     s.tab.active_with_kb_focus = s.tab.active.clone();
     s.tab.focused_with_kb_focus = s.tab.focused.clone();
     s.tab.inactive_with_kb_focus = s.tab.inactive.clone();
     s.tab.hline_below_active_tab_name = true;
-    s.tab.tab_body.inner_margin = Margin::same(5);
+    s.tab.tab_body.inner_margin = Margin::same(theme::pad() as i8);
     // A tile without a tab bar is dragged by the strip holding its corner title.
     s.tab.tab_body.hidden_tab_bar_drag_height = Some(5.0 + crate::app::CORNER_TITLE_H);
     s.tab.tab_body.stroke = Stroke::new(
@@ -549,8 +557,12 @@ pub fn style(egui_style: &egui::Style) -> Style {
             theme::border()
         },
     );
-    let br = if theme::glassy() { 8 } else { 5 };
-    s.tab.tab_body.corner_radius = CornerRadius::same(br);
+    s.tab.tab_body.corner_radius = CornerRadius {
+        nw: theme::radius_sm() as u8,
+        ne: theme::radius_sm() as u8,
+        sw: theme::radius() as u8,
+        se: theme::radius() as u8,
+    };
     s.tab.tab_body.bg_fill = theme::tint(theme::panel(), 0.5);
 
     // The dock library's own "show tab bar" triangle would sit on a tile's corner title; tab bars

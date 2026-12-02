@@ -1,5 +1,6 @@
 use eframe::egui::{self, Color32, CornerRadius, Vec2};
 
+use crate::icons::{self, Icon};
 use crate::theme;
 
 pub fn fmt_duration(d: std::time::Duration) -> String {
@@ -7,31 +8,36 @@ pub fn fmt_duration(d: std::time::Duration) -> String {
     format!("{:02}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60)
 }
 
+/// A small status chip ("● LIVE 00:42", "REC 00:03:12").
 pub fn pill(ui: &mut egui::Ui, text: &str, color: Color32) {
     egui::Frame::new()
-        .fill(color.linear_multiply(0.18))
-        .stroke(egui::Stroke::new(1.0, color))
-        .corner_radius(CornerRadius::same(10))
+        .fill(color.linear_multiply(0.16))
+        .stroke(egui::Stroke::new(1.0, color.linear_multiply(0.85)))
+        .corner_radius(CornerRadius::same(theme::radius_sm() as u8))
         .inner_margin(egui::Margin::symmetric(8, 2))
         .show(ui, |ui| {
-            ui.label(egui::RichText::new(text).color(color).strong().small());
+            ui.label(
+                egui::RichText::new(text)
+                    .font(theme::font_ui(10.5))
+                    .color(color),
+            );
         });
 }
 
 /// A card's title; omitted inside a dock, whose tab already names it.
 pub fn dock_title(ui: &mut egui::Ui, text: &str) {
-    if !crate::theme::is_in_dock() {
+    if !theme::is_in_dock() {
         section_title(ui, text);
     }
 }
 
-/// A dock's bottom toolbar: a hairline, then one row of equal icon buttons that shrink together as the
-/// dock narrows (instead of wrapping onto a second line).
+/// A dock's bottom toolbar: a hairline, then one row of equal icon buttons that
+/// shrink together as the dock narrows (instead of wrapping onto a second line).
 pub struct Toolbar {
     size: Vec2,
 }
 
-pub const TOOLBAR_HEIGHT: f32 = 34.0;
+pub const TOOLBAR_HEIGHT: f32 = 38.0;
 
 pub fn toolbar(ui: &mut egui::Ui, count: usize, add: impl FnOnce(&mut egui::Ui, &Toolbar)) {
     let line = ui.available_rect_before_wrap();
@@ -40,22 +46,91 @@ pub fn toolbar(ui: &mut egui::Ui, count: usize, add: impl FnOnce(&mut egui::Ui, 
         line.top(),
         egui::Stroke::new(1.0, theme::border()),
     );
-    ui.add_space(5.0);
-    let gap = 4.0;
+    ui.add_space(6.0);
+    let gap = 6.0;
     let w = ((ui.available_width() - gap * (count.max(1) as f32 - 1.0)) / count.max(1) as f32)
-        .clamp(18.0, 32.0);
+        .clamp(20.0, 34.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
         add(
             ui,
             &Toolbar {
-                size: Vec2::new(w, 24.0),
+                size: Vec2::new(w, 26.0),
             },
         );
     });
 }
 
+/// What a [`Toolbar`] slot draws. A widget so `add_enabled` can suppress clicks.
+struct Tool<'a> {
+    size: Vec2,
+    icon: Option<Icon>,
+    glyph: Option<&'a str>,
+}
+
+impl egui::Widget for Tool<'_> {
+    fn ui(self, ui: &mut egui::Ui) -> egui::Response {
+        let (rect, resp) = ui.allocate_exact_size(self.size, egui::Sense::click());
+        let enabled = ui.is_enabled();
+        let radius = CornerRadius::same(theme::radius_sm() as u8);
+        if enabled && (resp.hovered() || resp.is_pointer_button_down_on()) {
+            let fill = if resp.is_pointer_button_down_on() {
+                theme::surface().lerp_to_gamma(Color32::WHITE, 0.10)
+            } else {
+                theme::surface()
+            };
+            ui.painter().rect_filled(rect, radius, fill);
+        }
+        let color = if enabled {
+            theme::text()
+        } else {
+            theme::muted().linear_multiply(0.5)
+        };
+        if let Some(icon) = self.icon {
+            let side = rect.width().min(rect.height()).min(16.0);
+            icons::paint(
+                ui.painter(),
+                egui::Rect::from_center_size(rect.center(), Vec2::splat(side)),
+                icon,
+                color,
+                1.7,
+            );
+        } else if let Some(glyph) = self.glyph {
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                glyph,
+                theme::font_ui(13.0),
+                color,
+            );
+        }
+        if resp.has_focus() {
+            ui.painter()
+                .rect_stroke(rect, radius, focus_stroke(), egui::StrokeKind::Inside);
+        }
+        if enabled && resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        resp
+    }
+}
+
 impl Toolbar {
+    /// A vector icon button. Preferred for new call sites.
+    pub fn icon(&self, ui: &mut egui::Ui, icon: Icon, tip: &str, enabled: bool) -> egui::Response {
+        ui.add_enabled(
+            enabled,
+            Tool {
+                size: self.size,
+                icon: Some(icon),
+                glyph: None,
+            },
+        )
+        .on_hover_text(tip)
+        .on_disabled_hover_text(tip)
+    }
+
+    /// A text/emoji glyph button; kept so old call sites keep working.
     pub fn button(
         &self,
         ui: &mut egui::Ui,
@@ -63,22 +138,23 @@ impl Toolbar {
         tip: &str,
         enabled: bool,
     ) -> egui::Response {
-        let b = egui::Button::new(egui::RichText::new(glyph).size(14.0))
-            .min_size(self.size)
-            .corner_radius(6);
-        ui.add_enabled(enabled, b)
-            .on_hover_text(tip)
-            .on_disabled_hover_text(tip)
+        ui.add_enabled(
+            enabled,
+            Tool {
+                size: self.size,
+                icon: None,
+                glyph: Some(glyph),
+            },
+        )
+        .on_hover_text(tip)
+        .on_disabled_hover_text(tip)
     }
 }
 
 pub fn section_title(ui: &mut egui::Ui, text: &str) {
-    ui.label(
-        egui::RichText::new(text.to_uppercase())
-            .small()
-            .strong()
-            .color(theme::muted()),
-    );
+    ui.add_space(2.0);
+    theme::label(ui, text);
+    ui.add_space(2.0);
 }
 
 /// The outline for a keyboard-focused widget. egui paints built-in widgets with the "active"
@@ -90,80 +166,141 @@ pub fn focus_stroke() -> egui::Stroke {
     )
 }
 
-/// Big primary action button (Start Streaming / Start Recording).
-/// (At a given height: shorter when its dock is short.)
-pub fn action_button_h(ui: &mut egui::Ui, text: &str, active: bool, height: f32) -> egui::Response {
+/// How a big action button is drawn.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    /// Start Streaming / Transition: accent filled, red while live.
+    Primary,
+    /// Start Recording: surface with a red dot; the outline turns red while recording.
+    Record,
+    /// Save Replay, virtual camera, Studio Mode.
+    Ghost,
+}
+
+/// The full action button: an optional icon (or record dot), a centred label, and
+/// hover, pressed, disabled and keyboard-focus states.
+pub fn action_button(
+    ui: &mut egui::Ui,
+    icon: Option<Icon>,
+    label: &str,
+    tone: Tone,
+    active: bool,
+    height: f32,
+) -> egui::Response {
     let size = Vec2::new(ui.available_width(), height);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
-    let base = if active {
-        theme::live()
-    } else {
-        theme::surface()
-    };
-    let fill = if resp.is_pointer_button_down_on() {
-        base.gamma_multiply(0.8)
-    } else if resp.hovered() {
-        base.lerp_to_gamma(egui::Color32::WHITE, 0.12)
-    } else {
-        base
-    };
+    let radius = CornerRadius::same(theme::radius_sm() as u8);
+    let down = resp.is_pointer_button_down_on();
+    let hover = resp.hovered();
     let p = ui.painter();
-    // Glass themes: the idle button is an accent gradient, the live one red.
-    let gradient = !active && theme::glassy();
-    if gradient {
-        let (a, b) = (theme::accent(), theme::accent2());
-        let lift = |c: egui::Color32| {
-            if resp.is_pointer_button_down_on() {
-                c.gamma_multiply(0.8)
-            } else if resp.hovered() {
-                c.lerp_to_gamma(egui::Color32::WHITE, 0.14)
-            } else {
-                c
-            }
-        };
-        theme::gradient_rect(
-            p,
-            rect.expand(1.0),
-            lift(a).gamma_multiply(0.35),
-            lift(b).gamma_multiply(0.35),
-            9.0,
-        );
-        theme::gradient_rect(p, rect, lift(a), lift(b), 8.0);
-    } else {
-        p.rect_filled(rect, 6.0, fill);
-    }
-    if !active && !gradient {
-        p.rect_stroke(
-            rect,
-            6.0,
-            egui::Stroke::new(1.0, theme::border()),
-            egui::StrokeKind::Inside,
-        );
-    }
-    // Centred in both directions, and shrunk to fit if the button is narrow.
-    let colour = if active {
-        egui::Color32::WHITE
-    } else if gradient {
-        theme::on(theme::accent().lerp_to_gamma(theme::accent2(), 0.5))
-    } else {
-        theme::text()
+
+    let lift = |c: Color32| {
+        if down {
+            c.gamma_multiply(0.82)
+        } else if hover {
+            c.lerp_to_gamma(Color32::WHITE, 0.10)
+        } else {
+            c
+        }
     };
-    let mut font = 15.0f32;
-    let mut galley = p.layout_no_wrap(text.to_string(), egui::FontId::proportional(font), colour);
-    let room = rect.width() - 16.0;
-    if galley.size().x > room && room > 0.0 {
-        font = (font * room / galley.size().x).max(9.0);
-        galley = p.layout_no_wrap(text.to_string(), egui::FontId::proportional(font), colour);
-    }
-    p.galley(rect.center() - galley.size() / 2.0, galley, colour);
+    let (ink, dot) = match tone {
+        Tone::Primary if active => {
+            p.rect_filled(rect, radius, lift(theme::live()));
+            (Color32::WHITE, None)
+        }
+        Tone::Primary => {
+            // Accent gradient: the one decorative use of colour, and it always
+            // means "the main action".
+            let (a, b) = (theme::accent(), theme::accent2());
+            theme::gradient_rect(
+                p,
+                rect.expand(1.0),
+                lift(a).gamma_multiply(0.30),
+                lift(b).gamma_multiply(0.30),
+                theme::radius_sm() + 1.0,
+            );
+            theme::gradient_rect(p, rect, lift(a), lift(b), theme::radius_sm());
+            (theme::on(a.lerp_to_gamma(b, 0.5)), None)
+        }
+        Tone::Record => {
+            let outline = if active {
+                theme::rec()
+            } else {
+                theme::border()
+            };
+            p.rect_filled(rect, radius, lift(theme::surface()));
+            p.rect_stroke(
+                rect,
+                radius,
+                egui::Stroke::new(1.0, outline),
+                egui::StrokeKind::Inside,
+            );
+            (theme::text(), Some(theme::rec()))
+        }
+        Tone::Ghost => {
+            p.rect_filled(rect, radius, lift(theme::surface()));
+            p.rect_stroke(
+                rect,
+                radius,
+                egui::Stroke::new(1.0, theme::border()),
+                egui::StrokeKind::Inside,
+            );
+            (theme::text(), None)
+        }
+    };
     if resp.has_focus() {
-        p.rect_stroke(rect, 8.0, focus_stroke(), egui::StrokeKind::Inside);
+        p.rect_stroke(rect, radius, focus_stroke(), egui::StrokeKind::Inside);
     }
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, text));
-    if resp.hovered() {
+
+    // Icon (or dot), then the label, as one group centred on both axes. The
+    // label shrinks rather than being clipped when the dock is narrow.
+    let weight = if matches!(tone, Tone::Primary | Tone::Record) {
+        13.5
+    } else {
+        12.5
+    };
+    let mut font = weight;
+    let mut galley = p.layout_no_wrap(label.to_owned(), theme::font_ui(font), ink);
+    let room = rect.width() - 20.0;
+    if galley.size().x > room && room > 0.0 {
+        font = (font * room / galley.size().x).max(10.0);
+        galley = p.layout_no_wrap(label.to_owned(), theme::font_ui(font), ink);
+    }
+    let lead = if icon.is_some() {
+        14.0
+    } else if dot.is_some() {
+        8.0
+    } else {
+        0.0
+    };
+    let gap = if lead > 0.0 { 8.0 } else { 0.0 };
+    let total = lead + gap + galley.size().x;
+    let left = rect.center().x - total / 2.0;
+    let cy = rect.center().y;
+    match (icon, dot) {
+        (Some(icon), _) => icons::paint(
+            p,
+            egui::Rect::from_center_size(egui::pos2(left + lead / 2.0, cy), Vec2::splat(14.0)),
+            icon,
+            ink,
+            1.7,
+        ),
+        (None, Some(color)) => {
+            p.circle_filled(egui::pos2(left + lead / 2.0, cy), 4.0, color);
+        }
+        (None, None) => {}
+    }
+    p.galley(
+        egui::pos2(left + lead + gap, cy - galley.size().y / 2.0),
+        galley,
+        ink,
+    );
+
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, label));
+    if hover {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    tip(resp, text)
+    tip(resp, label)
 }
 
 /// What a setting or button does, shown when hovering its label. Keyed by
@@ -218,14 +355,14 @@ pub fn hint(label: &str) -> Option<&'static str> {
         "Start Streaming" | "Stop Streaming" => "Goes live to the main server and every enabled destination, or ends the stream.",
         "Start Recording" | "Stop Recording" => "Saves the program to a file in the recordings folder.",
         "Start Replay Buffer" | "Stop Replay Buffer" => "Keeps the last few seconds in memory so you can save a replay of something that just happened.",
-        "💾 Save Replay" => "Writes the replay buffer to a file now.",
+        "Save Replay" => "Writes the replay buffer to a file now.",
         "Studio Mode" | "Exit Studio Mode" => "Edit the next scene in a separate preview, then send it live with Transition.",
         "Transition ▶" => "Switches the live program to the scene being edited, using the selected transition.",
         "Enable preview" => "Draws the program in the preview. Turning it off saves CPU and GPU; streaming and recording are unaffected.",
         "Enable remote control server" => "Lets apps such as Stream Deck control Ferrous Studio. By default only apps on this PC can connect.",
         "Let other PCs on my network connect" => "Off: only apps on this PC can connect. On: any PC on your network can, with the password. A password is required.",
         "Current scene only" => "Shows only this scene's sources in the Performance monitor instead of every source.",
-        "🔒 Lock layout" => "Stops docks from being dragged, resized or closed by accident.",
+        "Lock layout" => "Stops docks from being dragged, resized or closed by accident.",
         "Send audio from" => "Sends a mixer track's audio to the receiving PC along with the video.",
         "Read from file" => "Takes the text from a file and updates it whenever the file changes.",
         "Show" => "Reveals the hidden value.",

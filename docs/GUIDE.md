@@ -212,8 +212,10 @@ tell a network problem from an encoder problem.
 - In the **mixer**, arrow keys change a focused fader by 0.5 dB; **Home** returns it to 0 dB.
 - **Ctrl+K** opens the command palette. **Ctrl+,** opens Settings. **Ctrl+Z / Ctrl+Shift+Z** undo and
   redo. **F2** renames a scene or source.
-- **Settings → General** has interface zoom, high-contrast colours, colour-blind-friendly meters and
-  reduce motion. Screen readers get names, roles and states through Windows accessibility.
+- **Settings → General** has the three interface styles (**Graphite**, **Studio Glass** and
+  **Broadcast**), the panel style for Studio Glass, interface zoom, high-contrast colours, the
+  animation setting and colour-blind-friendly meters. Screen readers get names, roles and states
+  through Windows accessibility.
 
 ## 12. Troubleshooting
 
@@ -227,7 +229,7 @@ tell a network problem from an encoder problem.
 | The stream key is rejected | Copy it again from the service's dashboard; it is long and easy to truncate. Check the server and your upload speed. |
 | Ferrous Link cannot find the other PC | Same LAN? Firewall allowing Ferrous Studio? Try the computer name or address. Both PCs on the same build (protocol v4)? |
 | Ferrous Link connects but there is no picture | Check the sender's target, codec and whether its preview is moving. Hardware codec needs a working encoder on the sender. |
-| Everything is too small | Ctrl and + zooms; Settings → General has Interface size and High-contrast colours. |
+| Everything is too small | Ctrl and + zooms; Settings → General has Interface size, interface styles and High-contrast colours. |
 | Something is broken and I want help | **Help → Save diagnostics…** writes a zip with the log, settings (passwords, keys and PINs removed), monitors and encoder results. Attach it to an issue. |
 
 ## 13. Files, privacy and updates

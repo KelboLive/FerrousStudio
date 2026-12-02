@@ -3,6 +3,30 @@
 Newest first. Each entry lists what changed for users; the detail and test evidence live in
 [`docs/PROGRESS.md`](docs/PROGRESS.md).
 
+## Unreleased - the interface styles release
+
+The old theme list is gone. The three concept directions are now the only styles, and each one is a
+complete look.
+
+### UI
+- **Three interface styles**: **Graphite**, **Studio Glass** and **Broadcast**, from the design
+  concepts. Settings → General previews the style as you click and keeps it when you press OK; the
+  previous theme ids migrate to the closest new style, so saved settings keep working.
+- **Studio Glass** panel styles: Solid, Frosted and Full glass over the static backdrop; Full adds the
+  light sheen and bright edge.
+- **Static backdrops**: the Studio Glass glows are painted once and hold still; the drifting, raining
+  and twinkling backgrounds are gone, so an idle window stops repainting for the backdrop.
+- **System typography**: Segoe UI / Semibold / Consolas loaded from the OS with an egui fallback, one
+  type scale (Small 10.5, Body/Button 12.5, Heading 16, Monospace 12, display 26, caption 10.5, dock 10).
+- **Vector icons**: monochrome shapes drawn with the egui shape tessellator on a 16×16 grid; no icon
+  font and no texture.
+- Buttons, toolbars and source menus use the vector icons; the source context menu leads with Raise /
+  Lower.
+- Keyboard focus, hover, pressed and disabled states on every new control.
+
+### Performance
+- No animated backdrop: an idle window no longer schedules backdrop animation repaints.
+
 ## v1.1.1 - the performance and field-fix release
 
 This release is about cost, not features. The compositor, captures and audio engine stop working

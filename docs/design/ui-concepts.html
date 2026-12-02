@@ -1,0 +1,950 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ferrous Studio — UI concepts</title>
+<style>
+  /* ============================================================ tokens */
+  :root{
+    color-scheme: dark;
+    --font: "Segoe UI Variable Text", "Segoe UI", -apple-system, system-ui, sans-serif;
+    --display: "Segoe UI Variable Display", "Segoe UI", -apple-system, system-ui, sans-serif;
+    --radius: 12px;
+    --radius-sm: 8px;
+    --head-bg: #0e1116;
+    --shadow: 0 24px 60px rgba(0,0,0,.5);
+    --btn-bg: linear-gradient(135deg, var(--accent), var(--accent2));
+    --btn-ink: var(--on-accent);
+    --btn-shadow: 0 8px 22px rgba(0,0,0,.35);
+    --blur: none;
+    --tracking: .085em;
+  }
+  body[data-style="graphite"]{
+    --bg:#08090c; --app:#0b0d11; --panel:#101318; --panel2:#14181f; --surface:#191e26;
+    --line:#242b36; --line-soft:#1a2029;
+    --text:#e9edf4; --muted:#8b95a7; --faint:#5d6879;
+    --accent:#6aa7ff; --accent2:#a78bfa; --accent-soft:rgba(106,167,255,.13); --on-accent:#07101f;
+    --live:#ff4d57; --ok:#42d392; --warn:#f5c451;
+  }
+  body[data-style="glass"]{
+    --bg:#05030c; --app:#06030f; --panel:rgba(23,17,42,.58); --panel2:rgba(30,22,56,.55); --surface:rgba(255,255,255,.055);
+    --line:rgba(185,167,255,.17); --line-soft:rgba(255,255,255,.07);
+    --text:#f1ecff; --muted:#b4a7d1; --faint:#8b7aa9;
+    --accent:#c084fc; --accent2:#5eead4; --accent-soft:rgba(192,132,252,.16); --on-accent:#170a2b;
+    --live:#ff5a6e; --ok:#4ade80; --warn:#fbbf24;
+    --radius:16px; --radius-sm:11px; --head-bg:rgba(255,255,255,.028);
+    --shadow:0 30px 80px rgba(0,0,0,.55);
+    --blur: blur(22px) saturate(140%);
+  }
+  body[data-style="broadcast"]{
+    --bg:#0a0a0b; --app:#0e0e10; --panel:#141416; --panel2:#17171a; --surface:#1e1e22;
+    --line:#2d2d34; --line-soft:#232327;
+    --text:#ffffff; --muted:#9c9ca6; --faint:#6a6a74;
+    --accent:#ff3b30; --accent2:#ff8a3d; --accent-soft:rgba(255,59,48,.15); --on-accent:#ffffff;
+    --live:#ff3b30; --ok:#34d399; --warn:#fbbf24;
+    --radius:6px; --radius-sm:4px; --head-bg:#101012;
+    --shadow:0 20px 46px rgba(0,0,0,.62);
+    --btn-bg:var(--accent); --btn-ink:#fff; --btn-shadow:none;
+    --tracking:.13em;
+  }
+
+  *{box-sizing:border-box}
+  html,body{margin:0}
+  body{
+    background:var(--bg);
+    color:var(--text);
+    font-family:var(--font);
+    font-size:13px;
+    -webkit-font-smoothing:antialiased;
+    text-rendering:optimizeLegibility;
+    font-synthesis:none;
+    padding:28px 28px 64px;
+  }
+  body[data-style="glass"]{
+    background:
+      radial-gradient(1100px 700px at 8% -8%, rgba(139,92,246,.20), transparent 62%),
+      radial-gradient(900px 600px at 96% 4%, rgba(45,212,191,.10), transparent 58%),
+      radial-gradient(1000px 720px at 68% 114%, rgba(236,72,153,.12), transparent 62%),
+      #05030c;
+  }
+  .i{width:16px;height:16px;flex:none;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+  .i.fill{fill:currentColor;stroke:none}
+  .num{font-variant-numeric:tabular-nums}
+  button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:default}
+
+  /* ============================================================ page */
+  .pagehead{max-width:1560px;margin:0 auto 18px;display:flex;align-items:flex-end;gap:24px;flex-wrap:wrap}
+  .eyebrow{font-size:10.5px;font-weight:650;letter-spacing:.16em;text-transform:uppercase;color:var(--faint);margin:0 0 8px}
+  .pagehead h1{font-family:var(--display);font-size:26px;font-weight:600;letter-spacing:-.02em;margin:0 0 6px}
+  .pagehead p{margin:0;color:var(--muted);font-size:12.5px;max-width:680px;line-height:1.55}
+  .switcher{margin-left:auto;display:flex;flex-direction:column;gap:8px;align-items:flex-end}
+  .switchlabel{font-size:10px;font-weight:650;letter-spacing:.12em;text-transform:uppercase;color:var(--faint)}
+  .stylepick{display:inline-flex;gap:4px;padding:4px;border:1px solid var(--line);border-radius:10px;background:var(--panel)}
+  .stylepick button{height:30px;padding:0 14px;border-radius:7px;font-size:12px;font-weight:600;color:var(--muted);display:flex;align-items:center;gap:7px}
+  .stylepick button .dot{width:7px;height:7px;border-radius:50%;background:var(--faint)}
+  .stylepick button.on{background:var(--surface);color:var(--text);box-shadow:inset 0 0 0 1px var(--line-soft)}
+  .stylepick button.on .dot{background:var(--accent);box-shadow:0 0 8px var(--accent)}
+  .credit{font-size:11px;color:var(--faint)}
+
+  /* ============================================================ app shell */
+  .app{
+    max-width:1560px;margin:0 auto;border:1px solid var(--line);border-radius:14px;overflow:hidden;
+    background:var(--app);box-shadow:var(--shadow);position:relative;
+  }
+  body[data-style="glass"] .app{
+    background:
+      radial-gradient(1200px 700px at 10% -12%, rgba(139,92,246,.30), transparent 60%),
+      radial-gradient(1000px 620px at 88% 2%, rgba(56,189,248,.16), transparent 55%),
+      radial-gradient(900px 700px at 74% 112%, rgba(236,72,153,.14), transparent 60%),
+      #06030f;
+  }
+  .topbar{height:46px;display:flex;align-items:center;gap:4px;padding:0 12px;border-bottom:1px solid var(--line);background:var(--head-bg)}
+  body[data-style="glass"] .topbar{background:rgba(255,255,255,.03);backdrop-filter:var(--blur)}
+  .brand{display:flex;align-items:center;gap:9px;padding-right:10px}
+  .logo{
+    width:26px;height:26px;border-radius:7px;display:grid;place-items:center;
+    background:linear-gradient(140deg,var(--accent),var(--accent2));color:var(--on-accent);
+    font-family:var(--display);font-weight:800;font-size:14px;box-shadow:0 2px 10px rgba(0,0,0,.35);
+  }
+  body[data-style="broadcast"] .logo{border-radius:4px}
+  .brandname{font-family:var(--display);font-size:13px;font-weight:650;letter-spacing:-.01em;white-space:nowrap}
+  .ver{font-size:9.5px;font-weight:650;color:var(--faint);border:1px solid var(--line);border-radius:5px;padding:1px 5px}
+  nav.menu{display:flex;align-items:center;gap:1px;margin-left:2px}
+  nav.menu span{height:28px;display:flex;align-items:center;padding:0 9px;border-radius:6px;font-size:12px;color:var(--muted)}
+  nav.menu span:hover{background:var(--surface);color:var(--text)}
+  .topright{margin-left:auto;display:flex;align-items:center;gap:8px}
+  .chip{display:inline-flex;align-items:center;gap:6px;height:24px;padding:0 9px;border-radius:7px;border:1px solid var(--line);background:var(--surface);font-size:10.5px;font-weight:600;color:var(--muted);white-space:nowrap}
+  .chip .led{width:6px;height:6px;border-radius:50%;background:var(--ok);box-shadow:0 0 7px var(--ok)}
+  .chip .led.red{background:var(--live);box-shadow:0 0 7px var(--live)}
+  .iconbtn{width:28px;height:28px;border-radius:7px;display:grid;place-items:center;color:var(--muted)}
+  .iconbtn:hover{background:var(--surface);color:var(--text)}
+  .iconbtn.xs{width:22px;height:22px;border-radius:5px}
+  .iconbtn.xs .i{width:13px;height:13px}
+  .seg{display:inline-flex;gap:2px;padding:2px;border:1px solid var(--line);border-radius:8px;background:var(--app)}
+  .seg span{height:24px;padding:0 11px;display:flex;align-items:center;border-radius:6px;font-size:11.5px;font-weight:550;color:var(--muted);white-space:nowrap}
+  .seg span.on{background:var(--surface);color:var(--text);box-shadow:inset 0 0 0 1px var(--line-soft)}
+  .avatar{width:26px;height:26px;border-radius:50%;display:grid;place-items:center;background:linear-gradient(140deg,var(--accent2),var(--accent));color:var(--on-accent);font-size:11px;font-weight:750}
+
+  .workspace{display:grid;grid-template-columns:1.5fr 1.02fr 1.14fr .9fr;gap:9px;padding:9px;height:782px}
+  .col{display:flex;flex-direction:column;gap:9px;min-height:0;min-width:0}
+
+  /* ============================================================ dock shell (one treatment) */
+  .dock{
+    background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+    display:flex;flex-direction:column;min-height:0;min-width:0;overflow:hidden;position:relative;
+  }
+  body[data-style="glass"] .dock{background:linear-gradient(180deg,rgba(255,255,255,.055),rgba(255,255,255,.018));backdrop-filter:var(--blur)}
+  .tabs{height:36px;flex:none;display:flex;align-items:stretch;gap:2px;padding:0 6px;border-bottom:1px solid var(--line-soft);background:var(--head-bg);position:relative;min-width:0;overflow:hidden}
+  body[data-style="glass"] .tabs{background:rgba(255,255,255,.02)}
+  .tab{position:relative;display:flex;align-items:center;gap:7px;padding:0 10px;font-size:12px;font-weight:550;color:var(--muted);white-space:nowrap;min-width:0;overflow:hidden;text-overflow:ellipsis}
+  .tab .i{width:14px;height:14px;opacity:.7}
+  .tab:hover{color:var(--text)}
+  .tab.active{color:var(--text);font-weight:600}
+  .tab.active .i{opacity:1;color:var(--accent)}
+  .tab.active::after{content:"";position:absolute;left:8px;right:8px;bottom:-1px;height:2px;border-radius:2px 2px 0 0;background:var(--accent)}
+  .tab-actions{margin-left:auto;display:flex;align-items:center;gap:3px;opacity:.5}
+  .dock:hover .tab-actions{opacity:1}
+  .dock-body{flex:1;min-height:0;overflow:hidden;padding:12px;display:flex;flex-direction:column;gap:9px}
+  .dock-body.flush{padding:9px}
+  .dock-body.center{justify-content:center;align-items:center}
+
+  /* shared bits */
+  .btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;height:31px;padding:0 12px;border-radius:var(--radius-sm);border:1px solid var(--line);background:var(--surface);color:var(--text);font-size:12px;font-weight:550;white-space:nowrap}
+  .btn:hover{filter:brightness(1.12)}
+  .btn .i{width:14px;height:14px}
+  .btn.primary{background:var(--btn-bg);border:0;color:var(--btn-ink);font-weight:650;box-shadow:var(--btn-shadow)}
+  .btn.live{background:var(--live);border:0;color:#fff;font-weight:650}
+  .btn.ghost{background:transparent}
+  .btn.wide{width:100%}
+  .row{display:flex;align-items:center;gap:9px;height:33px;padding:0 8px;border-radius:var(--radius-sm);font-size:12.5px;color:var(--text);min-width:0}
+  .row:hover{background:var(--surface)}
+  .row.active{background:var(--accent-soft);box-shadow:inset 2px 0 0 var(--accent)}
+  .row .grow{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .row .meta{font-size:10.5px;color:var(--faint);white-space:nowrap}
+  .row .act{display:flex;gap:2px;color:var(--faint)}
+  .row .act .i{width:14px;height:14px}
+  .row:hover .act{color:var(--muted)}
+  .ico{width:20px;height:20px;border-radius:5px;display:grid;place-items:center;background:var(--surface);color:var(--muted);flex:none}
+  .ico .i{width:12px;height:12px}
+  .row.active .ico{background:var(--accent-soft);color:var(--accent)}
+  .label{font-size:10px;font-weight:650;letter-spacing:.09em;text-transform:uppercase;color:var(--faint);margin:0 0 5px}
+  .inp{height:30px;display:flex;align-items:center;padding:0 9px;border:1px solid var(--line);border-radius:var(--radius-sm);background:var(--app);font-size:12px;color:var(--text);min-width:0}
+  .inp.muted{color:var(--muted)}
+  .inp .i{width:13px;height:13px;margin-right:7px;color:var(--faint)}
+  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+  .field{display:flex;flex-direction:column;gap:5px;min-width:0}
+  .toolbar{flex:none;display:flex;gap:4px;align-items:center;padding-top:8px;border-top:1px solid var(--line-soft)}
+  .toolbar .spacer{flex:1}
+  .spark{width:100%;height:44px;display:block}
+  .spark .line{fill:none;stroke:var(--accent);stroke-width:1.7;stroke-linejoin:round;stroke-linecap:round}
+  .spark .area{fill:var(--accent-soft)}
+  .empty{color:var(--faint);font-size:11.5px;text-align:center;padding:10px}
+
+  /* preview */
+  .preview-body{padding:9px;display:flex;align-items:center;justify-content:center}
+  .canvas{position:relative;aspect-ratio:16/9;width:100%;max-height:100%;border-radius:calc(var(--radius) - 4px);overflow:hidden;background:
+    radial-gradient(120% 100% at 72% 12%, #31567a 0%, #1c3550 38%, #0d1726 72%, #080e18 100%);
+    box-shadow:inset 0 0 0 1px rgba(255,255,255,.06)}
+  .canvas .glow{position:absolute;width:48%;aspect-ratio:1;left:-10%;bottom:-30%;border-radius:50%;background:radial-gradient(circle,rgba(255,138,61,.5),rgba(255,90,60,.12) 55%,transparent 70%);filter:blur(18px)}
+  .canvas .sun{position:absolute;width:26%;aspect-ratio:1;right:12%;top:10%;border-radius:50%;background:radial-gradient(circle,#ffe3b0,#ff9b52 60%,rgba(255,120,60,0) 72%);filter:blur(1px);opacity:.7}
+  .canvas .ridge{position:absolute;left:-4%;right:-4%;bottom:26%;height:34%;background:#0a121d;clip-path:polygon(0 58%,12% 34%,22% 52%,33% 22%,46% 48%,58% 30%,70% 55%,82% 38%,92% 54%,100% 40%,100% 100%,0 100%);opacity:.85}
+  .canvas .hud{position:absolute;inset:0;pointer-events:none}
+  .canvas .hud::before,.canvas .hud::after{content:"";position:absolute;width:26px;height:26px;border:1px solid rgba(255,255,255,.4)}
+  .canvas .hud::before{left:14px;top:14px;border-right:0;border-bottom:0;border-radius:4px 0 0 0}
+  .canvas .hud::after{right:14px;bottom:14px;border-left:0;border-top:0;border-radius:0 0 4px 0}
+  .canvas .mark{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:7px;color:rgba(255,255,255,.5)}
+  .canvas .mark .wm{font-family:var(--display);font-size:13px;font-weight:600;letter-spacing:.42em;text-indent:.42em}
+  .canvas .mark .sm{font-size:9.5px;letter-spacing:.14em;color:rgba(255,255,255,.35)}
+  .badge{position:absolute;display:inline-flex;align-items:center;gap:6px;height:21px;padding:0 8px;border-radius:5px;background:rgba(6,10,16,.62);backdrop-filter:blur(8px);color:rgba(255,255,255,.88);font-size:9.5px;font-weight:650;letter-spacing:.06em}
+  .badge.tl{left:12px;top:12px}
+  .badge.tr{right:12px;top:12px}
+  .badge.bl{left:12px;bottom:12px}
+  .badge.br{right:12px;bottom:12px}
+  .badge .led{width:6px;height:6px;border-radius:50%;background:var(--live);box-shadow:0 0 8px var(--live)}
+
+  /* scenes */
+  .scene{display:flex;align-items:center;gap:9px;padding:4px 7px;border-radius:var(--radius-sm);min-width:0}
+  .scene:hover{background:var(--surface)}
+  .scene.active{background:var(--accent-soft);box-shadow:inset 2px 0 0 var(--accent)}
+  .thumb{width:46px;aspect-ratio:16/9;border-radius:5px;flex:none;border:1px solid rgba(255,255,255,.1);box-shadow:0 2px 6px rgba(0,0,0,.35)}
+  .th1{background:linear-gradient(140deg,#2b4a6b,#0c1624 70%)}
+  .th2{background:linear-gradient(140deg,#5a2b52,#160b18 70%)}
+  .th3{background:linear-gradient(140deg,#1f4d45,#08110f 70%)}
+  .th4{background:linear-gradient(140deg,#4a3a1c,#100d07 70%)}
+  .scene .name{font-size:12.5px;font-weight:550;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .scene.active .name{font-weight:600}
+  .scene .len{font-size:9.5px;color:var(--faint);font-variant-numeric:tabular-nums}
+
+  /* mixer */
+  .mixer{flex:1;min-height:0;min-width:0;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px}
+  .strip{background:var(--app);border:1px solid var(--line-soft);border-radius:var(--radius-sm);padding:8px 7px;display:flex;flex-direction:column;gap:7px;min-height:0;min-width:0}
+  .strip .top{display:flex;flex-direction:column;align-items:stretch;gap:4px;min-width:0}
+  .strip .nm{font-size:10px;font-weight:600;line-height:1.2;white-space:normal;min-width:0;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+  .strip .ms{display:flex;gap:3px}
+  .tag{height:16px;min-width:16px;padding:0 3px;display:grid;place-items:center;border-radius:4px;border:1px solid var(--line);color:var(--faint);font-size:8.5px;font-weight:750;letter-spacing:.02em}
+  .tag.on{background:var(--accent-soft);border-color:var(--accent);color:var(--accent)}
+  .tag.red{background:rgba(255,77,87,.16);border-color:var(--live);color:var(--live)}
+  .faderwrap{flex:1;min-height:118px;display:flex;align-items:stretch;justify-content:center;gap:8px;padding:2px 0}
+  .scale{display:flex;flex-direction:column;justify-content:space-between;font-size:8px;color:var(--faint);font-variant-numeric:tabular-nums}
+  .fader{width:4px;border-radius:2px;background:var(--line);position:relative}
+  .fader i{position:absolute;left:-5px;right:-5px;height:9px;border-radius:3px;background:var(--text);box-shadow:0 1px 5px rgba(0,0,0,.6);bottom:calc(var(--p) - 4.5px)}
+  .meter{width:7px;border-radius:3px;background:#0a0d12;border:1px solid var(--line-soft);position:relative;overflow:hidden}
+  .meter i{position:absolute;left:0;right:0;bottom:0;height:var(--h);background:linear-gradient(0deg,var(--ok) 0%,#9ad14a 58%,var(--warn) 80%,var(--live) 100%);border-radius:2px}
+  .strip .db{font-size:9.5px;color:var(--muted);font-variant-numeric:tabular-nums;text-align:center}
+  .strip .dev{display:flex;justify-content:center;gap:3px;color:var(--faint)}
+  .strip .dev .i{width:13px;height:13px}
+
+  /* controls */
+  .bigbtn{height:40px;width:100%;border-radius:var(--radius-sm);display:flex;align-items:center;justify-content:center;gap:8px;font-size:12.5px;font-weight:650}
+  .bigbtn.primary{background:var(--btn-bg);color:var(--btn-ink);box-shadow:var(--btn-shadow)}
+  .bigbtn.live{background:var(--live);color:#fff}
+  .bigbtn.rec{background:var(--surface);border:1px solid var(--line);color:var(--text)}
+  /* Three equal columns: the dot + label sit on the button's centre line and the
+     elapsed time is flush right. (A flex row with margin-left:auto made the label
+     look off-centre and the time float below the baseline.) */
+  .bigbtn.rec{display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);align-items:center;column-gap:10px;padding:0 12px;line-height:1}
+  .bigbtn.rec .rec-main{display:flex;align-items:center;gap:8px;white-space:nowrap;line-height:1}
+  .bigbtn.rec .rec-time{justify-self:end;font-size:10px;font-weight:550;color:var(--faint);text-align:right;font-variant-numeric:tabular-nums;line-height:1;white-space:nowrap}
+  .recdot{width:9px;height:9px;border-radius:50%;background:var(--live);box-shadow:0 0 8px var(--live)}
+  .bigbtn.ghost{background:var(--surface);border:1px solid var(--line);color:var(--text);font-weight:550}
+  .bigbtn .i{width:15px;height:15px}
+  .ctrl-foot{display:flex;gap:6px;margin-top:auto}
+  .ctrl-foot .btn{flex:1;height:28px;font-size:11px}
+
+  /* stats */
+  .stat-hero{display:flex;align-items:flex-end;justify-content:space-between;gap:10px;padding-bottom:2px}
+  .stat-hero .big{font-family:var(--display);font-size:24px;font-weight:600;letter-spacing:-.02em;line-height:1}
+  .stat-hero .unit{font-size:10.5px;color:var(--faint);margin-left:4px}
+  .statuspill{display:inline-flex;align-items:center;gap:5px;height:20px;padding:0 7px;border-radius:5px;background:rgba(66,211,146,.12);border:1px solid rgba(66,211,146,.28);color:var(--ok);font-size:9.5px;font-weight:650;letter-spacing:.04em}
+  .kvs{display:flex;flex-direction:column;min-height:0;overflow:hidden}
+  .kv{display:flex;align-items:center;justify-content:space-between;gap:10px;height:25px;border-bottom:1px solid var(--line-soft);font-size:11.5px;min-width:0}
+  .kv:last-child{border-bottom:0}
+  .kv .k{color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .kv .v{font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap}
+
+  /* performance */
+  .perf-total{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 9px;border-radius:var(--radius-sm);background:var(--surface);border:1px solid var(--line-soft)}
+  .perf-total .t{font-size:10px;letter-spacing:.08em;text-transform:uppercase;color:var(--faint)}
+  .perf-total .v{font-size:13px;font-weight:650;font-variant-numeric:tabular-nums}
+  .srcperf{display:flex;flex-direction:column;gap:6px;min-height:0;overflow:hidden}
+  .srcperf .line{display:flex;align-items:center;gap:8px;font-size:11px}
+  .srcperf .line .n{width:88px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .srcperf .line .bar{flex:1;height:4px;border-radius:2px;background:var(--line-soft);overflow:hidden}
+  .srcperf .line .bar i{display:block;height:100%;border-radius:2px;background:var(--accent)}
+  .srcperf .line .ms{width:52px;text-align:right;color:var(--text);font-variant-numeric:tabular-nums;font-size:10.5px}
+
+  /* properties */
+  .prop-head{display:flex;align-items:center;gap:8px}
+  .prop-head .ico{width:24px;height:24px;border-radius:6px}
+  .prop-head .nm{font-size:12.5px;font-weight:600}
+  .prop-head .kind{font-size:10px;color:var(--faint)}
+  .divider{height:1px;background:var(--line-soft);margin:1px 0}
+
+  /* tiktok */
+  .tt-banner{height:64px;border-radius:var(--radius-sm);background:linear-gradient(120deg,#25f4ee22,#fe2c5522 70%),radial-gradient(120% 200% at 20% 0%,#25f4ee33,transparent 60%);border:1px solid var(--line-soft);position:relative;overflow:hidden}
+  .tt-banner::after{content:"";position:absolute;inset:0;background:radial-gradient(80% 120% at 85% 20%,rgba(254,44,85,.35),transparent 60%)}
+  .tt-avatar{width:38px;height:38px;border-radius:50%;border:2px solid var(--panel);background:linear-gradient(140deg,#25f4ee,#fe2c55);display:grid;place-items:center;font-weight:800;font-size:14px;color:#08080a;margin-top:-21px;position:relative;z-index:1}
+  .tt-name{font-size:12.5px;font-weight:650}
+  .tt-handle{font-size:10.5px;color:var(--faint)}
+  .tt-stats{display:flex;gap:6px;flex-wrap:wrap}
+  .tt-stat{display:inline-flex;align-items:center;gap:5px;height:22px;padding:0 8px;border-radius:6px;background:var(--surface);border:1px solid var(--line-soft);font-size:10px;color:var(--muted)}
+  .tt-stat b{color:var(--text);font-variant-numeric:tabular-nums}
+
+  /* chat */
+  .chat{flex:1;min-height:0;overflow:hidden;display:flex;flex-direction:column;gap:9px}
+  .msg{display:flex;gap:8px;align-items:flex-start;font-size:11.5px;line-height:1.4}
+  .msg .av{width:22px;height:22px;border-radius:50%;flex:none;display:grid;place-items:center;font-size:9px;font-weight:750;color:#0a0a0c;background:#8b95a7}
+  .msg .who{font-weight:650}
+  .msg .txt{color:var(--text);opacity:.9}
+  .msg .time{display:block;font-size:9px;color:var(--faint);margin-top:1px}
+  .gift{display:flex;align-items:center;gap:8px;padding:7px 9px;border-radius:var(--radius-sm);background:var(--accent-soft);border:1px solid var(--line-soft);font-size:11px}
+  .gift .i{width:15px;height:15px;color:var(--accent)}
+  .gift b{font-weight:650}
+  .chat-input{flex:none;height:30px;display:flex;align-items:center;gap:7px;padding:0 9px;border:1px solid var(--line);border-radius:var(--radius-sm);background:var(--app);font-size:11px;color:var(--faint)}
+
+  /* soundboard */
+  .pads{flex:1;min-height:0;display:grid;grid-template-columns:repeat(4,1fr);grid-auto-rows:1fr;gap:7px}
+  .pad{border:1px solid var(--line);border-radius:var(--radius-sm);background:var(--surface);padding:7px 8px;display:flex;flex-direction:column;justify-content:space-between;min-height:0}
+  .pad .pn{font-size:10.5px;font-weight:600;line-height:1.25;overflow:hidden}
+  .pad .k{align-self:flex-start;font-size:8.5px;color:var(--faint);border:1px solid var(--line);border-radius:4px;padding:0 4px;font-variant-numeric:tabular-nums}
+  .pad.on{background:var(--accent-soft);border-color:var(--accent)}
+  .pad.on .k{color:var(--accent);border-color:var(--accent)}
+
+  /* vertical canvas */
+  .vwrap{flex:1;min-height:0;display:flex;align-items:center;justify-content:center;gap:12px}
+  .vcanvas{aspect-ratio:9/16;height:100%;max-height:100%;border-radius:calc(var(--radius) - 4px);position:relative;overflow:hidden;background:linear-gradient(160deg,#243b53,#0c1621 60%,#131a12);box-shadow:inset 0 0 0 1px rgba(255,255,255,.07)}
+  .vcanvas .vmark{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-family:var(--display);font-size:10px;letter-spacing:.3em;color:rgba(255,255,255,.42)}
+  .vcanvas .safe{position:absolute;inset:8%;border:1px dashed rgba(255,255,255,.16);border-radius:4px}
+  .vside{display:flex;flex-direction:column;gap:7px;font-size:10px;color:var(--muted)}
+  .vside .chip{height:21px}
+
+  /* status bar */
+  .statusbar{height:30px;display:flex;align-items:center;gap:0;padding:0 12px;border-top:1px solid var(--line);background:var(--head-bg);font-size:10.5px;color:var(--muted)}
+  body[data-style="glass"] .statusbar{background:rgba(255,255,255,.025)}
+  .sb{display:flex;align-items:center;gap:6px;padding:0 10px}
+  .sb:first-child{padding-left:0}
+  .sb+.sb{border-left:1px solid var(--line)}
+  .sb .i{width:12px;height:12px;color:var(--faint)}
+  .sb b{color:var(--text);font-weight:600;font-variant-numeric:tabular-nums}
+  .sb .ok{color:var(--ok)}
+  .statusbar .right{margin-left:auto;display:flex;align-items:center;gap:0}
+
+  /* ============================================================ gallery */
+  .sectionhead{max-width:1560px;margin:34px auto 14px;display:flex;align-items:baseline;gap:14px;flex-wrap:wrap}
+  .sectionhead h2{font-family:var(--display);font-size:18px;font-weight:600;letter-spacing:-.01em;margin:0}
+  .sectionhead p{margin:0;color:var(--muted);font-size:12px}
+  .gallery{max-width:1560px;margin:0 auto;display:grid;grid-template-columns:repeat(auto-fill,minmax(348px,1fr));gap:12px}
+  .gcard{height:382px}
+  .gcard .dock-body{padding:11px}
+  .gcard.wide{grid-column:span 2;height:382px}
+
+  .notes{max-width:1560px;margin:36px auto 0;display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
+  .note{border:1px solid var(--line);border-radius:var(--radius);background:var(--panel);padding:16px 17px}
+  .note h3{font-family:var(--display);font-size:12.5px;font-weight:650;margin:0 0 9px;letter-spacing:-.01em}
+  .note ul{margin:0;padding-left:16px;color:var(--muted);font-size:11.5px;line-height:1.75}
+  .note li::marker{color:var(--faint)}
+  .note code{font-family:"Cascadia Mono",Consolas,monospace;font-size:10.5px;color:var(--text);background:var(--surface);padding:1px 4px;border-radius:4px}
+  .foot{max-width:1560px;margin:22px auto 0;color:var(--faint);font-size:11px;display:flex;gap:16px;flex-wrap:wrap}
+
+  @media (max-width:1280px){
+    .workspace{grid-template-columns:1.5fr 1.02fr 1.14fr;height:auto}
+    .col:nth-child(4){grid-column:1/-1;display:grid;grid-template-columns:1fr 1fr;gap:9px}
+    .col:nth-child(4) .dock{height:338px}
+    .gallery{grid-template-columns:repeat(auto-fill,minmax(320px,1fr))}
+    .notes{grid-template-columns:1fr}
+  }
+</style>
+</head>
+<body data-style="graphite">
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-play" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M8 5.4v13.2L19 12z"/></symbol>
+  <symbol id="i-stop" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="1.5" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-rec" viewBox="0 0 24 24"><circle cx="12" cy="12" r="5" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.5 12s3.6-6 9.5-6 9.5 6 9.5 6-3.6 6-9.5 6-9.5-6-9.5-6z"/><circle cx="12" cy="12" r="2.6"/></symbol>
+  <symbol id="i-eyeoff" viewBox="0 0 24 24"><path d="M3 3l18 18M10.6 6.2A9.9 9.9 0 0 1 12 6c5.9 0 9.5 6 9.5 6a17 17 0 0 1-3 3.6M6.2 6.5A17.4 17.4 0 0 0 2.5 12s3.6 6 9.5 6a9.7 9.7 0 0 0 4-.85"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/></symbol>
+  <symbol id="i-lock" viewBox="0 0 24 24"><rect x="4.5" y="10" width="15" height="10" rx="2.2"/><path d="M8 10V7.8a4 4 0 0 1 8 0V10"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3.5 7.5A2.5 2.5 0 0 1 6 5h4l2 2h6a2.5 2.5 0 0 1 2.5 2.5v7A2.5 2.5 0 0 1 18 19H6a2.5 2.5 0 0 1-2.5-2.5z"/></symbol>
+  <symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06A1.7 1.7 0 0 0 15 19.4a1.7 1.7 0 0 0-1 .6 1.7 1.7 0 0 0-.4 1.1V21a2 2 0 1 1-4 0v-.1A1.7 1.7 0 0 0 8.6 19.4a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-.6-1 1.7 1.7 0 0 0-1.1-.4H3a2 2 0 1 1 0-4h.1A1.7 1.7 0 0 0 4.6 8.6a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-.6 1.7 1.7 0 0 0 .4-1.1V3a2 2 0 1 1 4 0v.1A1.7 1.7 0 0 0 15.4 4.6a1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9c.2.4.6.8 1 .9.3.1.7.2 1.1.2H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5.9z"/></symbol>
+  <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9M4 12h4M12 12h8"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/><circle cx="10" cy="12" r="2"/></symbol>
+  <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21M9 21h6"/></symbol>
+  <symbol id="i-speaker" viewBox="0 0 24 24"><path d="M4 9.5h3l4.5-3.5v12L7 14.5H4z"/><path d="M15.5 9a4 4 0 0 1 0 6M18 6.5a7.5 7.5 0 0 1 0 11"/></symbol>
+  <symbol id="i-headphones" viewBox="0 0 24 24"><path d="M4 14v-2a8 8 0 0 1 16 0v2"/><rect x="3" y="14" width="4" height="6" rx="2"/><rect x="17" y="14" width="4" height="6" rx="2"/></symbol>
+  <symbol id="i-camera" viewBox="0 0 24 24"><rect x="3" y="6.5" width="13" height="11" rx="2.5"/><path d="M16 10l5-3v10l-5-3z"/></symbol>
+  <symbol id="i-monitor" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="12" rx="2"/><path d="M9 20h6M12 16.5V20"/></symbol>
+  <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13.5a4 4 0 0 0 5.66 0l2.84-2.84a4 4 0 0 0-5.66-5.66L11.5 6.34"/><path d="M14 10.5a4 4 0 0 0-5.66 0L5.5 13.34a4 4 0 0 0 5.66 5.66l1.34-1.34"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></symbol>
+  <symbol id="i-chev" viewBox="0 0 24 24"><path d="M7 10l5 5 5-5"/></symbol>
+  <symbol id="i-dots" viewBox="0 0 24 24"><circle cx="9" cy="6" r="1.2" fill="currentColor" stroke="none"/><circle cx="15" cy="6" r="1.2" fill="currentColor" stroke="none"/><circle cx="9" cy="12" r="1.2" fill="currentColor" stroke="none"/><circle cx="15" cy="12" r="1.2" fill="currentColor" stroke="none"/><circle cx="9" cy="18" r="1.2" fill="currentColor" stroke="none"/><circle cx="15" cy="18" r="1.2" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4.5 7h15M9 7V4.8A1.8 1.8 0 0 1 10.8 3h2.4A1.8 1.8 0 0 1 15 4.8V7M6.5 7l.8 12.2A2 2 0 0 0 9.3 21h5.4a2 2 0 0 0 2-1.8L17.5 7"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2.2"/><path d="M16 8V5.8A1.8 1.8 0 0 0 14.2 4H5.8A1.8 1.8 0 0 0 4 5.8v8.4A1.8 1.8 0 0 0 5.8 16H8"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></symbol>
+  <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13 2.5L4.5 13.5H11l-1 8L19.5 10H13z"/></symbol>
+  <symbol id="i-signal" viewBox="0 0 24 24"><path d="M4 20V15M9.3 20V11M14.6 20V7M20 20V3"/></symbol>
+  <symbol id="i-users" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.2"/><path d="M3 20a6 6 0 0 1 12 0"/><path d="M16 5.2a3.2 3.2 0 0 1 0 5.9M17.5 14.4A6 6 0 0 1 21 20"/></symbol>
+  <symbol id="i-gift" viewBox="0 0 24 24"><rect x="3.5" y="8.5" width="17" height="12" rx="1.8"/><path d="M2.5 8.5h19M12 8.5V20.5"/><path d="M12 8.2S10.6 3.5 8.2 3.5a2.4 2.4 0 0 0 0 4.7zM12 8.2s1.4-4.7 3.8-4.7a2.4 2.4 0 0 1 0 4.7z"/></symbol>
+  <symbol id="i-heart" viewBox="0 0 24 24"><path d="M12 20.2S3.5 15 3.5 8.9A4.4 4.4 0 0 1 12 6.6a4.4 4.4 0 0 1 8.5 2.3c0 6.1-8.5 11.3-8.5 11.3z"/></symbol>
+  <symbol id="i-chat" viewBox="0 0 24 24"><path d="M20.5 11.5a8.2 8.2 0 0 1-8.5 8.2 9 9 0 0 1-3.5-.7L3.5 20.5l1.5-4.7a8.1 8.1 0 0 1-.5-3A8.2 8.2 0 0 1 12 4.5a8.1 8.1 0 0 1 8.5 7z"/></symbol>
+  <symbol id="i-layers" viewBox="0 0 24 24"><path d="M12 3.5L21 8l-9 4.5L3 8z"/><path d="M3 12.5L12 17l9-4.5M3 17l9 4.5 9-4.5"/></symbol>
+  <symbol id="i-music" viewBox="0 0 24 24"><path d="M9 18V5l11-2v13"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="17.5" cy="16" r="2.5"/></symbol>
+  <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+  <symbol id="i-float" viewBox="0 0 24 24"><rect x="4" y="4" width="12" height="12" rx="2"/><path d="M9 20h9a2 2 0 0 0 2-2V9"/></symbol>
+  <symbol id="i-undo" viewBox="0 0 24 24"><path d="M4 9h10a5 5 0 0 1 0 10h-3"/><path d="M8 5L4 9l4 4"/></symbol>
+  <symbol id="i-redo" viewBox="0 0 24 24"><path d="M20 9H10a5 5 0 0 0 0 10h3"/><path d="M16 5l4 4-4 4"/></symbol>
+  <symbol id="i-sort" viewBox="0 0 24 24"><path d="M7 4v16M4 7l3-3 3 3M17 20V4M14 17l3 3 3-3"/></symbol>
+  <symbol id="i-chart" viewBox="0 0 24 24"><path d="M4 20V4M4 20h16"/><path d="M7 16l3.5-4 3 2.5L20 7"/></symbol>
+  <symbol id="i-volume" viewBox="0 0 24 24"><path d="M4 9.5h3l4.5-3.5v12L7 14.5H4z"/><path d="M15 9.5a3.5 3.5 0 0 1 0 5"/></symbol>
+</svg>
+
+<header class="pagehead">
+  <div>
+    <p class="eyebrow">UI concepts · Ferrous Studio</p>
+    <h1>One language for every dock</h1>
+    <p>Three directions for a modern Ferrous Studio. Every dock uses the same shell: one tab header, one spacing rhythm, one set of hover actions, one toolbar. Switch direction with the buttons or press 1&nbsp;/&nbsp;2&nbsp;/&nbsp;3.</p>
+  </div>
+  <div class="switcher">
+    <span class="switchlabel">Presentation</span>
+    <div class="stylepick">
+      <button data-style="graphite" class="on"><span class="dot"></span>Graphite</button>
+      <button data-style="glass"><span class="dot"></span>Studio Glass</button>
+      <button data-style="broadcast"><span class="dot"></span>Broadcast</button>
+    </div>
+    <span class="credit">HTML concept previews, not screenshots. Sample content.</span>
+  </div>
+</header>
+
+<!-- ======================================================= full app -->
+<div class="app">
+  <div class="topbar">
+    <div class="brand">
+      <span class="logo">F</span>
+      <span class="brandname">Ferrous Studio</span>
+      <span class="ver">1.1.4</span>
+    </div>
+    <nav class="menu">
+      <span>File</span><span>Profile</span><span>Scene Collection</span><span>View</span><span>Tools</span><span>Edit</span><span>Help</span>
+    </nav>
+    <div class="topright">
+      <span class="chip"><span class="led"></span>1080p60 · NVENC</span>
+      <button class="iconbtn" aria-label="Search"><svg class="i"><use href="#i-search"/></svg></button>
+      <div class="seg"><span>Simple</span><span class="on">Advanced</span></div>
+      <span class="avatar">K</span>
+    </div>
+  </div>
+
+  <div class="workspace">
+    <!-- left: preview + scenes -->
+    <div class="col">
+      <section class="dock" style="flex:1 1 auto">
+        <div class="tabs">
+          <div class="tab active"><svg class="i"><use href="#i-monitor"/></svg>Preview</div>
+          <div class="tab"><svg class="i"><use href="#i-layers"/></svg>Scenes</div>
+          <div class="tab-actions">
+            <button class="iconbtn xs"><svg class="i"><use href="#i-float"/></svg></button>
+            <button class="iconbtn xs"><svg class="i"><use href="#i-x"/></svg></button>
+          </div>
+        </div>
+        <div class="dock-body preview-body">
+          <div class="canvas">
+            <div class="glow"></div><div class="sun"></div><div class="ridge"></div>
+            <div class="hud"></div>
+            <div class="mark"><div class="wm">FERROUS LINK</div><div class="sm">1920 × 1080 · 60 FPS</div></div>
+            <span class="badge tl"><span class="led"></span>PROGRAM</span>
+            <span class="badge tr">GPU · 0.12 ms</span>
+            <span class="badge bl">00:42:17</span>
+            <span class="badge br">60.0 fps</span>
+          </div>
+        </div>
+      </section>
+
+      <section class="dock" style="flex:0 0 236px">
+        <div class="tabs">
+          <div class="tab active"><svg class="i"><use href="#i-layers"/></svg>Scenes</div>
+          <div class="tab-actions">
+            <button class="iconbtn xs"><svg class="i"><use href="#i-plus"/></svg></button>
+            <button class="iconbtn xs"><svg class="i"><use href="#i-float"/></svg></button>
+          </div>
+        </div>
+        <div class="dock-body" style="gap:4px">
+          <div class="scene active">
+            <div class="thumb th1"></div>
+            <div class="name">Main Scene</div>
+            <span class="len">LIVE</span>
+          </div>
+          <div class="scene"><div class="thumb th2"></div><div class="name">Just Chatting</div></div>
+          <div class="scene"><div class="thumb th3"></div><div class="name">Starting Soon</div></div>
+          <div class="scene"><div class="thumb th4"></div><div class="name">Be Right Back</div></div>
+          <div class="toolbar">
+            <button class="btn ghost" style="height:26px;width:30px;padding:0"><svg class="i"><use href="#i-plus"/></svg></button>
+            <button class="btn ghost" style="height:26px;width:30px;padding:0"><svg class="i"><use href="#i-copy"/></svg></button>
+            <button class="btn ghost" style="height:26px;width:30px;padding:0"><svg class="i"><use href="#i-folder"/></svg></button>
+            <span class="spacer"></span>
+            <button class="btn ghost" style="height:26px;width:30px;padding:0"><svg class="i"><use href="#i-undo"/></svg></button>
+            <button class="btn ghost" style="height:26px;width:30px;padding:0"><svg class="i"><use href="#i-redo"/></svg></button>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- middle: sources + properties -->
+    <div class="col">
+      <section class="dock" style="flex:0 0 252px">
+        <div class="tabs">
+          <div class="tab active"><svg class="i"><use href="#i-layers"/></svg>Sources</div>
+          <div class="tab-actions">
+            <button class="iconbtn xs"><svg class="i"><use href="#i-plus"/></svg></button>
+            <button class="iconbtn xs"><svg class="i"><use href="#i-folder"/></svg></button>
+            <button class="iconbtn xs"><svg class="i"><use href="#i-dots"/></svg></button>
+          </div>
+        </div>
+        <div class="dock-body" style="gap:3px">
+          <div class="row active">
+            <span class="ico"><svg class="i"><use href="#i-link"/></svg></span>
+            <span class="grow">Ferrous Link</span>
+            <span class="act"><svg class="i"><use href="#i-eye"/></svg><svg class="i"><use href="#i-lock"/></svg></span>
+          </div>
+          <div class="row">
+            <span class="ico"><svg class="i"><use href="#i-monitor"/></svg></span>
+            <span class="grow">Game Capture</span>
+            <span class="act"><svg class="i"><use href="#i-eye"/></svg><svg class="i"><use href="#i-lock"/></svg></span>
+          </div>
+          <div class="row">
+            <span class="ico"><svg class="i"><use href="#i-speaker"/></svg></span>
+            <span class="grow">Desktop Audio</span>
+            <span class="act"><svg class="i"><use href="#i-eye"/></svg><svg class="i"><use href="#i-lock"/></svg></span>
+          </div>
+          <div class="row">
+            <span class="ico"><svg class="i"><use href="#i-mic"/></svg></span>
+            <span class="grow">Mic/Aux</span>
+            <span class="act"><svg class="i"><use href="#i-eye"/></svg><svg class="i"><use href="#i-lock"/></svg></span>
+          </div>
+          <div class="row">
+            <span class="ico"><svg class="i"><use href="#i-camera"/></svg></span>
+            <span class="grow">Camera</span>
+            <span class="act"><svg class="i"><use href="#i-eyeoff"/></svg><svg class="i"><use href="#i-lock"/></svg></span>
+          </div>
+          <div class="toolbar">
+            <button class="btn ghost" style="height:26px;width:30px;padding:0"><svg class="i"><use href="#i-plus"/></svg></button>
+            <button class="btn ghost" style="height:26px;width:30px;padding:0"><svg class="i"><use href="#i-minus"/></svg></button>
+            <span class="spacer"></span>
+            <button class="btn ghost" style="height:26px;width:30px;padding:0"><svg class="i"><use href="#i-sliders"/></svg></button>
+          </div>
+        </div>
+      </section>
+
+      <section class="dock" style="flex:1">
+        <div class="tabs">
+          <div class="tab active"><svg class="i"><use href="#i-sliders"/></svg>Properties</div>
+          <div class="tab-actions">
+            <button class="iconbtn xs"><svg class="i"><use href="#i-float"/></svg></button>
+            <button class="iconbtn xs"><svg class="i"><use href="#i-x"/></svg></button>
+          </div>
+        </div>
+        <div class="dock-body">
+          <div class="prop-head">
+            <span class="ico"><svg class="i"><use href="#i-link"/></svg></span>
+            <div><div class="nm">Ferrous Link</div><div class="kind">Source · protocol v4</div></div>
+          </div>
+          <div class="divider"></div>
+          <div class="field"><span class="label">Send</span>
+            <div class="seg" style="display:grid;grid-template-columns:repeat(3,1fr)"><span class="on" style="justify-content:center">Program</span><span style="justify-content:center">Scene</span><span style="justify-content:center">Source</span></div>
+          </div>
+          <div class="grid2">
+            <div class="field"><span class="label">Size</span><div class="inp num">1920 × 1080</div></div>
+            <div class="field"><span class="label">Frame rate</span><div class="inp num">60</div></div>
+          </div>
+          <div class="field"><span class="label">Audio track</span><div class="inp muted">Track 1 <svg class="i" style="margin-left:auto"><use href="#i-chev"/></svg></div></div>
+          <div class="divider"></div>
+          <span class="label">Transform</span>
+          <div class="grid2">
+            <div class="field"><span class="label">Position</span><div class="inp num">0, 0</div></div>
+            <div class="field"><span class="label">Scale</span><div class="inp num">1.000</div></div>
+          </div>
+          <div style="display:flex;gap:6px;margin-top:auto">
+            <button class="btn ghost" style="flex:1;height:28px;font-size:11px">Fit</button>
+            <button class="btn ghost" style="flex:1;height:28px;font-size:11px">Center</button>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- right: controls + mixer -->
+    <div class="col">
+      <section class="dock" style="flex:0 0 300px">
+        <div class="tabs">
+          <div class="tab active"><svg class="i"><use href="#i-bolt"/></svg>Controls</div>
+          <div class="tab-actions">
+            <button class="iconbtn xs"><svg class="i"><use href="#i-x"/></svg></button>
+          </div>
+        </div>
+        <div class="dock-body">
+          <button class="bigbtn primary"><svg class="i"><use href="#i-play"/></svg>Start Streaming</button>
+          <button class="bigbtn rec"><span class="recdot"></span>Start Recording</button>
+          <button class="bigbtn ghost"><svg class="i"><use href="#i-undo"/></svg>Start Replay Buffer</button>
+          <button class="bigbtn ghost" style="opacity:.55"><svg class="i"><use href="#i-check"/></svg>Save Replay</button>
+          <button class="bigbtn ghost"><svg class="i"><use href="#i-camera"/></svg>Start Virtual Camera</button>
+          <div class="ctrl-foot">
+            <button class="btn"><svg class="i"><use href="#i-gear"/></svg>Settings</button>
+            <button class="btn"><svg class="i"><use href="#i-folder"/></svg>Recordings</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="dock" style="flex:1">
+        <div class="tabs">
+          <div class="tab active"><svg class="i"><use href="#i-sliders"/></svg>Audio Mixer</div>
+          <div class="tab-actions">
+            <button class="iconbtn xs"><svg class="i"><use href="#i-dots"/></svg></button>
+            <button class="iconbtn xs"><svg class="i"><use href="#i-float"/></svg></button>
+          </div>
+        </div>
+        <div class="dock-body" style="gap:8px">
+          <div class="mixer">
+            <div class="strip">
+              <div class="top"><span class="nm">Desktop Audio</span><span class="ms"><span class="tag">M</span><span class="tag on">S</span></span></div>
+              <div class="faderwrap">
+                <div class="scale"><span>0</span><span>-10</span><span>-20</span><span>-30</span><span>-40</span><span>-60</span></div>
+                <div class="fader" style="--p:58%"><i></i></div>
+                <div class="meter" style="--h:62%"><i></i></div>
+                <div class="meter" style="--h:48%"><i></i></div>
+              </div>
+              <div class="db num">-6.0 dB</div>
+              <div class="dev"><svg class="i"><use href="#i-volume"/></svg><svg class="i"><use href="#i-gear"/></svg></div>
+            </div>
+            <div class="strip">
+              <div class="top"><span class="nm">Mic/Aux</span><span class="ms"><span class="tag">M</span><span class="tag">S</span></span></div>
+              <div class="faderwrap">
+                <div class="scale"><span>0</span><span>-10</span><span>-20</span><span>-30</span><span>-40</span><span>-60</span></div>
+                <div class="fader" style="--p:72%"><i></i></div>
+                <div class="meter" style="--h:74%"><i></i></div>
+                <div class="meter" style="--h:70%"><i></i></div>
+              </div>
+              <div class="db num">-3.5 dB</div>
+              <div class="dev"><svg class="i"><use href="#i-mic"/></svg><svg class="i"><use href="#i-gear"/></svg></div>
+            </div>
+            <div class="strip">
+              <div class="top"><span class="nm">Game</span><span class="ms"><span class="tag on">M</span><span class="tag">S</span></span></div>
+              <div class="faderwrap">
+                <div class="scale"><span>0</span><span>-10</span><span>-20</span><span>-30</span><span>-40</span><span>-60</span></div>
+                <div class="fader" style="--p:44%"><i></i></div>
+                <div class="meter" style="--h:12%"><i></i></div>
+                <div class="meter" style="--h:8%"><i></i></div>
+              </div>
+              <div class="db num">-18.0 dB</div>
+              <div class="dev"><svg class="i"><use href="#i-headphones"/></svg><svg class="i"><use href="#i-gear"/></svg></div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- far: stats + performance -->
+    <div class="col">
+      <section class="dock" style="flex:1">
+        <div class="tabs">
+          <div class="tab active"><svg class="i"><use href="#i-chart"/></svg>Stats</div>
+          <div class="tab-actions">
+            <button class="iconbtn xs"><svg class="i"><use href="#i-dots"/></svg></button>
+          </div>
+        </div>
+        <div class="dock-body" style="gap:7px">
+          <div class="stat-hero">
+            <div><span class="big num">60.0</span><span class="unit">fps</span></div>
+            <span class="statuspill">● HEALTHY</span>
+          </div>
+          <svg class="spark" viewBox="0 0 120 40" preserveAspectRatio="none">
+            <path class="area" d="M0,30 L6,28 L12,31 L18,27 L24,29 L30,26 L36,28 L42,24 L48,27 L54,25 L60,28 L66,23 L72,26 L78,24 L84,27 L90,22 L96,25 L102,23 L108,26 L114,22 L120,24 L120,40 L0,40Z"/>
+            <path class="line" d="M0,30 L6,28 L12,31 L18,27 L24,29 L30,26 L36,28 L42,24 L48,27 L54,25 L60,28 L66,23 L72,26 L78,24 L84,27 L90,22 L96,25 L102,23 L108,26 L114,22 L120,24"/>
+          </svg>
+          <div class="kvs">
+            <div class="kv"><span class="k">Average frame time</span><span class="v">3.84 ms</span></div>
+            <div class="kv"><span class="k">Worst frame (1 s)</span><span class="v">7.98 ms</span></div>
+            <div class="kv"><span class="k">Frames missed</span><span class="v">0</span></div>
+            <div class="kv"><span class="k">GPU compositing</span><span class="v">0.120 ms</span></div>
+            <div class="kv"><span class="k">Ferrous Studio CPU</span><span class="v">9.0%</span></div>
+            <div class="kv"><span class="k">Memory</span><span class="v">424 MB</span></div>
+            <div class="kv"><span class="k">System CPU</span><span class="v">20.9%</span></div>
+          </div>
+          <button class="btn ghost" style="height:26px;font-size:11px;margin-top:auto"><svg class="i"><use href="#i-plus"/></svg>Choose stats</button>
+        </div>
+      </section>
+
+      <section class="dock" style="flex:0 0 306px">
+        <div class="tabs">
+          <div class="tab active"><svg class="i"><use href="#i-chart"/></svg>Performance</div>
+          <div class="tab-actions">
+            <button class="iconbtn xs"><svg class="i"><use href="#i-sort"/></svg></button>
+          </div>
+        </div>
+        <div class="dock-body" style="gap:8px">
+          <div class="perf-total">
+            <div><div class="t">Ferrous Studio total</div><div class="v num">9.0% <span style="font-size:10px;color:var(--faint);font-weight:500">of all cores</span></div></div>
+            <svg class="spark" style="width:56px;height:28px" viewBox="0 0 60 28" preserveAspectRatio="none">
+              <path class="area" d="M0,22 L8,19 L16,23 L24,17 L32,20 L40,15 L48,18 L56,13 L60,14 L60,28 L0,28Z"/>
+              <path class="line" d="M0,22 L8,19 L16,23 L24,17 L32,20 L40,15 L48,18 L56,13 L60,14"/>
+            </svg>
+          </div>
+          <div class="srcperf">
+            <div class="line"><span class="n">Ferrous Link</span><span class="bar"><i style="width:8%"></i></span><span class="ms">0.01 ms</span></div>
+            <div class="line"><span class="n">Compositing</span><span class="bar"><i style="width:72%"></i></span><span class="ms">3.66 ms</span></div>
+            <div class="line"><span class="n">Browser</span><span class="bar"><i style="width:9%"></i></span><span class="ms">0.42 ms</span></div>
+            <div class="line"><span class="n">Camera</span><span class="bar"><i style="width:6%"></i></span><span class="ms">0.28 ms</span></div>
+            <div class="line"><span class="n">Encoder queue</span><span class="bar"><i style="width:3%"></i></span><span class="ms">0.12 ms</span></div>
+          </div>
+          <div class="empty" style="margin-top:auto">GPU time is in copies, not the composite.</div>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <div class="statusbar">
+    <div class="sb"><svg class="i"><use href="#i-monitor"/></svg><b>RTX 2070 SUPER</b> · D3D12</div>
+    <div class="sb"><b>60.0</b> fps</div>
+    <div class="sb">render <b>3.8 ms</b></div>
+    <div class="sb"><span class="ok">●</span> 0 dropped</div>
+    <div class="right">
+      <div class="sb"><svg class="i"><use href="#i-signal"/></svg>NVENC <b>P6</b></div>
+      <div class="sb">Profile <b>Default</b></div>
+      <div class="sb">v1.1.4</div>
+    </div>
+  </div>
+</div>
+
+<!-- ======================================================= gallery -->
+<div class="sectionhead">
+  <h2>Every dock, one treatment</h2>
+  <p>The full window is above; here are the detail-heavy docks enlarged. Tab header, hover actions, spacing and toolbar are identical everywhere — only the content changes.</p>
+</div>
+
+<div class="gallery">
+  <!-- vertical canvas -->
+  <section class="dock gcard">
+    <div class="tabs"><div class="tab active"><svg class="i"><use href="#i-camera"/></svg>Vertical Canvas</div>
+      <div class="tab-actions"><span class="chip" style="height:20px;font-size:9px">1080×1920</span><button class="iconbtn xs"><svg class="i"><use href="#i-float"/></svg></button></div>
+    </div>
+    <div class="dock-body flush">
+      <div class="vwrap">
+        <div class="vcanvas">
+          <div class="vmark">VERTICAL</div>
+          <div class="safe"></div>
+          <span class="badge tl"><span class="led"></span>LIVE</span>
+          <span class="badge br">9:16</span>
+        </div>
+        <div class="vside">
+          <span class="chip">TikTok</span>
+          <span class="chip">Shorts</span>
+          <span class="chip">Reels</span>
+          <div class="divider" style="margin:4px 0"></div>
+          <span style="color:var(--faint);font-size:9.5px">Output 1080p</span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- properties -->
+  <section class="dock gcard">
+    <div class="tabs"><div class="tab active"><svg class="i"><use href="#i-sliders"/></svg>Properties</div>
+      <div class="tab-actions"><button class="iconbtn xs"><svg class="i"><use href="#i-x"/></svg></button></div>
+    </div>
+    <div class="dock-body">
+      <div class="prop-head"><span class="ico"><svg class="i"><use href="#i-camera"/></svg></span>
+        <div><div class="nm">Camera</div><div class="kind">Video capture device</div></div>
+      </div>
+      <div class="field"><span class="label">Device</span><div class="inp muted">Logitech BRIO <svg class="i" style="margin-left:auto"><use href="#i-chev"/></svg></div></div>
+      <div class="grid2">
+        <div class="field"><span class="label">Resolution</span><div class="inp num">1920 × 1080</div></div>
+        <div class="field"><span class="label">Frame rate</span><div class="inp num">60</div></div>
+      </div>
+      <div class="field"><span class="label">Colour</span><div class="seg" style="display:grid;grid-template-columns:repeat(3,1fr)"><span class="on" style="justify-content:center">NV12</span><span style="justify-content:center">P010</span><span style="justify-content:center">MJPEG</span></div></div>
+      <span class="label" style="margin-top:2px">Filters</span>
+      <div style="display:flex;gap:5px;flex-wrap:wrap">
+        <span class="chip">Colour correction</span><span class="chip">Sharpen</span><span class="chip">Crop</span>
+        <span class="chip" style="color:var(--faint)">+ Add</span>
+      </div>
+      <div class="toolbar" style="margin-top:auto"><span class="spacer"></span><button class="btn ghost" style="height:26px;font-size:11px">Reset</button><button class="btn primary" style="height:26px;font-size:11px">Apply</button></div>
+    </div>
+  </section>
+
+  <!-- tiktok live -->
+  <section class="dock gcard">
+    <div class="tabs"><div class="tab active"><svg class="i"><use href="#i-bolt"/></svg>TikTok LIVE</div>
+      <div class="tab-actions"><span class="chip" style="height:20px;font-size:9px;color:var(--live);border-color:var(--live)">● READY</span></div>
+    </div>
+    <div class="dock-body">
+      <div class="tt-banner"></div>
+      <div style="display:flex;gap:9px;align-items:flex-end">
+        <div class="tt-avatar">K</div>
+        <div style="padding-bottom:2px"><div class="tt-name">KelboLive</div><div class="tt-handle">@kelbolive · 12.4K followers</div></div>
+      </div>
+      <div class="field"><span class="label">Room title</span><div class="inp">Late night ranked — chill vibes</div></div>
+      <div class="field"><span class="label">Category</span><div class="inp muted">Call of Duty: Warzone <svg class="i" style="margin-left:auto"><use href="#i-chev"/></svg></div></div>
+      <div class="tt-stats">
+        <span class="tt-stat"><svg class="i" style="width:11px;height:11px"><use href="#i-users"/></svg><b>1,284</b> watching</span>
+        <span class="tt-stat"><svg class="i" style="width:11px;height:11px"><use href="#i-heart"/></svg><b>8.1K</b> likes</span>
+        <span class="tt-stat"><svg class="i" style="width:11px;height:11px"><use href="#i-signal"/></svg><b>6.2</b> Mbps</span>
+      </div>
+      <button class="bigbtn primary" style="margin-top:auto"><svg class="i"><use href="#i-play"/></svg>Go Live to TikTok</button>
+    </div>
+  </section>
+
+  <!-- chat -->
+  <section class="dock gcard">
+    <div class="tabs"><div class="tab active"><svg class="i"><use href="#i-chat"/></svg>TikTok LIVE Chat</div>
+      <div class="tab-actions"><span class="chip" style="height:20px;font-size:9px">1,284</span></div>
+    </div>
+    <div class="dock-body">
+      <div class="chat">
+        <div class="msg"><span class="av" style="background:#f0a35e">JT</span><div><span class="who" style="color:#f0a35e">jett_main</span> <span class="txt">that clutch was insane</span><span class="time">just now</span></div></div>
+        <div class="msg"><span class="av" style="background:#7cc4ff">MI</span><div><span class="who" style="color:#7cc4ff">mika_ow</span> <span class="txt">what sens do you use?</span><span class="time">12 s</span></div></div>
+        <div class="gift"><svg class="i"><use href="#i-gift"/></svg><span><b>nova_k</b> sent <b>5 × Rose</b></span><span style="margin-left:auto;color:var(--faint);font-size:9.5px">just now</span></div>
+        <div class="msg"><span class="av" style="background:#c9a0ff">RA</span><div><span class="who" style="color:#c9a0ff">raven</span> <span class="txt">the vertical stream looks so clean</span><span class="time">28 s</span></div></div>
+        <div class="msg"><span class="av" style="background:#7ee0c0">SK</span><div><span class="who" style="color:#7ee0c0">sokka</span> <span class="txt">followed! 🔥</span><span class="time">41 s</span></div></div>
+        <div class="msg"><span class="av" style="background:#ffd27c">AY</span><div><span class="who" style="color:#ffd27c">aya</span> <span class="txt">how's the new build running?</span><span class="time">55 s</span></div></div>
+      </div>
+      <div class="chat-input"><svg class="i" style="width:13px;height:13px"><use href="#i-chat"/></svg>Send a message…</div>
+    </div>
+  </section>
+
+  <!-- soundboard -->
+  <section class="dock gcard">
+    <div class="tabs"><div class="tab active"><svg class="i"><use href="#i-music"/></svg>Soundboard</div>
+      <div class="tab-actions"><button class="iconbtn xs"><svg class="i"><use href="#i-plus"/></svg></button><button class="iconbtn xs"><svg class="i"><use href="#i-gear"/></svg></button></div>
+    </div>
+    <div class="dock-body">
+      <div class="pads">
+        <div class="pad on"><span class="pn">Airhorn</span><span class="k">F1</span></div>
+        <div class="pad"><span class="pn">Rimshot</span><span class="k">F2</span></div>
+        <div class="pad"><span class="pn">Applause</span><span class="k">F3</span></div>
+        <div class="pad"><span class="pn">Bruh</span><span class="k">F4</span></div>
+        <div class="pad"><span class="pn">Drumroll</span><span class="k">F5</span></div>
+        <div class="pad"><span class="pn">Sad Trombone</span><span class="k">F6</span></div>
+        <div class="pad"><span class="pn">Crickets</span><span class="k">F7</span></div>
+        <div class="pad"><span class="pn">GG</span><span class="k">F8</span></div>
+      </div>
+      <div class="toolbar"><span class="meta" style="color:var(--faint);font-size:10px">8 pads · volume 80%</span><span class="spacer"></span><button class="btn ghost" style="height:26px;font-size:11px">Stop all</button></div>
+    </div>
+  </section>
+
+  <!-- controls, live state -->
+  <section class="dock gcard">
+    <div class="tabs"><div class="tab active"><svg class="i"><use href="#i-bolt"/></svg>Controls</div>
+      <div class="tab-actions"><span class="chip" style="height:20px;font-size:9px;color:var(--live);border-color:var(--live)">● LIVE 00:42</span></div>
+    </div>
+    <div class="dock-body">
+      <button class="bigbtn live"><svg class="i"><use href="#i-stop"/></svg>Stop Streaming</button>
+      <button class="bigbtn rec" style="border-color:var(--live)"><span></span><span class="rec-main"><span class="recdot"></span>Stop Recording</span><span class="rec-time">00:42:17</span></button>
+      <button class="bigbtn ghost"><svg class="i"><use href="#i-check"/></svg>Save Replay</button>
+      <button class="bigbtn ghost"><svg class="i"><use href="#i-camera"/></svg>Stop Virtual Camera</button>
+      <div class="tt-stats" style="margin-top:auto">
+        <span class="tt-stat"><b>1080p60</b> · 6.2 Mbps</span>
+        <span class="tt-stat"><svg class="i" style="width:11px;height:11px"><use href="#i-users"/></svg><b>1,284</b></span>
+        <span class="tt-stat">0 dropped</span>
+      </div>
+      <div class="ctrl-foot"><button class="btn"><svg class="i"><use href="#i-sliders"/></svg>Studio Mode</button><button class="btn"><svg class="i"><use href="#i-gear"/></svg>Settings</button></div>
+    </div>
+  </section>
+
+  <!-- stats -->
+  <section class="dock gcard">
+    <div class="tabs"><div class="tab active"><svg class="i"><use href="#i-chart"/></svg>Stats</div>
+      <div class="tab-actions"><button class="iconbtn xs"><svg class="i"><use href="#i-dots"/></svg></button></div>
+    </div>
+    <div class="dock-body">
+      <div class="stat-hero"><div><span class="big num">3.84</span><span class="unit">ms avg</span></div><span class="statuspill">● HEALTHY</span></div>
+      <svg class="spark" viewBox="0 0 120 40" preserveAspectRatio="none">
+        <path class="area" d="M0,26 L8,29 L16,24 L24,27 L32,22 L40,26 L48,21 L56,25 L64,20 L72,24 L80,19 L88,23 L96,18 L104,22 L112,17 L120,20 L120,40 L0,40Z"/>
+        <path class="line" d="M0,26 L8,29 L16,24 L24,27 L32,22 L40,26 L48,21 L56,25 L64,20 L72,24 L80,19 L88,23 L96,18 L104,22 L112,17 L120,20"/>
+      </svg>
+      <div class="kvs">
+        <div class="kv"><span class="k">Frame rate</span><span class="v">60.0 / 60 fps</span></div>
+        <div class="kv"><span class="k">Worst frame (1 s)</span><span class="v">7.98 ms</span></div>
+        <div class="kv"><span class="k">Frames missed</span><span class="v">0</span></div>
+        <div class="kv"><span class="k">Compositor</span><span class="v">GPU · D3D12</span></div>
+        <div class="kv"><span class="k">Encoder</span><span class="v">NVENC · P6</span></div>
+        <div class="kv"><span class="k">Memory</span><span class="v">424 MB</span></div>
+        <div class="kv"><span class="k">System CPU</span><span class="v">20.9%</span></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- performance -->
+  <section class="dock gcard">
+    <div class="tabs"><div class="tab active"><svg class="i"><use href="#i-chart"/></svg>Performance Monitor</div>
+      <div class="tab-actions"><button class="iconbtn xs"><svg class="i"><use href="#i-sort"/></svg></button></div>
+    </div>
+    <div class="dock-body">
+      <div class="perf-total"><div><div class="t">Ferrous Studio total</div><div class="v num">9.0%</div></div><span class="chip">216% of one core</span></div>
+      <svg class="spark" viewBox="0 0 120 40" preserveAspectRatio="none">
+        <path class="area" d="M0,30 L10,27 L20,31 L30,25 L40,28 L50,23 L60,26 L70,21 L80,24 L90,19 L100,22 L110,17 L120,19 L120,40 L0,40Z"/>
+        <path class="line" d="M0,30 L10,27 L20,31 L30,25 L40,28 L50,23 L60,26 L70,21 L80,24 L90,19 L100,22 L110,17 L120,19"/>
+      </svg>
+      <div class="srcperf">
+        <div class="line"><span class="n">Ferrous Link · capture</span><span class="bar"><i style="width:5%"></i></span><span class="ms">0.01 ms</span></div>
+        <div class="line"><span class="n">Ferrous Link · compositing</span><span class="bar"><i style="width:88%"></i></span><span class="ms">3.66 ms</span></div>
+        <div class="line"><span class="n">Browser</span><span class="bar"><i style="width:10%"></i></span><span class="ms">0.42 ms</span></div>
+        <div class="line"><span class="n">Camera</span><span class="bar"><i style="width:7%"></i></span><span class="ms">0.28 ms</span></div>
+        <div class="line"><span class="n">Mic</span><span class="bar"><i style="width:2%"></i></span><span class="ms">0.06 ms</span></div>
+      </div>
+      <div class="empty">Sort by cost · links show capture and compositing separately</div>
+    </div>
+  </section>
+</div>
+
+<!-- ======================================================= notes -->
+<div class="notes">
+  <div class="note">
+    <h3>Typography that carries the app</h3>
+    <ul>
+      <li>Embed <b>Inter</b> (or Segoe UI Variable when present) instead of egui's thin default face.</li>
+      <li>Four roles: display 15–26, title 12.5, body 12.5, caption 10.5; dock labels 10 uppercase with <code>+0.09em</code>.</li>
+      <li>Tabular, monospaced numerals for every stat so values stop jittering.</li>
+      <li>Nothing below 10 px; weight contrast (550 / 650) replaces colour noise.</li>
+    </ul>
+  </div>
+  <div class="note">
+    <h3>One surface system</h3>
+    <ul>
+      <li>Every dock: hairline border, one radius token (<code>12</code>, glass <code>16</code>), 36 px tab header, 12 px body padding.</li>
+      <li>Three depths only: app, panel, raised control. No nested borders.</li>
+      <li>Accent is state, not decoration: active tab, primary action, live, focus ring.</li>
+      <li>Meters keep green / amber / red semantics in all three themes.</li>
+    </ul>
+  </div>
+  <div class="note">
+    <h3>Docks behave alike</h3>
+    <ul>
+      <li>Same tab strip, same hover actions (float, close), same empty state and bottom toolbar.</li>
+      <li>Monochrome 16 px vector icons; emoji only where it is genuinely playful (TikTok gifts).</li>
+      <li>Cards, inputs and buttons share one radius and one focus ring — keyboard nav stays obvious.</li>
+      <li>All of it is vector/egui paint: no extra GPU passes, one extra font atlas at start-up.</li>
+      <li>Palettes, glass levels and animated backdrops stay exactly as they are — only the shell gets rebuilt.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="foot">
+  <span>Concepts: Graphite (neutral, pro), Studio Glass (evolution of the current glass themes), Broadcast (high-contrast console).</span>
+  <span>Scope: presentation only — layout tree, shortcuts, capture, encoders and outputs are untouched.</span>
+  <span>Sample data only — no game footage, no product claims.</span>
+</div>
+
+<script>
+  const body = document.body;
+  const buttons = document.querySelectorAll('.stylepick button');
+  function pick(style){
+    body.dataset.style = style;
+    buttons.forEach(b => b.classList.toggle('on', b.dataset.style === style));
+  }
+  buttons.forEach(b => b.addEventListener('click', () => pick(b.dataset.style)));
+  addEventListener('keydown', e => {
+    if (e.key === '1') pick('graphite');
+    if (e.key === '2') pick('glass');
+    if (e.key === '3') pick('broadcast');
+  });
+</script>
+</body>
+</html>

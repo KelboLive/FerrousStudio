@@ -32,6 +32,41 @@ Items marked *deferred* or *Windows-untested* below say why.
 
 ---
 
+## 0. Interface styles: Graphite, Studio Glass, Broadcast (in progress)
+
+The three concept directions in `docs/design/ui-concepts.html` are implemented as the only styles;
+the old ten themes are gone.
+
+**Built**
+- `app/src/theme.rs`: palette core over `Shell { Graphite, Glass, Broadcast }`, three palettes
+  (`graphite`, `glass`, `broadcast`), per-style radius / tab / pad / gap, token helpers
+  (`shell()`, `radius()`, `radius_sm()`, `tab_height()`, `pad()`, `gap()`, `uppercase_headers()`,
+  `font_mono()`, `font_display()`, `font_ui()`, `label()`), and `index_of()` mapping old saved theme
+  ids to the closest new style.
+- `app/src/fonts.rs`: UI / Display / Mono families from the OS (Segoe UI, Semibold, Consolas) with an
+  egui fallback, one atlas at start-up, installed by the theme.
+- `app/src/icons.rs`: monochrome vector icons on a 16×16 grid, drawn with egui shapes, no font/texture.
+- `app/src/layout.rs`: 34 px tab bar, top-only radius on tab chrome, `radius()` on tab bodies, 12 px
+  body padding, accent focus outline.
+- `app/src/widgets.rs`: pill, section title, toolbar (one row of equal icons shrinking together), big
+  action buttons with centred icon + label, focus stroke.
+- `app/src/app.rs`: sources dock toolbar uses vector icons; source context menu leads with Raise /
+  Lower; per-frame theme calls go through a change-driven `sync`.
+- Backdrops are static: Studio Glass paints its glows once and holds; animation and drift are gone.
+- Weather, gore and moving-background effects are removed with the old themes; `fx`/`gore` are deleted.
+
+**Verified**
+- `cargo test -p ferrous --bins`: 53 tests pass.
+- `cargo clippy -p ferrous --bins -- -D warnings`: clean.
+- `cargo fmt --all -- --check`: clean.
+
+**Deferred**
+- Real-hardware screenshot pass of all three styles (1440p stream, two-PC Link, real camera shared
+  texture, 4K/HDR soak, AMD/Intel Link, GoXLR/TikTok, VST3 editors); the live-window validation list
+  from the earlier theme work is unchanged.
+
+---
+
 ## 1. GPU compositor: done
 
 **Built**

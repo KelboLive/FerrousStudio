@@ -9,7 +9,9 @@
 //!   reset, grows under the pointer, and supports drag, Ctrl-drag for fine
 //!   control, the scroll wheel (0.5 dB steps) and double-click to 0 dB;
 //! - muting fades the meter to grey rather than snapping;
-//! - horizontal strips (default) or OBS's vertical layout.
+//! - horizontal strips (default) or OBS's vertical layout;
+//! - strip chrome, header, footer and mute/solo/monitor buttons follow the
+//!   selected shell's radii and spacing (see `theme::radius_sm`, `theme::gap`).
 
 use std::time::Instant;
 
@@ -230,6 +232,36 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     )
 }
 
+/// Radius for a meter bar: the shell's small radius, capped so a 6 pt bar
+/// keeps a clean pill end rather than bulging.
+fn bar_radius(rect: Rect) -> f32 {
+    theme::radius_sm().min(rect.width().min(rect.height()) * 0.5)
+}
+
+/// A slice of a meter bar. Only the ends of the bar itself are rounded, so the
+/// slices stack into one continuous pill.
+fn zone_fill(p: &egui::Painter, rect: Rect, vertical: bool, ta: f32, tb: f32, r: f32, c: Color32) {
+    let r = r.round() as u8;
+    let lo = if ta <= 1e-4 { r } else { 0 };
+    let hi = if tb >= 1.0 - 1e-4 { r } else { 0 };
+    let cr = if vertical {
+        CornerRadius {
+            nw: hi,
+            ne: hi,
+            sw: lo,
+            se: lo,
+        }
+    } else {
+        CornerRadius {
+            nw: lo,
+            ne: hi,
+            sw: lo,
+            se: hi,
+        }
+    };
+    p.rect_filled(span(rect, vertical, ta, tb), cr, c);
+}
+
 /// One side of the meter.
 #[allow(clippy::too_many_arguments)]
 fn bar(
@@ -242,22 +274,23 @@ fn bar(
     mute_t: f32,
     active: bool,
 ) {
-    p.rect_filled(rect, CornerRadius::same(2), theme::bg());
+    let r = bar_radius(rect);
+    p.rect_filled(rect, CornerRadius::from(r), theme::bg());
     for (i, (a, b)) in ZONES.iter().enumerate() {
         let c = grey(zone_color(i), mute_t);
         let (ta, tb) = (db_to_meter(*a), db_to_meter(*b));
-        p.rect_filled(span(rect, vertical, ta, tb), 0, c.linear_multiply(0.13));
+        zone_fill(p, rect, vertical, ta, tb, r, c.linear_multiply(0.13));
         if !active {
             continue;
         }
         // Peak section (softer), then the RMS section (full brightness).
         let tp = db_to_meter(peak).min(tb);
         if tp > ta {
-            p.rect_filled(span(rect, vertical, ta, tp), 0, c.linear_multiply(0.62));
+            zone_fill(p, rect, vertical, ta, tp, r, c.linear_multiply(0.62));
         }
         let tr = db_to_meter(rms).min(tb);
         if tr > ta {
-            p.rect_filled(span(rect, vertical, ta, tr), 0, c);
+            zone_fill(p, rect, vertical, ta, tr, r, c);
         }
     }
     if theme::patterns() {
@@ -294,19 +327,28 @@ fn bar(
     }
 }
 
-/// Stereo meter with clip light and dB scale. `rect` covers bars and scale.
+/// Stereo meter with clip light, dB scale and a numeric peak readout. `rect`
+/// covers bars, scale and readout.
 pub fn meter(ui: &mut egui::Ui, rect: Rect, s: &Strip, vertical: bool, mute_t: f32, active: bool) {
     let p = ui.painter_at(rect.expand(2.0));
+    let bar_w = 6.0;
+    let gap = 2.0;
+    let bars_w = bar_w * 2.0 + gap;
     let clip = 7.0;
-    let scale = 12.0;
+    // Room for the numeric peak readout: above the bars when vertical, at the
+    // end of the scale row when horizontal.
+    let readout = 12.0;
     let (bars, clip_rect, scale_rect) = if vertical {
         let bars = Rect::from_min_max(
-            Pos2::new(rect.left(), rect.top() + clip + 2.0),
-            Pos2::new(rect.right() - scale, rect.bottom()),
+            Pos2::new(
+                rect.left(),
+                (rect.top() + readout + clip + 2.0).min(rect.bottom()),
+            ),
+            Pos2::new(rect.left() + bars_w, rect.bottom()),
         );
         let clip_rect = Rect::from_min_size(
-            Pos2::new(rect.left(), rect.top()),
-            Vec2::new(bars.width(), clip),
+            Pos2::new(rect.left(), rect.top() + readout),
+            Vec2::new(bars_w, clip),
         );
         let scale_rect = Rect::from_min_max(
             Pos2::new(bars.right() + 2.0, bars.top()),
@@ -316,7 +358,10 @@ pub fn meter(ui: &mut egui::Ui, rect: Rect, s: &Strip, vertical: bool, mute_t: f
     } else {
         let bars = Rect::from_min_max(
             rect.min,
-            Pos2::new(rect.right() - clip - 3.0, rect.bottom() - scale),
+            Pos2::new(
+                rect.right() - clip - 3.0,
+                (rect.top() + bars_w).min(rect.bottom()),
+            ),
         );
         let clip_rect = Rect::from_min_max(
             Pos2::new(bars.right() + 3.0, bars.top()),
@@ -328,7 +373,6 @@ pub fn meter(ui: &mut egui::Ui, rect: Rect, s: &Strip, vertical: bool, mute_t: f
         );
         (bars, clip_rect, scale_rect)
     };
-    let gap = 2.0;
     let (b0, b1) = if vertical {
         let w = (bars.width() - gap) / 2.0;
         (
@@ -363,7 +407,7 @@ pub fn meter(ui: &mut egui::Ui, rect: Rect, s: &Strip, vertical: bool, mute_t: f
     };
     p.rect_filled(
         clip_rect,
-        CornerRadius::same(2),
+        CornerRadius::from(theme::radius_sm().min(clip_rect.height() * 0.5)),
         if clip_on {
             theme::live().linear_multiply(pulse)
         } else {
@@ -371,8 +415,31 @@ pub fn meter(ui: &mut egui::Ui, rect: Rect, s: &Strip, vertical: bool, mute_t: f
         },
     );
 
+    // The numeric peak, in tabular figures so it doesn't jitter as it falls.
+    let peak_font = theme::font_mono(10.0);
+    let peak_db = s.peak[0].max(s.peak[1]).clamp(MIN_DB, 0.0);
+    let peak_label = format!("{peak_db:.1}");
+    // Only the horizontal layout has to know how much of the scale row the
+    // readout takes; vertical strips give it a row of their own.
+    let peak_w = if vertical {
+        0.0
+    } else {
+        p.layout_no_wrap(peak_label.clone(), peak_font.clone(), theme::muted())
+            .size()
+            .x
+    };
+    if vertical {
+        p.text(
+            Pos2::new(rect.right(), rect.top() + 1.0),
+            Align2::RIGHT_TOP,
+            &peak_label,
+            peak_font.clone(),
+            theme::muted(),
+        );
+    }
+
     // Scale: ticks every 5 dB, labels every 10 (every 20 when cramped).
-    let font = FontId::proportional(8.5);
+    let font = theme::font_mono(10.0);
     let len = if vertical {
         scale_rect.height()
     } else {
@@ -409,10 +476,9 @@ pub fn meter(ui: &mut egui::Ui, rect: Rect, s: &Strip, vertical: bool, mute_t: f
                 ],
                 Stroke::new(1.0, theme::muted().linear_multiply(0.6)),
             );
-            if major {
-                let align = if db == 0 {
-                    Align2::RIGHT_TOP
-                } else if db == MIN_DB as i32 {
+            // The right end of the row belongs to the peak readout.
+            if major && x < rect.right() - peak_w - 8.0 {
+                let align = if db == MIN_DB as i32 {
                     Align2::LEFT_TOP
                 } else {
                     Align2::CENTER_TOP
@@ -426,6 +492,15 @@ pub fn meter(ui: &mut egui::Ui, rect: Rect, s: &Strip, vertical: bool, mute_t: f
                 );
             }
         }
+    }
+    if !vertical {
+        p.text(
+            Pos2::new(rect.right(), scale_rect.top() + 1.0),
+            Align2::RIGHT_TOP,
+            &peak_label,
+            peak_font,
+            theme::muted(),
+        );
     }
 }
 
@@ -548,13 +623,14 @@ pub fn fader(
     let hover_t =
         ui.ctx()
             .animate_bool_with_time(id.with("hover"), resp.hovered() || resp.dragged(), 0.12);
-    let track_w = 4.0 + 2.0 * hover_t;
+    let track_w = 4.0;
+    let track_r = CornerRadius::from(theme::radius_sm().min(track_w * 0.5));
     let track = if vertical {
         Rect::from_center_size(rect.center(), Vec2::new(track_w, len - handle / 2.0))
     } else {
         Rect::from_center_size(rect.center(), Vec2::new(len - handle / 2.0, track_w))
     };
-    p.rect_filled(track, CornerRadius::same(3), theme::bg());
+    p.rect_filled(track, track_r, theme::bg());
     let accent = grey(theme::accent(), mute_t);
     let c = |t: f32| {
         if vertical {
@@ -575,7 +651,7 @@ pub fn fader(
             Pos2::new(hc.x, track.bottom()),
         )
     };
-    p.rect_filled(filled, CornerRadius::same(3), accent.linear_multiply(0.85));
+    p.rect_filled(filled, track_r, accent);
     // Unity (0 dB) notch.
     let u = c(gain_to_pos(1.0));
     let n = if vertical {
@@ -587,27 +663,31 @@ pub fn fader(
         [u - n, u + n],
         Stroke::new(1.0, theme::muted().linear_multiply(0.7)),
     );
-    // Handle.
+    // Handle: 14×10, centred on the track, lifting a little under the pointer.
     let size = if vertical {
-        Vec2::new(16.0, 10.0)
+        Vec2::new(14.0, 10.0)
     } else {
-        Vec2::new(10.0, 16.0)
-    } * (1.0 + 0.15 * hover_t);
+        Vec2::new(10.0, 14.0)
+    } * (1.0 + 0.12 * hover_t);
     let h = Rect::from_center_size(hc, size);
+    let thumb_r = CornerRadius::same(4);
     p.rect_filled(
-        h.translate(Vec2::new(0.0, 1.0)),
-        CornerRadius::same(3),
+        h.translate(Vec2::new(0.0, 1.0 + hover_t)),
+        thumb_r,
         Color32::from_black_alpha(90),
     );
     p.rect_filled(
         h,
-        CornerRadius::same(3),
-        lerp_color(theme::surface(), theme::text(), 0.15 + 0.35 * hover_t),
+        thumb_r,
+        lerp_color(theme::surface(), theme::text(), 0.15 + 0.25 * hover_t),
     );
     p.rect_stroke(
         h,
-        CornerRadius::same(3),
-        Stroke::new(1.0 + hover_t, lerp_color(theme::border(), accent, hover_t)),
+        thumb_r,
+        Stroke::new(
+            1.0,
+            lerp_color(theme::border(), theme::text(), 0.25 * hover_t),
+        ),
         StrokeKind::Inside,
     );
     let grip = if vertical {
@@ -619,7 +699,7 @@ pub fn fader(
     if resp.has_focus() {
         p.rect_stroke(
             rect,
-            CornerRadius::same(4),
+            CornerRadius::from(theme::radius_sm()),
             crate::widgets::focus_stroke(),
             StrokeKind::Inside,
         );
@@ -642,6 +722,224 @@ pub fn fmt_db(gain: f32) -> String {
     } else {
         format!("{db:+.1} dB").replace("+0.0", "0.0")
     }
+}
+
+// ------------------------------------------------------------- strip chrome
+
+/// Smallest and largest width one channel strip may take, so a narrow dock
+/// still shows every control and a wide one doesn't stretch into emptiness.
+pub const STRIP_MIN_W: f32 = 56.0;
+pub const STRIP_MAX_W: f32 = 110.0;
+/// Height of the header row (name and index/type label).
+pub const HEADER_H: f32 = 32.0;
+/// Edge of a mute/solo/monitor button's square hit area.
+pub const TOGGLE: f32 = 22.0;
+
+/// Width of one strip in the space available.
+#[allow(dead_code)]
+pub fn strip_width(available: f32) -> f32 {
+    available.clamp(STRIP_MIN_W, STRIP_MAX_W)
+}
+
+/// Space between neighbouring strips.
+#[allow(dead_code)]
+pub fn strip_gap() -> f32 {
+    theme::gap()
+}
+
+/// The strip's fill and 1 pt outline, on the shell's shared small radius.
+#[allow(dead_code)]
+pub fn strip_chrome(p: &egui::Painter, rect: Rect) {
+    let r = CornerRadius::from(theme::radius_sm());
+    p.rect_filled(rect, r, theme::tint(theme::panel(), 0.55));
+    p.rect_stroke(
+        rect,
+        r,
+        Stroke::new(1.0, theme::border()),
+        StrokeKind::Inside,
+    );
+}
+
+/// One line of text, elided with an ellipsis rather than overflowing `max_w`.
+#[allow(dead_code)]
+fn line(
+    ui: &egui::Ui,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_w: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::single_section(
+        text.to_owned(),
+        egui::text::TextFormat {
+            font_id: font,
+            color,
+            ..Default::default()
+        },
+    );
+    job.wrap = egui::text::TextWrapping {
+        max_width: max_w.max(1.0),
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    ui.painter().layout_job(job)
+}
+
+/// Strip header: the source name at 12 pt over a 10 pt index/type label, both
+/// left aligned and elided, vertically centred in a 32 pt row. Returns the
+/// row's response so the dock keeps its rename and context menu.
+#[allow(dead_code)]
+pub fn strip_header(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    id: egui::Id,
+    name: &str,
+    tag: &str,
+) -> egui::Response {
+    let slot = Rect::from_min_size(
+        rect.min,
+        Vec2::new(rect.width(), HEADER_H.min(rect.height().max(1.0))),
+    );
+    let inner = slot.shrink2(Vec2::new(theme::pad() * 0.5, 0.0));
+    let name_g = line(
+        ui,
+        name,
+        FontId::proportional(12.0),
+        theme::text(),
+        inner.width(),
+    );
+    let tag_text = if theme::uppercase_headers() {
+        tag.to_uppercase()
+    } else {
+        tag.to_owned()
+    };
+    let tag_g = line(
+        ui,
+        &tag_text,
+        theme::font_mono(10.0),
+        theme::muted(),
+        inner.width(),
+    );
+    let total = name_g.size().y + tag_g.size().y;
+    let top = slot.center().y - total * 0.5;
+    let p = ui.painter_at(slot);
+    p.galley(Pos2::new(inner.left(), top), name_g.clone(), theme::text());
+    p.galley(
+        Pos2::new(inner.left(), top + name_g.size().y),
+        tag_g,
+        theme::muted(),
+    );
+    ui.interact(slot, id, Sense::click())
+}
+
+/// Strip footer: the device or route, 10 pt and muted, elided to the strip.
+#[allow(dead_code)]
+pub fn strip_footer(ui: &egui::Ui, rect: Rect, label: &str) {
+    let g = line(
+        ui,
+        label,
+        FontId::proportional(10.0),
+        theme::muted(),
+        rect.width(),
+    );
+    let pos = Pos2::new(
+        rect.center().x - g.size().x * 0.5,
+        rect.center().y - g.size().y * 0.5,
+    );
+    ui.painter_at(rect).galley(pos, g, theme::muted());
+}
+
+/// A square mute/solo/monitor button: `t` is how far it is switched on, so the
+/// dock's mute crossfade still reads. The label is centred on both axes.
+#[allow(dead_code)]
+pub fn strip_toggle(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    id: egui::Id,
+    label: &str,
+    t: f32,
+    colour: Color32,
+) -> egui::Response {
+    let side = TOGGLE.min(rect.width()).min(rect.height()).max(1.0);
+    let rect = Rect::from_center_size(rect.center(), Vec2::splat(side));
+    let resp = ui.interact(rect, id, Sense::click());
+    let hover_t = ui
+        .ctx()
+        .animate_bool_with_time(id.with("hover"), resp.hovered(), 0.1);
+    let r = CornerRadius::from(theme::radius_sm().min(side * 0.5));
+    let idle = theme::surface()
+        .lerp_to_gamma(theme::surface().lerp_to_gamma(theme::text(), 0.08), hover_t);
+    let t = t.clamp(0.0, 1.0);
+    let p = ui.painter_at(rect.expand(1.0));
+    p.rect_filled(rect, r, idle.lerp_to_gamma(colour, t));
+    p.rect_stroke(
+        rect,
+        r,
+        Stroke::new(1.0, theme::border().lerp_to_gamma(colour, t)),
+        StrokeKind::Inside,
+    );
+    p.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(10.0),
+        theme::muted()
+            .lerp_to_gamma(theme::text(), hover_t)
+            .lerp_to_gamma(theme::on(colour), t),
+    );
+    resp
+}
+
+/// Mute: idle surface, `theme::live()` when on.
+#[allow(dead_code)]
+pub fn mute_button(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    id: egui::Id,
+    muted: bool,
+    t: f32,
+) -> egui::Response {
+    strip_toggle(ui, rect, id, "M", t, theme::live()).on_hover_text(if muted {
+        "Unmute"
+    } else {
+        "Mute"
+    })
+}
+
+/// Solo: idle surface, `theme::warn()` when on.
+#[allow(dead_code)]
+pub fn solo_button(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    id: egui::Id,
+    solo: bool,
+    t: f32,
+) -> egui::Response {
+    strip_toggle(ui, rect, id, "S", t, theme::warn()).on_hover_text(if solo {
+        "Unsolo"
+    } else {
+        "Solo"
+    })
+}
+
+/// Monitoring on/off (🎧), lit in the accent while you can hear the channel.
+#[allow(dead_code)]
+pub fn monitor_button(ui: &mut egui::Ui, rect: Rect, id: egui::Id, mode: u8) -> egui::Response {
+    let tip = match mode {
+        1 => "Monitoring: monitor only (not in the output). Click to turn off.",
+        2 => "Monitoring: on (you hear it, and it's in the output). Click to turn off.",
+        _ => "Monitoring: off. Click to hear this channel through your monitoring device.",
+    };
+    strip_toggle(
+        ui,
+        rect,
+        id,
+        "🎧",
+        if mode == 0 { 0.0 } else { 1.0 },
+        theme::accent(),
+    )
+    .on_hover_text(tip)
 }
 
 #[cfg(test)]

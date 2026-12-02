@@ -729,13 +729,13 @@ pub struct UiSettings {
     /// One-time layout updates already applied to `layout` (1: the
     /// Properties dock closed when properties moved to the right-click menu).
     pub layout_rev: u32,
-    /// Colour theme id (see the app's palettes); unknown ids fall back to Ferrous.
+    /// Interface style id (Graphite, Studio Glass or Broadcast); unknown ids fall back to Graphite.
     pub theme: String,
-    /// Glass panels on themes that have a backdrop: 0 off, 1 light, 2 full.
+    /// Glass panels on Studio Glass: 0 solid, 1 light, 2 full.
     pub glass: u8,
-    /// Animated theme backgrounds: 0 off, 1 reduced, 2 full.
+    /// Studio Glass backdrop: 0 off, 1 off, 2 static glows. Backdrops no longer animate.
     pub motion: u8,
-    /// How much blood the Bloodmoon theme spills: 0 Subtle, 1 Bloody, 2 Gruesome.
+    /// Retained for settings written before the interface styles; no gore themes remain.
     pub gore: u8,
     /// Simple layout: only scenes, sources, preview, mixer and the big
     /// record / stream buttons. Off = every dock and menu.
@@ -798,10 +798,10 @@ impl Default for UiSettings {
             vertical_preview_detail: 0,
             preview_slow_when_inactive: true,
             layout_rev: 0,
-            theme: "ember".into(),
+            theme: "graphite".into(),
             glass: 2,
-            motion: 1,
-            gore: 1,
+            motion: 0,
+            gore: 0,
             simple_mode: true,
             advanced_layout: None,
             ui_scale: 1.0,

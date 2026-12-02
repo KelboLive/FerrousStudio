@@ -6,30 +6,27 @@ const fn rgb(v: u32) -> Color32 {
     Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
 }
 
-/// Background texture drawn behind the panels.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Detail {
-    None,
-    Stars,
-    Horizon,
-    /// Falling rain that lands on the panels and drips down them.
-    Weather,
-    /// Weather plus lightning.
-    Storm,
-    /// Dots plus drifting blossom petals.
-    Petals,
-    /// Blood: stains on the backdrop, drips down the docks' edges (see `gore`).
-    Blood,
+/// The three interface styles. Every dock shares one shell; only the palette,
+/// corner radii and header weight change.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Shell {
+    /// Neutral greys, crisp hairlines, blue accent (default).
+    Graphite,
+    /// Translucent panels over a static violet/teal glow.
+    Glass,
+    /// Near-black console with a red tally light and tighter corners.
+    Broadcast,
 }
 
-/// A soft coloured glow behind the panels: centre and radius as fractions of
-/// the window, colour, strength (0-255).
+/// A soft coloured glow behind the panels: centre and radius as fractions of the
+/// window, colour, strength (0-255). Only the Glass shell uses these.
 pub struct Blob(pub f32, pub f32, pub f32, pub u32, pub u8);
 
 pub struct Palette {
     pub id: &'static str,
     pub name: &'static str,
     pub tagline: &'static str,
+    pub shell: Shell,
     pub bg: Color32,
     pub panel: Color32,
     pub surface: Color32,
@@ -38,228 +35,84 @@ pub struct Palette {
     pub muted: Color32,
     pub accent: Color32,
     pub accent2: Color32,
+    /// Glows drawn behind translucent panels (Glass only).
     pub blobs: &'static [Blob],
-    pub detail: Detail,
-    /// Themes with a backdrop draw panels as glass over it.
-    pub glass: bool,
+    /// Dock and control geometry, in points.
+    pub radius: f32,
+    pub radius_sm: f32,
+    /// Dock header height, in points.
+    pub tab: f32,
+    /// Dock body padding, in points.
+    pub pad: f32,
 }
 
 pub static PALETTES: &[Palette] = &[
     Palette {
-        id: "ember",
-        name: "Ember",
-        tagline: "the classic charcoal and orange",
-        bg: rgb(0x14151a),
-        panel: rgb(0x1b1d24),
-        surface: rgb(0x242730),
-        border: rgb(0x303440),
-        text: rgb(0xe6e8ee),
-        muted: rgb(0x8b91a1),
-        accent: rgb(0xff7a3d),
-        accent2: rgb(0xff7a3d),
+        id: "graphite",
+        name: "Graphite",
+        tagline: "neutral, crisp and quiet",
+        shell: Shell::Graphite,
+        bg: rgb(0x08090c),
+        panel: rgb(0x101318),
+        surface: rgb(0x191e26),
+        border: rgb(0x242b36),
+        text: rgb(0xe9edf4),
+        muted: rgb(0x8b95a7),
+        accent: rgb(0x6aa7ff),
+        accent2: rgb(0xa78bfa),
         blobs: &[],
-        detail: Detail::None,
-        glass: false,
+        radius: 12.0,
+        radius_sm: 8.0,
+        tab: 34.0,
+        pad: 12.0,
     },
     Palette {
-        id: "amoled",
-        name: "AMOLED Black",
-        tagline: "true black, white accent",
-        bg: rgb(0x000000),
-        panel: rgb(0x08080a),
-        surface: rgb(0x121214),
-        border: rgb(0x26262a),
-        text: rgb(0xf2f2f2),
-        muted: rgb(0x8a8a90),
-        accent: rgb(0xffffff),
-        accent2: rgb(0xc9c9d0),
+        id: "glass",
+        name: "Studio Glass",
+        tagline: "violet and teal light through frosted panels",
+        shell: Shell::Glass,
+        bg: rgb(0x05030c),
+        panel: rgb(0x17112a),
+        surface: rgb(0x241d42),
+        border: rgb(0x463a6b),
+        text: rgb(0xf1ecff),
+        muted: rgb(0xb4a7d1),
+        accent: rgb(0xc084fc),
+        accent2: rgb(0x5eead4),
+        blobs: &[
+            Blob(0.10, -0.05, 0.55, 0x8b5cf6, 155),
+            Blob(0.95, 0.05, 0.45, 0x2dd4bf, 95),
+            Blob(0.70, 1.10, 0.62, 0xec4899, 85),
+        ],
+        radius: 16.0,
+        radius_sm: 11.0,
+        tab: 34.0,
+        pad: 12.0,
+    },
+    Palette {
+        id: "broadcast",
+        name: "Broadcast",
+        tagline: "a near-black console with a red tally light",
+        shell: Shell::Broadcast,
+        bg: rgb(0x0a0a0b),
+        panel: rgb(0x141416),
+        surface: rgb(0x1e1e22),
+        border: rgb(0x2d2d34),
+        text: rgb(0xffffff),
+        muted: rgb(0x9c9ca6),
+        accent: rgb(0xff3b30),
+        accent2: rgb(0xff8a3d),
         blobs: &[],
-        detail: Detail::None,
-        glass: false,
-    },
-    Palette {
-        id: "neon_noir",
-        name: "Neon Noir",
-        tagline: "black with hot pink and violet glow",
-        bg: rgb(0x030005),
-        panel: rgb(0x120612),
-        surface: rgb(0x1e0c1f),
-        border: rgb(0x4a1442),
-        text: rgb(0xffe9f6),
-        muted: rgb(0xb57aa6),
-        accent: rgb(0xff2d95),
-        accent2: rgb(0xa43bff),
-        blobs: &[
-            Blob(0.12, 0.15, 0.45, 0x8a0a6a, 150),
-            Blob(0.9, 0.9, 0.5, 0x5a10b0, 150),
-            Blob(0.5, 1.0, 0.4, 0x7a0a50, 90),
-        ],
-        detail: Detail::None,
-        glass: true,
-    },
-    Palette {
-        id: "aurora",
-        name: "Aurora Glass",
-        tagline: "northern lights, green into violet",
-        bg: rgb(0x010508),
-        panel: rgb(0x07131a),
-        surface: rgb(0x0e2028),
-        border: rgb(0x25556a),
-        text: rgb(0xeafff6),
-        muted: rgb(0x7fb5a8),
-        accent: rgb(0x3dffb0),
-        accent2: rgb(0x8a5bff),
-        blobs: &[
-            Blob(0.2, 0.1, 0.5, 0x00a070, 150),
-            Blob(0.7, 0.05, 0.5, 0x6a2cc0, 150),
-            Blob(0.95, 0.85, 0.45, 0x0a6a9a, 120),
-        ],
-        detail: Detail::Stars,
-        glass: true,
-    },
-    Palette {
-        id: "synthwave",
-        name: "Synthwave Horizon",
-        tagline: "retro grid, magenta and cyan",
-        bg: rgb(0x07021a),
-        panel: rgb(0x120a26),
-        surface: rgb(0x1c1038),
-        border: rgb(0x4b1a7d),
-        text: rgb(0xfdeaff),
-        muted: rgb(0xb08ad6),
-        accent: rgb(0xff3df0),
-        accent2: rgb(0x22e4ff),
-        blobs: &[
-            Blob(0.5, 1.05, 0.6, 0xb0108a, 170),
-            Blob(0.1, 0.1, 0.4, 0x4a10a0, 130),
-        ],
-        detail: Detail::Horizon,
-        glass: true,
-    },
-    Palette {
-        id: "sakura",
-        name: "Sakura Night",
-        tagline: "cherry-blossom pink to peach",
-        bg: rgb(0x050204),
-        panel: rgb(0x150a12),
-        surface: rgb(0x22111c),
-        border: rgb(0x5a2a44),
-        text: rgb(0xfff0f6),
-        muted: rgb(0xc795ad),
-        accent: rgb(0xff8ac2),
-        accent2: rgb(0xffb48a),
-        blobs: &[
-            Blob(0.88, 0.1, 0.45, 0x8a2a60, 150),
-            Blob(0.1, 0.9, 0.45, 0x80402a, 130),
-        ],
-        detail: Detail::Petals,
-        glass: true,
-    },
-    Palette {
-        id: "nebula",
-        name: "Nebula",
-        tagline: "starfield, violet and electric blue",
-        bg: rgb(0x02000a),
-        panel: rgb(0x0c0820),
-        surface: rgb(0x150f33),
-        border: rgb(0x352a7a),
-        text: rgb(0xefeaff),
-        muted: rgb(0x9a8fd0),
-        accent: rgb(0x8b5cff),
-        accent2: rgb(0x38a8ff),
-        blobs: &[
-            Blob(0.15, 0.15, 0.5, 0x4a14a0, 160),
-            Blob(0.85, 0.75, 0.55, 0x0a46a8, 160),
-            Blob(0.55, 0.05, 0.3, 0x7a1e70, 120),
-        ],
-        detail: Detail::Stars,
-        glass: true,
-    },
-    Palette {
-        id: "vapor",
-        name: "Vapor Sunset",
-        tagline: "plum with pink-to-orange sunset",
-        bg: rgb(0x0e0220),
-        panel: rgb(0x1a0a30),
-        surface: rgb(0x28123f),
-        border: rgb(0x6a2d7a),
-        text: rgb(0xfff0f8),
-        muted: rgb(0xc79ad6),
-        accent: rgb(0xff5fa8),
-        accent2: rgb(0xffa04d),
-        blobs: &[
-            Blob(0.5, 1.1, 0.7, 0xc0406a, 190),
-            Blob(0.05, 0.05, 0.4, 0x5a14a0, 150),
-            Blob(0.95, 0.9, 0.4, 0xc06a2a, 120),
-        ],
-        detail: Detail::None,
-        glass: true,
-    },
-    Palette {
-        id: "thunderhead",
-        name: "Thunderhead",
-        tagline: "storm slate, lightning blue",
-        bg: rgb(0x04060a),
-        panel: rgb(0x0c111c),
-        surface: rgb(0x141b2c),
-        border: rgb(0x2c3b55),
-        text: rgb(0xeef3ff),
-        muted: rgb(0x8493b3),
-        accent: rgb(0x7aa8ff),
-        accent2: rgb(0xe6f0ff),
-        blobs: &[
-            Blob(0.6, 0.0, 0.55, 0x2a4a9a, 150),
-            Blob(0.05, 0.95, 0.4, 0x1a2a50, 120),
-        ],
-        detail: Detail::Storm,
-        glass: true,
-    },
-    Palette {
-        id: "bloodmoon",
-        name: "Bloodmoon",
-        tagline: "black and crimson, blood spatter and drips (Gore level in Settings)",
-        bg: rgb(0x070203),
-        panel: rgb(0x120608),
-        surface: rgb(0x1c0a0d),
-        border: rgb(0x4a1218),
-        text: rgb(0xf4e6e6),
-        muted: rgb(0xa88084),
-        accent: rgb(0xd0202c),
-        accent2: rgb(0x8a0f16),
-        blobs: &[
-            Blob(0.82, 0.08, 0.32, 0x9a1a14, 170),
-            Blob(0.1, 0.95, 0.5, 0x4a0608, 140),
-        ],
-        detail: Detail::Blood,
-        glass: true,
-    },
-    Palette {
-        id: "rainfall",
-        name: "Rainfall",
-        tagline: "steady rain that lands on the panels and drips down the glass",
-        bg: rgb(0x04070b),
-        panel: rgb(0x0b1219),
-        surface: rgb(0x131c27),
-        border: rgb(0x2a3d52),
-        text: rgb(0xe6eef7),
-        muted: rgb(0x7f93a8),
-        accent: rgb(0x5fc8ff),
-        accent2: rgb(0x3a7bd5),
-        blobs: &[
-            Blob(0.5, 0.0, 0.7, 0x1c3f66, 150),
-            Blob(0.0, 1.0, 0.5, 0x10304a, 120),
-            Blob(1.0, 0.9, 0.45, 0x143a58, 110),
-        ],
-        detail: Detail::Weather,
-        glass: true,
+        radius: 6.0,
+        radius_sm: 4.0,
+        tab: 34.0,
+        pad: 10.0,
     },
 ];
 
 static CURRENT: AtomicUsize = AtomicUsize::new(0);
-/// 0 = Off, 1 = Light, 2 = Full.
+/// Glass effects: 0 solid, 1 light, 2 full (Studio Glass only).
 static GLASS: AtomicU8 = AtomicU8::new(2);
-/// Animated backdrops: 0 off, 1 reduced, 2 full.
-static MOTION: AtomicU8 = AtomicU8::new(2);
 
 /// Accessibility switches, set every frame from the settings.
 static CONTRAST: AtomicBool = AtomicBool::new(false);
@@ -296,53 +149,37 @@ fn p() -> &'static Palette {
     &PALETTES[CURRENT.load(Ordering::Relaxed).min(PALETTES.len() - 1)]
 }
 
-/// Picks the theme by id (unknown ids fall back to Ferrous) and glass level
-/// (0 off, 1 light, 2 full). Call `apply` afterwards.
-pub fn set(id: &str, glass: u8, motion: u8) {
-    CURRENT.store(
-        PALETTES.iter().position(|t| t.id == id).unwrap_or(0),
-        Ordering::Relaxed,
-    );
+/// Picks the style by id and glass level (0 solid, 1 light, 2 full).
+/// Call `apply` afterwards.
+///
+/// `_motion` is accepted for callers and saved settings written before the
+/// backdrop became static; it no longer changes anything.
+pub fn set(id: &str, glass: u8, _motion: u8) {
+    CURRENT.store(index_of(id), Ordering::Relaxed);
     GLASS.store(glass.min(2), Ordering::Relaxed);
-    MOTION.store(motion.min(2), Ordering::Relaxed);
 }
 
-/// Seconds since start, for animation.
-pub fn time() -> f32 {
-    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    START
-        .get_or_init(std::time::Instant::now)
-        .elapsed()
-        .as_secs_f32()
-}
-
-/// Whether Ferrous's window is the one being used. Animations stop while it
-/// isn't (a game in front, the window minimised): a streamer's UI is mostly
-/// out of focus, and moving backdrops there would be pure waste.
-static ACTIVE: AtomicU8 = AtomicU8::new(1);
-
-pub fn set_active(active: bool) {
-    ACTIVE.store(u8::from(active), Ordering::Relaxed);
-}
-
-fn motion() -> u8 {
-    if calm() {
-        return 0;
+/// The index for a saved id. The old theme names are mapped to the closest of
+/// the three new styles, so upgrading does not silently reshuffle someone's look.
+fn index_of(id: &str) -> usize {
+    if let Some(i) = PALETTES.iter().position(|t| t.id == id) {
+        return i;
     }
-    if glassy() && ACTIVE.load(Ordering::Relaxed) == 1 {
-        MOTION.load(Ordering::Relaxed)
-    } else {
-        0
+    match id {
+        "amoled" | "bloodmoon" => 2,
+        "ember" | "thunderhead" | "vapor" | "synthwave" | "" => 0,
+        _ => 1,
     }
 }
 
-/// The panels are glass: the theme has a backdrop and the user hasn't turned it off.
+/// The panels are glass: the Glass style is selected, glass effects are on, and
+/// high contrast has not flattened the backdrop.
 pub fn glassy() -> bool {
-    !high_contrast() && p().glass && GLASS.load(Ordering::Relaxed) > 0
+    !high_contrast() && p().shell == Shell::Glass && GLASS.load(Ordering::Relaxed) > 0
 }
 
 fn full_glass() -> bool {
-    !high_contrast() && p().glass && GLASS.load(Ordering::Relaxed) >= 2
+    !high_contrast() && p().shell == Shell::Glass && GLASS.load(Ordering::Relaxed) >= 2
 }
 
 pub fn bg() -> Color32 {
@@ -390,6 +227,70 @@ pub fn accent() -> Color32 {
 pub fn accent2() -> Color32 {
     p().accent2
 }
+
+// ------------------------------------------------------------------ tokens
+//
+// One set of geometry and type tokens shared by every dock. Widgets and docks
+// ask for these instead of hardcoding radii and sizes, which is what keeps the
+// three shells consistent (and lets Broadcast be tighter than Glass).
+
+/// Outer corner radius for docks, cards and panels.
+pub fn radius() -> f32 {
+    p().radius
+}
+
+/// Inner radius for rows, buttons and chips.
+pub fn radius_sm() -> f32 {
+    p().radius_sm
+}
+
+/// Dock tab header height.
+pub fn tab_height() -> f32 {
+    p().tab
+}
+
+/// Dock body padding.
+pub fn pad() -> f32 {
+    p().pad
+}
+
+/// Gap between cards, rows and controls.
+pub fn gap() -> f32 {
+    8.0
+}
+
+/// Header labels are SHOUTED only in the Broadcast style.
+pub fn uppercase_headers() -> bool {
+    p().shell == Shell::Broadcast
+}
+
+/// Numerals that update (fps, ms, dB, counts) use this so columns stop jittering.
+pub fn font_mono(size: f32) -> egui::FontId {
+    crate::fonts::font(size, crate::fonts::MONO)
+}
+
+/// Headings and primary labels.
+pub fn font_display(size: f32) -> egui::FontId {
+    crate::fonts::font(size, crate::fonts::DISPLAY)
+}
+
+/// Body text in the system UI face.
+pub fn font_ui(size: f32) -> egui::FontId {
+    crate::fonts::font(size, crate::fonts::UI)
+}
+
+/// Small section label (10 pt, uppercase, muted) used above groups of settings
+/// and rows. Uppercase in every style: it is what separates sections.
+pub fn label(ui: &mut egui::Ui, name: &str) {
+    // Broadcast labels read white on near-black; the other styles keep them muted.
+    let color = if uppercase_headers() { text() } else { muted() };
+    ui.label(
+        egui::RichText::new(name.to_uppercase())
+            .font(font_ui(10.0))
+            .color(color),
+    );
+}
+
 pub fn live() -> Color32 {
     rgb(0xe5484d)
 }
@@ -437,9 +338,11 @@ pub fn on(c: Color32) -> Color32 {
 }
 
 pub fn apply(ctx: &egui::Context) {
+    crate::fonts::install(ctx);
     ctx.set_theme(egui::Theme::Dark);
+
     let mut v = Visuals::dark();
-    let r = if glassy() { 12 } else { 8 };
+    let r = radius_sm() as u8;
     v.panel_fill = glass_alpha(panel(), 0.5);
     v.window_fill = glass_alpha(panel(), 0.92);
     v.extreme_bg_color = glass_alpha(bg(), 0.7);
@@ -453,8 +356,20 @@ pub fn apply(ctx: &egui::Context) {
             border()
         },
     );
-    v.window_corner_radius = CornerRadius::same(r + 2);
+    v.window_corner_radius = CornerRadius::same(r + 4);
     v.menu_corner_radius = CornerRadius::same(r);
+
+    // A soft shadow under floating windows and menus: on flat dark surfaces it is
+    // what tells a layer apart from the panel behind it without adding borders.
+    let shadow = |blur: u8| egui::epaint::Shadow {
+        offset: [0, 10],
+        blur,
+        spread: 0,
+        color: Color32::from_black_alpha(if high_contrast() { 200 } else { 110 }),
+    };
+    v.window_shadow = shadow(40);
+    v.popup_shadow = shadow(24);
+
     v.selection.bg_fill = accent().linear_multiply(if high_contrast() { 0.8 } else { 0.35 });
     // The keyboard focus ring: thick enough to follow with the eye.
     v.selection.stroke = Stroke::new(if high_contrast() { 3.0 } else { 2.0 }, accent());
@@ -466,9 +381,16 @@ pub fn apply(ctx: &egui::Context) {
         &mut v.widgets.active,
         &mut v.widgets.open,
     ] {
-        w.corner_radius = CornerRadius::same(r - 2);
+        w.corner_radius = CornerRadius::same(r);
     }
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, border());
+    // Text used to inherit egui's grey; making it explicit is most of the
+    // "no more bland grey text" change.
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, text());
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0, text());
+    v.widgets.hovered.fg_stroke = Stroke::new(1.0, text().lerp_to_gamma(Color32::WHITE, 0.12));
+    v.widgets.active.fg_stroke = Stroke::new(1.0, text());
+    v.widgets.open.fg_stroke = Stroke::new(1.0, text());
     v.widgets.inactive.weak_bg_fill = glass_alpha(surface(), 0.8);
     v.widgets.inactive.bg_fill = glass_alpha(surface(), 0.8);
     v.widgets.hovered.weak_bg_fill = surface().lerp_to_gamma(Color32::WHITE, 0.08);
@@ -481,15 +403,37 @@ pub fn apply(ctx: &egui::Context) {
     ctx.set_visuals_of(egui::Theme::Dark, v);
 
     ctx.all_styles_mut(|s| {
-        s.spacing.item_spacing = egui::vec2(8.0, 6.0);
-        s.spacing.button_padding = egui::vec2(10.0, 5.0);
-        s.spacing.interact_size.y = 26.0;
-        s.animation_time = if calm() { 0.0 } else { 1.0 / 12.0 };
+        s.spacing.item_spacing = egui::vec2(gap(), 6.0);
+        s.spacing.button_padding = egui::vec2(10.0, 6.0);
+        s.spacing.interact_size = egui::vec2(28.0, 28.0);
+        s.spacing.indent = 16.0;
+        s.spacing.slider_width = 130.0;
+        s.animation_time = if calm() { 0.0 } else { 0.12 };
+
+        // One type scale for the whole app. Text below 10 pt is gone, and the
+        // system face replaces egui's thin default.
+        s.text_styles.clear();
+        for (style, font) in [
+            (egui::TextStyle::Small, font_ui(10.5)),
+            (egui::TextStyle::Body, font_ui(12.5)),
+            (egui::TextStyle::Button, font_ui(12.5)),
+            (egui::TextStyle::Heading, font_display(16.0)),
+            (egui::TextStyle::Monospace, font_mono(12.0)),
+            (egui::TextStyle::Name("display".into()), font_display(26.0)),
+            (egui::TextStyle::Name("caption".into()), font_ui(10.5)),
+            (egui::TextStyle::Name("dock".into()), font_ui(10.0)),
+        ] {
+            s.text_styles.insert(style, font);
+        }
     });
 }
 
-/// Paints the theme's backdrop (glows, stars, grid…) behind everything.
-/// Call first each frame; a no-op for flat themes.
+/// Paints the selected style's backdrop behind everything: nothing for Graphite
+/// and Broadcast (their panels are opaque), soft static glows for Studio Glass.
+///
+/// Call first each frame. Nothing moves, so the window stops asking to repaint
+/// itself - the old animated backdrops were a constant GPU cost while the app
+/// was sitting idle behind a game.
 pub fn paint_backdrop(ctx: &egui::Context) {
     let t = p();
     if !glassy() {
@@ -502,15 +446,9 @@ pub fn paint_backdrop(ctx: &egui::Context) {
     let strength = if full_glass() { 1.0 } else { 0.6 };
     for b in t.blobs {
         let c = rgb(b.3);
-        let drift = if motion() > 0 {
-            let k = time() * 0.12 + b.3 as f32;
-            (k.sin() * 0.025, (k * 0.8).cos() * 0.02)
-        } else {
-            (0.0, 0.0)
-        };
         let centre = egui::pos2(
-            area.left() + (b.0 + drift.0) * area.width(),
-            area.top() + (b.1 + drift.1) * area.height(),
+            area.left() + b.0 * area.width(),
+            area.top() + b.1 * area.height(),
         );
         let radius = b.2 * scale;
         let mut mesh = egui::Mesh::default();
@@ -537,120 +475,7 @@ pub fn paint_backdrop(ctx: &egui::Context) {
         }
         paint.add(egui::Shape::mesh(mesh));
     }
-    match t.detail {
-        Detail::None => {}
-        Detail::Stars => {
-            for i in 0..140u32 {
-                let h = i.wrapping_mul(2654435761).rotate_left(7) ^ i.wrapping_mul(40503);
-                let (fx, fy) = (
-                    (h & 0xffff) as f32 / 65535.0,
-                    ((h >> 16) & 0xffff) as f32 / 65535.0,
-                );
-                let mut bright = 70 + (h % 160) as u8;
-                if motion() > 0 {
-                    bright = (f32::from(bright)
-                        * (0.55
-                            + 0.45
-                                * (time() * (0.6 + (h % 7) as f32 * 0.25) + (h % 31) as f32).sin()))
-                    .clamp(0.0, 255.0) as u8;
-                }
-                paint.circle_filled(
-                    egui::pos2(
-                        area.left() + fx * area.width(),
-                        area.top() + fy * area.height(),
-                    ),
-                    if h % 7 == 0 { 1.4 } else { 0.8 },
-                    Color32::from_rgba_unmultiplied(bright, bright, 255, 200),
-                );
-            }
-        }
-        Detail::Horizon => {
-            let hy = area.top() + area.height() * 0.8;
-            let c = t.accent.gamma_multiply(0.28);
-            let s = Stroke::new(1.0, c);
-            for i in -24..=24 {
-                paint.line_segment(
-                    [
-                        egui::pos2(area.center().x + i as f32 * 14.0, hy),
-                        egui::pos2(area.center().x + i as f32 * 110.0, area.bottom()),
-                    ],
-                    s,
-                );
-            }
-            let phase = if motion() > 0 {
-                (time() * 0.35).fract()
-            } else {
-                0.0
-            };
-            for k in 0..=9 {
-                let u = (k as f32 + phase) / 9.0;
-                if u <= 0.0 || u > 1.0 {
-                    continue;
-                }
-                let y = hy + u.powi(2) * (area.bottom() - hy);
-                paint.line_segment([egui::pos2(area.left(), y), egui::pos2(area.right(), y)], s);
-            }
-        }
-        Detail::Weather | Detail::Storm => {
-            // The rain itself is drawn after the panels (see `paint_weather`).
-            if motion() == 0 && t.detail == Detail::Storm {
-                let s = Stroke::new(1.0, Color32::from_rgba_unmultiplied(120, 150, 220, 36));
-                for i in 0..120u32 {
-                    let h = i.wrapping_mul(2246822519).rotate_left(11) ^ i.wrapping_mul(3266489917);
-                    let (fx, fy) = (
-                        (h & 0xffff) as f32 / 65535.0,
-                        ((h >> 16) & 0xffff) as f32 / 65535.0,
-                    );
-                    let p0 = egui::pos2(
-                        area.left() + fx * area.width(),
-                        area.top() + fy * area.height(),
-                    );
-                    paint.line_segment([p0, p0 + egui::vec2(-8.0, 26.0)], s);
-                }
-            }
-        }
-        Detail::Blood => crate::gore::paint_backdrop(ctx, &paint, area),
-        Detail::Petals => {
-            if t.detail == Detail::Petals && motion() > 0 {
-                let tm = time();
-                let n = if motion() >= 2 { 26 } else { 12 };
-                for i in 0..n as u32 {
-                    let h = i.wrapping_mul(2654435761).rotate_left(5);
-                    let (fx, ph, sp) = (
-                        (h & 0xffff) as f32 / 65535.0,
-                        ((h >> 16) & 0xff) as f32,
-                        22.0 + (h % 17) as f32,
-                    );
-                    let y = (tm * sp + ph * 11.0) % (area.height() + 40.0) - 20.0;
-                    let x = area.left() + fx * area.width() + (tm * 0.7 + ph).sin() * 26.0;
-                    let a = tm * 1.3 + ph;
-                    let (cx, cy) = (a.cos(), a.sin());
-                    let r = 3.5 + (h % 4) as f32;
-                    let col = Color32::from_rgba_unmultiplied(255, 170 + (h % 60) as u8, 205, 150);
-                    let petal: Vec<egui::Pos2> = (0..8)
-                        .map(|k| {
-                            let th = k as f32 / 8.0 * std::f32::consts::TAU;
-                            let (ex, ey) = (th.cos() * r, th.sin() * r * 0.5);
-                            egui::pos2(x + ex * cx - ey * cy, area.top() + y + ex * cy + ey * cx)
-                        })
-                        .collect();
-                    paint.add(egui::Shape::convex_polygon(petal, col, Stroke::NONE));
-                }
-            }
-            let c = Color32::from_rgba_unmultiplied(255, 190, 220, 22);
-            let mut y = area.top();
-            while y < area.bottom() {
-                let mut x = area.left();
-                while x < area.right() {
-                    paint.circle_filled(egui::pos2(x, y), 1.0, c);
-                    x += 18.0;
-                }
-                y += 18.0;
-            }
-        }
-    }
 }
-
 thread_local! {
     static IN_DOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -684,8 +509,8 @@ pub fn card() -> Card {
                     border()
                 },
             ))
-            .corner_radius(CornerRadius::same(if glassy() { 12 } else { 8 }))
-            .inner_margin(egui::Margin::same(10)),
+            .corner_radius(CornerRadius::same(radius() as u8))
+            .inner_margin(egui::Margin::same(pad() as i8)),
     )
 }
 
@@ -701,7 +526,7 @@ impl Card {
     ) -> egui::InnerResponse<R> {
         let r = self.0.show(ui, f);
         if full_glass() && !is_in_dock() {
-            sheen(ui.painter(), r.response.rect, 12.0);
+            sheen(ui.painter(), r.response.rect, radius());
         }
         r
     }
@@ -785,7 +610,7 @@ pub fn gradient_rect(
     paint.add(egui::Shape::mesh(m));
 }
 
-/// Applies the chosen theme when it changes. Cheap enough to call every frame.
+/// Applies the chosen style when it changes. Cheap enough to call every frame.
 pub fn sync(ctx: &egui::Context, id: &str, glass: u8, motion: u8) {
     static LAST: std::sync::Mutex<Option<(String, u8, u8)>> = std::sync::Mutex::new(None);
     let mut last = LAST.lock().unwrap();
@@ -799,29 +624,4 @@ pub fn sync(ctx: &egui::Context, id: &str, glass: u8, motion: u8) {
     apply(ctx);
     ctx.request_repaint();
     *last = Some((id.to_string(), glass, motion));
-}
-
-/// Whether this theme currently has weather to simulate (and how strong).
-pub fn weather() -> Option<(u8, bool)> {
-    let m = motion();
-    match p().detail {
-        Detail::Weather if m > 0 => Some((m, false)),
-        Detail::Storm if m > 0 => Some((m, true)),
-        _ => None,
-    }
-}
-
-/// The theme spills blood (Bloodmoon), and whether it should move.
-pub fn gory() -> Option<bool> {
-    (p().detail == Detail::Blood && glassy()).then(|| motion() > 0)
-}
-
-/// The theme has anything that moves besides weather (drifting glows etc.).
-pub fn animated() -> bool {
-    !p().blobs.is_empty() || p().detail != Detail::None
-}
-
-/// Animation is currently running (on, and the window is in use).
-pub fn is_moving() -> bool {
-    motion() > 0
 }

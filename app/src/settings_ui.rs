@@ -54,24 +54,14 @@ enum Tab {
 /// (what the setting is called, where it lives, extra words people might type).
 const INDEX: &[(&str, Tab, &str)] = &[
     (
-        "Theme and colours",
+        "Interface style",
         Tab::General,
-        "appearance look dark light skin",
+        "theme colours appearance look dark light skin graphite glass broadcast",
     ),
     (
-        "Glass effects",
+        "Panel style",
         Tab::General,
-        "blur translucent transparency",
-    ),
-    (
-        "Animations",
-        Tab::General,
-        "rain stars motion animation fade reduce calm",
-    ),
-    (
-        "Gore level",
-        Tab::General,
-        "bloodmoon blood gore horror splatter drips theme",
+        "glass blur translucent transparency frosted",
     ),
     (
         "Window frame rate",
@@ -1203,12 +1193,7 @@ impl SettingsWindow {
         }
     }
 
-    /// Returns true if the user asked to re-run the encoder probe.
     /// The theme being picked while the window is open (previewed live).
-    pub fn gore_preview(&self) -> Option<u8> {
-        self.open.then_some(self.draft.ui.gore)
-    }
-
     pub fn theme_preview(&self) -> Option<(&str, u8, u8)> {
         self.open.then_some((
             self.draft.ui.theme.as_str(),
@@ -1220,12 +1205,12 @@ impl SettingsWindow {
     fn appearance(&mut self, ui: &mut egui::Ui) {
         crate::widgets::section_title(ui, "Appearance");
         ui.label(
-            RichText::new("Pick a theme; it previews as you click and is kept when you press OK.")
+            RichText::new("Pick a style; it previews as you click and is kept when you press OK.")
                 .small()
                 .color(theme::muted()),
         );
-        ui.add_space(4.0);
-        let cell = egui::vec2(168.0, 58.0);
+        ui.add_space(6.0);
+        let cell = egui::vec2(210.0, 88.0);
         let per_row = ((ui.available_width() + 8.0) / (cell.x + 8.0))
             .floor()
             .max(1.0) as usize;
@@ -1238,22 +1223,44 @@ impl SettingsWindow {
                         egui::WidgetInfo::selected(egui::Role::Button, true, chosen, t.name)
                     });
                     let p = ui.painter();
-                    p.rect_filled(rect, 10.0, t.bg);
-                    let strip = egui::Rect::from_min_max(
-                        egui::pos2(rect.left() + 10.0, rect.bottom() - 18.0),
+                    // A miniature of the shell: page, a panel with its hairline,
+                    // and the accent used for state.
+                    p.rect_filled(rect, theme::radius() as u8, t.bg);
+                    let panel = egui::Rect::from_min_max(
+                        egui::pos2(rect.left() + 10.0, rect.top() + 30.0),
                         egui::pos2(rect.right() - 10.0, rect.bottom() - 10.0),
                     );
-                    theme::gradient_rect(p, strip, t.accent, t.accent2, 4.0);
+                    p.rect_filled(panel, t.radius_sm as u8, t.panel);
+                    p.rect_stroke(
+                        panel,
+                        t.radius_sm as u8,
+                        egui::Stroke::new(1.0, t.border),
+                        egui::StrokeKind::Inside,
+                    );
+                    let bar = egui::Rect::from_min_max(
+                        egui::pos2(panel.left() + 8.0, panel.top() + 9.0),
+                        egui::pos2(panel.left() + 56.0, panel.top() + 15.0),
+                    );
+                    theme::gradient_rect(p, bar, t.accent, t.accent2, 3.0);
+                    let dot = egui::pos2(panel.left() + 8.0, panel.bottom() - 12.0);
+                    p.circle_filled(dot, 3.0, t.muted);
                     p.text(
                         rect.left_top() + egui::vec2(10.0, 8.0),
                         egui::Align2::LEFT_TOP,
                         t.name,
-                        egui::FontId::proportional(13.0),
+                        theme::font_display(13.0),
                         t.text,
+                    );
+                    p.text(
+                        egui::pos2(panel.left() + 12.0, panel.bottom() - 14.0),
+                        egui::Align2::LEFT_CENTER,
+                        t.tagline,
+                        theme::font_ui(10.0),
+                        t.muted,
                     );
                     p.rect_stroke(
                         rect,
-                        10.0,
+                        theme::radius() as u8,
                         egui::Stroke::new(
                             if chosen { 2.0 } else { 1.0 },
                             if chosen { t.accent } else { t.border },
@@ -1263,7 +1270,7 @@ impl SettingsWindow {
                     if resp.has_focus() {
                         p.rect_stroke(
                             rect,
-                            10.0,
+                            theme::radius() as u8,
                             crate::widgets::focus_stroke(),
                             egui::StrokeKind::Inside,
                         );
@@ -1274,38 +1281,26 @@ impl SettingsWindow {
                     resp.on_hover_text(t.tagline);
                 }
             });
+            ui.add_space(6.0);
         }
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            crate::widgets::row_label(ui, "Glass effects");
-            let name = ["Off", "Light", "Full"][usize::from(self.draft.ui.glass.min(2))];
-            egui::ComboBox::from_id_salt("glass").selected_text(name).show_ui(ui, |ui| {
-                for (i, n) in ["Off", "Light", "Full"].iter().enumerate() {
-                    ui.selectable_value(&mut self.draft.ui.glass, i as u8, *n);
-                }
-            });
-            ui.label(RichText::new("Translucent panels over the theme's backdrop. Light skips the sheen; Off is flat.").small().color(theme::muted()));
-        });
-        ui.horizontal(|ui| {
-            crate::widgets::row_label(ui, "Animations");
-            let names = ["Off", "Reduced", "Full"];
-            egui::ComboBox::from_id_salt("motion").selected_text(names[usize::from(self.draft.ui.motion.min(2))]).show_ui(ui, |ui| {
-                for (i, n) in names.iter().enumerate() {
-                    ui.selectable_value(&mut self.draft.ui.motion, i as u8, *n);
-                }
-            });
-            ui.label(RichText::new("Animated backgrounds (rain, glows, stars), fades and sliding. Reduced runs backgrounds at 30 fps; Off: nothing moves unless you move it.").small().color(theme::muted()));
-        });
-        if self.draft.ui.theme == "bloodmoon" {
+        if self.draft.ui.theme == "glass" {
             ui.horizontal(|ui| {
-                crate::widgets::row_label(ui, "Gore level");
-                let names = crate::gore::LEVELS;
-                egui::ComboBox::from_id_salt("gore").selected_text(names[usize::from(self.draft.ui.gore.min(2))]).show_ui(ui, |ui| {
-                    for (i, n) in names.iter().enumerate() {
-                        ui.selectable_value(&mut self.draft.ui.gore, i as u8, *n);
-                    }
-                });
-                ui.label(RichText::new("How much the Bloodmoon theme bleeds. Gruesome adds pools and gushes. Stains stay behind the panels; drips run down the gutters, never over your controls.").small().color(theme::muted()));
+                crate::widgets::row_label(ui, "Panel style");
+                let name = ["Solid", "Frosted", "Full"][usize::from(self.draft.ui.glass.min(2))];
+                egui::ComboBox::from_id_salt("glass")
+                    .selected_text(name)
+                    .show_ui(ui, |ui| {
+                        for (i, n) in ["Solid", "Frosted", "Full"].iter().enumerate() {
+                            ui.selectable_value(&mut self.draft.ui.glass, i as u8, *n);
+                        }
+                    });
+                ui.label(
+                    RichText::new(
+                        "Solid is opaque; Frosted and Full let the backdrop glow through. Full adds the light sheen.",
+                    )
+                    .small()
+                    .color(theme::muted()),
+                );
             });
         }
         ui.horizontal(|ui| {

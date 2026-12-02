@@ -14,9 +14,10 @@ use ferrous_core::{
 };
 use ferrous_engine::{Engine, EngineEvent};
 
+use crate::icons::{self, Icon};
 use crate::settings_ui::{self, ProbeState, SettingsAction, SettingsWindow, SharedProbe};
-use crate::widgets::{self, fmt_duration};
-use crate::{fx, theme};
+use crate::theme;
+use crate::widgets::{self, fmt_duration, Tone};
 
 /// GoXLR detection backs off to a slow probe after this many misses in a row (a minute).
 const GOXLR_MISSES_BEFORE_BACKOFF: u32 = 20;
@@ -1340,7 +1341,7 @@ impl FerrousApp {
             let n = self.scenes.scenes.len();
             widgets::toolbar(ui, 5, |ui, tb| {
                 let mut template = None;
-                let add = tb.button(ui, "+", "New scene (empty or from a template)", true);
+                let add = tb.icon(ui, Icon::Plus, "New scene (empty or from a template)", true);
                 egui::Popup::menu(&add).show(|ui| {
                     ui.set_min_width(260.0);
                     if ui.button("Empty scene").clicked() {
@@ -1359,21 +1360,21 @@ impl FerrousApp {
                 if let Some(t) = template {
                     self.add_scene_from_template(t);
                 }
-                if tb.button(ui, "−", "Remove scene", can_remove).clicked() {
+                if tb.icon(ui, Icon::Trash, "Remove scene", can_remove).clicked() {
                     let i = self.edit_index();
                     let name = self.scenes.scenes[i].name.clone();
                     self.scenes.remove_scene(i);
                     self.studio_scene = self.studio_scene.min(self.scenes.scenes.len() - 1);
                     self.toast_undo(format!("Deleted scene “{name}”"));
                 }
-                if tb.button(ui, "⬆", "Move scene up", at > 0).clicked() {
+                if tb.icon(ui, Icon::ArrowUp, "Move scene up", at > 0).clicked() {
                     if let Some(to) = self.scenes.move_scene(at, -1) {
                         if self.studio_mode && self.studio_scene == at {
                             self.studio_scene = to;
                         }
                     }
                 }
-                if tb.button(ui, "⬇", "Move scene down", at + 1 < n).clicked() {
+                if tb.icon(ui, Icon::ArrowDown, "Move scene down", at + 1 < n).clicked() {
                     if let Some(to) = self.scenes.move_scene(at, 1) {
                         if self.studio_mode && self.studio_scene == at {
                             self.studio_scene = to;
@@ -1448,7 +1449,7 @@ impl FerrousApp {
                         // OBS-style row: name on the left, fixed-size eye and lock
                         // toggles on the right (so they line up in every row whatever
                         // their state), right-click for the source menu.
-                        let row = ui.allocate_space(Vec2::new(ui.available_width(), 26.0)).1;
+                        let row = ui.allocate_space(Vec2::new(ui.available_width(), 28.0)).1;
                         let resp =
                             ui.interact(row, egui::Id::new(("source_row", id)), Sense::click());
                         let (row_name, row_visible) = (item.name.clone(), item.visible);
@@ -1466,19 +1467,23 @@ impl FerrousApp {
                         });
                         let tint = item.color.map(|c| Color32::from_rgb(c[0], c[1], c[2]));
                         let fill = if selected {
-                            Some(theme::accent().linear_multiply(0.35))
+                            Some(theme::accent().linear_multiply(0.22))
                         } else if resp.hovered() {
                             Some(theme::surface())
                         } else {
-                            tint.map(|c| c.linear_multiply(0.22))
+                            tint.map(|c| c.linear_multiply(0.18))
                         };
                         if let Some(f) = fill {
-                            ui.painter().rect_filled(row, 4.0, f);
+                            ui.painter().rect_filled(
+                                row,
+                                CornerRadius::same(theme::radius_sm() as u8),
+                                f,
+                            );
                         }
                         if resp.has_focus() {
                             ui.painter().rect_stroke(
                                 row,
-                                4.0,
+                                CornerRadius::same(theme::radius_sm() as u8),
                                 widgets::focus_stroke(),
                                 StrokeKind::Inside,
                             );
@@ -1524,20 +1529,42 @@ impl FerrousApp {
                                 .max_rect(row.shrink2(Vec2::new(6.0, 0.0)))
                                 .layout(Layout::right_to_left(Align::Center)),
                             |ui| {
-                                let icon = |ui: &mut egui::Ui,
-                                            glyph: &str,
-                                            on: bool,
-                                            tip: &str|
-                                 -> bool {
-                                    let text = RichText::new(glyph).color(if on {
-                                        theme::text()
-                                    } else {
-                                        theme::muted().linear_multiply(0.6)
-                                    });
-                                    ui.add_sized([24.0, 22.0], egui::Button::new(text).frame(false))
-                                        .on_hover_text(tip)
-                                        .clicked()
-                                };
+                                let icon =
+                                    |ui: &mut egui::Ui, ic: Icon, on: bool, tip: &str| -> bool {
+                                        let (rect, resp) = ui
+                                            .allocate_exact_size(Vec2::splat(24.0), Sense::click());
+                                        if resp.hovered() {
+                                            ui.painter().rect_filled(
+                                                rect,
+                                                CornerRadius::same(theme::radius_sm() as u8),
+                                                theme::surface(),
+                                            );
+                                        }
+                                        let side = rect.width().min(rect.height()).min(14.0);
+                                        icons::paint(
+                                            ui.painter(),
+                                            egui::Rect::from_center_size(
+                                                rect.center(),
+                                                Vec2::splat(side),
+                                            ),
+                                            ic,
+                                            if on {
+                                                theme::text()
+                                            } else {
+                                                theme::muted().linear_multiply(0.55)
+                                            },
+                                            1.7,
+                                        );
+                                        if resp.has_focus() {
+                                            ui.painter().rect_stroke(
+                                                rect,
+                                                CornerRadius::same(theme::radius_sm() as u8),
+                                                widgets::focus_stroke(),
+                                                StrokeKind::Inside,
+                                            );
+                                        }
+                                        resp.on_hover_text(tip).clicked()
+                                    };
                                 // Only the eye is always shown: it is the source's state. The lock and the
                                 // vertical toggle appear on the selected or hovered row, or when they are
                                 // switched off, so a list of sources stays readable. The right-click menu
@@ -1546,14 +1573,18 @@ impl FerrousApp {
                                 if (row_active || item.locked)
                                     && icon(
                                         ui,
-                                        if item.locked { "🔒" } else { "🔓" },
+                                        if item.locked {
+                                            Icon::Lock
+                                        } else {
+                                            Icon::Unlock
+                                        },
                                         item.locked,
                                         "Lock position",
                                     )
                                 {
                                     item.locked = !item.locked;
                                 }
-                                if icon(ui, "👁", item.visible, "Show / hide") {
+                                if icon(ui, Icon::Eye, item.visible, "Show / hide") {
                                     item.visible = !item.visible;
                                 }
                                 if vertical_on {
@@ -1563,7 +1594,12 @@ impl FerrousApp {
                                         .map(|(_, v)| *v)
                                         .unwrap_or(item.visible);
                                     if (row_active || !vis)
-                                        && icon(ui, "📱", vis, "Show / hide on the vertical canvas")
+                                        && icon(
+                                            ui,
+                                            Icon::Monitor,
+                                            vis,
+                                            "Show / hide on the vertical canvas",
+                                        )
                                     {
                                         toggle_vertical = Some(id);
                                     }
@@ -1597,7 +1633,11 @@ impl FerrousApp {
                                     if errored {
                                         text = text.color(theme::warn());
                                     }
-                                    ui.add(egui::Label::new(text).truncate().selectable(false));
+                                    ui.add(
+                                        egui::Label::new(text.font(theme::font_ui(12.5)))
+                                            .truncate()
+                                            .selectable(false),
+                                    );
                                 });
                             },
                         );
@@ -1613,6 +1653,8 @@ impl FerrousApp {
                             can_paste: clip_item,
                             can_paste_filters: clip_filters,
                             has_size,
+                            can_raise: row_idx > 0,
+                            can_lower: row_idx + 1 < ids.len(),
                         };
                         resp.context_menu(|ui| menu_action = source_menu(ui, state));
                         if let Some(id) = toggle_vertical {
@@ -1670,18 +1712,27 @@ impl FerrousApp {
             let sel = self.selected;
             let (can_undo, can_redo) = (self.history.can_undo(), self.history.can_redo());
             widgets::toolbar(ui, 6, |ui, tb| {
-                if tb.button(ui, "+", "Add a source", true).clicked() {
+                if tb.icon(ui, Icon::Plus, "Add a source", true).clicked() {
                     self.add_source.open();
                 }
-                if tb.button(ui, "−", "Remove source", sel.is_some()).clicked() {
+                if tb
+                    .icon(ui, Icon::Minus, "Remove source", sel.is_some())
+                    .clicked()
+                {
                     if let Some(id) = sel {
                         self.source_action(id, SourceAction::Remove, false);
                     }
                 }
-                if tb.button(ui, "⬆", "Move up", sel.is_some()).clicked() {
+                if tb
+                    .icon(ui, Icon::ArrowUp, "Move up", sel.is_some())
+                    .clicked()
+                {
                     self.move_selected(1);
                 }
-                if tb.button(ui, "⬇", "Move down", sel.is_some()).clicked() {
+                if tb
+                    .icon(ui, Icon::ArrowDown, "Move down", sel.is_some())
+                    .clicked()
+                {
                     self.move_selected(-1);
                 }
                 if tb.button(ui, "↶", "Undo (Ctrl+Z)", can_undo).clicked() {
@@ -2031,6 +2082,11 @@ impl FerrousApp {
 
     /// The state the source menu shows for `it`.
     fn menu_state(&self, it: &ferrous_core::SceneItem, visible: bool) -> MenuState {
+        let items = &self.edit_scene().items;
+        let len = items.len();
+        let at = items.iter().position(|i| i.id == it.id);
+        // Items run back-to-front, so raising means moving towards the end.
+        let (can_raise, can_lower) = at.map_or((false, false), |i| (i + 1 < len, i > 0));
         MenuState {
             visible,
             locked: it.locked,
@@ -2046,6 +2102,8 @@ impl FerrousApp {
                 .engine
                 .source_info(it.id)
                 .is_some_and(|((w, h), _)| w > 0 && h > 0),
+            can_raise,
+            can_lower,
         }
     }
 
@@ -3493,7 +3551,16 @@ impl FerrousApp {
             } else {
                 "Start Recording"
             };
-            if widgets::action_button_h(ui, label, recording, action_h).clicked() {
+            if widgets::action_button(
+                ui,
+                Some(if recording { Icon::Stop } else { Icon::Record }),
+                label,
+                Tone::Record,
+                recording,
+                action_h,
+            )
+            .clicked()
+            {
                 self.request_start(crate::preflight::Kind::Record);
             }
             let streaming = self.engine.is_streaming();
@@ -3504,7 +3571,17 @@ impl FerrousApp {
             } else {
                 "Start Streaming"
             };
-            if widgets::action_button_h(ui, label, streaming, action_h).clicked() {
+            let streaming_icon = if streaming { Icon::Stop } else { Icon::Play };
+            if widgets::action_button(
+                ui,
+                Some(streaming_icon),
+                label,
+                Tone::Primary,
+                streaming,
+                action_h,
+            )
+            .clicked()
+            {
                 self.request_start(crate::preflight::Kind::Stream);
             }
             self.settings_and_recordings(ui);
@@ -3661,11 +3738,34 @@ impl FerrousApp {
             ui.horizontal(|ui| {
                 let w = (full - ui.spacing().item_spacing.x) / 2.0;
                 toggle = ui.add_sized([w, row_h], egui::Button::selectable(replay, label)).on_hover_text("Keeps the last few seconds in memory so you can save a replay after something happens.").clicked();
-                save = ui.add_enabled_ui(replay, |ui| ui.add_sized([w, row_h], egui::Button::new("💾 Save Replay")).on_hover_text("Saves the last stretch of the replay buffer to a file. Available while the buffer is running.")).inner.clicked();
+                save = ui.add_enabled_ui(replay, |ui| {
+                    widgets::action_button(
+                        ui,
+                        Some(Icon::Save),
+                        "Save Replay",
+                        Tone::Ghost,
+                        false,
+                        row_h,
+                    )
+                })
+                .inner
+                .clicked();
             });
         } else {
             toggle = ui.add_sized([full, row_h], egui::Button::selectable(replay, label)).on_hover_text("Keeps the last few seconds in memory so you can save a replay after something happens.").clicked();
-            save = ui.add_enabled_ui(replay, |ui| ui.add_sized([full, row_h], egui::Button::new("💾 Save Replay")).on_hover_text("Saves the last stretch of the replay buffer to a file. Available while the buffer is running.")).inner.clicked();
+            save = ui
+                .add_enabled_ui(replay, |ui| {
+                    widgets::action_button(
+                        ui,
+                        Some(Icon::Save),
+                        "Save Replay",
+                        Tone::Ghost,
+                        false,
+                        row_h,
+                    )
+                })
+                .inner
+                .clicked();
         }
         if toggle {
             self.perform(HotkeyAction::ToggleReplayBuffer);
@@ -6906,26 +7006,8 @@ impl eframe::App for FerrousApp {
                 self.settings.ui.motion,
             ),
         };
-        theme::set_active(ctx.input(|i| {
-            i.viewport().focused.unwrap_or(true) && !i.viewport().minimized.unwrap_or(false)
-        }));
         theme::sync(&ctx, &tid, tglass, tmotion);
-        crate::gore::set_level(
-            self.settings_win
-                .gore_preview()
-                .unwrap_or(self.settings.ui.gore),
-        );
         theme::paint_backdrop(&ctx);
-        let weather = theme::weather();
-        if let Some((level, storm)) = weather {
-            fx::step(&ctx, level, storm);
-        } else if theme::glassy() && tmotion > 0 && theme::animated() && theme::is_moving() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(if tmotion >= 2 {
-                16
-            } else {
-                33
-            }));
-        }
         self.tick(&ctx);
 
         egui::Panel::top("top")
@@ -6945,12 +7027,6 @@ impl eframe::App for FerrousApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme::chrome()))
             .show(ui, |ui| self.dock_area(ui));
-        if weather.is_some() {
-            fx::paint(&ctx, theme::accent().lerp_to_gamma(Color32::WHITE, 0.45));
-        }
-        if let Some(moving) = theme::gory() {
-            crate::gore::paint(&ctx, theme::time(), moving);
-        }
 
         let probe = self.probe.lock().clone();
         if self.settings_win.open {
@@ -7401,13 +7477,6 @@ impl egui_stack::TabViewer for DockViewer<'_> {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {
-        // The weather lands on whatever panel this is, the video preview included.
-        if crate::theme::weather().is_some() {
-            fx::note_panel(ui.max_rect().expand(8.0));
-        }
-        if crate::theme::gory().is_some() {
-            crate::gore::note_panel(ui.max_rect());
-        }
         if self.solo.contains(tab) {
             self.corner_title(ui, tab);
         }
@@ -7502,6 +7571,9 @@ struct MenuState {
     can_paste: bool,
     can_paste_filters: bool,
     has_size: bool,
+    /// There is a source above / below this one in the layer list.
+    can_raise: bool,
+    can_lower: bool,
 }
 
 /// Row colours offered by Set Color (OBS's presets).
@@ -7527,6 +7599,36 @@ fn source_menu(ui: &mut egui::Ui, m: MenuState) -> Option<SourceAction> {
             ui.close();
         }
     };
+    // Layer order is the thing people reach for most in this menu, so it is a
+    // pair of buttons at the top rather than buried three levels down.
+    ui.horizontal(|ui| {
+        let half = (230.0 - ui.spacing().item_spacing.x) / 2.0;
+        if ui
+            .add_enabled(
+                m.can_raise,
+                egui::Button::new("↑ Raise").min_size(Vec2::new(half, 26.0)),
+            )
+            .on_hover_text("Moves this source one layer up, in front of the one above it.")
+            .on_disabled_hover_text("This source is already at the top of the list.")
+            .clicked()
+        {
+            pick.set(Some(SourceAction::MoveUp));
+            ui.close();
+        }
+        if ui
+            .add_enabled(
+                m.can_lower,
+                egui::Button::new("↓ Lower").min_size(Vec2::new(half, 26.0)),
+            )
+            .on_hover_text("Moves this source one layer down, behind the one below it.")
+            .on_disabled_hover_text("This source is already at the bottom of the list.")
+            .clicked()
+        {
+            pick.set(Some(SourceAction::MoveDown));
+            ui.close();
+        }
+    });
+    ui.separator();
     ui.menu_button("Add Source", |ui| {
         for (i, k) in crate::add_source::Kind::BUILTIN.iter().enumerate() {
             item(ui, &k.title(), SourceAction::AddSource(i));
