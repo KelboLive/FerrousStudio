@@ -30,6 +30,8 @@ each engine, not the whole card. `dwm.exe` was sampled separately where noted.
 | Source `max_fps` / canvas caps | No meaningful change | Lowering the capture or canvas rate did not reduce 3D, so the cost is not simply per composited frame. |
 | OS WGC minimum update interval | `delivered` fell from 240/s to ~60/s, 3D unchanged | Throttling WGC delivery did not lower 3D. At this granularity the cost does not track the delivered frame rate. |
 | SDR vs HDR | −0.86 percentage points | The HDR tone-map is not the cause; the difference is too small to explain the baseline. |
+| Window Capture (WGC) | **10.7 % 3D avg**, max 14.6 %, on an animated 2560×1392 terminal at ~60 fps | WGC window capture is roughly half the display-capture cost. Part of the gap is content rate: the window supplied ~60 fps, not 240. |
+| DXGI Display Capture (prototype) | **6.9 % 3D avg**, max 9.1 %, min 4.9 %; Copy/Encode/Decode 0 | DXGI Desktop Duplication is about a third of the WGC display baseline at 60 Hz acquisition. The picture was correct but the pointer is not composed. |
 
 All 3D figures above are for the Ferrous process. `Copy`/`Encode`/`Decode` at 0 means the work is
 not a GPU copy or a hardware codec queue.
@@ -41,11 +43,15 @@ Do not fill these in from expectation or from another application's numbers. Eac
 
 | Path | What it would separate |
 |---|---|
-| Window Capture (WGC) | A window surface versus a monitor surface on the same WGC path. |
 | Game Capture (WGC window + auto-follow) | Ferrous's game path; whether the cost belongs to WGC window capture generally, not to something game-specific. |
-| DXGI Display Capture | Desktop Duplication versus WGC for monitor capture. |
 | OBS Display Capture (DXGI and WGC) | A third-party reference for the same two monitor paths; run both variants. |
+| OBS Window Capture (WGC) | The same window path as Ferrous Game Capture, from another implementation. |
 | OBS Game Capture | A graphics-hook path, not WGC, so it answers a different question. |
+
+The Window and DXGI rows were not run at the same content rate as the display baseline: the window
+supplied ~60 fps and the DXGI prototype acquires at 60 Hz. The gap is not explained by rate alone,
+because WGC's 20.6 % did not move when its delivery was throttled to ~60/s, and a source `max_fps`
+cap also had no effect. A direct 60 fps WGC-vs-DXGI display run would still be the cleanest control.
 
 ## Why the OBS rows are not one-to-one
 
