@@ -167,10 +167,24 @@ impl TikTokLive {
     /// retry (or `recover_orphan` on the next launch) can still close it instead of orphaning it.
     pub async fn end(&mut self) -> Result<()> {
         let id = self.session.as_ref().ok_or(Error::NotLive)?.id.clone();
-        self.end_confirmed(&id).await?;
-        self.session = None;
-        if let Some(path) = &self.session_file {
-            let _ = std::fs::remove_file(path);
+        self.end_room(&id).await
+    }
+
+    /// End one specific room, even if a newer session has replaced the local one (a cancelled start
+    /// can finish after the next start began). The in-memory session and the session file are only
+    /// cleared when they still name this room, so a newer room is never forgotten.
+    pub async fn end_room(&mut self, id: &str) -> Result<()> {
+        self.end_confirmed(id).await?;
+        if self.session.as_ref().is_some_and(|s| s.id == id) {
+            self.session = None;
+            if let Some(path) = &self.session_file {
+                let still_this_room = std::fs::read_to_string(path)
+                    .map(|s| s.trim() == id)
+                    .unwrap_or(false);
+                if still_this_room {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
         }
         Ok(())
     }

@@ -2839,6 +2839,7 @@ impl FerrousApp {
             // A TikTok LIVE room made for this stream isn't used: end it.
             if let Some(t) = &mut self.tiktok {
                 t.fill = None;
+                t.cancel_start();
                 t.watch_stream(false);
             }
         }

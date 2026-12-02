@@ -106,6 +106,13 @@ impl TikTok {
         self.dock.request_start();
     }
 
+    /// The Start Streaming prompt was dismissed: abandon a room that is still being created.
+    pub fn cancel_start(&mut self) {
+        self.pending = false;
+        self.fill = None;
+        self.dock.cancel_start();
+    }
+
     /// Once a frame: the room, when it's ready (or failed).
     pub fn poll_start(&mut self) -> Option<ferrous_tiktok::Result<RtmpCredentials>> {
         let r = self.dock.poll_start()?;
@@ -172,12 +179,14 @@ impl TikTok {
 
     /// App exit: end a room that is still open and save the settings.
     ///
-    /// The end is fire-and-forget: `end_blocking` waits up to 10 s for the network, which used to
-    /// hold the window open on exit. The dock's session file lets an interrupted end be recovered.
+    /// The end gets a short, bounded wait (`SHUTDOWN_END_WAIT`) instead of the old 10 s `end_blocking`
+    /// hold on the window. The durable session file means a slower end is retried by `recover_orphan`
+    /// on the next launch.
     pub fn shutdown(&mut self) {
         self.persist(true);
         if self.live_stream || self.dock.is_live() {
-            self.dock.stream_stopped();
+            self.dock
+                .end_blocking_within(ferrous_tiktok::dock::SHUTDOWN_END_WAIT);
         }
     }
 }

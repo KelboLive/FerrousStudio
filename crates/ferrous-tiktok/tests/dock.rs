@@ -174,3 +174,302 @@ async fn request_start_while_working_keeps_the_in_flight_result() {
         .expect("original success");
     assert_eq!(creds.key, "k");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelled_start_ends_its_room_and_the_next_start_succeeds() {
+    let srv = MockServer::start().await;
+    let ok = |v: serde_json::Value| ResponseTemplate::new(200).set_body_json(v);
+    Mock::given(method("GET"))
+        .and(path("/tiktok/info"))
+        .respond_with(ok(
+            serde_json::json!({"user":{"username":"me"},"can_be_live":true}),
+        ))
+        .mount(&srv)
+        .await;
+    // Both creates are held open so the first is genuinely in flight when it's cancelled.
+    Mock::given(method("POST"))
+        .and(path("/tiktok/stream/start"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(400))
+                .set_body_json(serde_json::json!({"id": 7, "rtmp": "rtmp://srv/live", "key": "k"})),
+        )
+        .expect(2)
+        .mount(&srv)
+        .await;
+    // The cancelled create's room is closed before the replacement starts.
+    Mock::given(method("POST"))
+        .and(path("/tiktok/stream/7/end"))
+        .respond_with(ok(serde_json::json!({"success": true})))
+        .expect(1)
+        .mount(&srv)
+        .await;
+
+    let store = Arc::new(MemoryStore::default());
+    store.save("tok").unwrap();
+    let ctx = egui::Context::default();
+    let mut dock = TikTokDock::new(
+        ctx.clone(),
+        tokio::runtime::Handle::current(),
+        store,
+        DockSettings {
+            enabled: true,
+            ..Default::default()
+        },
+        DockConfig {
+            api_base: Some(srv.uri()),
+            ..Default::default()
+        },
+    );
+    until(&ctx, &mut dock, |d| d.is_ready()).await;
+
+    dock.request_start();
+    // Wait until the mock has actually received the create, so cancelling really is mid-HTTP.
+    for _ in 0..100 {
+        let got = srv.received_requests().await.unwrap_or_default();
+        if got.iter().any(|r| r.url.path() == "/tiktok/stream/start") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    dock.cancel_start();
+    assert!(!dock.is_starting(), "cancel left the dock Working");
+    assert!(dock.poll_start().is_none(), "cancel left a stale result");
+
+    // The replacement create must not be told "already live" by the cancelled one.
+    dock.request_start();
+    let mut creds = None;
+    until(&ctx, &mut dock, |d| {
+        creds = d.poll_start();
+        creds.is_some()
+    })
+    .await;
+    let creds = creds.expect("poll_start yielded").expect("next start");
+    assert_eq!((creds.key.as_str(), dock.is_live()), ("k", true));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unauthorized_account_asks_for_a_new_sign_in_and_keeps_the_token() {
+    let srv = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/tiktok/info"))
+        .respond_with(ResponseTemplate::new(401).set_body_string("token expired"))
+        .mount(&srv)
+        .await;
+
+    let store = Arc::new(MemoryStore::default());
+    store.save("tok").unwrap();
+    let ctx = egui::Context::default();
+    let mut dock = TikTokDock::new(
+        ctx.clone(),
+        tokio::runtime::Handle::current(),
+        store.clone(),
+        DockSettings {
+            enabled: true,
+            ..Default::default()
+        },
+        DockConfig {
+            api_base: Some(srv.uri()),
+            ..Default::default()
+        },
+    );
+    until(&ctx, &mut dock, |d| d.needs_sign_in()).await;
+
+    assert!(dock.needs_sign_in());
+    assert!(!dock.is_ready());
+    // Only an explicit sign-out may clear the stored token.
+    assert_eq!(store.load().unwrap().as_deref(), Some("tok"));
+
+    dock.request_start();
+    match dock.poll_start() {
+        Some(Err(ferrous_tiktok::Error::Login(msg))) => {
+            assert!(msg.to_ascii_lowercase().contains("sign in again"), "{msg}");
+        }
+        other => panic!("expected a re-login error, got {other:?}"),
+    }
+    // No "Retry with the same token" state: the UI offers a fresh sign-in.
+    assert!(dock.needs_sign_in());
+}
+
+fn dock_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+fn until_sync(dock: &mut TikTokDock, mut done: impl FnMut(&mut TikTokDock) -> bool) {
+    for _ in 0..300 {
+        if done(dock) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("timed out waiting for dock state");
+}
+
+#[test]
+fn bounded_shutdown_end_lands_within_the_limit_and_clears_the_file() {
+    let rt = dock_runtime();
+    let srv = rt.block_on(async { MockServer::start().await });
+    rt.block_on(async {
+        Mock::given(method("GET"))
+            .and(path("/tiktok/info"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"user":{"username":"me"},"can_be_live":true}),
+                ),
+            )
+            .mount(&srv)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/tiktok/stream/start"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"id": 8, "rtmp": "rtmp://srv/live", "key": "k"}),
+                ),
+            )
+            .mount(&srv)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/tiktok/stream/8/end"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"success": true})),
+            )
+            .expect(1)
+            .mount(&srv)
+            .await;
+    });
+
+    let file = std::env::temp_dir().join(format!(
+        "ferrous-dock-bounded-{}.session",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&file);
+    let store = Arc::new(MemoryStore::default());
+    store.save("tok").unwrap();
+    let ctx = egui::Context::default();
+    let mut dock = TikTokDock::new(
+        ctx,
+        rt.handle().clone(),
+        store,
+        DockSettings {
+            enabled: true,
+            ..Default::default()
+        },
+        DockConfig {
+            api_base: Some(srv.uri()),
+            session_file: Some(file.clone()),
+            ..Default::default()
+        },
+    );
+    until_sync(&mut dock, |d| {
+        let _ = d.poll_start();
+        d.is_ready()
+    });
+    dock.request_start();
+    let mut creds = None;
+    until_sync(&mut dock, |d| {
+        creds = d.poll_start();
+        creds.is_some()
+    });
+    assert!(creds.unwrap().is_ok());
+    assert!(file.exists());
+
+    let started = std::time::Instant::now();
+    assert!(dock.end_blocking_within(Duration::from_secs(2)));
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "end took {:?}",
+        started.elapsed()
+    );
+    assert!(!dock.is_live());
+    assert!(!file.exists());
+}
+
+#[test]
+fn timed_out_shutdown_end_keeps_the_session_file() {
+    let rt = dock_runtime();
+    let srv = rt.block_on(async { MockServer::start().await });
+    rt.block_on(async {
+        Mock::given(method("GET"))
+            .and(path("/tiktok/info"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"user":{"username":"me"},"can_be_live":true}),
+                ),
+            )
+            .mount(&srv)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/tiktok/stream/start"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"id": 9, "rtmp": "rtmp://srv/live", "key": "k"}),
+                ),
+            )
+            .mount(&srv)
+            .await;
+        // The server never answers within the shutdown bound.
+        Mock::given(method("POST"))
+            .and(path("/tiktok/stream/9/end"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_secs(5))
+                    .set_body_json(serde_json::json!({"success": true})),
+            )
+            .mount(&srv)
+            .await;
+    });
+
+    let file = std::env::temp_dir().join(format!(
+        "ferrous-dock-timeout-{}.session",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&file);
+    let store = Arc::new(MemoryStore::default());
+    store.save("tok").unwrap();
+    let ctx = egui::Context::default();
+    let mut dock = TikTokDock::new(
+        ctx,
+        rt.handle().clone(),
+        store,
+        DockSettings {
+            enabled: true,
+            ..Default::default()
+        },
+        DockConfig {
+            api_base: Some(srv.uri()),
+            session_file: Some(file.clone()),
+            ..Default::default()
+        },
+    );
+    until_sync(&mut dock, |d| {
+        let _ = d.poll_start();
+        d.is_ready()
+    });
+    dock.request_start();
+    let mut creds = None;
+    until_sync(&mut dock, |d| {
+        creds = d.poll_start();
+        creds.is_some()
+    });
+    assert!(creds.unwrap().is_ok());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "9");
+
+    let started = std::time::Instant::now();
+    assert!(!dock.end_blocking_within(Duration::from_millis(250)));
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "waited {:?}, past the bound",
+        started.elapsed()
+    );
+    // Durable id: the next launch's recover_orphan can still close the room.
+    assert!(dock.is_live());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "9");
+
+    drop(dock);
+    let _ = std::fs::remove_file(&file);
+}
