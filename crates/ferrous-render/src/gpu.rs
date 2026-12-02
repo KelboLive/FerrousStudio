@@ -5277,6 +5277,17 @@ mod tests {
         }
     }
 
+    /// NV12 output and its 4K quality checks need a real adapter; a software rasteriser can return
+    /// no NV12 plane or a grey picture, which would fail a hardware test for the wrong reason.
+    fn nv12_gpu(w: u32, h: u32) -> Option<GpuCompositor> {
+        let g = gpu(w, h)?;
+        if g.is_software() {
+            eprintln!("software adapter; skipping the NV12 hardware test");
+            return None;
+        }
+        Some(g)
+    }
+
     fn tiny_encoder_config() -> ferrous_nvenc::Config {
         use ferrous_nvenc::{Codec, Multipass, Rate, Tuning};
         ferrous_nvenc::Config {
@@ -5848,7 +5859,9 @@ mod tests {
     #[test]
     fn convert_nv12_for_serves_each_geometry_once() {
         let (cw, ch) = (2560, 1440);
-        let Some(mut g) = gpu(cw, ch) else { return };
+        let Some(mut g) = nv12_gpu(cw, ch) else {
+            return;
+        };
         let frame = detailed(cw, ch);
         let layers = [layer(&frame)];
         // One composition; its BGRA is the CPU reference for both geometries.
@@ -5900,7 +5913,9 @@ mod tests {
     #[test]
     fn multi_geometry_nv12_needs_no_bgra_readback() {
         let (cw, ch) = (640, 360);
-        let Some(mut g) = gpu(cw, ch) else { return };
+        let Some(mut g) = nv12_gpu(cw, ch) else {
+            return;
+        };
         let frame = detailed(cw, ch);
         let layers = [layer(&frame)];
         g.set_want_bgra(false);
@@ -5930,7 +5945,9 @@ mod tests {
     #[test]
     fn multi_geometry_nv12_quality_matches_the_cpu_converter() {
         let (cw, ch) = (2560, 1440);
-        let Some(mut g) = gpu(cw, ch) else { return };
+        let Some(mut g) = nv12_gpu(cw, ch) else {
+            return;
+        };
         let frame = detailed(cw, ch);
         let layers = [layer(&frame)];
         // One composition whose BGRA is the CPU reference for both geometries.
@@ -6026,7 +6043,9 @@ mod tests {
     #[ignore]
     fn bench_multi_geometry_nv12_1440p() {
         let (cw, ch) = (2560, 1440);
-        let Some(mut g) = gpu(cw, ch) else { return };
+        let Some(mut g) = nv12_gpu(cw, ch) else {
+            return;
+        };
         let frame = detailed(cw, ch);
         let layers = [layer(&frame)];
         let sizes = [(1920u32, 1080u32), (1280, 720)];
@@ -6099,7 +6118,9 @@ mod tests {
     #[test]
     fn scaled_nv12_matches_the_cpu_converter() {
         let (cw, ch) = (2560, 1440);
-        let Some(mut g) = gpu(cw, ch) else { return };
+        let Some(mut g) = nv12_gpu(cw, ch) else {
+            return;
+        };
         let frame = detailed(cw, ch);
         let layers = [layer(&frame)];
         for (ow, oh) in [(1920u32, 1080u32), (1280, 720)] {
@@ -6122,11 +6143,9 @@ mod tests {
     #[test]
     fn scaled_nv12_at_4k_matches_the_cpu_converter() {
         let (cw, ch) = (3840, 2160);
-        let Some(mut g) = gpu(cw, ch) else { return };
-        if g.is_software() {
-            eprintln!("software adapter; skipping the 4K scaled-NV12 comparison");
+        let Some(mut g) = nv12_gpu(cw, ch) else {
             return;
-        }
+        };
         let frame = detailed(cw, ch);
         let layers = [layer(&frame)];
         let out = g.compose_into(&layers, Vec::new(), false);
@@ -6144,7 +6163,9 @@ mod tests {
     #[test]
     fn scaled_nv12_handles_odd_and_small_outputs() {
         let (cw, ch) = (2560, 1440);
-        let Some(mut g) = gpu(cw, ch) else { return };
+        let Some(mut g) = nv12_gpu(cw, ch) else {
+            return;
+        };
         let frame = detailed(cw, ch);
         let layers = [layer(&frame)];
         for (requested, expected, floor) in [
@@ -6524,7 +6545,9 @@ fn fs_uv(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             ((2560, 1440), (1280, 720)),
             ((1920, 1080), (1280, 720)),
         ] {
-            let Some(mut g) = gpu(cw, ch) else { return };
+            let Some(mut g) = nv12_gpu(cw, ch) else {
+                return;
+            };
             let frame = detailed(cw, ch);
             let layers = [layer(&frame)];
             let out = g.compose_into(&layers, Vec::new(), false);
@@ -6576,7 +6599,9 @@ fn fs_uv(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     #[test]
     fn scaled_nv12_has_two_passes_and_no_rgba_intermediate() {
         let (cw, ch) = (2560, 1440);
-        let Some(mut g) = gpu(cw, ch) else { return };
+        let Some(mut g) = nv12_gpu(cw, ch) else {
+            return;
+        };
         let frame = smooth(cw, ch);
         let layers = [layer(&frame)];
         g.compose_into(&layers, Vec::new(), false);
@@ -6643,7 +6668,9 @@ fn fs_uv(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         // And the policy reaches the pass: 1440p -> 1080p is fused (two draws, no picture),
         // 1440p -> 720p is the intermediate (three draws, `out_w x canvas_h x 4` bytes).
         let (cw, ch) = (2560, 1440);
-        let Some(mut g) = gpu(cw, ch) else { return };
+        let Some(mut g) = nv12_gpu(cw, ch) else {
+            return;
+        };
         let frame = smooth(cw, ch);
         let layers = [layer(&frame)];
         g.compose_into(&layers, Vec::new(), false);
@@ -6682,7 +6709,9 @@ fn fs_uv(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     #[ignore]
     fn bench_scaled_nv12_against_bgra_readback_1440p() {
         let (cw, ch) = (2560, 1440);
-        let Some(mut g) = gpu(cw, ch) else { return };
+        let Some(mut g) = nv12_gpu(cw, ch) else {
+            return;
+        };
         let frame = detailed(cw, ch);
         let layers = [layer(&frame)];
         for (ow, oh) in [(1920u32, 1080u32), (1280, 720)] {
@@ -6739,7 +6768,9 @@ fn fs_uv(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             ((3840, 2160), (1920, 1080)),
             ((3840, 2160), (1280, 720)),
         ] {
-            let Some(mut g) = gpu(cw, ch) else { return };
+            let Some(mut g) = nv12_gpu(cw, ch) else {
+                return;
+            };
             let frame = smooth(cw, ch);
             let layers = [layer(&frame)];
             g.set_want_bgra(false);
