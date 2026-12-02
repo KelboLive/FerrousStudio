@@ -1,7 +1,8 @@
 # Ferrous Studio 1.1.6
 
 Ferrous Studio 1.1.6 finishes the interface-style move, keeps a still Ferrous Link nearly idle,
-adds X3D-aware CPU placement and lets the uninstaller clean up your data.
+adds a DXGI display capture and X3D-aware CPU placement, and lets the uninstaller clean up your
+data.
 
 ## Interface styles and shell
 
@@ -14,11 +15,23 @@ adds X3D-aware CPU placement and lets the uninstaller clean up your data.
   vertical mixer strips with M/S tags, a dB scale and gradient meters. Fresh profiles start with
   the vertical strips; existing profiles keep their choice.
 
+## Display Capture (DXGI)
+
+- **Display Capture (DXGI)** is a new Add Source option backed by raw `IDXGIOutputDuplication`.
+  On a 2560×1440 240 Hz HDR display showing full-screen 60 fps content it published 60 frames a
+  second with a maximum gap of 17.4 ms and 9.1% average 3D, and no Copy, Encode or Decode work.
+- It composes the cursor itself (colour, legacy and monochrome), tone-maps each HDR monitor,
+  releases every frame immediately and bounds the acquire at 3 ms. It keeps the display awake
+  (`ES_DISPLAY_REQUIRED`), because DXGI cannot capture a monitor that is already off.
+- WGC remains the default and the fallback for new scenes, and DXGI captures at most 60 fps.
+
 ## Ferrous Link
 
 - A hardware Link holds an unchanged picture instead of re-encoding it, so a static scene costs
   almost no GPU. A keyframe is still sent about once a second while the scene is still (and when a
   receiver connects), so late joiners get the picture.
+- Pushes are driven by frame count, so a slow tick can no longer skip a 16.7 ms send slot and
+  create a 33 ms gap.
 - JPEG and Lossless Links run their encoding workers on the frequency CCD on a Ryzen X3D. The
   hardware **Gaming** preset sets P5 and 40 Mbps in one click.
 
@@ -28,6 +41,16 @@ adds X3D-aware CPU placement and lets the uninstaller clean up your data.
   **Off**. Auto confines Ferrous and its child processes to the frequency CCD while a fullscreen
   game is focused, then restores all cores; Always keeps it there; Off leaves affinity alone. The
   split is detected from the L3 cache topology.
+
+## TikTok LIVE
+
+- **A room ends durably.** The room id is kept until Streamlabs confirms the end (404 means done),
+  with retries and backoff, and an unfinished end is retried on the next launch.
+- **Stopping is bounded.** A room that is still being created can be cancelled, and ending the room
+  on exit takes no more than 1.5 s.
+- **Sign-in and media are bounded.** An expired sign-in (401) asks you to sign in again instead of
+  retrying; gift images have timeouts and size caps and decode off the network thread; chat
+  disconnects when the room ends.
 
 ## Uninstaller
 
@@ -39,6 +62,9 @@ adds X3D-aware CPU placement and lets the uninstaller clean up your data.
 
 Install the new build over the current one; settings, profiles, scenes and plugins are kept, and
 old theme ids are rewritten to the current style in the saved profile.
+
+The 1.1.6 setup and portable artifacts must be rebuilt before handoff, because these changes
+postdate the current files.
 
 # Ferrous Studio 1.1.5
 

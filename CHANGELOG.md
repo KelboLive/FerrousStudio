@@ -5,6 +5,16 @@ Newest first. Each entry lists what changed for users; the detail and test evide
 
 ## v1.1.6 - 2026-12-02 - game-friendly Ferrous Link and interface polish
 
+### Capture
+- **Display Capture (DXGI)** is now a real Add Source option with a raw `IDXGIOutputDuplication`
+  backend. On a 2560×1440 240 Hz HDR display showing full-screen 60 fps content it published
+  60 frames a second with a maximum gap of 17.4 ms and 9.1% average 3D, and no Copy, Encode or
+  Decode work. It composes the cursor itself (colour, legacy and monochrome), tone-maps each HDR
+  monitor, releases every frame immediately and bounds the acquire at 3 ms. It keeps the display
+  awake (`ES_DISPLAY_REQUIRED`), because DXGI cannot capture a monitor that is already off, and it
+  captures at most 60 fps. WGC remains the default and the fallback for new scenes. The Add Source
+  label is **Display Capture (DXGI)**.
+
 ### UI
 - **The shell now follows the concepts.** Studio Glass gets the white glass film, lavender
   hairlines, tinted top/status bars with hairlines, visible tab bars on every dock, a 26 px
@@ -27,6 +37,17 @@ Newest first. Each entry lists what changed for users; the detail and test evide
   run below normal priority.
 - **Gaming preset for hardware Link**: P5 and 40 Mbps in one click, with a corrected note that the
   preset affects GPU work per frame.
+- **Link pushes follow the frame count**, so a slow tick can no longer skip a 16.7 ms send slot and
+  create a 33 ms gap.
+
+### TikTok LIVE
+- **A room ends durably.** The room id is kept until Streamlabs confirms the end (404 means done),
+  with retries and backoff, and an unfinished end is retried on the next launch.
+- **Stopping is bounded**: a room that is still being created can be cancelled, and ending the room
+  on exit takes no more than 1.5 s.
+- **Sign-in and media are bounded**: an expired sign-in (401) asks you to sign in again instead of
+  retrying; gift images have timeouts and size caps and decode off the network thread; chat
+  disconnects when the room ends.
 
 ### Fixes
 - **Old theme ids are migrated and written back.** Thunderhead, Vapor, Synthwave, Aurora, Nebula,
@@ -38,6 +59,10 @@ Newest first. Each entry lists what changed for users; the detail and test evide
   profiles, sounds, WebView2 data, caches and logs, plus leftovers from older Ferrous/Ember
   versions. Recordings in your Videos folder are never touched. Silent uninstall keeps data unless
   `/CLEAN=1` is passed.
+
+### Build and release
+- The 1.1.6 setup and portable artifacts must be rebuilt before handoff: these changes postdate the
+  current files.
 
 ## v1.1.5 - the interface styles release
 

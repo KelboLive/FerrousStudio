@@ -49,6 +49,9 @@ closes without applying.
 browser, Ferrous Link, test pattern and plugin sources.
 
 - **Display Capture** records a whole monitor. Use it when a program blocks window capture.
+  **Display Capture (DXGI)** is the other Add Source option: it composes the cursor itself,
+  tone-maps an HDR monitor and caps at 60 fps, and it keeps the display awake because DXGI cannot
+  capture a monitor that is already off (use the default WGC path if the monitor may sleep).
 - **Window Capture** records one program's window.
 - **Game Capture** follows a running game without injecting into it; it is usually the best
   quality and the lowest overhead for games.
@@ -230,6 +233,11 @@ this session (title, category, mature flag), hands its server and key to Start S
 the room when the stream stops. The **TikTok LIVE Chat** dock shows chat, gifts, follows and the live
 numbers. The stream key is per session, so let the dock fill it rather than pasting an old one.
 
+A room ends durably: the room id is kept until Streamlabs confirms the end (404 means done), with
+retries and backoff, and an unfinished end is retried on the next launch. A room that is still being
+created can be cancelled, and ending the room on exit takes at most 1.5 s. If sign-in has expired
+(401), sign in again instead of retrying; chat disconnects when the room ends.
+
 ## 9. Ferrous Link: two PCs
 
 Ferrous Link sends the picture and sound from one PC to another on the same network, for example
@@ -252,6 +260,9 @@ receiving PC.
 5. Set a **PIN** or press **Generate**. Traffic is encrypted whenever a PIN is set.
 6. On a Ryzen X3D, leave **Settings → Video → Advanced rendering → CPU placement (X3D)** on
    **Auto**; see [Video and advanced rendering](#video-and-advanced-rendering).
+
+Pushes are paced by frame count, so a slow tick cannot skip a 16.7 ms send slot and create a 33 ms
+gap.
 
 **On the receiving PC**
 
