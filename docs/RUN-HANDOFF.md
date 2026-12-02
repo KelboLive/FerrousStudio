@@ -1,8 +1,8 @@
 # Run handoff — X3D, Link GPU, UI shell
 
 Saved 2026-12-02 for testing at the PC. Branch `ui/modern-shell`, base commit `6f74f36`
-(`release: v1.1.5`). This run is committed as a checkpoint on the branch; there is no release tag
-or installer for it yet.
+(`release: v1.1.5`). The main checkpoint is `e42aca6`; a follow-up checkpoint adds the dependency
+dedupe, GPU diagnostics guide and dock tests. There is no release tag or installer for this run yet.
 
 ## What is implemented
 
@@ -59,14 +59,15 @@ or installer for it yet.
 
 - `cargo fmt --all -- --check`
 - `cargo clippy --workspace --all-targets --locked -- -D warnings`
-- `cargo nextest run --workspace --locked` — **358 passed, 2 skipped** (full workspace)
+- `cargo nextest run --workspace --locked` — **365 passed, 2 skipped** (full workspace)
 - `cargo test -p ferrous --bins` — 56/56 (adds mixer strip/fader/dB tests)
 - `cargo test -p ferrous-core` — 38/38 (incl. X3D detection and `CpuMode` serde tests)
 - `cargo test -p ferrous-engine --lib` — 12/12
 - `cargo test -p ferrous-link` — 30 unit + 14 e2e
 - Installer script compiled with Inno Setup 6.7.4 using dummy `dist` files.
-- Dependency audit: `cargo machete` found no unused dependencies; CI now runs it. Duplicate versions
-  are mostly upstream; `parking_lot 0.13/0.12` is the only easy first-party dedupe candidate.
+- Dependency audit: `cargo machete` found no unused dependencies; CI now runs it. `parking_lot` was
+  deduped from 0.13/0.12 to **0.12.5**, removing `lock_api 0.5` and `parking_lot_core 0.10`
+  (728 → 725 locked packages); the remaining duplicate versions are upstream.
 - Cleanup: removed unused mixer/icon/helper code, stale allows, `is_split_active`, unused
   `protocol::now_ms`; app icons now only keep the 13 used glyphs.
 - UI screenshot captured from a temp Studio Glass profile:

@@ -11,5 +11,5 @@ parking_lot.workspace = true
 sysinfo.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = ["Win32_System_Performance", "Win32_Foundation"] }
-libloading = "0.9"
+windows = { workspace = true, features = ["Win32_System_Performance", "Win32_Foundation"] }
+libloading.workspace = true

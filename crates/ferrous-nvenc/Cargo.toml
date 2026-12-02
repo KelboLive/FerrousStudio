@@ -6,7 +6,7 @@ license.workspace = true
 description = "In-process NVIDIA NVENC encoding from GPU textures (no raw frames through a pipe)"
 
 [dependencies]
-libloading = "0.9"
+libloading.workspace = true
 log.workspace = true
 anyhow.workspace = true
 crossbeam-channel.workspace = true

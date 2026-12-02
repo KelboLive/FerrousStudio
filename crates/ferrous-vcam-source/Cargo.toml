@@ -15,4 +15,4 @@ ferrous-vcam.workspace = true
 [target.'cfg(windows)'.dependencies]
 # Must stay in lockstep with the `windows` crate below; their core APIs are versioned together.
 windows-core = "0.62"
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Media_MediaFoundation", "Win32_Media_KernelStreaming", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_System_Memory", "Win32_Security", "Win32_Security_Authorization"] }
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_Media_MediaFoundation", "Win32_Media_KernelStreaming", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_System_Memory", "Win32_Security", "Win32_Security_Authorization"] }

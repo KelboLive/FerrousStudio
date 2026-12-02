@@ -160,6 +160,64 @@ V-Cache, leaving the cache CCD to the game; all cores are restored when the game
 from the L3 cache topology, so the setting does nothing on a CPU without it. It applies to the
 whole app, not only Ferrous Link.
 
+### GPU usage and diagnostics
+
+The **Stats** dock (View → Docks in Advanced mode) has two GPU rows. **GPU** is the single
+card-wide number Task Manager shows: the busiest engine on the graphics card. **GPU engines**
+splits Ferrous Studio's own share of that same counter by engine, so you can see which kind of work
+is costing the most:
+
+- **3D** — drawing the scene, filters and preview, and compositing the picture.
+- **Copy** — texture copies and read-backs, such as sending a frame from the GPU to the preview,
+  capture or an encoder.
+- **Video Encode** / **Video Decode** — the graphics card's hardware H.264/HEVC codec engines, used
+  by recording, streaming and a Hardware Ferrous Link.
+
+A single GPU percentage cannot show this split: a high **Copy** figure means copies and read-backs,
+not 3D rendering. Treat the breakdown as evidence, not a diagnosis — the busiest engine is not
+automatically the one to blame.
+
+To isolate a cost, change one thing at a time and watch **GPU engines**, frame time and the encoder
+log:
+
+| Test | What it shows |
+|---|---|
+| Empty scene + static Hardware Link | Near-zero GPU; the encoder log should count the unchanged frames as `held`. |
+| HDR on vs off | The extra tone-map pass on an HDR display. |
+| Preview on vs off | The preview's render and read-back cost. |
+| Static vs moving game | Capture, compositing and encoding work that only appears when the picture changes. |
+| Hardware Link vs JPEG | GPU video encoding versus CPU JPEG encoding, and the copies each path needs. |
+
+For a written trace, set these environment variables before starting Ferrous Studio:
+
+- `FERROUS_PERF_LOG=1` writes a summary every 5 seconds: frame rate, where frame time went
+  (sources/compose, outputs and previews), GPU wait, per-pass GPU time and what kept the main canvas
+  rendering.
+- `FERROUS_CAPTURE_STATS=1` writes the capture path and accepted rate, for example
+  `capture: WxH delivered …/s, accepted …/s, tone-mapped …/s avg … ms, path gpu|cpu`.
+- The encoder summary now includes `held`: frames a static Hardware Link kept from its last picture
+  instead of encoding again.
+
+The log is `%APPDATA%\Ferrous Studio\ferrous-studio.log`. In PowerShell:
+
+```powershell
+$env:FERROUS_PERF_LOG=1
+$env:FERROUS_CAPTURE_STATS=1
+& "C:\Path\To\Ferrous Studio.exe"
+```
+
+On a Ryzen X3D, **Settings → Video → Advanced rendering → CPU placement (X3D)** offers **Auto**,
+**Always** and **Off**. Auto confines Ferrous and its child processes to the frequency CCD while a
+fullscreen game is focused; Always keeps that placement, and Off leaves affinity alone. While a game
+is focused, check the mask with:
+
+```powershell
+Get-Process ferrous | Select-Object ProcessorAffinity
+```
+
+`0xFFFF0000` means CPUs 16–31, the frequency CCD on a 7950X3D. See
+[Video and advanced rendering](#video-and-advanced-rendering) for the setting itself.
+
 ### TikTok LIVE dock
 
 Open the **TikTok LIVE** dock from View → Docks. It signs in to Streamlabs, creates the room for

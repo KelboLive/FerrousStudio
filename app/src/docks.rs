@@ -1477,3 +1477,116 @@ fn perf_cards(
             }
         });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn engines(pairs: &[(&str, f32)]) -> HashMap<String, f32> {
+        pairs.iter().map(|(k, v)| ((*k).to_string(), *v)).collect()
+    }
+
+    #[test]
+    fn gpu_engine_labels_are_human_readable() {
+        assert_eq!(gpu_engine_label("3D"), "3D");
+        assert_eq!(gpu_engine_label("Copy"), "Copy");
+        assert_eq!(gpu_engine_label("Compute"), "Compute");
+        assert_eq!(gpu_engine_label("VideoEncode"), "Video Encode");
+        assert_eq!(gpu_engine_label("VideoDecode"), "Video Decode");
+        assert_eq!(gpu_engine_label("VideoProcessing"), "Video Processing");
+        // Unknown and empty names pass straight through.
+        assert_eq!(gpu_engine_label("SomeFutureEngine"), "SomeFutureEngine");
+        assert_eq!(gpu_engine_label(""), "");
+    }
+
+    #[test]
+    fn gpu_engine_rank_orders_known_engines_and_puts_unknown_last() {
+        let ordered = [
+            "3D",
+            "Copy",
+            "VideoEncode",
+            "VideoDecode",
+            "Compute",
+            "VideoProcessing",
+        ];
+        for pair in ordered.windows(2) {
+            assert!(
+                gpu_engine_rank(pair[0]) < gpu_engine_rank(pair[1]),
+                "{} should rank before {}",
+                pair[0],
+                pair[1]
+            );
+        }
+        assert_eq!(gpu_engine_rank("3D"), 0);
+        let last_known = gpu_engine_rank("VideoProcessing");
+        for unknown in ["", "SomeFutureEngine", "copy", "3d"] {
+            assert!(
+                gpu_engine_rank(unknown) > last_known,
+                "{unknown:?} should rank after every known engine"
+            );
+        }
+    }
+
+    #[test]
+    fn gpu_engines_line_uses_stable_order_regardless_of_insertion() {
+        // Inserted in reverse/shuffled order on purpose.
+        let e = engines(&[
+            ("VideoProcessing", 60.0),
+            ("Compute", 50.0),
+            ("VideoDecode", 40.0),
+            ("VideoEncode", 30.0),
+            ("3D", 10.0),
+            ("Copy", 20.0),
+        ]);
+        assert_eq!(
+            gpu_engines_line(&e).as_deref(),
+            Some("3D 10% · Copy 20% · Video Encode 30% · Video Decode 40% · Compute 50% · Video Processing 60%")
+        );
+    }
+
+    #[test]
+    fn gpu_engines_line_appends_unknown_engines_alphabetically() {
+        let e = engines(&[
+            ("Foo", 1.0),
+            ("VideoProcessing", 2.0),
+            ("Bar", 3.0),
+            ("3D", 4.0),
+        ]);
+        assert_eq!(
+            gpu_engines_line(&e).as_deref(),
+            Some("3D 4% · Video Processing 2% · Bar 3% · Foo 1%")
+        );
+    }
+
+    #[test]
+    fn gpu_engines_line_formats_whole_percentages_separated_by_dots() {
+        let e = engines(&[
+            ("3D", 45.4),
+            ("Copy", 12.6),
+            ("VideoDecode", 0.4),
+            ("Compute", 99.6),
+        ]);
+        let line = gpu_engines_line(&e).expect("non-empty map has a line");
+        assert_eq!(line, "3D 45% · Copy 13% · Video Decode 0% · Compute 100%");
+        assert_eq!(line.split(" · ").count(), 4);
+        for part in line.split(" · ") {
+            assert!(
+                part.ends_with('%') && !part.contains('.'),
+                "{part:?} should be a whole percentage"
+            );
+        }
+    }
+
+    #[test]
+    fn gpu_engines_line_is_none_for_an_empty_map() {
+        assert_eq!(gpu_engines_line(&HashMap::new()), None);
+    }
+
+    #[test]
+    fn gpu_engines_line_still_lists_all_zero_engines() {
+        // The current implementation only special-cases an empty map, so an
+        // all-zero breakdown is still rendered (as "0%").
+        let e = engines(&[("Copy", 0.0), ("3D", 0.0)]);
+        assert_eq!(gpu_engines_line(&e).as_deref(), Some("3D 0% · Copy 0%"));
+    }
+}

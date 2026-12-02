@@ -87,6 +87,55 @@ quality tests. The built-in benchmark and the exact-pixel Link tests are the fir
 | Browser sources and the OBS host | WebView2 and `libobs` own most of their memory, and their cost depends on the page/plugin. | Watch the helper PIDs in the Performance Monitor; the diagnostics zip records their PIDs. |
 | Per-frame UI formatting | Docks build labels with `format!` each frame. These are small allocations in a UI that is already capped. | Only if a profile shows the UI thread missing its frame budget. |
 
+## GPU usage and diagnostics
+
+The **Stats** dock's **GPU engines** row breaks down Ferrous Studio's own GPU use by engine, from
+the same Windows "GPU Engine" counters Task Manager reads. Task Manager's single **GPU** figure is
+the busiest engine, not a sum across engines, and it covers every process on the card. This row
+splits only Ferrous's share:
+
+- **3D** — drawing the scene, filters and preview, and compositing the picture.
+- **Copy** — texture copies and read-backs, such as moving a frame from the GPU to the preview,
+  capture or an encoder.
+- **Video Encode** / **Video Decode** — the graphics card's hardware H.264/HEVC codec engines.
+
+These are separate hardware queues, so one can be busy while another is idle. A high number is a
+lead, not a verdict: use it to choose the next test rather than assuming that engine is the cause.
+
+| Change one thing | What to compare |
+|---|---|
+| Empty scene + static Hardware Link | GPU engines should fall near zero and the encoder log's `held` count should rise. |
+| HDR on vs off | Capture `tone-mapped …/s avg … ms` and the GPU engine split; HDR adds a tone-map pass. |
+| Preview on vs off | GPU engines and `main canvas rendered` in the perf log; the preview adds render and read-back work. |
+| Static vs moving game | Capture `delivered`/`accepted`, encoder work and frame time; only a changing picture should raise them. |
+| Hardware Link vs JPEG | GPU `Video Encode` versus CPU encoding cost, plus the copies each path needs. |
+
+For logs, set the environment variables before starting the app:
+
+- `FERROUS_PERF_LOG=1` writes a 5-second summary with frame rate, where frame time went (including
+  sources/compose, outputs and previews), GPU wait, per-pass GPU time, and what kept the main canvas
+  rendering.
+- `FERROUS_CAPTURE_STATS=1` writes
+  `capture: WxH delivered …/s, accepted …/s, tone-mapped …/s avg … ms, path gpu|cpu`; the tone-mapped
+  clause appears only on an HDR capture.
+- The GPU encoder summary now includes `held`, for ticks where a static Hardware Link reused its
+  last picture instead of encoding again.
+
+The log is `%APPDATA%\Ferrous Studio\ferrous-studio.log`.
+
+On a Ryzen X3D with a cache/frequency CCD split, **Settings → Video → Advanced rendering → CPU
+placement (X3D)** offers **Auto**, **Always** and **Off**. Auto detects the split and, while a
+fullscreen game is focused, confines Ferrous and its children to the frequency CCD; all cores are
+restored when the game loses focus. Always keeps that placement permanently, and Off leaves affinity
+alone. Verify the mask while a game is focused:
+
+```powershell
+Get-Process ferrous | Select-Object ProcessorAffinity
+```
+
+`0xFFFF0000` means CPUs 16–31, the frequency CCD on a 7950X3D. The user-facing description is in the
+[guide](GUIDE.md#gpu-usage-and-diagnostics).
+
 ## How to measure
 
 - **In the app:** the **Performance Monitor** dock shows per-source capture/compositing times,

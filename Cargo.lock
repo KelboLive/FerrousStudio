@@ -289,7 +289,7 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-core-graphics",
  "objc2-foundation 0.3.2",
- "parking_lot 0.12.5",
+ "parking_lot",
  "percent-encoding",
  "windows-sys 0.61.2",
  "x11rb",
@@ -1117,7 +1117,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
 dependencies = [
  "quote",
- "syn 3.0.10",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -1430,7 +1430,7 @@ dependencies = [
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
- "parking_lot 0.12.5",
+ "parking_lot",
  "percent-encoding",
  "pollster",
  "profiling",
@@ -1649,7 +1649,7 @@ dependencies = [
  "harfrust",
  "log",
  "nohash-hasher",
- "parking_lot 0.12.5",
+ "parking_lot",
  "profiling",
  "self_cell",
  "serde",
@@ -1784,7 +1784,7 @@ dependencies = [
  "global-hotkey",
  "image",
  "log",
- "parking_lot 0.13.0",
+ "parking_lot",
  "rfd",
  "ron",
  "serde",
@@ -1808,7 +1808,7 @@ dependencies = [
  "ferrous-vst3",
  "log",
  "nnnoiseless",
- "parking_lot 0.13.0",
+ "parking_lot",
  "windows",
 ]
 
@@ -1840,7 +1840,7 @@ dependencies = [
  "fontdue",
  "image",
  "log",
- "parking_lot 0.13.0",
+ "parking_lot",
  "serde_json",
  "sysinfo",
  "tungstenite",
@@ -1889,7 +1889,7 @@ dependencies = [
  "ferrous-sysmon",
  "ferrous-vcam",
  "log",
- "parking_lot 0.13.0",
+ "parking_lot",
  "rayon",
  "windows",
 ]
@@ -1919,7 +1919,7 @@ dependencies = [
  "pakery-core",
  "pakery-crypto",
  "pakery-spake2",
- "parking_lot 0.13.0",
+ "parking_lot",
  "rand_core",
  "rayon",
  "serde",
@@ -1947,7 +1947,7 @@ dependencies = [
  "crossbeam-channel",
  "libloading 0.9.1",
  "log",
- "parking_lot 0.13.0",
+ "parking_lot",
  "windows",
 ]
 
@@ -1958,7 +1958,7 @@ dependencies = [
  "anyhow",
  "ferrous-core",
  "log",
- "parking_lot 0.13.0",
+ "parking_lot",
  "serde",
  "serde_json",
 ]
@@ -1984,7 +1984,7 @@ dependencies = [
  "ferrous-encode",
  "ferrous-render",
  "log",
- "parking_lot 0.13.0",
+ "parking_lot",
  "rayon",
 ]
 
@@ -2001,7 +2001,7 @@ dependencies = [
  "ferrous-plugin-api",
  "libloading 0.9.1",
  "log",
- "parking_lot 0.13.0",
+ "parking_lot",
 ]
 
 [[package]]
@@ -2013,7 +2013,7 @@ dependencies = [
  "crossbeam-channel",
  "getrandom 0.4.3",
  "log",
- "parking_lot 0.13.0",
+ "parking_lot",
  "serde_json",
  "sha2",
  "tungstenite",
@@ -2031,7 +2031,7 @@ dependencies = [
  "ferrous-plugins",
  "image",
  "log",
- "parking_lot 0.13.0",
+ "parking_lot",
  "pollster",
  "rayon",
  "wgpu",
@@ -2044,7 +2044,7 @@ version = "1.1.5"
 dependencies = [
  "libloading 0.9.1",
  "log",
- "parking_lot 0.13.0",
+ "parking_lot",
  "sysinfo",
  "windows",
 ]
@@ -2098,7 +2098,7 @@ dependencies = [
  "anyhow",
  "base64 0.23.1",
  "libloading 0.9.1",
- "parking_lot 0.13.0",
+ "parking_lot",
  "serde",
  "vst3",
  "windows",
@@ -2353,7 +2353,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ab6e923c8e978e57cf63e2e200ca967d1d20f0ea2662b28f6d4e11c44aa6ab16"
 dependencies = [
  "anymap3",
- "parking_lot 0.12.5",
+ "parking_lot",
 ]
 
 [[package]]
@@ -3229,15 +3229,6 @@ name = "lock_api"
 version = "0.4.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "224399e74b87b5f3557511d98dff8b14089b3dadafcab6bb93eab67d3aace965"
-dependencies = [
- "scopeguard",
-]
-
-[[package]]
-name = "lock_api"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65d91b22da179613dcf4d6ec8349563f52a363f6849e03b00dd0a185ec4a59af"
 dependencies = [
  "scopeguard",
 ]
@@ -4170,18 +4161,8 @@ version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93857453250e3077bd71ff98b6a65ea6621a19bb0f559a85248955ac12c45a1a"
 dependencies = [
- "lock_api 0.4.14",
- "parking_lot_core 0.9.12",
-]
-
-[[package]]
-name = "parking_lot"
-version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a9cf937ca4e1d0b7578784559063422fc39ae7c5a00f02471f2614d5486fd226"
-dependencies = [
- "lock_api 0.5.0",
- "parking_lot_core 0.10.0",
+ "lock_api",
+ "parking_lot_core",
 ]
 
 [[package]]
@@ -4193,18 +4174,6 @@ dependencies = [
  "cfg-if",
  "libc",
  "redox_syscall 0.5.18",
- "smallvec",
- "windows-link",
-]
-
-[[package]]
-name = "parking_lot_core"
-version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9cfff060068cc18aa7815010fcaf80c68c7fb9e85fc7f5c0f9bf142c21d19826"
-dependencies = [
- "libc",
- "redox_syscall 0.9.5",
  "smallvec",
  "windows-link",
 ]
@@ -5384,7 +5353,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ffa8a5dbe8b3f0bbe29d4c3225daafaeead63afdc1b65fc4c01a1384166038e6"
 dependencies = [
  "new_debug_unreachable",
- "parking_lot 0.12.5",
+ "parking_lot",
  "phf_shared",
  "precomputed-hash",
 ]
@@ -5635,7 +5604,7 @@ dependencies = [
  "bytes",
  "libc",
  "mio",
- "parking_lot 0.12.5",
+ "parking_lot",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",
@@ -5873,7 +5842,7 @@ dependencies = [
  "nom-language",
  "num-integer",
  "num-traits",
- "parking_lot 0.13.0",
+ "parking_lot",
  "smallvec",
  "string-interner",
 ]
@@ -6671,7 +6640,7 @@ dependencies = [
  "js-sys",
  "log",
  "naga",
- "parking_lot 0.12.5",
+ "parking_lot",
  "portable-atomic",
  "profiling",
  "raw-window-handle",
@@ -6704,7 +6673,7 @@ dependencies = [
  "naga",
  "naga-types",
  "once_cell",
- "parking_lot 0.12.5",
+ "parking_lot",
  "portable-atomic",
  "profiling",
  "raw-window-handle",
@@ -6791,7 +6760,7 @@ dependencies = [
  "objc2-quartz-core 0.3.2",
  "once_cell",
  "ordered-float",
- "parking_lot 0.12.5",
+ "parking_lot",
  "portable-atomic",
  "portable-atomic-util",
  "profiling",
@@ -6887,7 +6856,7 @@ version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "09046acbe9b6d039cde50e8c8178d95bb0f9b33ed7feccc4465dadc5404b31b4"
 dependencies = [
- "parking_lot 0.12.5",
+ "parking_lot",
  "rayon",
  "thiserror 2.0.21",
  "windows",
