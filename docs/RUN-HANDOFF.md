@@ -110,6 +110,9 @@ Local artifacts:
 - `FERROUS_PERF_LOG=1` on the same scene: **main canvas composite 0.02 ms**, engine work 0.05 ms,
   preview render 25% of frames. The 19–23% is therefore **capture-side WGC work**, not the
   compositor and not tone-mapping. The single-layer compose-bypass idea would not recover it.
+- Per-process attribution on the same 60 s run: **Ferrous 20.6% 3D vs dwm.exe 1.3%**. The cost is
+  Ferrous's WGC capture device/frame pool, not DWM. A DXGI Desktop Duplication prototype (240 Hz-safe)
+  and a Window Capture A/B are the next tests.
 - Next hardware comparisons (the monitor must stay **240 Hz**; refresh reduction is not an option):
   Game Capture vs Display Capture, DXGI Desktop Duplication, WGC dirty-region settings, and OBS
   display capture on the same scene/card. A capture card or streaming directly from the gaming PC
