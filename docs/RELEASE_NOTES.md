@@ -1,7 +1,7 @@
-# Unreleased
+# Ferrous Studio 1.1.6
 
-The next build finishes the interface-style move, keeps a still Ferrous Link nearly idle, adds
-X3D-aware CPU placement and lets the uninstaller clean up your data.
+Ferrous Studio 1.1.6 finishes the interface-style move, keeps a still Ferrous Link nearly idle,
+adds X3D-aware CPU placement and lets the uninstaller clean up your data.
 
 ## Interface styles and shell
 

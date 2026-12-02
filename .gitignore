@@ -1,5 +1,9 @@
 /target
 /dist
+/dist-redist
+/release
+/ffmpeg.zip
+/ffmpeg-dl
 /fuzz/target
 /fuzz/corpus
 /fuzz/artifacts

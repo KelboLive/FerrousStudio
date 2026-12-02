@@ -3,7 +3,7 @@
 Newest first. Each entry lists what changed for users; the detail and test evidence live in
 [`docs/PROGRESS.md`](docs/PROGRESS.md).
 
-## Unreleased - game-friendly Ferrous Link and interface polish
+## v1.1.6 - 2026-12-02 - game-friendly Ferrous Link and interface polish
 
 ### UI
 - **The shell now follows the concepts.** Studio Glass gets the white glass film, lavender

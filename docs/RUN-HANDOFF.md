@@ -2,7 +2,14 @@
 
 Saved 2026-12-02 for testing at the PC. Branch `ui/modern-shell`, base commit `6f74f36`
 (`release: v1.1.5`). The main checkpoint is `e42aca6`; a follow-up checkpoint adds the dependency
-dedupe, GPU diagnostics guide and dock tests. There is no release tag or installer for this run yet.
+dedupe, GPU diagnostics guide and dock tests. The tree is now version **1.1.6** and a local release
+candidate has been built; it is not tagged or pushed.
+
+Local artifacts:
+
+- `release/FerrousStudio-1.1.6-Setup.exe`
+- `release/FerrousStudio-1.1.6-portable-win64.zip`
+- `release/SHA256SUMS`
 
 ## What is implemented
 
@@ -90,7 +97,10 @@ Get-Process ferrous | Select-Object Id, ProcessorAffinity
 
 ## How to run the new build
 
-Close the installed Ferrous first (avoids Link port conflicts), then:
+For the release-candidate install, run `release/FerrousStudio-1.1.6-Setup.exe`, or unpack the
+portable zip. Close the installed Ferrous first (avoids Link port conflicts).
+
+For a debug build:
 
 ```powershell
 cd "D:\Kelbo AI Dashboard Projects\FerrousStudio"
@@ -140,5 +150,5 @@ Run these in order and note the Task Manager **GPU Engine** split (`3D`, `Copy`,
 - `gpu_priority` is still default-on; turn it off if the game should win under full GPU load.
 - Solo on the mixer is visual-only until an app-level solo state exists.
 - Tab-bar icons / exact 2 px accent underline need a custom `DockPainter`.
-- This run is committed as a checkpoint on `ui/modern-shell`. No release tag/installer has been
-  produced for it.
+- This run is committed as a checkpoint on `ui/modern-shell`; the 1.1.6 release-candidate artifacts
+  are local under `release/`. Nothing has been tagged or pushed.

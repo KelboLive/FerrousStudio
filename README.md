@@ -6,7 +6,7 @@
 
 ![Ferrous Studio](docs/screenshot.png)
 
-**[Download Ferrous Studio 1.1.5 for Windows](https://github.com/KelboLive/FerrousStudio/releases/latest)**: one installer with everything included (FFmpeg, virtual camera, OBS plugin host).
+**[Download Ferrous Studio 1.1.6 for Windows](https://github.com/KelboLive/FerrousStudio/releases/latest)**: one installer with everything included (FFmpeg, virtual camera, OBS plugin host).
 
 **A lean, fast recording and streaming studio for Windows, written in Rust: a modern successor to OBS Studio.**
 
@@ -34,7 +34,7 @@ your hardware can produce.** In practice that means:
 - **Familiar, not foreign.** obs-websocket 5 compatible (Stream Deck, Touch Portal and Streamer.bot work),
   OBS scene-collection import, and an OBS-style Add Source dialog.
 
-> **Status: 1.1.5.** Used daily on a two-PC setup (gaming PC with an RTX 4070 Ti SUPER sending over Ferrous Link to
+> **Status: 1.1.6.** Used daily on a two-PC setup (gaming PC with an RTX 4070 Ti SUPER sending over Ferrous Link to
 > a streaming PC with an RTX 2070 SUPER): GPU compositing, game capture, zero-copy NVENC recording, the replay
 > buffer, the vertical canvas and Ferrous Link are tested there. Not yet run on real hardware: VST3 editors,
 > the D3D12/Vulkan Video encoders and AMD/Intel zero-copy encoding. Details and test evidence: [`docs/PROGRESS.md`](docs/PROGRESS.md).
