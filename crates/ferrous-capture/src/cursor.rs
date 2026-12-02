@@ -18,9 +18,14 @@
 //! Coordinates are physical pixels: the capture process is per-monitor DPI aware and nothing here
 //! scales anything. Drawing allocates nothing; the texture is only rewritten when the shape changes
 //! and is only recreated when the shape's size changes.
+//!
+//! Known limitation: the bitmap is drawn 1:1, so Windows' cursor-size setting and per-monitor DPI
+//! scaling are not applied. The hotspot still aligns; only the pointer can look the wrong size on a
+//! scaled or mixed-DPI desktop.
 
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::time::{Duration, Instant};
 
 use windows::core::{s, PCSTR};
 use windows::Win32::Foundation::TRUE;
@@ -149,6 +154,11 @@ pub struct CursorCapture {
     shape: Shape,
     visible: bool,
     screen: (i32, i32),
+    /// A shape that failed to load, and when to retry it. Without this a transient GDI failure would
+    /// hide the cursor for as long as that handle lives.
+    failed_handle: isize,
+    next_retry: Instant,
+    last_warn: Instant,
 }
 
 impl CursorCapture {
@@ -188,6 +198,9 @@ impl CursorCapture {
             shape: Shape::default(),
             visible: false,
             screen: (0, 0),
+            failed_handle: 0,
+            next_retry: Instant::now(),
+            last_warn: Instant::now(),
         })
     }
 
@@ -200,36 +213,52 @@ impl CursorCapture {
         };
         // SAFETY: `ci` is a correctly sized CURSORINFO; GetCursorInfo only writes into it.
         if let Err(e) = unsafe { GetCursorInfo(&mut ci) } {
-            log::warn!("cursor: GetCursorInfo failed: {e}");
+            self.warn_once(&format!("GetCursorInfo failed: {e}"));
             self.visible = false;
             return false;
         }
         self.screen = (ci.ptScreenPos.x, ci.ptScreenPos.y);
 
+        let showing = ci.flags.0 & CURSOR_SHOWING.0 != 0;
         let handle = ci.hCursor.0 as isize;
-        if handle != self.shape.handle {
-            self.shape = Shape {
-                handle,
-                ..Shape::default()
-            };
-            if !ci.hCursor.is_invalid() {
+        if showing && !ci.hCursor.is_invalid() && handle != self.shape.handle {
+            // A failed load is retried after a short backoff, but the last good shape stays on
+            // screen in the meantime (hiding the pointer on one transient GDI failure is worse).
+            let waiting = handle == self.failed_handle && Instant::now() < self.next_retry;
+            if !waiting {
                 match load_shape(ci.hCursor) {
                     Ok(shape) => match self.set_shape(device, &shape) {
                         Ok(()) => {
-                            self.shape.hotspot = shape.hotspot;
-                            self.shape.monochrome = shape.monochrome;
-                            self.shape.ok = true;
+                            self.shape = Shape {
+                                handle,
+                                hotspot: shape.hotspot,
+                                monochrome: shape.monochrome,
+                                ok: true,
+                            };
+                            self.failed_handle = 0;
                         }
-                        Err(e) => log::warn!("cursor: uploading the shape failed: {e}"),
+                        Err(e) => self.fail_shape(handle, &format!("uploading: {e}")),
                     },
-                    Err(e) => log::warn!("cursor: reading the shape failed: {e}"),
+                    Err(e) => self.fail_shape(handle, &format!("reading: {e}")),
                 }
             }
         }
 
-        self.visible =
-            ci.flags.0 & CURSOR_SHOWING.0 != 0 && self.shape.ok && self.texture.is_some();
+        self.visible = showing && self.shape.ok && self.texture.is_some();
         self.visible
+    }
+
+    fn fail_shape(&mut self, handle: isize, why: &str) {
+        self.failed_handle = handle;
+        self.next_retry = Instant::now() + Duration::from_secs(1);
+        self.warn_once(&format!("shape {why}"));
+    }
+
+    fn warn_once(&mut self, message: &str) {
+        if Instant::now() >= self.last_warn {
+            log::warn!("cursor: {message}");
+            self.last_warn = Instant::now() + Duration::from_secs(5);
+        }
     }
 
     /// Draws the cached cursor into `rtv` (a BGRA8 target of `width`x`height`). `origin` is the
@@ -419,46 +448,45 @@ fn load_shape(icon: HCURSOR) -> Result<LoadedShape, BoxError> {
     };
     let hotspot = (ii.xHotspot as i32, ii.yHotspot as i32);
 
-    let color = if ii.hbmColor.is_invalid() {
-        None
-    } else {
-        read_color(dc.0, ii.hbmColor)
-    };
-    if let Some(color) = color {
-        let (width, height, mut pixels) = (color.width, color.height, color.pixels);
-        if !has_alpha(&pixels) {
-            // A 32-bpp bitmap with no alpha at all is a legacy cursor: the AND mask is the
-            // transparency, exactly as OBS derives it.
-            match read_mask(dc.0, ii.hbmMask) {
-                Some(mask) => apply_and_mask(&mut pixels, width, &mask),
-                None => log::warn!("cursor: 32-bpp shape has neither alpha nor a usable mask"),
-            }
-        }
+    // Only a cursor with no colour bitmap at all is monochrome. A colour cursor whose bitmap is
+    // 16/24-bpp (or whose GetDIBits call fails) must not fall through to `read_monochrome`: its
+    // mask is the AND half only, so that path would draw half a garbage pointer.
+    if ii.hbmColor.is_invalid() {
+        let (width, height, pixels) =
+            read_monochrome(dc.0, ii.hbmMask).ok_or("cursor: shape has no usable bitmap")?;
         return Ok(LoadedShape {
             width,
             height,
             hotspot,
-            monochrome: false,
+            monochrome: true,
             pixels,
         });
     }
 
-    let (width, height, pixels) =
-        read_monochrome(dc.0, ii.hbmMask).ok_or("cursor: shape has no usable bitmap")?;
+    let color = read_color(dc.0, ii.hbmColor).ok_or("cursor: colour bitmap unreadable")?;
+    let (width, height, mut pixels) = (color.width, color.height, color.pixels);
+    if !has_alpha(&pixels) {
+        // A colour bitmap with no alpha at all is a legacy cursor: the AND mask is the
+        // transparency, exactly as OBS derives it.
+        match read_mask(dc.0, ii.hbmMask) {
+            Some(mask) => apply_and_mask(&mut pixels, width, &mask),
+            None => log::warn!("cursor: colour shape has neither alpha nor a usable mask"),
+        }
+    }
     Ok(LoadedShape {
         width,
         height,
         hotspot,
-        monochrome: true,
+        monochrome: false,
         pixels,
     })
 }
 
-/// Copies a 32-bpp colour bitmap as top-down BGRA rows. `None` when the bitmap is not 32-bpp (a
-/// 1/4/8/24-bpp colour cursor means the monochrome mask path) or Windows could not convert it.
+/// Copies a colour bitmap as top-down BGRA rows. GDI converts 24/16-bpp colour cursors to 32 bpp;
+/// `None` means the bitmap could not be read at all.
 fn read_color(hdc: HDC, hbm: HBITMAP) -> Option<ColorPixels> {
-    let (width, height, bpp) = bitmap_size(hbm)?;
-    if bpp != 32 || width <= 0 || height <= 0 {
+    let (width, height, _) = bitmap_size(hbm)?;
+    if width <= 0 || height <= 0 {
         return None;
     }
     let (width, height) = (width as u32, height as u32);

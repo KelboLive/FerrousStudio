@@ -320,6 +320,8 @@ struct Session {
     origin: (i32, i32),
     refresh_hz: f64,
     hdr_white: Option<f32>,
+    /// False for a 90/180/270° output: the image and cursor would need rotating, which is not done.
+    rotation_ok: bool,
     holding: bool,
 }
 
@@ -410,6 +412,12 @@ impl Session {
                 / f64::from(ddesc.ModeDesc.RefreshRate.Denominator)
         };
         let hdr = format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+        if desc.Rotation.0 != 1 {
+            log::warn!(
+                "DXGI capture: output rotation {} is not applied; the picture and cursor will be unrotated",
+                desc.Rotation.0
+            );
+        }
         log::info!(
             "DXGI display capture: {}x{} @ {refresh_hz:.0} Hz, {:?}{}{}",
             ddesc.ModeDesc.Width,
@@ -433,6 +441,7 @@ impl Session {
             origin: (desc.DesktopCoordinates.left, desc.DesktopCoordinates.top),
             refresh_hz,
             hdr_white,
+            rotation_ok: desc.Rotation.0 == 1,
             holding: false,
         })
     }
@@ -515,6 +524,10 @@ impl Session {
         };
         // SAFETY: plain descriptor read on a live duplication.
         let ddesc: DXGI_OUTDUPL_DESC = unsafe { duplication.GetDesc() };
+        // A desktop reconfiguration can move the output: refresh the cursor origin too.
+        let odesc = unsafe { self.output.GetDesc() }.context("output GetDesc")?;
+        self.origin = (odesc.DesktopCoordinates.left, odesc.DesktopCoordinates.top);
+        self.rotation_ok = odesc.Rotation.0 == 1;
         self.width = ddesc.ModeDesc.Width;
         self.height = ddesc.ModeDesc.Height;
         self.format = ddesc.ModeDesc.Format;
@@ -707,7 +720,8 @@ fn run(
     };
     // Build the ring, tone mapper and cursor before the first frame: compiling shaders or allocating
     // four shared textures on the first captured frame would show up as a stutter at source start.
-    let (mut ring, mut tonemap, mut cursor) = prepare(&session, capture_cursor);
+    let (mut ring, mut tonemap, mut cursor) =
+        prepare(&session, capture_cursor && session.rotation_ok);
     let mut next_ring_try = Instant::now();
     let mut next_tonemap_try = Instant::now();
     let mut next_cursor_try = Instant::now();
@@ -766,7 +780,7 @@ fn run(
                 }
             }
         }
-        if capture_cursor && cursor.is_none() && now >= next_cursor_try {
+        if capture_cursor && session.rotation_ok && cursor.is_none() && now >= next_cursor_try {
             match CursorCapture::new(&session.device) {
                 Ok(c) => cursor = Some(c),
                 Err(e) => {
