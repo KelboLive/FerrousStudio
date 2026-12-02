@@ -43,6 +43,8 @@ one-off measurements so they do not slow CI.
   startup, which the engine counted as "encoding" even before anyone connected. The engine now treats
   a program Link as a consumer only while `has_clients()` is true, and feeds/tick a GPU encoder only
   while an output or a receiver is active. With the preview hidden, the idle cost drops to capture.
+  A connected Hardware Link also holds an unchanged picture instead of re-encoding it: while the
+  scene is still it sends a keyframe about once a second and otherwise costs almost no GPU work.
 - **Link: no needless queue work when the encoder is busy.** The sender's frame queue holds one
   frame. It used to build the queued value before `try_send` even when the queue was full; it now
   checks `is_full()` first. This is a micro-optimization: `VideoFrame` pixel data is `Arc`-shared,
@@ -79,7 +81,7 @@ quality tests. The built-in benchmark and the exact-pixel Link tests are the fir
 
 | Candidate | Why it is still there | How to decide |
 |---|---|---|
-| Link encoding on the CPU | JPEG and lossless Links encode on worker threads; JPEG uses all cores but one and can compete with a game. Hardware Links encode on NVENC. | Look at the encoding PC's CPU while a Link is live; switch that Link to a Hardware codec if it is visible. |
+| Link encoding on the CPU | JPEG and lossless Links encode on worker threads; JPEG uses up to 14 workers (two fewer than the CPUs Ferrous may use, capped at 16), and on a Ryzen X3D with Auto or Always CPU placement those are the frequency CCD's cores, running below normal priority. It can still compete with a game. Hardware Links encode on NVENC and hold an unchanged picture instead of re-encoding it. | Look at the encoding PC's CPU while a Link is live; switch that Link to a Hardware codec if it is visible. |
 | `Engine::perf()` and `Engine::status()` snapshots | They clone small maps/strings once or twice per frame for the docks. | The 400-item comparison suggests this is far below 1 ms; measure before changing the API. |
 | GPU read-back and format conversion | The compositor reads back only the form needed that frame (NV12, JPEG's YCbCr, BGRA for preview/vcam), but 4K read-back is still the dominant cost. | Performance Monitor GPU time and frame budget; WPR/WPA trace. |
 | Browser sources and the OBS host | WebView2 and `libobs` own most of their memory, and their cost depends on the page/plugin. | Watch the helper PIDs in the Performance Monitor; the diagnostics zip records their PIDs. |

@@ -176,6 +176,11 @@ const INDEX: &[(&str, Tab, &str)] = &[
         "send receive network lan second pc teleport",
     ),
     (
+        "CPU placement (X3D)",
+        Tab::Video,
+        "affinity x3d ryzen frequency ccd cpu pin game scheduler",
+    ),
+    (
         "FFmpeg path",
         Tab::Advanced,
         "ffmpeg.exe encoder binary location",
@@ -813,9 +818,58 @@ impl SettingsWindow {
             .default_open(!v.gpu_priority || !v.zero_copy_encoding || !v.gpu_link_frames || v.gpu_preview)
             .show(ui, |ui| {
                 egui::Grid::new("video_adv").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
+                    crate::widgets::row_label(ui, "CPU placement (X3D)");
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(
+                                &mut self.draft.cpu_mode,
+                                ferrous_core::cpu::CpuMode::Auto,
+                                "Auto (while a game is focused)",
+                            );
+                            ui.selectable_value(
+                                &mut self.draft.cpu_mode,
+                                ferrous_core::cpu::CpuMode::Always,
+                                "Always",
+                            );
+                            ui.selectable_value(
+                                &mut self.draft.cpu_mode,
+                                ferrous_core::cpu::CpuMode::Off,
+                                "Off",
+                            );
+                        });
+                        ui.label(
+                            RichText::new(
+                                "Auto keeps Ferrous's threads on the CCD without the extra 3D \
+                                 V-Cache while a fullscreen game is focused, leaving the cache \
+                                 CCD to the game. Always splits whenever the CPU has that layout; \
+                                 Off leaves affinity alone (normally all cores). Changes apply immediately.",
+                            )
+                            .small()
+                            .color(theme::muted()),
+                        );
+                        match ferrous_core::cpu::describe() {
+                            Some(text) => {
+                                ui.label(
+                                    RichText::new(format!("Detected: {text}"))
+                                        .small()
+                                        .color(theme::faint()),
+                                );
+                            }
+                            None => {
+                                ui.label(
+                                    RichText::new(
+                                        "No dual-cache X3D CPU detected; all cores are used.",
+                                    )
+                                    .small()
+                                    .color(theme::faint()),
+                                );
+                            }
+                        }
+                    });
+                    ui.end_row();
                     crate::widgets::row_label(ui, "GPU priority");
                     ui.checkbox(&mut v.gpu_priority, "Schedule Ferrous Studio's GPU work ahead of other programs")
-                        .on_hover_text("Helps when a game uses the whole GPU and Ferrous Studio reports rendering lag (frames missed in the Stats dock). Works best when Ferrous Studio runs as administrator, and with Windows Game Mode on. Takes effect on restart.");
+                        .on_hover_text("Helps when a game uses the whole GPU and Ferrous Studio reports rendering lag (frames missed in the Stats dock). Works best when Ferrous Studio runs as administrator, and with Windows Game Mode on. Turn it off if you would rather the game get the GPU and Ferrous tolerate a dropped frame. Takes effect on restart.");
                     ui.end_row();
                     crate::widgets::row_label(ui, "Zero-copy encoding");
                     ui.checkbox(&mut v.zero_copy_encoding, "Encode on the GPU without copying frames (NVIDIA)")
@@ -924,6 +978,8 @@ impl SettingsWindow {
         use ferrous_core::{LinkCodec, LinkSourceTarget};
         let link_ports = self.link_ports.clone();
         ui.label(RichText::new("Send this PC's video and audio to another Ferrous Studio on your network (e.g. gaming PC → streaming PC). Receivers add an \"Ferrous Link\" source.").small().color(theme::muted()));
+        ui.label(RichText::new("CPU placement for all of Ferrous is in Settings → Video → Advanced rendering (X3D CPUs).").small().color(theme::muted()));
+        ui.label(RichText::new("The hardware codec holds an unchanged picture instead of re-encoding it, so a static scene costs almost no GPU.").small().color(theme::muted()));
         let scenes = self.scenes.clone();
         let hw: Vec<String> = match probe {
             ProbeState::Done(p) => p
@@ -988,7 +1044,7 @@ impl SettingsWindow {
                                 ui.end_row();
                                 ui.label("");
                                 ui.label(
-                                    RichText::new("Recommended on a wired network: works like obs-teleport (whole-frame JPEG on several cores, paced playback). Needs roughly 150–600 Mbps at 1080p–1440p60. On Wi-Fi, use Hardware.")
+                                    RichText::new("Recommended on a wired network: works like obs-teleport (whole-frame JPEG on several cores, paced playback). Needs roughly 150–600 Mbps at 1080p–1440p60. Auto CPU placement keeps the workers off the X3D cores; on Wi-Fi, use Hardware.")
                                         .small()
                                         .color(theme::muted()),
                                 );
@@ -1006,21 +1062,31 @@ impl SettingsWindow {
                                 });
                                 ui.end_row();
                                 crate::widgets::row_label(ui, "Preset");
-                                ui.add_enabled_ui(encoder.contains("nvenc"), |ui| {
-                                    const NAMES: [&str; 7] = ["P1 (fastest)", "P2", "P3", "P4 (balanced)", "P5", "P6 (recommended)", "P7 (best quality)"];
-                                    let current = NAMES[(*preset).clamp(1, 7) as usize - 1];
-                                    ComboBox::from_id_salt("lpreset").selected_text(current).show_ui(ui, |ui| {
-                                        for (i, n) in NAMES.iter().enumerate() {
-                                            ui.selectable_value(preset, i as u8 + 1, *n);
-                                        }
-                                    });
-                                })
-                                .response
-                                .on_hover_text("NVENC quality preset. Higher = cleaner detail at the same bitrate. It runs on the graphics card's own video engine, so games keep their frame rate; P7 adds a little encode time.");
+                                ui.horizontal(|ui| {
+                                    ui.add_enabled_ui(encoder.contains("nvenc"), |ui| {
+                                        const NAMES: [&str; 7] = ["P1 (fastest)", "P2", "P3", "P4 (balanced)", "P5", "P6 (recommended)", "P7 (best quality)"];
+                                        let current = NAMES[(*preset).clamp(1, 7) as usize - 1];
+                                        ComboBox::from_id_salt("lpreset").selected_text(current).show_ui(ui, |ui| {
+                                            for (i, n) in NAMES.iter().enumerate() {
+                                                ui.selectable_value(preset, i as u8 + 1, *n);
+                                            }
+                                        });
+                                    })
+                                    .response
+                                    .on_hover_text("NVENC quality preset. Higher = cleaner detail at the same bitrate, but more GPU work per frame. P5 is the usual gaming sweet spot; P7 is for recordings.");
+                                    if ui
+                                        .small_button("Gaming")
+                                        .on_hover_text("P5 and 40 Mbps: much less encode work, still excellent at 1440p60.")
+                                        .clicked()
+                                    {
+                                        *preset = 5;
+                                        *bitrate_kbps = 40_000;
+                                    }
+                                });
                                 ui.end_row();
                                 ui.label("");
                                 ui.label(
-                                    RichText::new("For Wi-Fi or slower networks: GPU encode on this PC, GPU decode on the receiver. 20,000–50,000 kbps looks near-lossless at 1080p60; adds a few frames of latency.")
+                                    RichText::new("For Wi-Fi or slower networks: GPU encode on this PC, GPU decode on the receiver. 20,000–50,000 kbps looks near-lossless at 1080p60; adds a few frames of latency. An unchanged picture is held, not re-encoded.")
                                         .small()
                                         .color(theme::muted()),
                                 );

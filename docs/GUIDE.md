@@ -136,7 +136,7 @@ More → Hotkeys**.
 The stream reconnects automatically after a short network drop. The status bar shows bitrate,
 dropped frames and encoder speed.
 
-## 8. Vertical canvas and TikTok/Shorts
+## 8. Video, vertical canvas and TikTok/Shorts
 
 Enable **Settings → Video → Vertical canvas**. It adds a second 9:16 canvas with its own per-scene
 layout, alongside the main canvas.
@@ -146,6 +146,19 @@ layout, alongside the main canvas.
 - Stream or record it alongside the main canvas; the vertical replay option saves a ready-to-post
   clip.
 - The TikTok preset in **Settings → Stream** prompts for the session key when you go live.
+
+### Video and advanced rendering
+
+**Settings → Video** sets the canvas and output size, the compositor (GPU with a CPU fallback),
+the vertical canvas and, under **Advanced rendering**, GPU priority, zero-copy encoding, GPU
+preview and **CPU placement (X3D)**.
+
+On a Ryzen X3D with two L3 cache groups, leave **CPU placement (X3D)** on **Auto**: while a
+fullscreen game is focused, Ferrous and its child processes run on the CCD without the extra 3D
+V-Cache, leaving the cache CCD to the game; all cores are restored when the game loses focus.
+**Always** keeps Ferrous on the frequency CCD; **Off** leaves affinity alone. The split is detected
+from the L3 cache topology, so the setting does nothing on a CPU without it. It applies to the
+whole app, not only Ferrous Link.
 
 ### TikTok LIVE dock
 
@@ -166,10 +179,16 @@ receiving PC.
 2. Choose what to send: the program output, a scene, or a single source.
 3. Pick a codec:
    - **JPEG** is the low-latency default, with a quality preset and optional full colour detail.
+     The whole frame is encoded on the CPU, like obs-teleport.
    - **Lossless** keeps every pixel and alpha, for overlays; it needs much more bandwidth.
-   - **Hardware** uses a hardware encoder (H.264/HEVC) and needs the least bandwidth.
+   - **Hardware** uses a hardware encoder (H.264/HEVC) and needs the least bandwidth. An unchanged
+     picture is **held**, not re-encoded, so a static scene costs almost no GPU. **Gaming** sets
+     **P5** and **40,000 kbps** (40 Mbps); 20,000–50,000 kbps is the range that still looks
+     near-lossless at 1080p60.
 4. Set the resolution and frame rate (0 = the canvas values) and which audio track to send.
 5. Set a **PIN** or press **Generate**. Traffic is encrypted whenever a PIN is set.
+6. On a Ryzen X3D, leave **Settings → Video → Advanced rendering → CPU placement (X3D)** on
+   **Auto**; see [Video and advanced rendering](#video-and-advanced-rendering).
 
 **On the receiving PC**
 
@@ -223,7 +242,7 @@ tell a network problem from an encoder problem.
 |---|---|
 | The capture is black | Use Display Capture for programs that block window capture. For a game, add Game Capture and pick the game while it is running. On a laptop with two graphics chips, set Ferrous Studio to the same GPU as the game in Windows Graphics settings. |
 | No microphone or game sound | Check the Audio Mixer bars; click a crossed-out speaker to unmute. Choose the right devices in Settings → Audio. |
-| Stuttering or dropped frames | Use the Light quality profile, lower the frame rate in Settings → Video, or choose a hardware encoder instead of x264. Check the encoder speed in the status bar. |
+| Stuttering or dropped frames | Use the Light quality profile, lower the frame rate in Settings → Video, or choose a hardware encoder instead of x264. Check the encoder speed in the status bar. On a Ryzen X3D, leave **Settings → Video → Advanced rendering → CPU placement (X3D)** on **Auto** so Ferrous and its helpers stay off the cache CCD while a fullscreen game is focused. |
 | Recordings are huge | Use Balanced or Small files, a lower resolution or 30 fps. The bitrate hint shows the approximate size per hour. |
 | A recording will not play | Record to MKV (the default) and remux to MP4 afterwards. If one player is silent, try VLC or use AAC audio. |
 | The stream key is rejected | Copy it again from the service's dashboard; it is long and easy to truncate. Check the server and your upload speed. |

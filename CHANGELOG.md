@@ -3,6 +3,42 @@
 Newest first. Each entry lists what changed for users; the detail and test evidence live in
 [`docs/PROGRESS.md`](docs/PROGRESS.md).
 
+## Unreleased - game-friendly Ferrous Link and interface polish
+
+### UI
+- **The shell now follows the concepts.** Studio Glass gets the white glass film, lavender
+  hairlines, tinted top/status bars with hairlines, visible tab bars on every dock, a 26 px
+  gradient logo and version chip, a 30 px status bar, a rounded preview with PROGRAM/fps badges,
+  the controls order from the concept, and vertical mixer strips with M/S tags, a dB scale and
+  gradient meters. All of it is ordinary painter geometry: no new GPU pass and no continuous
+  repaint.
+- **Fresh profiles open with the vertical strip mixer**; existing profiles keep their choice.
+
+### Performance
+- **A static Link no longer re-encodes.** The hardware (H.264/HEVC) Link now holds the last picture
+  while the canvas is unchanged instead of re-encoding it 60 times a second. A connected Link with
+  no sources or a still scene drops from tens of percent of GPU to almost nothing; one keyframe is
+  still sent about once a second while the scene is still (and on receiver connect), so late joiners work.
+- **Whole-app X3D scheduling.** New **Settings → Video → Advanced rendering → CPU placement (X3D)**
+  with **Auto / Always / Off**. On a CPU with two L3 groups of different sizes (Ryzen X3D), Auto
+  confines Ferrous and its child processes to the frequency CCD while a fullscreen game is focused,
+  leaving the cache CCD to the game; Always keeps it there; Off leaves affinity alone. The split is
+  detected from the L3 topology, not a model list. Link's software workers are sized to that CCD and
+  run below normal priority.
+- **Gaming preset for hardware Link**: P5 and 40 Mbps in one click, with a corrected note that the
+  preset affects GPU work per frame.
+
+### Fixes
+- **Old theme ids are migrated and written back.** Thunderhead, Vapor, Synthwave, Aurora, Nebula,
+  Sakura, Rainfall and Neon Noir were glass themes; they now become **Studio Glass** instead of
+  Graphite, and a migrated glass profile that had glass effects off becomes **Full** so the style
+  actually shows. AMOLED/Bloodmoon go to Broadcast, Ember to Graphite. The stale id is normalised
+  on load, so it cannot linger in a profile across saves. The unused `gore` field is gone.
+- **Uninstall can remove your data.** The uninstaller asks whether to delete settings, scenes,
+  profiles, sounds, WebView2 data, caches and logs, plus leftovers from older Ferrous/Ember
+  versions. Recordings in your Videos folder are never touched. Silent uninstall keeps data unless
+  `/CLEAN=1` is passed.
+
 ## v1.1.5 - the interface styles release
 
 The old theme list is gone. The three concept directions are now the only styles, and each one is a

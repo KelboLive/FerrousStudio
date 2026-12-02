@@ -505,12 +505,26 @@ pub fn style(egui_style: &egui::Style) -> Style {
 
     s.tab_bar.bg_fill = theme::chrome();
     s.tab_bar.height = theme::tab_height();
-    s.tab_bar.hline_color = theme::border();
+    s.tab_bar.hline_color = theme::line_soft();
     s.tab_bar.corner_radius = CornerRadius {
         nw: theme::radius_sm() as u8,
         ne: theme::radius_sm() as u8,
         sw: 0,
         se: 0,
+    };
+
+    // On Glass the active/hovered tab is a faint white film, not a violet pill:
+    // the accent underline is what marks the selection.
+    let (active_bg, hover_bg) = if theme::glassy() {
+        (
+            Color32::from_rgba_unmultiplied(255, 255, 255, 8),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 12),
+        )
+    } else {
+        (
+            theme::tint(theme::panel(), 0.35),
+            theme::tint(theme::surface(), 0.55),
+        )
     };
 
     let tab = |bg: Color32, text: Color32, outline: Color32| egui_stack::TabInteractionStyle {
@@ -526,21 +540,9 @@ pub fn style(egui_style: &egui::Style) -> Style {
     };
     // The active tab is a plain label over the bar; the accent underline drawn by
     // `hline_below_active_tab_name` is what marks it, so no outline and no heavy fill.
-    s.tab.active = tab(
-        theme::tint(theme::panel(), 0.35),
-        theme::text(),
-        Color32::TRANSPARENT,
-    );
-    s.tab.focused = tab(
-        theme::tint(theme::panel(), 0.35),
-        Color32::WHITE,
-        accent.linear_multiply(0.8),
-    );
-    s.tab.hovered = tab(
-        theme::tint(theme::surface(), 0.55),
-        theme::text(),
-        Color32::TRANSPARENT,
-    );
+    s.tab.active = tab(active_bg, theme::text(), Color32::TRANSPARENT);
+    s.tab.focused = tab(active_bg, Color32::WHITE, accent.linear_multiply(0.8));
+    s.tab.hovered = tab(hover_bg, theme::text(), Color32::TRANSPARENT);
     s.tab.inactive = tab(Color32::TRANSPARENT, theme::muted(), Color32::TRANSPARENT);
     s.tab.active_with_kb_focus = s.tab.active.clone();
     s.tab.focused_with_kb_focus = s.tab.focused.clone();
@@ -549,21 +551,12 @@ pub fn style(egui_style: &egui::Style) -> Style {
     s.tab.tab_body.inner_margin = Margin::same(theme::pad() as i8);
     // A tile without a tab bar is dragged by the strip holding its corner title.
     s.tab.tab_body.hidden_tab_bar_drag_height = Some(5.0 + crate::app::CORNER_TITLE_H);
-    s.tab.tab_body.stroke = Stroke::new(
-        1.0,
-        if theme::glassy() {
-            theme::border().lerp_to_gamma(Color32::WHITE, 0.22)
-        } else {
-            theme::border()
-        },
-    );
-    s.tab.tab_body.corner_radius = CornerRadius {
-        nw: theme::radius_sm() as u8,
-        ne: theme::radius_sm() as u8,
-        sw: theme::radius() as u8,
-        se: theme::radius() as u8,
-    };
-    s.tab.tab_body.bg_fill = theme::tint(theme::panel(), 0.5);
+    s.tab.tab_body.stroke = Stroke::new(1.0, theme::line_soft());
+    // One radius on all four corners: the body reads as the same tile as a
+    // floating card. (egui_stack squares the top corners itself when the tab bar
+    // is attached, so multi-tab tiles still join their header cleanly.)
+    s.tab.tab_body.corner_radius = CornerRadius::same(theme::radius() as u8);
+    s.tab.tab_body.bg_fill = theme::panel_fill();
 
     // The dock library's own "show tab bar" triangle would sit on a tile's corner title; tab bars
     // are shown and hidden by the app (only tiles holding several docks have one), so it goes.

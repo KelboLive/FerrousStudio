@@ -13,7 +13,7 @@
 
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
@@ -43,6 +43,18 @@ enum Job {
     Frame { slot: usize, ready: u64, pts: u64 },
     /// No new picture this tick (a static scene): encode the previous one again.
     Repeat { pts: u64 },
+    /// No new picture this tick on a link that holds its last frame: advance the timeline without
+    /// touching the GPU or the encoder. The receiver keeps showing the picture it already has.
+    Idle { pts: u64 },
+}
+
+/// Ticks to fill in before `pts`. A short gap means the render thread was briefly behind; a long
+/// gap means the output was paused or held (a static Link holds its picture for seconds), and
+/// filling it would burst a backlog of duplicate encodes.
+fn catch_up(next: Option<u64>, pts: u64) -> Option<std::ops::Range<u64>> {
+    const MAX_CATCH_UP: u64 = 8;
+    next.filter(|n| pts.saturating_sub(*n) <= MAX_CATCH_UP)
+        .map(|n| n..pts)
 }
 
 // SAFETY: D3D11/D3D12 devices, textures and fences are free-threaded COM objects; each is used by one
@@ -60,6 +72,10 @@ pub struct GpuEncoder {
     next: usize,
     /// Highest pts sent to the encoder thread.
     sent_pts: Option<u64>,
+    /// A link that holds its last picture when the canvas is unchanged, instead of re-encoding it.
+    hold_static: bool,
+    /// Set by [`GpuEncoder::force_keyframe`]: make the next encoded picture an IDR.
+    force_key: Arc<AtomicBool>,
     tx: Option<Sender<Job>>,
     thread: Option<JoinHandle<()>>,
     pub stats: Arc<Stats>,
@@ -77,7 +93,12 @@ impl GpuEncoder {
     ///
     /// # Safety
     /// `d3d12` must be the compositor's live device.
-    pub unsafe fn new(d3d12: &ID3D12Device, config: Config, sink: Sink) -> anyhow::Result<Self> {
+    pub unsafe fn new(
+        d3d12: &ID3D12Device,
+        config: Config,
+        sink: Sink,
+        hold_static: bool,
+    ) -> anyhow::Result<Self> {
         let api = Arc::new(Api::load()?);
         let luid: LUID = d3d12.GetAdapterLuid();
         let factory: IDXGIFactory4 = CreateDXGIFactory1()?;
@@ -242,9 +263,11 @@ impl GpuEncoder {
         }
 
         let stats = Arc::new(Stats::default());
+        let force_key = Arc::new(AtomicBool::new(false));
         let (tx, rx) = crossbeam_channel::bounded::<Job>(SLOTS + 2);
         let worker = Worker {
             enc,
+            force_key: force_key.clone(),
             context: context.clone(),
             context4,
             vctx,
@@ -295,6 +318,8 @@ impl GpuEncoder {
             value: 0,
             next: 0,
             sent_pts: None,
+            hold_static,
+            force_key,
             tx: Some(tx),
             thread: Some(thread),
             stats,
@@ -351,15 +376,32 @@ impl GpuEncoder {
     /// Called once per output frame after the program picture was produced: if no new frame was
     /// sent for `pts` (a static scene, or the encoder was behind), the previous one is encoded again,
     /// so the video stays exactly one frame per tick and in step with the audio.
+    ///
+    /// A link that holds static frames instead sends an [`Job::Idle`]: the receiver keeps the last
+    /// picture and the GPU does nothing.
     pub fn tick(&mut self, pts: u64) {
         if self.sent_pts.is_some_and(|s| s < pts) {
-            self.send(Job::Repeat { pts });
+            if self.hold_static {
+                self.send(Job::Idle { pts });
+            } else {
+                self.send(Job::Repeat { pts });
+            }
         }
+    }
+
+    /// Makes the next encoded picture an IDR (a new receiver can start there).
+    pub fn force_keyframe(&self) {
+        self.force_key.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether this encoder holds its last picture on unchanged frames (see [`Job::Idle`]).
+    pub fn hold_static(&self) -> bool {
+        self.hold_static
     }
 
     fn send(&mut self, job: Job) {
         let pts = match &job {
-            Job::Frame { pts, .. } | Job::Repeat { pts } => *pts,
+            Job::Frame { pts, .. } | Job::Repeat { pts } | Job::Idle { pts } => *pts,
         };
         let Some(tx) = &self.tx else { return };
         match tx.try_send(job) {
@@ -694,6 +736,8 @@ struct Worker {
     /// Pool index holding the latest picture, for repeats.
     last_frame: Option<usize>,
     first: bool,
+    /// Set by the render thread when the next picture must be an IDR.
+    force_key: Arc<AtomicBool>,
     /// Input timestamp of the first picture: packet timestamps count from it.
     first_pts: Option<u64>,
     bframes: u32,
@@ -711,13 +755,20 @@ impl Worker {
     fn run(&mut self, rx: Receiver<Job>) {
         let mut next_pts: Option<u64> = None;
         for job in rx {
-            let pts = match job {
-                Job::Frame { pts, .. } | Job::Repeat { pts } => pts,
+            let pts = match &job {
+                Job::Frame { pts, .. } | Job::Repeat { pts } | Job::Idle { pts } => *pts,
             };
+            // A held static frame: keep the timeline moving without encoding anything. A later real
+            // frame starts a new run, so there is no burst of catch-up repeats when it arrives.
+            if matches!(&job, Job::Idle { .. }) {
+                self.stats.idle.fetch_add(1, Ordering::Relaxed);
+                next_pts = Some(pts + 1);
+                continue;
+            }
             // Ticks the render thread couldn't send (it was behind): repeat, so timing stays exact.
-            if let Some(n) = next_pts {
-                for missing in n..pts {
-                    if let Err(e) = self.repeat(missing) {
+            if let Some(missing) = catch_up(next_pts, pts) {
+                for at in missing {
+                    if let Err(e) = self.repeat(at) {
                         return self.stats.fail(e);
                     }
                 }
@@ -725,6 +776,7 @@ impl Worker {
             let r = match job {
                 Job::Frame { slot, ready, pts } => self.frame(slot, ready, pts),
                 Job::Repeat { pts } => self.repeat(pts),
+                Job::Idle { .. } => Ok(()),
             };
             if let Err(e) = r {
                 return self.stats.fail(e);
@@ -825,7 +877,8 @@ impl Worker {
             p.pictureStruct = _NV_ENC_PIC_STRUCT_NV_ENC_PIC_STRUCT_FRAME;
             p.inputTimeStamp = pts;
             p.frameIdx = pts as u32;
-            if self.first {
+            let forced = self.force_key.swap(false, Ordering::Relaxed);
+            if self.first || forced {
                 p.encodePicFlags = _NV_ENC_PIC_FLAGS_NV_ENC_PIC_FLAG_FORCEIDR;
                 self.first = false;
             }
@@ -939,5 +992,19 @@ impl Drop for Worker {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod catch_up_tests {
+    use super::catch_up;
+
+    #[test]
+    fn a_short_gap_is_filled_and_a_long_hold_is_not() {
+        assert_eq!(catch_up(Some(10), 13), Some(10..13));
+        assert_eq!(catch_up(Some(10), 18), Some(10..18));
+        // A held or paused output: never burst a backlog of duplicate encodes.
+        assert_eq!(catch_up(Some(10), 19), None);
+        assert_eq!(catch_up(None, 19), None);
     }
 }

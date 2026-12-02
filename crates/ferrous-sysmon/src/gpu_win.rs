@@ -13,6 +13,8 @@ use windows::Win32::System::Performance::{
 pub struct GpuSample {
     pub total: f32,
     pub per_pid: HashMap<u32, f32>,
+    /// Ferrous's own use per engine type ("3D", "Copy", ...), busiest queue of each type.
+    pub own_engines: HashMap<String, f32>,
     pub vram_total: u64,
     pub vram_per_pid: HashMap<u32, u64>,
 }
@@ -131,12 +133,14 @@ impl GpuCounters {
                     .map(|(l, _)| l)
             });
             let (per_pid, total) = crate::aggregate_gpu_on(&engines, main.as_deref());
+            let own_engines =
+                crate::gpu_engines_for_pid(&engines, std::process::id(), main.as_deref());
             if total >= 30.0 && self.last_report.elapsed() >= std::time::Duration::from_secs(30) {
                 self.last_report = std::time::Instant::now();
                 let mut top: Vec<_> = engines.iter().filter(|(_, v)| *v > 1.0).collect();
                 top.sort_by(|a, b| b.1.total_cmp(&a.1));
                 log::debug!(
-                    "GPU reads {total:.0}% (main adapter {main:?}); busiest engine instances: {:?}",
+                    "GPU reads {total:.0}% (main adapter {main:?}); own engines {own_engines:?}; busiest engine instances: {:?}",
                     top.into_iter().take(6).collect::<Vec<_>>()
                 );
             }
@@ -150,6 +154,7 @@ impl GpuCounters {
             Some(GpuSample {
                 total,
                 per_pid,
+                own_engines,
                 vram_total,
                 vram_per_pid,
             })

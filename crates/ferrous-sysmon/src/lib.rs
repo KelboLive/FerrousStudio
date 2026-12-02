@@ -39,6 +39,8 @@ pub struct Snapshot {
     pub sys_mem_total: u64,
     pub own: ProcStats,
     pub gpu: Option<f32>,
+    /// Ferrous's own GPU use per engine type ("3D", "Copy", ...), from the GPU Engine counters.
+    pub own_gpu_engines: HashMap<String, f32>,
     /// The graphics card's clock now and at its maximum (MHz), from NVIDIA's driver.
     pub gpu_clock: Option<(u32, u32)>,
     /// Names of other programs holding a video-encoder session on the card (empty when none, or unknown).
@@ -190,6 +192,7 @@ impl SystemMonitor {
                         // The card's own figure when the driver gives one; Windows' per-engine counters
                         // (g.total) read far higher than the card is really busy.
                         snap.gpu = Some(nvml.as_ref().and_then(|n| n.percent()).unwrap_or(g.total));
+                        snap.own_gpu_engines = g.own_engines.clone();
                         snap.vram_used = Some(g.vram_total);
                         snap.elevated = Some(elevated);
                         snap.gpu_clock = nvml.as_ref().and_then(|n| n.clock());
@@ -364,6 +367,42 @@ pub fn aggregate_gpu_on(
     (per_pid, total)
 }
 
+/// The engine breakdown of one process's GPU use, from "GPU Engine" counter instances: engine type
+/// ("3D", "Copy", "VideoEncode", ...) to the utilisation of that type's busiest queue, in percent.
+/// A process can have several queues of the same type; those are not added together (that would read
+/// above what the engine is doing). Queues below a fraction of a percent are left out.
+pub fn gpu_engines_for_pid(
+    samples: &[(String, f64)],
+    pid: u32,
+    adapter: Option<&str>,
+) -> HashMap<String, f32> {
+    let mut queues: HashMap<(String, String), f64> = HashMap::new();
+    for (name, v) in samples {
+        let Some((p, engtype)) = parse_gpu_instance(name) else {
+            continue;
+        };
+        if p != pid || engtype.is_empty() {
+            continue;
+        }
+        if adapter.is_some_and(|a| luid_of(name).as_deref() != Some(a)) {
+            continue;
+        }
+        // Everything after "pid_<n>_" names the engine queue.
+        let queue = name.splitn(3, '_').nth(2).unwrap_or("").to_string();
+        *queues.entry((engtype, queue)).or_default() += v;
+    }
+    let mut busiest: HashMap<String, f64> = HashMap::new();
+    for ((engtype, _), v) in queues {
+        let e = busiest.entry(engtype).or_default();
+        *e = e.max(v);
+    }
+    busiest
+        .into_iter()
+        .filter(|(_, v)| *v >= 0.25)
+        .map(|(k, v)| (k, v.min(100.0) as f32))
+        .collect()
+}
+
 /// Whether this process runs with administrator rights (what lets Windows give it the top GPU
 /// scheduling priority).
 #[cfg(windows)]
@@ -430,6 +469,41 @@ mod tests {
             total, 50.0,
             "3D engine 0 carries 20+30 from two processes; engine 1's 5 is a different queue"
         );
+    }
+
+    #[test]
+    fn gpu_engines_for_pid_breakdown() {
+        let inst = |pid: u32, luid: &str, eng: u32, kind: &str, v: f64| {
+            (
+                format!("pid_{pid}_luid_0x0_0x{luid}_phys_0_eng_{eng}_engtype_{kind}"),
+                v,
+            )
+        };
+        let samples = vec![
+            // The process has several 3D queues: the busiest is reported, not their sum.
+            inst(10, "AAAA", 0, "3D", 20.0),
+            inst(10, "AAAA", 1, "3D", 5.0),
+            inst(10, "AAAA", 2, "3D", 45.0),
+            inst(10, "AAAA", 3, "Copy", 35.0),
+            inst(10, "AAAA", 4, "VideoEncode", 4.0),
+            inst(10, "AAAA", 5, "VideoDecode", 2.5),
+            // Below the reporting threshold.
+            inst(10, "AAAA", 6, "VideoProcessing", 0.1),
+            // Another process, and the same process on another adapter: both ignored.
+            inst(22, "AAAA", 0, "3D", 30.0),
+            inst(10, "BBBB", 0, "3D", 90.0),
+        ];
+        let engines = gpu_engines_for_pid(&samples, 10, Some("luid_0x0_0xAAAA"));
+        assert_eq!(engines["3D"], 45.0, "busiest 3D queue, not 20+5+45");
+        assert_eq!(engines["Copy"], 35.0);
+        assert_eq!(engines["VideoEncode"], 4.0);
+        assert_eq!(engines["VideoDecode"], 2.5);
+        assert!(!engines.contains_key("VideoProcessing"), "{engines:?}");
+        assert_eq!(engines.len(), 4, "{engines:?}");
+        // Without an adapter filter the busier queue on the other adapter wins for 3D.
+        let all = gpu_engines_for_pid(&samples, 10, None);
+        assert_eq!(all["3D"], 90.0);
+        assert!(gpu_engines_for_pid(&samples, 99, None).is_empty());
     }
 
     #[test]

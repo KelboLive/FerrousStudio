@@ -18,8 +18,6 @@
 //! - An instance is only ever used from one thread at a time.
 //! - Plugins must not unwind (panic) across the boundary.
 
-#![allow(non_camel_case_types)]
-
 use std::ffi::{c_char, c_void};
 
 pub const FERROUS_PLUGIN_ABI_VERSION: u32 = 1;

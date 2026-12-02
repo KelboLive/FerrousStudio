@@ -6,7 +6,7 @@
 
 ![Ferrous Studio](docs/screenshot.png)
 
-**[Download Ferrous Studio 1.1 for Windows](https://github.com/KelboLive/FerrousStudio/releases/latest)**: one installer with everything included (FFmpeg, virtual camera, OBS plugin host).
+**[Download Ferrous Studio 1.1.5 for Windows](https://github.com/KelboLive/FerrousStudio/releases/latest)**: one installer with everything included (FFmpeg, virtual camera, OBS plugin host).
 
 **A lean, fast recording and streaming studio for Windows, written in Rust: a modern successor to OBS Studio.**
 
@@ -34,7 +34,7 @@ your hardware can produce.** In practice that means:
 - **Familiar, not foreign.** obs-websocket 5 compatible (Stream Deck, Touch Portal and Streamer.bot work),
   OBS scene-collection import, and an OBS-style Add Source dialog.
 
-> **Status: 1.0.** Used daily on a two-PC setup (gaming PC with an RTX 4070 Ti SUPER sending over Ferrous Link to
+> **Status: 1.1.5.** Used daily on a two-PC setup (gaming PC with an RTX 4070 Ti SUPER sending over Ferrous Link to
 > a streaming PC with an RTX 2070 SUPER): GPU compositing, game capture, zero-copy NVENC recording, the replay
 > buffer, the vertical canvas and Ferrous Link are tested there. Not yet run on real hardware: VST3 editors,
 > the D3D12/Vulkan Video encoders and AMD/Intel zero-copy encoding. Details and test evidence: [`docs/PROGRESS.md`](docs/PROGRESS.md).
@@ -52,7 +52,9 @@ your hardware can produce.** In practice that means:
 | **Sharper downscaling** | Layers shrunk by more than about 1.25:1 (a 4K display on a 1080p canvas) are area-averaged, so fine lines and text stop shimmering. 1:1 and enlarged layers cost nothing extra. |
 | **A GPU figure you can trust** | The Performance Monitor reads the card's own utilisation (the same counter RTSS shows) instead of Windows' per-engine counters, which can read far too high. |
 | **Window frame rate** | Settings → General: cap Ferrous Studio's own window at 30/60/120/144/240 fps or unlimited, so it doesn't compete with your game for the GPU. Your video's frame rate is unaffected. |
-| **Smooth replays and a hardware Link with a quality preset** | Saved replays are joined seamlessly (no hitch at segment joins), and Hardware Links let you pick NVENC P1–P7. |
+| **Three complete interface styles** | **Graphite**, **Studio Glass** and **Broadcast** replace the old ten themes. Each draws the whole shell: visible dock tab bars, glass film and lavender hairlines on Studio Glass, tinted top and status bars, a rounded preview with PROGRAM/fps badges, the concept's controls order and vertical mixer strips with M/S tags and a dB scale. Saved theme ids migrate to the closest style. |
+| **Smooth replays and a hardware Link that holds a still picture** | Saved replays are joined seamlessly (no hitch at segment joins). Hardware Links pick NVENC P1–P7 and hold an unchanged picture instead of re-encoding it, so a static scene costs almost no GPU; the **Gaming** preset sets P5 and 40 Mbps in one click. |
+| **Ryzen X3D CPU placement** | Settings → Video → Advanced rendering → **CPU placement (X3D)**: **Auto** confines Ferrous and its child processes to the frequency CCD while a fullscreen game is focused, leaving the cache CCD to the game, then restores all cores; **Always** keeps them there; **Off** leaves affinity alone. The split is detected from the L3 cache groups. |
 | **Recording presets and a speed/quality benchmark** | Save named recording presets (built-in *Max quality*, *Balanced*, *Light*, *Small files* are generated for your encoders). The benchmark encodes the same footage with each setting, then reports speed, bitrate and quality (SSIM/PSNR, or VMAF if your FFmpeg has it) and flags the best quality, best value and lightest settings that still keep up in real time. |
 | **Tuned encoders** | NVENC two-pass and lookahead, H.264 High profile, AV1 10-bit internals, Quick Sync adaptive I/B, AMF VBAQ, SVT-AV1 visual-quality tune. |
 | **Safe Game Capture** | Follows your game with Windows Graphics Capture: no DLL injection, so it is anti-cheat safe. |
@@ -65,21 +67,23 @@ your hardware can produce.** In practice that means:
 | Area | What's included |
 |---|---|
 | **Rendering** | GPU compositor (wgpu: D3D12/Vulkan) with the video filters as GPU passes and a CPU fallback, GPU-resident capture, studio mode, transitions (cut, fade, fade-to-colour, swipe, slide, stinger, **27 luma wipes** or your own wipe image), nested scenes, **source clone** (reuse a live source with its own crop and filters, no second capture), **rotation** (antialiased, with an on-canvas rotate handle) |
+| **CPU placement (X3D)** | On a Ryzen X3D with two L3 cache groups, **Settings → Video → Advanced rendering → CPU placement (X3D)** keeps Ferrous and its child processes on the frequency CCD while a fullscreen game is focused (**Auto**), always (**Always**), or leaves affinity alone (**Off**); the split is detected from the L3 cache topology, not a model list |
 | **Vertical canvas** | Second 9:16 canvas with its own per-scene layout, for TikTok, Shorts and Reels, alongside the main canvas |
 | **Sources** | Display, window, **game capture** (follows your game, no injection) and **application audio** capture; webcams and capture cards; media files and URLs; images; colour; **text** (from file too); **browser** (headless Edge, transparent); **Ferrous Link**; plugin sources; **OBS plugin sources** (run on your OBS install's libobs); test pattern |
 | **Filters** | Chroma key, colour correction, scroll, LUT; RNNoise noise suppression, gate, compressor, limiter, gain; **VST3 effects** (generic editor, plus the plugin's own editor window); plugin filters |
-| **Audio** | WASAPI desktop and mic plus per-source channels, 6 tracks, monitoring; **OBS-style animated mixer** (stereo peak/RMS meters with peak hold and clip lights, gliding faders, horizontal or vertical layout); volume and mute saved per source; **Soundboard** with hotkeys, ducking and starter sounds; **GoXLR / GoXLR Mini** channels |
+| **Audio** | WASAPI desktop and mic plus per-source channels, 6 tracks, monitoring; **OBS-style vertical mixer strips** (stereo peak/RMS meters, M/S tags, dB scale, peak hold and clip lights, gliding faders; horizontal or vertical layout); fresh profiles open with the vertical strips; volume and mute saved per source; **Soundboard** with hotkeys, ducking and starter sounds; **GoXLR / GoXLR Mini** channels |
 | **Encoders** | NVENC, AMF, Quick Sync (H.264/HEVC/AV1), **DirectX 12 Video and Vulkan Video** (H.264/HEVC/AV1 on any GPU whose driver supports them), Media Foundation, x264, x265, SVT-AV1, AOM. Every encoder is test-encoded before it's offered. The canvas can be converted to the encoder's YUV format in Ferrous Studio, multi-threaded, before it reaches FFmpeg (62% less data per frame) |
 | **Outputs** | Recording (MKV, MP4, fragmented MP4, MOV, TS, FLV; multitrack; separate recording resolution), streaming (RTMP/RTMPS, SRT, WHIP) with auto-reconnect, **multistream destinations**, **replay buffer** (plus a vertical clip), **virtual camera** (Windows 11) |
 | **TikTok** | TikTok LIVE dock and chat (sign in, create the room with title/category, hand its server/key to the stream, watch chat/gifts/follows), per-session key prompt, vertical canvas output, vertical replay clips |
-| **Ferrous Link** | obs-teleport successor: LAN discovery on every network adapter; JPEG made the obs-teleport way (the GPU converts to YCbCr, the Link compresses the planes on every core, optional full colour detail), lossless+alpha, or a hardware codec (NVENC inside Ferrous Studio from the GPU, evenly paced on the receiver); a quality preset, find the sender by computer name, **PIN with SPAKE2 encryption** (protocol v4; install the same build on both PCs), a port that stays put across setting changes, live stats |
+| **Ferrous Link** | obs-teleport successor: LAN discovery on every network adapter; JPEG made the obs-teleport way (the GPU converts to YCbCr, the Link compresses the planes on CPU workers, on the frequency CCD on a Ryzen X3D, optional full colour detail), lossless+alpha, or a hardware codec (NVENC inside Ferrous Studio from the GPU, evenly paced on the receiver); the hardware codec holds an unchanged picture instead of re-encoding it, with NVENC P1–P7 and a **Gaming** preset (P5, 40 Mbps); find the sender by computer name, **PIN with SPAKE2 encryption** (protocol v4; install the same build on both PCs), a port that stays put across setting changes, live stats |
 | **Control** | **Undo/redo** (Ctrl+Z), per-scene transitions, program projector and multiview windows, Global hotkeys, **obs-websocket 5 compatible** API (Stream Deck, Touch Portal, Streamer.bot, TikFinity) |
 | **Extensibility** | Native C-ABI plugin system (`docs/PLUGINS.md`); **OBS plugin bridge** for OBS plugin sources (`docs/OBS_PLUGIN_BRIDGE.md`); VST3 |
 | **Presets** | **Recording presets** (built-in and your own) and a **speed/quality benchmark** that ranks settings for your PC |
 | **Setup** | First-run **benchmark** (encoders, compositor, upload, ingest-server ranking) with separate streaming and recording recommendations; quick auto-config wizard |
+| **Uninstall** | The uninstaller offers to remove settings, scenes, profiles, sounds, WebView2 data, caches, logs, leftovers from older Ferrous/Ember versions and temp scratch; recordings in your Videos folder are never removed. Silent uninstall keeps data unless `/CLEAN=1` is passed |
 | **Organisation** | Profiles, scene collections, **OBS scene-collection import** |
 | **Ease of use** | **Simple mode** by default (switch to Advanced any time), a calmer Advanced layout (one **Project** menu, Record/Stream first, power settings under **More**), **Focus mode**, empty-state tiles and scene templates, a **pre-flight check** before recording or going live, plain-language errors with fix buttons, Undo toasts, a **Ctrl+K command palette**, a first-run tour and troubleshooting page, **Save diagnostics**, an **update check**, and a [user guide](docs/GUIDE.md); accessibility: interface zoom, high-contrast colours within a style, colour-blind meters, reduce motion, visible keyboard focus, keyboard source navigation and AccessKit names |
-| **UI** | Fully modular docks: every card (preview, scenes, sources, mixer, controls, properties, stats, performance, vertical canvas) can be dragged and snapped beside, above, below or into any other dock with a live snap preview, resized, floated, closed and reopened; layout presets, named saved layouts and a layout lock; **custom browser docks** (chat, alerts, activity feeds as live pages, like OBS); **Stats** dock (choose your stats); **Performance Monitor** (per-source CPU/GPU with graphs); layout remembered between sessions |
+| **UI** | **Graphite, Studio Glass and Broadcast** interface styles (old theme ids migrate automatically; Studio Glass has Solid, Frosted and Full glass), visible dock tab bars, glass film and hairlines, tinted top and status bars, a rounded preview with PROGRAM/fps badges and vertical mixer strips. Fully modular docks: every card (preview, scenes, sources, mixer, controls, properties, stats, performance, vertical canvas) can be dragged and snapped beside, above, below or into any other dock with a live snap preview, resized, floated, closed and reopened; layout presets, named saved layouts and a layout lock; **custom browser docks** (chat, alerts, activity feeds as live pages, like OBS); **Stats** dock (choose your stats); **Performance Monitor** (per-source CPU/GPU with graphs); layout remembered between sessions |
 
 ## Screenshots
 
@@ -88,7 +92,7 @@ Ferrous Link, with the vertical canvas laid out for TikTok.
 
 | | |
 |---|---|
-| ![Main window](docs/screenshots/01-main-window.png) **Advanced mode**: preview, sources, Performance Monitor, mixer with monitoring buttons, Stats, Controls and the vertical canvas | ![Themes](docs/screenshots/02-settings-general-themes.png) **Settings → General**: interface styles, panel style, window frame rate and accessibility |
+| ![Main window](docs/screenshots/01-main-window.png) **Advanced mode**: preview, sources, Performance Monitor, mixer with monitoring buttons, Stats, Controls and the vertical canvas | ![Interface styles](docs/screenshots/02-settings-general-themes.png) **Settings → General**: interface styles, panel style, window frame rate and accessibility |
 | ![Link preset](docs/screenshots/03-ferrous-link-hardware-preset.png) **Ferrous Link** with the Hardware codec and the new NVENC preset (P1–P7) | ![Video](docs/screenshots/04-settings-video.png) **Settings → Video**: canvases, compositor, GPU priority, zero-copy encoding and GPU preview |
 | ![Add Source](docs/screenshots/05-add-source.png) **Add Source**: OBS-style picker with recently created sources | ![View menu](docs/screenshots/06-view-menu-docks.png) **View**: every dock, preview rate, browser docks, layout presets and saved layouts |
 
@@ -133,6 +137,8 @@ to every hardware and software encoder.
 Download `FerrousStudio-<version>-Setup.exe` from [Releases](https://github.com/KelboLive/FerrousStudio/releases)
 and run it. It includes FFmpeg, the virtual camera, the OBS plugin host and the example plugin, installs
 WebView2 if Windows lacks it, and can add a Windows Firewall rule for Ferrous Link. A portable zip is there too.
+Uninstalling offers to remove settings, scenes, profiles, sounds, WebView2 data, caches, logs and older
+Ferrous/Ember data; recordings are never removed, and a silent uninstall keeps data unless `/CLEAN=1` is passed.
 
 ### Option A: GitHub Actions (no local setup)
 

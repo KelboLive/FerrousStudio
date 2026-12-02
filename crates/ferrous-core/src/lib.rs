@@ -1,5 +1,6 @@
 //! Shared types for Ferrous: video frames, the scene model and user settings.
 
+pub mod cpu;
 pub mod filters;
 pub mod frame;
 pub mod import_obs;
@@ -8,6 +9,7 @@ pub mod paths;
 pub mod scene;
 pub mod settings;
 
+pub use cpu::{CpuMode, Topology};
 pub use frame::{nv12_to_bgra, FramePool, SharedFence, SharedFrame, VideoFrame};
 pub use scene::{
     BlendMode, HandleDrag, ItemTransition, ItemTransitionKind, ScaleFilter, Scene, SceneCollection,

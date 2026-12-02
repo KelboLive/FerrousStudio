@@ -605,6 +605,8 @@ struct EncoderRequest {
     vertical: bool,
     config: ferrous_render::ferrous_nvenc::Config,
     sink: ferrous_render::ferrous_nvenc::Sink,
+    /// Hold the last picture on unchanged frames instead of re-encoding it (a live link).
+    hold_static: bool,
     reply: Sender<Result<(), String>>,
 }
 
@@ -731,6 +733,8 @@ fn start_zero_copy(
         vertical,
         config,
         sink,
+        // Recordings and streams are constant-frame-rate: they keep repeating the last picture.
+        hold_static: false,
         reply,
     });
     match rx.recv_timeout(Duration::from_secs(3)) {
@@ -832,6 +836,8 @@ impl Engine {
             settings.soundboard.duck_channels.clone(),
         );
         shared.sysmon.set_disk_path(&settings.record.folder);
+        // Before any worker threads are spawned: the process-wide CPU mask (Ryzen X3D).
+        ferrous_core::cpu::configure(settings.cpu_mode);
         let render = Some(spawn_render(shared.clone(), audio.clone(), &settings));
         // After the render thread is up: a Hardware Link asks it for a GPU encoder (before, it waited
         // 3 s for an answer that couldn't come and fell back to FFmpeg).
@@ -894,6 +900,11 @@ impl Engine {
                 settings.soundboard.duck_db,
                 settings.soundboard.duck_channels.clone(),
             );
+        }
+        if settings.cpu_mode != self.settings.cpu_mode {
+            // The process mask applies to threads started from here on; existing Link threads keep
+            // their affinity, so a Link restart is not needed.
+            ferrous_core::cpu::configure(settings.cpu_mode);
         }
         if settings.links != self.settings.links || pipeline_changed {
             sync_links(&self.shared, &self.audio, &settings);
@@ -1999,6 +2010,13 @@ fn render_loop(
     // Which canvases the last frame drew; decides which of the program scene's items need to run.
     let mut canvas_use = CanvasUse::BOTH;
     let mut last_sync = Instant::now();
+    // A connected Link holds its last picture on unchanged frames. Refresh it about once a second
+    // (as a keyframe) while it is still, so a receiver that joins starts promptly and the receiver's
+    // stall watchdog never fires; that costs one encode a second, not 60.
+    let mut last_link_refresh = Instant::now();
+    let mut link_clients_last = false;
+    // Whether the program canvas was served from the memo last frame (a still picture).
+    let mut program_static_last = false;
     let (mut last_multiview, mut multiview_next) = (Instant::now(), 0usize);
     let mut last_source_view = Instant::now();
     // Buffers the previews were last made from: an unchanged canvas (a
@@ -2057,7 +2075,7 @@ fn render_loop(
             };
             let res = match target {
                 Some(t) => t
-                    .add_gpu_encoder(r.config, r.sink)
+                    .add_gpu_encoder(r.config, r.sink, r.hold_static)
                     .map(|_| ())
                     .map_err(|e| format!("{e:#}")),
                 None => Err("the vertical canvas is off".to_string()),
@@ -2303,6 +2321,21 @@ fn render_loop(
         if encoding && !in_transition {
             compositor.set_encode_pts(Some(frame_no));
         }
+        // A live Link holds its last picture while the canvas is unchanged. Draw one real frame
+        // (a keyframe) when a receiver first connects and about once a second while the canvas is
+        // still, so a new receiver can join promptly, the receiver's stall watchdog never fires, and
+        // the sparse stream stays decodable. While the picture is moving, its normal frames key the
+        // stream; forcing extra keyframes there would only cost bitrate.
+        if links_on
+            && !in_transition
+            && (!link_clients_last
+                || (program_static_last && last_link_refresh.elapsed() >= Duration::from_secs(1)))
+        {
+            compositor.force_next_draw();
+            compositor.force_link_keyframes();
+            last_link_refresh = Instant::now();
+        }
+        link_clients_last = links_on;
         // Nothing uses the main canvas this frame (vertical-only on screen, or the window minimised,
         // and no output, active Program Link, virtual camera, studio mode or transition): don't
         // composite it.
@@ -2356,6 +2389,7 @@ fn render_loop(
         // Capture the program's preview now: Link Scene compositions below reuse the same compositor
         // and would clear its "preview drawn" state before it is published.
         let program_fresh = !compositor.last_was_memoized();
+        program_static_last = !program_fresh;
         let program_window_preview = if main_due && !in_transition && program_fresh {
             compositor.window_preview()
         } else {
@@ -3119,6 +3153,8 @@ fn start_link_sender(
             vertical: false,
             config,
             sink,
+            // A live link holds its last picture: static scenes must not cost an encode each tick.
+            hold_static: true,
             reply,
         });
         match rx.recv_timeout(Duration::from_secs(3)) {

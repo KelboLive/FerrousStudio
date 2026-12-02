@@ -593,6 +593,9 @@ pub struct Settings {
     /// Ferrous Link outputs (send video/audio to other Ferrous instances).
     #[serde(default)]
     pub links: Vec<LinkOutputSettings>,
+    /// Where Ferrous's background work (Ferrous Link encoders and other helpers) runs.
+    #[serde(default)]
+    pub cpu_mode: crate::cpu::CpuMode,
     #[serde(default)]
     pub ui: UiSettings,
     /// User-saved recording presets (the built-in ones are generated).
@@ -688,6 +691,25 @@ pub enum DockState {
     Hidden,
 }
 
+/// Maps a saved interface-style id to one of the three current styles.
+///
+/// The old glass/animated themes are the ancestors of Studio Glass, so they migrate there; the
+/// neutral themes become Graphite and the black/red console themes become Broadcast. An unknown id
+/// falls back to Studio Glass, the same as the runtime palette lookup. Returns the new id and whether
+/// it had to change.
+pub fn migrate_theme_id(id: &str) -> (&'static str, bool) {
+    let id = id.trim().to_ascii_lowercase();
+    match id.as_str() {
+        "graphite" | "ember" | "ferrous" | "" => ("graphite", id != "graphite"),
+        "glass" => ("glass", false),
+        "broadcast" | "amoled" | "bloodmoon" => ("broadcast", id != "broadcast"),
+        // 1.1.4's glass/backdrop themes: Studio Glass is their successor.
+        "thunderhead" | "vapor" | "synthwave" | "aurora" | "nebula" | "sakura" | "rainfall"
+        | "neon_noir" | "neon noir" | "neon-noir" => ("glass", true),
+        _ => ("glass", true),
+    }
+}
+
 /// Which docks are shown and how, plus stats-dock preferences.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -729,14 +751,13 @@ pub struct UiSettings {
     /// One-time layout updates already applied to `layout` (1: the
     /// Properties dock closed when properties moved to the right-click menu).
     pub layout_rev: u32,
-    /// Interface style id (Graphite, Studio Glass or Broadcast); unknown ids fall back to Graphite.
+    /// Interface style id (`graphite`, `glass` or `broadcast`). Old ids are mapped to one of these
+    /// on load and written back, so a stale `thunderhead` can never linger in a profile.
     pub theme: String,
     /// Glass panels on Studio Glass: 0 solid, 1 light, 2 full.
     pub glass: u8,
-    /// Studio Glass backdrop: 0 off, 1 off, 2 static glows. Backdrops no longer animate.
+    /// Animations: 0 off, 1 reduced, 2 full. Backdrops no longer animate.
     pub motion: u8,
-    /// Retained for settings written before the interface styles; no gore themes remain.
-    pub gore: u8,
     /// Simple layout: only scenes, sources, preview, mixer and the big
     /// record / stream buttons. Off = every dock and menu.
     pub simple_mode: bool,
@@ -791,7 +812,7 @@ impl Default for UiSettings {
             layout: None,
             saved_layouts: Default::default(),
             lock_layout: false,
-            mixer_vertical: false,
+            mixer_vertical: true,
             custom_docks: Vec::new(),
             preview_enabled: true,
             preview_max_fps: 0,
@@ -801,7 +822,6 @@ impl Default for UiSettings {
             theme: "graphite".into(),
             glass: 2,
             motion: 0,
-            gore: 0,
             simple_mode: true,
             advanced_layout: None,
             ui_scale: 1.0,
@@ -970,6 +990,16 @@ impl Settings {
         } else {
             1.0
         };
+        // Rewrite a pre-1.1.5 theme id to a current style now, so it never survives another save.
+        // An old glass theme that had glass effects off (0) becomes Full: migrating it to a solid
+        // Studio Glass would look like the style simply did not apply.
+        let (theme, migrated) = migrate_theme_id(&u.theme);
+        if u.theme != theme {
+            u.theme = theme.to_string();
+            if migrated && theme == "glass" && u.glass == 0 {
+                u.glass = 2;
+            }
+        }
         u.glass = u.glass.min(2);
         u.motion = u.motion.min(2);
         // "Reduce motion" was its own switch; it is now Animations: Off.
@@ -1101,6 +1131,93 @@ mod tests {
         assert_eq!(s.video.fps, 30);
         assert_eq!(s.video.base_width, 1920);
         assert_eq!(s.stream.encoder.encoder, "libx264");
+        // Profiles written before the setting existed keep the X3D-aware default.
+        assert_eq!(s.cpu_mode, crate::cpu::CpuMode::Auto);
+    }
+
+    #[test]
+    fn old_theme_ids_are_migrated_and_not_persisted() {
+        let mut s: Settings =
+            serde_json::from_str(r#"{"ui":{"theme":"thunderhead","glass":0}}"#).unwrap();
+        s.sanitize();
+        assert_eq!(s.ui.theme, "glass");
+        // Thunderhead was a glass theme; solid would hide the style's whole point.
+        assert_eq!(s.ui.glass, 2);
+
+        let mut s: Settings = serde_json::from_str(r#"{"ui":{"theme":"amoled"}}"#).unwrap();
+        s.sanitize();
+        assert_eq!(s.ui.theme, "broadcast");
+
+        let mut s: Settings = serde_json::from_str(r#"{"ui":{"theme":"ember"}}"#).unwrap();
+        s.sanitize();
+        assert_eq!(s.ui.theme, "graphite");
+
+        // A deliberate Solid Studio Glass choice is kept.
+        let mut s: Settings =
+            serde_json::from_str(r#"{"ui":{"theme":"glass","glass":0}}"#).unwrap();
+        s.sanitize();
+        assert_eq!(s.ui.theme, "glass");
+        assert_eq!(s.ui.glass, 0);
+    }
+
+    #[test]
+    fn unknown_theme_falls_back_to_glass_and_solid_becomes_full() {
+        // Any id the palette lookup does not know migrates to Studio Glass; an old glass theme
+        // that had the effects off (0) becomes Full so the style is visible at all.
+        let mut s: Settings =
+            serde_json::from_str(r#"{"ui":{"theme":"not-a-theme","glass":0}}"#).unwrap();
+        s.sanitize();
+        assert_eq!(s.ui.theme, "glass");
+        assert_eq!(s.ui.glass, 2);
+
+        // Only Solid is bumped; an explicit 1 (Light) survives the migration.
+        let mut s: Settings =
+            serde_json::from_str(r#"{"ui":{"theme":"mystery","glass":1}}"#).unwrap();
+        s.sanitize();
+        assert_eq!(s.ui.theme, "glass");
+        assert_eq!(s.ui.glass, 1);
+    }
+
+    #[test]
+    fn cpu_mode_reads_from_the_settings_field() {
+        use crate::cpu::CpuMode;
+
+        let s: Settings = serde_json::from_str(r#"{"cpu_mode":"always"}"#).unwrap();
+        assert_eq!(s.cpu_mode, CpuMode::Always);
+
+        let s: Settings = serde_json::from_str(r#"{"cpu_mode":"off"}"#).unwrap();
+        assert_eq!(s.cpu_mode, CpuMode::Off);
+
+        let s: Settings = serde_json::from_str(r#"{"cpu_mode":"auto"}"#).unwrap();
+        assert_eq!(s.cpu_mode, CpuMode::Auto);
+
+        // Missing field: profiles written before the setting existed keep the X3D-aware default.
+        let s: Settings = serde_json::from_str(r#"{"video":{"fps":30}}"#).unwrap();
+        assert_eq!(s.cpu_mode, CpuMode::Auto);
+    }
+
+    #[test]
+    fn deprecated_link_cpu_key_is_ignored() {
+        use crate::cpu::CpuMode;
+
+        // Settings does not use `deny_unknown_fields`, so the retired `link_cpu` key is skipped
+        // and `cpu_mode` takes its default rather than failing the whole profile.
+        let s: Settings = serde_json::from_str(r#"{"link_cpu":true}"#).unwrap();
+        assert_eq!(s.cpu_mode, CpuMode::Auto);
+    }
+
+    #[test]
+    fn sanitize_keeps_a_valid_cpu_mode() {
+        use crate::cpu::CpuMode;
+
+        for mode in [CpuMode::Auto, CpuMode::Always, CpuMode::Off] {
+            let mut s = Settings {
+                cpu_mode: mode,
+                ..Settings::default()
+            };
+            s.sanitize();
+            assert_eq!(s.cpu_mode, mode);
+        }
     }
 }
 

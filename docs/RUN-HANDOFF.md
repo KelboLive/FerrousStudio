@@ -1,0 +1,143 @@
+# Run handoff — X3D, Link GPU, UI shell
+
+Saved 2026-12-02 for testing at the PC. Branch `ui/modern-shell`, base commit `6f74f36`
+(`release: v1.1.5`). This run is committed as a checkpoint on the branch; there is no release tag
+or installer for it yet.
+
+## What is implemented
+
+### 1. Ferrous Link GPU cost
+- Hardware (H.264/HEVC zero-copy) Links **hold the last picture** on unchanged frames instead of
+  re-encoding it every tick. The encoder gets a real keyframe when a receiver connects and about
+  once a second while the canvas is still; the receiver's 3 s stall watchdog stays satisfied.
+- Recordings/streams keep constant-rate repeats; only Links hold.
+- Catch-up is capped at 8 frames, so a paused/held output cannot burst a backlog of repeats.
+- Encoder log now includes `held`:
+  `GPU encoder: 2560x1440: … frames encoded, … repeated, … held, … skipped, … KB out`.
+- Link JPEG/Lossless workers are sized to the frequency CCD and run below normal priority.
+
+### 2. Theme migration and uninstall cleanup
+- Old glass themes (Thunderhead, Vapor, Synthwave, Aurora, Nebula, Sakura, Rainfall, Neon Noir) now
+  migrate to **Studio Glass**, not Graphite. AMOLED/Bloodmoon → Broadcast; Ember → Graphite.
+- A migrated glass profile with `glass = 0` becomes **Full** so the style actually shows.
+- The stale theme id is normalised on load and written back; it cannot linger across saves.
+- Removed the unused `gore` field.
+- Uninstaller now offers to remove settings, scenes, profiles, sounds, WebView2 data, caches, logs,
+  old `Ferrous`/`EmberStudio` folders, and `%TEMP%` scratch. Recordings are never touched. Silent
+  uninstall keeps data unless `/CLEAN=1`.
+
+### 3. P0 interface shell
+- Studio Glass white film, 17% lavender hairlines, `faint`/`on_accent` tokens, 2.7% chrome tint,
+  corrected backdrop alpha/falloff, dock sheen, diagonal primary gradient with shadow.
+- Tab bars are visible on **every** dock; the corner-title path is gone.
+- 46 px top bar with gradient F logo, brand, version chip, 28 px nav; 30 px status bar with hairline.
+- Rounded preview with inside ring and PROGRAM/fps badges; controls ordered Streaming → Recording →
+  Replay → Save Replay → Virtual Camera → Settings/Recordings.
+- Vertical mixer strips (`StripState`/`StripResponse`/`strip`) with M/S tags, cubic dB scale, two
+  7 px gradient meters, holds, clip LED, monitor footer. Fresh profiles default to vertical.
+
+### 4. Whole-app X3D / dual-CCD scheduling
+- `ferrous-core::cpu` detects the two L3 groups; larger L3 = game/X3D CCD, smaller = frequency CCD.
+  On this 7950X3D: `game CPUs 0-15, Ferrous CPUs 16-31`.
+- Settings → Video → Advanced rendering → **CPU placement (X3D)**: `Auto` (default), `Always`, `Off`.
+  Auto polls the foreground window every 2 s and confines the Ferrous process + children to the
+  frequency CCD while a visible, monitor-filling non-shell app is focused; restores the original
+  mask when it loses focus. Always applies immediately; Off leaves affinity alone.
+- Process mask is intersected with the original mask; existing descendants are moved best-effort
+  via Toolhelp; new children inherit.
+- Engine applies the mode at startup and immediately on settings changes.
+- Link software workers use `software_worker_count(16)` and below-normal priority.
+
+### 5. Docs, tests and handoff
+- README, release notes, GUIDE and PERFORMANCE updated for the new styles, Link behaviour, X3D
+  placement and uninstaller cleanup. README version/status now says 1.1.5.
+- Regression tests added for `CpuMode` serde/default, the `cpu_mode` field, ignored legacy
+  `link_cpu`, theme migration (unknown → Glass, Solid → Full), mixer strip width, fader curve and
+  dB formatting.
+
+## Verification already done
+
+- `cargo fmt --all -- --check`
+- `cargo clippy --workspace --all-targets --locked -- -D warnings`
+- `cargo nextest run --workspace --locked` — **358 passed, 2 skipped** (full workspace)
+- `cargo test -p ferrous --bins` — 56/56 (adds mixer strip/fader/dB tests)
+- `cargo test -p ferrous-core` — 38/38 (incl. X3D detection and `CpuMode` serde tests)
+- `cargo test -p ferrous-engine --lib` — 12/12
+- `cargo test -p ferrous-link` — 30 unit + 14 e2e
+- Installer script compiled with Inno Setup 6.7.4 using dummy `dist` files.
+- Dependency audit: `cargo machete` found no unused dependencies; CI now runs it. Duplicate versions
+  are mostly upstream; `parking_lot 0.13/0.12` is the only easy first-party dedupe candidate.
+- Cleanup: removed unused mixer/icon/helper code, stale allows, `is_split_active`, unused
+  `protocol::now_ms`; app icons now only keep the 13 used glyphs.
+- UI screenshot captured from a temp Studio Glass profile:
+  `%TEMP%\ferrous-ui-test\ui-capture-new2.png` (the unrelated Windows Security prompt for the OBS
+  host covers the preview centre).
+
+## Important environment note
+
+This OpenCode session starts every process with affinity `0xFFFF0000` (system mask is all 32 CPUs,
+but the process/job is pinned to the frequency CCD). The X3D scheduler correctly treats that as the
+original mask: `Always`/`Auto` see it is already on the frequency CCD and `Off` leaves it alone.
+The split/restore path will engage when Ferrous is launched with all cores (normal desktop launch).
+Check during a game:
+
+```powershell
+Get-Process ferrous | Select-Object Id, ProcessorAffinity
+```
+
+`0xFFFF0000` = CPUs 16–31 (frequency CCD); `0xFFFFFFFF` = all cores.
+
+## How to run the new build
+
+Close the installed Ferrous first (avoids Link port conflicts), then:
+
+```powershell
+cd "D:\Kelbo AI Dashboard Projects\FerrousStudio"
+cargo build -p ferrous
+.\target\debug\ferrous.exe
+```
+
+The real profile will migrate on load: `theme=glass`, `glass=2`, `cpu_mode=auto`. The existing
+hardware Link (Gaming PC) stays enabled; its static-hold fix applies automatically.
+
+Useful diagnostics:
+
+```powershell
+$env:FERROUS_PERF_LOG = "1"        # 5 s render/GPU summary in the log
+$env:FERROUS_CAPTURE_STATS = "1"   # delivered/accepted capture + HDR tone-map cost
+.\target\debug\ferrous.exe
+```
+
+Log: `%APPDATA%\Ferrous Studio\ferrous-studio.log`.
+
+## Test matrix for the PC session
+
+Run these in order and note the Task Manager **GPU Engine** split (`3D`, `Copy`,
+`Video Encode`, `Video Decode`) plus the Stats/Performance dock:
+
+1. **Idle hardware Link**: Link connected, empty scene, preview off. After the first second, GPU
+   should fall to near zero. Log should show `held` rising ~60/s and `frames` ~1/s.
+2. **Hardware Link, moving game**: game running at the desktop, Link connected. Note engine split.
+3. **JPEG Link**: switch the codec to JPEG (quality 90, full colour off), CPU placement Auto.
+   Check logical CPUs 16–31 carry the encode; game keeps 0–15.
+4. **HDR on vs off**: if the game/desktop is HDR, repeat step 2 with HDR off. This isolates the
+   tone-map pass.
+5. **Preview on vs off**, **static vs moving**, **game focused vs alt-tabbed**.
+6. **X3D**: while the game is focused, `Get-Process ferrous` affinity should be `0xFFFF0000`;
+   alt-tab to Ferrous and after ~2 s it should restore to `0xFFFFFFFF` (on a normal all-core launch).
+
+## Known gaps / next candidates
+
+- The **GPU engine breakdown** is now in the Stats dock (toggle “GPU engine breakdown”) and
+  Performance dock; `FERROUS_CAPTURE_STATS=1` adds delivered/accepted capture rates and HDR
+  tone-map cost to the log. Use those before choosing the next optimization.
+- If **3D** dominates: HDR tone-map offload (send HDR to the receiver / tone-map there), direct
+  capture→encoder for a single full-screen source, or lower canvas fps.
+- If **Copy** dominates: WGC `MinimumUpdateInterval` / ring-buffer copies / preview texture
+  readbacks.
+- If **Encode** dominates: P5 instead of P7, lower Link fps/bitrate, or JPEG on the frequency CCD.
+- `gpu_priority` is still default-on; turn it off if the game should win under full GPU load.
+- Solo on the mixer is visual-only until an app-level solo state exists.
+- Tab-bar icons / exact 2 px accent underline need a custom `DockPainter`.
+- This run is committed as a checkpoint on `ui/modern-shell`. No release tag/installer has been
+  produced for it.

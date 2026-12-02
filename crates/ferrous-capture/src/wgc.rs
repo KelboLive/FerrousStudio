@@ -53,6 +53,97 @@ pub(crate) fn process_name_of(w: &Window) -> Option<String> {
     }
 }
 
+/// Counters for `FERROUS_CAPTURE_STATS=1`: what the capture thread delivered, what the frame cap
+/// accepted, and how the accepted frames were published. Relaxed atomics: this is a diagnostic, not
+/// synchronisation.
+#[derive(Default)]
+struct Stats {
+    delivered: AtomicU64,
+    accepted: AtomicU64,
+    tone_mapped: AtomicU64,
+    /// Summed wall time spent in [`crate::hdr::ToneMapper::run`], in microseconds.
+    tonemap_us: AtomicU64,
+    gpu_path: AtomicU64,
+    cpu_path: AtomicU64,
+    /// When a line was last logged; `None` until the first frame with the stats on.
+    last_log: Option<std::time::Instant>,
+}
+
+/// Totals read from [`Stats`] for one log line (the counters are cleared for the next interval).
+#[derive(Clone, Copy, Default)]
+struct StatsSnapshot {
+    delivered: u64,
+    accepted: u64,
+    tone_mapped: u64,
+    tonemap_us: u64,
+    gpu_path: u64,
+    cpu_path: u64,
+}
+
+impl Stats {
+    fn snapshot(&self) -> StatsSnapshot {
+        StatsSnapshot {
+            delivered: self.delivered.swap(0, Ordering::Relaxed),
+            accepted: self.accepted.swap(0, Ordering::Relaxed),
+            tone_mapped: self.tone_mapped.swap(0, Ordering::Relaxed),
+            tonemap_us: self.tonemap_us.swap(0, Ordering::Relaxed),
+            gpu_path: self.gpu_path.swap(0, Ordering::Relaxed),
+            cpu_path: self.cpu_path.swap(0, Ordering::Relaxed),
+        }
+    }
+}
+
+/// How often a capture logs its counters (approximately: the line lands on a delivered frame).
+const STATS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Frames per second for `count` frames over `elapsed`.
+fn per_second(count: u64, elapsed: std::time::Duration) -> f64 {
+    if elapsed.is_zero() {
+        0.0
+    } else {
+        count as f64 / elapsed.as_secs_f64()
+    }
+}
+
+/// The publish path that served most accepted frames: `gpu`, `cpu`, or `none`.
+fn path_label(stats: &StatsSnapshot) -> &'static str {
+    match (stats.gpu_path, stats.cpu_path) {
+        (0, 0) => "none",
+        (gpu, cpu) if gpu >= cpu => "gpu",
+        _ => "cpu",
+    }
+}
+
+/// One stats line: `capture: 2560x1440 delivered 144/s, accepted 60/s, tone-mapped 60/s avg 1.2 ms, path gpu`.
+/// The tone-mapped clause is only present on an HDR capture, where tone-mapping runs.
+fn stats_line(
+    size: (u32, u32),
+    hdr: bool,
+    stats: StatsSnapshot,
+    elapsed: std::time::Duration,
+) -> String {
+    let mut line = format!(
+        "capture: {}x{} delivered {:.0}/s, accepted {:.0}/s",
+        size.0,
+        size.1,
+        per_second(stats.delivered, elapsed),
+        per_second(stats.accepted, elapsed),
+    );
+    if hdr {
+        let avg_ms = if stats.tone_mapped == 0 {
+            0.0
+        } else {
+            stats.tonemap_us as f64 / stats.tone_mapped as f64 / 1000.0
+        };
+        line.push_str(&format!(
+            ", tone-mapped {:.0}/s avg {avg_ms:.1} ms",
+            per_second(stats.tone_mapped, elapsed)
+        ));
+    }
+    line.push_str(&format!(", path {}", path_label(&stats)));
+    line
+}
+
 #[derive(Clone)]
 struct Shared {
     latest: Arc<Mutex<Option<VideoFrame>>>,
@@ -75,6 +166,9 @@ struct Shared {
     /// Window and game capture only: nobody polls a hidden source kept alive by `keep_running`, so
     /// the CPU readback may idle. Display capture always makes CPU frames (its ordinary path).
     idle_cpu: bool,
+    /// Whether `FERROUS_CAPTURE_STATS=1` was set when the capture started (read once). When off the
+    /// frame path does no extra work.
+    stats_on: bool,
 }
 
 /// The shortest time between GPU ring rebuilds while the capture keeps changing size. A live window
@@ -130,9 +224,34 @@ struct Handler {
     /// [`resize_confirmed`]); together they keep a live resize from building a ring per frame.
     resize_prev: Option<(u32, u32)>,
     ring_built: Option<std::time::Instant>,
+    /// Frame counters, only touched when `stats_on` (see [`Stats`]).
+    stats: Stats,
 }
 
 impl Handler {
+    /// Logs the counters every [`STATS_INTERVAL`] when `FERROUS_CAPTURE_STATS=1`, using the current
+    /// frame's size and whether the capture is HDR.
+    fn log_stats(&mut self, size: (u32, u32)) {
+        let Some(last) = self.stats.last_log else {
+            self.stats.last_log = Some(std::time::Instant::now());
+            return;
+        };
+        let elapsed = last.elapsed();
+        if elapsed < STATS_INTERVAL {
+            return;
+        }
+        self.stats.last_log = Some(std::time::Instant::now());
+        log::info!(
+            "{}",
+            stats_line(
+                size,
+                self.shared.hdr_white.is_some(),
+                self.stats.snapshot(),
+                elapsed
+            )
+        );
+    }
+
     /// Copies the captured texture into the shared ring (GPU to GPU) and publishes it.
     fn publish_gpu(
         &mut self,
@@ -186,6 +305,7 @@ impl GraphicsCaptureApiHandler for Handler {
     type Error = BoxError;
 
     fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
+        let stats_on = ctx.flags.stats_on;
         Ok(Self {
             shared: ctx.flags,
             pool: ferrous_core::FramePool::default(),
@@ -194,6 +314,10 @@ impl GraphicsCaptureApiHandler for Handler {
             next_frame: None,
             resize_prev: None,
             ring_built: None,
+            stats: Stats {
+                last_log: stats_on.then(std::time::Instant::now),
+                ..Stats::default()
+            },
         })
     }
 
@@ -202,6 +326,12 @@ impl GraphicsCaptureApiHandler for Handler {
         frame: &mut Frame,
         _control: InternalCaptureControl,
     ) -> Result<(), Self::Error> {
+        // Count every frame Windows delivers, even ones the cap drops below. Logging happens here so
+        // a full interval is reported even while frames are being dropped.
+        if self.shared.stats_on {
+            self.stats.delivered.fetch_add(1, Ordering::Relaxed);
+            self.log_stats((frame.width(), frame.height()));
+        }
         // Windows delivers a frame per display refresh, so every frame is seen here and the cap is
         // enforced on this fixed schedule (see `accept_frame`).
         if !self.shared.frame_gap.is_zero() {
@@ -214,6 +344,9 @@ impl GraphicsCaptureApiHandler for Handler {
                 None => return Ok(()),
             }
         }
+        if self.shared.stats_on {
+            self.stats.accepted.fetch_add(1, Ordering::Relaxed);
+        }
         // On an HDR display the capture is scRGB: tone-map it to an ordinary BGRA picture first.
         let mapped = match self.shared.hdr_white {
             Some(white) => {
@@ -222,23 +355,38 @@ impl GraphicsCaptureApiHandler for Handler {
                 }
                 let (w, h) = (frame.width(), frame.height());
                 let tm = self.tonemap.as_mut().expect("made above");
-                Some(tm.run(
+                let started = self.shared.stats_on.then(std::time::Instant::now);
+                let out = tm.run(
                     frame.device(),
                     frame.device_context(),
                     frame.as_raw_texture(),
                     w,
                     h,
-                )?)
+                )?;
+                if let Some(started) = started {
+                    self.stats.tone_mapped.fetch_add(1, Ordering::Relaxed);
+                    self.stats
+                        .tonemap_us
+                        .fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+                }
+                Some(out)
             }
             None => None,
         };
         if self.shared.gpu_on() {
-            if let Err(e) = self.publish_gpu(frame, mapped.as_ref()) {
-                // Whatever went wrong, the ordinary CPU path still works: use it from now on.
-                log::warn!("GPU capture failed, using the CPU path: {e}");
-                self.shared.gpu.store(false, Ordering::Relaxed);
-                *self.shared.latest_gpu.lock() = None;
-                self.ring = None;
+            match self.publish_gpu(frame, mapped.as_ref()) {
+                Ok(()) => {
+                    if self.shared.stats_on {
+                        self.stats.gpu_path.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                Err(e) => {
+                    // Whatever went wrong, the ordinary CPU path still works: use it from now on.
+                    log::warn!("GPU capture failed, using the CPU path: {e}");
+                    self.shared.gpu.store(false, Ordering::Relaxed);
+                    *self.shared.latest_gpu.lock() = None;
+                    self.ring = None;
+                }
             }
         }
         if !self.shared.cpu_needed() {
@@ -255,6 +403,9 @@ impl GraphicsCaptureApiHandler for Handler {
             let f = VideoFrame::new(w, h, pixels);
             self.pool.track(&f);
             *self.shared.latest.lock() = Some(f);
+            if self.shared.stats_on {
+                self.stats.cpu_path.fetch_add(1, Ordering::Relaxed);
+            }
             return Ok(());
         }
         let mut buffer = frame.buffer()?;
@@ -271,6 +422,9 @@ impl GraphicsCaptureApiHandler for Handler {
         let f = VideoFrame::new(w, h, pixels);
         self.pool.track(&f);
         *self.shared.latest.lock() = Some(f);
+        if self.shared.stats_on {
+            self.stats.cpu_path.fetch_add(1, Ordering::Relaxed);
+        }
         Ok(())
     }
 
@@ -377,6 +531,7 @@ impl WgcSource {
             hdr_white: crate::hdr::hdr_display(),
             frame_gap: frame_gap(canvas_fps, max_fps),
             idle_cpu,
+            stats_on: std::env::var("FERROUS_CAPTURE_STATS").is_ok_and(|v| v == "1"),
         };
         let color = if shared.hdr_white.is_some() {
             ColorFormat::Rgba16F
@@ -1013,5 +1168,65 @@ mod tests {
         assert_eq!(search_interval(true), SEARCH_IN_FRONT);
         assert!(search_interval(true) >= std::time::Duration::from_secs(5));
         assert!(search_interval(false) < search_interval(true));
+    }
+
+    #[test]
+    fn stats_rates_are_per_elapsed_second() {
+        let sec = std::time::Duration::from_secs(1);
+        assert_eq!(per_second(144, sec), 144.0);
+        assert_eq!(per_second(0, sec), 0.0);
+        assert_eq!(per_second(0, std::time::Duration::ZERO), 0.0);
+        assert_eq!(per_second(30, std::time::Duration::from_secs(2)), 15.0);
+    }
+
+    #[test]
+    fn stats_line_reports_hdr_rates_and_tone_map_time() {
+        let stats = StatsSnapshot {
+            delivered: 720,
+            accepted: 300,
+            tone_mapped: 300,
+            tonemap_us: 360_000,
+            gpu_path: 300,
+            cpu_path: 0,
+        };
+        assert_eq!(
+            stats_line((2560, 1440), true, stats, std::time::Duration::from_secs(5)),
+            "capture: 2560x1440 delivered 144/s, accepted 60/s, tone-mapped 60/s avg 1.2 ms, path gpu"
+        );
+    }
+
+    #[test]
+    fn non_hdr_stats_omit_the_tone_map_clause() {
+        let stats = StatsSnapshot {
+            delivered: 720,
+            accepted: 300,
+            gpu_path: 0,
+            cpu_path: 300,
+            ..StatsSnapshot::default()
+        };
+        assert_eq!(
+            stats_line(
+                (1920, 1080),
+                false,
+                stats,
+                std::time::Duration::from_secs(5)
+            ),
+            "capture: 1920x1080 delivered 144/s, accepted 60/s, path cpu"
+        );
+    }
+
+    #[test]
+    fn stats_path_is_the_one_that_served_most_frames() {
+        let stats = |gpu, cpu| StatsSnapshot {
+            gpu_path: gpu,
+            cpu_path: cpu,
+            ..StatsSnapshot::default()
+        };
+        assert_eq!(path_label(&stats(0, 0)), "none");
+        assert_eq!(path_label(&stats(300, 0)), "gpu");
+        assert_eq!(path_label(&stats(0, 300)), "cpu");
+        // Both paths can publish an accepted frame; the GPU path wins a tie.
+        assert_eq!(path_label(&stats(300, 300)), "gpu");
+        assert_eq!(path_label(&stats(299, 300)), "cpu");
     }
 }

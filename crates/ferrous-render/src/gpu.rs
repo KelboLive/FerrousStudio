@@ -328,6 +328,7 @@ impl GpuCompositor {
         &mut self,
         config: ferrous_nvenc::Config,
         sink: ferrous_nvenc::Sink,
+        hold_static: bool,
     ) -> anyhow::Result<std::sync::Arc<ferrous_nvenc::Stats>> {
         #[cfg(windows)]
         {
@@ -343,7 +344,12 @@ impl GpuCompositor {
                     .device
                     .as_hal::<wgpu::hal::api::Dx12>()
                     .ok_or_else(|| anyhow::anyhow!("not a D3D12 device"))?;
-                ferrous_nvenc::encoder::GpuEncoder::new(hal.raw_device(), config, sink)?
+                ferrous_nvenc::encoder::GpuEncoder::new(
+                    hal.raw_device(),
+                    config,
+                    sink,
+                    hold_static,
+                )?
             };
             let size = wgpu::Extent3d {
                 width: self.width,
@@ -409,11 +415,12 @@ impl GpuCompositor {
                     let st = &a.enc.stats;
                     use std::sync::atomic::Ordering::Relaxed;
                     log::info!(
-                        "GPU encoder: {}x{}: {} frames encoded, {} repeated, {} skipped, {} KB out",
+                        "GPU encoder: {}x{}: {} frames encoded, {} repeated, {} held, {} skipped, {} KB out",
                         self.width,
                         self.height,
                         st.frames.load(Relaxed),
                         st.repeats.load(Relaxed),
+                        st.idle.load(Relaxed),
                         st.skipped.load(Relaxed),
                         st.bytes.load(Relaxed) / 1024
                     );
@@ -443,6 +450,17 @@ impl GpuCompositor {
         }
         #[cfg(not(windows))]
         let _ = pts;
+    }
+
+    /// Makes the next picture of every encoder that holds static frames an IDR, so a receiver that
+    /// joins while the scene is unchanged gets a fresh keyframe immediately.
+    pub fn force_link_keyframes(&self) {
+        #[cfg(windows)]
+        for a in &self.encoders {
+            if a.enc.hold_static() {
+                a.enc.force_keyframe();
+            }
+        }
     }
 
     pub fn encoder_count(&self) -> usize {

@@ -8,6 +8,16 @@ pub fn fmt_duration(d: std::time::Duration) -> String {
     format!("{:02}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60)
 }
 
+/// The raised-control fill: the concept's white surface film on Glass, the
+/// opaque raised surface on the flat shells.
+fn control_fill() -> Color32 {
+    if theme::glassy() {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 13)
+    } else {
+        theme::surface()
+    }
+}
+
 /// A small status chip ("● LIVE 00:42", "REC 00:03:12").
 pub fn pill(ui: &mut egui::Ui, text: &str, color: Color32) {
     egui::Frame::new()
@@ -44,7 +54,7 @@ pub fn toolbar(ui: &mut egui::Ui, count: usize, add: impl FnOnce(&mut egui::Ui, 
     ui.painter().hline(
         line.x_range(),
         line.top(),
-        egui::Stroke::new(1.0, theme::border()),
+        egui::Stroke::new(1.0, theme::line_soft()),
     );
     ui.add_space(6.0);
     let gap = 6.0;
@@ -75,9 +85,9 @@ impl egui::Widget for Tool<'_> {
         let radius = CornerRadius::same(theme::radius_sm() as u8);
         if enabled && (resp.hovered() || resp.is_pointer_button_down_on()) {
             let fill = if resp.is_pointer_button_down_on() {
-                theme::surface().lerp_to_gamma(Color32::WHITE, 0.10)
+                control_fill().lerp_to_gamma(Color32::WHITE, 0.10)
             } else {
-                theme::surface()
+                control_fill()
             };
             ui.painter().rect_filled(rect, radius, fill);
         }
@@ -210,25 +220,26 @@ pub fn action_button(
         }
         Tone::Primary => {
             // Accent gradient: the one decorative use of colour, and it always
-            // means "the main action".
+            // means "the main action". 135 degrees, like the concept: light
+            // falls from the top-left.
             let (a, b) = (theme::accent(), theme::accent2());
-            theme::gradient_rect(
-                p,
-                rect.expand(1.0),
-                lift(a).gamma_multiply(0.30),
-                lift(b).gamma_multiply(0.30),
-                theme::radius_sm() + 1.0,
-            );
-            theme::gradient_rect(p, rect, lift(a), lift(b), theme::radius_sm());
-            (theme::on(a.lerp_to_gamma(b, 0.5)), None)
+            let shadow = egui::epaint::Shadow {
+                offset: [0, 6],
+                blur: 20,
+                spread: 0,
+                color: Color32::from_black_alpha(if theme::high_contrast() { 0 } else { 90 }),
+            };
+            p.add(shadow.as_shape(rect, radius));
+            theme::gradient_rect_angled(p, rect, lift(a), lift(b), theme::radius_sm(), 135.0);
+            (theme::on_accent(), None)
         }
         Tone::Record => {
             let outline = if active {
                 theme::rec()
             } else {
-                theme::border()
+                theme::line_soft()
             };
-            p.rect_filled(rect, radius, lift(theme::surface()));
+            p.rect_filled(rect, radius, lift(control_fill()));
             p.rect_stroke(
                 rect,
                 radius,
@@ -238,11 +249,11 @@ pub fn action_button(
             (theme::text(), Some(theme::rec()))
         }
         Tone::Ghost => {
-            p.rect_filled(rect, radius, lift(theme::surface()));
+            p.rect_filled(rect, radius, lift(control_fill()));
             p.rect_stroke(
                 rect,
                 radius,
-                egui::Stroke::new(1.0, theme::border()),
+                egui::Stroke::new(1.0, theme::line_soft()),
                 egui::StrokeKind::Inside,
             );
             (theme::text(), None)

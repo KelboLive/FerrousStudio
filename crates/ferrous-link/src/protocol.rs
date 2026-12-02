@@ -238,13 +238,6 @@ pub fn now_us() -> u64 {
         .unwrap_or(0)
 }
 
-pub fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
 /// Cryptographically random bytes as lowercase hex. Fails rather than returning zeroes: a salt of
 /// zeroes would reuse a key (and its nonces) on every connection.
 pub fn random_hex(bytes: usize) -> anyhow::Result<String> {

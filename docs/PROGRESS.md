@@ -32,6 +32,94 @@ Items marked *deferred* or *Windows-untested* below say why.
 
 ---
 
+## Whole-app X3D / dual-CCD scheduling (done)
+
+- `ferrous-core::cpu`: detects the two L3 groups with `GetLogicalProcessorInformationEx(RelationCache)`;
+  the larger group is the game/X3D CCD, the smaller one the frequency CCD. Only group 0 / <=64 CPUs
+  is split; single-L3 CPUs fall back to all cores.
+- `CpuMode { Auto, Always, Off }` (settings `cpu_mode`, default Auto). Auto polls the foreground window
+  every 2 s and confines the process while a visible, monitor-filling non-shell app is focused;
+  Always applies immediately; Off never changes affinity. `SetProcessAffinityMask` is intersected with
+  the process's original mask, and the original is restored when the game leaves. Descendants are
+  set best-effort through a Toolhelp snapshot (FFmpeg/WebView2 already running).
+- Engine calls `configure` at startup and on settings changes. Link JPEG/lossless workers are sized
+  from the frequency CCD and lowered to below-normal priority so UI/audio preempt them; per-thread
+  Link pinning was removed in favour of the process-wide mask.
+- Settings UI: **Video → Advanced rendering → CPU placement (X3D)** with Auto/Always/Off and a
+  `Detected: game CPUs 0-15, Ferrous CPUs 16-31` line. The old Link-only row is gone.
+- Verified: `cargo check -p ferrous --bins`, clippy `-D warnings`, `cargo test -p ferrous --bins`
+  (53/53), `cargo test -p ferrous-core` (33/33), `cargo test -p ferrous-engine --lib` (12/12),
+  `cargo test -p ferrous-link` (30 unit + 14 e2e). Detection on the 7950X3D reports
+  `game CPUs 0-15, Ferrous CPUs 16-31`. In this harness every process starts on CPUs 16-31
+  (the job/session affinity), so the split/restore path no-ops here; the all-core restore is
+  covered by the original-mask intersection logic, not a live all-core run.
+
+## P0 interface shell: glass, tab bars, chrome, mixer (done)
+
+- `theme.rs`: white glass film (`panel_fill`), lavender `line_soft`, `faint`/`on_accent`, 2.7%
+  glass chrome, corrected backdrop alpha/falloff, `glass_body` top-to-bottom film, subtle dock
+  sheen, diagonal primary-button gradient with shadow, variable Segoe UI ordering.
+- `layout.rs`: 36 px Glass tab bars, uniform 16 px body radii, 9 px glass gap, soft tab-body
+  stroke/fill.
+- `app.rs`: tab bars visible on every dock (corner-title path removed); 46 px top bar with
+  gradient logo, brand, version chip, 28 px nav and Simple/Advanced; 30 px status bar with top
+  hairline; rounded preview with inside ring and PROGRAM/fps badges; controls ordered Streaming →
+  Recording → Replay → Save Replay → Virtual Camera → Settings/Recordings; `mixer::strip` wired
+  into the vertical branch.
+- `mixer.rs`: public `StripState`/`StripResponse`/`strip` API; strip card, two-line name, M/S
+  tags, cubic dB scale, two 7 px gradient meters with hold lines and clip LED, monitor footer.
+- `settings.rs`: fresh profiles default to the vertical strip mixer.
+- Verified: `cargo fmt --all -- --check`, `cargo check -p ferrous --bins`, clippy with `-D
+  warnings`, `cargo test -p ferrous --bins` (53/53). A screenshot from a temp Studio Glass profile
+  confirms visible tab bars, the glass film, top/status chrome, the gradient primary action and
+  the vertical strips (the unrelated Windows Security prompt for the OBS host blocked the preview
+  centre).
+
+## Profile cleanup and uninstaller data removal (done)
+
+- `Settings::sanitize` now maps every old interface id to a current style and writes it back, so a
+  saved `thunderhead`/`vapor`/`synthwave`/etc. becomes `glass`, `amoled`/`bloodmoon` become
+  `broadcast`, and `ember` becomes `graphite`. A migrated glass theme with `glass = 0` becomes Full
+  instead of a flat solid panel. The unused `gore` field is removed.
+- `theme::index_of` uses the same mapping, so the Settings style cards select the migrated style.
+- Installer: the uninstaller asks whether to remove `%APPDATA%\Ferrous Studio`,
+  `%LOCALAPPDATA%\Ferrous Studio`, the older `%APPDATA%\Ferrous` and `%APPDATA%\EmberStudio`
+  folders, the VCam/obs temp files, and stale browser/loop scratch in `%TEMP%`. Recordings are not
+  touched. Silent uninstall keeps data unless `/CLEAN=1`.
+- Verified: `cargo test -p ferrous-core settings::tests`, `cargo test -p ferrous --bins` (53/53),
+  clippy with `-D warnings`, and the installer script compiles with Inno Setup 6.7.4.
+
+## Ferrous Link: static hold and X3D CPU placement (in progress)
+
+**Problem.** A connected hardware Link re-encoded the previous picture at the canvas rate when the
+scene was unchanged. With no sources, an empty 1440p60 HEVC Link sat at ~53% GPU (Task Manager 3D),
+because `Encoder::tick` → `repeat()` did a full NV12 copy and NVENC encode every tick. UI/preview FPS
+caps did not help: they do not change the canvas/Link clock.
+
+**Built**
+- `ferrous-nvenc`: `Job::Idle` (advance PTS, no copy/encode), `GpuEncoder::hold_static`, per-encoder
+  `force_keyframe`, and a catch-up cap (8 frames) so a held/paused output cannot burst a backlog.
+- `ferrous-render`/`ferrous-engine`: `hold_static` is set only for hardware Links; recordings and
+  streams keep constant-rate repeats. The render loop draws a real keyframe when a receiver connects
+  and about once a second while the canvas is still (the receiver's stall watchdog is 3 s), so the
+  receiver's existing "hold the last picture" path covers the gap.
+- `ferrous-link` JPEG/Lossless workers are sized from the frequency CCD and run below normal
+  priority. The old per-thread pinning was replaced by the whole-app process mask (see
+  **Whole-app X3D / dual-CCD scheduling** above), so the setting is now
+  **Settings → Video → Advanced rendering → CPU placement (X3D)**.
+- Hardware Link preset button **Gaming** (P5, 40 Mbps) and corrected GPU-cost hints.
+
+**Verified**
+- `cargo check -p ferrous --bins`; `cargo fmt --all -- --check`.
+- `cargo clippy -p ferrous-nvenc -p ferrous-link -p ferrous-render -p ferrous-engine -p ferrous-core -p ferrous --bins -- -D warnings`.
+- `cargo test -p ferrous --bins` (56/56); `cargo test -p ferrous-nvenc -p ferrous-link -p ferrous-core`
+  (link 30 unit + 14 e2e, core 38, nvenc 3).
+- CPU detection on the 7950X3D test PC: `game CPUs 0-15, Ferrous CPUs 16-31`. The detection test
+  only reads/prints; it never changes the test process's affinity.
+- **Windows-untested:** the end-to-end visual result of holding a hardware Link (no GPU available in
+  the Linux CI path). The link e2e suite's `static_scene_repeats_and_late_joiners_get_the_picture`
+  still covers the JPEG/lossless repeat path.
+
 ## 0. Interface styles: Graphite, Studio Glass, Broadcast (in progress)
 
 The three concept directions in `docs/design/ui-concepts.html` are implemented as the only styles;

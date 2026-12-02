@@ -11,7 +11,9 @@
 //! - muting fades the meter to grey rather than snapping;
 //! - horizontal strips (default) or OBS's vertical layout;
 //! - strip chrome, header, footer and mute/solo/monitor buttons follow the
-//!   selected shell's radii and spacing (see `theme::radius_sm`, `theme::gap`).
+//!   selected shell's radii and spacing (see `theme::radius_sm`, `theme::gap`);
+//! - [`strip`] draws the design's vertical channel card: name, M/S tags, fader
+//!   with a dB scale, two 7 pt gradient meters and a dB/monitor footer.
 
 use std::time::Instant;
 
@@ -630,7 +632,9 @@ pub fn fader(
     } else {
         Rect::from_center_size(rect.center(), Vec2::new(len - handle / 2.0, track_w))
     };
-    p.rect_filled(track, track_r, theme::bg());
+    // The design's `.fader` track is the hairline colour, not the panel fill:
+    // it has to stay visible on the strip card as well as on a dock body.
+    p.rect_filled(track, track_r, theme::border());
     let accent = grey(theme::accent(), mute_t);
     let c = |t: f32| {
         if vertical {
@@ -730,44 +734,31 @@ pub fn fmt_db(gain: f32) -> String {
 /// still shows every control and a wide one doesn't stretch into emptiness.
 pub const STRIP_MIN_W: f32 = 56.0;
 pub const STRIP_MAX_W: f32 = 110.0;
-/// Height of the header row (name and index/type label).
-pub const HEADER_H: f32 = 32.0;
 /// Edge of a mute/solo/monitor button's square hit area.
 pub const TOGGLE: f32 = 22.0;
 
-/// Width of one strip in the space available.
-#[allow(dead_code)]
-pub fn strip_width(available: f32) -> f32 {
-    available.clamp(STRIP_MIN_W, STRIP_MAX_W)
-}
+/// Inside a strip card: 8 pt top/bottom, 7 pt left/right (the design's
+/// `.strip` padding).
+const STRIP_PAD: Vec2 = Vec2::new(7.0, 8.0);
+/// Width of one of the two gradient meters and the gap between them (`.meter`).
+const METER_W: f32 = 7.0;
+const METER_GAP: f32 = 3.0;
+/// Space between the header, fader and footer (`.strip` gap).
+const STRIP_GAP: f32 = 7.0;
+/// The dB readout and the device/monitor icon stack in the footer (`.db`,
+/// `.dev`).
+const FOOT_DB_H: f32 = 12.0;
+const FOOT_ICON: f32 = 16.0;
 
-/// Space between neighbouring strips.
-#[allow(dead_code)]
-pub fn strip_gap() -> f32 {
-    theme::gap()
-}
-
-/// The strip's fill and 1 pt outline, on the shell's shared small radius.
-#[allow(dead_code)]
-pub fn strip_chrome(p: &egui::Painter, rect: Rect) {
-    let r = CornerRadius::from(theme::radius_sm());
-    p.rect_filled(rect, r, theme::tint(theme::panel(), 0.55));
-    p.rect_stroke(
-        rect,
-        r,
-        Stroke::new(1.0, theme::border()),
-        StrokeKind::Inside,
-    );
-}
-
-/// One line of text, elided with an ellipsis rather than overflowing `max_w`.
-#[allow(dead_code)]
-fn line(
+/// Like [`line`], but wrapping to `rows` lines with an ellipsis instead of a
+/// hard cut. The channel name uses two rows.
+fn wrapped(
     ui: &egui::Ui,
     text: &str,
     font: FontId,
     color: Color32,
     max_w: f32,
+    rows: usize,
 ) -> std::sync::Arc<egui::Galley> {
     let mut job = egui::text::LayoutJob::single_section(
         text.to_owned(),
@@ -779,80 +770,32 @@ fn line(
     );
     job.wrap = egui::text::TextWrapping {
         max_width: max_w.max(1.0),
-        max_rows: 1,
+        max_rows: rows.max(1),
         break_anywhere: true,
         overflow_character: Some('…'),
     };
     ui.painter().layout_job(job)
 }
 
-/// Strip header: the source name at 12 pt over a 10 pt index/type label, both
-/// left aligned and elided, vertically centred in a 32 pt row. Returns the
-/// row's response so the dock keeps its rename and context menu.
-#[allow(dead_code)]
-pub fn strip_header(
-    ui: &mut egui::Ui,
-    rect: Rect,
-    id: egui::Id,
-    name: &str,
-    tag: &str,
-) -> egui::Response {
-    let slot = Rect::from_min_size(
-        rect.min,
-        Vec2::new(rect.width(), HEADER_H.min(rect.height().max(1.0))),
-    );
-    let inner = slot.shrink2(Vec2::new(theme::pad() * 0.5, 0.0));
-    let name_g = line(
-        ui,
-        name,
-        FontId::proportional(12.0),
-        theme::text(),
-        inner.width(),
-    );
-    let tag_text = if theme::uppercase_headers() {
-        tag.to_uppercase()
-    } else {
-        tag.to_owned()
-    };
-    let tag_g = line(
-        ui,
-        &tag_text,
-        theme::font_mono(10.0),
-        theme::muted(),
-        inner.width(),
-    );
-    let total = name_g.size().y + tag_g.size().y;
-    let top = slot.center().y - total * 0.5;
-    let p = ui.painter_at(slot);
-    p.galley(Pos2::new(inner.left(), top), name_g.clone(), theme::text());
-    p.galley(
-        Pos2::new(inner.left(), top + name_g.size().y),
-        tag_g,
-        theme::muted(),
-    );
-    ui.interact(slot, id, Sense::click())
+/// Width of one strip in the space available.
+pub fn strip_width(available: f32) -> f32 {
+    available.clamp(STRIP_MIN_W, STRIP_MAX_W)
 }
 
-/// Strip footer: the device or route, 10 pt and muted, elided to the strip.
-#[allow(dead_code)]
-pub fn strip_footer(ui: &egui::Ui, rect: Rect, label: &str) {
-    let g = line(
-        ui,
-        label,
-        FontId::proportional(10.0),
-        theme::muted(),
-        rect.width(),
+/// The strip's fill and 1 pt outline, on the shell's shared small radius.
+pub fn strip_chrome(p: &egui::Painter, rect: Rect) {
+    let r = CornerRadius::from(theme::radius_sm());
+    p.rect_filled(rect, r, theme::bg());
+    p.rect_stroke(
+        rect,
+        r,
+        Stroke::new(1.0, theme::line_soft()),
+        StrokeKind::Inside,
     );
-    let pos = Pos2::new(
-        rect.center().x - g.size().x * 0.5,
-        rect.center().y - g.size().y * 0.5,
-    );
-    ui.painter_at(rect).galley(pos, g, theme::muted());
 }
 
 /// A square mute/solo/monitor button: `t` is how far it is switched on, so the
 /// dock's mute crossfade still reads. The label is centred on both axes.
-#[allow(dead_code)]
 pub fn strip_toggle(
     ui: &mut egui::Ui,
     rect: Rect,
@@ -892,7 +835,6 @@ pub fn strip_toggle(
 }
 
 /// Mute: idle surface, `theme::live()` when on.
-#[allow(dead_code)]
 pub fn mute_button(
     ui: &mut egui::Ui,
     rect: Rect,
@@ -908,7 +850,6 @@ pub fn mute_button(
 }
 
 /// Solo: idle surface, `theme::warn()` when on.
-#[allow(dead_code)]
 pub fn solo_button(
     ui: &mut egui::Ui,
     rect: Rect,
@@ -924,7 +865,6 @@ pub fn solo_button(
 }
 
 /// Monitoring on/off (🎧), lit in the accent while you can hear the channel.
-#[allow(dead_code)]
 pub fn monitor_button(ui: &mut egui::Ui, rect: Rect, id: egui::Id, mode: u8) -> egui::Response {
     let tip = match mode {
         1 => "Monitoring: monitor only (not in the output). Click to turn off.",
@@ -940,6 +880,354 @@ pub fn monitor_button(ui: &mut egui::Ui, rect: Rect, id: egui::Id, mode: u8) -> 
         theme::accent(),
     )
     .on_hover_text(tip)
+}
+
+// ---------------------------------------------------------------- channel cards
+
+/// Everything one vertical channel strip needs to draw itself.
+///
+/// `app.rs` owns the audio channel and its [`Strip`] ballistics; this struct
+/// borrows both for the frame. `id` must be stable and unique per channel:
+/// `egui::Id::new(("strip", &channel.id))` is the usual choice.
+pub struct StripState<'a> {
+    /// Stable per-channel id. All the strip's controls derive their ids from it.
+    pub id: egui::Id,
+    /// Channel name, wrapped to at most two lines.
+    pub name: &'a str,
+    /// Linear gain, where 1.0 is 0 dB.
+    pub gain: f32,
+    pub muted: bool,
+    pub solo: bool,
+    /// 0 = off, 1 = monitor only, 2 = monitor and output.
+    pub monitor: u8,
+    /// Optional source/track colour dot in the header.
+    pub colour: Option<Color32>,
+    /// Mute crossfade 0..1 (`animate_bool`), so meters fade instead of snap.
+    pub mute_t: f32,
+    /// False when the channel has no device; meters stay dark and the name dims.
+    pub active: bool,
+    /// This strip's animated meters and fader, advanced by the app each frame.
+    pub meter: &'a mut Strip,
+}
+
+/// What the user did in a strip this frame.
+pub struct StripResponse {
+    /// The whole strip (card): use for context menus.
+    pub response: egui::Response,
+    /// The fader's hit area: use for its own context menu.
+    pub fader: egui::Response,
+    /// A new linear gain from dragging, the wheel, keys or double-click.
+    pub new_gain: Option<f32>,
+    pub mute_clicked: bool,
+    pub monitor_clicked: bool,
+}
+
+/// Gradient fill for one meter bar. The stops follow the same loudness zones as
+/// [`meter`] (green up to -20 dB, yellow to -9 dB, red at the top) but are drawn
+/// as one mesh so the bar reads as a continuous `.meter` gradient.
+fn meter_gradient(p: &egui::Painter, rect: Rect, mute_t: f32) {
+    let stops = [
+        (0.0, theme::ok()),
+        (0.58, theme::ok().lerp_to_gamma(theme::warn(), 0.55)),
+        (0.80, theme::warn()),
+        (1.0, theme::live()),
+    ];
+    let mut mesh = egui::Mesh::default();
+    for (t, c) in stops {
+        let y = rect.bottom() - t * rect.height();
+        let c = grey(c, mute_t);
+        mesh.colored_vertex(Pos2::new(rect.left(), y), c);
+        mesh.colored_vertex(Pos2::new(rect.right(), y), c);
+    }
+    for i in 0..stops.len() - 1 {
+        let b = (i as u32) * 2;
+        mesh.add_triangle(b, b + 1, b + 2);
+        mesh.add_triangle(b + 1, b + 3, b + 2);
+    }
+    p.add(egui::Shape::mesh(mesh));
+}
+
+/// One 7 pt gradient meter with a hold line. The bar is filled to its peak;
+/// the app keeps advancing `peak`/`hold` in [`Strip::step`].
+fn gradient_meter(p: &egui::Painter, rect: Rect, peak: f32, hold: f32, mute_t: f32, active: bool) {
+    let r = CornerRadius::same(3);
+    p.rect_filled(rect, r, theme::bg().lerp_to_gamma(theme::surface(), 0.22));
+    let bar = rect.shrink(1.0);
+    let level = if active { db_to_meter(peak) } else { 0.0 };
+    if level > 0.0 && bar.height() > 1.0 {
+        let fill = Rect::from_min_max(
+            Pos2::new(bar.left(), bar.bottom() - level * bar.height()),
+            bar.max,
+        );
+        meter_gradient(&p.with_clip_rect(fill), bar, mute_t);
+    }
+    if active && hold > MIN_DB + 0.5 && bar.height() > 1.0 {
+        let y = bar.bottom() - db_to_meter(hold) * bar.height();
+        let c = Color32::from_white_alpha(if mute_t > 0.5 { 80 } else { 165 });
+        p.line_segment(
+            [Pos2::new(bar.left(), y), Pos2::new(bar.right(), y)],
+            Stroke::new(1.0, c),
+        );
+    }
+    p.rect_stroke(
+        rect,
+        r,
+        Stroke::new(1.0, theme::line_soft()),
+        StrokeKind::Inside,
+    );
+}
+
+/// dB scale beside the fader. Ticks sit on the fader's real cubic taper, so a
+/// label stays next to the handle position that produces that level.
+fn fader_scale(p: &egui::Painter, rect: Rect, colour: Color32) {
+    const HANDLE: f32 = 14.0;
+    let usable = (rect.height() - HANDLE).max(1.0);
+    let y_of = |db: f32| rect.bottom() - HANDLE / 2.0 - gain_to_pos(db_to_lin(db)) * usable;
+    let font = theme::font_mono(8.0);
+    for db in [0.0, -6.0, -12.0, -20.0, -30.0, -40.0, -50.0, -60.0] {
+        let y = y_of(db);
+        p.line_segment(
+            [Pos2::new(rect.right() - 3.0, y), Pos2::new(rect.right(), y)],
+            Stroke::new(1.0, colour.linear_multiply(0.55)),
+        );
+    }
+    // Label every 10 dB when there is room, every 20 dB on a short strip. The
+    // labels are drawn after the ticks so they read cleanly.
+    let labels: &[f32] = if usable >= 120.0 {
+        &[0.0, -10.0, -20.0, -30.0, -40.0, -60.0]
+    } else {
+        &[0.0, -20.0, -40.0, -60.0]
+    };
+    for db in labels {
+        p.text(
+            Pos2::new(rect.right() - 5.0, y_of(*db)),
+            Align2::RIGHT_CENTER,
+            format!("{db:.0}"),
+            font.clone(),
+            colour,
+        );
+    }
+}
+
+/// Draw one vertical channel strip in `rect` (the caller allocates the space) and
+/// report what the user did. This is the integration point for `app.rs`.
+///
+/// Everything is painted with ordinary shapes: there is no extra pass, texture
+/// or layer. A typical caller:
+///
+/// ```ignore
+/// let r = mixer::strip(ui, rect, &mut mixer::StripState {
+///     id: egui::Id::new(("strip", &ch.id)),
+///     name: &name,
+///     gain: ch.volume(),
+///     muted: ch.muted(),
+///     solo: is_soloed(&ch.id),
+///     monitor: monitors.get(&ch.id).copied().unwrap_or(0),
+///     colour: None,
+///     mute_t,
+///     active: ch.active(),
+///     meter: st,
+/// });
+/// if let Some(g) = r.new_gain { set_volume.push((ch.id.clone(), g)); }
+/// if r.mute_clicked { ch.set_muted(!ch.muted()); }
+/// if r.monitor_clicked { toggle_monitor = Some(ch.id.clone()); }
+/// r.response.context_menu(|ui| strip_menu(ui, ch, ...));
+/// ```
+pub fn strip(ui: &mut egui::Ui, rect: Rect, state: &mut StripState<'_>) -> StripResponse {
+    let body = ui.interact(rect, state.id, Sense::click());
+    let p = ui.painter_at(rect.expand(1.0));
+    strip_chrome(&p, rect);
+
+    let inner = rect.shrink2(STRIP_PAD);
+    if inner.width() <= 2.0 || inner.height() <= 2.0 {
+        return StripResponse {
+            fader: body.clone(),
+            response: body,
+            new_gain: None,
+            mute_clicked: false,
+            monitor_clicked: false,
+        };
+    }
+
+    let meter = &mut *state.meter;
+
+    // Header: name (two lines at most) over the M/S tags.
+    let dot_w = if state.colour.is_some() { 11.0 } else { 0.0 };
+    let name_w = (inner.width() - dot_w).max(1.0);
+    let name_colour = if state.active {
+        theme::text()
+    } else {
+        theme::muted().linear_multiply(0.7)
+    };
+    let name = wrapped(
+        ui,
+        state.name,
+        theme::font_display(11.0),
+        name_colour,
+        name_w,
+        2,
+    );
+    let name_h = name.size().y.max(1.0);
+    p.galley(inner.left_top(), name, name_colour);
+    if let Some(c) = state.colour {
+        let dot = Pos2::new(inner.right() - 3.0, inner.top() + 6.0);
+        p.circle_filled(dot, 3.0, c);
+        p.circle_stroke(
+            dot,
+            3.0,
+            Stroke::new(1.0, theme::bg().lerp_to_gamma(c, 0.45)),
+        );
+    }
+
+    let tag_y = inner.top() + name_h + 4.0;
+    let tag = Vec2::splat(16.0);
+    let m_rect = Rect::from_min_size(Pos2::new(inner.left(), tag_y), tag);
+    let s_rect = m_rect.translate(Vec2::new(16.0 + 3.0, 0.0));
+    let mute = mute_button(ui, m_rect, state.id.with("mute"), state.muted, state.mute_t);
+    solo_button(
+        ui,
+        s_rect,
+        state.id.with("solo"),
+        state.solo,
+        if state.solo { 1.0 } else { 0.0 },
+    );
+    let header_bottom = (tag_y + 16.0).min(inner.bottom());
+
+    // Footer: dB readout over the device/monitor icon.
+    let foot_h = FOOT_DB_H + 2.0 + FOOT_ICON;
+    let footer_top = (inner.bottom() - foot_h).max(header_bottom + 20.0);
+    let fader_bottom = (footer_top - STRIP_GAP).max(header_bottom + 1.0);
+    let fader_top = (header_bottom + STRIP_GAP).min(fader_bottom - 1.0);
+    let wrap = Rect::from_min_max(
+        Pos2::new(inner.left(), fader_top),
+        Pos2::new(inner.right(), fader_bottom),
+    );
+
+    // Faderwrap: scale / fader / two meters, exactly the design's `.faderwrap`.
+    let pair_w = METER_W * 2.0 + METER_GAP;
+    let show_scale = wrap.width() >= 62.0;
+    let scale_w = if show_scale { 18.0 } else { 0.0 };
+    let gap = if show_scale { 8.0 } else { 6.0 };
+    let fader_w = (wrap.width() - scale_w - pair_w - gap).max(14.0);
+    let fader_rect = Rect::from_min_size(
+        Pos2::new(wrap.left() + scale_w, wrap.top()),
+        Vec2::new(fader_w, wrap.height()),
+    );
+    if show_scale {
+        let scale_rect = Rect::from_min_max(
+            Pos2::new(wrap.left(), wrap.top()),
+            Pos2::new(wrap.left() + scale_w, wrap.bottom()),
+        );
+        fader_scale(&p, scale_rect, theme::faint());
+    }
+
+    let meter_left = wrap.right() - pair_w;
+    let clip_h = 4.0;
+    let bar_h = (wrap.height() - clip_h).max(1.0);
+    let clip_rect = Rect::from_min_size(Pos2::new(meter_left, wrap.top()), Vec2::new(pair_w, 3.0));
+    let bar0 = Rect::from_min_size(
+        Pos2::new(meter_left, wrap.top() + clip_h),
+        Vec2::new(METER_W, bar_h),
+    );
+    let bar1 = bar0.translate(Vec2::new(METER_W + METER_GAP, 0.0));
+
+    let clip_on = state.active && meter.clipping();
+    let pulse = if clip_on {
+        0.75 + 0.25 * (ui.input(|i| i.time) as f32 * 8.0).sin()
+    } else {
+        0.0
+    };
+    p.rect_filled(
+        clip_rect,
+        CornerRadius::same(1),
+        if clip_on {
+            theme::live().linear_multiply(pulse)
+        } else {
+            theme::live().linear_multiply(0.12)
+        },
+    );
+
+    gradient_meter(
+        &p,
+        bar0,
+        meter.peak[0],
+        meter.hold[0],
+        state.mute_t,
+        state.active,
+    );
+    gradient_meter(
+        &p,
+        bar1,
+        meter.peak[1],
+        meter.hold[1],
+        state.mute_t,
+        state.active,
+    );
+
+    let f = fader(
+        ui,
+        fader_rect,
+        state.id.with("fader"),
+        meter,
+        state.gain,
+        true,
+        state.mute_t,
+    );
+
+    // The dB number is mono and tabular; add the unit only when it fits the
+    // narrowest strip.
+    let db = lin_to_db(state.gain);
+    let number = if db <= -95.0 {
+        "-inf".to_owned()
+    } else if db.abs() < 0.05 {
+        "0.0".to_owned()
+    } else {
+        format!("{db:+.1}")
+    };
+    let long = format!("{number} dB");
+    let db_font = theme::font_mono(9.5);
+    let db_colour = if state.active {
+        theme::muted()
+    } else {
+        theme::muted().linear_multiply(0.55)
+    };
+    let label = if p
+        .layout_no_wrap(long.clone(), db_font.clone(), db_colour)
+        .size()
+        .x
+        <= inner.width()
+    {
+        long
+    } else {
+        number
+    };
+    let db_g = wrapped(ui, &label, db_font, db_colour, inner.width(), 1);
+    let db_rect = Rect::from_min_max(
+        Pos2::new(inner.left(), footer_top),
+        Pos2::new(inner.right(), footer_top + FOOT_DB_H),
+    );
+    p.galley(
+        Pos2::new(
+            db_rect.center().x - db_g.size().x * 0.5,
+            db_rect.center().y - db_g.size().y * 0.5,
+        ),
+        db_g,
+        db_colour,
+    );
+    let icon_row = Rect::from_min_max(
+        Pos2::new(inner.left(), footer_top + FOOT_DB_H + 2.0),
+        Pos2::new(inner.right(), footer_top + foot_h),
+    );
+    let mon_rect = Rect::from_center_size(icon_row.center(), Vec2::splat(FOOT_ICON));
+    let monitor = monitor_button(ui, mon_rect, state.id.with("monitor"), state.monitor);
+
+    StripResponse {
+        response: body,
+        fader: f.response,
+        new_gain: f.new_gain,
+        mute_clicked: mute.clicked(),
+        monitor_clicked: monitor.clicked(),
+    }
 }
 
 #[cfg(test)]
@@ -1025,5 +1313,40 @@ mod tests {
             s.step(None, 0.0, 0.016);
         }
         assert!(s.fader < 0.01, "arrives within a second: {}", s.fader);
+    }
+
+    #[test]
+    fn strip_width_clamps_to_its_constants() {
+        assert_eq!(strip_width(0.0), STRIP_MIN_W);
+        assert_eq!(strip_width(-50.0), STRIP_MIN_W);
+        assert_eq!(strip_width(1.0), STRIP_MIN_W);
+        assert_eq!(strip_width(80.0), 80.0);
+        assert_eq!(strip_width(STRIP_MAX_W + 40.0), STRIP_MAX_W);
+        assert_eq!(strip_width(f32::INFINITY), STRIP_MAX_W);
+    }
+
+    #[test]
+    fn fader_curve_extremes_and_unity_round_trip() {
+        // 0 dB (gain 1.0) round-trips exactly through the curve.
+        assert!((pos_to_gain(gain_to_pos(1.0)) - 1.0).abs() < 1e-6);
+
+        // The ends of the travel map to the ends of the gain range.
+        assert_eq!(gain_to_pos(0.0), 0.0);
+        assert_eq!(gain_to_pos(MAX_GAIN), 1.0);
+        assert_eq!(pos_to_gain(0.0), 0.0);
+        assert_eq!(pos_to_gain(1.0), MAX_GAIN);
+
+        // Out-of-range input clamps rather than wrapping around.
+        assert_eq!(gain_to_pos(-1.0), 0.0);
+        assert_eq!(gain_to_pos(MAX_GAIN * 2.0), 1.0);
+        assert_eq!(pos_to_gain(-0.5), 0.0);
+        assert_eq!(pos_to_gain(1.5), MAX_GAIN);
+    }
+
+    #[test]
+    fn fmt_db_formats_unity_negative_and_silence() {
+        assert_eq!(fmt_db(1.0), "0.0 dB");
+        assert_eq!(fmt_db(0.5), "-6.0 dB");
+        assert_eq!(fmt_db(0.0), "-inf dB");
     }
 }

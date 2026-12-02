@@ -13,12 +13,7 @@
 
 // Casts that look redundant here aren't on Windows (the SDK's integer
 // types differ by platform).
-#![allow(
-    non_upper_case_globals,
-    non_snake_case,
-    clippy::missing_safety_doc,
-    clippy::unnecessary_cast
-)]
+#![allow(clippy::unnecessary_cast)]
 
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr, CString};

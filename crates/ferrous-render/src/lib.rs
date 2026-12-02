@@ -191,9 +191,10 @@ impl Renderer {
         &mut self,
         config: ferrous_nvenc::Config,
         sink: ferrous_nvenc::Sink,
+        hold_static: bool,
     ) -> anyhow::Result<std::sync::Arc<ferrous_nvenc::Stats>> {
         let r = match &mut self.backend {
-            Backend::Gpu(g) => g.add_encoder(config, sink),
+            Backend::Gpu(g) => g.add_encoder(config, sink, hold_static),
             Backend::Cpu(_) => anyhow::bail!("the CPU compositor can't feed a GPU encoder"),
         };
         // A memoised (static) scene would never be drawn again, so the new encoder would never get
@@ -206,6 +207,13 @@ impl Renderer {
     pub fn encoders_tick(&mut self, pts: u64) {
         if let Backend::Gpu(g) = &mut self.backend {
             g.encoders_tick(pts);
+        }
+    }
+
+    /// Forces a keyframe on the next picture of every link encoder that holds static frames.
+    pub fn force_link_keyframes(&mut self) {
+        if let Backend::Gpu(g) = &mut self.backend {
+            g.force_link_keyframes();
         }
     }
 

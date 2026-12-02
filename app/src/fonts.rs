@@ -1,9 +1,9 @@
 //! Typography for Ferrous Studio.
 //!
 //! egui's bundled face is thin and low-contrast, which is most of why the old UI
-//! read as "bland". We register the Windows UI face (Segoe UI, or Segoe UI
-//! Variable on Windows 11) for text, its semibold cut for headings, and Consolas
-//! for the tabular numerals the docks rely on.
+//! read as "bland". We register the Windows UI face (Segoe UI Variable on
+//! Windows 11, the static Segoe UI otherwise) for text, its semibold cut for
+//! headings, and Consolas for the tabular numerals the docks rely on.
 //!
 //! If a file cannot be read - a cut-down Windows image, or CI - the family falls
 //! back to egui's own fonts, so the app always starts. Everything is one atlas
@@ -20,8 +20,10 @@ pub const DISPLAY: &str = "ferrous-display";
 pub const MONO: &str = "ferrous-mono";
 
 const REGULAR: &[&str] = &[
-    r"C:\Windows\Fonts\segoeui.ttf",
+    // Windows 11's variable face first: it has the display optical sizes and the
+    // weight axis. The static Windows 10 face is the fallback.
     r"C:\Windows\Fonts\SegUIVar.ttf",
+    r"C:\Windows\Fonts\segoeui.ttf",
 ];
 const SEMIBOLD: &[&str] = &[
     r"C:\Windows\Fonts\seguisb.ttf",

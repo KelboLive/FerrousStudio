@@ -432,9 +432,7 @@ impl LinkSender {
                 // is one simple JPEG; an orderer sends them strictly in order.
                 // Like obs-teleport (a goroutine per frame on every core): all cores but one, and room for a
                 // short burst to queue instead of frames being skipped while every worker is busy.
-                let workers = thread::available_parallelism()
-                    .map_or(4, |n| n.get().saturating_sub(1))
-                    .clamp(2, 16);
+                let workers = ferrous_core::cpu::software_worker_count(16);
                 let (job_tx, job_rx) =
                     crossbeam_channel::bounded::<(u64, u64, VideoFrame, u8)>(workers * 2);
                 let (done_tx, done_rx) = crossbeam_channel::unbounded::<(u64, Vec<u8>, Video)>();
@@ -443,6 +441,7 @@ impl LinkSender {
                     let (job_rx, done_tx, wstats) =
                         (job_rx.clone(), done_tx.clone(), stats.clone());
                     threads.push(thread::Builder::new().name(format!("link-jpeg-{i}")).spawn(move || {
+                        ferrous_core::cpu::background_thread_priority();
                         let mut enc = match codec::JpegEncoder::with_chroma(full_chroma) {
                             Ok(e) => e,
                             Err(e) => return log::error!("Ferrous Link: JPEG encoder: {e}"),
@@ -534,6 +533,7 @@ impl LinkSender {
                 let (w, h) = (cfg.width, cfg.height);
                 threads.push(thread::Builder::new().name("link-encode".into()).spawn(
                     move || {
+                        ferrous_core::cpu::background_thread_priority();
                         let mut enc = LosslessEncoder::default();
                         let mut last: Option<Arc<Vec<u8>>> = None;
                         for f in frames_rx {
@@ -691,6 +691,7 @@ impl LinkSender {
                     let stats2 = stats.clone();
                     threads.push(thread::Builder::new().name("link-encode".into()).spawn(
                         move || {
+                            ferrous_core::cpu::background_thread_priority();
                             let mut conv: Option<ferrous_output::convert::Converter> = None;
                             let mut nv12 = Vec::new();
                             let mut last: Option<Arc<Vec<u8>>> = None;

@@ -1,3 +1,45 @@
+# Unreleased
+
+The next build finishes the interface-style move, keeps a still Ferrous Link nearly idle, adds
+X3D-aware CPU placement and lets the uninstaller clean up your data.
+
+## Interface styles and shell
+
+- **Graphite**, **Studio Glass** and **Broadcast** are the only styles; the old ten themes are
+  gone. Thunderhead, Vapor, Synthwave, Aurora, Nebula, Sakura, Rainfall and Neon Noir migrate to
+  **Studio Glass**; AMOLED and Bloodmoon go to **Broadcast**; Ember goes to **Graphite**. A
+  migrated glass profile with glass effects off becomes **Full**, so the style actually shows.
+- The shell now has visible tab bars on every dock, a glass film with lavender hairlines, tinted
+  top and status bars, a rounded preview with PROGRAM/fps badges, the concepts' controls order and
+  vertical mixer strips with M/S tags, a dB scale and gradient meters. Fresh profiles start with
+  the vertical strips; existing profiles keep their choice.
+
+## Ferrous Link
+
+- A hardware Link holds an unchanged picture instead of re-encoding it, so a static scene costs
+  almost no GPU. A keyframe is still sent about once a second while the scene is still (and when a
+  receiver connects), so late joiners get the picture.
+- JPEG and Lossless Links run their encoding workers on the frequency CCD on a Ryzen X3D. The
+  hardware **Gaming** preset sets P5 and 40 Mbps in one click.
+
+## X3D CPU placement
+
+- **Settings → Video → Advanced rendering → CPU placement (X3D)** has **Auto**, **Always** and
+  **Off**. Auto confines Ferrous and its child processes to the frequency CCD while a fullscreen
+  game is focused, then restores all cores; Always keeps it there; Off leaves affinity alone. The
+  split is detected from the L3 cache topology.
+
+## Uninstaller
+
+- The uninstaller offers to remove settings, scenes, profiles, sounds, WebView2 data, caches,
+  logs, old Ferrous/Ember folders and temp scratch. Recordings are never removed. A silent
+  uninstall keeps data unless `/CLEAN=1` is passed.
+
+## Upgrading
+
+Install the new build over the current one; settings, profiles, scenes and plugins are kept, and
+old theme ids are rewritten to the current style in the saved profile.
+
 # Ferrous Studio 1.1.5
 
 Ferrous Studio 1.1.5 is the interface-styles release. The old theme list is gone; the three design

@@ -33,15 +33,18 @@ pub fn locate(configured: &str) -> PathBuf {
 
 /// A `Command` for FFmpeg that won't flash a console window on Windows.
 pub fn command(ffmpeg: &Path) -> Command {
-    #[allow(unused_mut)]
-    let mut cmd = Command::new(ffmpeg);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut cmd = Command::new(ffmpeg);
         cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd
     }
-    cmd
+    #[cfg(not(windows))]
+    {
+        Command::new(ffmpeg)
+    }
 }
 
 /// `ffmpeg -version` first line, or an error if FFmpeg can't be run.

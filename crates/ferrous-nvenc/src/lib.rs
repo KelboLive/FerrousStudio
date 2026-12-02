@@ -115,6 +115,8 @@ pub struct Config {
 pub struct Stats {
     pub frames: AtomicU64,
     pub repeats: AtomicU64,
+    /// Ticks a static-link encoder held the last picture instead of encoding it again.
+    pub idle: AtomicU64,
     /// Frames the render thread had to leave out because the encoder was behind.
     pub skipped: AtomicU64,
     pub bytes: AtomicU64,

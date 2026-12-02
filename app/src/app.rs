@@ -1027,11 +1027,71 @@ impl FerrousApp {
     // ------------------------------------------------------------- top bar
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.add(egui::Image::new(&self.logo).fit_to_exact_size(egui::vec2(20.0, 20.0)));
-            ui.label(RichText::new("Ferrous Studio").strong().color(theme::accent()));
-            ui.add_space(12.0);
-            ui.menu_button("File", |ui| {
+        // A 46px chrome bar (the panel sets the height): 28px menu buttons with soft 6px corners and
+        // muted labels, a gradient brand mark and a small version chip, as in the design.
+        ui.spacing_mut().interact_size.y = 28.0;
+        ui.spacing_mut().button_padding = Vec2::new(9.0, 0.0);
+        let button_radius = CornerRadius::same(6);
+        {
+            let v = ui.visuals_mut();
+            for w in [
+                &mut v.widgets.noninteractive,
+                &mut v.widgets.inactive,
+                &mut v.widgets.hovered,
+                &mut v.widgets.active,
+                &mut v.widgets.open,
+            ] {
+                w.corner_radius = button_radius;
+            }
+        }
+        let pill = |ui: &mut egui::Ui, text: &str, color: Color32| {
+            egui::Frame::new()
+                .fill(color.linear_multiply(0.16))
+                .stroke(Stroke::new(1.0, color.linear_multiply(0.85)))
+                .corner_radius(CornerRadius::same(theme::radius_sm() as u8))
+                .inner_margin(egui::Margin::symmetric(8, 2))
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.horizontal(|ui| {
+                        let (dot, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+                        ui.painter().circle_filled(dot.center(), 3.0, color);
+                        ui.label(RichText::new(text).font(theme::font_ui(10.5)).color(color));
+                    });
+                });
+        };
+        ui.horizontal_centered(|ui| {
+            let (logo, logo_resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+            theme::gradient_rect(ui.painter(), logo, theme::accent(), theme::accent2(), 7.0);
+            ui.painter().text(
+                logo.center(),
+                Align2::CENTER_CENTER,
+                "F",
+                theme::font_display(14.0),
+                if theme::high_contrast() {
+                    theme::on_accent()
+                } else {
+                    Color32::WHITE
+                },
+            );
+            logo_resp.on_hover_ui(|ui| {
+                ui.add(egui::Image::new(&self.logo).fit_to_exact_size(Vec2::splat(40.0)));
+                ui.label(
+                    RichText::new(format!("Ferrous Studio {}", crate::update::CURRENT)).small(),
+                );
+            });
+            ui.label(
+                RichText::new("Ferrous Studio")
+                    .font(theme::font_display(13.0))
+                    .color(theme::text()),
+            );
+            version_chip(ui, crate::update::CURRENT);
+            ui.add_space(10.0);
+            let menu = |text: &str| {
+                RichText::new(text)
+                    .font(theme::font_ui(12.0))
+                    .color(theme::muted())
+            };
+            ui.menu_button(menu("File"), |ui| {
                 if ui.button("Import from OBS Studio…").clicked() {
                     self.obs_wizard = Some(crate::obs_import::Wizard::open());
                     ui.close();
@@ -1057,13 +1117,13 @@ impl FerrousApp {
             });
             let simple = self.settings.ui.simple_mode;
             if !simple {
-                ui.menu_button("Project", |ui| {
+                ui.menu_button(menu("Project"), |ui| {
                     ui.menu_button("Profile", |ui| self.library_menu(ui, ferrous_core::library::Kind::Profile));
                     ui.menu_button("Scene collection", |ui| self.library_menu(ui, ferrous_core::library::Kind::Collection));
                 });
             }
             if !simple {
-            ui.menu_button("View", |ui| {
+            ui.menu_button(menu("View"), |ui| {
                 ui.label(RichText::new("Docks").strong());
                 if crate::docks::view_menu(ui, &mut self.layout, &mut self.settings.ui, &mut self.layout_name) {
                     self.dock_editor = Some(self.settings.ui.custom_docks.clone());
@@ -1094,7 +1154,7 @@ impl FerrousApp {
                 }
             });
             }
-            ui.menu_button("Tools", |ui| {
+            ui.menu_button(menu("Tools"), |ui| {
                 #[cfg(windows)]
                 {
                     let dll = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("ferrous_vcam.dll")));
@@ -1129,7 +1189,7 @@ impl FerrousApp {
                     ui.close();
                 }
             });
-            ui.menu_button("Help", |ui| {
+            ui.menu_button(menu("Help"), |ui| {
                 if ui.button("User guide").clicked() {
                     ui.ctx().open_url(egui::OpenUrl::new_tab("https://github.com/KelboLive/FerrousStudio/blob/main/docs/GUIDE.md"));
                     ui.close();
@@ -1183,37 +1243,83 @@ impl FerrousApp {
                     } else {
                         format!("LIVE {}", fmt_duration(st.streaming.elapsed))
                     };
-                    widgets::pill(ui, &text, theme::live());
+                    pill(ui, &text, theme::live());
                 }
                 if st.recording.active {
-                    widgets::pill(ui, &format!("● REC {}", fmt_duration(st.recording.elapsed)), theme::rec());
+                    pill(ui, &format!("REC {}", fmt_duration(st.recording.elapsed)), theme::rec());
                 }
             });
         });
+        // A hairline closes the chrome bar.
+        let bar = ui.max_rect();
+        ui.painter().hline(
+            bar.x_range(),
+            bar.bottom() - 0.5,
+            Stroke::new(1.0, theme::line_soft()),
+        );
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         let st = self.engine.status();
-        ui.horizontal(|ui| {
-            let small = |t: String| RichText::new(t).small().color(theme::muted());
-            ui.label(small(st.renderer.clone()));
-            ui.separator();
-            ui.label(small(format!("{:.1} fps", st.fps)));
-            ui.separator();
+        ui.spacing_mut().item_spacing.x = 8.0;
+        // Thin rules between groups, as in the design (egui's `separator` is 3px wide here).
+        let sep = |ui: &mut egui::Ui| {
+            let (r, _) = ui.allocate_exact_size(Vec2::new(1.0, 12.0), Sense::hover());
+            ui.painter().rect_filled(r, 0.0, theme::line_soft());
+        };
+        let dim = |text: String| {
+            RichText::new(text)
+                .font(theme::font_ui(10.5))
+                .color(theme::muted())
+        };
+        let value = |text: String| {
+            RichText::new(text)
+                .font(theme::font_mono(10.5))
+                .strong()
+                .color(theme::text())
+        };
+        let bar = ui.max_rect();
+        ui.painter().hline(
+            bar.x_range(),
+            bar.top() + 0.5,
+            Stroke::new(1.0, theme::line_soft()),
+        );
+        ui.horizontal_centered(|ui| {
+            ui.label(
+                RichText::new(st.renderer.clone())
+                    .font(theme::font_ui(10.5))
+                    .strong()
+                    .color(theme::text()),
+            );
+            sep(ui);
+            ui.label(value(format!("{:.1}", st.fps)));
+            ui.label(dim("fps".to_string()));
+            sep(ui);
             if !self.settings.ui.simple_mode {
-                ui.label(small(format!("render {:.1} ms", st.render_ms)));
-                ui.separator();
-                ui.label(small(format!("lagged {}", st.lagged_frames)));
+                ui.label(dim("render".to_string()));
+                ui.label(value(format!("{:.1} ms", st.render_ms)));
+                sep(ui);
+                ui.label(dim("lagged".to_string()));
+                ui.label(
+                    RichText::new(st.lagged_frames.to_string())
+                        .font(theme::font_mono(10.5))
+                        .strong()
+                        .color(if st.lagged_frames == 0 {
+                            theme::ok()
+                        } else {
+                            theme::warn()
+                        }),
+                );
             } else if st.lagged_frames > 0 {
                 ui.label(
                     RichText::new(format!("{} late frames", st.lagged_frames))
-                        .small()
+                        .font(theme::font_ui(10.5))
                         .color(theme::warn()),
                 );
             }
             for (name, o) in [("stream", &st.streaming), ("rec", &st.recording)] {
                 if o.active {
-                    ui.separator();
+                    sep(ui);
                     let total = (o.frames_written + o.frames_skipped).max(1);
                     let pct = o.frames_skipped as f32 * 100.0 / total as f32;
                     let speed_color = if o.speed > 0.0 && o.speed < 0.97 {
@@ -1221,13 +1327,13 @@ impl FerrousApp {
                     } else {
                         theme::muted()
                     };
-                    ui.label(small(format!(
-                        "{name}: {:.0} kb/s · skipped {} ({pct:.1}%)",
-                        o.bitrate_kbps, o.frames_skipped
-                    )));
+                    ui.label(dim(name.to_string()));
+                    ui.label(value(format!("{:.0} kb/s", o.bitrate_kbps)));
+                    ui.label(dim(format!("· skipped {} ({pct:.1}%)", o.frames_skipped)));
                     ui.label(
                         RichText::new(format!("{:.2}x", o.speed))
-                            .small()
+                            .font(theme::font_mono(10.5))
+                            .strong()
                             .color(speed_color),
                     )
                     .on_hover_text(
@@ -3525,13 +3631,14 @@ impl FerrousApp {
         }
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            // Two primary buttons, Settings/Recordings, then one collapsed "More" row for replay,
-            // the virtual camera and Studio Mode. The dock no longer has to fit seven rows, so the
-            // buttons keep their size on small windows.
+            // Design order: Start Streaming (primary), Start Recording, then the replay pair and the
+            // virtual camera, with Settings/Recordings as the footer. Studio Mode sits in "More" so
+            // it never pushes Stop off the dock.
             let gap = ui.spacing().item_spacing.y;
-            let full = 2.0 * 40.0 + 28.0 + 20.0 + 22.0 + 5.0 * gap + 12.0;
+            let full = 5.0 * 40.0 + 28.0 + 18.0 + 22.0 + 6.0 * gap + 12.0;
             self.controls_compact = ui.available_height() < full;
             let action_h = if self.controls_compact { 32.0 } else { 40.0 };
+            let st = self.engine.status();
             ui.horizontal(|ui| {
                 widgets::dock_title(ui, "Controls");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -3541,28 +3648,14 @@ impl FerrousApp {
                     if ui.small_button("⚙").on_hover_text("Settings").clicked() {
                         self.settings_win.open_with(&self.settings, &self.scenes);
                     }
+                    if st.recording.active {
+                        widgets::pill(ui, &format!("REC {}", fmt_duration(st.recording.elapsed)), theme::rec());
+                    }
+                    if st.streaming.active {
+                        widgets::pill(ui, &format!("LIVE {}", fmt_duration(st.streaming.elapsed)), theme::live());
+                    }
                 });
             });
-            let recording = self.engine.is_recording();
-            let label = if self.is_starting(StartKind::Record) {
-                "Starting…"
-            } else if recording {
-                "Stop Recording"
-            } else {
-                "Start Recording"
-            };
-            if widgets::action_button(
-                ui,
-                Some(if recording { Icon::Stop } else { Icon::Record }),
-                label,
-                Tone::Record,
-                recording,
-                action_h,
-            )
-            .clicked()
-            {
-                self.request_start(crate::preflight::Kind::Record);
-            }
             let streaming = self.engine.is_streaming();
             let label = if self.is_starting(StartKind::Stream) {
                 "Starting…"
@@ -3584,16 +3677,35 @@ impl FerrousApp {
             {
                 self.request_start(crate::preflight::Kind::Stream);
             }
-            self.settings_and_recordings(ui);
-            // Keep the secondary controls visible whenever one of them is running, so Stop is never
-            // hidden behind a collapsed row.
-            let secondary_active = self.engine.is_replay_active() || self.engine.virtual_camera_status().is_some() || self.studio_mode;
-            let mut more = egui::CollapsingHeader::new(RichText::new("More").small().color(theme::muted())).id_salt("controls_more");
-            if secondary_active {
+            let recording = self.engine.is_recording();
+            let label = if self.is_starting(StartKind::Record) {
+                "Starting…"
+            } else if recording {
+                "Stop Recording"
+            } else {
+                "Start Recording"
+            };
+            if widgets::action_button(
+                ui,
+                Some(if recording { Icon::Stop } else { Icon::Record }),
+                label,
+                Tone::Record,
+                recording,
+                action_h,
+            )
+            .clicked()
+            {
+                self.request_start(crate::preflight::Kind::Record);
+            }
+            self.replay_and_vcam(ui);
+            let mut more = egui::CollapsingHeader::new(
+                RichText::new("More").small().color(theme::muted()),
+            )
+            .id_salt("controls_more");
+            if self.studio_mode {
                 more = more.open(Some(true));
             }
             more.show(ui, |ui| {
-                self.replay_and_vcam(ui);
                 let label = if self.studio_mode { "Exit Studio Mode" } else { "Studio Mode" };
                 let row_h = if self.controls_compact { 24.0 } else { 28.0 };
                 if ui
@@ -3606,6 +3718,7 @@ impl FerrousApp {
                     self.selected = None;
                 }
             });
+            self.settings_and_recordings(ui);
         });
     }
 
@@ -3690,24 +3803,34 @@ impl FerrousApp {
     /// Settings and Recordings, sharing the row evenly so they stay centred at any dock width (and
     /// stacking when it is too narrow for both labels).
     fn settings_and_recordings(&mut self, ui: &mut egui::Ui) {
+        // A hairline and a little air separate the footer from the action stack.
+        let top = ui.available_rect_before_wrap().top();
+        ui.painter().hline(
+            ui.available_rect_before_wrap().x_range(),
+            top,
+            Stroke::new(1.0, theme::line_soft()),
+        );
+        ui.add_space(6.0);
         let full = ui.available_width();
         let gap = ui.spacing().item_spacing.x;
+        let settings_text = RichText::new("⚙ Settings").font(theme::font_ui(11.0));
+        let recordings_text = RichText::new("📁 Recordings").font(theme::font_ui(11.0));
         let (settings, recordings) = if full >= 220.0 {
             let w = (full - gap) / 2.0;
             ui.horizontal(|ui| {
                 (
-                    ui.add_sized([w, 28.0], egui::Button::new("⚙ Settings"))
+                    ui.add_sized([w, 28.0], egui::Button::new(settings_text))
                         .clicked(),
-                    ui.add_sized([w, 28.0], egui::Button::new("📁 Recordings"))
+                    ui.add_sized([w, 28.0], egui::Button::new(recordings_text))
                         .clicked(),
                 )
             })
             .inner
         } else {
             (
-                ui.add_sized([full, 28.0], egui::Button::new("⚙ Settings"))
+                ui.add_sized([full, 28.0], egui::Button::new(settings_text))
                     .clicked(),
-                ui.add_sized([full, 28.0], egui::Button::new("📁 Recordings"))
+                ui.add_sized([full, 28.0], egui::Button::new(recordings_text))
                     .clicked(),
             )
         };
@@ -3719,12 +3842,10 @@ impl FerrousApp {
         }
     }
 
-    /// Instant replay and the virtual camera.
+    /// Instant replay and the virtual camera, stacked full width as in the design.
     fn replay_and_vcam(&mut self, ui: &mut egui::Ui) {
         let row_h = if self.controls_compact { 24.0 } else { 28.0 };
         let replay = self.engine.is_replay_active();
-        // Side by side when both labels fit, stacked full-width when the
-        // dock is narrow (a fixed minimum width ran past the dock edge).
         let label = if self.is_starting(StartKind::Replay) {
             "Starting…"
         } else if replay {
@@ -3732,41 +3853,28 @@ impl FerrousApp {
         } else {
             "Start Replay Buffer"
         };
-        let (mut toggle, mut save) = (false, false);
-        let full = ui.available_width();
-        if full >= 300.0 {
-            ui.horizontal(|ui| {
-                let w = (full - ui.spacing().item_spacing.x) / 2.0;
-                toggle = ui.add_sized([w, row_h], egui::Button::selectable(replay, label)).on_hover_text("Keeps the last few seconds in memory so you can save a replay after something happens.").clicked();
-                save = ui.add_enabled_ui(replay, |ui| {
-                    widgets::action_button(
-                        ui,
-                        Some(Icon::Save),
-                        "Save Replay",
-                        Tone::Ghost,
-                        false,
-                        row_h,
-                    )
-                })
-                .inner
-                .clicked();
-            });
-        } else {
-            toggle = ui.add_sized([full, row_h], egui::Button::selectable(replay, label)).on_hover_text("Keeps the last few seconds in memory so you can save a replay after something happens.").clicked();
-            save = ui
-                .add_enabled_ui(replay, |ui| {
-                    widgets::action_button(
-                        ui,
-                        Some(Icon::Save),
-                        "Save Replay",
-                        Tone::Ghost,
-                        false,
-                        row_h,
-                    )
-                })
-                .inner
-                .clicked();
-        }
+        let toggle = ui
+            .add_sized(
+                [ui.available_width(), row_h],
+                egui::Button::selectable(replay, label),
+            )
+            .on_hover_text(
+                "Keeps the last few seconds in memory so you can save a replay after something happens.",
+            )
+            .clicked();
+        let save = ui
+            .add_enabled_ui(replay, |ui| {
+                widgets::action_button(
+                    ui,
+                    Some(Icon::Save),
+                    "Save Replay",
+                    Tone::Ghost,
+                    false,
+                    row_h,
+                )
+            })
+            .inner
+            .clicked();
         if toggle {
             self.perform(HotkeyAction::ToggleReplayBuffer);
         }
@@ -3979,72 +4087,42 @@ impl FerrousApp {
                             }
                             for ch in members {
                                 let st = self.strips.get_mut(&ch.id).unwrap();
-                                let (rect, resp) = ui
-                                    .allocate_exact_size(Vec2::new(86.0, h), egui::Sense::click());
-                                resp.context_menu(|ui| {
-                                    strip_menu(
-                                        ui,
-                                        ch,
-                                        &mut set_volume,
-                                        &mut open_props,
-                                        &mut toggle_layout,
-                                        &mut start_rename,
-                                    )
-                                });
+                                let (rect, _) = ui.allocate_exact_size(
+                                    Vec2::new(mixer::strip_width(86.0), h),
+                                    egui::Sense::hover(),
+                                );
                                 let mute_t = ui.ctx().animate_bool_with_time(
                                     egui::Id::new(("mute", &ch.id)),
                                     ch.muted(),
                                     0.2,
                                 );
-                                let p = ui.painter_at(rect);
-                                p.rect_filled(
-                                    rect.shrink(1.0),
-                                    6,
-                                    theme::surface().linear_multiply(0.35),
-                                );
                                 let name = ch.name.lock().clone();
-                                p.text(
-                                    rect.center_top() + Vec2::new(0.0, 10.0),
-                                    Align2::CENTER_CENTER,
-                                    &name,
-                                    egui::FontId::proportional(11.5),
-                                    theme::text(),
-                                );
-                                p.text(
-                                    rect.center_top() + Vec2::new(0.0, 25.0),
-                                    Align2::CENTER_CENTER,
-                                    mixer::fmt_db(ch.volume()),
-                                    egui::FontId::proportional(9.5),
-                                    if ch.active() {
-                                        theme::muted()
-                                    } else {
-                                        theme::muted().linear_multiply(0.5)
+                                let r = mixer::strip(
+                                    ui,
+                                    rect,
+                                    &mut mixer::StripState {
+                                        id: egui::Id::new(("strip", &ch.id)),
+                                        name: &name,
+                                        gain: ch.volume(),
+                                        muted: ch.muted(),
+                                        solo: false,
+                                        monitor: monitors.get(&ch.id).copied().unwrap_or(0),
+                                        colour: None,
+                                        mute_t,
+                                        active: ch.active(),
+                                        meter: st,
                                     },
                                 );
-                                let body = Rect::from_min_max(
-                                    rect.min + Vec2::new(8.0, 36.0),
-                                    rect.max - Vec2::new(8.0, 34.0),
-                                );
-                                let meter_rect =
-                                    Rect::from_min_size(body.min, Vec2::new(34.0, body.height()));
-                                let fader_rect = Rect::from_min_max(
-                                    Pos2::new(meter_rect.right() + 6.0, body.top() + 9.0),
-                                    Pos2::new(body.right(), body.bottom()),
-                                );
-                                mixer::meter(ui, meter_rect, st, true, mute_t, ch.active());
-                                let f = mixer::fader(
-                                    ui,
-                                    fader_rect,
-                                    egui::Id::new(("fader", &ch.id)),
-                                    st,
-                                    ch.volume(),
-                                    true,
-                                    mute_t,
-                                );
-                                if let Some(g) = f.new_gain {
+                                if let Some(g) = r.new_gain {
                                     set_volume.push((ch.id.clone(), g));
                                 }
-                                f.response.context_menu(|ui| {
+                                if r.mute_clicked {
+                                    ch.set_muted(!ch.muted());
+                                }
+                                if r.monitor_clicked {
+                                    toggle_monitor = Some(ch.id.clone());
+                                }
+                                r.response.context_menu(|ui| {
                                     strip_menu(
                                         ui,
                                         ch,
@@ -4054,31 +4132,15 @@ impl FerrousApp {
                                         &mut start_rename,
                                     )
                                 });
-                                let btn_row = Rect::from_min_max(
-                                    Pos2::new(rect.left() + 6.0, rect.bottom() - 30.0),
-                                    Pos2::new(rect.right() - 6.0, rect.bottom() - 6.0),
-                                );
-                                ui.scope_builder(egui::UiBuilder::new().max_rect(btn_row), |ui| {
-                                    ui.horizontal_centered(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 3.0;
-                                        if mute_button(ui, ch.muted(), mute_t).clicked() {
-                                            ch.set_muted(!ch.muted());
-                                        }
-                                        if monitor_button(
-                                            ui,
-                                            monitors.get(&ch.id).copied().unwrap_or(0),
-                                        )
-                                        .clicked()
-                                        {
-                                            toggle_monitor = Some(ch.id.clone());
-                                        }
-                                        if icon_button(ui, "⚙", false)
-                                            .on_hover_text("Filters, tracks, monitoring")
-                                            .clicked()
-                                        {
-                                            open_props = Some(ch.id.clone());
-                                        }
-                                    });
+                                r.fader.context_menu(|ui| {
+                                    strip_menu(
+                                        ui,
+                                        ch,
+                                        &mut set_volume,
+                                        &mut open_props,
+                                        &mut toggle_layout,
+                                        &mut start_rename,
+                                    )
                                 });
                                 ui.add_space(4.0);
                             }
@@ -5090,28 +5152,22 @@ impl FerrousApp {
             &mut self.layout.tree,
             egui_stack::DockState::new(Vec::new()),
         );
-        // A tile holding one dock shows no tab bar, just a small title in its corner (the strip it
-        // sits in is the drag handle); a tile holding several keeps its tabs to switch between.
-        let mut solo = std::collections::HashSet::new();
+        // Every dock keeps its tab header, even alone in its tile: it names the dock, carries the
+        // close/float actions and is the drag handle. Hiding it left a single tile with only a tiny
+        // corner label, which is why the window never matched the design's one-shell look.
         for (_, leaf) in tree.iter_leaves_mut() {
-            let one = leaf.tabs.len() == 1;
-            leaf.tab_bar_hidden = one;
-            if one {
-                solo.insert(leaf.tabs[0]);
-            }
+            leaf.tab_bar_hidden = false;
         }
         let mut viewer = DockViewer {
             app: self,
             mates,
             closed: Vec::new(),
             locked,
-            solo,
-            close: Vec::new(),
         };
         egui_stack::DockArea::new(&mut tree)
             .id(egui::Id::new("ember_docks"))
             .style(style)
-            .hidable_tab_bars(true)
+            .hidable_tab_bars(false)
             .tab_context_menus(false)
             .draggable_tabs(!locked)
             .show_close_buttons(!locked)
@@ -5120,16 +5176,11 @@ impl FerrousApp {
             .show_window_collapse_buttons(false)
             .show_inside(ui, &mut viewer);
         let closed = std::mem::take(&mut viewer.closed);
-        let close = std::mem::take(&mut viewer.close);
         self.layout.tree = tree;
         for (d, mate) in closed {
             if let Some(m) = mate {
                 self.layout.set_anchor(d, m);
             }
-        }
-        // Closed from a corner title's ✕ (tiles without a tab bar).
-        for d in close {
-            self.layout.close(d);
         }
         self.layout.ensure_preview();
         // `DockArea` changes the tree in place (tab drags and drops, splits, tab switches,
@@ -5304,7 +5355,7 @@ impl FerrousApp {
     fn canvas_dock(&mut self, ui: &mut egui::Ui, d: crate::layout::Dock) {
         match d {
             crate::layout::Dock::Vertical => {
-                let full = ui.available_rect_before_wrap().shrink(4.0);
+                let full = ui.available_rect_before_wrap().shrink(1.0);
                 let Some((vw, vh)) = self.vertical_size() else {
                     ui.vertical_centered(|ui| {
                         ui.add_space(full.height() / 2.0 - 30.0);
@@ -5335,7 +5386,7 @@ impl FerrousApp {
     }
 
     fn central(&mut self, ui: &mut egui::Ui) {
-        let full = ui.available_rect_before_wrap().shrink(4.0);
+        let full = ui.available_rect_before_wrap().shrink(1.0);
         if !self.studio_mode {
             self.preview(ui, full);
             if self.edit_scene().items.is_empty() && self.settings.ui.preview_enabled {
@@ -5417,25 +5468,43 @@ impl FerrousApp {
         let (cw, ch) = self.canvas_size();
         let scale = (avail.width() / cw).min(avail.height() / ch).max(0.01);
         let rect = Rect::from_center_size(avail.center(), Vec2::new(cw * scale, ch * scale));
+        let rounding = (theme::radius() - 4.0).max(2.0);
         let painter = ui.painter_at(rect.expand(4.0));
-        painter.rect_filled(rect, 0, Color32::BLACK);
+        painter.rect_filled(rect, rounding, Color32::BLACK);
         self.note_preview_drawn(ui, rect, false);
         if !self.settings.ui.preview_enabled {
             self.preview_disabled_overlay(ui, rect);
         } else if let Some(id) = self.program_texture() {
-            painter.image(
-                id,
+            paint_canvas_image(&painter, rect, rounding, id);
+        }
+        // A light ring inside the picture, not a purple frame around it.
+        painter.rect_stroke(
+            rect.shrink(0.5),
+            rounding,
+            Stroke::new(1.0, theme::line_soft()),
+            StrokeKind::Inside,
+        );
+        let st = self.engine.status();
+        canvas_badge(
+            &painter,
+            rect,
+            BadgeCorner::TopLeft,
+            "PROGRAM",
+            Some(if st.streaming.active {
+                theme::live()
+            } else {
+                theme::ok()
+            }),
+        );
+        if rect.width() > 220.0 {
+            canvas_badge(
+                &painter,
                 rect,
-                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                Color32::WHITE,
+                BadgeCorner::BottomRight,
+                &format!("{:.1} fps", st.fps),
+                None,
             );
         }
-        painter.rect_stroke(
-            rect,
-            0,
-            Stroke::new(1.5, theme::live()),
-            StrokeKind::Outside,
-        );
     }
 
     /// Remembers how many pixels wide a preview was drawn this frame, so the
@@ -5593,6 +5662,7 @@ impl FerrousApp {
         let scale = (avail.width() / cw).min(avail.height() / ch).max(0.01);
         let size = Vec2::new(cw * scale, ch * scale);
         let rect = Rect::from_center_size(avail.center(), size);
+        let rounding = (theme::radius() - 4.0).max(2.0);
         // Interact over the whole pane so handles that stick out past the
         // canvas (the rotation knob of an item at the top edge) still work.
         ui.allocate_rect(rect, Sense::hover());
@@ -5603,7 +5673,7 @@ impl FerrousApp {
         );
         let painter = ui.painter_at(avail);
 
-        painter.rect_filled(rect, 0, Color32::BLACK);
+        painter.rect_filled(rect, rounding, Color32::BLACK);
         self.note_preview_drawn(ui, rect, vert);
         let tex = if vert {
             self.window_vertical
@@ -5617,12 +5687,7 @@ impl FerrousApp {
         if !self.settings.ui.preview_enabled {
             self.preview_disabled_overlay(ui, rect);
         } else if let Some(tex) = tex {
-            painter.image(
-                tex,
-                rect,
-                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                Color32::WHITE,
-            );
+            paint_canvas_image(&painter, rect, rounding, tex);
         } else {
             painter.text(
                 rect.center(),
@@ -5633,11 +5698,42 @@ impl FerrousApp {
             );
         }
         painter.rect_stroke(
-            rect,
-            0,
-            Stroke::new(1.0, theme::border()),
-            StrokeKind::Outside,
+            rect.shrink(0.5),
+            rounding,
+            Stroke::new(1.0, theme::line_soft()),
+            StrokeKind::Inside,
         );
+        let program = !vert && !self.studio_mode;
+        canvas_badge(
+            &painter,
+            rect,
+            BadgeCorner::TopLeft,
+            if vert {
+                "VERTICAL"
+            } else if program {
+                "PROGRAM"
+            } else {
+                "PREVIEW"
+            },
+            if program {
+                Some(if self.engine.is_streaming() {
+                    theme::live()
+                } else {
+                    theme::ok()
+                })
+            } else {
+                None
+            },
+        );
+        if rect.width() > 220.0 {
+            canvas_badge(
+                &painter,
+                rect,
+                BadgeCorner::BottomRight,
+                &format!("{:.1} fps", self.engine.status().fps),
+                None,
+            );
+        }
 
         let to_screen = |x: f32, y: f32| Pos2::new(rect.left() + x * scale, rect.top() + y * scale);
         let to_canvas =
@@ -7011,17 +7107,21 @@ impl eframe::App for FerrousApp {
         self.tick(&ctx);
 
         egui::Panel::top("top")
+            .exact_size(46.0)
+            .show_separator_line(false)
             .frame(
                 egui::Frame::new()
                     .fill(theme::chrome())
-                    .inner_margin(egui::Margin::symmetric(12, 8)),
+                    .inner_margin(egui::Margin::symmetric(12, 0)),
             )
             .show(ui, |ui| self.top_bar(ui));
         egui::Panel::bottom("status")
+            .exact_size(30.0)
+            .show_separator_line(false)
             .frame(
                 egui::Frame::new()
                     .fill(theme::chrome())
-                    .inner_margin(egui::Margin::symmetric(12, 4)),
+                    .inner_margin(egui::Margin::symmetric(12, 0)),
             )
             .show(ui, |ui| self.status_bar(ui));
         egui::CentralPanel::default()
@@ -7372,70 +7472,80 @@ fn open_folder(path: &std::path::Path) {
     let _ = std::process::Command::new("xdg-open").arg(path).spawn();
 }
 
+/// Which corner of the preview a HUD badge sits in.
+#[derive(Clone, Copy)]
+enum BadgeCorner {
+    TopLeft,
+    BottomRight,
+}
+
+/// A small translucent canvas HUD badge, optionally with a live LED dot.
+fn canvas_badge(
+    painter: &egui::Painter,
+    canvas: Rect,
+    corner: BadgeCorner,
+    text: &str,
+    led: Option<Color32>,
+) {
+    let font = theme::font_ui(9.5);
+    let galley = painter.layout_no_wrap(text.to_owned(), font, Color32::from_white_alpha(224));
+    let dot = if led.is_some() { 11.0 } else { 0.0 };
+    let size = Vec2::new(galley.size().x + dot + 16.0, 21.0);
+    let bounds = canvas.shrink(12.0);
+    if bounds.width() < size.x + 2.0 || bounds.height() < size.y {
+        return;
+    }
+    let min = match corner {
+        BadgeCorner::TopLeft => bounds.left_top(),
+        BadgeCorner::BottomRight => bounds.right_bottom() - size,
+    };
+    let rect = Rect::from_min_size(min, size);
+    painter.rect_filled(rect, 5.0, Color32::from_rgba_unmultiplied(6, 10, 16, 158));
+    let mut x = rect.left() + 8.0;
+    if let Some(color) = led {
+        painter.circle_filled(Pos2::new(x + 3.0, rect.center().y), 3.0, color);
+        x += dot;
+    }
+    painter.galley(
+        Pos2::new(x, rect.center().y - galley.size().y / 2.0),
+        galley,
+        Color32::from_white_alpha(224),
+    );
+}
+
+/// A textured rectangle with rounded corners (the preview picture inside its light ring).
+fn paint_canvas_image(painter: &egui::Painter, rect: Rect, rounding: f32, tex: egui::TextureId) {
+    let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+    painter.add(egui::Shape::Rect(
+        egui::epaint::RectShape::filled(rect, rounding, Color32::WHITE).with_texture(tex, uv),
+    ));
+}
+
+/// The small bordered build-version chip next to the brand name.
+fn version_chip(ui: &mut egui::Ui, version: &str) {
+    egui::Frame::new()
+        .stroke(Stroke::new(1.0, theme::line_soft()))
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(egui::Margin::symmetric(5, 1))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(version)
+                    .font(theme::font_ui(9.5))
+                    .color(theme::faint()),
+            );
+        });
+}
+
 struct DockViewer<'a> {
     app: &'a mut FerrousApp,
     /// Each dock's panel-mate at the start of the frame.
     mates: std::collections::HashMap<crate::layout::Dock, crate::layout::Dock>,
     closed: Vec<(crate::layout::Dock, Option<crate::layout::Dock>)>,
     locked: bool,
-    /// Docks alone in their tile: drawn with a corner title instead of a tab bar.
-    solo: std::collections::HashSet<crate::layout::Dock>,
-    /// Docks closed from a corner title this frame (closed after the dock area is drawn).
-    close: Vec<crate::layout::Dock>,
 }
 
-impl DockViewer<'_> {
-    /// The title of a dock alone in its tile: small, in the strip that is also its drag handle,
-    /// with a ✕ while the pointer is over the tile (if it may be closed).
-    fn corner_title(&mut self, ui: &mut egui::Ui, tab: &mut crate::layout::Dock) {
-        use egui_stack::TabViewer as _;
-        let title = self.title(tab).text().to_string();
-        let (row, _) = ui.allocate_exact_size(
-            Vec2::new(ui.available_width(), CORNER_TITLE_H),
-            Sense::hover(),
-        );
-        // On a near-solid chip, so it reads on every theme (glass themes put the tile over bright glows).
-        let galley =
-            ui.painter()
-                .layout_no_wrap(title, egui::FontId::proportional(11.0), theme::muted());
-        let text_pos = row.left_center() + Vec2::new(5.0, -galley.size().y / 2.0);
-        let chip = Rect::from_min_size(text_pos, galley.size()).expand2(Vec2::new(4.0, 1.0));
-        ui.painter()
-            .rect_filled(chip, 3, theme::panel().gamma_multiply(0.9));
-        ui.painter().galley(text_pos, galley, theme::muted());
-        let tile = ui.max_rect().union(row);
-        // The raw pointer position, not `rect_contains_pointer`: once the ✕ (its own layer) is under the
-        // pointer the tile no longer counts as hovered, so the ✕ vanished, came back the next frame and
-        // flickered with the drag cursor instead of taking the click.
-        let over = ui
-            .ctx()
-            .pointer_latest_pos()
-            .is_some_and(|p| tile.contains(p) && ui.clip_rect().contains(p));
-        if self.is_closeable(tab) && over {
-            // Its own layer above the tile: the drag handle under it would otherwise take the click.
-            let pos = row.right_top() - Vec2::new(20.0, 0.0);
-            let clicked = egui::Area::new(egui::Id::new(("dock_close", tab.id(), ui.id())))
-                .order(egui::Order::Middle)
-                .fixed_pos(pos)
-                .show(ui.ctx(), |ui| {
-                    ui.add_sized(
-                        [18.0, CORNER_TITLE_H],
-                        egui::Button::new(RichText::new("✕").size(10.0).color(theme::muted()))
-                            .frame(false),
-                    )
-                    .on_hover_text("Close")
-                })
-                .inner
-                .clicked();
-            if clicked {
-                self.closed.push((*tab, self.mates.get(tab).copied()));
-                self.close.push(*tab);
-            }
-        }
-    }
-}
-
-/// Height of a corner title (see `DockViewer::corner_title`): also the hidden tab bar's drag strip.
+/// Height of the hidden tab bar's drag strip, kept for the dock style. Tab bars are not hidden any
+/// more, so this only feeds `layout::style`.
 pub const CORNER_TITLE_H: f32 = 16.0;
 
 impl egui_stack::TabViewer for DockViewer<'_> {
@@ -7477,9 +7587,9 @@ impl egui_stack::TabViewer for DockViewer<'_> {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {
-        if self.solo.contains(tab) {
-            self.corner_title(ui, tab);
-        }
+        // The tab body paints the flat glass film; this adds the concept's top-to-bottom falloff
+        // and lit top/left edge before the content, so it sits behind rows and controls.
+        theme::glass_body(ui.painter(), ui.max_rect(), theme::radius());
         if let crate::layout::Dock::Custom(id) = *tab {
             self.app.custom_dock(ui, id);
         } else if tab.is_canvas() {

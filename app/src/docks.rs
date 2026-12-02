@@ -347,6 +347,7 @@ const STAT_GROUPS: &[(&str, &[(&str, &str)])] = &[
             ("sys_cpu", "System CPU"),
             ("sys_mem", "System memory"),
             ("gpu", "GPU usage"),
+            ("gpu_engines", "GPU engine breakdown"),
             ("vram", "GPU memory (VRAM)"),
         ],
     ),
@@ -580,6 +581,52 @@ fn level(v: f32, warn: f32, bad: f32) -> Color32 {
     }
 }
 
+/// Engine order in the GPU breakdown: the engines people watch first, then anything unknown.
+fn gpu_engine_rank(name: &str) -> usize {
+    [
+        "3D",
+        "Copy",
+        "VideoEncode",
+        "VideoDecode",
+        "Compute",
+        "VideoProcessing",
+    ]
+    .iter()
+    .position(|e| *e == name)
+    .unwrap_or(usize::MAX)
+}
+
+/// "VideoEncode" reads better with a space; the other engine names are already plain.
+fn gpu_engine_label(name: &str) -> String {
+    match name {
+        "VideoEncode" => "Video Encode".into(),
+        "VideoDecode" => "Video Decode".into(),
+        "VideoProcessing" => "Video Processing".into(),
+        _ => name.to_string(),
+    }
+}
+
+/// Ferrous's engine breakdown as one line ("3D 12% · Copy 35% · ..."), in a stable order.
+fn gpu_engines_line(engines: &HashMap<String, f32>) -> Option<String> {
+    if engines.is_empty() {
+        return None;
+    }
+    let mut list: Vec<(&String, f32)> = engines.iter().map(|(k, v)| (k, *v)).collect();
+    list.sort_by(|a, b| {
+        gpu_engine_rank(a.0)
+            .cmp(&gpu_engine_rank(b.0))
+            .then_with(|| a.0.cmp(b.0))
+    });
+    Some(
+        list.iter()
+            .map(|(k, v)| format!("{} {v:.0}%", gpu_engine_label(k)))
+            .collect::<Vec<_>>()
+            .join(" · "),
+    )
+}
+
+const GPU_ENGINES_HINT: &str = "Ferrous Studio's shares of the same Task Manager \"GPU Engine\" counters. 3D is render and composite work, Copy is texture copies and readbacks, and Video Encode/Decode are the graphics card's hardware codec engines.";
+
 pub fn stats_dock(
     ui: &mut egui::Ui,
     s: &StatsInput<'_>,
@@ -693,6 +740,11 @@ pub fn stats_dock(
                     row = row.hint("The graphics card is running at a low clock while busy, which makes it slower and look more loaded than it is. In the NVIDIA Control Panel, Manage 3D settings, Program Settings, add Ferrous Studio and set Power management mode to Prefer maximum performance.");
                 }
                 g.push(row);
+            }
+        }
+        if on("gpu_engines") {
+            if let Some(line) = gpu_engines_line(&sys.own_gpu_engines) {
+                g.push(Stat::Pair("GPU engines".into(), RichText::new(line), None).hint(GPU_ENGINES_HINT));
             }
         }
         if on("sys_cpu") {
@@ -1045,6 +1097,17 @@ pub fn perf_dock(
             .size(10.0)
             .color(theme::muted()),
     );
+    if let Some(line) = gpu_engines_line(&sys.own_gpu_engines) {
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!("GPU engines: {line}"))
+                    .size(10.0)
+                    .color(theme::muted()),
+            )
+            .truncate(),
+        )
+        .on_hover_text(GPU_ENGINES_HINT);
+    }
     ui.add_space(6.0);
     let mut order: Vec<&PerfRow> = rows.iter().collect();
     if st.sort_by_cost {
