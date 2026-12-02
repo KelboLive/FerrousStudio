@@ -3,7 +3,7 @@
 Newest first. Each entry lists what changed for users; the detail and test evidence live in
 [`docs/PROGRESS.md`](docs/PROGRESS.md).
 
-## Unreleased - the interface styles release
+## v1.1.5 - the interface styles release
 
 The old theme list is gone. The three concept directions are now the only styles, and each one is a
 complete look.
