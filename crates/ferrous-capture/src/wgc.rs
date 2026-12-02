@@ -459,14 +459,59 @@ fn frame_gap(canvas_fps: u32, max_fps: u32) -> std::time::Duration {
     }
 }
 
-/// The OS-side capture throttle. `accept_frame` still paces exactly; this only stops Windows from
-/// producing and copying every display refresh when the cap is lower. Uncapped keeps the default.
-fn minimum_update_interval(gap: std::time::Duration) -> MinimumUpdateIntervalSettings {
-    if gap.is_zero() {
-        MinimumUpdateIntervalSettings::Default
-    } else {
-        MinimumUpdateIntervalSettings::Custom(gap)
+/// One display refresh of tolerance: the OS compares against whole refreshes, so the request must sit
+/// just *below* the k-th refresh, never on it.
+const INTERVAL_SLOP: std::time::Duration = std::time::Duration::from_millis(1);
+
+/// How far above the cap the delivered rate must stay, so one late or missed compositor tick cannot
+/// drop the accepted rate below the cap.
+const DELIVERY_HEADROOM: f64 = 1.10;
+
+/// How many display refreshes each delivered frame may span. `MinUpdateInterval` is measured in
+/// whole refreshes, so `refresh / k` is the rate the OS will actually deliver: on a 144 Hz display a
+/// 16.7 ms request delivers every 3rd refresh (48/s), not 60.
+fn refreshes_per_frame(refresh_hz: u32, target_fps: f64) -> u32 {
+    if refresh_hz == 0 || target_fps <= 0.0 {
+        return 1;
     }
+    let hz = f64::from(refresh_hz);
+    let mut k = (hz / target_fps).floor().max(1.0) as u32;
+    while k > 1 && hz / f64::from(k) < target_fps * DELIVERY_HEADROOM {
+        k -= 1;
+    }
+    k
+}
+
+/// The OS-side capture throttle, as a whole number of display refreshes. `accept_frame` still paces
+/// exactly; this only stops Windows from producing and copying every display refresh when the cap is
+/// lower. Keep the delivered rate above the cap with headroom, because the OS rounds the interval up
+/// to a whole refresh and a single missed tick must not starve `accept_frame`.
+///
+/// `MinUpdateInterval` only exists on Windows 11 24H2 and later; asking for it on an older build
+/// makes the capture refuse to start, so fall back to the default there.
+fn minimum_update_interval(
+    gap: std::time::Duration,
+    refresh_hz: u32,
+) -> MinimumUpdateIntervalSettings {
+    if !GraphicsCaptureApi::is_minimum_update_interval_supported().unwrap_or(false) {
+        return MinimumUpdateIntervalSettings::Default;
+    }
+    let interval = if gap.is_zero() {
+        // Uncapped. 24H2's 16 ms default is a 60 fps ceiling; 1 ms is the documented floor, so the
+        // session delivers every refresh.
+        std::time::Duration::from_millis(1)
+    } else if refresh_hz == 0 {
+        gap
+    } else {
+        let period = std::time::Duration::from_secs_f64(1.0 / f64::from(refresh_hz));
+        let target = 1.0 / gap.as_secs_f64();
+        period * refreshes_per_frame(refresh_hz, target)
+    };
+    MinimumUpdateIntervalSettings::Custom(
+        interval
+            .saturating_sub(INTERVAL_SLOP)
+            .max(std::time::Duration::from_millis(1)),
+    )
 }
 
 /// A display frame that lands a hair before its slot still counts: without the slack a 60 fps cap
@@ -522,6 +567,7 @@ fn cursor(on: bool) -> CursorCaptureSettings {
 impl WgcSource {
     fn start<T>(
         item: T,
+        refresh_hz: u32,
         capture_cursor: bool,
         canvas_fps: u32,
         max_fps: u32,
@@ -551,7 +597,7 @@ impl WgcSource {
         // Ask Windows not to produce/copy frames faster than the source cap. `accept_frame` still
         // does the exact pacing, but without this the WGC frame pool copies every display refresh
         // (a 1440p/144 Hz copy is real GPU work) even though most frames are dropped here.
-        let min_interval = minimum_update_interval(shared.frame_gap);
+        let min_interval = minimum_update_interval(shared.frame_gap, refresh_hz);
         let settings = Settings::new(
             item,
             cursor(capture_cursor),
@@ -589,7 +635,15 @@ impl WgcSource {
             .or_else(|| Monitor::primary().ok())
             .ok_or_else(|| anyhow::anyhow!("no monitor found"))?;
         // A display keeps making CPU frames when unpolled (unchanged behaviour).
-        Self::start(monitor, capture_cursor, canvas_fps, max_fps, false)
+        let refresh_hz = monitor.refresh_rate().unwrap_or(0);
+        Self::start(
+            monitor,
+            refresh_hz,
+            capture_cursor,
+            canvas_fps,
+            max_fps,
+            false,
+        )
     }
 
     pub fn window(
@@ -603,7 +657,18 @@ impl WgcSource {
         }
         let window = Window::from_contains_name(title_contains)
             .map_err(|_| anyhow::anyhow!("window \"{title_contains}\" not found"))?;
-        Self::start(window, capture_cursor, canvas_fps, max_fps, true)
+        let refresh_hz = window
+            .monitor()
+            .and_then(|m| m.refresh_rate().ok())
+            .unwrap_or(0);
+        Self::start(
+            window,
+            refresh_hz,
+            capture_cursor,
+            canvas_fps,
+            max_fps,
+            true,
+        )
     }
 }
 
@@ -928,7 +993,14 @@ impl GameSource {
                                     .collect::<String>()
                             );
                             Found::Started(
-                                WgcSource::start(w, cursor, fps, max_fps, true),
+                                WgcSource::start(
+                                    w,
+                                    w.monitor().and_then(|m| m.refresh_rate().ok()).unwrap_or(0),
+                                    cursor,
+                                    fps,
+                                    max_fps,
+                                    true,
+                                ),
                                 ident.0,
                                 ident.1,
                             )
@@ -1073,16 +1145,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_os_capture_is_throttled_to_the_requested_gap() {
-        assert!(matches!(
-            minimum_update_interval(std::time::Duration::ZERO),
-            MinimumUpdateIntervalSettings::Default
-        ));
-        match minimum_update_interval(std::time::Duration::from_millis(16)) {
-            MinimumUpdateIntervalSettings::Custom(gap) => {
-                assert_eq!(gap, std::time::Duration::from_millis(16));
+    fn the_os_throttle_matches_the_documented_shape() {
+        // Uncapped asks for the 1 ms floor, not the 24H2 default (a 60 fps ceiling).
+        let uncapped = minimum_update_interval(std::time::Duration::ZERO, 240);
+        if GraphicsCaptureApi::is_minimum_update_interval_supported().unwrap_or(false) {
+            match uncapped {
+                MinimumUpdateIntervalSettings::Custom(interval) => {
+                    assert_eq!(interval, std::time::Duration::from_millis(1));
+                }
+                _ => panic!("expected a custom capture interval"),
             }
-            _ => panic!("expected a custom capture interval"),
+        } else {
+            assert!(matches!(uncapped, MinimumUpdateIntervalSettings::Default));
         }
     }
 
@@ -1099,12 +1173,23 @@ mod tests {
         assert_eq!(frame_gap(0, 0), std::time::Duration::ZERO);
     }
 
-    /// Frames accepted by the cap in a one-second window of arrivals on a `refresh_hz` display.
-    fn accepted_per_second(refresh_hz: u32, canvas_fps: u32, max_fps: u32) -> usize {
+    /// The rate the OS delivers for `interval` on `refresh_hz`: delivery lands on refresh
+    /// boundaries, so the interval rounds up to a whole number of refreshes.
+    fn os_delivered_per_second(refresh_hz: f64, interval: std::time::Duration) -> f64 {
+        if refresh_hz <= 0.0 {
+            return 0.0;
+        }
+        let period = 1.0 / refresh_hz;
+        refresh_hz / (interval.as_secs_f64() / period).ceil().max(1.0)
+    }
+
+    /// Frames accepted by the cap in a one-second window of arrivals at `arrival_hz`.
+    fn accepted_per_second(arrival_hz: f64, canvas_fps: u32, max_fps: u32) -> usize {
         let gap = frame_gap(canvas_fps, max_fps);
         let start = std::time::Instant::now();
-        let period = std::time::Duration::from_secs_f64(1.0 / f64::from(refresh_hz));
-        let (mut next, mut accepted, mut i) = (None, 0, 0u32);
+        let period = std::time::Duration::from_secs_f64(1.0 / arrival_hz);
+        let (mut next, mut accepted) = (None, 0);
+        let mut i = 0u32;
         loop {
             let now = start + period * i;
             if now > start + std::time::Duration::from_secs(1) {
@@ -1118,10 +1203,40 @@ mod tests {
         }
     }
 
+    /// The OS throttle must leave enough arrivals that `accept_frame` can still take 60 a second.
+    /// A `Custom(16.67ms)` request on 144 Hz delivers only 48/s, which is the bug this guards.
     #[test]
-    fn a_60_fps_cap_holds_at_any_refresh_rate() {
+    fn the_os_throttle_never_starves_the_sixty_fps_cap() {
+        let supported = GraphicsCaptureApi::is_minimum_update_interval_supported().unwrap_or(false);
+        for hz in [60u32, 75, 90, 100, 120, 144, 165, 240, 360] {
+            let gap = frame_gap(60, 0);
+            let delivered = match minimum_update_interval(gap, hz) {
+                MinimumUpdateIntervalSettings::Custom(interval) => {
+                    let delivered = os_delivered_per_second(f64::from(hz), interval);
+                    assert!(
+                        delivered >= 60.0,
+                        "{hz} Hz: OS delivers {delivered:.1}/s for {interval:?}"
+                    );
+                    delivered
+                }
+                MinimumUpdateIntervalSettings::Default => {
+                    // Older Windows cannot throttle; every refresh is delivered.
+                    assert!(!supported, "{hz} Hz: unexpected default interval");
+                    f64::from(hz)
+                }
+            };
+            let n = accepted_per_second(delivered, 60, 0);
+            assert!(
+                (59..=61).contains(&n),
+                "{hz} Hz: accepted {n} frames in a second from {delivered:.1} arrivals"
+            );
+        }
+    }
+
+    #[test]
+    fn a_60_fps_cap_holds_when_every_refresh_arrives() {
         for hz in [60, 75, 90, 144, 165] {
-            let n = accepted_per_second(hz, 60, 0);
+            let n = accepted_per_second(f64::from(hz), 60, 0);
             assert!(
                 (59..=61).contains(&n),
                 "{hz} Hz display, 60 fps target: accepted {n} frames in a second, expected 60 ± 1"
@@ -1132,14 +1247,14 @@ mod tests {
     #[test]
     fn a_sources_own_max_fps_still_wins() {
         for hz in [60, 144, 165] {
-            let n = accepted_per_second(hz, 60, 30);
+            let n = accepted_per_second(f64::from(hz), 60, 30);
             assert!(
                 (29..=31).contains(&n),
                 "{hz} Hz display, 30 fps source limit: accepted {n} frames, expected 30 ± 1"
             );
         }
         // No canvas rate: the source limit alone applies.
-        assert!((29..=31).contains(&accepted_per_second(144, 0, 30)));
+        assert!((29..=31).contains(&accepted_per_second(144.0, 0, 30)));
     }
 
     #[test]
