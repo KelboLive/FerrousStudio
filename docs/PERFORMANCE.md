@@ -134,7 +134,9 @@ before it reports a rate, and repeated one-shot calls produced bogus spikes.
 An early reading from 1.1.6, as measurement guidance rather than a diagnosis: a 2560×1440 Display
 Capture on a 240 Hz HDR display measured about 19–23 % **3D** with **Copy**, **Video Encode** and
 **Video Decode** at 0, and lowering the source or canvas cap did not reduce it. Treat that as a
-baseline and compare a change against it rather than assuming it identifies a cause.
+baseline and compare a change against it rather than assuming it identifies a cause. The sampled
+rows, the capture paths still to measure and the reproduction steps are in
+[`CAPTURE-GPU-MATRIX.md`](CAPTURE-GPU-MATRIX.md).
 
 For logs, set the environment variables before starting the app:
 
