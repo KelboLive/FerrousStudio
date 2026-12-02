@@ -1312,6 +1312,15 @@ fn encoder_can_encode(name: &str) -> bool {
             .unwrap_or(false)
 }
 
+/// Media Foundation can enumerate `h264_mf` on a GPU-less CI runner and still fail at 1440p, so
+/// these hardware recording tests are opt-in on CI (`FERROUS_TEST_HARDWARE=1`).
+fn hardware_recording_available() -> bool {
+    if std::env::var_os("CI").is_some() && std::env::var_os("FERROUS_TEST_HARDWARE").is_none() {
+        return false;
+    }
+    encoder_can_encode("h264_mf")
+}
+
 /// A static 1440p BMP with smooth detail at several scales (band-limited, so the GPU's triangular
 /// scaler and the CPU converter see the same content), identical in both runs.
 fn static_pattern_bmp(dir: &Path) -> PathBuf {
@@ -1485,7 +1494,7 @@ fn scaled_gpu_nv12_records_1440p_canvas_to_1080p() {
     }
     // The zero-copy path is NV12, which only hardware encoders take. Media Foundation's runs on this
     // host; skip where FFmpeg wasn't built with it.
-    if !encoder_can_encode("h264_mf") {
+    if !hardware_recording_available() {
         eprintln!("no NV12-capable software-accessible encoder (h264_mf); skipping");
         return;
     }
@@ -1574,7 +1583,7 @@ fn two_gpu_nv12_outputs_get_their_own_size_in_one_frame() {
         eprintln!("ffmpeg not found; skipping");
         return;
     }
-    if !encoder_can_encode("h264_mf") {
+    if !hardware_recording_available() {
         eprintln!("no NV12-capable software-accessible encoder (h264_mf); skipping");
         return;
     }

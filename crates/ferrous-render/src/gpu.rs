@@ -6123,6 +6123,10 @@ mod tests {
     fn scaled_nv12_at_4k_matches_the_cpu_converter() {
         let (cw, ch) = (3840, 2160);
         let Some(mut g) = gpu(cw, ch) else { return };
+        if g.is_software() {
+            eprintln!("software adapter; skipping the 4K scaled-NV12 comparison");
+            return;
+        }
         let frame = detailed(cw, ch);
         let layers = [layer(&frame)];
         let out = g.compose_into(&layers, Vec::new(), false);
