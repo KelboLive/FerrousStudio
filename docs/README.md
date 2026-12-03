@@ -15,3 +15,13 @@ install or build it. The documents here go deeper.
 | [PERFORMANCE-AUDIT.md](PERFORMANCE-AUDIT.md) | Measured before/after costs and the open performance items, by area. |
 | [PIPELINE-REBUILD-BRIEF.md](PIPELINE-REBUILD-BRIEF.md) | What an OBS pipeline audit found, how it maps to Ferrous, and the rebuild backlog with acceptance criteria. |
 | [BEYOND-OBS.md](BEYOND-OBS.md) | Designs that go further than OBS: shared encoder fabric, damage compositing, held-frame capture, filter fusion, GPU media, plugin isolation and more. |
+| [STARTUP-UI-BUDGET.md](STARTUP-UI-BUDGET.md) | Launch-time and idle-UI budget: GPU preview, lazy pipelines, deferred startup work, idle repaint, dock/backdrop caching, and the Qt shell notes. |
+| [GPU-BUDGET.md](GPU-BUDGET.md) | The binding rule for all pipeline, startup and UI work: no change may raise app GPU usage; includes the task classification and the before/after measurement protocol. |
+| [REBUILD-PROGRESS.md](REBUILD-PROGRESS.md) | One-page handoff: what the pipeline and Qt rebuild have landed, what is in flight, the next queue and pending decisions. |
+| [PLUGIN-ISOLATION.md](PLUGIN-ISOLATION.md) | Plugin-host crash recovery and D3D device-loss recovery: milestones, watchdogs, tests and blockers. |
+| [QT-DECISIONS.md](QT-DECISIONS.md) | Phase-1 Qt shell decisions: QML, the Rust FFI, KDDW docking, the shared-texture preview and WebView2. |
+| [QT-UI-INVENTORY.md](QT-UI-INVENTORY.md) | Every dock, widget, theme token and platform feature mapped to QML, with effort and risks. |
+| [QT-ENGINE-ABI.md](QT-ENGINE-ABI.md) | The C ABI between the Rust engine and a C++/QML shell: lifecycle, events, preview and threading. |
+| [QT-LICENSING.md](QT-LICENSING.md) | Shipping Qt under LGPLv3 in a GPL-3.0 app: modules, obligations, deployment and a release checklist. |
+| [QT-PACKAGING.md](QT-PACKAGING.md) | Packaging the Qt shell: `windeployqt`, the KDDW QML module, licences and the portable zip. |
+| [QT-CI.md](QT-CI.md) | The Windows CI job that builds, packages and validates the Qt shell without a GPU. |
