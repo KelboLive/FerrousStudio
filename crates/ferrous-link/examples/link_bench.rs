@@ -188,4 +188,5 @@ fn main() {
         bytes as f64 * 8.0 / el / 1e6,
         lat_sum / lat_n.max(1),
     );
+    println!("receive timing: {}", rx.stats.stats_line());
 }

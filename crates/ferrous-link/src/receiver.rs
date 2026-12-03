@@ -17,22 +17,236 @@ use crate::codec::{self, LosslessDecoder};
 use crate::discovery;
 use crate::native;
 use crate::protocol::{self, kind, Cipher, CodecKind, Hello};
+use crate::timing::{Clock, FrameStamp, LatencyWindow, DISPLAY_LATE_US};
 
 pub type AudioSink = Arc<dyn Fn(&[f32]) + Send + Sync>;
 
-#[derive(Default)]
+/// Live numbers for the UI, the stats dock and the B11 latency budget.
+///
+/// # Receive-path timing (B11)
+///
+/// Three local stages are stamped on one monotonic clock per receiver:
+/// socket read (`last_received_us`) → decode complete (`last_decoded_us`) → handed to the consumer
+/// (`last_displayed_us`). The last displayed picture's three stamps are kept together in
+/// `last_frame_*`, and rolling p50/p95 windows are available through
+/// [`ReceiverStats::recv_to_decode_percentiles`], [`ReceiverStats::recv_to_display_percentiles`]
+/// and [`ReceiverStats::decode_to_display_percentiles`]. None of these stamps cross the wire and
+/// the sender's wall-clock timestamps are never subtracted from them (see `timing.rs` for the
+/// clock-domain rules).
+///
+/// The counters are `frames_received`, `frames_decoded`, `frames_displayed`, `frames_dropped` and
+/// `frames_late`; [`ReceiverStats::stats_line`] formats them with p50/p95. Timing is on by default;
+/// `FERROUS_LINK_STATS=0` disables it for zero-cost operation, and `FERROUS_PERF_LOG=1` logs the
+/// summary every five seconds through the usual perf-log mechanism.
+///
+/// To build one end-to-end B11 number on the engine side: start with the sender's capture stamp,
+/// add compose + encode + output queue time, estimate the network leg with the existing PING/PONG
+/// clock offset (`min(receive - send)` over a window, as `Pacer` does), then add
+/// `recv_to_display` p50/p95 from here plus the consumer's own post-hand-off stages. Report p50 and
+/// p95 separately; do not add sender and receiver raw timestamps without that offset.
 pub struct ReceiverStats {
     pub connected: AtomicBool,
     pub sender_name: Mutex<String>,
     pub codec: Mutex<String>,
     pub kbps: AtomicU32,
     pub fps: AtomicU32,
-    /// One-way latency estimate in ms (capture timestamp to decoded).
+    /// One-way latency estimate in ms (sender capture timestamp to decoded/displayed, using the
+    /// PING/PONG clock offset). The B11 receive-path timings below use a local monotonic clock
+    /// instead and never mix clock domains.
     pub latency_ms: AtomicU32,
     pub rtt_ms: AtomicU32,
+    /// Video frames accepted for presentation (kept for the UI and older consumers). This includes
+    /// `REPEAT` messages, so on a static scene it tracks the sender's frame cadence.
     pub frames: AtomicU64,
     pub decode_errors: AtomicU64,
     pub error: Mutex<Option<String>>,
+
+    /// Video messages read off the socket (JPEG/lossless `VIDEO`, or decoded pictures for the
+    /// hardware `STREAM` codec, whose transport chunks are not frames).
+    pub frames_received: AtomicU64,
+    /// Pictures a decoder produced successfully.
+    pub frames_decoded: AtomicU64,
+    /// New pictures handed to the consumer by `latest_frame`/`latest_nv12_frame` (a picture is
+    /// counted once, not once per render tick).
+    pub frames_displayed: AtomicU64,
+    /// Pictures discarded before display (decode failure, decoder backlog, timeline overflow, or
+    /// superseded by a newer due picture in the same tick).
+    pub frames_dropped: AtomicU64,
+    /// Pictures that missed their due time (pacer moved them forward, or the consumer handed them
+    /// out more than 5 ms after they were due).
+    pub frames_late: AtomicU64,
+
+    /// Most recent receive-stage stamp (receiver monotonic clock, µs).
+    pub last_received_us: AtomicU64,
+    /// Most recent decode-complete stamp (receiver monotonic clock, µs).
+    pub last_decoded_us: AtomicU64,
+    /// Most recent display/hand-off stamp (receiver monotonic clock, µs).
+    pub last_displayed_us: AtomicU64,
+    /// The three stamps (plus the pacer's due time) of the last picture that was displayed.
+    pub last_frame_received_us: AtomicU64,
+    pub last_frame_decoded_us: AtomicU64,
+    pub last_frame_due_us: AtomicU64,
+    pub last_frame_displayed_us: AtomicU64,
+
+    /// When false, none of the counters/rings above are touched: measuring costs one relaxed load.
+    timing_enabled: AtomicBool,
+    recv_to_decode: LatencyWindow,
+    recv_to_display: LatencyWindow,
+    decode_to_display: LatencyWindow,
+}
+
+impl Default for ReceiverStats {
+    fn default() -> Self {
+        Self {
+            connected: AtomicBool::new(false),
+            sender_name: Mutex::new(String::new()),
+            codec: Mutex::new(String::new()),
+            kbps: AtomicU32::new(0),
+            fps: AtomicU32::new(0),
+            latency_ms: AtomicU32::new(0),
+            rtt_ms: AtomicU32::new(0),
+            frames: AtomicU64::new(0),
+            decode_errors: AtomicU64::new(0),
+            error: Mutex::new(None),
+            frames_received: AtomicU64::new(0),
+            frames_decoded: AtomicU64::new(0),
+            frames_displayed: AtomicU64::new(0),
+            frames_dropped: AtomicU64::new(0),
+            frames_late: AtomicU64::new(0),
+            last_received_us: AtomicU64::new(0),
+            last_decoded_us: AtomicU64::new(0),
+            last_displayed_us: AtomicU64::new(0),
+            last_frame_received_us: AtomicU64::new(0),
+            last_frame_decoded_us: AtomicU64::new(0),
+            last_frame_due_us: AtomicU64::new(0),
+            last_frame_displayed_us: AtomicU64::new(0),
+            timing_enabled: AtomicBool::new(true),
+            recv_to_decode: LatencyWindow::default(),
+            recv_to_display: LatencyWindow::default(),
+            decode_to_display: LatencyWindow::default(),
+        }
+    }
+}
+
+impl ReceiverStats {
+    /// Turns receive-path timing on or off. Off means no stamps, counters or ring writes: the
+    /// per-frame cost is one relaxed atomic load. `LinkReceiver::start` sets this from
+    /// `FERROUS_LINK_STATS` (on by default; `0`/`false` disables).
+    pub fn set_timing_enabled(&self, on: bool) {
+        self.timing_enabled.store(on, Ordering::Relaxed);
+    }
+
+    pub fn timing_enabled(&self) -> bool {
+        self.timing_enabled.load(Ordering::Relaxed)
+    }
+
+    /// One video message reached the receive path. Allocation-free.
+    #[inline]
+    pub(crate) fn record_received(&self) {
+        if !self.timing_enabled() {
+            return;
+        }
+        self.frames_received.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// One decoder produced pixels at `decoded_us`, from a message received at `received_us`.
+    /// Allocation-free.
+    #[inline]
+    pub(crate) fn record_decode(&self, received_us: u64, decoded_us: u64) {
+        if !self.timing_enabled() {
+            return;
+        }
+        self.frames_decoded.fetch_add(1, Ordering::Relaxed);
+        self.last_received_us.store(received_us, Ordering::Relaxed);
+        self.last_decoded_us.store(decoded_us, Ordering::Relaxed);
+        self.recv_to_decode
+            .record(decoded_us.saturating_sub(received_us));
+    }
+
+    /// One picture was discarded before it reached the consumer.
+    #[inline]
+    pub(crate) fn record_dropped(&self) {
+        if !self.timing_enabled() {
+            return;
+        }
+        self.frames_dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A new picture was handed to the consumer at `displayed_us`. Called from `Timeline`, never
+    /// from the socket/decode hot loop. Allocation-free.
+    #[inline]
+    pub(crate) fn record_displayed(&self, stamp: &FrameStamp, displayed_us: u64) {
+        if !self.timing_enabled() {
+            return;
+        }
+        self.frames_displayed.fetch_add(1, Ordering::Relaxed);
+        self.last_displayed_us
+            .store(displayed_us, Ordering::Relaxed);
+        self.last_frame_received_us
+            .store(stamp.received_us, Ordering::Relaxed);
+        self.last_frame_decoded_us
+            .store(stamp.decoded_us, Ordering::Relaxed);
+        self.last_frame_due_us
+            .store(stamp.due_us, Ordering::Relaxed);
+        self.last_frame_displayed_us
+            .store(displayed_us, Ordering::Relaxed);
+        if stamp.received_us != 0 {
+            self.recv_to_display
+                .record(displayed_us.saturating_sub(stamp.received_us));
+        }
+        if stamp.decoded_us != 0 {
+            self.decode_to_display
+                .record(displayed_us.saturating_sub(stamp.decoded_us));
+        }
+        if stamp.late || displayed_us.saturating_sub(stamp.due_us) > DISPLAY_LATE_US {
+            self.frames_late.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// `(p50, p95)` receive→decode-complete in microseconds over the rolling window.
+    pub fn recv_to_decode_percentiles(&self) -> Option<(u64, u64)> {
+        self.recv_to_decode.percentiles()
+    }
+
+    /// `(p50, p95)` receive→handed-to-consumer in microseconds over the rolling window.
+    pub fn recv_to_display_percentiles(&self) -> Option<(u64, u64)> {
+        self.recv_to_display.percentiles()
+    }
+
+    /// `(p50, p95)` decode-complete→handed-to-consumer in microseconds over the rolling window.
+    pub fn decode_to_display_percentiles(&self) -> Option<(u64, u64)> {
+        self.decode_to_display.percentiles()
+    }
+
+    /// One line with the receive-path counters and p50/p95 timings. Formats (allocates) only when
+    /// called, e.g. from the perf-log timer or the UI.
+    pub fn stats_line(&self) -> String {
+        let (d50, d95) = self.recv_to_decode_percentiles().unwrap_or((0, 0));
+        let (p50, p95) = self.recv_to_display_percentiles().unwrap_or((0, 0));
+        format!(
+            "frames recv {} dec {} disp {} drop {} late {} | recv->decode p50 {:.2} ms / p95 {:.2} ms | recv->display p50 {:.2} ms / p95 {:.2} ms",
+            self.frames_received.load(Ordering::Relaxed),
+            self.frames_decoded.load(Ordering::Relaxed),
+            self.frames_displayed.load(Ordering::Relaxed),
+            self.frames_dropped.load(Ordering::Relaxed),
+            self.frames_late.load(Ordering::Relaxed),
+            d50 as f64 / 1000.0,
+            d95 as f64 / 1000.0,
+            p50 as f64 / 1000.0,
+            p95 as f64 / 1000.0,
+        )
+    }
+
+    /// Writes one `FERROUS_PERF_LOG` line (the same opt-in mechanism as the engine and outputs).
+    pub fn log_perf(&self, label: &str) {
+        if !self.timing_enabled()
+            || (self.frames_decoded.load(Ordering::Relaxed) == 0
+                && self.frames_displayed.load(Ordering::Relaxed) == 0)
+        {
+            return;
+        }
+        log::info!("perf: link {label}: {}", self.stats_line());
+    }
 }
 
 /// Stats of live receivers by target, for the UI.
@@ -58,9 +272,12 @@ pub fn stats_for(target: &str) -> Option<Arc<ReceiverStats>> {
 /// jitter is absorbed by a small delay, so frames come out at the sender's
 /// even cadence instead of in bursts.
 pub(crate) struct Timeline {
-    epoch: Instant,
-    queue: std::collections::VecDeque<(u64, Option<VideoFrame>)>,
-    current: Option<VideoFrame>,
+    clock: Clock,
+    queue: std::collections::VecDeque<(u64, Option<VideoFrame>, FrameStamp)>,
+    current: Option<(VideoFrame, FrameStamp)>,
+    stats: Option<Arc<ReceiverStats>>,
+    next_seq: u64,
+    handed_seq: Option<u64>,
 }
 
 /// More waiting than this means nobody is taking frames (the source isn't
@@ -70,38 +287,83 @@ pub(crate) struct Timeline {
 const TIMELINE_MAX: usize = 32;
 
 impl Timeline {
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
+        Self::with_stats(None)
+    }
+
+    /// The receive-path timing counters are updated when a new picture is handed out.
+    pub(crate) fn with_stats(stats: Option<Arc<ReceiverStats>>) -> Self {
         Self {
-            epoch: Instant::now(),
+            clock: Clock::new(),
             queue: Default::default(),
             current: None,
+            stats,
+            next_seq: 0,
+            handed_seq: None,
         }
     }
 
     /// Microseconds on the local presentation clock.
     pub(crate) fn now_us(&self) -> u64 {
-        self.epoch.elapsed().as_micros() as u64
+        self.clock.now_us()
     }
 
     /// `frame: None` repeats the picture already showing.
-    fn push(&mut self, due: u64, frame: Option<VideoFrame>) {
-        self.queue.push_back((due, frame));
+    fn push(&mut self, due: u64, frame: Option<VideoFrame>, mut stamp: FrameStamp) {
+        stamp.due_us = due;
+        stamp.seq = self.next_seq;
+        self.next_seq += 1;
+        self.queue.push_back((due, frame, stamp));
+        // Too much waiting means nobody is taking frames: keep the newest old picture as the
+        // fallback "current" (as before) and count the ones it superseded as dropped.
+        let mut fallback: Option<(VideoFrame, FrameStamp)> = None;
         while self.queue.len() > TIMELINE_MAX {
-            if let Some((_, Some(f))) = self.queue.pop_front() {
-                self.current = Some(f);
+            let (_, frame, stamp) = self.queue.pop_front().expect("len > 0");
+            if let Some(f) = frame {
+                if let Some((_, _)) = fallback.replace((f, stamp)) {
+                    if let Some(stats) = &self.stats {
+                        stats.record_dropped();
+                    }
+                }
             }
+        }
+        if fallback.is_some() {
+            self.current = fallback;
         }
     }
 
-    /// The newest frame whose time has come.
-    fn take_due(&mut self) -> Option<VideoFrame> {
+    /// The newest frame whose time has come. `nv12_only` matches
+    /// [`LinkReceiver::latest_nv12_frame`]: a picture the caller cannot take is not counted as
+    /// displayed (it stays available for a later `latest_frame` call).
+    fn take_due(&mut self, nv12_only: bool) -> Option<VideoFrame> {
         let now = self.now_us();
-        while self.queue.front().is_some_and(|(due, _)| *due <= now) {
-            if let Some((_, Some(f))) = self.queue.pop_front() {
-                self.current = Some(f);
+        let mut fresh = 0u32;
+        while self.queue.front().is_some_and(|(due, _, _)| *due <= now) {
+            let (_, frame, stamp) = self.queue.pop_front().expect("front exists");
+            if let Some(f) = frame {
+                if fresh > 0 {
+                    // A newer picture is also due in this tick; this one is never handed out.
+                    if let Some(stats) = &self.stats {
+                        stats.record_dropped();
+                    }
+                }
+                self.current = Some((f, stamp));
+                fresh += 1;
             }
         }
-        self.current.clone()
+        let (frame, stamp) = self.current.as_ref()?;
+        if !nv12_only || frame.src_nv12.is_some() || frame.gpu.is_some() {
+            if self.handed_seq != Some(stamp.seq) {
+                self.handed_seq = Some(stamp.seq);
+                if let Some(stats) = &self.stats {
+                    stats.record_displayed(stamp, now);
+                }
+            }
+            Some(frame.clone())
+        } else {
+            None
+        }
     }
 }
 
@@ -166,7 +428,14 @@ impl LinkReceiver {
     pub fn start(target: &str, pin: &str, ffmpeg: PathBuf, audio: Option<AudioSink>) -> Self {
         discovery::start_listening();
         let stats = Arc::new(ReceiverStats::default());
-        let timeline = Arc::new(Mutex::new(Timeline::new()));
+        // Receive-path timing is on by default; `FERROUS_LINK_STATS=0` (or `false`) makes it a
+        // zero-cost branch. Logging of the counters stays opt-in through `FERROUS_PERF_LOG`.
+        let timing = std::env::var_os("FERROUS_LINK_STATS").is_none_or(|v| {
+            let v = v.to_string_lossy();
+            !(v.is_empty() || v == "0" || v.eq_ignore_ascii_case("false"))
+        });
+        stats.set_timing_enabled(timing);
+        let timeline = Arc::new(Mutex::new(Timeline::with_stats(Some(stats.clone()))));
         let stop = Arc::new(AtomicBool::new(false));
         let stream: Arc<Mutex<Option<TcpStream>>> = Arc::default();
         let (t, p) = (target.to_string(), pin.to_string());
@@ -220,7 +489,7 @@ impl LinkReceiver {
     /// The frame to show now (called once per render tick), always with BGRA pixels: a picture that
     /// arrived as NV12 is converted here, once, for consumers that can't take NV12 themselves.
     pub fn latest_frame(&self) -> Option<VideoFrame> {
-        let f = self.timeline.lock().take_due()?;
+        let f = self.timeline.lock().take_due(false)?;
         if f.gpu.is_some() {
             // A picture kept on the GPU, asked for by a consumer that needs pixels it can read: the
             // compositor can't draw it directly here, so stop keeping pictures on the GPU (the decoder
@@ -250,10 +519,7 @@ impl LinkReceiver {
     /// compositor converts it itself, which saves the CPU conversion and most of the upload. `None` for
     /// a picture that is already BGRA (JPEG and lossless links): use [`LinkReceiver::latest_frame`].
     pub fn latest_nv12_frame(&self) -> Option<VideoFrame> {
-        self.timeline
-            .lock()
-            .take_due()
-            .filter(|f| f.src_nv12.is_some() || f.gpu.is_some())
+        self.timeline.lock().take_due(true)
     }
 }
 
@@ -303,6 +569,7 @@ impl PlayOut {
         timeline: &Mutex<Timeline>,
         stats: &ReceiverStats,
         f: VideoFrame,
+        received_us: u64,
     ) {
         let mut t = timeline.lock();
         let ready = t.now_us();
@@ -314,9 +581,24 @@ impl PlayOut {
             _ => ready + period,
         };
         self.last_due = Some(due);
-        t.push(due, Some(f));
+        // The hardware stream arrives as transport packets, not whole frames: the newest packet
+        // time is the best local "received" stamp for a picture the decoder emits (see timing.rs).
+        let received_us = if received_us == 0 { ready } else { received_us };
+        t.push(
+            due,
+            Some(f),
+            FrameStamp {
+                received_us,
+                decoded_us: ready,
+                due_us: due,
+                late: false,
+                seq: 0,
+            },
+        );
         drop(t);
         stats.frames.fetch_add(1, Ordering::Relaxed);
+        stats.record_received();
+        stats.record_decode(received_us, ready);
     }
 }
 
@@ -326,6 +608,10 @@ impl PlayOut {
 struct StreamDecoder {
     child: Child,
     stdin: ChildStdin,
+    /// The newest transport chunk's local receive time. FFmpeg's raw-video pipe gives no way to
+    /// attribute an output picture to the chunk that produced it, so this is the closest local
+    /// "received" stamp on the FFmpeg fallback path (see `timing.rs`).
+    arrived: Arc<AtomicU64>,
 }
 
 impl StreamDecoder {
@@ -358,6 +644,8 @@ impl StreamDecoder {
             .map_err(|e| anyhow::anyhow!("couldn't start FFmpeg ({}) to decode the hardware stream: {e}. Set the FFmpeg path in Settings, or keep the ffmpeg folder next to Ferrous.exe.", ffmpeg.display()))?;
         let stdin = child.stdin.take().unwrap();
         let mut stdout = child.stdout.take().unwrap();
+        let arrived = Arc::new(AtomicU64::new(0));
+        let dec_arrived = arrived.clone();
         thread::Builder::new()
             .name("link-stream-dec".into())
             .spawn(move || {
@@ -374,12 +662,28 @@ impl StreamDecoder {
                     if stdout.read_exact(&mut nv12).is_err() {
                         break;
                     }
+                    let received = dec_arrived.load(Ordering::Relaxed);
                     let nv12 = Arc::new(nv12);
                     pool.track_buffer(&nv12);
-                    play.push(&timeline, &stats, VideoFrame::from_nv12(w, h, nv12));
+                    play.push(
+                        &timeline,
+                        &stats,
+                        VideoFrame::from_nv12(w, h, nv12),
+                        received,
+                    );
                 }
             })?;
-        Ok(Self { child, stdin })
+        Ok(Self {
+            child,
+            stdin,
+            arrived,
+        })
+    }
+
+    /// Feeds a transport chunk and remembers when it reached the socket thread.
+    fn write(&mut self, bytes: &[u8], arrived_us: u64) -> bool {
+        self.arrived.store(arrived_us, Ordering::Relaxed);
+        self.stdin.write_all(bytes).is_ok()
     }
 }
 
@@ -399,9 +703,11 @@ enum StreamDec {
 /// A frame (or repeat) on its way from the network to the timeline.
 struct Decoded {
     seq: u64,
-    /// Sender timestamp (µs, sender's clock) and local arrival (µs, timeline clock).
+    /// Sender timestamp (µs, sender's clock) and local arrival (µs, receiver's monotonic clock).
     ts: u64,
     arrived: u64,
+    /// When the decoder worker finished (µs, receiver's monotonic clock); 0 when timing is off.
+    decoded_us: u64,
     /// The decoded picture; `None` for a repeat, or when decoding failed.
     frame: Option<VideoFrame>,
     /// "Same picture as before" (REPEAT message).
@@ -443,8 +749,8 @@ impl Pacer {
     }
 
     /// Local due time for a frame sent at `ts` that arrived at `arrived`
-    /// and is ready (decoded) at `ready`.
-    fn due(&mut self, ts: u64, arrived: u64, ready: u64) -> u64 {
+    /// and is ready (decoded) at `ready`; the flag is true when it was already late.
+    fn due(&mut self, ts: u64, arrived: u64, ready: u64) -> (u64, bool) {
         let transit = arrived as i64 - ts as i64;
         self.min_now = self.min_now.min(transit);
         if self.window.elapsed() >= Duration::from_secs(2) {
@@ -474,7 +780,7 @@ impl Pacer {
             self.late = 0;
             self.frames = 0;
         }
-        due.max(ready as i64) as u64
+        (due.max(ready as i64) as u64, late)
     }
 }
 
@@ -595,10 +901,18 @@ fn session(
     };
     let (job_tx, job_rx) = crossbeam_channel::bounded::<(u64, u64, Vec<u8>)>(workers * 2);
     let (done_tx, done_rx) = crossbeam_channel::unbounded::<Decoded>();
+    // All receive-path stamps use the timeline's monotonic clock (never the sender's wall clock).
+    let clock = timeline.lock().clock;
     let mut decoders = Vec::new();
     if hello.codec != CodecKind::Stream {
         for i in 0..workers {
-            let (job_rx, done_tx, codec_kind) = (job_rx.clone(), done_tx.clone(), hello.codec);
+            let (job_rx, done_tx, codec_kind, stats, clock) = (
+                job_rx.clone(),
+                done_tx.clone(),
+                hello.codec,
+                stats.clone(),
+                clock,
+            );
             decoders.push(
                 thread::Builder::new()
                     .name(format!("link-decode-{i}"))
@@ -612,12 +926,20 @@ fn session(
                                 CodecKind::Lossless => lossless.decode(data, w, h),
                                 CodecKind::Stream => None,
                             });
+                            // Stamp decode completion here, not in the presenter: the presenter's
+                            // wait for an earlier sequence number is not decode time.
+                            let decoded_us = if stats.timing_enabled() {
+                                clock.now_us()
+                            } else {
+                                arrived
+                            };
                             let ts = parsed.map_or(0, |p| p.0);
                             if done_tx
                                 .send(Decoded {
                                     seq,
                                     ts,
                                     arrived,
+                                    decoded_us,
                                     frame,
                                     repeat: false,
                                 })
@@ -646,16 +968,27 @@ fn session(
                         next += 1;
                         if d.frame.is_none() && !d.repeat {
                             stats.decode_errors.fetch_add(1, Ordering::Relaxed);
+                            stats.record_dropped();
                             continue;
+                        }
+                        if d.frame.is_some() {
+                            stats.record_decode(d.arrived, d.decoded_us);
                         }
                         let mut t = timeline.lock();
                         let ready = t.now_us();
-                        let due = pacer.due(d.ts, d.arrived, ready);
+                        let (due, late) = pacer.due(d.ts, d.arrived, ready);
                         // A repeat only means something once a picture is showing.
                         if d.repeat && t.current.is_none() && t.queue.is_empty() {
                             continue;
                         }
-                        t.push(due, d.frame);
+                        let stamp = FrameStamp {
+                            received_us: d.arrived,
+                            decoded_us: d.decoded_us,
+                            due_us: due,
+                            late,
+                            seq: 0,
+                        };
+                        t.push(due, d.frame, stamp);
                         drop(t);
                         stats.frames.fetch_add(1, Ordering::Relaxed);
                         // Capture to on-screen: network + decode + jitter delay.
@@ -673,6 +1006,9 @@ fn session(
     // In-process decoding is tried first; FERROUS_LINK_FFMPEG=1 (or any failure) keeps FFmpeg doing it.
     let mut native_ok = std::env::var_os("FERROUS_LINK_FFMPEG").is_none();
     let mut bytes_window = (Instant::now(), 0u64, stats.frames.load(Ordering::Relaxed));
+    // Same opt-in as the engine and outputs: FERROUS_PERF_LOG=1 logs the receive-path summary.
+    let perf_log = std::env::var_os("FERROUS_PERF_LOG").is_some_and(|v| !v.is_empty() && v != "0");
+    let mut last_perf = Instant::now();
     let mut first = true;
     // Hardware stream: bytes arriving but no picture coming out means the
     // decoder never found the stream's parameters; reconnecting joins afresh.
@@ -685,7 +1021,8 @@ fn session(
             Ok(r) => r,
             Err(e) => break Err(e),
         };
-        let arrived = timeline.lock().now_us();
+        // Whole message read off the socket: the per-frame receive stamp.
+        let arrived = clock.now_us();
         bytes_window.1 += raw.len() as u64 + 4;
         let body = match rx.open(raw) {
             Ok(b) => b,
@@ -707,6 +1044,7 @@ fn session(
         };
         match k {
             kind::VIDEO => {
+                stats.record_received();
                 let job = (seq, arrived, p.to_vec());
                 if hello.codec == CodecKind::Lossless {
                     // Deltas can't be skipped.
@@ -721,6 +1059,7 @@ fn session(
                         // can't decode this fast; skip rather than lag.
                         Err(crossbeam_channel::TrySendError::Full(_)) => {
                             stats.decode_errors.fetch_add(1, Ordering::Relaxed);
+                            stats.record_dropped();
                         }
                         Err(_) => break Err(anyhow::anyhow!("decoder stopped")),
                     }
@@ -734,6 +1073,7 @@ fn session(
                         seq,
                         ts,
                         arrived,
+                        decoded_us: arrived,
                         frame: None,
                         repeat: true,
                     })
@@ -819,8 +1159,8 @@ fn session(
                     stream_watch = (Instant::now(), stats.frames.load(Ordering::Relaxed));
                 }
                 let wrote = match &mut stream_dec {
-                    Some(StreamDec::Native(n)) => n.write(&p[8..]),
-                    Some(StreamDec::Ffmpeg(d)) => d.stdin.write_all(&p[8..]).is_ok(),
+                    Some(StreamDec::Native(n)) => n.write_at(&p[8..], arrived),
+                    Some(StreamDec::Ffmpeg(d)) => d.write(&p[8..], arrived),
                     None => true,
                 };
                 if !wrote {
@@ -870,7 +1210,14 @@ fn session(
             );
             bytes_window = (Instant::now(), 0, frames);
         }
+        if perf_log && last_perf.elapsed() >= Duration::from_secs(5) {
+            last_perf = Instant::now();
+            stats.log_perf(&hello.name);
+        }
     };
+    if perf_log {
+        stats.log_perf(&hello.name);
+    }
     alive.store(false, Ordering::Relaxed);
     let _ = stream.shutdown(Shutdown::Both);
     drop((job_tx, done_tx));
@@ -898,6 +1245,142 @@ mod hostile_input_tests {
         let alive = Arc::new(AtomicBool::new(true));
         drop(StopOnDrop(alive.clone()));
         assert!(!alive.load(Ordering::Relaxed));
+    }
+}
+
+#[cfg(test)]
+mod receive_timing_tests {
+    use super::*;
+    use crate::timing::FrameStamp;
+
+    fn frame() -> VideoFrame {
+        VideoFrame::new(2, 2, vec![17u8; 2 * 2 * 4])
+    }
+
+    #[test]
+    fn decode_and_display_samples_aggregate_without_allocating_per_frame() {
+        let stats = ReceiverStats::default();
+        for i in 0..100u64 {
+            stats.record_decode(i * 10_000, i * 10_000 + 400);
+        }
+        assert_eq!(stats.frames_decoded.load(Ordering::Relaxed), 100);
+        let (p50, p95) = stats.recv_to_decode_percentiles().unwrap();
+        assert_eq!((p50, p95), (400, 400));
+
+        for i in 0..100u64 {
+            let stamp = FrameStamp {
+                received_us: i * 10_000,
+                decoded_us: i * 10_000 + 400,
+                due_us: i * 10_000 + 30_000,
+                late: false,
+                seq: i,
+            };
+            stats.record_displayed(&stamp, i * 10_000 + 20_000);
+        }
+        assert_eq!(stats.frames_displayed.load(Ordering::Relaxed), 100);
+        let (p50, p95) = stats.recv_to_display_percentiles().unwrap();
+        assert_eq!((p50, p95), (20_000, 20_000));
+        let (p50, p95) = stats.decode_to_display_percentiles().unwrap();
+        assert_eq!((p50, p95), (19_600, 19_600));
+        let line = stats.stats_line();
+        assert!(line.contains("frames recv 0 dec 100 disp 100"), "{line}");
+        assert!(line.contains("recv->display p50 20.00 ms"), "{line}");
+    }
+
+    #[test]
+    fn timeline_counts_new_pictures_dropped_and_late() {
+        let stats = Arc::new(ReceiverStats::default());
+        let mut timeline = Timeline::with_stats(Some(stats.clone()));
+        let base = timeline.now_us();
+        std::thread::sleep(Duration::from_millis(2));
+        // Three pictures are due in one tick: the consumer only ever gets the newest.
+        for i in 0..3u64 {
+            timeline.push(
+                base,
+                Some(frame()),
+                FrameStamp {
+                    received_us: base.saturating_sub(1_000 + i),
+                    decoded_us: base.saturating_sub(500),
+                    due_us: base,
+                    late: i == 2,
+                    seq: 0,
+                },
+            );
+        }
+        assert!(timeline.take_due(false).is_some());
+        assert_eq!(stats.frames_displayed.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.frames_dropped.load(Ordering::Relaxed), 2);
+        assert_eq!(stats.frames_late.load(Ordering::Relaxed), 1);
+        assert!(stats.last_frame_displayed_us.load(Ordering::Relaxed) > 0);
+        assert_eq!(
+            stats.last_frame_received_us.load(Ordering::Relaxed),
+            base.saturating_sub(1_002)
+        );
+        // Asking again for the same picture is not a second display.
+        assert!(timeline.take_due(false).is_some());
+        assert_eq!(stats.frames_displayed.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn timing_can_be_disabled_for_zero_cost() {
+        let stats = Arc::new(ReceiverStats::default());
+        stats.set_timing_enabled(false);
+        stats.record_received();
+        stats.record_decode(10, 20);
+        stats.record_dropped();
+        let mut timeline = Timeline::with_stats(Some(stats.clone()));
+        timeline.push(
+            0,
+            Some(frame()),
+            FrameStamp {
+                received_us: 1,
+                decoded_us: 2,
+                due_us: 0,
+                late: true,
+                seq: 0,
+            },
+        );
+        assert!(timeline.take_due(false).is_some());
+        assert_eq!(stats.frames_received.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.frames_decoded.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.frames_displayed.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.frames_dropped.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.frames_late.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.last_frame_displayed_us.load(Ordering::Relaxed), 0);
+        assert!(stats.recv_to_decode_percentiles().is_none());
+        assert!(stats.recv_to_display_percentiles().is_none());
+    }
+
+    #[test]
+    fn an_nv12_consumer_does_not_count_a_bgra_picture_as_displayed() {
+        let stats = Arc::new(ReceiverStats::default());
+        let mut timeline = Timeline::with_stats(Some(stats.clone()));
+        timeline.push(
+            0,
+            Some(frame()),
+            FrameStamp {
+                received_us: 1,
+                decoded_us: 2,
+                due_us: 0,
+                late: false,
+                seq: 0,
+            },
+        );
+        assert!(timeline.take_due(true).is_none(), "JPEG/BGRA is not NV12");
+        assert_eq!(stats.frames_displayed.load(Ordering::Relaxed), 0);
+        // The same picture is still available to a consumer that can take BGRA.
+        assert!(timeline.take_due(false).is_some());
+        assert_eq!(stats.frames_displayed.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn pacer_reports_late_frames() {
+        let mut pacer = Pacer::new(60);
+        // Ready well after the sender timestamp + jitter delay: the due time is clamped to
+        // "now" and the frame is flagged late for the counter.
+        let (due, late) = pacer.due(1_000_000, 1_000_000, 5_000_000);
+        assert!(late);
+        assert_eq!(due, 5_000_000);
     }
 }
 

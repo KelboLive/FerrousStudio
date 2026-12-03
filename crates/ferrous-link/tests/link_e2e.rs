@@ -89,6 +89,32 @@ fn jpeg_link_with_pin_audio_and_stats() {
         "latency {}",
         r.stats.latency_ms.load(Ordering::Relaxed)
     );
+    // B11 receive-path counters and rolling p50/p95 are populated from real traffic.
+    assert!(
+        r.stats.frames_received.load(Ordering::Relaxed) > 0,
+        "frames received"
+    );
+    assert!(
+        r.stats.frames_decoded.load(Ordering::Relaxed) > 0,
+        "frames decoded"
+    );
+    assert!(
+        r.stats.frames_displayed.load(Ordering::Relaxed) > 0,
+        "frames displayed"
+    );
+    let (d50, d95) = r
+        .stats
+        .recv_to_decode_percentiles()
+        .expect("receive->decode samples");
+    let (p50, p95) = r
+        .stats
+        .recv_to_display_percentiles()
+        .expect("receive->display samples");
+    assert!(d50 <= d95 && p50 <= p95);
+    assert!(r.stats.last_frame_received_us.load(Ordering::Relaxed) > 0);
+    assert!(r.stats.last_frame_decoded_us.load(Ordering::Relaxed) > 0);
+    assert!(r.stats.last_frame_displayed_us.load(Ordering::Relaxed) > 0);
+    println!("receive-path {}", r.stats.stats_line());
     assert_eq!(s.stats.clients.load(Ordering::Relaxed), 1);
     assert!(s.stats.kbps.load(Ordering::Relaxed) > 0);
     println!(

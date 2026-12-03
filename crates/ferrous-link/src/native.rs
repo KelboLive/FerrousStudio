@@ -39,7 +39,8 @@ pub trait PictureDecoder {
 }
 
 pub struct NativeDecoder {
-    tx: Option<Sender<Vec<u8>>>,
+    /// Transport bytes plus the local receive time of the message that carried them.
+    tx: Option<Sender<(Vec<u8>, u64)>>,
     thread: Option<JoinHandle<()>>,
     /// Set when the decoder gave up; the caller should switch to FFmpeg.
     pub failed: Arc<AtomicBool>,
@@ -63,7 +64,7 @@ impl NativeDecoder {
             cfg!(windows),
             "in-process decoding is only available on Windows"
         );
-        let (tx, rx) = bounded::<Vec<u8>>(256);
+        let (tx, rx) = bounded::<(Vec<u8>, u64)>(256);
         let failed = Arc::new(AtomicBool::new(false));
         let why = Arc::new(Mutex::new(String::new()));
         let (f2, why2) = (failed.clone(), why.clone());
@@ -86,11 +87,12 @@ impl NativeDecoder {
         })
     }
 
-    /// Hands on bytes of the transport stream; false once the decoder has stopped.
-    pub fn write(&self, bytes: &[u8]) -> bool {
+    /// Hands on bytes of the transport stream plus the local receive time of the message that
+    /// carried them; false once the decoder has stopped.
+    pub fn write_at(&self, bytes: &[u8], arrived_us: u64) -> bool {
         self.tx
             .as_ref()
-            .is_some_and(|tx| tx.send(bytes.to_vec()).is_ok())
+            .is_some_and(|tx| tx.send((bytes.to_vec(), arrived_us)).is_ok())
     }
 }
 
@@ -124,7 +126,7 @@ fn make_decoder(
 /// The decoding thread's loop: bytes in, pictures into the timeline. `make` builds the decoder for
 /// the codec the stream turns out to carry (known once its tables arrive).
 pub(crate) fn run(
-    rx: crossbeam_channel::Receiver<Vec<u8>>,
+    rx: crossbeam_channel::Receiver<(Vec<u8>, u64)>,
     w: u32,
     h: u32,
     fps: u32,
@@ -138,7 +140,7 @@ pub(crate) fn run(
     let mut play = PlayOut::new(fps);
     let mut decoder: Option<(crate::tsdemux::VideoCodec, Box<dyn PictureDecoder>)> = None;
     let mut error: Option<anyhow::Error> = None;
-    for bytes in rx {
+    for (bytes, arrived) in rx {
         let mut units = Vec::new();
         demux.push(&bytes, &mut |u| units.push(u));
         for au in units {
@@ -155,9 +157,9 @@ pub(crate) fn run(
                         debug_assert_eq!(v.len(), len);
                         let nv12 = Arc::new(v);
                         pool.track_buffer(&nv12);
-                        play.push(timeline, stats, VideoFrame::from_nv12(w, h, nv12));
+                        play.push(timeline, stats, VideoFrame::from_nv12(w, h, nv12), arrived);
                     }
-                    Decoded::Gpu(f) => play.push(timeline, stats, f),
+                    Decoded::Gpu(f) => play.push(timeline, stats, f, arrived),
                 }
             }
             if let Err(e) = r {
@@ -239,7 +241,7 @@ mod tests {
         let bytes = std::fs::read(&ts).unwrap();
         let (tx, rx) = crossbeam_channel::bounded(1024);
         for c in bytes.chunks(1316) {
-            tx.send(c.to_vec()).unwrap();
+            tx.send((c.to_vec(), 0)).unwrap();
         }
         drop(tx);
         let timeline = Arc::new(Mutex::new(Timeline::new()));
@@ -305,7 +307,7 @@ mod tests {
         assert!(st.success());
         let (tx, rx) = crossbeam_channel::bounded(1024);
         for c in std::fs::read(&ts).unwrap().chunks(1316) {
-            tx.send(c.to_vec()).unwrap();
+            tx.send((c.to_vec(), 0)).unwrap();
         }
         drop(tx);
         let timeline = Arc::new(Mutex::new(Timeline::new()));

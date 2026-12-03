@@ -267,6 +267,51 @@ mod tests {
     }
 
     #[test]
+    fn receive_timing_does_not_change_the_wire_protocol() {
+        // B11 stamps are local to the receiver. The version, message kinds and Hello shape stay as
+        // they were: adding a timestamp to the wire would need a protocol revision.
+        assert_eq!(PROTO_VERSION, 4);
+        assert_eq!(
+            [
+                kind::AUTH,
+                kind::VIDEO,
+                kind::STREAM,
+                kind::AUDIO,
+                kind::PING,
+                kind::PONG,
+                kind::REPEAT,
+            ],
+            [1, 2, 3, 4, 5, 6, 7]
+        );
+        let hello = Hello {
+            proto: PROTO_VERSION,
+            name: "x".into(),
+            width: 320,
+            height: 180,
+            fps: 60,
+            codec: CodecKind::Jpeg,
+            audio: true,
+            encrypted: false,
+        };
+        let value = serde_json::to_value(hello).unwrap();
+        let mut keys: Vec<_> = value.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "audio",
+                "codec",
+                "encrypted",
+                "fps",
+                "height",
+                "name",
+                "proto",
+                "width"
+            ]
+        );
+    }
+
+    #[test]
     fn handshake_reads_are_bounded_before_allocating() {
         let mut too_big = Vec::new();
         write_raw(&mut too_big, &[0u8; 4096]).unwrap();

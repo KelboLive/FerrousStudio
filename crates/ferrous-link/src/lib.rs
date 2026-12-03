@@ -10,6 +10,14 @@
 //! - per-link resolution, frame rate and audio-track choice
 //! - optional pairing PIN, which also encrypts the link (ChaCha20-Poly1305)
 //! - live stats on both ends: bandwidth, latency, dropped frames
+//!
+//! The receive side also measures its own B11 stages (socket read → decode → handed to the
+//! consumer) on a monotonic local clock, with fixed-size p50/p95 windows and
+//! received/decoded/displayed/dropped/late counters. This is local only: the wire protocol is
+//! unchanged. Timing is on by default; set `FERROUS_LINK_STATS=0` to make it a zero-cost branch,
+//! and `FERROUS_PERF_LOG=1` (the engine's usual perf log switch) to log the summary every few
+//! seconds. See `timing.rs` for the clock-domain rules and how the engine should combine these
+//! numbers with capture/compose/encode stamps into one end-to-end budget.
 
 pub mod codec;
 pub mod discovery;
@@ -25,6 +33,7 @@ mod pake;
 pub mod protocol;
 pub mod receiver;
 pub mod sender;
+mod timing;
 pub mod ts;
 pub mod tsdemux;
 
