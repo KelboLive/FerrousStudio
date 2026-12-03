@@ -74,12 +74,10 @@ impl FramePace {
 
     /// Wakes the UI as soon as the cap allows (immediately if it has already elapsed).
     fn wake(&self, ctx: &egui::Context) {
-        let wait = self.remaining();
-        if wait.is_zero() {
-            ctx.request_repaint();
-        } else {
-            ctx.request_repaint_after(wait);
-        }
+        // A zero-delay repaint makes egui run two passes ("settle"); a 1 ms floor keeps it to one
+        // and is imperceptible. Preview frames arrive at the frame rate, so this is the hot path.
+        let wait = self.remaining().max(Duration::from_millis(1));
+        ctx.request_repaint_after(wait);
     }
 }
 
@@ -1010,10 +1008,25 @@ impl FerrousApp {
         let passes = ctx.cumulative_pass_nr();
         let (t0, p0) = *self.ui_rate.get_or_insert((now, passes));
         let dt = now.duration_since(t0).as_secs_f32();
-        if dt >= 300.0 {
+        // Every 5 s with the perf log on (pointer motion can push the window past its frame cap);
+        // otherwise only a slow sanity line every 5 minutes.
+        let perf = std::env::var_os("FERROUS_PERF_LOG").is_some_and(|v| !v.is_empty() && v != "0");
+        let period = if perf { 5.0 } else { 300.0 };
+        if dt >= period {
             let size = ctx.content_rect().size();
+            let causes = if perf {
+                let c: Vec<String> = ctx
+                    .repaint_causes()
+                    .iter()
+                    .take(4)
+                    .map(ToString::to_string)
+                    .collect();
+                format!("; causes: {}", c.join(" | "))
+            } else {
+                String::new()
+            };
             log::info!(
-                "UI redraws: {:.1}/s; window {:.0}x{:.0} points at {:.2}x; fonts atlas {:?}",
+                "UI redraws: {:.1}/s; window {:.0}x{:.0} points at {:.2}x; fonts atlas {:?}{causes}",
                 (passes - p0) as f32 / dt,
                 size.x,
                 size.y,
@@ -7093,7 +7106,10 @@ impl eframe::App for FerrousApp {
         // before the cap has elapsed; preview frames ask through the same cap (`FramePace`).
         self.pace.set_max_fps(self.settings.ui.max_fps);
         let early = self.pace.remaining();
-        if !early.is_zero() {
+        // Below ~2 ms the frame is effectively on time; asking for a catch-up pass then just
+        // produces a second near-identical frame (and egui would run it as two passes). Preview
+        // frames and input wake the UI anyway, so skip the sub-millisecond chase.
+        if early > Duration::from_millis(2) {
             ui.ctx().request_repaint_after(early);
         }
         self.pace.present();

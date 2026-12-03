@@ -1,0 +1,29 @@
+# egui (Ferrous fork)
+
+This is a copy of the `egui` 0.37.0 crate source (<https://crates.io/crates/egui>), vendored so
+Ferrous can carry one small patch. The tree was taken from the published crate; the extra
+`tests/drop_zone.rs` is upstream's own test file, kept so the declared test target still builds.
+
+## Patch
+
+`src/input_state/mod.rs`, `InputState::wants_repaint_after`: when the only input left in a pass is
+`Event::PointerMoved`, egui no longer asks for its extra "settle" pass.
+
+egui schedules a second pass whenever a pass begins with unconsumed input, because the widgets
+that consume it may have changed the layout. Pointer motion cannot change layout, and the
+vendored `egui-winit` already caps pointer repaints and re-sends the newest position, so the extra
+pass just redrew the whole window a second time at the pointer rate. Motion measured ~200
+full-window passes/s with only the `egui-winit` gate; with this change it settles at Ferrous's own
+60 fps UI cap. Button, key, wheel and file-drop events still get the settle pass.
+
+The same vendored tree also carries a one-token fix in `src/containers/scene.rs`
+(`<f32>::EPSILON` instead of the deprecated `f32::EPSILON`) so `cargo clippy -D warnings` passes
+against the patched crate.
+
+The change is marked with a `Ferrous patch` comment. Re-vendoring a newer egui means re-applying
+that edit and re-checking the pointer-cost measurement in `docs/RUN-HANDOFF.md`.
+
+## Licence
+
+`egui` is dual-licensed under MIT or Apache-2.0; both texts are next to this file (`LICENSE-MIT`,
+`LICENSE-APACHE`). Copyright (c) 2018-2021 Emil Ernerfeldt and the egui contributors.

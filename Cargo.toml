@@ -93,6 +93,13 @@ nnnoiseless = { version = "0.5", default-features = false }
 pollster = "1.0"
 bytemuck = { version = "1", features = ["derive"] }
 
+# Ferrous patch: eframe repaints the whole window for every pointer move, which on a 240 Hz
+# desktop costs ~20% GPU whenever the mouse is over a still window. The fork coalesces
+# pointer-move repaints to one per 16 ms (60 Hz) while dragging still repaints immediately.
+[patch.crates-io]
+egui = { path = "vendor/egui" }
+egui-winit = { path = "vendor/egui-winit" }
+
 [profile.release]
 opt-level = 3
 lto = "thin"

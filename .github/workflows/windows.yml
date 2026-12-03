@@ -190,6 +190,15 @@ jobs:
           if ($env:FFMPEG_LICENSE) { Copy-Item $env:FFMPEG_LICENSE dist/ffmpeg/LICENSE.txt }
           Copy-Item docs/FFMPEG_SOURCE.md dist/ffmpeg/SOURCE.md
           Copy-Item README.md, LICENSE, CHANGELOG.md, SECURITY.md, CONTRIBUTING.md, PRIVACY.md dist/
+          Copy-Item THIRD-PARTY-NOTICES.md dist/
+          # Licences and provenance for the two vendored egui crates (see THIRD-PARTY-NOTICES.md).
+          New-Item -ItemType Directory dist/licenses | Out-Null
+          Copy-Item vendor/egui/LICENSE-MIT dist/licenses/egui-LICENSE-MIT
+          Copy-Item vendor/egui/LICENSE-APACHE dist/licenses/egui-LICENSE-APACHE
+          Copy-Item vendor/egui/FERROUS-PATCH.md dist/licenses/egui-FERROUS-PATCH.md
+          Copy-Item vendor/egui-winit/LICENSE-MIT dist/licenses/egui-winit-LICENSE-MIT
+          Copy-Item vendor/egui-winit/LICENSE-APACHE dist/licenses/egui-winit-LICENSE-APACHE
+          Copy-Item vendor/egui-winit/FERROUS-PATCH.md dist/licenses/egui-winit-FERROUS-PATCH.md
           # The WebView2 loader, if this build links it dynamically (browser sources and docks).
           # Always shipped (harmless if the exe links the loader statically).
           $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { "$env:USERPROFILE/.cargo" }

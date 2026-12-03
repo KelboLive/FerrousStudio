@@ -5,6 +5,21 @@ picture is only composited at 60 fps. This page records the tests that constrain
 capture paths that have not been measured yet, and the target for a fix. It is a working matrix, not
 a diagnosis: a row is only a result once it has been sampled with the procedure below.
 
+## Pointer repaint is a separate cost
+
+An empty scene with the preview on and no capture source measured **1.0 % 3D** with the pointer
+still and **20.1 %** while it moved over the Ferrous window. Forcing a 240 Hz window redraw with
+no mouse measured **18.6 %**, so the difference was egui repainting once per pointer event, not
+capture. eframe 0.37's `egui-winit` did that; the vendored `egui-winit` and `egui` patches now cap
+pointer-move repaints at 60 Hz and skip the extra settle pass. The same isolated scene then ran a
+continuous jiggle at **60.8 UI redraws/s** with **5.4 % 3D**, and a still window at **0.4 %**.
+
+This matters for the rows below: the empty-scene floor assumes the pointer is still, and a row
+sampled while the pointer moved over the window is not a capture-only number. Keep the pointer
+still, or measure on the fixed build, when comparing capture paths. The diagnosis and the
+reproduction recipe are in [`PERFORMANCE.md`](PERFORMANCE.md#pointer-motion-is-not-capture) and
+[`RUN-HANDOFF.md`](RUN-HANDOFF.md#pointer-move-repaint-cost-2026-12-02).
+
 ## Test conditions
 
 | Item | Setting |
@@ -25,7 +40,7 @@ each engine, not the whole card. `dwm.exe` was sampled separately where noted.
 
 | Test | Result | Reading |
 |---|---|---|
-| Empty scene + preview | ~0.1 % 3D | The preview and compositor floor is effectively zero, so the 20.6 % comes from capture. |
+| Empty scene + preview, pointer still | ~0.1 % 3D | The preview and compositor floor is effectively zero, so a pointer-still 20.6 % comes from capture. |
 | Display Capture (WGC) | **20.6 % 3D avg**, max ~28 %; Copy, Video Encode and Video Decode all 0 | The cost is on the 3D engine, not on copies, read-backs or the codec engines. `dwm.exe` was 1.3 %, so the desktop compositor is not carrying it either. The perf log reported the main canvas at 0.02 ms. |
 | Source `max_fps` / canvas caps | No meaningful change | Lowering the capture or canvas rate did not reduce 3D, so the cost is not simply per composited frame. |
 | OS WGC minimum update interval | `delivered` fell from 240/s to ~60/s, 3D unchanged | Throttling WGC delivery did not lower 3D. At this granularity the cost does not track the delivered frame rate. |

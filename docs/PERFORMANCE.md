@@ -27,6 +27,9 @@ why the window frame-rate cap and the preview cap exist.
 | `render_bench`, GPU, 1080p60 + vertical + Link | 5.07 ms work/frame, 0 lagged | Vertical canvas is 2.10 ms of it. |
 | `render_bench`, CPU, 1080p60 light | 2.01 ms work/frame | Test-pattern sources; a real capture adds more. |
 | `ferrous-link` e2e suite (13 tests, serial) | 36 s | Was 11 minutes with one test at 482 s, then hung; fixed. |
+| Empty scene + preview, pointer still (240 Hz display) | 1.0 % 3D | The preview floor with no input. |
+| Same scene, pointer moving over the window | 20.1 % 3D | Not capture; egui repainted once per pointer event. |
+| Same scene, forced 240 Hz redraw, no pointer | 18.6 % 3D | Confirms the redraw rate, not the mouse, was the cost. |
 
 The engine numbers are from `cargo run --release -p ferrous-engine --example render_bench -- 10 gpu light`
 on an RTX 4070 Ti SUPER. The sources are test patterns, so they measure the engine and preview, not a
@@ -38,6 +41,16 @@ one-off measurements so they do not slow CI.
 
 ## Fixed in this pass
 
+- **Pointer moves no longer repaint at the pointer rate.** eframe 0.37's `egui-winit` returned
+  `repaint: true` for every `WindowEvent::CursorMoved`, so a 240 Hz pointer forced ~240 full-window
+  passes/s regardless of the `FramePace`/`max_fps` cap. `egui-winit` 0.37.0 is now vendored at
+  `vendor/egui-winit/` and selected with `[patch.crates-io]`; pointer-move repaints coalesce to one
+  per 16 ms and a held button still repaints immediately. `egui` 0.37.0 is vendored too so a
+  pointer-only pass skips egui's extra settle pass, and the preview wake uses a 1 ms floor instead
+  of a zero-delay repaint. Measured: a continuous jiggle now runs at the UI cap (60.8 redraws/s)
+  instead of ~200/s; 3D fell 16.3 % → 5.4 % in the same isolated scene. The patches are marked
+  `Ferrous patch`, documented in each vendor folder's `FERROUS-PATCH.md`, and the gate is tested by
+  `cargo test -p egui-winit`; re-vendoring either crate means re-applying its patch.
 - **DXGI capture holds the display awake while it runs.** A DXGI Desktop Duplication source requests
   `ES_DISPLAY_REQUIRED`, so it cannot enter the sleep state where DXGI stops delivering frames while
   WGC keeps composing off-screen. This prevents a new sleep; it does not wake an already-off panel,
@@ -177,6 +190,32 @@ Get-Process ferrous | Select-Object ProcessorAffinity
 
 `0xFFFF0000` means CPUs 16–31, the frequency CCD on a 7950X3D. The user-facing description is in the
 [guide](GUIDE.md#gpu-usage-and-diagnostics).
+
+### Pointer motion is not capture
+
+An empty scene with the preview on, measured on the 2560×1440 240 Hz display, was **1.0 % 3D**
+with the pointer still and **20.1 %** while it moved over the Ferrous window. Forcing the window
+to redraw at 240 Hz with no mouse at all measured **18.6 % 3D**, so the pointer event stream was
+the cause, not capture. eframe 0.37's `egui-winit` asked for a full-window repaint on every
+`CursorMoved`; the vendored patch caps pointer-move repaints at 60 Hz and leaves drags immediate.
+
+To reproduce pure UI cost, run a config-isolated instance so no collection or capture source is
+loaded:
+
+```powershell
+# copy %APPDATA%\Ferrous Studio to a temp folder and empty its collection first
+$env:FERROUS_CONFIG_DIR = "$env:TEMP\ferrous-ui-only"
+pwsh -File tools/gpu-watch.ps1 -ProcessId <pid> -Seconds 60 -Interval 1 -Csv out.csv
+```
+
+Sample once with the pointer still and once moving it over the window. `gpu-watch.ps1` keeps the
+per-engine 3D/Copy/Encode/Decode series; compare the `3D` average. Before the fix, the window
+`max_fps` setting could not bound an input-forced repaint; after it, continuous motion measured
+**60.8 redraws/s** (the UI cap) instead of ~200/s and 3D went **16.3 % → 5.4 %** in the same
+isolated scene. The patch details and the re-vendor caveat are in
+[`vendor/egui-winit/FERROUS-PATCH.md`](../vendor/egui-winit/FERROUS-PATCH.md) and
+[`vendor/egui/FERROUS-PATCH.md`](../vendor/egui/FERROUS-PATCH.md); the sampled diagnosis is in
+[`RUN-HANDOFF.md`](RUN-HANDOFF.md#pointer-move-repaint-cost-2026-12-02).
 
 ## How to measure
 

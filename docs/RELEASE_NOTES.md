@@ -42,6 +42,15 @@ data.
   game is focused, then restores all cores; Always keeps it there; Off leaves affinity alone. The
   split is detected from the L3 cache topology.
 
+## Performance
+
+- **Hovering the window no longer redraws at the mouse rate.** A 240 Hz pointer used to force a
+  full-window repaint per event, measured at about 20 % GPU with a still scene. Pointer-move
+  repaints are now capped at 60 Hz, the newest position is delivered on the due frame, and a pass
+  that only carries pointer motion skips egui's extra settle pass. A held button still repaints
+  immediately, so drags and sliders stay responsive. The same still scene now moves at the UI cap
+  (60.8 redraws/s) and 5.4 % GPU instead of 16.3 %, and idles at 0.4 %.
+
 ## TikTok LIVE
 
 - **A room ends durably.** The room id is kept until Streamlabs confirms the end (404 means done),

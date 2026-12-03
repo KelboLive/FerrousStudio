@@ -64,6 +64,19 @@ Local artifacts:
   `link_cpu`, theme migration (unknown → Glass, Solid → Full), mixer strip width, fader curve and
   dB formatting.
 
+### 6. Pointer-move redraw cap
+- eframe 0.37's `egui-winit` repainted the whole window for every pointer event, so a 240 Hz mouse
+  drove ~240 full-window passes/s; Ferrous's `FramePace`/`max_fps` could not stop an input-forced
+  paint.
+- `egui-winit` 0.37.0 is vendored at `vendor/egui-winit/` and selected with `[patch.crates-io]`.
+  Pointer moves now coalesce to one repaint per 16 ms (60 Hz), a held button still repaints
+  immediately, and the latest pointer positions are batched rather than dropped.
+- `egui` 0.37.0 is vendored too (`vendor/egui/`) so a pass that only carries pointer motion skips
+  egui's extra settle pass; the preview wake and the end-of-pass catch-up no longer use zero-delay
+  repaints. Measured motion fell from ~200 to 60 redraws/s.
+- Measurements, the reproduction recipe and the re-vendor caveat are in
+  **Pointer-move repaint cost** below.
+
 ## Verification already done
 
 - `cargo fmt --all -- --check`
@@ -100,21 +113,61 @@ Local artifacts:
 - Installer/uninstaller prompt was **not** exercised: Windows Sandbox is unavailable on this
   machine (`Class not registered`). Run the setup when at the PC, or in a VM.
 
+## Pointer-move repaint cost (2026-12-02)
+
+- Empty scene with the preview on (no capture source), 2560×1440 240 Hz: **1.0 % 3D** with the
+  pointer still and **20.1 %** while it moved over the Ferrous window. The cost was not capture.
+- Forcing the window to redraw at 240 Hz with no mouse at all produced **18.6 % 3D**, confirming
+  that the pointer event stream was driving full-window repaints.
+- Root cause: eframe 0.37's `egui-winit` returns `EventResponse { repaint: true }` for every
+  `WindowEvent::CursorMoved`, so a 240 Hz pointer stream forces ~240 full-window egui passes/s.
+  Ferrous's own `FramePace`/`max_fps` cannot suppress an input-forced paint.
+- Fix: `egui-winit` 0.37.0 is vendored at `vendor/egui-winit/` and selected with
+  `[patch.crates-io]` in the root `Cargo.toml`. The patch coalesces pointer-move repaints to one
+  per 16 ms (`POINTER_REPAINT_INTERVAL`, 60 Hz): it returns `repaint: false` and schedules
+  `egui_ctx.request_repaint_after(wait)`, while a held button (a drag) still repaints immediately.
+  The latest pointer positions are batched, not dropped.
+- Residual: a pass that begins with unconsumed input makes egui schedule one extra "settle" pass
+  (`InputState::wants_repaint_after`), so motion can cost up to ~2 passes per 16 ms window, not 1.
+  That is still far below 240/s.
+- Second fix: `egui` 0.37.0 is now vendored at `vendor/egui/` as well (same `[patch.crates-io]`
+  section), with one narrow change: a pass whose only input is `PointerMoved` no longer schedules
+  that extra settle pass. Button, key, wheel and file events still get it.
+- Third fix: `FramePace::wake` used a zero-delay repaint, which egui turns into two passes. It now
+  has a 1 ms floor, and the end-of-pass catch-up request is skipped when it is under 2 ms away
+  (the frame is effectively on time, and preview/input wakes it anyway).
+- Measured with all three, same config-isolated empty scene: a 14 s pointer jiggle ran at
+  **60.8 UI redraws/s** (the UI cap) instead of ~200/s, and 3D fell from **16.3 %** to **5.4 %**.
+  The pointer now adds no passes beyond the app's own cap.
+- The edits are marked with `Ferrous patch` comments in `vendor/egui-winit/src/lib.rs` and
+  `vendor/egui/src/input_state/mod.rs`, and described in each vendor folder's `FERROUS-PATCH.md`.
+  `cargo test -p egui-winit` (`ferrous_tests::pointer_moves_coalesce_but_drags_do_not`) covers the
+  gate. Re-vendoring either crate means re-applying the patch and re-running that test.
+- Measurement: sample the per-PID engines with
+  `pwsh -File tools/gpu-watch.ps1 -ProcessId <pid> -Seconds 60 -Interval 1 -Csv out.csv`. Use a
+  config-isolated run (`FERROUS_CONFIG_DIR` pointing at a copy of `%APPDATA%\Ferrous Studio` with
+  an empty collection) to measure pure UI, then repeat with the pointer still and moving. The live
+  probes used here (`%TEMP%\ferrous-diag.ps1`, `%TEMP%\ferrous-jiggle.ps1`) are not in the repo.
+
 ## Display capture GPU probe (2026-12-02)
 
 - Display Capture (2560×1440, 240 Hz HDR display) + preview: **3D avg 19–23%, max ~28%**;
-  Copy/Encode/Decode all **0%**. Empty scene + preview is ~0.1% 3D.
+  Copy/Encode/Decode all **0%**. Empty scene + preview with the pointer still is ~0.1% 3D; see
+  **Pointer-move repaint cost** below.
 - The source `max_fps` cap and canvas FPS 30 did not meaningfully reduce it.
 - The WGC OS minimum update interval worked: delivered fell **240 → ~60/s**, accepted ~60/s, but
   3D stayed ~19–23%.
 - Forcing the SDR capture path (diagnostic, now removed) changed 3D by only **−0.86 pp**
   (21.98 vs 21.12), so HDR tone-mapping is **not** the cost.
 - `FERROUS_PERF_LOG=1` on the same scene: **main canvas composite 0.02 ms**, engine work 0.05 ms,
-  preview render 25% of frames. The 19–23% is therefore **capture-side WGC work**, not the
-  compositor and not tone-mapping. The single-layer compose-bypass idea would not recover it.
+  preview render 25% of frames. With the pointer still, that points at **capture-side WGC work**,
+  not the compositor or tone-mapping, and the single-layer compose-bypass idea would not recover
+  it. The pointer-move section below reproduces the same order of cost with no capture at all, so
+  re-sample this row with the pointer still before attributing all of it to WGC.
 - Per-process attribution on the same 60 s run: **Ferrous 20.6% 3D vs dwm.exe 1.3%**. The cost is
-  Ferrous's WGC capture device/frame pool, not DWM. A DXGI Desktop Duplication prototype (240 Hz-safe)
-  and a Window Capture A/B are the next tests.
+  inside Ferrous, not DWM; whether it is WGC's capture device/frame pool or UI repaint depends on
+  the pointer being still (see below). A DXGI Desktop Duplication prototype (240 Hz-safe) and a
+  Window Capture A/B are the next tests.
 - Next hardware comparisons (the monitor must stay **240 Hz**; refresh reduction is not an option):
   Game Capture vs Display Capture, DXGI Desktop Duplication, WGC dirty-region settings, and OBS
   display capture on the same scene/card. A capture card or streaming directly from the gaming PC
