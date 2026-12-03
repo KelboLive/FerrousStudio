@@ -53,9 +53,10 @@ one-off measurements so they do not slow CI.
   the next frame, anchored to the start of the current one. Meters run at 30 fps focused and 10 fps
   when the window is not focused.
 - Measured on the real profile (30 fps cap, DXGI capture, Studio Glass): idle **1.6 % 3D** at
-  10 redraws/s, pointer jiggle **4.9 %** at ~30 redraws/s, and 1.6 % again after it stops. Before
-  the single clock, the same jiggle ran at ~60 redraws/s and 9.9 %. A full-window repaint costs
-  about 1.6 ms of GPU; Graphite measured the same, so the glass backdrop is not the cost.
+  10 redraws/s, pointer jiggle **4.9 %** at ~30 redraws/s, and 1.6 % again after it stops. A
+  click-and-drag measured **17.0 %** at ~60 redraws/s because drags bypassed the gate; they now
+  use the same clock and land on the cap as well. A full-window repaint costs about 1.6 ms of GPU;
+  Graphite measured the same, so the glass backdrop is not the cost.
   The patches are marked `Ferrous patch`, documented in each vendor folder's `FERROUS-PATCH.md`,
   and the gate is tested by `cargo test -p egui-winit`; re-vendoring either crate means re-applying
   its patch.

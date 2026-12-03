@@ -47,8 +47,8 @@ data.
 - **Hovering the window no longer redraws at the mouse rate.** A 240 Hz pointer used to force a
   full-window repaint per event, measured at about 20 % GPU with a still scene. Pointer motion now
   lands on the app's own frame clock, the newest position is delivered on that frame, and a pass
-  that only carries pointer motion skips egui's extra settle pass. A held button still repaints
-  immediately, so drags and sliders stay responsive.
+  that only carries pointer motion skips egui's extra settle pass. A held button still delivers its
+  position on the next frame, so drags and sliders keep up without redrawing per event.
 - **Everything repaints on one clock.** Preview frames, the pointer and the audio meters used to
   schedule separate timers; half a frame apart they repainted twice per frame, so a 30 fps window
   still redrew at 60 Hz. All three now ask the same clock, and meters run at 30 fps focused and

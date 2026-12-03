@@ -155,6 +155,10 @@ Local artifacts:
   test with Graphite measured 6.2 % (one 24 % spike), so the Studio Glass backdrop is not a
   meaningful part of the per-frame cost; a full-window repaint costs about 1.6 ms of GPU either
   way.
+- Dragging was the expensive case: the gate let every drag move through immediately, so a held
+  button redrew the window per event — **17.0 % 3D at ~60 redraws/s** for a click-and-drag in the
+  same test. With the wake hook, drags go through the same clock (the position is delivered on the
+  next frame); the fallback without a hook still repaints drags immediately.
 - The edits are marked with `Ferrous patch` comments in `vendor/egui-winit/src/lib.rs` and
   `vendor/egui/src/input_state/mod.rs`, and described in each vendor folder's `FERROUS-PATCH.md`.
   `cargo test -p egui-winit` (`ferrous_tests::pointer_moves_coalesce_but_drags_do_not`) covers the

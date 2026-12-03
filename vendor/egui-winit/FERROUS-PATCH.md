@@ -13,8 +13,9 @@ pointer's event rate.
 `pending_pointer_pos` and injected by `take_egui_input` on the next frame; only the latest position
 matters for hover, so nothing is lost. Held buttons are tracked in a bitmask
 (`button_bit`/`pointer_buttons_down`) so any combination of buttons counts as a drag; upstream only
-maintained `any_pointer_button_down` for simulated touch. A drag still repaints immediately, so
-sliders and selections keep up with the pointer.
+maintained `any_pointer_button_down` for simulated touch. With the app hook installed, a drag is
+buffered like any other move and delivered on the next frame, so holding the button does not
+redraw the window per event; without a hook a drag still repaints immediately.
 
 By default the gate runs its own timer, one repaint per `POINTER_REPAINT_INTERVAL` (16 ms, settable
 through `set_pointer_repaint_interval`). Ferrous installs `set_pointer_wake`, an app hook: the gate
