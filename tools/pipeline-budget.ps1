@@ -1,0 +1,881 @@
+# Pipeline budget gate for Ferrous Studio (D8 / P2-4).
+#
+# Runs the existing GPU render_bench for a scene list, parses the per-frame work
+# times and PipelineCounters, and compares the result with a machine-specific
+# baseline. It is a non-regression gate, not a benchmark browser: use
+# tools/gpu-probe.ps1 for per-engine GPU utilisation and PIX for blit cost.
+#
+#   pwsh -File tools/pipeline-budget.ps1
+#   pwsh -File tools/pipeline-budget.ps1 -Seconds 20 -Scenes light,heavy
+#   pwsh -File tools/pipeline-budget.ps1 -Csv .\pipeline-rows.csv
+#   pwsh -File tools/pipeline-budget.ps1 -Exe target\release\examples\render_bench.exe
+#   pwsh -File tools/pipeline-budget.ps1 -Update
+#
+# Exit codes:
+#   0  clean (or baseline updated)
+#   2  regression against the baseline
+#   1  tool/configuration error (bench failed, baseline missing/corrupt, wrong GPU)
+#
+# The baseline is machine-specific. Regenerate it with -Update when the GPU,
+# driver, OS/power profile, bench duration or render_bench scene definitions
+# change -- not to make a regression disappear. See docs/PIPELINE-BUDGET.md.
+
+[CmdletBinding()]
+param(
+    # Seconds of measured rendering per scene (the bench also spends ~5 s on startup/warm-up).
+    [ValidateRange(1, 600)]
+    [int]$Seconds = 10,
+
+    # Scenes understood by crates/ferrous-engine/examples/render_bench.rs.
+    [ValidateSet('light', 'heavy', '4k')]
+    [string[]]$Scenes = @('light', 'heavy', '4k'),
+
+    # Repeat each scene this many times and keep the median run by work mean.
+    # A transient desktop hiccup then cannot fail the gate; a real regression raises every run.
+    [ValidateRange(1, 5)]
+    [int]$Runs = 3,
+
+    # Baseline document. Defaults to the file next to this script.
+    [string]$BaselinePath = (Join-Path $PSScriptRoot 'pipeline-budget-baseline.json'),
+
+    # Allow mean render work to rise by this fraction (0.20 = +20 %). Run-to-run
+    # noise on a desktop is easily 10 %; the pass/copy/readback checks are the strict gate.
+    [ValidateRange(0.0, 10.0)]
+    [double]$WorkTolerance = 0.20,
+
+    # Allow the compose GPU timestamp to rise by this many milliseconds.
+    [ValidateRange(0.0, 1000.0)]
+    [double]$ComposeToleranceMs = 0.5,
+
+    # Allow this many extra copies/readbacks/blits per frame. 0 means any increase fails.
+    [ValidateRange(0.0, 1000.0)]
+    [double]$CopyTolerance = 0.0,
+
+    # Allow this many extra passes per frame. 0 means any new pass fails.
+    [ValidateRange(0.0, 1000.0)]
+    [double]$PassTolerance = 0.0,
+
+    # Allow the damaged-tile percentage to rise by this many percentage points.
+    [ValidateRange(0.0, 100.0)]
+    [double]$DamageTolerancePct = 5.0,
+
+    # Write the parsed per-scene rows to this CSV (raw counters, not the bench log).
+    [string]$Csv = '',
+
+    # Stop a hung bench. Includes compilation, so keep it generous on a cold target dir.
+    [ValidateRange(30, 3600)]
+    [int]$TimeoutSeconds = 600,
+
+    # Bench process priority. High reduces scheduler noise from other desktop work;
+    # the baseline records the value so runs with different priorities are not mixed.
+    [ValidateSet('Normal', 'AboveNormal', 'High')]
+    [string]$PriorityClass = 'High',
+
+    # Retry a crashed/transient run this many times. Timeouts are not retried.
+    [ValidateRange(0, 3)]
+    [int]$Retries = 1,
+
+    # If the host is busier than this (percent CPU), the work/compose timing checks
+    # are reported n/a for that run. The pass/copy/readback checks still run.
+    [ValidateRange(1, 100)]
+    [int]$MaxCpuLoad = 25,
+
+    # Optional prebuilt render_bench executable. The default runs it through `cargo run`;
+    # pass this when the workspace is mid-build, or to measure one already-built binary.
+    [string]$Exe = '',
+
+    # Re-measure and replace the baseline instead of comparing.
+    [switch]$Update,
+
+    # Compare even if the baseline names another GPU/driver (rough check only).
+    [switch]$SkipHardwareCheck
+)
+
+$ErrorActionPreference = 'Stop'
+$inv = [Globalization.CultureInfo]::InvariantCulture
+[Threading.Thread]::CurrentThread.CurrentCulture = $inv
+[Threading.Thread]::CurrentThread.CurrentUICulture = $inv
+$RepoRoot = Split-Path -Parent $PSScriptRoot
+
+function Format-Metric([double]$Value, [string]$Format = '0.00') {
+    return $Value.ToString($Format, $inv)
+}
+
+function To-Double([string]$Text) {
+    return [double]::Parse($Text, [Globalization.NumberStyles]::Float, $inv)
+}
+
+function Round-Metric([double]$Value, [int]$Digits) {
+    return [Math]::Round($Value, $Digits, [MidpointRounding]::AwayFromZero)
+}
+
+function Get-FirstMetric([string]$Text, [string]$Pattern, [string]$Label) {
+    $m = [regex]::Match($Text, $Pattern)
+    if (-not $m.Success) {
+        throw "could not parse $Label from render_bench output"
+    }
+    return (To-Double $m.Groups[1].Value)
+}
+
+function Format-Delta([double]$Value, [string]$Suffix, [string]$Format = '0.###') {
+    if ($Value -eq 0.0) { return 'no increase' }
+    return '+' + (Format-Metric $Value $Format) + $Suffix
+}
+
+function Get-CpuLoadPercent {
+    $max = $null
+    for ($i = 0; $i -lt 2; $i++) {
+        try {
+            $sample = Get-CimInstance Win32_PerfFormattedData_PerfOS_Processor -ErrorAction Stop |
+                Where-Object { $_.Name -eq '_Total' } | Select-Object -First 1
+            if ($sample -and $null -ne $sample.PercentProcessorTime) {
+                $value = [double]$sample.PercentProcessorTime
+                if ($null -eq $max -or $value -gt $max) { $max = $value }
+            }
+        } catch { }
+        if ($i -eq 0) { Start-Sleep -Milliseconds 250 }
+    }
+    return $max
+}
+
+function Get-HostInfo {
+    $os = $null
+    $cpu = $null
+    $cs = $null
+    try { $os = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop } catch { }
+    try { $cpu = Get-CimInstance Win32_Processor -ErrorAction Stop | Select-Object -First 1 } catch { }
+    try { $cs = Get-CimInstance Win32_ComputerSystem -ErrorAction Stop } catch { }
+
+    $osText = [Environment]::OSVersion.VersionString
+    if ($os) {
+        $osText = ("{0} {1} (build {2})" -f $os.Caption, $os.Version, $os.BuildNumber).Trim()
+    }
+    $memoryGB = $null
+    if ($cs -and $cs.TotalPhysicalMemory) {
+        $memoryGB = [Math]::Round([double]$cs.TotalPhysicalMemory / 1GB, 1)
+    }
+
+    return [pscustomobject]@{
+        Machine  = if ($env:COMPUTERNAME) { $env:COMPUTERNAME } else { 'unknown' }
+        Os       = $osText
+        Cpu      = if ($cpu) { $cpu.Name.Trim() } else { 'unknown' }
+        MemoryGB = $memoryGB
+    }
+}
+
+function Get-GpuAdapters {
+    try {
+        return @(Get-CimInstance Win32_VideoController -ErrorAction Stop |
+            Where-Object { $_.Name })
+    } catch {
+        return @()
+    }
+}
+
+function Get-PrimaryGpu($Adapters) {
+    $virtual = 'Microsoft Basic|Remote|Parsec|Virtual|Meta|Oculus|Idd'
+    $physical = @($Adapters | Where-Object { $_.Name -notmatch $virtual })
+    if ($physical.Count -eq 0) { $physical = @($Adapters) }
+    return ($physical | Select-Object -First 1)
+}
+
+function Format-DriverDate($Value) {
+    if ($null -eq $Value) { return 'unknown' }
+    if ($Value -is [datetime]) { return $Value.ToString('yyyy-MM-dd', $inv) }
+    try { return ([datetime]$Value).ToString('yyyy-MM-dd', $inv) } catch { return 'unknown' }
+}
+
+function ConvertFrom-BenchOutput {
+    param(
+        [string[]]$Lines,
+        [string]$Scene,
+        [int]$Seconds
+    )
+
+    $header = @($Lines | Where-Object { $_ -match '^\s*GPU\s+\S+\s+\|' }) | Select-Object -First 1
+    if (-not $header) {
+        $tail = ($Lines | Select-Object -Last 25) -join "`n"
+        throw "render_bench $Scene produced no result line`n$tail"
+    }
+
+    $m = [regex]::Match($header, 'work mean\s+([0-9.]+)\s+p95\s+([0-9.]+)\s+p99\s+([0-9.]+)\s+max\s+([0-9.]+)')
+    if (-not $m.Success) { throw "render_bench ${Scene}: could not parse work mean/p95/p99/max" }
+    $workMean = To-Double $m.Groups[1].Value
+    $workP95 = To-Double $m.Groups[2].Value
+    $workP99 = To-Double $m.Groups[3].Value
+    $workMax = To-Double $m.Groups[4].Value
+
+    $frameInterval = Get-FirstMetric $header 'frame interval\s+([0-9.]+)\s+ms' 'frame interval'
+    $lagged = Get-FirstMetric $header 'lagged\s+(\d+)' 'lagged frames'
+
+    $renderer = 'unknown'
+    $backend = 'unknown'
+    $rm = [regex]::Match($header, '^GPU\s+\S+\s+\|\s+GPU:\s+(.+?)\s+\|\s+frame interval')
+    if ($rm.Success) {
+        $renderer = $rm.Groups[1].Value.Trim()
+        $bm = [regex]::Match($renderer, '\(([^()]+)\)\s*$')
+        if ($bm.Success) { $backend = $bm.Groups[1].Value.Trim() }
+    }
+
+    $gpuLine = @($Lines | Where-Object { $_ -match 'compose GPU' }) | Select-Object -First 1
+    if (-not $gpuLine) { throw "render_bench ${Scene}: no compose GPU timestamp (was the GPU renderer selected?)" }
+    $m = [regex]::Match($gpuLine, 'compose GPU\s+mean\s+([0-9.]+)\s+ms\s+p95\s+([0-9.]+)\s+max\s+([0-9.]+)')
+    if (-not $m.Success) { throw "render_bench ${Scene}: could not parse compose GPU time" }
+    $composeMean = To-Double $m.Groups[1].Value
+    $composeP95 = To-Double $m.Groups[2].Value
+    $composeMax = To-Double $m.Groups[3].Value
+
+    $pipeLine = @($Lines | Where-Object { $_ -match 'pipe/frame:' }) | Select-Object -First 1
+    if (-not $pipeLine) { throw "render_bench ${Scene}: no pipe/frame line" }
+    if ($pipeLine -match 'counters unavailable') {
+        throw "render_bench ${Scene}: PipelineCounters were unavailable (render thread not sampling)"
+    }
+
+    $composePasses = Get-FirstMetric $pipeLine 'compose passes\s+([0-9.]+)' 'compose passes'
+    $layerDraws = Get-FirstMetric $pipeLine 'layer draws\s+([0-9.]+)' 'layer draws'
+    $filterPasses = Get-FirstMetric $pipeLine 'filter passes\s+([0-9.]+)' 'filter passes'
+    $nv12Passes = Get-FirstMetric $pipeLine 'nv12 passes\s+([0-9.]+)' 'nv12 passes'
+    $sourceNv12Passes = Get-FirstMetric $pipeLine 'source nv12\s+([0-9.]+)' 'source nv12 passes'
+    $canvasCopies = Get-FirstMetric $pipeLine 'canvas copies\s+([0-9.]+)' 'canvas copies'
+    $repeatCopies = Get-FirstMetric $pipeLine 'repeat copies\s+([0-9.]+)' 'repeat copies'
+    $readbacks = Get-FirstMetric $pipeLine 'readbacks\s+([0-9.]+)' 'readbacks'
+    $vpBlits = Get-FirstMetric $pipeLine 'vp blits\s+([0-9.]+)' 'video processor blits'
+    $encodeSubmits = Get-FirstMetric $pipeLine 'encode submits\s+([0-9.]+)' 'encode submits'
+    $frameRepeats = Get-FirstMetric $pipeLine '\brepeats\s+([0-9.]+)' 'frame repeats'
+    $idleHolds = Get-FirstMetric $pipeLine '\bidle\s+([0-9.]+)' 'idle holds'
+    $skippedFrames = Get-FirstMetric $pipeLine '\bskipped\s+([0-9.]+)' 'skipped frames'
+    $prefixHits = Get-FirstMetric $pipeLine 'prefix hits\s+([0-9.]+)' 'prefix hits'
+    $prefixLayers = Get-FirstMetric $pipeLine '\((\d+) layers\)' 'prefix layers'
+    $prefixMisses = Get-FirstMetric $pipeLine '\bmisses\s+([0-9.]+)' 'prefix misses'
+    $prefixBuilds = Get-FirstMetric $pipeLine '\bbuilds\s+([0-9.]+)' 'prefix builds'
+
+    $dm = [regex]::Match($pipeLine, 'damage\s+([0-9.]+) tiles/frame over\s+(\d+) frames \(([0-9.]+)% of (\d+) tiles\)')
+    if (-not $dm.Success) { throw "render_bench ${Scene}: could not parse damage tile counters" }
+    $damageTiles = To-Double $dm.Groups[1].Value
+    $damageTileFrames = [int]$dm.Groups[2].Value
+    $damagePercent = To-Double $dm.Groups[3].Value
+    $damageCanvasTiles = [int]$dm.Groups[4].Value
+    $damageFallbacks = Get-FirstMetric $pipeLine 'fallbacks\s+([0-9.]+)' 'damage fallbacks'
+
+    $m = [regex]::Match($pipeLine, 'sessions\s+(\d+), vram\s+([0-9.]+) MB \(encoder ([0-9.]+) / nv12 ([0-9.]+) / spare ([0-9.]+)\)')
+    if (-not $m.Success) { throw "render_bench ${Scene}: could not parse sessions/VRAM counters" }
+    $encoderSessions = [int]$m.Groups[1].Value
+    $vramMB = To-Double $m.Groups[2].Value
+    $vramEncoderMB = To-Double $m.Groups[3].Value
+    $vramNv12MB = To-Double $m.Groups[4].Value
+    $vramSpareMB = To-Double $m.Groups[5].Value
+
+    return [pscustomobject]@{
+        Scene                       = $Scene
+        Run                         = 1
+        DurationSeconds             = $Seconds
+        RuntimeSeconds              = 0.0
+        SystemCpuLoadPercent        = $null
+        Renderer                    = $renderer
+        Backend                     = $backend
+        FrameIntervalMs             = $frameInterval
+        LaggedFrames                = [int]$lagged
+        WorkMeanMs                  = $workMean
+        WorkP95Ms                   = $workP95
+        WorkP99Ms                   = $workP99
+        WorkMaxMs                   = $workMax
+        ComposeGpuMeanMs            = $composeMean
+        ComposeGpuP95Ms             = $composeP95
+        ComposeGpuMaxMs             = $composeMax
+        ComposePassesPerFrame       = $composePasses
+        FilterPassesPerFrame        = $filterPasses
+        Nv12PassesPerFrame          = $nv12Passes
+        SourceNv12PassesPerFrame    = $sourceNv12Passes
+        TotalPassesPerFrame         = $composePasses + $filterPasses + $nv12Passes + $sourceNv12Passes
+        LayerDrawsPerFrame          = $layerDraws
+        CanvasCopiesPerFrame        = $canvasCopies
+        RepeatCopiesPerFrame        = $repeatCopies
+        ReadbacksPerFrame           = $readbacks
+        VpBlitsPerFrame             = $vpBlits
+        EncodeSubmitsPerFrame       = $encodeSubmits
+        FrameRepeatsPerFrame        = $frameRepeats
+        IdleHoldsPerFrame           = $idleHolds
+        SkippedFramesPerFrame       = $skippedFrames
+        PrefixHitsPerFrame          = $prefixHits
+        PrefixLayers                = [int]$prefixLayers
+        PrefixMissesPerFrame        = $prefixMisses
+        PrefixBuildsPerFrame        = $prefixBuilds
+        DamageTilesPerFrame         = $damageTiles
+        DamageTileFrames            = $damageTileFrames
+        DamageTilesPercent          = $damagePercent
+        DamageCanvasTiles           = $damageCanvasTiles
+        DamageFullFallbacksPerFrame = $damageFallbacks
+        EncoderSessions             = $encoderSessions
+        VramMB                      = $vramMB
+        VramEncoderMB               = $vramEncoderMB
+        VramNv12MB                  = $vramNv12MB
+        VramSpareMB                 = $vramSpareMB
+    }
+}
+
+function Invoke-RenderBench {
+    param(
+        [string]$Scene,
+        [int]$Seconds,
+        [int]$TimeoutSeconds,
+        [string]$BenchExe = '',
+        [int]$Run = 1,
+        [int]$Runs = 1,
+        [string]$PriorityClass = 'High'
+    )
+
+    $outFile = Join-Path $env:TEMP ("ferrous-bench-" + [guid]::NewGuid().ToString('N') + '.out')
+    $errFile = Join-Path $env:TEMP ("ferrous-bench-" + [guid]::NewGuid().ToString('N') + '.err')
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $runText = if ($Runs -gt 1) { " {0}/{1}" -f $Run, $Runs } else { '' }
+    Write-Host ("  running {0}{2} for {1} s ..." -f $Scene, $Seconds, $runText)
+    $loadBefore = Get-CpuLoadPercent
+
+    try {
+        if ($BenchExe) {
+            $file = $BenchExe
+            $args = @("$Seconds", 'gpu', $Scene)
+        } else {
+            $file = $CargoExe
+            $args = @(
+                'run', '--quiet', '--release',
+                '-p', 'ferrous-engine',
+                '--example', 'render_bench',
+                '--', "$Seconds", 'gpu', $Scene
+            )
+        }
+        $proc = Start-Process -FilePath $file -ArgumentList $args -WorkingDirectory $RepoRoot `
+            -NoNewWindow -PassThru -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+        try { $proc.PriorityClass = $PriorityClass } catch { }
+        $exited = $proc.WaitForExit($TimeoutSeconds * 1000)
+        if (-not $exited) {
+            try { $proc.Kill($true) } catch { try { $proc.Kill() } catch { } }
+            throw "render_bench $Scene timed out after $TimeoutSeconds s"
+        }
+        $proc.WaitForExit()
+        $code = $proc.ExitCode
+        $loadAfter = Get-CpuLoadPercent
+
+        $lines = @()
+        if (Test-Path -LiteralPath $outFile) { $lines += @(Get-Content -LiteralPath $outFile) }
+        if (Test-Path -LiteralPath $errFile) { $lines += @(Get-Content -LiteralPath $errFile) }
+
+        if ($code -ne 0) {
+            $tail = ($lines | Select-Object -Last 30) -join "`n"
+            throw "render_bench $Scene exited $code`n$tail"
+        }
+
+        $row = ConvertFrom-BenchOutput -Lines $lines -Scene $Scene -Seconds $Seconds
+        $sw.Stop()
+        $row.Run = $Run
+        $row.RuntimeSeconds = [Math]::Round($sw.Elapsed.TotalSeconds, 1)
+        $row.SystemCpuLoadPercent = if ($null -eq $loadBefore) {
+            $loadAfter
+        } elseif ($null -eq $loadAfter) {
+            $loadBefore
+        } else {
+            [Math]::Max($loadBefore, $loadAfter)
+        }
+        Write-Host ("  {0} done in {1:N1} s" -f $Scene, $sw.Elapsed.TotalSeconds)
+        return $row
+    } finally {
+        Remove-Item -LiteralPath $outFile, $errFile -ErrorAction SilentlyContinue
+    }
+}
+
+function ConvertTo-BaselineScene($Row) {
+    return [ordered]@{
+        durationSeconds     = [int]$Row.DurationSeconds
+        renderer            = $Row.Renderer
+        hostCpuLoadPercent  = if ($null -eq $Row.SystemCpuLoadPercent) { $null } else { (Round-Metric $Row.SystemCpuLoadPercent 1) }
+        frameIntervalMs     = (Round-Metric $Row.FrameIntervalMs 3)
+        laggedFrames    = [int]$Row.LaggedFrames
+        workMs          = [ordered]@{
+            mean = (Round-Metric $Row.WorkMeanMs 3)
+            p95  = (Round-Metric $Row.WorkP95Ms 3)
+            p99  = (Round-Metric $Row.WorkP99Ms 3)
+            max  = (Round-Metric $Row.WorkMaxMs 3)
+        }
+        composeGpuMs    = [ordered]@{
+            mean = (Round-Metric $Row.ComposeGpuMeanMs 3)
+            p95  = (Round-Metric $Row.ComposeGpuP95Ms 3)
+            max  = (Round-Metric $Row.ComposeGpuMaxMs 3)
+        }
+        pipe            = [ordered]@{
+            composePasses       = (Round-Metric $Row.ComposePassesPerFrame 3)
+            filterPasses        = (Round-Metric $Row.FilterPassesPerFrame 3)
+            nv12Passes          = (Round-Metric $Row.Nv12PassesPerFrame 3)
+            sourceNv12Passes    = (Round-Metric $Row.SourceNv12PassesPerFrame 3)
+            totalPasses         = (Round-Metric $Row.TotalPassesPerFrame 3)
+            layerDraws          = (Round-Metric $Row.LayerDrawsPerFrame 3)
+            canvasCopies        = (Round-Metric $Row.CanvasCopiesPerFrame 3)
+            repeatCopies        = (Round-Metric $Row.RepeatCopiesPerFrame 3)
+            readbacks           = (Round-Metric $Row.ReadbacksPerFrame 3)
+            vpBlits             = (Round-Metric $Row.VpBlitsPerFrame 3)
+            encodeSubmits       = (Round-Metric $Row.EncodeSubmitsPerFrame 3)
+            frameRepeats        = (Round-Metric $Row.FrameRepeatsPerFrame 3)
+            idleHolds           = (Round-Metric $Row.IdleHoldsPerFrame 3)
+            skippedFrames       = (Round-Metric $Row.SkippedFramesPerFrame 3)
+            prefixHits          = (Round-Metric $Row.PrefixHitsPerFrame 3)
+            prefixLayers        = [int]$Row.PrefixLayers
+            prefixMisses        = (Round-Metric $Row.PrefixMissesPerFrame 3)
+            prefixBuilds        = (Round-Metric $Row.PrefixBuildsPerFrame 3)
+            damageTiles         = (Round-Metric $Row.DamageTilesPerFrame 3)
+            damageTileFrames    = [int]$Row.DamageTileFrames
+            damageTilesPercent  = (Round-Metric $Row.DamageTilesPercent 3)
+            damageCanvasTiles   = [int]$Row.DamageCanvasTiles
+            damageFullFallbacks = (Round-Metric $Row.DamageFullFallbacksPerFrame 3)
+            encoderSessions     = [int]$Row.EncoderSessions
+            vramMB              = (Round-Metric $Row.VramMB 2)
+            vramEncoderMB       = (Round-Metric $Row.VramEncoderMB 2)
+            vramNv12MB          = (Round-Metric $Row.VramNv12MB 2)
+            vramSpareMB         = (Round-Metric $Row.VramSpareMB 2)
+        }
+    }
+}
+
+function New-BaselineDocument {
+    param(
+        $Rows,
+        $HostInfo,
+        $Gpu,
+        [string]$Backend,
+        [int]$Seconds,
+        [string[]]$Scenes,
+        [string]$BenchCommand,
+        [bool]$Prebuilt,
+        [int]$Runs,
+        [string]$PriorityClass,
+        [int]$Retries,
+        [int]$MaxCpuLoad
+    )
+
+    $sceneMap = [ordered]@{}
+    foreach ($row in $Rows) {
+        $sceneMap[$row.Scene] = ConvertTo-BaselineScene $row
+    }
+
+    $gpuName = if ($Gpu) { $Gpu.Name } else { 'unknown' }
+    $driverVersion = if ($Gpu -and $Gpu.DriverVersion) { $Gpu.DriverVersion } else { 'unknown' }
+    $driverDate = if ($Gpu) { Format-DriverDate $Gpu.DriverDate } else { 'unknown' }
+
+    return [ordered]@{
+        schema          = 'ferrous.pipeline-budget'
+        schemaVersion   = 1
+        kind            = 'render_bench non-regression baseline'
+        capturedAt      = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', $inv)
+        machineSpecific = $true
+        note            = 'Machine-specific. Regenerate with -Update only after a GPU, driver, OS/power or bench-scene change; never update the baseline just to make a regression pass.'
+        host            = [ordered]@{
+            machine  = $HostInfo.Machine
+            os       = $HostInfo.Os
+            cpu      = $HostInfo.Cpu
+            memoryGB = $HostInfo.MemoryGB
+        }
+        gpu             = [ordered]@{
+            name          = $gpuName
+            driverVersion = $driverVersion
+            driverDate    = $driverDate
+            backend       = $Backend
+        }
+        bench           = [ordered]@{
+            command         = $BenchCommand
+            prebuilt        = $Prebuilt
+            durationSeconds = [int]$Seconds
+            runs            = [int]$Runs
+            selection       = 'median work mean'
+            priority        = $PriorityClass
+            retries         = [int]$Retries
+            maxCpuLoadPercent = [int]$MaxCpuLoad
+            scenes          = [string[]]$Scenes
+        }
+        tolerances      = [ordered]@{
+            workRelative          = $WorkTolerance
+            composeAbsoluteMs     = $ComposeToleranceMs
+            copiesAbsolutePerFrame = $CopyTolerance
+            passesAbsolutePerFrame = $PassTolerance
+            damageAbsolutePercent = $DamageTolerancePct
+        }
+        scenes          = $sceneMap
+    }
+}
+
+function Write-Baseline([string]$Path, $Document) {
+    $dir = Split-Path -Parent $Path
+    if ($dir -and -not (Test-Path -LiteralPath $dir)) {
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    }
+    $json = $Document | ConvertTo-Json -Depth 12
+    $tmp = $Path + '.tmp'
+    $utf8 = [Text.UTF8Encoding]::new($false)
+    [IO.File]::WriteAllText($tmp, $json + "`n", $utf8)
+    Move-Item -LiteralPath $tmp -Destination $Path -Force
+}
+
+function New-Check {
+    param(
+        [string]$Name,
+        [double]$Baseline,
+        [double]$Current,
+        [double]$Limit,
+        [string]$LimitText,
+        [string]$Format = '0.00',
+        [bool]$Gate = $true,
+        [bool]$Applicable = $true
+    )
+
+    $ok = $true
+    if ($Gate -and $Applicable) {
+        $ok = $Current -le ($Limit + 1e-9)
+    }
+    return [pscustomobject]@{
+        Name       = $Name
+        Baseline   = $Baseline
+        Current    = $Current
+        Limit      = $Limit
+        LimitText  = $LimitText
+        Format     = $Format
+        Gate       = $Gate
+        Applicable = $Applicable
+        Ok         = $ok
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+$exitCode = 1
+try {
+    if (-not (Test-Path -LiteralPath $RepoRoot)) {
+        throw "repository root not found: $RepoRoot"
+    }
+    $CargoExe = ''
+    $benchExeFull = ''
+    if ($Exe) {
+        $benchExeFull = if ([IO.Path]::IsPathRooted($Exe)) { $Exe } else { Join-Path $RepoRoot $Exe }
+        $benchExeFull = [IO.Path]::GetFullPath($benchExeFull)
+        if (-not (Test-Path -LiteralPath $benchExeFull)) {
+            throw "prebuilt render_bench not found: $benchExeFull"
+        }
+    } else {
+        try {
+            $CargoExe = (Get-Command cargo -ErrorAction Stop).Path
+        } catch {
+            throw "cargo was not found on PATH (or pass -Exe <prebuilt render_bench>)"
+        }
+    }
+
+    $sceneList = @($Scenes | Select-Object -Unique)
+    if ($sceneList.Count -eq 0) { throw 'no scenes selected' }
+
+    $baselineFull = [IO.Path]::GetFullPath($BaselinePath)
+    $baseline = $null
+
+    Write-Host ""
+    Write-Host "Pipeline budget gate (D8 / P2-4)"
+    Write-Host ("  baseline: {0}" -f $baselineFull)
+    Write-Host ("  scenes:   {0}" -f ($sceneList -join ', '))
+    Write-Host ("  duration: {0} s measured per scene" -f $Seconds)
+    $runsText = if ($Runs -gt 1) { "$Runs (median work mean)" } else { '1' }
+    Write-Host ("  runs:     {0}" -f $runsText)
+    Write-Host ("  priority: {0}" -f $PriorityClass)
+    if ($benchExeFull) {
+        Write-Host ("  bench:    {0}" -f $benchExeFull)
+    } else {
+        Write-Host "  bench:    cargo run --release -p ferrous-engine --example render_bench"
+    }
+    if ($Update) {
+        Write-Host "  mode:     update baseline"
+    } else {
+        Write-Host "  mode:     compare"
+    }
+
+    if (-not $Update) {
+        if (-not (Test-Path -LiteralPath $baselineFull)) {
+            throw "baseline not found: $baselineFull (run with -Update to create it)"
+        }
+        try {
+            $baseline = Get-Content -LiteralPath $baselineFull -Raw | ConvertFrom-Json
+        } catch {
+            throw "baseline is not valid JSON: $baselineFull ($($_.Exception.Message))"
+        }
+        if (-not $baseline.PSObject.Properties['schema'] -or $baseline.schema -ne 'ferrous.pipeline-budget') {
+            throw "baseline has an unexpected schema (expected ferrous.pipeline-budget): $baselineFull"
+        }
+        if (-not $baseline.PSObject.Properties['schemaVersion'] -or [int]$baseline.schemaVersion -ne 1) {
+            throw "baseline has an unsupported schemaVersion: $baselineFull"
+        }
+        if (-not $baseline.PSObject.Properties['scenes'] -or -not $baseline.scenes) {
+            throw "baseline has no scenes: $baselineFull"
+        }
+
+        $adapters = @(Get-GpuAdapters)
+        if ($SkipHardwareCheck) {
+            Write-Host "  hardware: check skipped (-SkipHardwareCheck)"
+        } else {
+            if (-not $baseline.PSObject.Properties['gpu'] -or -not $baseline.gpu.name) {
+                throw "baseline has no gpu.name; run -Update on this machine"
+            }
+            $gpuMatches = @($adapters | Where-Object { $_.Name -eq $baseline.gpu.name })
+            if ($gpuMatches.Count -eq 0) {
+                $gpuMatches = @($adapters | Where-Object {
+                    $_.Name -like "*$($baseline.gpu.name)*" -or $baseline.gpu.name -like "*$($_.Name)*"
+                })
+            }
+            if ($gpuMatches.Count -eq 0) {
+                $current = if ($adapters.Count -gt 0) { ($adapters | ForEach-Object { $_.Name }) -join '; ' } else { 'none detected' }
+                throw "baseline GPU '$($baseline.gpu.name)' is not present (found: $current). Run -Update on this machine, or pass -SkipHardwareCheck for a rough check."
+            }
+            $gpuNow = $gpuMatches[0]
+            if ($baseline.gpu.driverVersion -and $baseline.gpu.driverVersion -notin @('unknown', '') -and
+                $gpuNow.DriverVersion -and $gpuNow.DriverVersion -ne $baseline.gpu.driverVersion) {
+                throw "baseline driver '$($baseline.gpu.driverVersion)' does not match '$($gpuNow.DriverVersion)'. Regenerate the baseline with -Update."
+            }
+            Write-Host ("  hardware: {0} (driver {1})" -f $gpuNow.Name, $gpuNow.DriverVersion)
+        }
+    }
+
+    $rows = [System.Collections.Generic.List[object]]::new()
+    $allRows = [System.Collections.Generic.List[object]]::new()
+    $totalSw = [Diagnostics.Stopwatch]::StartNew()
+    foreach ($scene in $sceneList) {
+        $sceneRows = [System.Collections.Generic.List[object]]::new()
+        for ($run = 1; $run -le $Runs; $run++) {
+            $attempt = 0
+            while ($true) {
+                try {
+                    $row = Invoke-RenderBench -Scene $scene -Seconds $Seconds -TimeoutSeconds $TimeoutSeconds `
+                        -BenchExe $benchExeFull -Run $run -Runs $Runs -PriorityClass $PriorityClass
+                    break
+                } catch {
+                    if ($attempt -ge $Retries -or $_.Exception.Message -match 'timed out') { throw }
+                    $attempt++
+                    Write-Host ("  retrying {0} run {1}/{2} after: {3}" -f $scene, $run, $Runs, $_.Exception.Message) -ForegroundColor Yellow
+                }
+            }
+            $sceneRows.Add($row)
+            $allRows.Add($row)
+        }
+        $sorted = @($sceneRows | Sort-Object -Property WorkMeanMs)
+        $medianIndex = [Math]::Min($Runs - 1, [int][Math]::Floor(($Runs - 1) / 2))
+        $best = $sorted[$medianIndex]
+        $rows.Add($best)
+        if ($Runs -gt 1) {
+            Write-Host ("  {0}: kept run {1} ({2} ms); {3}" -f $scene, $best.Run,
+                (Format-Metric $best.WorkMeanMs '0.00'),
+                (($sceneRows | ForEach-Object { "{0:N2}" -f $_.WorkMeanMs }) -join ', '))
+        }
+    }
+    $totalSw.Stop()
+
+    if ($Csv) {
+        $csvPath = [IO.Path]::GetFullPath($Csv)
+        $csvDir = Split-Path -Parent $csvPath
+        if ($csvDir -and -not (Test-Path -LiteralPath $csvDir)) {
+            New-Item -ItemType Directory -Path $csvDir -Force | Out-Null
+        }
+        $columns = @(
+            'Scene', 'Run', 'DurationSeconds', 'RuntimeSeconds', 'SystemCpuLoadPercent',
+            'Renderer', 'Backend', 'FrameIntervalMs', 'LaggedFrames',
+            'WorkMeanMs', 'WorkP95Ms', 'WorkP99Ms', 'WorkMaxMs',
+            'ComposeGpuMeanMs', 'ComposeGpuP95Ms', 'ComposeGpuMaxMs',
+            'ComposePassesPerFrame', 'FilterPassesPerFrame', 'Nv12PassesPerFrame',
+            'SourceNv12PassesPerFrame', 'TotalPassesPerFrame', 'LayerDrawsPerFrame',
+            'CanvasCopiesPerFrame', 'RepeatCopiesPerFrame', 'ReadbacksPerFrame',
+            'VpBlitsPerFrame', 'EncodeSubmitsPerFrame', 'FrameRepeatsPerFrame',
+            'IdleHoldsPerFrame', 'SkippedFramesPerFrame',
+            'PrefixHitsPerFrame', 'PrefixLayers', 'PrefixMissesPerFrame', 'PrefixBuildsPerFrame',
+            'DamageTilesPerFrame', 'DamageTileFrames', 'DamageTilesPercent',
+            'DamageCanvasTiles', 'DamageFullFallbacksPerFrame',
+            'EncoderSessions', 'VramMB', 'VramEncoderMB', 'VramNv12MB', 'VramSpareMB'
+        )
+        $allRows | Select-Object -Property $columns |
+            Export-Csv -LiteralPath $csvPath -Encoding utf8
+        Write-Host ("  CSV:      {0}" -f $csvPath)
+    }
+
+    if ($Update) {
+        $hostInfo = Get-HostInfo
+        $adapters = @(Get-GpuAdapters)
+        $gpu = $null
+        if ($rows.Count -gt 0) {
+            $renderer = $rows[0].Renderer
+            $gpu = $adapters | Where-Object { $renderer -like "*$($_.Name)*" } | Select-Object -First 1
+        }
+        if (-not $gpu) { $gpu = Get-PrimaryGpu $adapters }
+        if (-not $gpu) {
+            $gpu = [pscustomobject]@{ Name = 'unknown'; DriverVersion = 'unknown'; DriverDate = $null }
+        }
+        $backend = if ($rows.Count -gt 0) { $rows[0].Backend } else { 'unknown' }
+
+        $benchCommand = if ($benchExeFull) {
+            "$benchExeFull <seconds> gpu <scene>"
+        } else {
+            'cargo run --quiet --release -p ferrous-engine --example render_bench -- <seconds> gpu <scene>'
+        }
+        $document = New-BaselineDocument -Rows $rows -HostInfo $hostInfo -Gpu $gpu -Backend $backend `
+            -Seconds $Seconds -Scenes $sceneList -BenchCommand $benchCommand -Prebuilt ([bool]$benchExeFull) `
+            -Runs $Runs -PriorityClass $PriorityClass -Retries $Retries -MaxCpuLoad $MaxCpuLoad
+        Write-Baseline -Path $baselineFull -Document $document
+
+        Write-Host ""
+        foreach ($row in $rows) {
+            Write-Host ("  {0,-5} work {1} ms (p95 {2}) | compose GPU {3} ms | passes {4}/frame | copies {5} | readbacks {6} | damage {7}% | VRAM {8} MB" -f `
+                $row.Scene,
+                (Format-Metric $row.WorkMeanMs '0.00'),
+                (Format-Metric $row.WorkP95Ms '0.00'),
+                (Format-Metric $row.ComposeGpuMeanMs '0.00'),
+                (Format-Metric $row.TotalPassesPerFrame '0.00'),
+                (Format-Metric $row.CanvasCopiesPerFrame '0.00'),
+                (Format-Metric $row.ReadbacksPerFrame '0.00'),
+                (Format-Metric $row.DamageTilesPercent '0.00'),
+                (Format-Metric $row.VramMB '0.0'))
+            if ($null -ne $row.SystemCpuLoadPercent -and $row.SystemCpuLoadPercent -gt $MaxCpuLoad) {
+                Write-Host ("  warning: {0} was measured at {1:N0}% host CPU, above -MaxCpuLoad {2}%. Re-run on a quiet host for a meaningful work baseline." -f `
+                    $row.Scene, $row.SystemCpuLoadPercent, $MaxCpuLoad) -ForegroundColor Yellow
+            }
+        }
+        Write-Host ""
+        Write-Host ("Wrote {0}" -f $baselineFull)
+        Write-Host ("  captured in {0:N1} s on {1}" -f $totalSw.Elapsed.TotalSeconds, $hostInfo.Machine)
+        Write-Host "  Baseline is machine-specific; the JSON is the authoritative record."
+        $exitCode = 0
+    } else {
+        $failures = [System.Collections.Generic.List[string]]::new()
+
+        foreach ($row in $rows) {
+            $sceneProp = $baseline.scenes.PSObject.Properties[$row.Scene]
+            if (-not $sceneProp) {
+                throw "baseline has no scene '$($row.Scene)'; run -Update to add it"
+            }
+            $b = $sceneProp.Value
+            if ($null -eq $b.workMs -or $null -eq $b.composeGpuMs -or $null -eq $b.pipe) {
+                throw "baseline scene '$($row.Scene)' is missing workMs, composeGpuMs or pipe"
+            }
+            if (-not $SkipHardwareCheck -and $baseline.gpu.name -and
+                $row.Renderer -notlike "*$($baseline.gpu.name)*") {
+                throw "render_bench ran on '$($row.Renderer)' but the baseline is for '$($baseline.gpu.name)'"
+            }
+
+            Write-Host ""
+            Write-Host ("{0}" -f $row.Scene)
+
+            if ([int]$b.durationSeconds -ne $Seconds) {
+                Write-Host ("  note: baseline was captured at {0} s, this run used {1} s" -f $b.durationSeconds, $Seconds) -ForegroundColor Yellow
+            }
+
+            $checks = [System.Collections.Generic.List[object]]::new()
+            $workPercent = $WorkTolerance * 100.0
+            $workLimitText = if ($workPercent -eq [Math]::Floor($workPercent)) {
+                "+{0:N0}%" -f $workPercent
+            } else {
+                "+{0:N1}%" -f $workPercent
+            }
+            $workApplicable = $true
+            if ($null -ne $row.SystemCpuLoadPercent -and [double]$row.SystemCpuLoadPercent -gt $MaxCpuLoad) {
+                $workApplicable = $false
+            }
+            $checks.Add((New-Check 'work mean (ms)' ([double]$b.workMs.mean) $row.WorkMeanMs `
+                ([double]$b.workMs.mean * (1.0 + $WorkTolerance)) $workLimitText '0.00' $true $workApplicable))
+            $checks.Add((New-Check 'work p95 (ms)' ([double]$b.workMs.p95) $row.WorkP95Ms `
+                ([double]$b.workMs.p95 * (1.0 + $WorkTolerance)) $workLimitText '0.00' $false))
+            $checks.Add((New-Check 'work max (ms)' ([double]$b.workMs.max) $row.WorkMaxMs 0 '' '0.00' $false))
+            $checks.Add((New-Check 'compose GPU mean (ms)' ([double]$b.composeGpuMs.mean) $row.ComposeGpuMeanMs `
+                ([double]$b.composeGpuMs.mean + $ComposeToleranceMs) `
+                ('+' + (Format-Metric $ComposeToleranceMs '0.00') + ' ms') '0.00' $true $workApplicable))
+            $checks.Add((New-Check 'compose GPU p95 (ms)' ([double]$b.composeGpuMs.p95) $row.ComposeGpuP95Ms 0 '' '0.00' $false))
+            $checks.Add((New-Check 'compose passes/frame' ([double]$b.pipe.composePasses) $row.ComposePassesPerFrame `
+                ([double]$b.pipe.composePasses + $PassTolerance) (Format-Delta $PassTolerance '/frame')))
+            $checks.Add((New-Check 'filter passes/frame' ([double]$b.pipe.filterPasses) $row.FilterPassesPerFrame `
+                ([double]$b.pipe.filterPasses + $PassTolerance) (Format-Delta $PassTolerance '/frame')))
+            $checks.Add((New-Check 'NV12 passes/frame' ([double]$b.pipe.nv12Passes) $row.Nv12PassesPerFrame `
+                ([double]$b.pipe.nv12Passes + $PassTolerance) (Format-Delta $PassTolerance '/frame')))
+            $checks.Add((New-Check 'source NV12 passes/frame' ([double]$b.pipe.sourceNv12Passes) $row.SourceNv12PassesPerFrame `
+                ([double]$b.pipe.sourceNv12Passes + $PassTolerance) (Format-Delta $PassTolerance '/frame')))
+            $checks.Add((New-Check 'canvas copies/frame' ([double]$b.pipe.canvasCopies) $row.CanvasCopiesPerFrame `
+                ([double]$b.pipe.canvasCopies + $CopyTolerance) (Format-Delta $CopyTolerance '/frame')))
+            $checks.Add((New-Check 'repeat copies/frame' ([double]$b.pipe.repeatCopies) $row.RepeatCopiesPerFrame `
+                ([double]$b.pipe.repeatCopies + $CopyTolerance) (Format-Delta $CopyTolerance '/frame')))
+            $checks.Add((New-Check 'readbacks/frame' ([double]$b.pipe.readbacks) $row.ReadbacksPerFrame `
+                ([double]$b.pipe.readbacks + $CopyTolerance) (Format-Delta $CopyTolerance '/frame')))
+            $checks.Add((New-Check 'VP blits/frame' ([double]$b.pipe.vpBlits) $row.VpBlitsPerFrame `
+                ([double]$b.pipe.vpBlits + $CopyTolerance) (Format-Delta $CopyTolerance '/frame')))
+
+            $damageApplicable = ([int]$b.pipe.damageTileFrames -gt 0)
+            $checks.Add((New-Check 'damage tiles %' ([double]$b.pipe.damageTilesPercent) $row.DamageTilesPercent `
+                ([double]$b.pipe.damageTilesPercent + $DamageTolerancePct) `
+                ('+' + (Format-Metric $DamageTolerancePct '0.0') + ' pp') '0.00' $true $damageApplicable))
+
+            foreach ($check in $checks) {
+                $status = if (-not $check.Gate) {
+                    'info'
+                } elseif (-not $check.Applicable) {
+                    'n/a'
+                } elseif ($check.Ok) {
+                    'ok'
+                } else {
+                    'REGRESSION'
+                }
+                Write-Host ("  {0,-28} base {1,9}  now {2,9}  limit {3,-16} {4}" -f `
+                    $check.Name,
+                    (Format-Metric $check.Baseline $check.Format),
+                    (Format-Metric $check.Current $check.Format),
+                    $check.LimitText,
+                    $status)
+
+                if ($check.Gate -and $check.Applicable -and -not $check.Ok) {
+                    $failures.Add(("scene {0}: {1} = {2} (limit {3}, baseline {4})" -f `
+                        $row.Scene,
+                        $check.Name,
+                        (Format-Metric $check.Current $check.Format),
+                        $check.LimitText,
+                        (Format-Metric $check.Baseline $check.Format)))
+                }
+            }
+
+            if (-not $workApplicable) {
+                Write-Host ("  note: work/compose timing checks skipped; host CPU load {0:N0}% > {1}% (counters still gated)." -f `
+                    $row.SystemCpuLoadPercent, $MaxCpuLoad) -ForegroundColor Yellow
+            }
+            if (-not $damageApplicable) {
+                Write-Host "  note: baseline had no damage-tile frames, so the B3 tile percentage is not gated for this scene."
+            }
+            Write-Host ("  context: damage tile-frames {0}, tiles {1}/frame, prefix hits {2}/frame ({3} layers), VRAM {4} MB" -f `
+                $row.DamageTileFrames,
+                (Format-Metric $row.DamageTilesPerFrame '0.00'),
+                (Format-Metric $row.PrefixHitsPerFrame '0.00'),
+                $row.PrefixLayers,
+                (Format-Metric $row.VramMB '0.0'))
+            $loadText = if ($null -eq $row.SystemCpuLoadPercent) { 'n/a' } else { '{0:N0}%' -f $row.SystemCpuLoadPercent }
+            Write-Host ("  pacing:  interval {0} ms, lagged {1}, skipped {2}/frame, layer draws {3}/frame, encodes {4}/frame, host CPU {5}" -f `
+                (Format-Metric $row.FrameIntervalMs '0.00'),
+                $row.LaggedFrames,
+                (Format-Metric $row.SkippedFramesPerFrame '0.00'),
+                (Format-Metric $row.LayerDrawsPerFrame '0.00'),
+                (Format-Metric $row.EncodeSubmitsPerFrame '0.00'),
+                $loadText)
+        }
+
+        Write-Host ""
+        if ($failures.Count -gt 0) {
+            Write-Host ("REGRESSIONS ({0}):" -f $failures.Count) -ForegroundColor Red
+            foreach ($failure in $failures) {
+                Write-Host ("  {0}" -f $failure) -ForegroundColor Red
+            }
+            Write-Host ""
+            Write-Host "FAIL: pipeline budget regressed."
+            Write-Host "Do not lower the baseline to pass; prove the change against docs/GPU-BUDGET.md."
+            Write-Host ("Ran {0} scene(s) in {1:N1} s." -f $rows.Count, $totalSw.Elapsed.TotalSeconds)
+            $exitCode = 2
+        } else {
+            Write-Host ("PASS: no regressions in {0} scene(s); ran in {1:N1} s." -f $rows.Count, $totalSw.Elapsed.TotalSeconds)
+            $exitCode = 0
+        }
+    }
+} catch {
+    Write-Host ""
+    Write-Host ("pipeline-budget: error: {0}" -f $_.Exception.Message) -ForegroundColor Red
+    $exitCode = 1
+}
+
+exit $exitCode
