@@ -2,18 +2,179 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 
-// Right Controls dock: three tabs of source/output parameters. The controls
-// are live QML values only; they are intentionally not wired to the engine in
-// Phase 1 (see README TODOs).
+// Controls dock: the four engine outputs (record, stream, replay, virtual
+// camera) on the FFI output ABI.
+//
+// Contract (see crates/ferrous-ffi/README.md "Outputs"):
+//   * a start returns FERROUS_OK when it is *queued*, not when the output is
+//     open, so every card shows STARTING/STOPPING until an output event or the
+//     4 Hz snapshot confirms the transition;
+//   * a stop issued while a start is still running is queued by the FFI, so the
+//     stop button stays available while a card is pending;
+//   * the stream session document is never echoed back. Custom credentials use
+//     a masked key field and the C++ bridge builds/wipes the JSON; the preset
+//     picker sends `{}` (saved settings). Keys are never logged.
 Rectangle {
     id: root
 
-    property string sceneName: "Main Scene"
+    // Session editor is collapsed by default; --verify opens it for the shot.
+    property bool sessionExpanded: false
+    // 0 = saved settings, 1 = custom server + key.
+    property int sessionPreset: 0
 
     color: Theme.panelFill
     radius: Theme.radius
     border.width: 1
     border.color: Theme.lineSoft
+
+    component OutputCard: Rectangle {
+        id: card
+
+        property QtObject slot: null
+        property bool bridgeAvailable: true
+        property bool actionsEnabled: true
+        property string secondaryText: ""
+        property bool showSecondary: false
+        property bool secondaryEnabled: false
+
+        signal primaryClicked()
+        signal secondaryClicked()
+
+        function slotState() {
+            return card.slot ? card.slot.state : "idle"
+        }
+
+        function stateColor() {
+            const state = card.slotState()
+            if (state === "running")
+                return Theme.ok
+            if (state === "failed")
+                return Theme.rec
+            if (state === "starting" || state === "stopping")
+                return Theme.warn
+            return Theme.faint
+        }
+
+        function primaryLabel() {
+            if (!card.slot)
+                return "Start"
+            if (card.slot.state === "running")
+                return "Stop"
+            if (card.slot.pending)
+                return card.slot.stateLabel
+            return "Start"
+        }
+
+        color: Theme.surface
+        radius: Theme.radiusSm
+        border.width: 1
+        border.color: card.slotState() === "running" ? Theme.accent : Theme.border
+
+        implicitHeight: cardLayout.implicitHeight + 16
+
+        Behavior on border.color { ColorAnimation { duration: Theme.animMs } }
+
+        ColumnLayout {
+            id: cardLayout
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: parent.top
+            anchors.margins: 8
+            spacing: 3
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 6
+
+                Rectangle {
+                    width: 6
+                    height: 6
+                    radius: 3
+                    color: card.stateColor()
+                }
+
+                Text {
+                    text: card.slot ? card.slot.title : ""
+                    color: Theme.text
+                    font.family: Theme.uiFont
+                    font.pixelSize: 10
+                    font.bold: true
+                    font.letterSpacing: 0.8
+                }
+
+                Text {
+                    text: card.slot ? card.slot.stateLabel : ""
+                    color: card.stateColor()
+                    font.family: Theme.monoFont
+                    font.pixelSize: 9
+                }
+
+                Item { Layout.fillWidth: true }
+
+                FerrousButton {
+                    text: card.primaryLabel()
+                    compact: true
+                    implicitHeight: 22
+                    implicitWidth: 74
+                    accent: card.slotState() !== "running"
+                    danger: card.slotState() === "running"
+                    enabled: card.bridgeAvailable && card.actionsEnabled
+                             && (!card.slot || !card.slot.pending)
+                    onClicked: card.primaryClicked()
+                }
+
+                FerrousButton {
+                    visible: card.showSecondary
+                    text: card.secondaryText
+                    compact: true
+                    implicitHeight: 22
+                    enabled: card.secondaryEnabled
+                    onClicked: card.secondaryClicked()
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 6
+
+                Text {
+                    Layout.fillWidth: true
+                    text: card.slot ? card.slot.summary : ""
+                    color: card.slot && card.slot.error !== "" ? Theme.warn : Theme.muted
+                    font.family: Theme.monoFont
+                    font.pixelSize: 9
+                    elide: Text.ElideRight
+                }
+            }
+
+            Text {
+                Layout.fillWidth: true
+                visible: text !== ""
+                text: card.slot && card.slot.path !== ""
+                      ? card.slot.path : (card.slot ? card.slot.target : "")
+                color: Theme.faint
+                font.family: Theme.monoFont
+                font.pixelSize: 9
+                elide: Text.ElideMiddle
+                ToolTip.visible: cardPathHover.hovered && text !== ""
+                ToolTip.text: text
+                ToolTip.delay: 400
+
+                HoverHandler { id: cardPathHover }
+            }
+
+            Text {
+                Layout.fillWidth: true
+                visible: card.slot && card.slot.id === "replay"
+                         && card.slot.lastSavePath !== ""
+                text: card.slot ? card.slot.lastSaveText : ""
+                color: Theme.ok
+                font.family: Theme.monoFont
+                font.pixelSize: 9
+                elide: Text.ElideMiddle
+            }
+        }
+    }
 
     ColumnLayout {
         anchors.fill: parent
@@ -36,35 +197,46 @@ Rectangle {
             Item { Layout.fillWidth: true }
 
             Rectangle {
-                implicitWidth: sceneTag.implicitWidth + 12
+                implicitWidth: outputChip.implicitWidth + 12
                 height: 18
                 radius: Theme.radiusSm
                 color: Theme.surface
                 border.width: 1
                 border.color: Theme.border
 
-                Text {
-                    id: sceneTag
+                Row {
+                    id: outputChip
                     anchors.centerIn: parent
-                    text: root.sceneName
-                    color: Theme.muted
-                    font.family: Theme.uiFont
-                    font.pixelSize: 9
-                    elide: Text.ElideRight
-                    width: Math.min(implicitWidth, 120)
+                    spacing: 5
+
+                    Rectangle {
+                        width: 5
+                        height: 5
+                        radius: 3
+                        anchors.verticalCenter: parent.verticalCenter
+                        color: !controlsBridge.available ? Theme.faint
+                               : controlsBridge.pendingCount > 0 ? Theme.warn
+                                                                 : Theme.ok
+                    }
+
+                    Text {
+                        text: !controlsBridge.available
+                              ? "NO OUTPUT FFI"
+                              : controlsBridge.pendingCount > 0
+                                ? controlsBridge.pendingCount + " PENDING"
+                                : "4 HZ"
+                        color: Theme.muted
+                        font.family: Theme.monoFont
+                        font.pixelSize: 9
+                    }
                 }
+
+                ToolTip.visible: outputChipHover.hovered
+                ToolTip.text: controlsBridge.detail
+                ToolTip.delay: 400
+
+                HoverHandler { id: outputChipHover }
             }
-        }
-
-        TabBar {
-            id: tabs
-            Layout.fillWidth: true
-            spacing: 2
-            background: Rectangle { color: "transparent" }
-
-            TabBtn { text: "Video" }
-            TabBtn { text: "Audio" }
-            TabBtn { text: "Output" }
         }
 
         Rectangle {
@@ -73,153 +245,205 @@ Rectangle {
             color: Theme.lineSoft
         }
 
-        StackLayout {
+        ScrollView {
             Layout.fillWidth: true
             Layout.fillHeight: true
-            currentIndex: tabs.currentIndex
+            clip: true
+            ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
 
-            // ---------------------------------------------------------- Video
             ColumnLayout {
-                spacing: 4
+                width: parent.width
+                spacing: 6
 
-                ParamRow { label: "Exposure"; from: -100; to: 100; value: 8 }
-                ParamRow { label: "Contrast"; from: 0; to: 200; value: 108 }
-                ParamRow { label: "Saturation"; from: 0; to: 200; value: 116 }
-                ParamRow { label: "Gamma"; from: 50; to: 250; value: 100 }
-                ParamRow { label: "Temperature"; from: 2000; to: 12000; value: 6500; suffix: " K" }
-                ParamRow { label: "Sharpness"; from: 0; to: 100; value: 24 }
-
-                RowLayout {
+                OutputCard {
+                    id: recordCard
                     Layout.fillWidth: true
-                    spacing: 6
-                    Layout.topMargin: 4
-                    FerrousButton { Layout.fillWidth: true; text: "Auto" }
-                    FerrousButton { Layout.fillWidth: true; text: "Reset" }
+                    slot: controlsBridge.record
+                    bridgeAvailable: controlsBridge.available
+                    onPrimaryClicked: controlsBridge.record.state === "running"
+                                      ? controlsBridge.stopRecord()
+                                      : controlsBridge.startRecord()
                 }
 
-                RowLayout {
+                OutputCard {
+                    id: streamCard
                     Layout.fillWidth: true
-                    spacing: 6
-                    FerrousButton { Layout.fillWidth: true; text: "HDR"; checkable: true; checked: true }
-                    FerrousButton { Layout.fillWidth: true; text: "Color Correct"; checkable: true }
+                    slot: controlsBridge.stream
+                    bridgeAvailable: controlsBridge.available
+                    secondaryText: root.sessionExpanded ? "Hide" : "Session"
+                    showSecondary: true
+                    secondaryEnabled: true
+                    onPrimaryClicked: {
+                        if (controlsBridge.stream.state === "running") {
+                            controlsBridge.stopStream()
+                            return
+                        }
+                        if (root.sessionPreset === 0) {
+                            controlsBridge.startStream("{}")
+                        } else {
+                            controlsBridge.startStreamWithCredentials(serverField.text,
+                                                                      keyField.text)
+                        }
+                    }
+                    onSecondaryClicked: root.sessionExpanded = !root.sessionExpanded
                 }
 
-                Item { Layout.fillHeight: true }
-
-                Text {
+                // Stream session editor. The key is a password field and is
+                // never read back from the bridge (the ABI never echoes it).
+                ColumnLayout {
                     Layout.fillWidth: true
-                    text: "Display Capture · NV12 · Rec.709"
-                    color: Theme.faint
-                    font.family: Theme.uiFont
-                    font.pixelSize: 10
-                    elide: Text.ElideRight
-                }
-            }
+                    Layout.leftMargin: 6
+                    Layout.rightMargin: 6
+                    spacing: 4
+                    visible: root.sessionExpanded
 
-            // ---------------------------------------------------------- Audio
-            ColumnLayout {
-                spacing: 4
-
-                ParamRow { label: "Mic Gain"; from: -60; to: 20; value: -6; suffix: " dB"; decimals: 1 }
-                ParamRow { label: "Desktop Gain"; from: -60; to: 20; value: -12; suffix: " dB"; decimals: 1 }
-                ParamRow { label: "Monitor"; from: 0; to: 100; value: 40 }
-                ParamRow { label: "Noise Gate"; from: -60; to: 0; value: -38; suffix: " dB" }
-                ParamRow { label: "Compressor"; from: 0; to: 100; value: 30 }
-
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: 6
-                    Layout.topMargin: 4
-                    FerrousButton { Layout.fillWidth: true; text: "Mute Mic"; checkable: true }
-                    FerrousButton { Layout.fillWidth: true; text: "Monitor"; checkable: true }
-                }
-
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: 6
-                    FerrousButton { Layout.fillWidth: true; text: "Filters" }
-                    FerrousButton { Layout.fillWidth: true; text: "Advanced" }
-                }
-
-                Item { Layout.fillHeight: true }
-
-                Text {
-                    Layout.fillWidth: true
-                    text: "48 kHz · stereo · AAC 160 kbps"
-                    color: Theme.faint
-                    font.family: Theme.uiFont
-                    font.pixelSize: 10
-                }
-            }
-
-            // --------------------------------------------------------- Output
-            ColumnLayout {
-                spacing: 4
-
-                ParamRow { label: "Video Bitrate"; from: 1000; to: 20000; value: 8000; suffix: " kbps" }
-                ParamRow { label: "Keyframe Interval"; from: 1; to: 10; value: 2; suffix: " s" }
-                ParamRow { label: "Audio Bitrate"; from: 64; to: 320; value: 160; suffix: " kbps" }
-
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: 6
-                    Layout.topMargin: 4
-
-                    Rectangle {
-                        implicitWidth: encoderTag.implicitWidth + 12
-                        height: 18
-                        radius: Theme.radiusSm
-                        color: Theme.surface
-                        border.width: 1
-                        border.color: Theme.border
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 6
 
                         Text {
-                            id: encoderTag
-                            anchors.centerIn: parent
-                            text: "ENCODER"
+                            text: "SESSION"
                             color: Theme.faint
                             font.family: Theme.uiFont
                             font.pixelSize: 9
                             font.letterSpacing: 1
                         }
+
+                        ComboBox {
+                            id: sessionCombo
+                            Layout.fillWidth: true
+                            implicitHeight: 24
+                            leftPadding: 8
+                            font.family: Theme.uiFont
+                            font.pixelSize: 10
+                            model: ["Saved stream settings", "Custom server + key"]
+                            currentIndex: root.sessionPreset
+                            onActivated: root.sessionPreset = currentIndex
+
+                            background: Rectangle {
+                                color: Theme.surface
+                                radius: Theme.radiusSm
+                                border.width: 1
+                                border.color: Theme.border
+                            }
+
+                            contentItem: Text {
+                                text: sessionCombo.displayText
+                                color: Theme.text
+                                font: sessionCombo.font
+                                elide: Text.ElideRight
+                                verticalAlignment: Text.AlignVCenter
+                            }
+                        }
                     }
 
-                    Item { Layout.fillWidth: true }
+                    TextField {
+                        id: serverField
+                        Layout.fillWidth: true
+                        visible: root.sessionPreset === 1
+                        implicitHeight: 24
+                        placeholderText: "rtmp://ingest.example/live"
+                        color: Theme.text
+                        placeholderTextColor: Theme.faint
+                        font.family: Theme.monoFont
+                        font.pixelSize: 10
+                        background: Rectangle {
+                            color: Theme.surface
+                            radius: Theme.radiusSm
+                            border.width: 1
+                            border.color: serverField.activeFocus ? Theme.accent : Theme.border
+                        }
+                    }
+
+                    TextField {
+                        id: keyField
+                        Layout.fillWidth: true
+                        visible: root.sessionPreset === 1
+                        implicitHeight: 24
+                        placeholderText: "Stream key (masked)"
+                        echoMode: TextInput.Password
+                        passwordCharacter: "•"
+                        color: Theme.text
+                        placeholderTextColor: Theme.faint
+                        font.family: Theme.monoFont
+                        font.pixelSize: 10
+                        background: Rectangle {
+                            color: Theme.surface
+                            radius: Theme.radiusSm
+                            border.width: 1
+                            border.color: keyField.activeFocus ? Theme.accent : Theme.border
+                        }
+                    }
 
                     Text {
-                        text: "NVENC H.264"
-                        color: Theme.text
+                        Layout.fillWidth: true
+                        visible: root.sessionPreset === 1
+                        text: "The key is sent to the engine only; it is not logged, "
+                              + "saved in QML or echoed back by the bridge."
+                        color: Theme.faint
                         font.family: Theme.uiFont
-                        font.pixelSize: 11
+                        font.pixelSize: 9
+                        wrapMode: Text.WordWrap
                     }
                 }
 
-                RowLayout {
+                OutputCard {
+                    id: replayCard
                     Layout.fillWidth: true
-                    spacing: 6
-                    FerrousButton { Layout.fillWidth: true; text: "Stream"; checkable: true }
-                    FerrousButton { Layout.fillWidth: true; text: "Record"; checkable: true; checked: true }
-                    FerrousButton { Layout.fillWidth: true; text: "Replay" }
+                    slot: controlsBridge.replay
+                    bridgeAvailable: controlsBridge.available
+                    secondaryText: "Save"
+                    showSecondary: true
+                    secondaryEnabled: controlsBridge.replay.state === "running"
+                                      && !controlsBridge.replay.pending
+                    onPrimaryClicked: controlsBridge.replay.state === "running"
+                                      ? controlsBridge.stopReplay()
+                                      : controlsBridge.startReplay()
+                    onSecondaryClicked: controlsBridge.saveReplay()
                 }
 
-                RowLayout {
+                OutputCard {
+                    id: vcamCard
                     Layout.fillWidth: true
-                    spacing: 6
-                    FerrousButton { Layout.fillWidth: true; text: "1080p60"; selected: true }
-                    FerrousButton { Layout.fillWidth: true; text: "1440p60" }
+                    slot: controlsBridge.vcam
+                    bridgeAvailable: controlsBridge.available
+                    onPrimaryClicked: controlsBridge.vcam.state === "running"
+                                      ? controlsBridge.stopVcam()
+                                      : controlsBridge.startVcam()
                 }
-
-                Item { Layout.fillHeight: true }
 
                 Text {
                     Layout.fillWidth: true
-                    text: "NVIDIA GeForce RTX 4070 Ti SUPER"
+                    visible: controlsBridge.lastError !== ""
+                    text: controlsBridge.lastError
+                    color: Theme.warn
+                    font.family: Theme.monoFont
+                    font.pixelSize: 9
+                    wrapMode: Text.WordWrap
+                }
+
+                Text {
+                    Layout.fillWidth: true
+                    visible: !controlsBridge.available
+                    text: "The loaded ferrous_ffi.dll has no output entry points. "
+                          + "Build it with: cargo build --release -p ferrous-ffi"
                     color: Theme.faint
                     font.family: Theme.uiFont
-                    font.pixelSize: 10
-                    elide: Text.ElideRight
+                    font.pixelSize: 9
+                    wrapMode: Text.WordWrap
                 }
+
+                Item { Layout.fillHeight: true }
             }
+        }
+
+        Text {
+            Layout.fillWidth: true
+            text: controlsBridge.statusText + " · engine " + controlsBridge.engineState
+            color: Theme.faint
+            font.family: Theme.uiFont
+            font.pixelSize: 9
+            elide: Text.ElideRight
         }
     }
 }

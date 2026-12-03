@@ -75,6 +75,12 @@ ApplicationWindow {
     // the async settings path, which recreates the engine compositor/ring.
     property bool verifyGenerationApplied: false
     property var verifyGenerationBefore: 0
+    // --verify Controls/Mixer evidence: replay pending state + a fader write
+    // round-tripped through the engine's own state document.
+    property bool verifyReplayStarted: false
+    property string verifyMixerId: ""
+    property real verifyMixerBefore: 0
+    property bool verifyStreamRejected: false
     // false = shared texture + QSG item (default); true = child-HWND fallback.
     property bool nativeFallback: false
     // View → Browser reflects the Browser dock's KDDW open state.
@@ -117,6 +123,10 @@ ApplicationWindow {
         sharedPreview.enabled = !nativeFallback
         previewBridge.enabled = nativeFallback
     }
+
+    // Meter policy: MixerBridge reads ferrous_audio_snapshot from one timer at
+    // 30 Hz while this window is active and 10 Hz otherwise.
+    onActiveChanged: mixerBridge.setWindowActive(active)
 
     // ---------------------------------------------------------------- default
     // Built once at startup, then captured by the C++ adapter as the fallback
@@ -537,7 +547,6 @@ ApplicationWindow {
 
                 ControlsPanel {
                     id: controlsPanel
-                    sceneName: root.sceneName
                 }
             }
 
@@ -559,7 +568,9 @@ ApplicationWindow {
                 title: "Mixer"
                 objectName: "dw-mixer"
 
-                MixerPanel { }
+                MixerPanel {
+                    id: mixerPanel
+                }
             }
 
             KDDW.DockWidget {
@@ -679,6 +690,10 @@ ApplicationWindow {
 
         if (verifyMode || verifyRestoreMode)
             root.requestActivate()
+
+        // Seed the meter rate before the first activeChanged (the window may
+        // already be active when QML completes).
+        mixerBridge.setWindowActive(root.active)
 
         startupLayoutTimer.start()
     }
@@ -1428,6 +1443,148 @@ ApplicationWindow {
                 if (vst3Dw.isOpen)
                     vst3Dw.close()
                 dockLayout.save()
+                // Controls + Mixer bridges: the two panels that replaced the
+                // static placeholders. Availability first, then the panels.
+                console.log("[verify] controls bridge:", controlsBridge.available,
+                            "| poll:", controlsBridge.pollHz + " Hz",
+                            "| engine:", controlsBridge.engineState,
+                            "| snapshot:", controlsBridge.snapshotText)
+                console.log("[verify] mixer bridge:", mixerBridge.available,
+                            "| meters:", mixerBridge.meterHz + " Hz",
+                            "| channels:", mixerBridge.channelCount,
+                            "|", mixerBridge.snapshotText,
+                            "| devices:", mixerBridge.devicesStatus)
+                // Meter policy: one consumer, 30 Hz focused / 10 Hz unfocused.
+                mixerBridge.setWindowActive(false)
+                console.log("[verify] mixer unfocused meter rate:", mixerBridge.meterHz, "Hz")
+                mixerBridge.setWindowActive(true)
+                console.log("[verify] mixer focused meter rate:", mixerBridge.meterHz, "Hz")
+                if (!controlsBridge.available)
+                    console.log("[verify] controls detail:", controlsBridge.detail)
+                controlsPanel.sessionExpanded = true
+                dockLayout.activatePanel("controls")
+                break
+            case 90:
+                // Panel 1 of 2: the real Controls dock.
+                dockLayout.captureRoot(verifyDir + "/53-controls-panel.png")
+                dockLayout.activatePanel("mixer")
+                // Second-panel-loaded case: the Mixer is a different panel with
+                // its own engine model, loaded while Controls stays alive.
+                console.log("[verify] second panel loaded: mixer"
+                            + " | channels:", mixerBridge.channelCount,
+                            "| controls available:", controlsBridge.available,
+                            "| mixer available:", mixerBridge.available,
+                            "| states:", controlsBridge.snapshotText)
+                break
+            case 91:
+                // Panel 2 of 2: the real Mixer dock.
+                dockLayout.captureRoot(verifyDir + "/54-mixer-panel.png")
+                console.log("[verify] mixer channels:", mixerBridge.channelReport())
+                root.verifyWaitTicks = 0
+                root.verifyReplayStarted = controlsBridge.startReplay()
+                console.log("[verify] replay start accepted:", root.verifyReplayStarted,
+                            "| state:", controlsBridge.replay.state,
+                            "| pending:", controlsBridge.replay.pending,
+                            "| label:", controlsBridge.replay.stateLabel)
+                break
+            case 92:
+                // FERROUS_OK meant "queued": the card must show the pending chip
+                // until the output event / snapshot confirms the transition.
+                if ((controlsBridge.replay.pending
+                     || controlsBridge.replay.state === "starting")
+                        && root.verifyWaitTicks < 20) {
+                    root.verifyWaitTicks += 1
+                    root.verifyStep = 91
+                    console.log("[verify] replay pending:", controlsBridge.replay.state,
+                                controlsBridge.replay.stateLabel,
+                                "| pending:", controlsBridge.replay.pending)
+                } else {
+                    console.log("[verify] replay transition:", controlsBridge.replay.state,
+                                "| pending:", controlsBridge.replay.pending,
+                                "| summary:", controlsBridge.replay.summary,
+                                "| error:", controlsBridge.replay.error)
+                    if (controlsBridge.replay.state === "running") {
+                        root.verifyReplayStarted = true
+                        const stopAccepted = controlsBridge.stopReplay()
+                        console.log("[verify] replay stop accepted:", stopAccepted,
+                                    "| state:", controlsBridge.replay.state,
+                                    "| pending:", controlsBridge.replay.pending)
+                    }
+                }
+                break
+            case 93:
+                if ((controlsBridge.replay.pending
+                     || controlsBridge.replay.state === "stopping")
+                        && root.verifyWaitTicks < 20) {
+                    root.verifyWaitTicks += 1
+                    root.verifyStep = 92
+                    console.log("[verify] replay stopping:", controlsBridge.replay.stateLabel)
+                } else {
+                    console.log("[verify] replay stopped:", controlsBridge.replay.state,
+                                "| pending:", controlsBridge.replay.pending,
+                                "| buffer active:", controlsBridge.replay.active)
+                    // Invalid session JSON must be rejected locally, before the
+                    // state machine is touched.
+                    const beforeState = controlsBridge.stream.state
+                    const accepted = controlsBridge.startStream("{\"main\":")
+                    root.verifyStreamRejected = !accepted
+                    console.log("[verify] invalid stream JSON rejected:", !accepted,
+                                "| accepted:", accepted,
+                                "| state before:", beforeState,
+                                "| state after:", controlsBridge.stream.state,
+                                "| unchanged:", beforeState === controlsBridge.stream.state,
+                                "| error:", controlsBridge.lastError)
+                }
+                break
+            case 94:
+                // Mixer round-trip: write a fader through the bridge (coalesced)
+                // and read it back from the engine's own state document.
+                {
+                    root.verifyMixerId = mixerBridge.channelIdAt(0)
+                    root.verifyMixerBefore = mixerBridge.volumeDb(root.verifyMixerId)
+                    const target = root.verifyMixerBefore > -12 ? -12 : -30
+                    mixerBridge.setVolumeDb(root.verifyMixerId, target)
+                    mixerBridge.commitVolume(root.verifyMixerId)
+                    console.log("[verify] mixer volume write:", root.verifyMixerId,
+                                root.verifyMixerBefore.toFixed(1), "->",
+                                target.toFixed(1),
+                                "| model:", mixerBridge.volumeDb(root.verifyMixerId).toFixed(1),
+                                "| pending write flushed")
+                }
+                break
+            case 95:
+                {
+                    const engineDb = mixerBridge.engineVolumeDb(root.verifyMixerId)
+                    console.log("[verify] mixer snapshot round-trip:", root.verifyMixerId,
+                                "| model:", mixerBridge.volumeDb(root.verifyMixerId).toFixed(1),
+                                "| engine:", engineDb.toFixed(1),
+                                "| delta:",
+                                Math.abs(engineDb - mixerBridge.volumeDb(root.verifyMixerId)).toFixed(2),
+                                "| snapshot:", mixerBridge.snapshotText)
+                    // Restore the user's/original fader value.
+                    mixerBridge.setVolumeDb(root.verifyMixerId, root.verifyMixerBefore)
+                    mixerBridge.commitVolume(root.verifyMixerId)
+                    dockLayout.captureRoot(verifyDir + "/55-mixer-volume-roundtrip.png")
+                }
+                break
+            case 96:
+                // Theme parity: the panels use Theme tokens only, so the same
+                // Mixer/Controls content restyles under Studio Glass.
+                Theme.style = Theme.Style.Glass
+                Theme.glassLevel = 2
+                break
+            case 97:
+                dockLayout.captureRoot(verifyDir + "/56-mixer-glass.png")
+                console.log("[verify] mixer glass:", mixerBridge.channelCount, "ch |",
+                            mixerBridge.meterHz + " Hz |", mixerBridge.statusText)
+                Theme.style = Theme.Style.Graphite
+                break
+            case 98:
+                console.log("[verify] controls/mixer evidence done | replay:",
+                            root.verifyReplayStarted,
+                            "| invalid stream rejected:", root.verifyStreamRejected,
+                            "| controls:", controlsBridge.available,
+                            "| mixer:", mixerBridge.available)
                 verifyTimer.stop()
                 Qt.quit()
                 break

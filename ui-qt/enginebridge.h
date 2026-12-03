@@ -10,6 +10,7 @@
 #include <QTimer>
 #include <QVariantList>
 #include <QVariantMap>
+#include <QVector>
 
 #include <ferrous.h>
 
@@ -184,6 +185,45 @@ public:
                                     QString *error);
     void stopStream();
 
+    // ---- Outputs (record / stream / replay / virtual camera) --------------
+    // Thin wrappers over the output ABI. Every start returns FERROUS_OK when the
+    // request was *queued*; completion arrives as FERROUS_EV_OUTPUT_* through
+    // the existing 50 Hz event pump (`outputEvent`). ControlsBridge owns the
+    // pending state and the 4 Hz snapshot poll; nothing here waits.
+    bool outputFfiAvailable() const;
+    qint32 recordStart(QString *outPath);
+    void recordStop();
+    qint32 streamStartJson(const QString &sessionJson);
+    qint32 replayStart();
+    void replayStop();
+    qint32 replaySave(QString *outPath);
+    qint32 vcamStart();
+    void vcamStop();
+    qint32 outputsJson(QString *json);
+    // Last FFI/thread error as text; "no error" when the thread slot is empty.
+    QString ffiError() const;
+
+    // ---- Audio mixer (single meter consumer lives in MixerBridge) ---------
+    // `audioSnapshot` is the only entry point that calls the destructive
+    // ferrous_audio_snapshot; use it from one timer. It grows its own strip
+    // buffer and re-polls when the channel count exceeds the capacity, as the
+    // ABI requires. ferrous_audio_levels / _master_levels are intentionally
+    // never resolved: they are tooling-only and would split the signal.
+    bool audioFfiAvailable() const;
+    qint32 audioSnapshot(QVector<FerrousAudioStrip> *strips, FerrousAudioLevels *master);
+    qint32 audioStateJson(QString *json);
+    qint32 audioSetVolume(const QString &id, float volume);
+    qint32 audioSetMuted(const QString &id, bool muted);
+    qint32 audioSetTracks(const QString &id, quint32 mask);
+    qint32 audioSetMonitor(const QString &id, quint8 mode);
+    qint32 audioSetDelayMs(const QString &id, quint32 delayMs);
+    // Device enumeration blocks on the OS, so it runs on the thread pool and
+    // reports through audioDevicesLoaded().
+    void requestAudioDevices();
+
+    // Pretty name for a FerrousCode, shared with the panel bridges.
+    static QString codeName(qint32 code);
+
     // Queue a whole settings document through the async path (or apply it
     // synchronously on an old DLL). Malformed JSON is rejected immediately and
     // reported in lastError.
@@ -199,8 +239,14 @@ signals:
     void eventsChanged();
     void collectionChanged();
     void eventLogged(const QString &kind, const QString &message, bool error);
-    // FERROUS_EV_OUTPUT_STOPPED / _FAILED with subject_id == FERROUS_OUTPUT_STREAM.
+    // FERROUS_EV_OUTPUT_STARTED / _STOPPED / _FAILED with subject_id ==
+    // FERROUS_OUTPUT_STREAM.
     void streamOutputStopped();
+    // Every output event (kind, FERROUS_OUTPUT_* subject, payload JSON). The
+    // Controls panel consumes this instead of polling for transitions.
+    void outputEvent(int kind, int subjectId, const QString &payloadJson);
+    // Result of requestAudioDevices(): {"outputs":[…],"inputs":[…]}, or an error.
+    void audioDevicesLoaded(const QString &json, const QString &error);
 
 private:
     using VersionStringFn = const char *(*)();
@@ -239,6 +285,24 @@ private:
     using PreviewSharedReleaseFn = qint32 (*)(FerrousEngine *, quint64);
     using StreamStartFn = qint32 (*)(FerrousEngine *, const char *);
     using StreamStopFn = void (*)(FerrousEngine *);
+    using RecordStartFn = qint32 (*)(FerrousEngine *, char **);
+    using RecordStopFn = void (*)(FerrousEngine *);
+    using ReplayStartFn = qint32 (*)(FerrousEngine *);
+    using ReplayStopFn = void (*)(FerrousEngine *);
+    using ReplaySaveFn = qint32 (*)(FerrousEngine *, char **);
+    using VcamStartFn = qint32 (*)(FerrousEngine *);
+    using VcamStopFn = void (*)(FerrousEngine *);
+    using OutputsJsonFn = qint32 (*)(FerrousEngine *, char **);
+    using AudioCountFn = quint32 (*)(FerrousEngine *);
+    using AudioSnapshotFn = qint32 (*)(FerrousEngine *, FerrousAudioStrip *, quint32,
+                                       quint32, quint32 *, FerrousAudioLevels *);
+    using AudioSetVolumeFn = qint32 (*)(FerrousEngine *, const char *, float);
+    using AudioSetMutedFn = qint32 (*)(FerrousEngine *, const char *, quint8);
+    using AudioSetTracksFn = qint32 (*)(FerrousEngine *, const char *, quint32);
+    using AudioSetMonitorFn = qint32 (*)(FerrousEngine *, const char *, quint8);
+    using AudioSetDelayFn = qint32 (*)(FerrousEngine *, const char *, quint32);
+    using AudioStateJsonFn = qint32 (*)(FerrousEngine *, char **);
+    using AudioDevicesJsonFn = qint32 (*)(char **);
 
     void reset();
     void fail(const QString &status, const QString &detail);
@@ -250,6 +314,7 @@ private:
     void updateStatus();
     void pollEvents();
     void handleEvent(const FerrousEvent &event, const QString &payload);
+    void onAudioDevicesLoaded(const QString &json, const QString &error);
     void appendEventLog(const QString &kind, const QString &message, bool error);
     QString engineError() const;
     QString threadError() const;
@@ -300,6 +365,27 @@ private:
     PreviewSharedReleaseFn m_previewRelease = nullptr;
     StreamStartFn m_streamStart = nullptr;
     StreamStopFn m_streamStop = nullptr;
+    RecordStartFn m_recordStart = nullptr;
+    RecordStopFn m_recordStop = nullptr;
+    ReplayStartFn m_replayStart = nullptr;
+    ReplayStopFn m_replayStop = nullptr;
+    ReplaySaveFn m_replaySave = nullptr;
+    VcamStartFn m_vcamStart = nullptr;
+    VcamStopFn m_vcamStop = nullptr;
+    OutputsJsonFn m_outputsJson = nullptr;
+    AudioCountFn m_audioCount = nullptr;
+    AudioSnapshotFn m_audioSnapshot = nullptr;
+    AudioSetVolumeFn m_audioSetVolume = nullptr;
+    AudioSetMutedFn m_audioSetMuted = nullptr;
+    AudioSetTracksFn m_audioSetTracks = nullptr;
+    AudioSetMonitorFn m_audioSetMonitor = nullptr;
+    AudioSetDelayFn m_audioSetDelay = nullptr;
+    AudioStateJsonFn m_audioStateJson = nullptr;
+    AudioDevicesJsonFn m_audioDevicesJson = nullptr;
+    // Snapshot buffer owned by the bridge. Starts at 16 and only grows; the
+    // snapshot stride is sizeof(FerrousAudioStrip).
+    QVector<FerrousAudioStrip> m_strips;
+    bool m_audioDevicesPending = false;
 
     // Serialises engine-handle use against destroy()/probe() on the GUI thread.
     mutable QMutex m_engineMutex;

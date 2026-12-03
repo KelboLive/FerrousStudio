@@ -386,8 +386,41 @@ Rectangle {
         }
 
         FerrousButton {
-            text: "● Record"
-            accent: true
+            text: controlsBridge.record.state === "running" ? "■ Stop record"
+                  : controlsBridge.record.pending ? "Starting…"
+                                                  : "● Record"
+            compact: true
+            accent: controlsBridge.record.state !== "running"
+            danger: controlsBridge.record.state === "running"
+            enabled: controlsBridge.available && !controlsBridge.record.pending
+            onClicked: controlsBridge.record.state === "running"
+                       ? controlsBridge.stopRecord()
+                       : controlsBridge.startRecord()
+            ToolTip.visible: recordHover.hovered
+            ToolTip.text: (controlsBridge.record.summary !== ""
+                           ? controlsBridge.record.summary : "record idle")
+                          + (controlsBridge.record.path !== ""
+                             ? "\n" + controlsBridge.record.path : "")
+            ToolTip.delay: 400
+            HoverHandler { id: recordHover }
+        }
+
+        FerrousButton {
+            text: controlsBridge.stream.state === "running" ? "End stream"
+                  : controlsBridge.stream.pending ? "Starting…"
+                                                  : "Stream"
+            compact: true
+            danger: controlsBridge.stream.state === "running"
+            enabled: controlsBridge.available && !controlsBridge.stream.pending
+            onClicked: controlsBridge.stream.state === "running"
+                       ? controlsBridge.stopStream()
+                       : controlsBridge.startStream("{}")
+            ToolTip.visible: streamHover.hovered
+            ToolTip.text: controlsBridge.stream.summary
+                          + "\nSaved stream settings ({}) unless the Controls "
+                          + "panel's session editor has custom credentials."
+            ToolTip.delay: 400
+            HoverHandler { id: streamHover }
         }
     }
 }

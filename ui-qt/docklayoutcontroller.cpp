@@ -32,7 +32,12 @@
 namespace {
 
 constexpr const char *kSchema = "ferrous.dock-layout";
-constexpr int kSchemaVersion = 6;
+// v7: Controls and Mixer became engine-backed panels. The panel manifest is
+// unchanged (same thirteen ids), but the workspace generation is bumped so a
+// v6 file written against the placeholder panels is refused by the validator
+// before LayoutSaver sees it, and the default layout is kept instead of a
+// half-migrated workspace.
+constexpr int kSchemaVersion = 7;
 constexpr const char *kMainWindowName = "FerrousMain";
 
 QString kddwVersion()

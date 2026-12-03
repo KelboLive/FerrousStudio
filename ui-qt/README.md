@@ -11,8 +11,8 @@ toolbar toggle.
 
 The layout is now **KDDockWidgets 2.5.1 (QtQuick frontend)**: the declarative
 docks are Scenes (left), Sources (left, below Scenes), Preview (centre, hosting
-the shared-texture `TextureItem`), Controls (right, with Video/Audio/Output
-tabs), Properties (right, below Controls), Mixer (bottom), Stats +
+the shared-texture `TextureItem`), Controls (right, four engine outputs),
+Properties (right, below Controls), Mixer (bottom, engine audio channels), Stats +
 Performance (tabbed placeholders in a nested bottom-right split), the
 closed-by-default **Browser** dock (View → Browser) that hosts a live WebView2
 page, the closed-by-default **Soundboard** dock (View → Soundboard) that hosts
@@ -27,8 +27,11 @@ dragging. A versioned `ferrous.dock-layout` envelope persists the workspace.
 Scenes, Sources and Properties are **engine-backed**: `EngineBridge` parses
 `ferrous_engine_collection_json()` into `scenes`/`sources`, and the panels call
 the `ferrous_scene_*` / `ferrous_source_*` CRUD entry points. The collection is
-read back after every mutation and refreshed on engine events. The Mixer and
-Controls panels remain visual placeholders.
+read back after every mutation and refreshed on engine events. Controls and
+Mixer are engine-backed too: `ControlsBridge` drives record/stream/replay/
+virtual-camera through the output ABI, and `MixerBridge` is the mixer channel
+model over `ferrous_audio_snapshot`. See “Controls dock (engine outputs)” and
+“Mixer dock (engine audio)”.
 
 The shell still starts and renders without the DLL: the engine chip reports
 `engine: not built`, the preview keeps rendering its local shared texture, and
@@ -141,9 +144,14 @@ cargo build --release -p ferrous-ffi
 The connected panels need the scene/source CRUD exports
 (`ferrous_scene_*`, `ferrous_source_*`). A Phase 1 DLL that lacks them still
 loads and reports `unsupported (-6)` per mutation, but the lists stay read-only.
-Check with `dumpbin /exports ferrous_ffi.dll`. CMake copies
-`target\release\ferrous_ffi.dll` next to the exe after linking when it exists.
-Manual copy is equivalent:
+The Controls dock additionally needs the output exports
+(`ferrous_record_*`, `ferrous_stream_*`, `ferrous_replay_*`, `ferrous_vcam_*`,
+`ferrous_outputs_get_json`) and the Mixer dock needs the audio mixer exports
+(`ferrous_audio_count/get/snapshot/state_json/devices_json/set_*`). Those are
+optional at load time: the panels report “NO OUTPUT FFI” / “NO AUDIO FFI” and the
+rest of the shell is unchanged. Check with `dumpbin /exports ferrous_ffi.dll`.
+CMake copies `target\release\ferrous_ffi.dll` next to the exe after linking when
+it exists. Manual copy is equivalent:
 
 ```bat
 copy /Y target\release\ferrous_ffi.dll ui-qt\build\
@@ -224,10 +232,10 @@ ui-qt\build\ferrous_qt.exe 2> ui-qt\build\stderr.log
 | `scenes` | Scenes | left split (250 px) | `ScenesPanel` (engine scene list) |
 | `sources` | Sources | left, below Scenes (300 px) | `SourcesPanel` (active scene list) |
 | `preview` | Preview | centre | `PreviewPanel` (`TextureItem` + `previewArea`) |
-| `controls` | Controls | right split (340 px) | `ControlsPanel` (Video/Audio/Output tabs) |
+| `controls` | Controls | right split (340 px) | `ControlsPanel` (record/stream/replay/vcam, pending-state contract, masked stream session) |
 | `properties` | Properties | right, below Controls (300 px) | `PropertiesPanel` (selected source) + `vst3` tab |
 | `vst3` | VST3 | tab in the Properties group | `Vst3Panel` (plugin picker/scan, parameters, programs, state, embedded editor) |
-| `mixer` | Mixer | bottom split | `MixerPanel` |
+| `mixer` | Mixer | bottom split | `MixerPanel` (engine channels, faders, meters, master, devices) |
 | `stats` | Stats | tabbed bottom-right | `StatsPanel` placeholder |
 | `performance` | Performance | tabbed bottom-right | `PerformancePanel` placeholder |
 | `browser` | Browser | **closed** tab in Controls; View → Browser | `BrowserPanel` + WebView2 child |
@@ -273,7 +281,7 @@ versioned envelope; the raw `LayoutSaver` JSON is a *projection* inside it:
 ```json
 {
   "schema": "ferrous.dock-layout",
-  "schemaVersion": 6,
+  "schemaVersion": 7,
   "app": "FerrousStudio",
   "kddwVersion": "2.5.1",
   "qtVersion": "6.8.3",
@@ -322,6 +330,13 @@ versioned envelope; the raw `LayoutSaver` JSON is a *projection* inside it:
   and keeps Properties current; closing it records a closed-dock entry that
   View → VST3 plugin reopens. A v5 (or older) envelope is refused before
   restore and the default layout is kept; the old projection has no VST3 dock.
+- **Schema v7**: Controls and Mixer became engine-backed panels (output ABI and
+  audio mixer ABI). The panel manifest is unchanged (same thirteen ids), but the
+  workspace generation is bumped: a v6 envelope was written against the static
+  placeholder panels, so it is refused before restore and the default layout is
+  kept. The validator rejects any other version (older as well as newer) before
+  `LayoutSaver` sees the bytes, and the snapshot/rollback behaviour is
+  unchanged.
 - **Atomic write**: `QSaveFile`; `layoutVersion` increments on every save.
 - **Save/load timing**: normal runs save on `aboutToQuit`; evidence runs save
   explicitly at the point they want captured. `--verify` does not auto-save on
@@ -346,6 +361,140 @@ versioned envelope; the raw `LayoutSaver` JSON is a *projection* inside it:
 - The canonical long-term model remains the RON/plan from `qt-layout-spike`;
   this envelope is the Qt-shell projection for this step. Replacing the
   `layout` object with a plan applier does not change the envelope contract.
+
+## Controls dock (engine outputs)
+
+`controlsbridge.{h,cpp}` drives the four engine outputs on the C ABI that landed
+with the output slice (`ferrous_record_*`, `ferrous_stream_*`, `ferrous_replay_*`,
+`ferrous_vcam_*`, `ferrous_outputs_get_json`); `ControlsPanel.qml` is the dock.
+`EngineBridge` resolves the symbols (optional: an older DLL reports “NO OUTPUT
+FFI” and the panel stays readable) and owns the engine handle; the bridge only
+keeps UI state and parses JSON.
+
+| Piece | Role |
+|---|---|
+| `ControlsBridge` | four `OutputState` slots, start/stop/save invokables, 4 Hz snapshot poll, event handling |
+| `OutputState` | QML-facing state for one output (`state`, `pending`, `path`, `elapsed`, `frames`, `bitrate`, `summary`, …) |
+| `EngineBridge::outputEvent` | `FERROUS_EV_OUTPUT_STARTED/_STOPPED/_FAILED` forwarded from the existing 50 Hz event pump |
+
+### Pending-state contract (binding)
+
+`FERROUS_OK` from a start means **queued**, not open. The bridge therefore:
+
+1. marks the slot `starting` (or `stopping`) immediately, sets `pending`, and
+   disables the card's button;
+2. waits for an output event or the snapshot to confirm the transition;
+3. clears `pending` on `STARTED` (`running`), `STOPPED` (`stopped`) or `FAILED`
+   (`failed`), or after 6 s if neither arrives (the snapshot value wins);
+4. keeps the stop button queued, not lost: a stop issued while a start is still
+   blocking sets `stopping` and the FFI runs it after the start returns.
+
+The stream card rejects malformed session JSON locally (`startStream()` parses
+with `QJsonDocument` before touching the state machine), so an invalid document
+cannot leave a pending chip behind. The toolbar's Record/Stream buttons bind to
+the same slots (`record.state`, `record.pending`, …).
+
+### Polling and events
+
+- `ferrous_outputs_get_json` is a `try_lock` call, polled at **4 Hz** (250 ms) on
+  the GUI thread. The snapshot supplies `engine_state`, `path`/`target`,
+  `elapsed_secs`, `frames`, `frames_skipped`, `bitrate_kbps`, `speed`, `bytes`,
+  `reconnecting`, `connected` and `error`.
+- Output events arrive through `EngineBridge::pollEvents` (50 Hz), so a
+  transition is visible on the next event tick, not the next poll. A 120 ms
+  one-shot refresh follows each event for the counters/path.
+- QML binds per slot, so a record frame counter does not re-evaluate the stream,
+  replay or camera cards.
+
+### Stream session / key policy
+
+The panel offers a preset picker: **Saved stream settings** sends `{}` (the
+engine uses its saved configuration), **Custom server + key** shows a server
+field and a `TextInput.Password` key field. The C++ path
+(`startStreamWithCredentials`) builds `{"main":[server,key],"destinations":{}}`,
+wipes its buffer after the call, and never logs the key. The bridge never stores,
+echoes back, or exposes the key as a property; the engine never returns it.
+
+Build the DLL before the shell so CMake stages it:
+
+```powershell
+cargo build --release -p ferrous-ffi
+cmake --build ui-qt\build
+```
+
+## Mixer dock (engine audio)
+
+`mixerbridge.{h,cpp}` is both the bridge and the channel model
+(`QAbstractListModel`, exposed as `mixerBridge`); `MixerPanel.qml` and
+`ChannelStrip.qml` render it. It wraps `ferrous_audio_snapshot`,
+`ferrous_audio_state_json`, `ferrous_audio_devices_json` and the five
+`ferrous_audio_set_*` controls.
+
+### Meters have exactly one consumer (binding)
+
+`ferrous_audio_snapshot` calls the engine's destructive `LevelTap::take()`.
+`MixerBridge` owns the **only** meter timer and is the only caller. The shell
+never calls `ferrous_audio_levels` / `ferrous_audio_master_levels`; those entry
+points are not even resolved by `EngineBridge` (they are tooling-only and would
+split the signal). `ferrous_audio_get`, `ferrous_audio_state_json` and the
+`held_*` peak-hold values are non-destructive.
+
+### Snapshot, stride and growth
+
+`EngineBridge::audioSnapshot` sets `struct_size = sizeof` on the master levels,
+passes `strip_size = sizeof(FerrousAudioStrip)`, and keeps its own strip buffer.
+When the ABI reports `count > capacity` it grows the buffer and polls again, as
+the README requires. The model rebuilds (reset) only when the channel id list
+changes; otherwise it emits `dataChanged` for the roles that actually moved.
+
+### Timer rates
+
+| Timer | Rate | Notes |
+|---|---|---|
+| meter snapshot | **30 Hz** focused / **10 Hz** unfocused | `Main.qml` binds `ApplicationWindow.active` to `mixerBridge.setWindowActive()` |
+| slow state JSON | 1 Hz | `max_tracks`, `buffered_ms`, selected device names (non-destructive) |
+| fader flush | 50 ms single-shot | coalesces drags to one FFI write per channel, plus an immediate `commitVolume()` on release |
+| output snapshot | 4 Hz | Controls dock, see above |
+
+### Channels, master and devices
+
+- Channel roles: `channelId`, `name`, `kindLabel`, `volume` (linear), `volumeDb`,
+  `gainText`, `muted`, `active`, `monitor`/`monitorLabel`, `tracks`/`tracksLabel`,
+  `delayMs`, `bufferedMs`, `peak`, `rms`, `held`, `peakText`, `heldText`.
+- Faders are a vertical `Slider` from -60 dB to +6 dB; the bridge converts to
+  linear 0..2 for `ferrous_audio_set_volume` and clamps NaN/out-of-range.
+- Mute, monitor (Off → Only → Monitor+Output) and tracks are single writes;
+  tracks and delay are in the strip's right-click menu (`set_tracks` /
+  `set_delay_ms`, 6-bit mask, 0–5000 ms).
+- **No solo.** The audio engine has no solo concept, so the strips have no solo
+  button; the context menu has a disabled note saying solo is not implemented in
+  the engine yet.
+- The master strip is track 1 and **meter-only** (peak/RMS/held from the
+  snapshot). This ABI slice has no master fader setter, and the strip says so
+  rather than moving a fader that does nothing.
+- `Devices` opens a read-only list of `{"outputs":[…],"inputs":[…]}`. Enumeration
+  blocks on the OS, so it always runs on the thread pool
+  (`EngineBridge::requestAudioDevices`) and is delivered back on the GUI thread.
+  The panel marks selection read-only: the mixer ABI has no device setter yet.
+
+### Offline evidence
+
+`--verify` covers the panels after the VST3 cases:
+
+- `53-controls-panel.png` — the Controls dock with the stream session editor
+  open; all four outputs idle.
+- `54-mixer-panel.png` — the Mixer dock with the real engine channels
+  (`desktop`, `mic`, `soundboard`), faders/meters and the master strip.
+- `55-mixer-volume-roundtrip.png` — after writing a fader through the bridge and
+  restoring the original value.
+- `56-mixer-glass.png` — the same channels under the Studio Glass palette (the
+  panels use `Theme` tokens only, so the three themes restyle without a reload).
+
+The run logs the availability of both bridges, the meter/poll rates, the second
+panel load, the replay start/stop transition (including the pending state), the
+invalid-JSON rejection and the fader round-trip (model vs. engine state). It
+does **not** start a recording: that would create a real file on the operator's
+machine, so the transition evidence uses the replay buffer instead.
 
 ## Preview paths
 
@@ -944,8 +1093,9 @@ whether they show in the already-created room.
 The egui app's Properties panel has no VST3 surface, so the Qt shell adds a
 dedicated **`vst3`** panel (title **VST3**, objectName `dw-vst3`) as the second
 tab of the **Properties** group. The default layout keeps Properties current;
-**View → VST3 plugin dock** closes/reopens it. Adding a panel bumped the dock
-envelope to **schema v6** (thirteen panels).
+**View → VST3 plugin dock** closes/reopens it. Adding this panel bumped the dock
+envelope to **schema v6** (thirteen panels); the engine-backed Controls/Mixer
+step bumped it again to **schema v7** (same manifest, new generation).
 
 `Vst3Panel.qml` owns the picker/scan UI, the parameter list, the program
 selector, state save/load and the editor placeholder. The C++ side is split in
@@ -1809,10 +1959,15 @@ ui-qt/
   vst3bridge.h/.cpp        ferrous_vst3_ffi.dll binding: scan worker, load, params, state, editor
   vst3models.h/.cpp        bounded plugin (400) and parameter (1024) list models
   vst3editorhost.h/.cpp    Win32 child-HWND plugin editor: geometry, DPI, clip, reparent
-  ControlsPanel.qml        right dock, Video/Audio/Output tabs
+  ControlsPanel.qml        right dock: record/stream/replay/vcam, pending chips,
+                           masked stream session; ParamRow/TabBtn are unused now
+  controlsbridge.h/.cpp    output ABI state machine, 4 Hz snapshot, event pump
+                           consumer, keys never retained
   ParamRow.qml             label + value + slider row
-  MixerPanel.qml           bottom mixer strip, six channels + master
-  ChannelStrip.qml         reusable fader/meter/M-S strip
+  MixerPanel.qml           bottom mixer: engine channels + master meter + devices
+  ChannelStrip.qml         engine channel strip: fader, peak/RMS/held meter, M/MON
+  mixerbridge.h/.cpp       QAbstractListModel over ferrous_audio_snapshot; the
+                           single meter consumer (30 Hz focused / 10 Hz idle)
   StatsPanel.qml           Stats placeholder dock (render/present/encode counters)
   PerformancePanel.qml     Performance placeholder dock (CPU/GPU/disk bars)
   FerrousButton.qml        flat button with HoverHandler + 90 ms animation

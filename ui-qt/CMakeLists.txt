@@ -58,6 +58,10 @@ qt_add_executable(ferrous_qt
     webviewhost.cpp
     soundboardstore.h
     soundboardstore.cpp
+    controlsbridge.h
+    controlsbridge.cpp
+    mixerbridge.h
+    mixerbridge.cpp
     tiktokchatmodel.h
     tiktokchatmodel.cpp
     tiktokbridge.h
@@ -72,6 +76,37 @@ qt_add_executable(ferrous_qt
 
 set_source_files_properties(Theme.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
 
+set(FERROUS_QML_FILES
+    Main.qml
+    Theme.qml
+    GlassBackdrop.qml
+    Toolbar.qml
+    ScenesPanel.qml
+    SceneRow.qml
+    SourcesPanel.qml
+    SourceRow.qml
+    PropertiesPanel.qml
+    TransformRow.qml
+    RenameDialog.qml
+    PreviewPanel.qml
+    BrowserPanel.qml
+    SoundboardPad.qml
+    SoundboardPanel.qml
+    PadEditor.qml
+    TikTokDock.qml
+    TikTokChatDock.qml
+    Vst3Panel.qml
+    ControlsPanel.qml
+    MixerPanel.qml
+    StatsPanel.qml
+    PerformancePanel.qml
+    ChannelStrip.qml
+    StatusBar.qml
+    FerrousButton.qml
+    TabBtn.qml
+    ParamRow.qml
+)
+
 qt_add_qml_module(ferrous_qt
     URI FerrousShell
     VERSION 1.0
@@ -80,35 +115,23 @@ qt_add_qml_module(ferrous_qt
         textureitem.h
         textureitem.cpp
     QML_FILES
-        Main.qml
-        Theme.qml
-        GlassBackdrop.qml
-        Toolbar.qml
-        ScenesPanel.qml
-        SceneRow.qml
-        SourcesPanel.qml
-        SourceRow.qml
-        PropertiesPanel.qml
-        TransformRow.qml
-        RenameDialog.qml
-        PreviewPanel.qml
-        BrowserPanel.qml
-        SoundboardPad.qml
-        SoundboardPanel.qml
-        PadEditor.qml
-        TikTokDock.qml
-        TikTokChatDock.qml
-        Vst3Panel.qml
-        ControlsPanel.qml
-        MixerPanel.qml
-        StatsPanel.qml
-        PerformancePanel.qml
-        ChannelStrip.qml
-        StatusBar.qml
-        FerrousButton.qml
-        TabBtn.qml
-        ParamRow.qml
+        ${FERROUS_QML_FILES}
 )
+
+# MSVC's optimizer reports a false C4702 ("unreachable code") inside Qt's
+# deprecated QMetaType::construct / QJSValue inline paths when the qmlcachegen
+# output for a module is inlined. It appears and disappears with unrelated QML
+# edits (the Controls/Mixer panels hit it; the older panels did not), so
+# suppress the warning on the generated cache only. Hand-written sources stay
+# under /W4 /WX.
+if(MSVC)
+    foreach(_qml_file IN LISTS FERROUS_QML_FILES)
+        get_filename_component(_qml_stem "${_qml_file}" NAME_WE)
+        set_source_files_properties(
+            "${CMAKE_CURRENT_BINARY_DIR}/.rcc/qmlcache/ferrous_qt_${_qml_stem}_qml.cpp"
+            PROPERTIES COMPILE_OPTIONS "/wd4702")
+    endforeach()
+endif()
 
 target_include_directories(ferrous_qt PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/../crates/ferrous-ffi/include"

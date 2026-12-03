@@ -1,0 +1,203 @@
+#pragma once
+
+#include <QJsonObject>
+#include <QElapsedTimer>
+#include <QObject>
+#include <QString>
+#include <QTimer>
+
+class EngineBridge;
+
+// One output slot (record / stream / replay / vcam) as the Controls panel sees
+// it. The ABI reports "FERROUS_OK" for an *accepted* request, not a running
+// output, so the bridge keeps a local pending flag until an FFI output event or
+// the snapshot confirms the transition.
+//
+// QML binds to `controlsBridge.record.state` etc. Each slot emits its own
+// `changed()` only when one of its fields actually changed, so a frame counter
+// on the record card never re-evaluates the stream/replay/vcam cards.
+class OutputState final : public QObject
+{
+    Q_OBJECT
+    Q_PROPERTY(QString id READ id CONSTANT)
+    Q_PROPERTY(QString title READ title CONSTANT)
+    // idle | starting | running | stopping | failed  (idle == "stopped").
+    Q_PROPERTY(QString state READ state NOTIFY changed)
+    Q_PROPERTY(QString stateLabel READ stateLabel NOTIFY changed)
+    // An accepted request is still in flight (start or stop).
+    Q_PROPERTY(bool pending READ pending NOTIFY changed)
+    Q_PROPERTY(bool active READ active NOTIFY changed)
+    Q_PROPERTY(QString path READ path NOTIFY changed)
+    Q_PROPERTY(QString target READ target NOTIFY changed)
+    Q_PROPERTY(double elapsedSecs READ elapsedSecs NOTIFY changed)
+    Q_PROPERTY(QString elapsedText READ elapsedText NOTIFY changed)
+    Q_PROPERTY(qulonglong frames READ frames NOTIFY changed)
+    Q_PROPERTY(qulonglong framesSkipped READ framesSkipped NOTIFY changed)
+    Q_PROPERTY(double bitrateKbps READ bitrateKbps NOTIFY changed)
+    Q_PROPERTY(double speed READ speed NOTIFY changed)
+    Q_PROPERTY(qlonglong bytes READ bytes NOTIFY changed)
+    Q_PROPERTY(bool reconnecting READ reconnecting NOTIFY changed)
+    Q_PROPERTY(bool connected READ connected NOTIFY changed)
+    Q_PROPERTY(QString error READ error NOTIFY changed)
+    // Compact metrics line for the card: elapsed · frames · kbps · speed.
+    Q_PROPERTY(QString summary READ summary NOTIFY changed)
+    // Replay only: the path returned by the last save.
+    Q_PROPERTY(QString lastSavePath READ lastSavePath NOTIFY changed)
+    Q_PROPERTY(QString lastSaveText READ lastSaveText NOTIFY changed)
+
+public:
+    OutputState(QString id, QString title, QObject *parent = nullptr);
+
+    QString id() const { return m_id; }
+    QString title() const { return m_title; }
+    QString state() const { return m_state; }
+    QString stateLabel() const;
+    bool pending() const { return m_pending; }
+    bool active() const { return m_active; }
+    QString path() const { return m_path; }
+    QString target() const { return m_target; }
+    double elapsedSecs() const { return m_elapsedSecs; }
+    QString elapsedText() const;
+    qulonglong frames() const { return m_frames; }
+    qulonglong framesSkipped() const { return m_framesSkipped; }
+    double bitrateKbps() const { return m_bitrateKbps; }
+    double speed() const { return m_speed; }
+    qlonglong bytes() const { return m_bytes; }
+    bool reconnecting() const { return m_reconnecting; }
+    bool connected() const { return m_connected; }
+    QString error() const { return m_error; }
+    QString summary() const;
+    QString lastSavePath() const { return m_lastSavePath; }
+    QString lastSaveText() const;
+
+    // Snapshot / event entry points. Both return true when something visible
+    // changed, so the caller can decide whether to emit.
+    bool updateFromJson(const QJsonObject &object);
+    bool applyEvent(int kind, const QJsonObject &payload);
+
+    // Accepted request bookkeeping. `state` is the ABI vocabulary; the panel
+    // shows it as the pending chip until an event confirms it.
+    void beginPending(const QString &state);
+    void clearPending();
+    void setState(const QString &state, const QString &error = QString());
+    void setSavePath(const QString &path);
+    void reset();
+
+signals:
+    void changed();
+
+private:
+    void emitChanged();
+
+    QString m_id;
+    QString m_title;
+    QString m_state = QStringLiteral("stopped");
+    bool m_pending = false;
+    bool m_active = false;
+    QString m_path;
+    QString m_target;
+    double m_elapsedSecs = 0.0;
+    qulonglong m_frames = 0;
+    qulonglong m_framesSkipped = 0;
+    double m_bitrateKbps = 0.0;
+    double m_speed = 0.0;
+    qlonglong m_bytes = -1;
+    bool m_reconnecting = false;
+    bool m_connected = false;
+    QString m_error;
+    QString m_lastSavePath;
+    // "running" for a start, "stopped" for a stop; used to resolve the pending
+    // chip against the snapshot until an event arrives.
+    QString m_pendingTarget;
+    QElapsedTimer m_pendingSince;
+};
+
+// Controls dock bridge: record / stream / replay / virtual camera on the FFI
+// that landed with the output slice.
+//
+// Polling policy:
+//   * `ferrous_outputs_get_json` is polled at 4 Hz (250 ms). It is a `try_lock`
+//     call, so it never waits for a settings apply. The counters do not need
+//     60 Hz: the panel shows elapsed/frames/kbitrate, and transitions come from
+//     the 50 Hz engine event pump (`EngineBridge::outputEvent`).
+//   * A start/stop click marks the slot pending immediately. FERROUS_OK means
+//     "queued", and a stop issued during a start is queued too, so the panel
+//     must never claim "running" before the event/snapshot says so.
+//   * Stream keys are never logged, stored, or echoed. `startStream()` takes a
+//     session document for presets (`{}` = saved settings); the panel's custom
+//     path uses `startStreamWithCredentials()`, which builds the document in
+//     C++ from a masked field and wipes it after the call.
+class ControlsBridge final : public QObject
+{
+    Q_OBJECT
+    Q_PROPERTY(bool available READ available NOTIFY statusChanged)
+    Q_PROPERTY(QString statusText READ statusText NOTIFY statusChanged)
+    Q_PROPERTY(QString detail READ detail NOTIFY statusChanged)
+    Q_PROPERTY(QString lastError READ lastError NOTIFY statusChanged)
+    Q_PROPERTY(QString engineState READ engineState NOTIFY statusChanged)
+    Q_PROPERTY(int pendingCount READ pendingCount NOTIFY statusChanged)
+    Q_PROPERTY(int pollHz READ pollHz CONSTANT)
+    Q_PROPERTY(QString snapshotText READ snapshotText NOTIFY statusChanged)
+    Q_PROPERTY(QObject *record READ record CONSTANT)
+    Q_PROPERTY(QObject *stream READ stream CONSTANT)
+    Q_PROPERTY(QObject *replay READ replay CONSTANT)
+    Q_PROPERTY(QObject *vcam READ vcam CONSTANT)
+
+public:
+    explicit ControlsBridge(EngineBridge *engine, QObject *parent = nullptr);
+
+    bool available() const;
+    QString statusText() const { return m_statusText; }
+    QString detail() const;
+    QString lastError() const { return m_lastError; }
+    QString engineState() const { return m_engineState; }
+    int pendingCount() const;
+    int pollHz() const { return 4; }
+    QString snapshotText() const { return m_snapshotText; }
+
+    OutputState *record() const { return m_record; }
+    OutputState *stream() const { return m_stream; }
+    OutputState *replay() const { return m_replay; }
+    OutputState *vcam() const { return m_vcam; }
+
+    Q_INVOKABLE bool startRecord();
+    Q_INVOKABLE bool stopRecord();
+    Q_INVOKABLE bool startStream(const QString &sessionJson);
+    Q_INVOKABLE bool startStreamWithCredentials(const QString &server, const QString &key);
+    Q_INVOKABLE bool stopStream();
+    Q_INVOKABLE bool startReplay();
+    Q_INVOKABLE bool stopReplay();
+    Q_INVOKABLE bool saveReplay();
+    Q_INVOKABLE bool startVcam();
+    Q_INVOKABLE bool stopVcam();
+    Q_INVOKABLE void refreshOutputs();
+
+signals:
+    void statusChanged();
+    // Fired whenever any slot changed (used by the toolbar record chip).
+    void outputsChanged();
+
+private:
+    void onOutputEvent(int kind, int subjectId, const QString &payloadJson);
+    void onEngineStatusChanged();
+    void scheduleRefresh(int delayMs = 120);
+    void setLastError(const QString &error);
+    void setEngineState(const QString &state);
+    void updateStatus();
+    OutputState *slotForSubject(int subjectId) const;
+    static bool isQueued(qint32 code) { return code == 0; }
+
+    EngineBridge *m_engine = nullptr;
+    OutputState *m_record = nullptr;
+    OutputState *m_stream = nullptr;
+    OutputState *m_replay = nullptr;
+    OutputState *m_vcam = nullptr;
+    QTimer m_pollTimer;
+    QTimer m_refreshTimer;
+    QString m_statusText;
+    QString m_detail;
+    QString m_lastError;
+    QString m_engineState;
+    QString m_snapshotText;
+    quint64 m_engineEpoch = 0;
+};

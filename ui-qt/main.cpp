@@ -1,5 +1,7 @@
 #include "docklayoutcontroller.h"
+#include "controlsbridge.h"
 #include "enginebridge.h"
+#include "mixerbridge.h"
 #include "previewcontroller.h"
 #include "sharedpreviewcontroller.h"
 #include "soundboardstore.h"
@@ -163,6 +165,16 @@ int main(int argc, char *argv[])
                       << "| scenes:" << bridge.sceneCount()
                       << "| last error:" << bridge.lastError();
 
+    // Controls (outputs) and Mixer (audio) bridges. Declared before the QML
+    // engine so they outlive QML teardown; both wrap the same engine handle.
+    ControlsBridge controls(&bridge);
+    MixerBridge mixer(&bridge);
+    qInfo().noquote() << "controls bridge:"
+                      << (controls.available() ? "available" : "unavailable")
+                      << "| poll:" << controls.pollHz() << "Hz";
+    qInfo().noquote() << "mixer bridge:" << (mixer.available() ? "available" : "unavailable")
+                      << "| meters:" << mixer.meterHz() << "Hz";
+
     if (rescanAfterMs >= 0) {
         QTimer::singleShot(rescanAfterMs, &bridge, [&bridge, rescanAfterMs]() {
             qInfo().noquote() << "[test] re-scan after" << rescanAfterMs
@@ -323,6 +335,8 @@ int main(int argc, char *argv[])
     qInfo().noquote() << "dock layout:" << QDir::toNativeSeparators(layoutFile);
 
     qml.rootContext()->setContextProperty(QStringLiteral("engineBridge"), &bridge);
+    qml.rootContext()->setContextProperty(QStringLiteral("controlsBridge"), &controls);
+    qml.rootContext()->setContextProperty(QStringLiteral("mixerBridge"), &mixer);
     qml.rootContext()->setContextProperty(QStringLiteral("previewBridge"), &preview);
     qml.rootContext()->setContextProperty(QStringLiteral("sharedPreview"), &sharedPreview);
     qml.rootContext()->setContextProperty(QStringLiteral("dockLayout"), &dockLayout);

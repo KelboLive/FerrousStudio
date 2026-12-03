@@ -10,11 +10,15 @@
 #include <QJsonObject>
 #include <QJsonParseError>
 #include <QMutexLocker>
+#include <QPointer>
+#include <QRunnable>
 #include <QSaveFile>
 #include <QStandardPaths>
 #include <QStringList>
+#include <QThreadPool>
 #include <QTime>
 
+#include <algorithm>
 #include <utility>
 #include <cstring>
 
@@ -239,6 +243,24 @@ void EngineBridge::reset()
     m_previewRelease = nullptr;
     m_streamStart = nullptr;
     m_streamStop = nullptr;
+    m_recordStart = nullptr;
+    m_recordStop = nullptr;
+    m_replayStart = nullptr;
+    m_replayStop = nullptr;
+    m_replaySave = nullptr;
+    m_vcamStart = nullptr;
+    m_vcamStop = nullptr;
+    m_outputsJson = nullptr;
+    m_audioCount = nullptr;
+    m_audioSnapshot = nullptr;
+    m_audioSetVolume = nullptr;
+    m_audioSetMuted = nullptr;
+    m_audioSetTracks = nullptr;
+    m_audioSetMonitor = nullptr;
+    m_audioSetDelay = nullptr;
+    m_audioStateJson = nullptr;
+    m_audioDevicesJson = nullptr;
+    m_strips.clear();
 
     // PreventUnloadHint keeps the DLL mapped until process exit, so deleting
     // QLibrary never detaches a live engine or its callbacks.
@@ -456,6 +478,40 @@ void EngineBridge::probe()
         m_library->resolve("ferrous_stream_start"));
     m_streamStop = reinterpret_cast<StreamStopFn>(
         m_library->resolve("ferrous_stream_stop"));
+    m_recordStart = reinterpret_cast<RecordStartFn>(
+        m_library->resolve("ferrous_record_start"));
+    m_recordStop = reinterpret_cast<RecordStopFn>(
+        m_library->resolve("ferrous_record_stop"));
+    m_replayStart = reinterpret_cast<ReplayStartFn>(
+        m_library->resolve("ferrous_replay_start"));
+    m_replayStop = reinterpret_cast<ReplayStopFn>(
+        m_library->resolve("ferrous_replay_stop"));
+    m_replaySave = reinterpret_cast<ReplaySaveFn>(
+        m_library->resolve("ferrous_replay_save"));
+    m_vcamStart = reinterpret_cast<VcamStartFn>(
+        m_library->resolve("ferrous_vcam_start"));
+    m_vcamStop = reinterpret_cast<VcamStopFn>(
+        m_library->resolve("ferrous_vcam_stop"));
+    m_outputsJson = reinterpret_cast<OutputsJsonFn>(
+        m_library->resolve("ferrous_outputs_get_json"));
+    m_audioCount = reinterpret_cast<AudioCountFn>(
+        m_library->resolve("ferrous_audio_count"));
+    m_audioSnapshot = reinterpret_cast<AudioSnapshotFn>(
+        m_library->resolve("ferrous_audio_snapshot"));
+    m_audioSetVolume = reinterpret_cast<AudioSetVolumeFn>(
+        m_library->resolve("ferrous_audio_set_volume"));
+    m_audioSetMuted = reinterpret_cast<AudioSetMutedFn>(
+        m_library->resolve("ferrous_audio_set_muted"));
+    m_audioSetTracks = reinterpret_cast<AudioSetTracksFn>(
+        m_library->resolve("ferrous_audio_set_tracks"));
+    m_audioSetMonitor = reinterpret_cast<AudioSetMonitorFn>(
+        m_library->resolve("ferrous_audio_set_monitor"));
+    m_audioSetDelay = reinterpret_cast<AudioSetDelayFn>(
+        m_library->resolve("ferrous_audio_set_delay_ms"));
+    m_audioStateJson = reinterpret_cast<AudioStateJsonFn>(
+        m_library->resolve("ferrous_audio_state_json"));
+    m_audioDevicesJson = reinterpret_cast<AudioDevicesJsonFn>(
+        m_library->resolve("ferrous_audio_devices_json"));
 
     struct Symbol {
         const char *name;
@@ -498,6 +554,23 @@ void EngineBridge::probe()
         {"ferrous_preview_shared_release", m_previewRelease != nullptr, false},
         {"ferrous_stream_start", m_streamStart != nullptr, false},
         {"ferrous_stream_stop", m_streamStop != nullptr, false},
+        {"ferrous_record_start", m_recordStart != nullptr, false},
+        {"ferrous_record_stop", m_recordStop != nullptr, false},
+        {"ferrous_replay_start", m_replayStart != nullptr, false},
+        {"ferrous_replay_stop", m_replayStop != nullptr, false},
+        {"ferrous_replay_save", m_replaySave != nullptr, false},
+        {"ferrous_vcam_start", m_vcamStart != nullptr, false},
+        {"ferrous_vcam_stop", m_vcamStop != nullptr, false},
+        {"ferrous_outputs_get_json", m_outputsJson != nullptr, false},
+        {"ferrous_audio_count", m_audioCount != nullptr, false},
+        {"ferrous_audio_snapshot", m_audioSnapshot != nullptr, false},
+        {"ferrous_audio_set_volume", m_audioSetVolume != nullptr, false},
+        {"ferrous_audio_set_muted", m_audioSetMuted != nullptr, false},
+        {"ferrous_audio_set_tracks", m_audioSetTracks != nullptr, false},
+        {"ferrous_audio_set_monitor", m_audioSetMonitor != nullptr, false},
+        {"ferrous_audio_set_delay_ms", m_audioSetDelay != nullptr, false},
+        {"ferrous_audio_state_json", m_audioStateJson != nullptr, false},
+        {"ferrous_audio_devices_json", m_audioDevicesJson != nullptr, false},
     };
 
     QStringList symbolNotes;
@@ -573,6 +646,13 @@ void EngineBridge::probe()
                                                   : "MISSING (local producer fallback)");
     qInfo().noquote() << "[engine] stream output entry points:"
                       << (streamOutputAvailable() ? "start/stop" : "MISSING");
+    qInfo().noquote() << "[engine] output entry points:"
+                      << (outputFfiAvailable() ? "record/stream/replay/vcam + outputs_json"
+                                               : "MISSING (Controls panel read-only)");
+    qInfo().noquote() << "[engine] audio mixer entry points:"
+                      << (audioFfiAvailable()
+                              ? "snapshot/state/set_*/devices"
+                              : "MISSING (Mixer panel unavailable)");
 
     m_state = QStringLiteral("loaded");
     m_statsTimer.start();
@@ -644,6 +724,297 @@ void EngineBridge::stopStream()
         return;
     m_streamStop(m_engine);
     qInfo() << "[engine] stream_stop requested";
+}
+
+bool EngineBridge::outputFfiAvailable() const
+{
+    return m_library != nullptr && m_recordStart != nullptr && m_recordStop != nullptr
+           && m_streamStart != nullptr && m_streamStop != nullptr && m_replayStart != nullptr
+           && m_replayStop != nullptr && m_replaySave != nullptr && m_vcamStart != nullptr
+           && m_vcamStop != nullptr && m_outputsJson != nullptr;
+}
+
+QString EngineBridge::codeName(qint32 code)
+{
+    return codeText(code);
+}
+
+QString EngineBridge::ffiError() const
+{
+    const QString engine = engineError();
+    if (!engine.isEmpty())
+        return engine;
+    const QString thread = threadError();
+    return thread.isEmpty() ? QStringLiteral("no error") : thread;
+}
+
+qint32 EngineBridge::recordStart(QString *outPath)
+{
+    if (outPath != nullptr)
+        outPath->clear();
+    if (m_engine == nullptr || m_recordStart == nullptr)
+        return FERROUS_E_NOT_RUNNING;
+    char *raw = nullptr;
+    const qint32 code = m_recordStart(m_engine, &raw);
+    // The ABI documents *out_path = null on this slice: the engine picks the
+    // path on its worker and reports it in OUTPUT_STARTED / outputs_get_json.
+    if (raw != nullptr) {
+        if (outPath != nullptr)
+            *outPath = QString::fromUtf8(raw);
+        if (m_stringFree != nullptr)
+            m_stringFree(raw);
+    }
+    qInfo().noquote() << "[outputs] record_start ->" << codeText(code);
+    return code;
+}
+
+void EngineBridge::recordStop()
+{
+    if (m_engine == nullptr || m_recordStop == nullptr)
+        return;
+    m_recordStop(m_engine);
+    qInfo() << "[outputs] record_stop requested";
+}
+
+qint32 EngineBridge::streamStartJson(const QString &sessionJson)
+{
+    if (m_engine == nullptr || m_streamStart == nullptr)
+        return FERROUS_E_NOT_RUNNING;
+    QByteArray document = sessionJson.toUtf8();
+    const qint32 code = m_streamStart(m_engine, document.constData());
+    // The FFI copies the document into its worker job. Never keep or log it:
+    // a custom session may carry a stream key.
+    document.fill('\0');
+    document.clear();
+    qInfo().noquote() << "[outputs] stream_start ->" << codeText(code)
+                      << "(session document not retained)";
+    return code;
+}
+
+qint32 EngineBridge::replayStart()
+{
+    if (m_engine == nullptr || m_replayStart == nullptr)
+        return FERROUS_E_NOT_RUNNING;
+    const qint32 code = m_replayStart(m_engine);
+    qInfo().noquote() << "[outputs] replay_start ->" << codeText(code);
+    return code;
+}
+
+void EngineBridge::replayStop()
+{
+    if (m_engine == nullptr || m_replayStop == nullptr)
+        return;
+    m_replayStop(m_engine);
+    qInfo() << "[outputs] replay_stop requested";
+}
+
+qint32 EngineBridge::replaySave(QString *outPath)
+{
+    if (outPath != nullptr)
+        outPath->clear();
+    if (m_engine == nullptr || m_replaySave == nullptr)
+        return FERROUS_E_NOT_RUNNING;
+    char *raw = nullptr;
+    const qint32 code = m_replaySave(m_engine, &raw);
+    if (raw != nullptr) {
+        if (outPath != nullptr)
+            *outPath = QString::fromUtf8(raw);
+        if (m_stringFree != nullptr)
+            m_stringFree(raw);
+    }
+    qInfo().noquote() << "[outputs] replay_save ->" << codeText(code)
+                      << (outPath != nullptr ? QDir::toNativeSeparators(*outPath) : QString());
+    return code;
+}
+
+qint32 EngineBridge::vcamStart()
+{
+    if (m_engine == nullptr || m_vcamStart == nullptr)
+        return FERROUS_E_NOT_RUNNING;
+    const qint32 code = m_vcamStart(m_engine);
+    qInfo().noquote() << "[outputs] vcam_start ->" << codeText(code);
+    return code;
+}
+
+void EngineBridge::vcamStop()
+{
+    if (m_engine == nullptr || m_vcamStop == nullptr)
+        return;
+    m_vcamStop(m_engine);
+    qInfo() << "[outputs] vcam_stop requested";
+}
+
+qint32 EngineBridge::outputsJson(QString *json)
+{
+    if (json != nullptr)
+        json->clear();
+    if (m_engine == nullptr || m_outputsJson == nullptr || m_stringFree == nullptr)
+        return FERROUS_E_NOT_RUNNING;
+    char *raw = nullptr;
+    const qint32 code = m_outputsJson(m_engine, &raw);
+    if (code == FERROUS_OK && raw != nullptr && json != nullptr)
+        *json = QString::fromUtf8(raw);
+    if (raw != nullptr)
+        m_stringFree(raw);
+    return code;
+}
+
+bool EngineBridge::audioFfiAvailable() const
+{
+    return m_library != nullptr && m_audioCount != nullptr && m_audioSnapshot != nullptr
+           && m_audioSetVolume != nullptr && m_audioSetMuted != nullptr
+           && m_audioSetTracks != nullptr && m_audioSetMonitor != nullptr
+           && m_audioSetDelay != nullptr && m_audioStateJson != nullptr
+           && m_audioDevicesJson != nullptr;
+}
+
+qint32 EngineBridge::audioSnapshot(QVector<FerrousAudioStrip> *strips,
+                                   FerrousAudioLevels *master)
+{
+    if (strips == nullptr)
+        return FERROUS_E_INVALID;
+    if (m_engine == nullptr || m_audioSnapshot == nullptr)
+        return FERROUS_E_NOT_RUNNING;
+
+    if (m_strips.size() < 16)
+        m_strips.resize(16);
+    for (int pass = 0; pass < 2; ++pass) {
+        if (m_strips.size() > strips->size())
+            strips->resize(m_strips.size());
+        if (master != nullptr)
+            master->struct_size = static_cast<quint32>(sizeof(FerrousAudioLevels));
+        quint32 count = 0;
+        const qint32 code = m_audioSnapshot(
+            m_engine, m_strips.data(), static_cast<quint32>(sizeof(FerrousAudioStrip)),
+            static_cast<quint32>(m_strips.size()), &count,
+            master != nullptr ? master : nullptr);
+        if (code != FERROUS_OK)
+            return code;
+        if (count <= static_cast<quint32>(m_strips.size())) {
+            strips->resize(static_cast<int>(count));
+            std::copy(m_strips.constBegin(), m_strips.constBegin() + count, strips->begin());
+            return FERROUS_OK;
+        }
+        // More channels than the buffer: the first `capacity` meters were
+        // consumed, so grow and re-poll for the rest (README audio mixer).
+        m_strips.resize(static_cast<int>(count));
+    }
+    return FERROUS_E_BUSY;
+}
+
+qint32 EngineBridge::audioStateJson(QString *json)
+{
+    if (json != nullptr)
+        json->clear();
+    if (m_engine == nullptr || m_audioStateJson == nullptr || m_stringFree == nullptr)
+        return FERROUS_E_NOT_RUNNING;
+    char *raw = nullptr;
+    const qint32 code = m_audioStateJson(m_engine, &raw);
+    if (code == FERROUS_OK && raw != nullptr && json != nullptr)
+        *json = QString::fromUtf8(raw);
+    if (raw != nullptr)
+        m_stringFree(raw);
+    return code;
+}
+
+qint32 EngineBridge::audioSetVolume(const QString &id, float volume)
+{
+    if (m_engine == nullptr || m_audioSetVolume == nullptr)
+        return FERROUS_E_NOT_RUNNING;
+    const QByteArray bytes = id.toUtf8();
+    return m_audioSetVolume(m_engine, bytes.constData(), volume);
+}
+
+qint32 EngineBridge::audioSetMuted(const QString &id, bool muted)
+{
+    if (m_engine == nullptr || m_audioSetMuted == nullptr)
+        return FERROUS_E_NOT_RUNNING;
+    const QByteArray bytes = id.toUtf8();
+    return m_audioSetMuted(m_engine, bytes.constData(), muted ? 1 : 0);
+}
+
+qint32 EngineBridge::audioSetTracks(const QString &id, quint32 mask)
+{
+    if (m_engine == nullptr || m_audioSetTracks == nullptr)
+        return FERROUS_E_NOT_RUNNING;
+    const QByteArray bytes = id.toUtf8();
+    return m_audioSetTracks(m_engine, bytes.constData(), mask);
+}
+
+qint32 EngineBridge::audioSetMonitor(const QString &id, quint8 mode)
+{
+    if (m_engine == nullptr || m_audioSetMonitor == nullptr)
+        return FERROUS_E_NOT_RUNNING;
+    const QByteArray bytes = id.toUtf8();
+    return m_audioSetMonitor(m_engine, bytes.constData(), mode);
+}
+
+qint32 EngineBridge::audioSetDelayMs(const QString &id, quint32 delayMs)
+{
+    if (m_engine == nullptr || m_audioSetDelay == nullptr)
+        return FERROUS_E_NOT_RUNNING;
+    const QByteArray bytes = id.toUtf8();
+    return m_audioSetDelay(m_engine, bytes.constData(), delayMs);
+}
+
+void EngineBridge::requestAudioDevices()
+{
+    if (m_audioDevicesJson == nullptr || m_audioDevicesPending)
+        return;
+    m_audioDevicesPending = true;
+
+    // The guard is built on the GUI thread; the task only posts through
+    // QCoreApplication (which outlives the bridge), like the VST3 scan task.
+    const QPointer<EngineBridge> guard(this);
+
+    struct DevicesTask final : public QRunnable {
+        QPointer<EngineBridge> guard;
+        AudioDevicesJsonFn enumerate = nullptr;
+        StringFreeFn freeString = nullptr;
+        void run() override
+        {
+            char *raw = nullptr;
+            const qint32 code = enumerate(&raw);
+            QString json;
+            if (raw != nullptr) {
+                json = QString::fromUtf8(raw);
+                freeString(raw);
+            }
+            QString error;
+            if (code != FERROUS_OK)
+                error = QStringLiteral("ferrous_audio_devices_json -> %1")
+                            .arg(EngineBridge::codeName(code));
+            QCoreApplication *app = QCoreApplication::instance();
+            if (app == nullptr)
+                return;
+            QMetaObject::invokeMethod(
+                app,
+                [guard = guard, json, error]() {
+                    if (guard)
+                        guard->onAudioDevicesLoaded(json, error);
+                },
+                Qt::QueuedConnection);
+        }
+    };
+
+    auto *task = new DevicesTask;
+    task->guard = guard;
+    task->enumerate = m_audioDevicesJson;
+    task->freeString = m_stringFree;
+    qInfo() << "[audio] enumerating devices on a worker thread";
+    QThreadPool::globalInstance()->start(task);
+}
+
+void EngineBridge::onAudioDevicesLoaded(const QString &json, const QString &error)
+{
+    m_audioDevicesPending = false;
+    if (!error.isEmpty()) {
+        qWarning().noquote() << "[audio]" << error;
+        emit audioDevicesLoaded(QString(), error);
+        return;
+    }
+    qInfo().noquote() << "[audio] devices:" << json;
+    emit audioDevicesLoaded(json, QString());
 }
 
 void EngineBridge::startEngine()
@@ -1634,6 +2005,13 @@ void EngineBridge::handleEvent(const FerrousEvent &event, const QString &payload
     if ((event.kind == FERROUS_EV_OUTPUT_STOPPED || event.kind == FERROUS_EV_OUTPUT_FAILED)
         && event.subject_id == FERROUS_OUTPUT_STREAM) {
         emit streamOutputStopped();
+    }
+
+    // The Controls panel treats these events as the authoritative completion of
+    // an accepted start/stop; FERROUS_OK only means "queued".
+    if (event.kind == FERROUS_EV_OUTPUT_STARTED || event.kind == FERROUS_EV_OUTPUT_STOPPED
+        || event.kind == FERROUS_EV_OUTPUT_FAILED) {
+        emit outputEvent(event.kind, static_cast<int>(event.subject_id), payload);
     }
 
     // Keep the structured scene/source panels in step with engine-side
