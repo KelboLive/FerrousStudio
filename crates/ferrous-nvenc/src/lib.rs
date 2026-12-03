@@ -99,6 +99,13 @@ pub struct Config {
     pub preset: u8,
     pub keyframe_interval_frames: u32,
     /// Look ahead (better bit distribution, more latency): recordings yes, live links no.
+    ///
+    /// This only enables it; the depth comes from [`Config::lookahead_depth`]. It used to be a fixed
+    /// 20 frames for recordings; it is 8 now, because 20 frames of reorder delay costs more latency
+    /// than it buys quality on the presets Ferrous uses. Live streams keep this `false` and get a
+    /// depth of 0. Set `FERROUS_NVENC_LOOKAHEAD` to override the depth (0 disables look-ahead)
+    /// without changing any caller; the field stays a `bool` so existing `Config` literals (the
+    /// engine builds one) keep compiling.
     pub lookahead: bool,
     /// Quarter-resolution first pass.
     pub multipass: bool,
@@ -108,6 +115,60 @@ pub struct Config {
     /// B-frames used as references (HEVC with two or more B-frames, on GPUs that support it): better
     /// quality for the same size. Only recordings ask for it; live streams keep it off for now.
     pub b_ref: bool,
+}
+
+impl Config {
+    /// Look-ahead depth used when [`Config::lookahead`] is on and no override is set.
+    pub const DEFAULT_LOOKAHEAD: u32 = 8;
+    /// NVENC's documented upper bound for `rcParams.lookaheadDepth`.
+    pub const MAX_LOOKAHEAD: u32 = 32;
+
+    /// B-frames NVENC will actually use. AV1 ignores the setting.
+    pub fn effective_bframes(&self) -> u32 {
+        if self.codec == Codec::Av1 {
+            0
+        } else {
+            self.bframes.min(4)
+        }
+    }
+
+    /// Effective look-ahead depth: 0 when disabled, otherwise `FERROUS_NVENC_LOOKAHEAD` if it parses
+    /// (0 disables), else [`Config::DEFAULT_LOOKAHEAD`]. Clamped to NVENC's limit and to
+    /// `31 - B-frames`, the range the driver documents for `lookaheadDepth`.
+    pub fn lookahead_depth(&self) -> u32 {
+        let env = std::env::var("FERROUS_NVENC_LOOKAHEAD").ok();
+        self.lookahead_depth_with(env.as_deref())
+    }
+
+    /// [`Config::lookahead_depth`] with the environment override supplied, for tests.
+    fn lookahead_depth_with(&self, env: Option<&str>) -> u32 {
+        if !self.lookahead {
+            return 0;
+        }
+        let depth = match env {
+            Some(v) => v.trim().parse::<u32>().unwrap_or(Self::DEFAULT_LOOKAHEAD),
+            None => Self::DEFAULT_LOOKAHEAD,
+        };
+        depth
+            .min(Self::MAX_LOOKAHEAD)
+            .min(31u32.saturating_sub(self.effective_bframes()))
+    }
+
+    /// Number of NV12 textures NVENC needs for this configuration: B-frames + look-ahead + 2.
+    ///
+    /// The two constants are not slack: one texture is the picture being submitted (mapped for
+    /// `nvEncEncodePicture`) and one is the oldest picture whose bitstream is still being collected
+    /// (its input stays mapped until then). The B-frame term covers the reorder queue and the
+    /// look-ahead term covers the frames the rate controller holds before it can emit the first
+    /// packet. See `input_pool_size_for` for the formula itself.
+    pub fn input_pool_size(&self) -> usize {
+        input_pool_size_for(self.lookahead_depth(), self.effective_bframes())
+    }
+}
+
+/// The input pool formula, separable from [`Config`] so it can be tested without an environment.
+pub(crate) const fn input_pool_size_for(lookahead: u32, bframes: u32) -> usize {
+    bframes as usize + lookahead as usize + 2
 }
 
 /// Counters the engine shows and logs.
@@ -302,6 +363,22 @@ pub unsafe fn probe(device: *mut c_void) -> Option<Vec<Codec>> {
 mod tests {
     use super::*;
 
+    fn config(codec: Codec, lookahead: bool, bframes: u32) -> Config {
+        Config {
+            codec,
+            input: (1920, 1080),
+            output: (1920, 1080),
+            fps: 60,
+            rate: Rate::Vbr(6000),
+            preset: 6,
+            keyframe_interval_frames: 120,
+            lookahead,
+            multipass: true,
+            bframes,
+            b_ref: false,
+        }
+    }
+
     #[test]
     fn struct_versions_match_the_header() {
         // NV_ENCODE_API_FUNCTION_LIST_VER for API 13.1.
@@ -314,5 +391,45 @@ mod tests {
         if Api::load().is_err() {
             // Expected on machines without an NVIDIA driver.
         }
+    }
+
+    #[test]
+    fn lookahead_defaults_are_eight_for_recordings_and_zero_for_live() {
+        // Recordings ask for look-ahead; they get the new default depth, not the old 20.
+        let rec = config(Codec::Hevc, true, 3);
+        assert_eq!(rec.lookahead_depth_with(None), Config::DEFAULT_LOOKAHEAD);
+        assert_eq!(Config::DEFAULT_LOOKAHEAD, 8);
+        // Live streams do not ask for it; no depth and no extra latency.
+        assert_eq!(
+            config(Codec::Hevc, false, 3).lookahead_depth_with(Some("12")),
+            0
+        );
+    }
+
+    #[test]
+    fn lookahead_override_is_honoured_and_clamped() {
+        let rec = config(Codec::Hevc, true, 3);
+        assert_eq!(rec.lookahead_depth_with(Some("0")), 0);
+        assert_eq!(rec.lookahead_depth_with(Some("12")), 12);
+        assert_eq!(rec.lookahead_depth_with(Some(" nope ")), 8);
+        // 31 - 3 B-frames is the driver's documented maximum.
+        assert_eq!(rec.lookahead_depth_with(Some("99")), 28);
+        // AV1 has no B-frames to subtract.
+        assert_eq!(
+            config(Codec::Av1, true, 3).lookahead_depth_with(Some("99")),
+            31
+        );
+    }
+
+    #[test]
+    fn pool_is_bframes_plus_lookahead_plus_two() {
+        assert_eq!(input_pool_size_for(0, 0), 2);
+        assert_eq!(input_pool_size_for(0, 3), 5);
+        assert_eq!(input_pool_size_for(8, 3), 13);
+        // The old formula, kept here as the thing the change removes.
+        assert_eq!(4 + 20 + 3, 27);
+        // 4K NV12 is 12_441_600 bytes; the pool drop is 14 textures.
+        let saved = (27 - 13) * 12_441_600u64;
+        assert_eq!(saved, 174_182_400);
     }
 }

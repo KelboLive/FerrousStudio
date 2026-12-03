@@ -10,6 +10,55 @@
 //! The encoder runs on its own thread and hands each compressed frame to a sink, which in Ferrous is
 //! an FFmpeg process that only muxes (`-c:v copy`). This is the path OBS takes: the picture never
 //! visits system memory, and no raw frames go through a pipe.
+//!
+//! ## Async submission (`enableEncodeAsync`) — protocol, deliberately not enabled yet
+//!
+//! Today `enableEncodeAsync = 0`: `nvEncEncodePicture` blocks until NVENC has consumed the input
+//! and (with look-ahead) may return `NEED_MORE_INPUT`, so every buffer below is reused only after
+//! its output has been collected. Turning async on is a P0-3 follow-up, not a flag flip. The exact
+//! protocol, and the call sites it touches, are:
+//!
+//! 1. **One event per pool entry.** After `nvEncInitializeEncoder`, create an auto-reset Win32 event
+//!    (`CreateEventW`, manual-reset = false) per `NvFrame` and register each with
+//!    `nvEncRegisterAsyncEvent`. Keep the handle in the pool entry; unregister with
+//!    `nvEncUnregisterAsyncEvent` in `Worker::drop` *before* destroying the session, and close the
+//!    handles after the session is gone.
+//! 2. **Input lifetime.** With async, the call returns before the GPU has read the input. An input
+//!    surface (the NV12 texture and its mapped `NV_ENC_INPUT_PTR`) may not be written again, mapped,
+//!    unmapped or re-encoded until the completion event of the `nvEncEncodePicture` call that used
+//!    it has been signalled. Look-ahead makes this longer than the call itself: NVENC documents
+//!    that inputs must stay available until *encode completion*, not until the call returns.
+//!    Therefore `Worker::make_room` must wait on `frames[i].event` before
+//!    `VideoProcessorBlt` writes entry `i`, and `Worker::encode` must unmap only after that
+//!    event. The wait is on the encoder thread only; the render thread never waits.
+//! 3. **Bitstream lifetime.** Pass the entry's event in `NV_ENC_PIC_PARAMS::completionEvent`; do not
+//!    lock or destroy the entry's bitstream before the event. `nvEncLockBitstream` already waits, so
+//!    collection order can stay submission order (decode order) even if events fire out of order
+//!    with B-frames. Do not assume completion order for `pts`/`dts`.
+//! 4. **Fence handshake.** The existing D3D12→D3D11 contract does not change: the render thread
+//!    signals `ready` after copying into a canvas slot, the encoder thread waits for it before
+//!    `VideoProcessorBlt`, then signals `free` so the canvas slot can be reused. The canvas slot is
+//!    free as soon as the video processor has read it; NVENC completion is irrelevant to it. The
+//!    NV12 pool entry, by contrast, is free only on its completion event (or, today, on bitstream
+//!    collection, which is what makes the pool size below correct).
+//! 5. **Failure path.** A failed/aborted encode must still unregister its event and unmap its input;
+//!    `Worker::drop` is the backstop but cannot know which events are in flight, so the flush path
+//!    must wait for every submitted entry before dropping.
+//!
+//! Call sites that would need changes (all on the encoder thread unless noted):
+//!
+//! - `Worker::frame` / `Worker::repeat` / `Worker::make_room` — wait on the entry's event
+//!   before reusing it (step 2).
+//! - `Worker::encode` / `Worker::collect_one` — pass `completionEvent`, keep the map until the
+//!   event, then unmap (steps 2–3).
+//! - `Worker::flush` / `Worker::drop` — wait for in-flight events, unregister (step 5).
+//! - `GpuEncoder::begin` / `submitted` — no change: they gate canvas slots by the `free` fence, not
+//!   by NVENC. Keeping them non-blocking is what keeps the render thread clean.
+//! - No change is needed in `ferrous-render` or `ferrous-engine` for the protocol above. The only
+//!   engine touch would be exposing an async toggle next to `lookahead` in
+//!   `ferrous-engine::zero_copy_config`; do that only once the protocol and a 4K two-session test
+//!   exist.
+//! - `ferrous-output` sees the same packets; async must not change packet order or timestamps.
 
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
@@ -34,6 +83,10 @@ use crate::sys::*;
 use crate::{check, struct_ver, Api, Codec, Config, Rate, Sink, Stats};
 
 /// Shared canvas slots: one being written, one being converted, one spare.
+///
+/// This ring is about the D3D12→D3D11 copy, not about NVENC's input pool (which lives on the encoder
+/// thread and is sized by [`Config::input_pool_size`]). The fence protocol is unchanged: a slot is
+/// reused only once the `free` fence has reached the value that was signalled for its last copy.
 const SLOTS: usize = 3;
 /// GENERIC_ALL, for shared handles.
 const GENERIC_ALL: u32 = 0x1000_0000;
@@ -55,6 +108,14 @@ fn catch_up(next: Option<u64>, pts: u64) -> Option<std::ops::Range<u64>> {
     const MAX_CATCH_UP: u64 = 8;
     next.filter(|n| pts.saturating_sub(*n) <= MAX_CATCH_UP)
         .map(|n| n..pts)
+}
+
+/// The first of the `SLOTS` canvas slots that is free, scanning from `next`. A slot is free when
+/// the encoder has signalled `free` at least to the value stored for its last copy (`last_use`).
+fn free_slot(last_use: &[u64; SLOTS], next: usize, done: u64) -> Option<usize> {
+    (0..SLOTS)
+        .map(|k| (next + k) % SLOTS)
+        .find(|&slot| last_use[slot] <= done)
 }
 
 // SAFETY: D3D11/D3D12 devices, textures and fences are free-threaded COM objects; each is used by one
@@ -215,13 +276,16 @@ impl GpuEncoder {
 
         // NVENC session on the D3D11 device, and its pool of NV12 inputs and bitstream buffers.
         let session = Session::open(api.clone(), device.as_raw())?;
-        let lookahead = if config.lookahead { 20 } else { 0 };
-        let bframes = if config.codec == Codec::Av1 {
-            0
-        } else {
-            config.bframes.min(4)
-        };
-        let pool = 4 + lookahead as usize + bframes as usize;
+        // Look-ahead is a depth now: 0 for live streams, 8 for recordings by default (see Config).
+        // The old fixed depth was 20, which held 12 more pictures back at the cost of latency and
+        // VRAM and did not buy a visible quality difference on the presets Ferrous ships.
+        let lookahead = config.lookahead_depth() as u16;
+        let bframes = config.effective_bframes();
+        // B-frames + look-ahead + 2. The extras and the minimum are explained on Config and in
+        // `input_pool_size_for`: one entry is being submitted, one is waiting to be collected, the
+        // rest cover the B-frame reorder queue and the look-ahead window. This is the most the
+        // synchronous API needs, not a quality knob.
+        let pool = config.input_pool_size();
         let enc = session.initialize(&config, lookahead, bframes)?;
         let nv12_desc = D3D11_TEXTURE2D_DESC {
             Width: ow,
@@ -281,7 +345,7 @@ impl GpuEncoder {
             last_frame: None,
             first: true,
             first_pts: None,
-            bframes,
+            output_delay: i64::from(bframes),
             ended: false,
             stats: stats.clone(),
             sink,
@@ -300,7 +364,7 @@ impl GpuEncoder {
                 w.run(rx);
             })?;
         log::info!(
-            "GPU encoder: {:?} {}x{} -> {}x{} at {} fps, {:?}, p{}",
+            "GPU encoder: {:?} {}x{} -> {}x{} at {} fps, {:?}, p{}, look-ahead {}, B-frames {}, {} NV12 inputs ({} MiB)",
             config.codec,
             iw,
             ih,
@@ -308,7 +372,11 @@ impl GpuEncoder {
             oh,
             config.fps,
             config.rate,
-            config.preset
+            config.preset,
+            lookahead,
+            bframes,
+            pool,
+            (pool as u64 * u64::from(ow) * u64::from(oh) * 3 / 2) / (1024 * 1024)
         );
         Ok(Self {
             slots: slots12,
@@ -344,17 +412,21 @@ impl GpuEncoder {
 
     /// The slot to copy this frame into, or `None` when the encoder hasn't finished with any of
     /// them yet (it is behind; the frame is left out and repeated instead).
+    ///
+    /// All `SLOTS` slots are scanned, starting at the one after the last submission, not only
+    /// `next`: a slot whose fence has completed is free even if the worker is still busy with a
+    /// later one, and using it avoids a needless skip. The fence check is the whole protocol; the
+    /// scan only chooses among slots that are already free.
     pub fn begin(&mut self) -> Option<Pending> {
         if !self.is_alive() {
             return None;
         }
         // SAFETY: reading a fence's completed value is always allowed.
         let done = unsafe { self.free.GetCompletedValue() };
-        let slot = self.next;
-        if self.last_use[slot] > done {
+        let Some(slot) = free_slot(&self.last_use, self.next, done) else {
             self.stats.skipped.fetch_add(1, Ordering::Relaxed);
             return None;
-        }
+        };
         self.value += 1;
         Some(Pending {
             slot,
@@ -578,6 +650,8 @@ impl Session {
         init.maxEncodeHeight = h;
         init.frameRateNum = cfg.fps.max(1);
         init.frameRateDen = 1;
+        // Not enabled: see "Async submission" in the module docs for the event-per-buffer protocol
+        // and the call sites it changes. Flipping this without that protocol corrupts output.
         init.enableEncodeAsync = 0;
         init.enablePTD = 1;
         init.encodeConfig = &mut c;
@@ -740,7 +814,10 @@ struct Worker {
     force_key: Arc<AtomicBool>,
     /// Input timestamp of the first picture: packet timestamps count from it.
     first_pts: Option<u64>,
-    bframes: u32,
+    /// Real reorder depth (`frameIntervalP - 1`), i.e. how far decode order runs ahead of display
+    /// order. `dts` is derived by holding decode order back by this much. Look-ahead delays when a
+    /// packet appears but does not change this depth.
+    output_delay: i64,
     /// The sink refused a packet: the output has stopped (a normal end, not an error).
     ended: bool,
     stats: Arc<Stats>,
@@ -825,6 +902,24 @@ impl Worker {
     }
 
     fn repeat(&mut self, pts: u64) -> anyhow::Result<()> {
+        // P1-2 TODO (do not "optimise" this into re-encoding `prev` in place yet).
+        //
+        // Re-encoding the last resource without the copy is unsafe in this design for two reasons:
+        // 1. `last_frame` is still mapped and in flight. With look-ahead (and B-frame reordering)
+        //    NVENC reads inputs until encode completion, not until `nvEncEncodePicture` returns, so
+        //    submitting it again would let NVENC read the surface while the previous encode still
+        //    owns it. The safe condition is "the entry's bitstream has been collected and its input
+        //    unmapped", which is exactly what `make_room`/`collect_one` enforce for entry `i`; the
+        //    previous entry is normally still pending.
+        // 2. Each pool entry owns one bitstream buffer. Re-submitting `prev` would encode into the
+        //    bitstream of a packet that has not been collected, overwriting it.
+        //
+        // Invariant if this is ever implemented: an input may be submitted again only after (a) its
+        // previous completion event has been signalled (see the async protocol in the module docs)
+        // or, in sync mode, its previous bitstream has been collected and input unmapped, AND (b)
+        // it has a free bitstream buffer, which means splitting the bitstream ring from the input
+        // ring. Keep the copy until both hold; it is one GPU copy on static ticks, not a per-frame
+        // cost on moving scenes.
         let Some(prev) = self.last_frame else {
             return Ok(());
         };
@@ -927,8 +1022,8 @@ impl Worker {
                 .fetch_add(data.len() as u64, Ordering::Relaxed);
             let base = *self.first_pts.get_or_insert(l.outputTimeStamp);
             let pts = l.outputTimeStamp.saturating_sub(base);
-            // Decode order count, held back by the reordering delay so dts never passes pts.
-            let dts = self.collected as i64 - i64::from(self.bframes);
+            // Decode order count, held back by the real reorder depth so dts never passes pts.
+            let dts = self.collected as i64 - self.output_delay;
             let keyframe = l.pictureType == _NV_ENC_PIC_TYPE_NV_ENC_PIC_TYPE_IDR
                 || l.pictureType == _NV_ENC_PIC_TYPE_NV_ENC_PIC_TYPE_I;
             let ok = data.is_empty()
@@ -997,7 +1092,7 @@ impl Drop for Worker {
 
 #[cfg(test)]
 mod catch_up_tests {
-    use super::catch_up;
+    use super::{catch_up, free_slot, SLOTS};
 
     #[test]
     fn a_short_gap_is_filled_and_a_long_hold_is_not() {
@@ -1006,5 +1101,23 @@ mod catch_up_tests {
         // A held or paused output: never burst a backlog of duplicate encodes.
         assert_eq!(catch_up(Some(10), 19), None);
         assert_eq!(catch_up(None, 19), None);
+    }
+
+    #[test]
+    fn slot_scan_uses_any_free_slot_not_only_next() {
+        let mut use_of = [0u64; SLOTS];
+        // All free: the walk starts at `next`, so the ring still rotates.
+        assert_eq!(free_slot(&use_of, 0, 0), Some(0));
+        assert_eq!(free_slot(&use_of, 2, 0), Some(2));
+        // `next` is still in use, the one after it is free: use it instead of skipping the frame.
+        use_of[0] = 7;
+        assert_eq!(free_slot(&use_of, 0, 6), Some(1));
+        // Fence values are inclusive: the encoder signalling 7 means slot 0 is reusable.
+        assert_eq!(free_slot(&use_of, 0, 7), Some(0));
+        // A busy slot behind `next` is skipped, and the wrap is honoured.
+        use_of = [7, 8, 9];
+        assert_eq!(free_slot(&use_of, 1, 7), Some(0));
+        // Nothing free: the caller skips and repeats.
+        assert_eq!(free_slot(&use_of, 0, 6), None);
     }
 }
