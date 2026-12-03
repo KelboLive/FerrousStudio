@@ -546,8 +546,10 @@ Implemented against the real `ferrous_engine::Engine`:
 - scene CRUD (`ferrous_scene_add`, `_remove`, `_rename`, `_move`, `_set_current`) with the
   current scene preserved by identity;
 - source CRUD (`ferrous_source_add_json`, `_update_json`, `_remove`, `_move`, `_set_visible`,
-  `_info`) with model-stable `u64` ids, partial transform/crop/opacity updates, and the same
-  synchronous `set_scenes` publication;
+  `_info`, `_retry`) with model-stable `u64` ids, partial transform/crop/opacity updates, and the
+  same synchronous `set_scenes` publication. `_retry` is the M1 plugin-host recovery hook: it
+  queues a restart after the host gave up (5 attempts), and `_info`'s `out_error` carries
+  "attempt N/5";
 - `ferrous_engine_settings_json`, `ferrous_engine_collection_json`,
   `ferrous_engine_scene_count`, `ferrous_engine_status_json` (includes `state`/`ready`),
   `ferrous_engine_stats_json` (the Stats/Performance dock: GPU time/wait/stalls, lagged frames,

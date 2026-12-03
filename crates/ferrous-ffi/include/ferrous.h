@@ -1128,6 +1128,20 @@ FerrousCode ferrous_source_set_visible(struct FerrousEngine *handle, uint64_t id
  */
 FerrousCode ferrous_source_info(struct FerrousEngine *handle, uint64_t id, uint32_t *width, uint32_t *height, char **out_error);
 
+/**
+ * Asks the engine to retry a source whose plugin host gave up (M1 recovery).
+ *
+ * Returns `FERROUS_OK` when the request was queued, `FERROUS_E_INVALID` when the id is not a
+ * source in the live scene, and the usual lifecycle codes when the engine is not running. The
+ * retry itself happens on the engine's own thread; poll `ferrous_source_info` (its `out_error`
+ * carries "attempt N/5") or the event queue for the outcome. Safe to call repeatedly: a retry
+ * while the host is already starting/running is a no-op that still returns `FERROUS_OK`.
+ *
+ * # Safety
+ * `handle` must be live.
+ */
+FerrousCode ferrous_source_retry(struct FerrousEngine *handle, uint64_t id);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif  // __cplusplus

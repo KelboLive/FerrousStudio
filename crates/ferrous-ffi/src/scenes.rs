@@ -797,6 +797,33 @@ pub unsafe extern "C" fn ferrous_source_info(
     })
 }
 
+/// Asks the engine to retry a source whose plugin host gave up (M1 recovery).
+///
+/// Returns `FERROUS_OK` when the request was queued, `FERROUS_E_INVALID` when the id is not a
+/// source in the live scene, and the usual lifecycle codes when the engine is not running. The
+/// retry itself happens on the engine's own thread; poll `ferrous_source_info` (its `out_error`
+/// carries "attempt N/5") or the event queue for the outcome. Safe to call repeatedly: a retry
+/// while the host is already starting/running is a no-op that still returns `FERROUS_OK`.
+///
+/// # Safety
+/// `handle` must be live.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_source_retry(handle: *mut FerrousEngine, id: u64) -> FerrousCode {
+    begin();
+    guard(|| {
+        // SAFETY: the caller guarantees the pointer contract.
+        let handle = match unsafe { as_ref(handle) } {
+            Ok(handle) => handle,
+            Err(code) => return code,
+        };
+        match handle.inner.with_running(|engine| engine.retry_source(id)) {
+            Ok(true) => FERROUS_OK,
+            Ok(false) => remember_invalid(handle, format!("source id {id} was not found")),
+            Err(code) => code,
+        }
+    })
+}
+
 /// Records an invalid-argument error on both channels and returns `FERROUS_E_INVALID`.
 fn remember_invalid(handle: &FerrousEngine, message: impl Into<String>) -> FerrousCode {
     remember_error(handle, message.into());

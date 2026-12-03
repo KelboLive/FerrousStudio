@@ -599,6 +599,17 @@ fn source_crud_round_trips_configs_ids_and_collection_json() {
             FERROUS_OK
         );
         assert_ne!(color_id, 0);
+        // M1 recovery: a live source accepts a retry request; an unknown id is rejected without
+        // disturbing the collection.
+        assert_eq!(ferrous_source_retry(handle, color_id), FERROUS_OK);
+        assert_eq!(
+            ferrous_source_retry(handle, color_id + 10_000),
+            FERROUS_E_INVALID
+        );
+        assert_eq!(
+            ferrous_source_retry(ptr::null_mut(), color_id),
+            FERROUS_E_INVALID
+        );
         let collection = collection_value(handle);
         let item = find_item(&collection, color_id).expect("the added source");
         assert_eq!(item["name"], "Red");
