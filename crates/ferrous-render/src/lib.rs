@@ -187,6 +187,14 @@ impl Renderer {
         }
     }
 
+    /// Tell the GPU compositor a scene transition is blending this frame, so damage tile mode falls
+    /// back to a full compose (BEYOND-OBS B3). No effect on the CPU path.
+    pub fn set_transition_active(&mut self, on: bool) {
+        if let Backend::Gpu(g) = &mut self.backend {
+            g.set_transition_active(on);
+        }
+    }
+
     /// Starts an in-process hardware encoder fed straight from the canvas texture (see
     /// [`GpuCompositor::add_encoder`]).
     pub fn add_gpu_encoder(
@@ -1909,7 +1917,10 @@ mod tests {
                 } else {
                     [0, 0, 0, 255]
                 };
-                assert_eq!(px, expect, "transparent={transparent} round {round}: the uncovered half must be background");
+                assert_eq!(
+                    px, expect,
+                    "transparent={transparent} round {round}: the uncovered half must be background"
+                );
                 drop(out); // let the pool have it back
             }
         }

@@ -2545,6 +2545,9 @@ fn render_loop(
         // GPU encoders copy the program picture as it is composed; during a transition the blend is
         // made on the CPU, so they get that instead (below).
         let in_transition = transition.is_some();
+        // B3: a scene transition is assembled from two composed pictures on the CPU; keep the GPU
+        // on the safe full-compose path while it runs.
+        compositor.set_transition_active(in_transition);
         // A clientless Link is not a consumer. A GPU encoder created for a zero-copy Hardware Link
         // outlives its receiver, so feed/tick it only while an output or a Program Link with a
         // receiver is actually active; otherwise an idle Link kept the canvas composing forever.
@@ -2785,6 +2788,8 @@ fn render_loop(
             // Like the program picture: read the vertical canvas back a frame late instead of waiting for the
             // GPU on every changed frame (a transition needs both pictures current, so it waits).
             vr.set_pipelined(pipelined_readback && transition.is_none());
+            // B3: the vertical picture is blended on the CPU during a transition too.
+            vr.set_transition_active(transition.is_some());
             if on_gpu {
                 vr.set_bgra(v_bgra || transition.is_some());
                 vr.set_preview_width(v_preview_soon.then_some(pcfg.vertical_width));

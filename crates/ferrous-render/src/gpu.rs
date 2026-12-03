@@ -37,7 +37,8 @@ pub struct PipelineCounters {
     pub nv12_passes: u64,
     /// Ingest conversion passes: an NV12 source converted to BGRA before compositing.
     pub source_nv12_passes: u64,
-    /// Canvas -> encoder slot copies (`copy_texture_to_texture`, one per encoder per frame).
+    /// Canvas -> encoder slot copies (`copy_texture_to_texture`, one per encoder per frame), plus
+    /// the full-canvas blit into a shared-preview ring slot when damage tiles are active.
     pub canvas_copies: u64,
     /// NVENC worker `CopyResource`s for repeated frames (one per repeat, an upper bound).
     pub repeat_copies: u64,
@@ -61,7 +62,22 @@ pub struct PipelineCounters {
     pub prefix_builds: u64,
     /// Layer quads drawn into the canvas (the cached prefix counts as one). Offscreen prefix
     /// precompose draws are not included; compare with `compose_passes` to see the work saved.
+    /// In tile mode a layer that overlaps several damaged tiles is counted once per tile.
     pub layer_draws: u64,
+    /// Compositions that redrew only damaged tiles (B3).
+    pub damage_tile_frames: u64,
+    /// Tiles redrawn: damaged tiles on a tile-mode frame, every tile on a full-compose fallback.
+    pub damage_tiles_drawn: u64,
+    /// The part of `damage_tiles_drawn` that came from full-compose fallbacks (whole canvases).
+    pub damage_fallback_tiles: u64,
+    /// Compositions that fell back to a full-canvas redraw while damage tracking was enabled
+    /// (first frame, a changed static prefix, an unsafe layer, or damage covering half the canvas).
+    pub damage_full_fallbacks: u64,
+    /// Tiles considered across all composed frames (`damage_tile_frames` x the canvas's tiles). The
+    /// accurate denominator for the damaged fraction when several canvases are aggregated.
+    pub damage_canvas_tiles_sum: u64,
+    /// Tiles in the canvas (gauge).
+    pub damage_canvas_tiles: u64,
     /// Layers in the static prefix cached by the last composition (gauge).
     pub prefix_layers: u64,
     /// Live in-process encoder sessions on this compositor (gauge).
@@ -96,6 +112,11 @@ impl PipelineCounters {
         self.prefix_misses += other.prefix_misses;
         self.prefix_builds += other.prefix_builds;
         self.layer_draws += other.layer_draws;
+        self.damage_tile_frames += other.damage_tile_frames;
+        self.damage_tiles_drawn += other.damage_tiles_drawn;
+        self.damage_fallback_tiles += other.damage_fallback_tiles;
+        self.damage_full_fallbacks += other.damage_full_fallbacks;
+        self.damage_canvas_tiles_sum += other.damage_canvas_tiles_sum;
     }
 
     /// Adds another sample's work into this one. Gauges take `other`'s value: they describe an
@@ -103,6 +124,7 @@ impl PipelineCounters {
     /// from several compositors with [`Self::add_work`] first, then set their gauges explicitly.
     pub fn accumulate(&mut self, other: &Self) {
         self.add_work(other);
+        self.damage_canvas_tiles = other.damage_canvas_tiles;
         self.prefix_layers = other.prefix_layers;
         self.encoder_sessions = other.encoder_sessions;
         self.vram_encoder_bytes = other.vram_encoder_bytes;
@@ -135,6 +157,21 @@ impl PipelineCounters {
             prefix_misses: self.prefix_misses.saturating_sub(before.prefix_misses),
             prefix_builds: self.prefix_builds.saturating_sub(before.prefix_builds),
             layer_draws: self.layer_draws.saturating_sub(before.layer_draws),
+            damage_tile_frames: self
+                .damage_tile_frames
+                .saturating_sub(before.damage_tile_frames),
+            damage_tiles_drawn: self
+                .damage_tiles_drawn
+                .saturating_sub(before.damage_tiles_drawn),
+            damage_fallback_tiles: self
+                .damage_fallback_tiles
+                .saturating_sub(before.damage_fallback_tiles),
+            damage_full_fallbacks: self
+                .damage_full_fallbacks
+                .saturating_sub(before.damage_full_fallbacks),
+            damage_canvas_tiles_sum: self
+                .damage_canvas_tiles_sum
+                .saturating_sub(before.damage_canvas_tiles_sum),
             ..*self
         }
     }
@@ -148,6 +185,7 @@ impl PipelineCounters {
             "compose passes {:.2}, layer draws {:.2}, filter passes {:.2}, nv12 passes {:.2}, source nv12 {:.2}, canvas copies {:.2}, repeat copies {:.2}, \
              readbacks {:.2}, vp blits {:.2}, encode submits {:.2}, repeats {:.2}, idle {:.2}, skipped {:.2}, \
              prefix hits {:.2} ({} layers), misses {:.2}, builds {:.2}, \
+             damage {:.2} tiles/frame over {} frames ({:.2}% of {} tiles), fallbacks {:.2}, \
              sessions {}, vram {:.0} MB (encoder {:.0} / nv12 {:.0} / spare {:.0})",
             per(self.compose_passes),
             per(self.layer_draws),
@@ -166,6 +204,21 @@ impl PipelineCounters {
             self.prefix_layers,
             per(self.prefix_misses),
             per(self.prefix_builds),
+            if self.damage_tile_frames > 0 {
+                self.damage_tiles_drawn
+                    .saturating_sub(self.damage_fallback_tiles) as f64
+                    / self.damage_tile_frames as f64
+            } else {
+                0.0
+            },
+            self.damage_tile_frames,
+            if self.damage_tile_frames > 0 && self.damage_canvas_tiles_sum > 0 {
+                self.damage_tiles_drawn as f64 / self.damage_canvas_tiles_sum as f64 * 100.0
+            } else {
+                0.0
+            },
+            self.damage_canvas_tiles,
+            per(self.damage_full_fallbacks),
             self.encoder_sessions,
             mb(self.vram_bytes),
             mb(self.vram_encoder_bytes),
@@ -631,6 +684,12 @@ impl GpuCompositor {
     /// Marks the next composition as the program picture for output frame `pts` (or none).
     pub fn set_encode_pts(&mut self, pts: Option<u64>) {
         self.encode_pts = pts;
+    }
+
+    /// Tell the compositor a scene transition is being blended this frame: damage tile mode is
+    /// disabled while it is set (BEYOND-OBS B3's fallback rule; the CPU blend sees both pictures).
+    pub fn set_transition_active(&mut self, on: bool) {
+        self.transition_active = on;
     }
 
     /// Starts an in-process hardware encoder fed from the canvas (zero copy). Only on Windows with
@@ -1169,6 +1228,250 @@ fn prefix_matches(
             .all(|(key, layer)| key.matches(layer))
 }
 
+/// Pixels along one canvas edge of a damage tile. 32 keeps a 320x240 overlay to ~2-3 % of a 1440p
+/// canvas after tile quantisation. Adjacent damaged tiles are merged into horizontal runs before
+/// drawing, so the fine grid costs fill granularity, not one draw call per tile.
+const DAMAGE_TILE: u32 = 32;
+
+/// A half-open pixel rectangle in canvas coordinates, used by the B3 damage model.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DamageRect {
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+}
+
+impl DamageRect {
+    fn is_empty(self) -> bool {
+        self.x1 <= self.x0 || self.y1 <= self.y0
+    }
+
+    /// The smallest rectangle containing both (ignores empty inputs).
+    fn union(self, other: Self) -> Self {
+        if self.is_empty() {
+            return other;
+        }
+        if other.is_empty() {
+            return self;
+        }
+        Self {
+            x0: self.x0.min(other.x0),
+            y0: self.y0.min(other.y0),
+            x1: self.x1.max(other.x1),
+            y1: self.y1.max(other.y1),
+        }
+    }
+
+    /// Clips to a `w` x `h` canvas; empty when entirely outside.
+    fn clip(self, w: u32, h: u32) -> Self {
+        Self {
+            x0: self.x0.max(0).min(w as i32),
+            y0: self.y0.max(0).min(h as i32),
+            x1: self.x1.max(0).min(w as i32),
+            y1: self.y1.max(0).min(h as i32),
+        }
+    }
+}
+
+/// The box a layer can put pixels on, in canvas pixels (half-open once floored/ceiled). `None` when
+/// it draws nothing; infinite bounds when the transform is not finite (conservatively everything).
+///
+/// The box is the unrotated quad, grown by two pixels for the rasteriser and (for a rotated layer)
+/// by the circumscribed radius plus the shader's one-pixel antialias padding. The same bounds drive
+/// the damage test and the per-tile overlap test in [`GpuCompositor::draw_damage_tiles`].
+fn layer_bounds(t: &Transform, src_w: u32, src_h: u32) -> Option<[f32; 4]> {
+    let [cl, ct, cr, cb] = t.crop;
+    let w = src_w.saturating_sub(cl + cr) as f32;
+    let h = src_h.saturating_sub(ct + cb) as f32;
+    if w <= 0.0 || h <= 0.0 || t.scale_x <= 0.0 || t.scale_y <= 0.0 || t.opacity <= 0.0 {
+        return None;
+    }
+    let (hw, hh) = (w * t.scale_x / 2.0, h * t.scale_y / 2.0);
+    let (cx, cy) = (t.x + hw, t.y + hh);
+    if !(cx.is_finite() && cy.is_finite() && hw.is_finite() && hh.is_finite()) {
+        return Some([
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            f32::INFINITY,
+        ]);
+    }
+    let (rx, ry) = if t.is_rotated() {
+        let r = hw.hypot(hh);
+        (r, r)
+    } else {
+        (hw, hh)
+    };
+    const MARGIN: f32 = 2.0;
+    Some([
+        cx - rx - MARGIN,
+        cy - ry - MARGIN,
+        cx + rx + MARGIN,
+        cy + ry + MARGIN,
+    ])
+}
+
+/// Pixel damage for a layer, from the same bounds the tile draw uses.
+fn layer_damage(t: &Transform, src_w: u32, src_h: u32, canvas: (u32, u32)) -> DamageRect {
+    let Some(b) = layer_bounds(t, src_w, src_h) else {
+        return DamageRect::default();
+    };
+    if !b.iter().all(|v| v.is_finite()) {
+        return DamageRect {
+            x0: 0,
+            y0: 0,
+            x1: canvas.0 as i32,
+            y1: canvas.1 as i32,
+        };
+    }
+    DamageRect {
+        x0: b[0].floor() as i32,
+        y0: b[1].floor() as i32,
+        x1: b[2].ceil() as i32,
+        y1: b[3].ceil() as i32,
+    }
+    .clip(canvas.0, canvas.1)
+}
+
+/// Whether a *dynamic* layer may take part in tile mode. Conservative by design (BEYOND-OBS §6):
+/// axis-aligned, normal blend, no filters at all. The static prefix may contain anything: its
+/// pixels are cached and a tile blit copies them verbatim, filters included. Any doubt means a
+/// full compose.
+fn layer_tile_safe(l: &Layer<'_>) -> bool {
+    let t = &l.transform;
+    !t.is_rotated()
+        && t.blend == ferrous_core::BlendMode::Normal
+        && t.scale_x > 0.0
+        && t.scale_y > 0.0
+        // A NaN/infinite position can't be bounded; the shader would draw it somewhere unknown.
+        && t.x.is_finite()
+        && t.y.is_finite()
+        && l.filters.is_empty()
+}
+
+/// What [`GpuCompositor::record`] does with the canvas this frame.
+///
+/// `Full` always redraws everything (the safe default). `Tiles` keeps the canvas from the previous
+/// frame and redraws only `tiles`; an empty list is a valid "nothing moved" frame (the canvas is
+/// simply copied out). Taking the plan consumes the tile list, so the two `record` calls of a
+/// pipelined prime draw the tiles once and copy the canvas twice.
+#[derive(Default)]
+struct TilePlan {
+    /// Total tiles on the canvas for this frame (a counter gauge).
+    total: u32,
+    /// True when this frame uses tile compositing.
+    tile: bool,
+    /// This frame's layers are tile-safe even though it may have to full-compose (a prefix build, a
+    /// lost canvas, or broad damage). The shared-preview path uses it to keep the persistent canvas
+    /// warm so the next frame can tile, instead of drawing into a rotating ring slot.
+    wanted: bool,
+    /// Row-major indices of the tiles to redraw (empty means the canvas already matches).
+    tiles: Vec<u32>,
+    /// Horizontal runs of adjacent damaged tiles, as (x, y, width, height) canvas pixels. Merging
+    /// them keeps one scissor/draw per run instead of one per 64 px tile.
+    runs: Vec<[u32; 4]>,
+}
+
+/// A drawn layer: its bind group, blend pipeline index, and canvas-space bounds for tile culling.
+struct DrawnLayer {
+    bind: wgpu::BindGroup,
+    blend: usize,
+    bounds: [f32; 4],
+}
+
+/// Solid-fill pipeline for clearing a damaged tile to the canvas background and (with
+/// `FERROUS_DAMAGE_DEBUG`) tinting damaged tiles. No bind group: the two fragment entry points
+/// return constants.
+struct SolidPass {
+    clear: wgpu::RenderPipeline,
+    tint: wgpu::RenderPipeline,
+}
+
+const SOLID_SHADER: &str = r#"
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let x = f32(i & 1u);
+    let y = f32((i >> 1u) & 1u);
+    return vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+}
+
+// The opaque canvas background (the compositor never touches alpha).
+@fragment
+fn clear() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+}
+
+// Magenta wash for the debug view; alpha keeps the picture visible underneath.
+@fragment
+fn tint() -> @location(0) vec4<f32> {
+    return vec4<f32>(1.0, 0.0, 1.0, 0.30);
+}
+"#;
+
+impl SolidPass {
+    fn new(device: &wgpu::Device) -> Self {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("damage solid"),
+            source: wgpu::ShaderSource::Wgsl(SOLID_SHADER.into()),
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("damage solid"),
+            bind_group_layouts: &[],
+            ..Default::default()
+        });
+        let pipeline = |label, entry: &str, blend| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Bgra8Unorm,
+                        blend,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleStrip,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        Self {
+            clear: pipeline("damage clear", "clear", None),
+            tint: pipeline(
+                "damage tint",
+                "tint",
+                Some(wgpu::BlendState {
+                    color: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::SrcAlpha,
+                        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                    alpha: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::Zero,
+                        dst_factor: wgpu::BlendFactor::One,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                }),
+            ),
+        }
+    }
+}
+
 /// What to do with the static prefix this composition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PrefixPlan {
@@ -1332,6 +1635,26 @@ pub struct GpuCompositor {
     /// The precomposed static prefix (B4), and the pipeline that copies it into the canvas.
     prefix: Option<PrefixCache>,
     prefix_pass: Option<PrefixPass>,
+    /// Bind group sampling the persistent canvas, for the shared-preview blit.
+    target_blit_bind: Option<wgpu::BindGroup>,
+    /// B3: what the next `record` should redraw. Filled by `prepare`; consumed by `record`.
+    tile_plan: TilePlan,
+    /// B3: the canvas texture holds the picture described by `last_layers` (so untouched tiles can
+    /// be kept). Cleared whenever a composition draws into the shared ring instead of the canvas.
+    canvas_fresh: bool,
+    /// B3: reusable per-tile damage marks (one byte per tile), so no frame allocates.
+    damage_mark: Vec<u8>,
+    /// B3: tiles on the canvas at the last composition (a counter gauge).
+    damage_canvas_tiles_gauge: u64,
+    /// B3: solid-fill pipeline for clearing/tinting damaged tiles (made on first use).
+    solid_pass: Option<SolidPass>,
+    /// B3: `FERROUS_NO_DAMAGE` read once at startup: the escape hatch and A/B switch.
+    damage_enabled: bool,
+    /// B3: `FERROUS_DAMAGE_DEBUG`: tint damaged tiles in the output (the canvas is restored before
+    /// the next frame, so the tint never becomes stale content).
+    damage_debug: bool,
+    /// B3: the engine is blending a scene transition on the CPU this frame; force full composes.
+    transition_active: bool,
     /// The previous drawn frame's layers, to find the bottom layers that stayed unchanged. Holds
     /// their frames, so a pointer can't be reused by a different picture.
     last_layers: Vec<PrefixLayerKey>,
@@ -1658,6 +1981,15 @@ impl GpuCompositor {
             shared: HashMap::new(),
             prefix: None,
             prefix_pass: None,
+            target_blit_bind: None,
+            tile_plan: TilePlan::default(),
+            canvas_fresh: false,
+            damage_mark: Vec::new(),
+            damage_canvas_tiles_gauge: 0,
+            solid_pass: None,
+            damage_enabled: std::env::var_os("FERROUS_NO_DAMAGE").is_none(),
+            damage_debug: std::env::var_os("FERROUS_DAMAGE_DEBUG").is_some(),
+            transition_active: false,
             last_layers: Vec::new(),
             prefix_layers_gauge: 0,
             prefix_enabled: std::env::var_os("FERROUS_NO_STATIC_PREFIX").is_none(),
@@ -1726,6 +2058,7 @@ impl GpuCompositor {
         self.poll_encoder_stats();
         let mut out = std::mem::take(&mut self.pipe);
         out.prefix_layers = self.prefix_layers_gauge;
+        out.damage_canvas_tiles = self.damage_canvas_tiles_gauge;
         out.encoder_sessions = self.encoder_count() as u64;
         let (encoder, nv12, spare) = self.vram_estimate();
         out.vram_encoder_bytes = encoder;
@@ -2294,16 +2627,25 @@ impl GpuCompositor {
     #[cfg(test)]
     fn compose_full_reference(&mut self, layers: &[Layer<'_>]) -> VideoFrame {
         let enabled = self.prefix_enabled;
+        let damage = self.damage_enabled;
         let cache = self.prefix.take();
         let last = std::mem::take(&mut self.last_layers);
         let gauge = self.prefix_layers_gauge;
+        let tile_gauge = self.damage_canvas_tiles_gauge;
+        let tile = std::mem::take(&mut self.tile_plan);
+        let fresh = self.canvas_fresh;
         let pipe = self.pipe;
         self.prefix_enabled = false;
+        self.damage_enabled = false;
         let out = self.compose_into(layers, Vec::new(), false);
         self.prefix_enabled = enabled;
+        self.damage_enabled = damage;
         self.prefix = cache;
         self.last_layers = last;
         self.prefix_layers_gauge = gauge;
+        self.damage_canvas_tiles_gauge = tile_gauge;
+        self.tile_plan = tile;
+        self.canvas_fresh = fresh;
         self.pipe = pipe;
         out
     }
@@ -2352,7 +2694,7 @@ impl GpuCompositor {
     /// entirely (no upload, no filter pass, no quad) and the cached prefix is drawn as one quad;
     /// on a miss those layers are re-precomposed into the cache. The returned flag says whether
     /// [`Self::record`] must draw the cached prefix. `None`/any doubt means full compose.
-    fn prepare(&mut self, layers: &[Layer<'_>]) -> (Vec<(wgpu::BindGroup, usize)>, bool) {
+    fn prepare(&mut self, layers: &[Layer<'_>]) -> (Vec<DrawnLayer>, bool) {
         self.frames += 1;
         self.yuv_timed_now = 0;
         self.held.swap(0, 1);
@@ -2382,11 +2724,24 @@ impl GpuCompositor {
         } else {
             prefix_len as u64
         };
+        // B3: decide the tile plan from the *previous* frame's layers before replacing them. This
+        // also counts the frame as a full fallback when tiling isn't safe.
+        let tile = self.damage_plan(layers, plan);
+        self.pipe.damage_canvas_tiles_sum += u64::from(tile.total);
+        if tile.tile {
+            self.pipe.damage_tile_frames += 1;
+            self.pipe.damage_tiles_drawn += tile.tiles.len() as u64;
+        } else {
+            self.pipe.damage_full_fallbacks += 1;
+            self.pipe.damage_tiles_drawn += u64::from(tile.total);
+            self.pipe.damage_fallback_tiles += u64::from(tile.total);
+        }
         // Remember this frame for the next prefix decision (it holds the frames, so a freed
         // buffer's address can't be mistaken for the same picture).
         self.last_layers.clear();
         self.last_layers
             .extend(layers.iter().map(PrefixLayerKey::of));
+        self.tile_plan = tile;
 
         // On a hit the prefix layers are not drawn or filtered, but their source textures are kept
         // alive (so a later transform change does not have to upload them again). On a build they
@@ -2614,7 +2969,17 @@ impl GpuCompositor {
             });
             bg.1 = frames;
             let bg = bg.0.clone();
-            bind_groups.push((bg, t.blend as usize));
+            let bounds = layer_bounds(t, f.width, f.height).unwrap_or([
+                f32::NEG_INFINITY,
+                f32::NEG_INFINITY,
+                f32::INFINITY,
+                f32::INFINITY,
+            ]);
+            bind_groups.push(DrawnLayer {
+                bind: bg,
+                blend: t.blend as usize,
+                bounds,
+            });
             if pos < dynamic_layers {
                 dynamic_groups += 1;
             }
@@ -2705,6 +3070,118 @@ impl GpuCompositor {
         (bind_groups, draw_prefix)
     }
 
+    /// B3: decides whether this frame can redraw only damaged tiles, and which ones.
+    ///
+    /// Called before `last_layers` is replaced. A tile compose is allowed only when the previous
+    /// canvas is known to match `last_layers`, the frame is not a prefix (re)build, no scene
+    /// transition is blending, the layer list is unchanged and every dynamic layer is in the
+    /// conservative whitelist. Damage is the union of each changed layer's old and new boxes (plus
+    /// the static-prefix blit as the bottom layer), and anything broad falls back to a full compose.
+    fn damage_plan(&mut self, layers: &[Layer<'_>], prefix: PrefixPlan) -> TilePlan {
+        let (w, h) = (self.width, self.height);
+        let tw = w.div_ceil(DAMAGE_TILE);
+        let th = h.div_ceil(DAMAGE_TILE);
+        let total = tw.saturating_mul(th);
+        self.damage_canvas_tiles_gauge = u64::from(total);
+        let mut out = std::mem::take(&mut self.tile_plan);
+        out.tiles.clear();
+        out.runs.clear();
+        out.total = total;
+        out.tile = false;
+        out.wanted = false;
+        let first_dynamic = match prefix {
+            PrefixPlan::Hit(n) => n,
+            PrefixPlan::None => 0,
+            PrefixPlan::Build(n) => n,
+        };
+        // Safety does not depend on history: a prefix build bakes its bottom layers, so only the
+        // dynamic suffix needs the whitelist. A frame that is safe but cannot tile (no canvas yet,
+        // a layer add/remove, broad damage) still asks for the persistent canvas to be refreshed.
+        out.wanted = self.damage_enabled
+            && !self.transition_active
+            && layers[first_dynamic..].iter().all(layer_tile_safe);
+        if !out.wanted || total == 0 {
+            return out;
+        }
+        let fallback = !self.canvas_fresh
+            || layers.len() != self.last_layers.len()
+            || matches!(prefix, PrefixPlan::Build(_));
+        if fallback {
+            return out;
+        }
+        // Compare index-wise against the previous frame. Layers under a prefix hit are guaranteed
+        // identical by `prefix_matches`, so only the dynamic suffix can damage anything.
+        self.damage_mark.clear();
+        self.damage_mark.resize(total as usize, 0);
+        let mut any = false;
+        for i in first_dynamic..layers.len() {
+            let old = &self.last_layers[i];
+            let new = &layers[i];
+            if old.width == new.frame.width
+                && old.height == new.frame.height
+                && Arc::ptr_eq(&old.frame, new.frame.identity())
+                && old.transform == new.transform
+                && old.filters.as_slice() == new.filters
+            {
+                continue;
+            }
+            any = true;
+            let damage = layer_damage(&old.transform, old.width, old.height, (w, h)).union(
+                layer_damage(&new.transform, new.frame.width, new.frame.height, (w, h)),
+            );
+            if damage.is_empty() {
+                continue;
+            }
+            let x0 = (damage.x0.max(0) as u32 / DAMAGE_TILE).min(tw - 1);
+            let y0 = (damage.y0.max(0) as u32 / DAMAGE_TILE).min(th - 1);
+            let x1 = (((damage.x1.max(1) - 1) as u32) / DAMAGE_TILE).min(tw - 1);
+            let y1 = (((damage.y1.max(1) - 1) as u32) / DAMAGE_TILE).min(th - 1);
+            for ty in y0..=y1 {
+                for tx in x0..=x1 {
+                    self.damage_mark[(ty * tw + tx) as usize] = 1;
+                }
+            }
+        }
+        let marked = self.damage_mark.iter().filter(|m| **m != 0).count() as u32;
+        // Broad damage (a cut, a source filling the canvas) is cheaper as one full pass, and this is
+        // the rule that turns scene transitions and other wholesale changes into a full redraw.
+        if marked * 2 >= total {
+            return out;
+        }
+        if any {
+            for i in 0..total {
+                if self.damage_mark[i as usize] != 0 {
+                    out.tiles.push(i);
+                }
+            }
+            // Merge each horizontal run of damaged tiles into one scissor rectangle.
+            let mut i = 0;
+            while i < out.tiles.len() {
+                let start = out.tiles[i];
+                let row = start / tw;
+                let mut end = start;
+                while i + 1 < out.tiles.len()
+                    && out.tiles[i + 1] == end + 1
+                    && out.tiles[i + 1] / tw == row
+                {
+                    end += 1;
+                    i += 1;
+                }
+                let x = (start % tw) * DAMAGE_TILE;
+                let y = row * DAMAGE_TILE;
+                out.runs.push([
+                    x,
+                    y,
+                    ((end - start + 1) * DAMAGE_TILE).min(w - x),
+                    DAMAGE_TILE.min(h - y),
+                ]);
+                i += 1;
+            }
+        }
+        out.tile = true;
+        out
+    }
+
     /// Decides the static-prefix plan from the cached prefix and the previous frame.
     fn prefix_plan(&self, layers: &[Layer<'_>]) -> PrefixPlan {
         if !self.prefix_enabled {
@@ -2745,7 +3222,7 @@ impl GpuCompositor {
     /// staged at UBO slots `base..` (the dynamic layers come first), so that is where the draw reads.
     fn build_prefix(
         &mut self,
-        groups: &[(wgpu::BindGroup, usize)],
+        groups: &[DrawnLayer],
         layers: &[Layer<'_>],
         base: usize,
         total_layers: usize,
@@ -2797,12 +3274,16 @@ impl GpuCompositor {
                 ..Default::default()
             });
             let mut current = usize::MAX;
-            for (i, (bg, blend)) in groups.iter().enumerate() {
-                if *blend != current {
-                    rp.set_pipeline(&self.pipelines[*blend]);
-                    current = *blend;
+            for (i, layer) in groups.iter().enumerate() {
+                if layer.blend != current {
+                    rp.set_pipeline(&self.pipelines[layer.blend]);
+                    current = layer.blend;
                 }
-                rp.set_bind_group(0, bg, &[((base + i) as u64 * self.ubo_stride) as u32]);
+                rp.set_bind_group(
+                    0,
+                    &layer.bind,
+                    &[((base + i) as u64 * self.ubo_stride) as u32],
+                );
                 rp.draw(0..4, 0..1);
             }
         }
@@ -2848,13 +3329,11 @@ impl GpuCompositor {
     }
 
     /// Draws the layers into the canvas and queues the copies into `slot`.
-    fn record(
-        &mut self,
-        groups: &[(wgpu::BindGroup, usize)],
-        slot: usize,
-        want_nv12: bool,
-        draw_prefix: bool,
-    ) {
+    ///
+    /// Two modes: a full compose clears the whole canvas and draws every group (B4's prefix as one
+    /// quad on a hit), or B3's tile mode keeps the previous canvas (`LoadOp::Load`), scissors each
+    /// damaged tile and redraws the prefix (or the background) plus every overlapping layer for it.
+    fn record(&mut self, groups: &[DrawnLayer], slot: usize, want_nv12: bool, draw_prefix: bool) {
         let nv12 = want_nv12 && self.ensure_nv12();
         self.pipe.compose_passes += 1;
         #[cfg(windows)]
@@ -2865,7 +3344,8 @@ impl GpuCompositor {
         }
         let preview = self.preview_size();
         // The private canvas is only needed when something downstream reads it. With the shared
-        // preview on, the composite draws straight into a ring slot, and this is the copy-out.
+        // preview on, a full compose draws straight into a ring slot, and this is the copy-out; a
+        // tile compose always draws into the persistent canvas and copies it out instead.
         let target_needed =
             self.want_bgra || nv12 || preview.is_some() || self.encode_pts.is_some();
         let shared_slot = if self.shared_live {
@@ -2873,13 +3353,28 @@ impl GpuCompositor {
         } else {
             None
         };
-        let (view, shared_texture) = match shared_slot {
-            Some(slot) => self.shared_frame_targets(slot),
-            None => (self.target_view.clone(), None),
+        // Consume this frame's damage (a pipelined prime calls `record` twice: the first call draws
+        // the tiles, the second sees an empty plan and only copies the finished canvas out).
+        let mut tile = std::mem::take(&mut self.tile_plan);
+        let tile_mode = tile.tile;
+        // With the shared preview, keep composing into the persistent canvas when this frame is
+        // tile-safe (so the next frame can tile). Otherwise a full compose draws straight into the
+        // rotating ring slot, as it always has.
+        let compose_to_canvas = tile_mode || (tile.wanted && self.shared_live);
+        let (view, shared_texture) = if compose_to_canvas {
+            (self.target_view.clone(), None)
+        } else {
+            match shared_slot {
+                Some(slot) => self.shared_frame_targets(slot),
+                None => (self.target_view.clone(), None),
+            }
         };
         let mut enc = self.device.create_command_encoder(&Default::default());
-        let mut drawn = 0u64;
-        {
+        let tint = tile_mode && self.damage_debug && !tile.runs.is_empty();
+        if tile_mode {
+            self.draw_damage_tiles(&mut enc, &tile, groups, draw_prefix, true, true);
+        } else {
+            let mut drawn = 0u64;
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("composite"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -2909,56 +3404,79 @@ impl GpuCompositor {
                 }
             }
             let mut current = usize::MAX;
-            for (i, (bg, blend)) in groups.iter().enumerate() {
-                if *blend != current {
-                    pass.set_pipeline(&self.pipelines[*blend]);
-                    current = *blend;
+            for (i, layer) in groups.iter().enumerate() {
+                if layer.blend != current {
+                    pass.set_pipeline(&self.pipelines[layer.blend]);
+                    current = layer.blend;
                 }
-                pass.set_bind_group(0, bg, &[(i as u64 * self.ubo_stride) as u32]);
+                pass.set_bind_group(0, &layer.bind, &[(i as u64 * self.ubo_stride) as u32]);
                 pass.draw(0..4, 0..1);
             }
             drawn += groups.len() as u64;
+            self.pipe.layer_draws += drawn;
         }
-        self.pipe.layer_draws += drawn;
         let (w, h) = (self.width, self.height);
-        if let (Some(shared), true) = (&shared_texture, target_needed) {
-            let extent = wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            };
-            enc.copy_texture_to_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: shared,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                wgpu::TexelCopyTextureInfo {
-                    texture: &self.target,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                extent,
-            );
-            // The copy leaves wgpu's tracker at COPY_SOURCE, but a simultaneous-access resource
-            // decays to COMMON when the GPU finishes. Put the tracker back to RENDER_TARGET with an
-            // empty load pass so the next frame uses the proven implicit-promotion path and never
-            // declares a stale `COPY_SOURCE` as the barrier's state-before.
-            let _restore = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("shared canvas restore"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
+        let extent = wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        };
+        if tint {
+            // Tint only the output: the restore pass below puts the canvas back exactly.
+            self.tint_damage_tiles(&mut enc, &tile);
+        }
+        if tile_mode || compose_to_canvas {
+            // The persistent canvas is the source of the picture. A ring slot rotates, so each slot
+            // needs the whole picture: blit it in with one full-screen texel copy (a render pass,
+            // because the shared texture is not a COPY_DST and never leaves the render state the
+            // ring's fence hand-off expects).
+            if let Some(shared) = shared_slot {
+                if let Some(slot_view) = self
+                    .shared_ring
+                    .as_ref()
+                    .map(|ring| ring.slot_view(shared).clone())
+                {
+                    self.blit_canvas_to(&mut enc, &slot_view);
+                    self.pipe.canvas_copies += 1;
+                }
+            }
+            self.canvas_fresh = true;
+        } else {
+            self.canvas_fresh = shared_texture.is_none() || target_needed;
+            if let (Some(shared), true) = (&shared_texture, target_needed) {
+                enc.copy_texture_to_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: shared,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
                     },
-                })],
-                ..Default::default()
-            });
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &self.target,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    extent,
+                );
+                // The copy leaves wgpu's tracker at COPY_SOURCE, but a simultaneous-access resource
+                // decays to COMMON when the GPU finishes. Put the tracker back to RENDER_TARGET with
+                // an empty load pass so the next frame uses the proven implicit-promotion path and
+                // never declares a stale `COPY_SOURCE` as the barrier's state-before.
+                let _restore = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("shared canvas restore"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+            }
         }
         let bgra = self.want_bgra;
         let s = &self.slots[slot];
@@ -3039,7 +3557,13 @@ impl GpuCompositor {
                 .expect("made above")
                 .encode(&mut enc, buf, row);
         }
+        if tint {
+            // The output has the tint; put the persistent canvas back to the correct picture.
+            self.draw_damage_tiles(&mut enc, &tile, groups, draw_prefix, false, false);
+        }
         if let (Some((qs, resolve, _)), Some(ts)) = (&self.timing, &self.slots[slot].ts) {
+            // A zero-damage tile frame records no pass to timestamp; the query set then still holds
+            // the previous composition's sample, which is the closest available reading.
             enc.resolve_query_set(qs, 0..2, resolve, 0);
             enc.copy_buffer_to_buffer(resolve, 0, ts, 0, 16);
             let n = self.yuv_timed_now;
@@ -3099,6 +3623,169 @@ impl GpuCompositor {
         s.has_bgra = bgra;
         s.has_preview = preview.is_some();
         s.sub = Some(sub);
+        // Keep the (now empty, allocated) tile plan for the next frame. A pipelined prime calls
+        // `record` twice for the same picture: leaving `tile` set makes the second call copy the
+        // finished canvas out instead of composing it again.
+        tile.tiles.clear();
+        tile.runs.clear();
+        tile.tile = tile_mode;
+        self.tile_plan = tile;
+    }
+
+    /// Copies the persistent canvas into `dst` (a shared-preview ring slot) with one full-screen
+    /// texel load per pixel. A render pass rather than `copy_texture_to_texture`: the ring texture
+    /// is render-target only, and this keeps its D3D12 tracker in the state the fence hand-off
+    /// expects.
+    fn blit_canvas_to(&mut self, enc: &mut wgpu::CommandEncoder, dst: &wgpu::TextureView) {
+        if self.prefix_pass.is_none() {
+            self.prefix_pass = Some(PrefixPass::new(&self.device));
+        }
+        if self.target_blit_bind.is_none() {
+            let layout = &self.prefix_pass.as_ref().expect("made above").layout;
+            self.target_blit_bind =
+                Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("canvas blit"),
+                    layout,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&self.target_view),
+                    }],
+                }));
+        }
+        let pass = self.prefix_pass.as_ref().expect("made above");
+        let bind = self.target_blit_bind.as_ref().expect("made above");
+        let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("canvas blit"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: dst,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        rp.set_pipeline(&pass.pipe);
+        rp.set_bind_group(0, bind, &[]);
+        rp.draw(0..4, 0..1);
+    }
+
+    /// Redraws every damaged tile of the persistent canvas, bottom-up. Each tile gets the background
+    /// (the cached static prefix when B4 has one, else black) and then every layer whose bounds
+    /// overlap it, in draw order; the scissor keeps untouched pixels exactly as they were.
+    ///
+    /// `timestamp` is set only for the frame's main pass (the debug restore pass comes later);
+    /// `count` is false for that restore pass so debug work does not inflate `layer_draws`.
+    fn draw_damage_tiles(
+        &mut self,
+        enc: &mut wgpu::CommandEncoder,
+        tile: &TilePlan,
+        groups: &[DrawnLayer],
+        draw_prefix: bool,
+        timestamp: bool,
+        count: bool,
+    ) -> u64 {
+        if tile.runs.is_empty() {
+            return 0;
+        }
+        if self.solid_pass.is_none() {
+            self.solid_pass = Some(SolidPass::new(&self.device));
+        }
+        let mut drawn = 0u64;
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("damage tiles"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.target_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                timestamp_writes: if timestamp {
+                    self.timing
+                        .as_ref()
+                        .map(|(qs, ..)| wgpu::RenderPassTimestampWrites {
+                            query_set: qs,
+                            beginning_of_pass_write_index: Some(0),
+                            end_of_pass_write_index: Some(1),
+                        })
+                } else {
+                    None
+                },
+                ..Default::default()
+            });
+            for &[x, y, w, h] in &tile.runs {
+                pass.set_scissor_rect(x, y, w, h);
+                if draw_prefix {
+                    if let (Some(cache), Some(prefix_pass)) = (&self.prefix, &self.prefix_pass) {
+                        pass.set_pipeline(&prefix_pass.pipe);
+                        pass.set_bind_group(0, &cache.bind, &[]);
+                        pass.draw(0..4, 0..1);
+                        drawn += 1;
+                    }
+                } else {
+                    // The canvas is cleared black before layers are drawn, so a tile without a
+                    // cached prefix has to reproduce that background too.
+                    pass.set_pipeline(&self.solid_pass.as_ref().expect("made above").clear);
+                    pass.draw(0..4, 0..1);
+                    drawn += 1;
+                }
+                let (tx0, ty0) = (x as f32, y as f32);
+                let (tx1, ty1) = ((x + w) as f32, (y + h) as f32);
+                let mut current = usize::MAX;
+                for (i, layer) in groups.iter().enumerate() {
+                    let b = &layer.bounds;
+                    if b[2] <= tx0 || b[0] >= tx1 || b[3] <= ty0 || b[1] >= ty1 {
+                        continue;
+                    }
+                    if layer.blend != current {
+                        pass.set_pipeline(&self.pipelines[layer.blend]);
+                        current = layer.blend;
+                    }
+                    pass.set_bind_group(0, &layer.bind, &[(i as u64 * self.ubo_stride) as u32]);
+                    pass.draw(0..4, 0..1);
+                    drawn += 1;
+                }
+            }
+        }
+        if count {
+            self.pipe.layer_draws += drawn;
+        }
+        drawn
+    }
+
+    /// Debug only: wash the damaged tiles in magenta after the canvas has been copied out. The
+    /// caller redraws the tiles afterwards, so the tint never persists in the canvas.
+    fn tint_damage_tiles(&mut self, enc: &mut wgpu::CommandEncoder, tile: &TilePlan) {
+        if tile.runs.is_empty() {
+            return;
+        }
+        if self.solid_pass.is_none() {
+            self.solid_pass = Some(SolidPass::new(&self.device));
+        }
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("damage tint"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &self.target_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        pass.set_pipeline(&self.solid_pass.as_ref().expect("made above").tint);
+        for &[x, y, w, h] in &tile.runs {
+            pass.set_scissor_rect(x, y, w, h);
+            pass.draw(0..4, 0..1);
+        }
     }
 
     /// Waits until `slot`'s submission and its mappings have finished.
@@ -4662,6 +5349,401 @@ mod tests {
         );
     }
 
+    // ---- B3: damage / tile compositing ----
+
+    const DW: u32 = 640;
+    const DH: u32 = 480;
+
+    /// A filtered static background, two static overlays and a handful of moving-box frames: the B4
+    /// fixture at a size that still has several 128 px tiles.
+    fn damage_frames() -> (VideoFrame, VideoFrame, VideoFrame, Vec<VideoFrame>) {
+        let mut bg_data = vec![0u8; (DW * DH * 4) as usize];
+        for (i, px) in bg_data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (x, y) = (i % DW as usize, i / DW as usize);
+            px.copy_from_slice(&[(x % 251) as u8, (y % 241) as u8, ((x + y) % 199) as u8, 255]);
+        }
+        let bg = VideoFrame::new(DW, DH, bg_data);
+        let logo = VideoFrame::solid(140, 90, [30, 60, 220, 255]);
+        let bar = VideoFrame::solid(560, 24, [220, 180, 30, 255]);
+        let boxes = (0..3)
+            .map(|i| VideoFrame::solid(96, 72, [40 + i as u8 * 60, 200 - i as u8 * 50, 80, 255]))
+            .collect();
+        (bg, logo, bar, boxes)
+    }
+
+    fn damage_set<'a>(
+        bg: &'a VideoFrame,
+        filters: &'a [crate::filters::GpuFilter],
+        logo: &'a VideoFrame,
+        bar: &'a VideoFrame,
+        b: &'a VideoFrame,
+        x: f32,
+        y: f32,
+    ) -> Vec<Layer<'a>> {
+        vec![
+            Layer {
+                frame: bg,
+                transform: Transform::default(),
+                filters,
+            },
+            Layer {
+                frame: logo,
+                transform: Transform {
+                    x: 24.0,
+                    y: 24.0,
+                    ..Transform::default()
+                },
+                filters: &[],
+            },
+            Layer {
+                frame: bar,
+                transform: Transform {
+                    x: 40.0,
+                    y: 440.0,
+                    ..Transform::default()
+                },
+                filters: &[],
+            },
+            Layer {
+                frame: b,
+                transform: Transform {
+                    x,
+                    y,
+                    ..Transform::default()
+                },
+                filters: &[],
+            },
+        ]
+    }
+
+    fn damage_bg_filter() -> crate::filters::GpuFilter {
+        crate::filters::GpuFilter::ColorCorrection {
+            gamma: 1.1,
+            contrast: 1.05,
+            brightness: 0.0,
+            saturation: 1.1,
+            hue_shift: 0.0,
+            opacity: 1.0,
+        }
+    }
+
+    #[test]
+    fn damage_rects_union_clip_and_layer_boxes() {
+        let mut r = DamageRect::default();
+        assert!(r.is_empty());
+        r = r.union(DamageRect {
+            x0: -10,
+            y0: 5,
+            x1: 20,
+            y1: 25,
+        });
+        assert_eq!(
+            r.clip(640, 480),
+            DamageRect {
+                x0: 0,
+                y0: 5,
+                x1: 20,
+                y1: 25
+            }
+        );
+        assert_eq!(r.union(DamageRect::default()), r, "empty union");
+
+        // A 100x50 layer at (300,200) covers the box plus the two-pixel raster margin.
+        let t = Transform {
+            x: 300.0,
+            y: 200.0,
+            ..Transform::default()
+        };
+        assert_eq!(
+            layer_damage(&t, 100, 50, (640, 480)),
+            DamageRect {
+                x0: 298,
+                y0: 198,
+                x1: 402,
+                y1: 252
+            }
+        );
+        // Rotation grows to the circumscribed radius (plus the shader's antialias padding).
+        let rotated = Transform {
+            rotation: 45.0,
+            ..t
+        };
+        let d = layer_damage(&rotated, 100, 50, (640, 480));
+        assert!(d.x0 < 298 && d.y0 < 198 && d.x1 > 402 && d.y1 > 252);
+        // Fully offscreen clips away; a non-finite transform conservatively damages everything.
+        let off = Transform {
+            x: -500.0,
+            y: -500.0,
+            ..Transform::default()
+        };
+        assert!(layer_damage(&off, 100, 50, (640, 480)).is_empty());
+        let nan = Transform {
+            x: f32::NAN,
+            ..Transform::default()
+        };
+        assert_eq!(
+            layer_damage(&nan, 100, 50, (640, 480)),
+            DamageRect {
+                x0: 0,
+                y0: 0,
+                x1: 640,
+                y1: 480
+            }
+        );
+        // Cropped layers use the cropped size.
+        let cropped = Transform {
+            x: 0.0,
+            y: 0.0,
+            crop: [10, 10, 10, 10],
+            ..Transform::default()
+        };
+        assert_eq!(
+            layer_damage(&cropped, 100, 50, (640, 480)),
+            DamageRect {
+                x0: 0,
+                y0: 0,
+                x1: 82,
+                y1: 32
+            }
+        );
+    }
+
+    #[test]
+    fn damage_tiles_match_full_compose_for_a_moving_box() {
+        let _serial = prefix_test_lock();
+        let Some(mut g) = gpu(DW, DH) else { return };
+        let (bg, logo, bar, boxes) = damage_frames();
+        let filter = damage_bg_filter();
+        let bgf = std::slice::from_ref(&filter);
+        for i in 0..40 {
+            let b = &boxes[i % boxes.len()];
+            let x = 40.0 + ((i * 53) % 480) as f32;
+            let y = 150.0 + ((i * 17) % 200) as f32;
+            let layers = damage_set(&bg, bgf, &logo, &bar, b, x, y);
+            let got = g.compose_into(&layers, Vec::new(), false);
+            let want = g.compose_full_reference(&layers);
+            assert_eq!(
+                got.data, want.data,
+                "frame {i}: tile compose changed pixels"
+            );
+        }
+        let c = g.take_pipeline_counters();
+        assert!(
+            c.damage_tile_frames >= 30,
+            "tile mode should engage after the first two frames: {c:?}"
+        );
+        assert!(
+            c.damage_full_fallbacks <= 8,
+            "only small damage should tile (a 50%-of-canvas hit falls back by design): {c:?}"
+        );
+        assert!(c.prefix_hits >= 35, "the static prefix should hit: {c:?}");
+        let ratio = c.damage_tiles_drawn as f64 / c.damage_canvas_tiles_sum.max(1) as f64;
+        assert!(
+            ratio < 0.25,
+            "a 96x72 box should damage a small part of the canvas, got {ratio:.3}"
+        );
+    }
+
+    #[test]
+    fn damage_tiles_work_without_a_static_prefix() {
+        let _serial = prefix_test_lock();
+        let Some(mut g) = gpu(DW, DH) else { return };
+        g.prefix_enabled = false;
+        let (bg, logo, bar, boxes) = damage_frames();
+        // No prefix and no filter on the bottom layer (a filter would be a dynamic layer and tile
+        // mode correctly refuses it).
+        let nof: &[crate::filters::GpuFilter] = &[];
+        for i in 0..20 {
+            let b = &boxes[i % boxes.len()];
+            let x = 40.0 + ((i * 43) % 480) as f32;
+            let y = 150.0 + ((i * 19) % 200) as f32;
+            let layers = damage_set(&bg, nof, &logo, &bar, b, x, y);
+            let got = g.compose_into(&layers, Vec::new(), false);
+            let want = g.compose_full_reference(&layers);
+            assert_eq!(got.data, want.data, "no-prefix frame {i}");
+        }
+        let c = g.take_pipeline_counters();
+        assert_eq!(c.prefix_hits, 0, "the prefix was disabled");
+        assert_eq!(c.prefix_builds, 0);
+        assert!(
+            c.damage_tile_frames >= 15,
+            "the clear+all-layers tile path should engage: {c:?}"
+        );
+    }
+
+    #[test]
+    fn damage_tiles_stay_stale_free_over_a_long_run() {
+        let _serial = prefix_test_lock();
+        let Some(mut g) = gpu(DW, DH) else { return };
+        let (bg, logo, bar, boxes) = damage_frames();
+        let bg2 = VideoFrame::solid(DW, DH, [12, 160, 70, 255]);
+        let filter = damage_bg_filter();
+        let bgf = std::slice::from_ref(&filter);
+        for i in 0..132 {
+            // A new background identity half-way through forces the full invalidation path.
+            let bg_now = if i >= 66 { &bg2 } else { &bg };
+            let b = &boxes[i % boxes.len()];
+            let x = 40.0 + ((i * 29) % 480) as f32;
+            let y = 150.0 + ((i * 11) % 200) as f32;
+            let layers = damage_set(bg_now, bgf, &logo, &bar, b, x, y);
+            let got = g.compose_into(&layers, Vec::new(), false);
+            // Compare often through the run, and every frame at the end (where a stale region
+            // would have had the most frames to persist).
+            if i % 3 == 0 || i > 120 {
+                let want = g.compose_full_reference(&layers);
+                assert_eq!(got.data, want.data, "frame {i}: stale region");
+            }
+        }
+        let c = g.take_pipeline_counters();
+        assert!(
+            c.damage_tile_frames > 100,
+            "the long run should stay in tile mode: {c:?}"
+        );
+    }
+
+    /// Warm a compositor until the static prefix hits and a moving box is composed by damage tiles.
+    fn warm_damage_mode(
+        g: &mut GpuCompositor,
+        bg: &VideoFrame,
+        bgf: &[crate::filters::GpuFilter],
+        logo: &VideoFrame,
+        bar: &VideoFrame,
+        b: &VideoFrame,
+    ) {
+        for i in 0..6 {
+            let layers = damage_set(bg, bgf, logo, bar, b, 40.0 + i as f32 * 30.0, 150.0);
+            g.compose_into(&layers, Vec::new(), false);
+        }
+        let c = g.take_pipeline_counters();
+        assert!(
+            c.damage_tile_frames > 0,
+            "warm-up never reached tile mode: {c:?}"
+        );
+    }
+
+    #[test]
+    fn damage_tile_mode_falls_back_for_rotation_blend_filters_and_transitions() {
+        let _serial = prefix_test_lock();
+        let (bg, logo, bar, boxes) = damage_frames();
+        let filter = damage_bg_filter();
+        let bgf = std::slice::from_ref(&filter);
+        let b = &boxes[0];
+
+        // Rotated dynamic layer.
+        {
+            let Some(mut g) = gpu(DW, DH) else { return };
+            warm_damage_mode(&mut g, &bg, bgf, &logo, &bar, b);
+            let mut layers = damage_set(&bg, bgf, &logo, &bar, b, 300.0, 150.0);
+            layers[3].transform.rotation = 15.0;
+            let got = g.compose_into(&layers, Vec::new(), false);
+            let c = g.take_pipeline_counters();
+            assert_eq!(c.damage_tile_frames, 0, "rotation must full-compose");
+            assert!(c.damage_full_fallbacks >= 1);
+            let want = g.compose_full_reference(&layers);
+            assert_eq!(got.data, want.data, "rotation fallback parity");
+        }
+        // Non-normal blend.
+        {
+            let Some(mut g) = gpu(DW, DH) else { return };
+            warm_damage_mode(&mut g, &bg, bgf, &logo, &bar, b);
+            let mut layers = damage_set(&bg, bgf, &logo, &bar, b, 330.0, 150.0);
+            layers[3].transform.blend = ferrous_core::BlendMode::Screen;
+            let got = g.compose_into(&layers, Vec::new(), false);
+            let c = g.take_pipeline_counters();
+            assert_eq!(c.damage_tile_frames, 0, "blend must full-compose");
+            assert!(c.damage_full_fallbacks >= 1);
+            let want = g.compose_full_reference(&layers);
+            assert_eq!(got.data, want.data, "blend fallback parity");
+        }
+        // A filter on the moving layer (the stand-in for a spatial filter: any dynamic filter falls
+        // back in this pass).
+        {
+            let Some(mut g) = gpu(DW, DH) else { return };
+            warm_damage_mode(&mut g, &bg, bgf, &logo, &bar, b);
+            let scroll = crate::filters::GpuFilter::Scroll { dx: 3.0, dy: 0.0 };
+            let boxf = std::slice::from_ref(&scroll);
+            let mut layers = damage_set(&bg, bgf, &logo, &bar, b, 360.0, 150.0);
+            layers[3].filters = boxf;
+            let got = g.compose_into(&layers, Vec::new(), false);
+            let c = g.take_pipeline_counters();
+            assert_eq!(
+                c.damage_tile_frames, 0,
+                "a filtered layer must full-compose"
+            );
+            assert!(c.damage_full_fallbacks >= 1);
+            let want = g.compose_full_reference(&layers);
+            assert_eq!(got.data, want.data, "filter fallback parity");
+        }
+        // Scene transition.
+        {
+            let Some(mut g) = gpu(DW, DH) else { return };
+            warm_damage_mode(&mut g, &bg, bgf, &logo, &bar, b);
+            g.set_transition_active(true);
+            let layers = damage_set(&bg, bgf, &logo, &bar, b, 390.0, 150.0);
+            let got = g.compose_into(&layers, Vec::new(), false);
+            let c = g.take_pipeline_counters();
+            assert_eq!(c.damage_tile_frames, 0, "a transition must full-compose");
+            assert!(c.damage_full_fallbacks >= 1);
+            let want = g.compose_full_reference(&layers);
+            g.set_transition_active(false);
+            assert_eq!(got.data, want.data, "transition fallback parity");
+        }
+    }
+
+    #[test]
+    fn damage_tiles_agree_with_full_compose_under_pipelining() {
+        let _serial = prefix_test_lock();
+        let Some(mut on) = gpu(DW, DH) else { return };
+        let Some(mut off) = gpu(DW, DH) else { return };
+        off.prefix_enabled = false;
+        off.damage_enabled = false;
+        let (bg, logo, bar, boxes) = damage_frames();
+        let filter = damage_bg_filter();
+        let bgf = std::slice::from_ref(&filter);
+        for i in 0..24 {
+            let b = &boxes[i % boxes.len()];
+            let x = 40.0 + ((i * 47) % 480) as f32;
+            let y = 150.0 + ((i * 13) % 200) as f32;
+            let layers = damage_set(&bg, bgf, &logo, &bar, b, x, y);
+            let (tiled, _) = on.compose_pipelined(&layers, Vec::new(), false);
+            let (full, _) = off.compose_pipelined(&layers, Vec::new(), false);
+            assert_eq!(tiled.data, full.data, "pipelined frame {i} differs");
+        }
+    }
+
+    #[test]
+    fn damage_debug_tint_never_leaks_into_the_next_frame() {
+        let _serial = prefix_test_lock();
+        let Some(mut g) = gpu(DW, DH) else { return };
+        let Some(mut reference) = gpu(DW, DH) else {
+            return;
+        };
+        reference.prefix_enabled = false;
+        reference.damage_enabled = false;
+        let (bg, logo, bar, boxes) = damage_frames();
+        let filter = damage_bg_filter();
+        let bgf = std::slice::from_ref(&filter);
+        warm_damage_mode(&mut g, &bg, bgf, &logo, &bar, &boxes[0]);
+
+        let layers = damage_set(&bg, bgf, &logo, &bar, &boxes[1], 320.0, 150.0);
+        let want = reference.compose_into(&layers, Vec::new(), false);
+        g.damage_debug = true;
+        let tinted = g.compose_into(&layers, Vec::new(), false);
+        let c = g.take_pipeline_counters();
+        assert!(c.damage_tile_frames >= 1, "debug frame should tile");
+        assert_ne!(
+            tinted.data, want.data,
+            "the debug tint should be visible in the output"
+        );
+        g.damage_debug = false;
+        // Same layers: no damage, so the output is the restored canvas, untouched by the tint.
+        let after = g.compose_into(&layers, Vec::new(), false);
+        assert_eq!(
+            after.data, want.data,
+            "debug tint persisted in the composed canvas"
+        );
+    }
+
     /// B4 measurement: a 1080p static background + two static overlays + one small moving box.
     /// Run with:
     /// `cargo test -p ferrous-render --release --lib static_prefix_work_report -- --ignored --nocapture`
@@ -4675,6 +5757,9 @@ mod tests {
         let Some(mut on) = gpu(W, H) else { return };
         let Some(mut off) = gpu(W, H) else { return };
         off.prefix_enabled = false;
+        off.damage_enabled = false;
+        // This report measures B4 alone; B3 has its own `damage_work_report`.
+        on.damage_enabled = false;
         on.set_want_bgra(false);
         off.set_want_bgra(false);
 
@@ -4790,6 +5875,144 @@ mod tests {
         // Baseline first, so a warm clock doesn't flatter the prefix.
         run(&mut off, "off");
         run(&mut on, "on");
+    }
+
+    /// B3 measurement: the B4 fixture (filtered 1440p background, logo, bar, moving 320x180 box) with
+    /// a camera-like pan, comparing no-prefix, B4 and B4 + damage tiles.
+    /// Run with:
+    /// `cargo test -p ferrous-render --release --lib damage_work_report -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark: prints damage-tile work; run manually with --ignored --nocapture"]
+    fn damage_work_report() {
+        let _serial = prefix_test_lock();
+        const W: u32 = 2560;
+        const H: u32 = 1440;
+        const N: usize = 180;
+        let Some(mut none) = gpu(W, H) else { return };
+        let Some(mut prefix) = gpu(W, H) else { return };
+        let Some(mut tiles) = gpu(W, H) else { return };
+        none.prefix_enabled = false;
+        none.damage_enabled = false;
+        prefix.damage_enabled = false;
+        for g in [&mut none, &mut prefix, &mut tiles] {
+            g.set_want_bgra(false);
+        }
+
+        let mut bg_data = vec![0u8; (W * H * 4) as usize];
+        for (i, px) in bg_data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (x, y) = (i % W as usize, i / W as usize);
+            px.copy_from_slice(&[
+                (x * 255 / W as usize) as u8,
+                (y * 255 / H as usize) as u8,
+                64,
+                255,
+            ]);
+        }
+        let bg = VideoFrame::new(W, H, bg_data);
+        let logo = VideoFrame::solid(480, 200, [30, 60, 220, 255]);
+        let bar = VideoFrame::solid(1760, 32, [220, 180, 30, 255]);
+        let bg_filter = damage_bg_filter();
+        let bgf = std::slice::from_ref(&bg_filter);
+        let boxes: Vec<VideoFrame> = (0..4)
+            .map(|i| VideoFrame::solid(320, 180, [40 + i as u8 * 50, 200 - i as u8 * 40, 80, 255]))
+            .collect();
+        fn set<'a>(
+            bg: &'a VideoFrame,
+            bgf: &'a [crate::filters::GpuFilter],
+            logo: &'a VideoFrame,
+            bar: &'a VideoFrame,
+            box_: &'a VideoFrame,
+            x: f32,
+            y: f32,
+        ) -> Vec<Layer<'a>> {
+            vec![
+                Layer {
+                    frame: bg,
+                    transform: Transform::default(),
+                    filters: bgf,
+                },
+                Layer {
+                    frame: logo,
+                    transform: Transform {
+                        x: 80.0,
+                        y: 70.0,
+                        ..Transform::default()
+                    },
+                    filters: &[],
+                },
+                Layer {
+                    frame: bar,
+                    transform: Transform {
+                        x: 80.0,
+                        y: 1360.0,
+                        ..Transform::default()
+                    },
+                    filters: &[],
+                },
+                Layer {
+                    frame: box_,
+                    transform: Transform {
+                        x,
+                        y,
+                        ..Transform::default()
+                    },
+                    filters: &[],
+                },
+            ]
+        }
+        // A slow diagonal pan: the box moves 3x1 px per frame, like a camera or talking head.
+        let pos = |i: usize| {
+            (
+                ((i * 3) % (W as usize - 320)) as f32,
+                650.0 + ((i % 120) as f32),
+            )
+        };
+
+        let run = |g: &mut GpuCompositor, label: &str, frames: &[VideoFrame]| {
+            for i in 0..30 {
+                let (x, y) = pos(i);
+                let f = &frames[i % frames.len()];
+                g.compose_into(&set(&bg, bgf, &logo, &bar, f, x, y), Vec::new(), false);
+            }
+            let _ = g.take_pipeline_counters();
+            let mut gpu_ms = 0.0f32;
+            let mut gpu_n = 0u32;
+            let t = std::time::Instant::now();
+            for i in 0..N {
+                let (x, y) = pos(i + 30);
+                let f = &frames[(i + 30) % frames.len()];
+                g.compose_into(&set(&bg, bgf, &logo, &bar, f, x, y), Vec::new(), false);
+                if let Some(ms) = g.last_gpu_ms() {
+                    gpu_ms += ms;
+                    gpu_n += 1;
+                }
+            }
+            let wall = t.elapsed().as_secs_f64() * 1000.0 / N as f64;
+            let c = g.take_pipeline_counters();
+            let per = |v: u64| v as f64 / N as f64;
+            let gpu = if gpu_n > 0 {
+                format!(" | compose GPU {:.3} ms", gpu_ms / gpu_n as f32)
+            } else {
+                String::new()
+            };
+            let tile_frames = c.damage_tile_frames.max(1) as f64;
+            let fraction =
+                c.damage_tiles_drawn as f64 / c.damage_canvas_tiles_sum.max(1) as f64 * 100.0;
+            println!(
+                "damage {label:<5} | wall {wall:6.3} ms/frame{gpu} | layer draws {:.2} | tiles {:.2}/frame ({fraction:.2}% of {}), fallbacks {:.2}, prefix hits {:.2}",
+                per(c.layer_draws),
+                c.damage_tiles_drawn.saturating_sub(c.damage_fallback_tiles) as f64 / tile_frames,
+                c.damage_canvas_tiles,
+                per(c.damage_full_fallbacks),
+                per(c.prefix_hits),
+            );
+        };
+        run(&mut none, "none", &boxes);
+        run(&mut prefix, "B4", &boxes);
+        run(&mut tiles, "tile", &boxes);
+        // The acceptance shape: a 320x240 webcam over the same static 1440p scene.
+        let cam = vec![VideoFrame::solid(320, 240, [90, 160, 220, 255])];
+        run(&mut tiles, "tile240", &cam);
     }
 }
 
@@ -5129,6 +6352,112 @@ mod shared_preview_tests {
         }
 
         // Drop the consumer handles before the producer ring goes away.
+        drop(readers);
+        compositor.disable_shared_preview();
+    }
+
+    /// B3 + shared preview: a static background with a small moving box, published through the
+    /// shared ring every frame. The shared texture must match the compositor's read-back byte for
+    /// byte, including every pixel in the untouched tiles.
+    #[test]
+    fn shared_canvas_matches_tile_composition() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::DX12,
+            flags: wgpu::InstanceFlags::debugging(),
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let adapter =
+            match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                force_fallback_adapter: false,
+                compatible_surface: None,
+                ..Default::default()
+            })) {
+                Ok(adapter) => adapter,
+                Err(error) => {
+                    eprintln!("skip shared preview test: no DX12 adapter ({error})");
+                    return;
+                }
+            };
+        let (device, queue) =
+            match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("ferrous-shared-tile-test"),
+                ..Default::default()
+            })) {
+                Ok(pair) => pair,
+                Err(error) => {
+                    eprintln!("skip shared preview test: no DX12 device ({error})");
+                    return;
+                }
+            };
+        let mut compositor = match GpuCompositor::from_device(&adapter, device, queue, W, H, false)
+        {
+            Ok(compositor) => compositor,
+            Err(error) => {
+                eprintln!("skip shared preview test: {error:#}");
+                return;
+            }
+        };
+        if let Err(reason) = compositor.shared_preview_supported() {
+            eprintln!("skip shared preview test: {reason}");
+            return;
+        }
+        compositor
+            .enable_shared_preview(SharedPreviewFormat::Bgra8)
+            .expect("shared ring");
+        compositor.set_shared_preview_live(true);
+        let bg = pattern_frame(16);
+        let box_ = VideoFrame::solid(8, 8, [30, 90, 200, 255]);
+        let mut readers: HashMap<(u64, u32), D3d11Readback> = HashMap::new();
+        for i in 0..10u32 {
+            let layers = [
+                Layer {
+                    frame: &bg,
+                    transform: Transform::default(),
+                    filters: &[],
+                },
+                Layer {
+                    frame: &box_,
+                    transform: Transform {
+                        x: 4.0 + i as f32 * 4.0,
+                        y: 4.0,
+                        ..Transform::default()
+                    },
+                    filters: &[],
+                },
+            ];
+            let out = compositor.compose_into(&layers, Vec::new(), false);
+            let meta = compositor.shared_preview().expect("published slot");
+            let r = readers
+                .entry((meta.generation, meta.slot))
+                .or_insert_with(|| {
+                    D3d11Readback::new(
+                        luid_from_i64(meta.luid),
+                        HANDLE(meta.handle as *mut _),
+                        HANDLE(meta.fence_handle as *mut _),
+                    )
+                    .expect("open the shared texture and fence on D3D11")
+                });
+            let (pitch, pixels) = r
+                .read(meta.signal_value)
+                .expect("wait, copy and map the shared frame");
+            let mut mismatched = 0usize;
+            for y in 0..H {
+                for x in 0..W {
+                    let expected = &out.data[((y * W + x) * 4) as usize..][..4];
+                    if expected != D3d11Readback::pixel(&pixels, pitch, x, y) {
+                        mismatched += 1;
+                    }
+                }
+            }
+            assert_eq!(mismatched, 0, "tile frame {i}: shared canvas differs");
+            r.release(meta.free_value).expect("release the slot");
+        }
+        let c = compositor.take_pipeline_counters();
+        assert!(
+            c.damage_tile_frames >= 6,
+            "the shared-preview run should tile after the prefix build: {c:?}"
+        );
         drop(readers);
         compositor.disable_shared_preview();
     }
