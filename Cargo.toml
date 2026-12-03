@@ -10,6 +10,7 @@ members = [
     "crates/ferrous-output",
     "crates/ferrous-engine",
     "crates/ferrous-ffi",
+    "crates/ferrous-webdock",
     "crates/ferrous-remote",
     "crates/ferrous-link",
     "crates/ferrous-matte",
