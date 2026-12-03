@@ -119,7 +119,7 @@ readback choice (NV12/JPEG-YUV/BGRA/none), GPU preview, memoised static scenes, 
 | O10 filter chain RTs | **Partial** | `gpufx.rs` runs one full-screen pass per filter with pooled intermediates; no fusion. Per-filter uniform buffer + bind group per frame (see `PERFORMANCE-AUDIT.md`). |
 | O11 NVENC sync/buffers | **Applies** | `init.enableEncodeAsync = 0`; `lookahead = 20` for recordings; pool = `4 + lookahead + bframes` (27 NV12 textures at 4K ≈ 335 MB). |
 | O1 async API for media/browser | **Partial** | Capture has GPU frames; `VideoFrame` also has a `gpu` variant. Media and browser still produce CPU planes and upload. |
-| Browser cost | **Applies, different shape** | Browser source uses CDP `Page.startScreencast` PNGs, decoded on the CPU with the `image` crate every frame (`browser.rs`). OBS's CEF shared-texture path is not used. |
+| Browser cost | **Applies, different shape** | Browser source uses CDP `Page.startScreencast` lossless WebP (PNG fallback), decoded on the CPU every frame (`browser.rs`). P0-5 now switches opaque pages to JPEG q95 after 8 opaque frames, dedups identical payloads and reuses buffers. OBS's CEF shared-texture path is still not used (D7). |
 | O13 WGC | **Solved/acceptable** | Accept-then-copy; no 2× delivery; no copy for dropped frames. |
 | O14/O15 VAAPI/VideoToolbox | **N/A** | Windows-only product. |
 | O16 CPU encoders | **Solved** | Per-output thread/process. |
@@ -314,9 +314,9 @@ one-line Result.
   looping and pause still work; CPU fallback unchanged.
 - **Verify:** `FERROUS_CAPTURE_STATS=1` (gpu path), PIX readback count, CPU% at 4K60.
 
-#### [ ] P0-5 — Browser source: stop decoding PNG on the CPU every frame
+#### [x] P0-5 — Browser source: stop decoding PNG on the CPU every frame
 
-- **Why:** Browser is a per-frame PNG decode + RGBA→BGRA swap + upload on the CPU.
+- **Why:** Browser is a per-frame lossless WebP/PNG decode + RGBA→BGRA swap + upload on the CPU.
 - **Where:** `ferrous-capture/src/browser.rs` `decode_frame`, the screencast handler.
 - **Do:** interim: request JPEG, decode once per delivered frame, skip identical frames, use dirty
   rects if the protocol provides them. Proper: D7 shared-texture host.
@@ -694,7 +694,7 @@ Environment:
 | P0-2 remove canvas copy | open | | |
 | P0-3 NVENC async/pool | done (sync half) | 30058a6 | Pool 27→13 at 4K (−174 MB, 320→154 MiB); first packet 209 ms vs 415 ms; live 2/5 slots; `begin` scans all slots; DTS monotonic; async protocol documented, not enabled. |
 | P0-4 GPU media frames | open | | |
-| P0-5 browser frames | open | | |
+| P0-5 browser frames | done (interim) | f881719 | Opaque pages switch to JPEG q95 after 8 opaque frames; identical payloads skipped; buffers reused. 13.18 → 3.81 ms/frame animated (~3.5×), ~6.5× less CPU/s, static pages ~0 after first frame; PSNR 44.4 dB vs lossless; transparent pages stay lossless. D7 host still open. |
 | P0-6 compose at output res | open | | |
 | P1-1 scale+convert | open | | |
 | P1-2 repeat/no-copy | open | | |
