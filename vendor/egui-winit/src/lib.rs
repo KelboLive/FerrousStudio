@@ -508,15 +508,16 @@ impl State {
                 // Ferrous patch: coalesce pointer-move repaints (a drag always repaints).
                 let now = web_time::Instant::now();
                 let dragging = self.any_pointer_button_down;
-                let repaint = if dragging {
-                    // A drag draws now; the pointer has to track the button.
-                    self.last_pointer_repaint = now;
-                    true
-                } else if let Some(wake) = pointer_wake() {
-                    // The app's frame clock decides when to draw. The move is buffered and
-                    // delivered by `take_egui_input` on that frame.
+                let repaint = if let Some(wake) = pointer_wake() {
+                    // The app's frame clock decides when to draw, drags included. Repainting per
+                    // move made a 240 Hz drag draw 240 full windows a second; the slider only
+                    // needs the position that the next frame delivers.
                     wake();
                     false
+                } else if dragging {
+                    // No app hook: keep the drag immediate.
+                    self.last_pointer_repaint = now;
+                    true
                 } else if let Some(wait) = pointer_repaint_delay(dragging, self.last_pointer_repaint, now) {
                     // No app hook: keep the gate's own timer.
                     self.egui_ctx
