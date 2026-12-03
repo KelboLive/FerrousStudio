@@ -27,3 +27,4 @@ install or build it. The documents here go deeper.
 | [QT-CI.md](QT-CI.md) | The Windows CI job that builds, packages and validates the Qt shell without a GPU. |
 | [QT-INSTALLER.md](QT-INSTALLER.md) | The separate Qt preview installer: coexistence with the egui app, payload, uninstall and signing steps. |
 | [VALIDATION.md](VALIDATION.md) | Repeatable release validation: the 30-minute A/V soak and the WGC-vs-DXGI four-state capture matrix, with thresholds. |
+| [PIPELINE-BUDGET.md](PIPELINE-BUDGET.md) | The pipeline regression gate: `render_bench` scenes, counters, tolerances and baseline updates. |
