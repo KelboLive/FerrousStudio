@@ -258,6 +258,20 @@ mod tests {
 
     impl Feeder {
         unsafe fn new(device: &ID3D12Device, group: &SessionGroup) -> anyhow::Result<Self> {
+            let slots = group
+                .slot_resources()
+                .ok_or_else(|| anyhow::anyhow!("no live encoder slot resources"))?;
+            let ready = group
+                .ready_fence()
+                .ok_or_else(|| anyhow::anyhow!("no live encoder ready fence"))?;
+            Self::with(device, slots, ready)
+        }
+
+        unsafe fn with(
+            device: &ID3D12Device,
+            slots: Vec<ID3D12Resource>,
+            ready: ID3D12Fence,
+        ) -> anyhow::Result<Self> {
             let queue: ID3D12CommandQueue =
                 device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                     Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -275,12 +289,6 @@ mod tests {
             )?;
             // A freshly created list is open; close it so `clear` can reset the allocator.
             list.Close()?;
-            let slots = group
-                .slot_resources()
-                .ok_or_else(|| anyhow::anyhow!("no live encoder slot resources"))?;
-            let ready = group
-                .ready_fence()
-                .ok_or_else(|| anyhow::anyhow!("no live encoder ready fence"))?;
             let heap: ID3D12DescriptorHeap =
                 device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
@@ -515,6 +523,183 @@ mod tests {
             assert_eq!(group.consumer_count(), 0);
             group.shutdown();
             assert!(!group.is_alive());
+        }
+    }
+
+    #[derive(Default)]
+    struct StaticRecords {
+        packets: u64,
+        first_pts: Option<u64>,
+        max_pts: Option<u64>,
+        pts: std::collections::HashSet<u64>,
+        next_dts: Option<i64>,
+        bytes: u64,
+        empty: u64,
+        bad_dts: u64,
+        bad_dts_order: u64,
+    }
+
+    /// A real static 1080p encode: one real frame, then repeats at the configured fps. Checks the
+    /// acceptance for P1-2 on hardware: zero NV12 copies, zero skipped ticks, one packet per tick
+    /// with correct first/last pts and no `dts > pts`. Run with
+    /// `FERROUS_NVENC_STATIC_SECS=600 cargo test -p ferrous-nvenc hardware_static_scene -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs an NVIDIA GPU and a D3D12 device"]
+    fn hardware_static_scene_repeats_without_copies() {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let seconds: u64 = std::env::var("FERROUS_NVENC_STATIC_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(3);
+        let fps = 60u32;
+        let config = Config {
+            codec: Codec::H264,
+            input: (1920, 1080),
+            output: (1920, 1080),
+            fps,
+            rate: Rate::Cbr(6000),
+            preset: 5,
+            keyframe_interval_frames: fps * 2,
+            lookahead: true,
+            multipass: false,
+            bframes: 3,
+            b_ref: false,
+        };
+        let total = seconds.max(1) * u64::from(fps);
+
+        let records = Arc::new(Mutex::new(StaticRecords::default()));
+        let sink_records = Arc::clone(&records);
+        let sink: Sink = Box::new(move |p| {
+            let mut r = sink_records.lock();
+            r.packets += 1;
+            r.bytes += p.data.len() as u64;
+            r.first_pts.get_or_insert(p.pts);
+            r.max_pts = Some(r.max_pts.map_or(p.pts, |m| m.max(p.pts)));
+            r.pts.insert(p.pts);
+            if r.next_dts.is_some_and(|d| p.dts != d) {
+                r.bad_dts_order += 1;
+            }
+            r.next_dts = Some(p.dts + 1);
+            if p.data.is_empty() {
+                r.empty += 1;
+            }
+            if p.dts > p.pts as i64 {
+                r.bad_dts += 1;
+            }
+            true
+        });
+
+        // SAFETY: the D3D12 device is created below and outlives the encoder.
+        unsafe {
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device).expect("a D3D12 device");
+            let device = device.expect("a D3D12 device");
+            let mut encoder =
+                GpuEncoder::new(&device, config.clone(), sink, false).expect("NVENC session");
+            let mut feeder = Feeder::with(
+                &device,
+                encoder.slot_resources().to_vec(),
+                encoder.ready_fence().clone(),
+            )
+            .expect("D3D12 feeder");
+
+            // The one and only real picture. Everything after this is a repeat.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let pending = loop {
+                if let Some(p) = encoder.begin() {
+                    break p;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for a canvas slot"
+                );
+                thread::sleep(Duration::from_millis(1));
+            };
+            feeder
+                .clear(pending.slot, pending.value, 0)
+                .expect("clear canvas slot");
+            encoder.submitted(pending, 0);
+
+            // Pace the repeats like a real output so `skipped` measures the encoder, not the test.
+            let start = Instant::now();
+            for pts in 1..total {
+                let due = start + Duration::from_secs_f64(pts as f64 / f64::from(fps));
+                while Instant::now() < due {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                encoder.tick(pts);
+            }
+
+            // A moving scene afterwards: every tick must still get a canvas slot and a new picture,
+            // using the ordinary `begin`/`submitted` path (the static path must not have poisoned
+            // the input pool or the bitstream ring).
+            let moving = 60u64;
+            for m in 0..moving {
+                let pts = total + m;
+                let due = start + Duration::from_secs_f64(pts as f64 / f64::from(fps));
+                while Instant::now() < due {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                let Some(p) = encoder.begin() else {
+                    panic!("moving tick {pts} was skipped");
+                };
+                feeder
+                    .clear(p.slot, p.value, pts)
+                    .expect("clear canvas slot");
+                encoder.submitted(p, pts);
+            }
+            let all_ticks = total + moving;
+
+            // Closing the job channel makes the worker send EOS and collect every packet. The sink
+            // is not behind a ConsumerHub here, so the flush still reaches it.
+            encoder.stop_async();
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while encoder.is_alive() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            encoder.shutdown();
+
+            let stats = &encoder.stats;
+            let copies = stats.copies.load(Relaxed);
+            let skipped = stats.skipped.load(Relaxed);
+            let repeats = stats.repeats.load(Relaxed);
+            let frames = stats.frames.load(Relaxed);
+            let r = records.lock();
+            println!(
+                "static {seconds}s + {moving} moving / {}x{}: frames {frames}, repeats {repeats}, \
+                 copies {copies}, skipped {skipped}, packets {}, unique pts {}, max pts {:?}, \
+                 empty {}, bad dts {}, dts order errors {}, first pts {:?}, {} bytes",
+                config.output.0,
+                config.output.1,
+                r.packets,
+                r.pts.len(),
+                r.max_pts,
+                r.empty,
+                r.bad_dts,
+                r.bad_dts_order,
+                r.first_pts,
+                r.bytes
+            );
+            assert_eq!(copies, 0, "static repeats must not copy the NV12 frame");
+            assert_eq!(skipped, 0, "static repeats must not skip ticks");
+            assert_eq!(
+                frames,
+                1 + moving,
+                "the static ticks only converted the first picture"
+            );
+            assert_eq!(repeats, total - 1);
+            assert_eq!(r.bad_dts, 0, "dts never passes pts");
+            assert_eq!(r.bad_dts_order, 0, "packets are in decode order");
+            assert_eq!(
+                r.packets, all_ticks,
+                "one packet per tick, including the flush"
+            );
+            // B-frames are delivered in decode order, so the *last collected* pts is not the last
+            // display position; the set of timestamps is the invariant.
+            assert_eq!(r.pts.len(), all_ticks as usize);
+            assert_eq!(r.max_pts, Some(all_ticks - 1));
+            assert_eq!(r.first_pts, Some(0));
         }
     }
 }

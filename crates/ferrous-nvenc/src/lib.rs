@@ -184,6 +184,9 @@ pub struct Stats {
     pub idle: AtomicU64,
     /// Frames the render thread had to leave out because the encoder was behind.
     pub skipped: AtomicU64,
+    /// NV12 `CopyResource` calls made to repeat a static picture. Zero since the input and bitstream
+    /// rings were split (P1-2); kept so a regression is visible without a PIX trace.
+    pub copies: AtomicU64,
     pub bytes: AtomicU64,
     pub failed: AtomicBool,
     pub error: Mutex<String>,

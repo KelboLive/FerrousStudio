@@ -11,44 +11,67 @@
 //! an FFmpeg process that only muxes (`-c:v copy`). This is the path OBS takes: the picture never
 //! visits system memory, and no raw frames go through a pipe.
 //!
+//! ## Static repeats: separate input and bitstream rings
+//!
+//! A static scene must not copy the NV12 picture every tick. The NV12 inputs and the compressed
+//! bitstreams are therefore two independent rings:
+//!
+//! * An **input** holds a converted picture. A new frame writes one (with `VideoProcessorBlt`) only
+//!   when no outstanding submission uses it, and the last collection unmaps it. A repeat submits the
+//!   *same* input again while earlier submissions using it are still in flight. That is safe because
+//!   the input is read-only from the moment it becomes the last picture: no later frame writes it
+//!   until every submission that used it has been collected, and every submission is a read of the
+//!   same immutable NV12 image.
+//! * A **bitstream** belongs to one submission, not to an input. It is reused only after the packet
+//!   it holds has been locked, delivered to the sink and unlocked, so a repeat can never overwrite a
+//!   packet that has not been collected. There are as many bitstream buffers as inputs; the
+//!   submission ring keeps `outstanding < bitstreams`, which is what guarantees the slot is free.
+//!
+//! The result is one packet per tick on a static scene with zero NV12 copies, and the normal
+//! one-input-per-frame path on a moving scene. [`Stats::copies`] stays zero on both; it exists so a
+//! regression that reintroduces a copy is visible.
+//!
 //! ## Async submission (`enableEncodeAsync`) — protocol, deliberately not enabled yet
 //!
-//! Today `enableEncodeAsync = 0`: `nvEncEncodePicture` blocks until NVENC has consumed the input
-//! and (with look-ahead) may return `NEED_MORE_INPUT`, so every buffer below is reused only after
-//! its output has been collected. Turning async on is a P0-3 follow-up, not a flag flip. The exact
-//! protocol, and the call sites it touches, are:
+//! Today `enableEncodeAsync = 0`. With look-ahead NVENC may still hold a picture when the call
+//! returns `NEED_MORE_INPUT`, so both rings below release entries only after the packet has been
+//! collected (or, for an input reused by repeats, after every submission using it was collected).
+//! Turning async on is a P0-3 follow-up, not a flag flip. The exact protocol, and the call sites it
+//! touches, are:
 //!
-//! 1. **One event per pool entry.** After `nvEncInitializeEncoder`, create an auto-reset Win32 event
-//!    (`CreateEventW`, manual-reset = false) per `NvFrame` and register each with
-//!    `nvEncRegisterAsyncEvent`. Keep the handle in the pool entry; unregister with
-//!    `nvEncUnregisterAsyncEvent` in `Worker::drop` *before* destroying the session, and close the
-//!    handles after the session is gone.
+//! 1. **One event per in-flight submission.** After `nvEncInitializeEncoder`, create an auto-reset
+//!    Win32 event (`CreateEventW`, manual-reset = false) per bitstream slot and register each with
+//!    `nvEncRegisterAsyncEvent`. Keep the handle in the submission/bitstream ring entry; unregister
+//!    with `nvEncUnregisterAsyncEvent` in `Worker::drop` *before* destroying the session, and close
+//!    the handles after the session is gone.
 //! 2. **Input lifetime.** With async, the call returns before the GPU has read the input. An input
 //!    surface (the NV12 texture and its mapped `NV_ENC_INPUT_PTR`) may not be written again, mapped,
-//!    unmapped or re-encoded until the completion event of the `nvEncEncodePicture` call that used
+//!    unmapped or re-encoded until the completion event of every `nvEncEncodePicture` call that used
 //!    it has been signalled. Look-ahead makes this longer than the call itself: NVENC documents
 //!    that inputs must stay available until *encode completion*, not until the call returns.
-//!    Therefore `Worker::make_room` must wait on `frames[i].event` before
-//!    `VideoProcessorBlt` writes entry `i`, and `Worker::encode` must unmap only after that
-//!    event. The wait is on the encoder thread only; the render thread never waits.
-//! 3. **Bitstream lifetime.** Pass the entry's event in `NV_ENC_PIC_PARAMS::completionEvent`; do not
-//!    lock or destroy the entry's bitstream before the event. `nvEncLockBitstream` already waits, so
+//!    Repeats already obey the immutable half of this (the input is never written while referenced);
+//!    async would additionally have to wait for all of an input's events before unmapping it.
+//!    `Submissions::input_refs` is the count that wait would use. The wait is on the encoder thread
+//!    only; the render thread never waits.
+//! 3. **Bitstream lifetime.** Pass the submission's event in `NV_ENC_PIC_PARAMS::completionEvent`;
+//!    do not lock or destroy that bitstream before the event. `nvEncLockBitstream` already waits, so
 //!    collection order can stay submission order (decode order) even if events fire out of order
 //!    with B-frames. Do not assume completion order for `pts`/`dts`.
 //! 4. **Fence handshake.** The existing D3D12→D3D11 contract does not change: the render thread
 //!    signals `ready` after copying into a canvas slot, the encoder thread waits for it before
 //!    `VideoProcessorBlt`, then signals `free` so the canvas slot can be reused. The canvas slot is
 //!    free as soon as the video processor has read it; NVENC completion is irrelevant to it. The
-//!    NV12 pool entry, by contrast, is free only on its completion event (or, today, on bitstream
-//!    collection, which is what makes the pool size below correct).
-//! 5. **Failure path.** A failed/aborted encode must still unregister its event and unmap its input;
-//!    `Worker::drop` is the backstop but cannot know which events are in flight, so the flush path
-//!    must wait for every submitted entry before dropping.
+//!    NV12 input, by contrast, is free only when `input_refs` reaches zero (or, today, when the last
+//!    submission using it is collected).
+//! 5. **Failure path.** A failed/aborted encode must still unregister its events and unmap its
+//!    inputs; `Worker::drop` is the backstop but cannot know which events are in flight, so the
+//!    flush path must wait for every submitted entry before dropping.
 //!
 //! Call sites that would need changes (all on the encoder thread unless noted):
 //!
-//! - `Worker::frame` / `Worker::repeat` / `Worker::make_room` — wait on the entry's event
-//!   before reusing it (step 2).
+//! - `Submissions::plan_frame` / `plan_repeat` / `Submissions::collect_finish` — wait on an
+//!   input's events before a frame writes it, and on every event of the last submission before
+//!   unmapping it (step 2).
 //! - `Worker::encode` / `Worker::collect_one` — pass `completionEvent`, keep the map until the
 //!   event, then unmap (steps 2–3).
 //! - `Worker::flush` / `Worker::drop` — wait for in-flight events, unregister (step 5).
@@ -302,7 +325,11 @@ impl GpuEncoder {
             CPUAccessFlags: 0,
             MiscFlags: 0,
         };
-        let mut frames = Vec::new();
+        // The NV12 inputs are written by the video processor and re-read by repeats; the bitstream
+        // buffers belong to submissions, not inputs (see "Static repeats" in the module docs). Both
+        // rings have `pool` entries, so at most `pool - 1` submissions are in flight and the next
+        // bitstream slot is always one whose packet has been collected.
+        let mut inputs = Vec::new();
         for _ in 0..pool {
             let mut tex: Option<ID3D11Texture2D> = None;
             device.CreateTexture2D(&nv12_desc, None, Some(&mut tex))?;
@@ -316,15 +343,19 @@ impl GpuEncoder {
             let mut view = None;
             vdev.CreateVideoProcessorOutputView(&tex, &vp_enum, &desc, Some(&mut view))?;
             let registered = enc.register(tex.as_raw(), ow, oh)?;
-            let bitstream = enc.bitstream_buffer()?;
-            frames.push(NvFrame {
-                tex,
+            inputs.push(NvInput {
+                _tex: tex,
                 view: view.ok_or_else(|| anyhow::anyhow!("no output view"))?,
                 registered,
                 mapped: std::ptr::null_mut(),
-                bitstream,
+                buffer_format: _NV_ENC_BUFFER_FORMAT_NV_ENC_BUFFER_FORMAT_NV12,
             });
         }
+        let mut bitstreams = Vec::with_capacity(pool);
+        for _ in 0..pool {
+            bitstreams.push(enc.bitstream_buffer()?);
+        }
+        let submissions = Submissions::new(pool);
 
         let stats = Arc::new(Stats::default());
         let force_key = Arc::new(AtomicBool::new(false));
@@ -339,10 +370,9 @@ impl GpuEncoder {
             in_views,
             ready11,
             free11,
-            frames,
-            submitted: 0,
-            collected: 0,
-            last_frame: None,
+            inputs,
+            bitstreams,
+            submissions,
             first: true,
             first_pts: None,
             output_delay: i64::from(bframes),
@@ -797,13 +827,142 @@ fn preset_guid(p: u8) -> GUID {
     }
 }
 
-/// One NVENC input (NV12 texture) with the bitstream buffer it encodes into.
-struct NvFrame {
-    tex: ID3D11Texture2D,
+/// One NVENC input (an NV12 texture) without a bitstream of its own.
+struct NvInput {
+    /// Owned so the registered resource and output view stay alive for the session's lifetime.
+    _tex: ID3D11Texture2D,
     view: ID3D11VideoProcessorOutputView,
     registered: *mut c_void,
     mapped: *mut c_void,
-    bitstream: *mut c_void,
+    buffer_format: NV_ENC_BUFFER_FORMAT,
+}
+
+/// What the encoder thread should do for one tick.
+///
+/// The distinction is the whole point of P1-2: a repeat encodes the input that already holds the
+/// picture and never copies it into another input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Plan {
+    /// A new picture: write the canvas into `input` with `VideoProcessorBlt`, then encode it.
+    Convert { input: usize, bitstream: usize },
+    /// The same picture again: encode `input` unchanged, with no NV12 copy.
+    ReEncode { input: usize, bitstream: usize },
+}
+
+/// The input and bitstream rings, with the lifetime rules that keep them safe.
+///
+/// This is deliberately hardware-free so the rules can be tested without an NVIDIA GPU.
+struct Submissions {
+    /// Outstanding submissions that use each input texture. An input may be written again only
+    /// when this is zero (the last collection also unmapped it).
+    input_refs: Vec<u32>,
+    /// Input used by the in-flight submission whose bitstream slot this is.
+    in_flight_inputs: Vec<usize>,
+    /// Where the next free-input scan starts, so moving frames rotate through the pool.
+    next_input: usize,
+    /// Submissions made and packets collected. These are also the counts `pts`/`dts` use.
+    submitted: u64,
+    collected: u64,
+    /// Input holding the most recent picture; repeats re-submit this one unchanged.
+    last_input: Option<usize>,
+}
+
+/// One packet whose bitstream still has to be collected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CollectStep {
+    input: usize,
+    bitstream: usize,
+}
+
+impl Submissions {
+    fn new(inputs: usize) -> Self {
+        assert!(inputs > 0, "an encoder needs at least one NV12 input");
+        Self {
+            input_refs: vec![0; inputs],
+            in_flight_inputs: vec![usize::MAX; inputs],
+            next_input: 0,
+            submitted: 0,
+            collected: 0,
+            last_input: None,
+        }
+    }
+
+    /// There is a bitstream slot whose previous packet has been collected.
+    fn has_room(&self) -> bool {
+        self.submitted - self.collected < self.in_flight_inputs.len() as u64
+    }
+
+    fn has_pending(&self) -> bool {
+        self.collected < self.submitted
+    }
+
+    /// Plan a new picture, writing an input that no outstanding submission uses.
+    fn plan_frame(&mut self) -> Option<Plan> {
+        if !self.has_room() {
+            return None;
+        }
+        let n = self.input_refs.len();
+        let input = (0..n)
+            .map(|k| (self.next_input + k) % n)
+            .find(|&i| self.input_refs[i] == 0)?;
+        self.next_input = (input + 1) % n;
+        Some(self.plan(input, true))
+    }
+
+    /// Plan the same picture again. The input may still be referenced by earlier submissions; it is
+    /// never written while they are in flight, so re-reading it cannot race.
+    fn plan_repeat(&mut self) -> Option<Plan> {
+        if !self.has_room() {
+            return None;
+        }
+        let input = self.last_input?;
+        Some(self.plan(input, false))
+    }
+
+    fn plan(&mut self, input: usize, convert: bool) -> Plan {
+        let bitstream = (self.submitted % self.in_flight_inputs.len() as u64) as usize;
+        debug_assert_eq!(
+            self.in_flight_inputs[bitstream],
+            usize::MAX,
+            "bitstream slot reused while its packet was uncollected"
+        );
+        self.in_flight_inputs[bitstream] = input;
+        self.input_refs[input] += 1;
+        self.submitted += 1;
+        self.last_input = Some(input);
+        if convert {
+            Plan::Convert { input, bitstream }
+        } else {
+            Plan::ReEncode { input, bitstream }
+        }
+    }
+
+    /// The oldest submission, whose bitstream is at the collection cursor. Its input stays mapped
+    /// until `collect_finish`, because NVENC may still be reading it.
+    fn collect_start(&self) -> Option<CollectStep> {
+        if !self.has_pending() {
+            return None;
+        }
+        let bitstream = (self.collected % self.in_flight_inputs.len() as u64) as usize;
+        Some(CollectStep {
+            input: self.in_flight_inputs[bitstream],
+            bitstream,
+        })
+    }
+
+    /// Finish a collection; `true` means this was the last submission using the input, so it can be
+    /// unmapped (and is safe to write on a later frame).
+    fn collect_finish(&mut self, step: CollectStep) -> bool {
+        debug_assert_eq!(
+            step.bitstream,
+            (self.collected % self.in_flight_inputs.len() as u64) as usize
+        );
+        debug_assert_eq!(self.in_flight_inputs[step.bitstream], step.input);
+        self.in_flight_inputs[step.bitstream] = usize::MAX;
+        self.input_refs[step.input] -= 1;
+        self.collected += 1;
+        self.input_refs[step.input] == 0
+    }
 }
 
 /// The encoder thread's half.
@@ -816,13 +975,10 @@ struct Worker {
     in_views: Vec<ID3D11VideoProcessorInputView>,
     ready11: ID3D11Fence,
     free11: ID3D11Fence,
-    frames: Vec<NvFrame>,
-    /// Pictures handed to NVENC, and pictures whose output has been collected (pool indices are
-    /// these counts modulo the pool size).
-    submitted: u64,
-    collected: u64,
-    /// Pool index holding the latest picture, for repeats.
-    last_frame: Option<usize>,
+    inputs: Vec<NvInput>,
+    /// One buffer per in-flight submission. A slot is reused only after its packet was collected.
+    bitstreams: Vec<*mut c_void>,
+    submissions: Submissions,
     first: bool,
     /// Set by the render thread when the next picture must be an IDR.
     force_key: Arc<AtomicBool>,
@@ -888,8 +1044,10 @@ impl Worker {
     }
 
     fn frame(&mut self, slot: usize, ready: u64, pts: u64) -> anyhow::Result<()> {
-        let i = (self.submitted % self.frames.len() as u64) as usize;
         self.make_room()?;
+        let Some(Plan::Convert { input, bitstream }) = self.submissions.plan_frame() else {
+            anyhow::bail!("no free NV12 input for a frame");
+        };
         // SAFETY: all objects belong to this device; the stream struct's views are released below.
         unsafe {
             self.context4.Wait(&self.ready11, ready)?;
@@ -901,66 +1059,43 @@ impl Worker {
             let streams = [stream];
             let r = self
                 .vctx
-                .VideoProcessorBlt(&self.vp, &self.frames[i].view, 0, &streams);
+                .VideoProcessorBlt(&self.vp, &self.inputs[input].view, 0, &streams);
             let [mut stream] = streams;
             ManuallyDrop::drop(&mut stream.pInputSurface);
             r?;
-            // The slot may be overwritten once the conversion above has run.
+            // The canvas slot may be overwritten once the conversion above has run.
             self.context4.Signal(&self.free11, ready)?;
             self.context.Flush();
         }
-        self.encode(i, pts)?;
-        self.last_frame = Some(i);
+        self.encode(input, bitstream, pts)?;
         self.stats.frames.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
     fn repeat(&mut self, pts: u64) -> anyhow::Result<()> {
-        // P1-2 TODO (do not "optimise" this into re-encoding `prev` in place yet).
-        //
-        // Re-encoding the last resource without the copy is unsafe in this design for two reasons:
-        // 1. `last_frame` is still mapped and in flight. With look-ahead (and B-frame reordering)
-        //    NVENC reads inputs until encode completion, not until `nvEncEncodePicture` returns, so
-        //    submitting it again would let NVENC read the surface while the previous encode still
-        //    owns it. The safe condition is "the entry's bitstream has been collected and its input
-        //    unmapped", which is exactly what `make_room`/`collect_one` enforce for entry `i`; the
-        //    previous entry is normally still pending.
-        // 2. Each pool entry owns one bitstream buffer. Re-submitting `prev` would encode into the
-        //    bitstream of a packet that has not been collected, overwriting it.
-        //
-        // Invariant if this is ever implemented: an input may be submitted again only after (a) its
-        // previous completion event has been signalled (see the async protocol in the module docs)
-        // or, in sync mode, its previous bitstream has been collected and input unmapped, AND (b)
-        // it has a free bitstream buffer, which means splitting the bitstream ring from the input
-        // ring. Keep the copy until both hold; it is one GPU copy on static ticks, not a per-frame
-        // cost on moving scenes.
-        let Some(prev) = self.last_frame else {
+        // Re-submit the input that already holds the picture. No `CopyResource`, no
+        // `VideoProcessorBlt`: the input is immutable until every submission that used it has been
+        // collected, and the bitstream ring gives this submission a buffer whose previous packet
+        // was already delivered (see `Submissions` and "Static repeats" in the module docs).
+        self.make_room()?;
+        let Some(Plan::ReEncode { input, bitstream }) = self.submissions.plan_repeat() else {
+            // No picture has been encoded yet (the output just started); there is nothing to repeat.
             return Ok(());
         };
-        let i = (self.submitted % self.frames.len() as u64) as usize;
-        self.make_room()?;
-        if i != prev {
-            // SAFETY: two NV12 textures of the same size on this device.
-            unsafe {
-                self.context
-                    .CopyResource(&self.frames[i].tex, &self.frames[prev].tex)
-            };
-        }
-        self.encode(i, pts)?;
-        self.last_frame = Some(i);
+        self.encode(input, bitstream, pts)?;
         self.stats.repeats.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
-    /// Every pool entry may be waiting for output; collect the oldest before reusing it.
+    /// Keep one bitstream slot free so the next submission never overwrites an uncollected packet.
     fn make_room(&mut self) -> anyhow::Result<()> {
-        while self.submitted - self.collected >= self.frames.len() as u64 {
+        while !self.submissions.has_room() {
             self.collect_one()?;
         }
         Ok(())
     }
 
-    fn encode(&mut self, i: usize, pts: u64) -> anyhow::Result<()> {
+    fn encode(&mut self, input: usize, bitstream: usize, pts: u64) -> anyhow::Result<()> {
         let f = &self.enc.api.f;
         let (map, encode) = (
             f.nvEncMapInputResource
@@ -968,21 +1103,26 @@ impl Worker {
             f.nvEncEncodePicture
                 .ok_or_else(|| anyhow::anyhow!("no encode entry"))?,
         );
-        // SAFETY: the texture was registered with this session; the pool entry is free (collected).
+        // SAFETY: the texture was registered with this session. It is either free (a frame just
+        // wrote it) or the last picture, which is immutable while repeats read it; either way the
+        // mapping is already valid or can be created now.
         unsafe {
-            let mut m: NV_ENC_MAP_INPUT_RESOURCE = std::mem::zeroed();
-            m.version = struct_ver(4);
-            m.registeredResource = self.frames[i].registered;
-            check("map input", map(self.enc.enc, &mut m))?;
-            self.frames[i].mapped = m.mappedResource;
+            if self.inputs[input].mapped.is_null() {
+                let mut m: NV_ENC_MAP_INPUT_RESOURCE = std::mem::zeroed();
+                m.version = struct_ver(4);
+                m.registeredResource = self.inputs[input].registered;
+                check("map input", map(self.enc.enc, &mut m))?;
+                self.inputs[input].mapped = m.mappedResource;
+                self.inputs[input].buffer_format = m.mappedBufferFmt;
+            }
             let mut p: NV_ENC_PIC_PARAMS = std::mem::zeroed();
             p.version = struct_ver(7) | (1 << 31);
             p.inputWidth = self.output.0;
             p.inputHeight = self.output.1;
             p.inputPitch = self.output.0;
-            p.inputBuffer = m.mappedResource;
-            p.outputBitstream = self.frames[i].bitstream;
-            p.bufferFmt = m.mappedBufferFmt;
+            p.inputBuffer = self.inputs[input].mapped;
+            p.outputBitstream = self.bitstreams[bitstream];
+            p.bufferFmt = self.inputs[input].buffer_format;
             p.pictureStruct = _NV_ENC_PIC_STRUCT_NV_ENC_PIC_STRUCT_FRAME;
             p.inputTimeStamp = pts;
             p.frameIdx = pts as u32;
@@ -997,21 +1137,20 @@ impl Worker {
                     .map_err(|e| anyhow::anyhow!("{e}: {}", self.enc.last_error()))?;
             }
         }
-        self.submitted += 1;
         // With look-ahead NVENC holds pictures back; collect only what can no longer be pending
-        // (the pool keeps one entry free for the next picture).
-        while self.submitted - self.collected > (self.frames.len() as u64).saturating_sub(1) {
+        // (one bitstream slot stays free for the next picture).
+        while !self.submissions.has_room() {
             self.collect_one()?;
         }
         Ok(())
     }
 
-    /// Waits for the oldest submitted picture's output, hands it to the sink and frees its entry.
+    /// Waits for the oldest submitted picture's output, hands it to the sink and frees its
+    /// bitstream (and, when this was the last submission using it, unmaps its input).
     fn collect_one(&mut self) -> anyhow::Result<()> {
-        if self.collected >= self.submitted {
+        let Some(step) = self.submissions.collect_start() else {
             return Ok(());
-        }
-        let i = (self.collected % self.frames.len() as u64) as usize;
+        };
         let f = &self.enc.api.f;
         let (lock, unlock, unmap) = (
             f.nvEncLockBitstream
@@ -1025,7 +1164,7 @@ impl Worker {
         let keep_going = unsafe {
             let mut l: NV_ENC_LOCK_BITSTREAM = std::mem::zeroed();
             l.version = struct_ver(2) | (1 << 31);
-            l.outputBitstream = self.frames[i].bitstream;
+            l.outputBitstream = self.bitstreams[step.bitstream];
             check("lock bitstream", lock(self.enc.enc, &mut l))?;
             let data = std::slice::from_raw_parts(
                 l.bitstreamBufferPtr as *const u8,
@@ -1037,7 +1176,7 @@ impl Worker {
             let base = *self.first_pts.get_or_insert(l.outputTimeStamp);
             let pts = l.outputTimeStamp.saturating_sub(base);
             // Decode order count, held back by the real reorder depth so dts never passes pts.
-            let dts = self.collected as i64 - self.output_delay;
+            let dts = self.submissions.collected as i64 - self.output_delay;
             let keyframe = l.pictureType == _NV_ENC_PIC_TYPE_NV_ENC_PIC_TYPE_IDR
                 || l.pictureType == _NV_ENC_PIC_TYPE_NV_ENC_PIC_TYPE_I;
             let ok = data.is_empty()
@@ -1049,15 +1188,18 @@ impl Worker {
                 });
             check(
                 "unlock bitstream",
-                unlock(self.enc.enc, self.frames[i].bitstream),
+                unlock(self.enc.enc, self.bitstreams[step.bitstream]),
             )?;
-            if !self.frames[i].mapped.is_null() {
-                check("unmap input", unmap(self.enc.enc, self.frames[i].mapped))?;
-                self.frames[i].mapped = std::ptr::null_mut();
+            let release = self.submissions.collect_finish(step);
+            if release && !self.inputs[step.input].mapped.is_null() {
+                check(
+                    "unmap input",
+                    unmap(self.enc.enc, self.inputs[step.input].mapped),
+                )?;
+                self.inputs[step.input].mapped = std::ptr::null_mut();
             }
             ok
         };
-        self.collected += 1;
         if !keep_going {
             self.ended = true;
         }
@@ -1075,7 +1217,7 @@ impl Worker {
                 let _ = encode(self.enc.enc, &mut p);
             }
         }
-        while self.collected < self.submitted && !self.ended {
+        while self.submissions.has_pending() && !self.ended {
             self.collect_one()?;
         }
         Ok(())
@@ -1087,20 +1229,168 @@ impl Drop for Worker {
         let f = &self.enc.api.f;
         // SAFETY: releases this session's resources before the session itself (dropped after).
         unsafe {
-            for fr in &self.frames {
-                if !fr.mapped.is_null() {
+            for input in &self.inputs {
+                if !input.mapped.is_null() {
                     if let Some(u) = f.nvEncUnmapInputResource {
-                        u(self.enc.enc, fr.mapped);
+                        u(self.enc.enc, input.mapped);
                     }
                 }
                 if let Some(u) = f.nvEncUnregisterResource {
-                    u(self.enc.enc, fr.registered);
+                    u(self.enc.enc, input.registered);
                 }
-                if let Some(d) = f.nvEncDestroyBitstreamBuffer {
-                    d(self.enc.enc, fr.bitstream);
+            }
+            if let Some(d) = f.nvEncDestroyBitstreamBuffer {
+                for &bitstream in &self.bitstreams {
+                    d(self.enc.enc, bitstream);
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod submissions_tests {
+    use super::{Plan, Submissions};
+
+    fn input_of(plan: Plan) -> usize {
+        match plan {
+            Plan::Convert { input, .. } | Plan::ReEncode { input, .. } => input,
+        }
+    }
+
+    fn bitstream_of(plan: Plan) -> usize {
+        match plan {
+            Plan::Convert { bitstream, .. } | Plan::ReEncode { bitstream, .. } => bitstream,
+        }
+    }
+
+    fn collect_oldest(s: &mut Submissions) {
+        let step = s.collect_start().expect("a pending packet");
+        s.collect_finish(step);
+    }
+
+    #[test]
+    fn a_static_scene_repeats_without_copying_or_skipping() {
+        // Five inputs/bitstreams, the shape of a live pool without look-ahead.
+        let mut s = Submissions::new(5);
+        let Plan::Convert { input: picture, .. } = s.plan_frame().expect("first picture") else {
+            panic!("the first picture must be converted");
+        };
+
+        // Every later tick is a repeat: it must re-encode the same input (no NV12 copy) and must
+        // never be refused, even though that input is still in flight the whole time.
+        for _ in 0..600 {
+            while !s.has_room() {
+                collect_oldest(&mut s);
+            }
+            let plan = s.plan_repeat().expect("a static tick must not be skipped");
+            assert!(
+                matches!(plan, Plan::ReEncode { .. }),
+                "a repeat must not convert or copy the picture again"
+            );
+            assert_eq!(input_of(plan), picture);
+        }
+
+        while s.has_pending() {
+            collect_oldest(&mut s);
+        }
+        assert_eq!(s.submitted, 601);
+        assert_eq!(s.collected, 601);
+        assert!(
+            s.input_refs.iter().all(|&n| n == 0),
+            "every input is released after the last collection"
+        );
+    }
+
+    #[test]
+    fn a_moving_scene_still_converts_each_frame_on_a_free_input() {
+        let mut s = Submissions::new(5);
+        for _ in 0..50 {
+            while !s.has_room() {
+                collect_oldest(&mut s);
+            }
+            let free: Vec<bool> = s.input_refs.iter().map(|&n| n == 0).collect();
+            let plan = s.plan_frame().expect("a moving frame must not be skipped");
+            assert!(matches!(plan, Plan::Convert { .. }));
+            let input = input_of(plan);
+            assert!(
+                free[input],
+                "a frame was written into an input that was still in flight"
+            );
+        }
+    }
+
+    #[test]
+    fn bitstreams_are_not_reused_until_their_packet_is_collected() {
+        let mut s = Submissions::new(3);
+        let mut in_flight = [false; 3];
+        for _ in 0..3 {
+            let plan = s.plan_frame().expect("room for three submissions");
+            let b = bitstream_of(plan);
+            assert!(!in_flight[b], "bitstream {b} was reused while uncollected");
+            in_flight[b] = true;
+        }
+        assert!(!s.has_room(), "the ring must stop at its size");
+
+        // The oldest packet's bitstream and input are reusable only after `collect_finish`.
+        let step = s.collect_start().expect("oldest packet");
+        assert_eq!(step.bitstream, 0);
+        s.collect_finish(step);
+        assert!(s.has_room());
+        let plan = s.plan_frame().expect("room after a collection");
+        assert_eq!(bitstream_of(plan), 0);
+    }
+
+    #[test]
+    fn an_input_is_released_only_after_its_last_submission_is_collected() {
+        let mut s = Submissions::new(3);
+        let Plan::Convert { input: picture, .. } = s.plan_frame().unwrap() else {
+            panic!("first picture");
+        };
+        s.plan_repeat().unwrap();
+        s.plan_repeat().unwrap();
+        assert_eq!(s.input_refs[picture], 3);
+
+        // Free one bitstream/input without touching the picture: a new frame must then use another
+        // input rather than write the one three submissions are still reading.
+        collect_oldest(&mut s);
+        assert_eq!(s.input_refs[picture], 2);
+        let plan = s.plan_frame().expect("another input is free");
+        assert_eq!(input_of(plan), 1);
+        assert_eq!(s.input_refs[picture], 2);
+
+        let mut released = Vec::new();
+        while s.has_pending() {
+            let step = s.collect_start().unwrap();
+            released.push(s.collect_finish(step));
+        }
+        assert_eq!(released, [false, true, true]);
+        assert_eq!(s.input_refs[picture], 0);
+        assert_eq!(s.input_refs[1], 0);
+    }
+
+    #[test]
+    fn a_repeat_before_the_first_picture_is_a_no_op() {
+        let mut s = Submissions::new(3);
+        assert_eq!(s.plan_repeat(), None);
+        assert_eq!(s.submitted, 0);
+        assert_eq!(s.collected, 0);
+    }
+
+    #[test]
+    fn a_repeat_needs_a_free_bitstream_even_though_the_input_is_shared() {
+        // Two inputs mean at most one submission in flight; a second repeat has to wait for the
+        // packet. It is refused (the caller collects), never submitted into a live bitstream.
+        let mut s = Submissions::new(2);
+        s.plan_frame().unwrap();
+        while !s.has_room() {
+            collect_oldest(&mut s);
+        }
+        s.plan_repeat().unwrap();
+        assert!(!s.has_room());
+        assert_eq!(s.plan_repeat(), None);
+        collect_oldest(&mut s);
+        assert!(s.has_room());
     }
 }
 
