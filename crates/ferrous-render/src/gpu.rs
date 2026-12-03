@@ -21,7 +21,8 @@ use crate::Layer;
 ///
 /// All fields are plain integers: a sample is `Copy`, so collecting counters never allocates. Work
 /// counters accumulate between [`GpuCompositor::take_pipeline_counters`] calls; the gauge fields
-/// ([`Self::encoder_sessions`] and the VRAM estimate) describe the moment of the call.
+/// ([`Self::encoder_sessions`], [`Self::encoder_groups`], [`Self::encoder_consumers`] and the VRAM
+/// estimate) describe the moment of the call.
 ///
 /// `canvas_copies` is the number of `copy_texture_to_texture` calls (the D3D12 `CopyResource` on the
 /// queue) that copy the finished canvas into an encoder slot. `video_processor_blits`,
@@ -80,9 +81,21 @@ pub struct PipelineCounters {
     pub damage_canvas_tiles: u64,
     /// Layers in the static prefix cached by the last composition (gauge).
     pub prefix_layers: u64,
-    /// Live in-process encoder sessions on this compositor (gauge).
+    /// Live in-process encoder sessions on this compositor (gauge). With encoder sharing (P0-1)
+    /// this equals [`Self::encoder_groups`]: one session per group.
     pub encoder_sessions: u64,
-    /// Encoder slot textures: sessions x slots x canvas BGRA (gauge).
+    /// Canvas -> encoder slot copies from [`GpuCompositor::feed_encoders`] (work). One per output
+    /// group per composited frame (P0-2 / D1-A), or none in the D1-B slot-sharing prototype
+    /// ([`Self::encoder_direct_composes`]); the shared-preview blit is not included, so
+    /// `encoder_slot_copies / encoder_groups` is the copies per group.
+    pub encoder_slot_copies: u64,
+    /// Live output groups: one shared session plus one slot set, fed by one copy (gauge).
+    pub encoder_groups: u64,
+    /// Outputs attached to those groups (gauge). More consumers than groups means sharing.
+    pub encoder_consumers: u64,
+    /// Frames the D1-B prototype composed straight into a group's slot, removing the copy (work).
+    pub encoder_direct_composes: u64,
+    /// Encoder slot textures: groups x slots x canvas BGRA (gauge).
     pub vram_encoder_bytes: u64,
     /// NVENC NV12 pool plus the NV12 conversion targets and read-back buffers (gauge).
     pub vram_nv12_bytes: u64,
@@ -120,6 +133,8 @@ impl PipelineCounters {
         self.damage_fallback_tiles += other.damage_fallback_tiles;
         self.damage_full_fallbacks += other.damage_full_fallbacks;
         self.damage_canvas_tiles_sum += other.damage_canvas_tiles_sum;
+        self.encoder_slot_copies += other.encoder_slot_copies;
+        self.encoder_direct_composes += other.encoder_direct_composes;
     }
 
     /// Adds another sample's work into this one. Gauges take `other`'s value: they describe an
@@ -130,6 +145,8 @@ impl PipelineCounters {
         self.damage_canvas_tiles = other.damage_canvas_tiles;
         self.prefix_layers = other.prefix_layers;
         self.encoder_sessions = other.encoder_sessions;
+        self.encoder_groups = other.encoder_groups;
+        self.encoder_consumers = other.encoder_consumers;
         self.vram_encoder_bytes = other.vram_encoder_bytes;
         self.vram_nv12_bytes = other.vram_nv12_bytes;
         self.vram_spare_bytes = other.vram_spare_bytes;
@@ -150,6 +167,12 @@ impl PipelineCounters {
                 .saturating_sub(before.source_nv12_passes),
             canvas_copies: self.canvas_copies.saturating_sub(before.canvas_copies),
             repeat_copies: self.repeat_copies.saturating_sub(before.repeat_copies),
+            encoder_slot_copies: self
+                .encoder_slot_copies
+                .saturating_sub(before.encoder_slot_copies),
+            encoder_direct_composes: self
+                .encoder_direct_composes
+                .saturating_sub(before.encoder_direct_composes),
             readbacks: self.readbacks.saturating_sub(before.readbacks),
             video_processor_blits: self
                 .video_processor_blits
@@ -187,7 +210,8 @@ impl PipelineCounters {
         let per = |v: u64| v as f64 / n;
         let mb = |v: u64| v as f64 / (1024.0 * 1024.0);
         format!(
-            "compose {}x{}, compose passes {:.2}, layer draws {:.2}, filter passes {:.2}, nv12 passes {:.2}, source nv12 {:.2}, canvas copies {:.2}, repeat copies {:.2}, \
+            "compose {}x{}, compose passes {:.2}, layer draws {:.2}, filter passes {:.2}, nv12 passes {:.2}, source nv12 {:.2}, canvas copies {:.2}, \
+             slot copies {:.2} ({} groups, {} consumers, {} direct), repeat copies {:.2}, \
              readbacks {:.2}, vp blits {:.2}, encode submits {:.2}, repeats {:.2}, idle {:.2}, skipped {:.2}, \
              prefix hits {:.2} ({} layers), misses {:.2}, builds {:.2}, \
              damage {:.2} tiles/frame over {} frames ({:.2}% of {} tiles), fallbacks {:.2}, \
@@ -200,6 +224,10 @@ impl PipelineCounters {
             per(self.nv12_passes),
             per(self.source_nv12_passes),
             per(self.canvas_copies),
+            per(self.encoder_slot_copies),
+            self.encoder_groups,
+            self.encoder_consumers,
+            per(self.encoder_direct_composes),
             per(self.repeat_copies),
             per(self.readbacks),
             per(self.video_processor_blits),
@@ -485,11 +513,166 @@ fn probe_nvenc(device: &wgpu::Device) {
     });
 }
 
-/// An encoder plus wgpu views of its shared canvas slots.
+/// Pixel format of the canvas that an encoder group reads. BGRA8 today; the enum keeps the group
+/// key open for an NV12 feed (B1's shared conversion ring) without changing the key's shape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EncoderSlotFormat {
+    Bgra8Unorm,
+}
+
+impl EncoderSlotFormat {
+    /// Bytes per pixel of a slot in this format.
+    pub const fn bytes_per_pixel(self) -> u64 {
+        match self {
+            Self::Bgra8Unorm => 4,
+        }
+    }
+}
+
+/// The output group key (D1-A/P0-2): what must match before encoders can share one canvas slot.
+///
+/// It is deliberately small and owned by the compositor: the input size and pixel format. It says
+/// nothing about the encoding settings; two outputs with the same key may still need separate
+/// sessions (different codec/rate/GOP), and then they need separate slots. See
+/// [`EncoderGroupOptions`] and [`GpuCompositor::add_encoder`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct EncoderGroupKey {
+    pub width: u32,
+    pub height: u32,
+    pub format: EncoderSlotFormat,
+}
+
+impl EncoderGroupKey {
+    /// The key for a BGRA8 canvas of this size (the only format the compositor produces today).
+    pub const fn bgra(width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            format: EncoderSlotFormat::Bgra8Unorm,
+        }
+    }
+
+    /// One slot of this key, in bytes (a VRAM estimate).
+    pub const fn bytes_per_frame(self) -> u64 {
+        self.width as u64 * self.height as u64 * self.format.bytes_per_pixel()
+    }
+}
+
+/// Per-output options for [`GpuCompositor::add_encoder`]. They are not part of the session's
+/// encoding identity (D5): the group records its own pace and queue policy for each consumer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EncoderGroupOptions {
+    /// Hold the last picture on unchanged frames instead of re-encoding it (a live link). This is a
+    /// property of the encoder thread, so only outputs that agree may share a session.
+    pub hold_static: bool,
+    /// The output changes its bitrate while running: it can never share a session (D5), even when
+    /// its static settings match. It gets its own group and its own copy.
+    pub dynamic_bitrate: bool,
+    /// Bound on this consumer's unsent packet queue.
+    pub queue_capacity: usize,
+    /// What happens when that queue is full (drop the oldest, or the newest).
+    pub overflow: ferrous_nvenc::share::OverflowPolicy,
+}
+
+impl EncoderGroupOptions {
+    /// A recording or stream: repeats the last picture on a static scene, and drops the oldest
+    /// unsent packet when its muxer falls behind.
+    pub const fn new(hold_static: bool) -> Self {
+        Self {
+            hold_static,
+            dynamic_bitrate: false,
+            queue_capacity: 16,
+            overflow: ferrous_nvenc::share::OverflowPolicy::DropOldest,
+        }
+    }
+
+    pub const fn with_dynamic_bitrate(mut self, dynamic: bool) -> Self {
+        self.dynamic_bitrate = dynamic;
+        self
+    }
+
+    pub const fn with_queue_capacity(mut self, capacity: usize) -> Self {
+        self.queue_capacity = capacity;
+        self
+    }
+
+    pub const fn with_overflow(mut self, overflow: ferrous_nvenc::share::OverflowPolicy) -> Self {
+        self.overflow = overflow;
+        self
+    }
+}
+
+/// An output attached to a compositor encoder group: its own bounded packet queue, the shared
+/// session's stats and the group it joined.
+///
+/// Dropping the [`Consumer`](ferrous_nvenc::share::Consumer) inside detaches the output; the last
+/// detach stops the session. The engine hands the consumer to the output's drain thread, never to
+/// the render thread.
+pub struct EncoderAttachment {
+    /// The slot key the output was attached to (input size/format).
+    pub key: EncoderGroupKey,
+    /// Encoding identity of the session (`ferrous_nvenc::share::ConfigHash`).
+    pub config_hash: u64,
+    /// The shared session's counters.
+    pub stats: Arc<ferrous_nvenc::Stats>,
+    /// This output's packet queue.
+    pub consumer: ferrous_nvenc::share::Consumer,
+    /// Consumers attached to the group, including this one. `> 1` means the session is shared.
+    pub session_consumers: usize,
+    /// Whether this output joined an existing session (its muxer starts mid-stream and was sent a
+    /// keyframe request).
+    pub shared: bool,
+    /// D1-B: slots are composed into directly (no canvas copy) for this compositor.
+    pub slot_shared: bool,
+}
+
+/// Whether an encoder request may join a running group (P0-1/D5), before the session is asked.
+///
+/// [`ferrous_nvenc::share::ConsumerHub::attach`] is the final authority; this predicate is kept pure
+/// so the fallback rules are testable without a GPU: same slot key, same encoding identity (minus
+/// the keyframe cadence, which `attach` checks), same hold-static behaviour, and no dynamic bitrate.
+fn group_accepts(
+    group_key: EncoderGroupKey,
+    group_config: &ferrous_nvenc::Config,
+    group_hold_static: bool,
+    config: &ferrous_nvenc::Config,
+    options: EncoderGroupOptions,
+) -> bool {
+    use ferrous_nvenc::share::ConfigHash;
+    group_key == EncoderGroupKey::bgra(config.input.0, config.input.1)
+        && !options.dynamic_bitrate
+        && options.hold_static == group_hold_static
+        && config.keyframe_interval_frames == group_config.keyframe_interval_frames
+        && ConfigHash::of(config) == ConfigHash::of(group_config)
+}
+
+/// D1-B prototype switch: compose straight into the group's slot instead of copying the canvas.
+///
+/// Off by default. Enabling it changes where a frame is drawn (and disables B3 tile reuse for the
+/// frames it draws), so it is a measured experiment, not a shipped default.
+fn slot_shared_enabled() -> bool {
+    std::env::var("FERROUS_ENCODER_SLOT_SHARED").is_ok_and(|v| !v.is_empty() && v != "0")
+}
+
+/// One output group: a shared NVENC session (P0-1) plus the wgpu views of its canvas slots.
+///
+/// The group is fed once per composited frame: `begin` picks a free slot, the render thread copies
+/// the canvas into it (D1-A) or, with the D1-B prototype, composes into it, and one ready-fence
+/// signal covers every consumer attached to the session.
 #[cfg(windows)]
-struct AttachedEncoder {
-    enc: ferrous_nvenc::encoder::GpuEncoder,
+struct EncoderGroup {
+    key: EncoderGroupKey,
+    session: ferrous_nvenc::session::SessionGroup,
     slots: Vec<wgpu::Texture>,
+    slot_views: Vec<wgpu::TextureView>,
+    /// The session's ready fence, cached because [`GpuCompositor::feed_encoders`] signals it each
+    /// frame (the group's fence never changes).
+    ready: windows::Win32::Graphics::Direct3D12::ID3D12Fence,
+    /// Agrees with the session's encoder thread (see [`EncoderGroupOptions::hold_static`]).
+    hold_static: bool,
+    /// NV12 input/bitstream pool size, fixed when the session opened (a VRAM gauge).
+    nv12_pool: u64,
+    stats: Arc<ferrous_nvenc::Stats>,
     /// Encoder-thread counters already folded into [`PipelineCounters`].
     seen: EncoderProgress,
 }
@@ -699,35 +882,116 @@ impl GpuCompositor {
         self.transition_active = on;
     }
 
-    /// Starts an in-process hardware encoder fed from the canvas (zero copy). Only on Windows with
-    /// the D3D12 backend and an NVIDIA GPU; the error says why otherwise.
+    /// Attaches an output to a canvas encoder group (P0-1/P0-2): it joins a running session when
+    /// the encoding settings match (D5), otherwise a new session is opened. Either way the output
+    /// gets its own bounded packet queue; the group is fed once per frame with one slot copy.
+    ///
+    /// Only on Windows with the D3D12 backend and an NVIDIA GPU; the error says why otherwise.
     pub fn add_encoder(
         &mut self,
         config: ferrous_nvenc::Config,
-        sink: ferrous_nvenc::Sink,
-        hold_static: bool,
-    ) -> anyhow::Result<std::sync::Arc<ferrous_nvenc::Stats>> {
+        options: EncoderGroupOptions,
+    ) -> anyhow::Result<EncoderAttachment> {
         #[cfg(windows)]
         {
+            use ferrous_nvenc::share::AttachOptions;
+
             anyhow::ensure!(self.shared_ok, "the compositor isn't on Direct3D 12");
             anyhow::ensure!(
                 config.input == (self.width, self.height),
                 "encoder input must be the canvas size"
             );
-            // SAFETY: the hal device is borrowed only while the encoder is created; the encoder keeps
+            let key = EncoderGroupKey::bgra(self.width, self.height);
+            let attach_options = AttachOptions::new()
+                .with_queue_capacity(options.queue_capacity)
+                .with_overflow(options.overflow)
+                .with_dynamic_bitrate(options.dynamic_bitrate);
+
+            // 1. Join a group whose encoding identity matches (P0-1). `group_accepts` is the cheap
+            //    predicate; `attach_consumer` re-checks it and owns the final say.
+            for g in &self.encoders {
+                if !group_accepts(g.key, g.session.config(), g.hold_static, &config, options) {
+                    if g.key == key && g.session.is_alive() {
+                        // Say why two outputs of the same size did not share: the next person
+                        // looking at a "2 groups" log needs the hash and the reason, not a guess.
+                        log::info!(
+                            "GPU encoder group {:#x} not reused for {:#x}: {}",
+                            g.session.config_hash().raw(),
+                            ferrous_nvenc::share::ConfigHash::of(&config).raw(),
+                            if options.dynamic_bitrate {
+                                "the output changes bitrate while running"
+                            } else if options.hold_static != g.hold_static {
+                                "hold-static behaviour differs"
+                            } else if config.keyframe_interval_frames
+                                != g.session.config().keyframe_interval_frames
+                            {
+                                "the keyframe cadence differs"
+                            } else {
+                                "the encoding settings differ"
+                            }
+                        );
+                    }
+                    continue;
+                }
+                if !g.session.is_alive() {
+                    continue;
+                }
+                match g.session.attach_consumer(&config, attach_options) {
+                    Ok(consumer) => {
+                        let consumers = g.session.consumer_count();
+                        // A muxer that starts mid-GOP needs an IDR to decode; the next picture is
+                        // made one for the whole group (the existing outputs see one extra IDR).
+                        if consumers > 1 {
+                            consumer.request_keyframe();
+                        }
+                        let hash = g.session.config_hash().raw();
+                        log::info!(
+                            "GPU encoder group {:#x}: attached output ({} consumers, sharing one {}x{} session, {} slots copied once per frame)",
+                            hash,
+                            consumers,
+                            self.width,
+                            self.height,
+                            g.slots.len()
+                        );
+                        return Ok(EncoderAttachment {
+                            key,
+                            config_hash: hash,
+                            stats: g.stats.clone(),
+                            consumer,
+                            session_consumers: consumers,
+                            shared: true,
+                            slot_shared: self.slot_shared,
+                        });
+                    }
+                    // The group cannot serve this output (cadence, hash, closed): open another.
+                    Err(e) => log::info!("encoder group not reused: {e}"),
+                }
+            }
+
+            // 2. A new group: one session, one slot set, one copy per frame for all its outputs.
+            // SAFETY: the hal device is borrowed only while the encoder is created; the group keeps
             // its own references to everything it shares with this device.
-            let enc = unsafe {
+            let group = unsafe {
                 let hal = self
                     .device
                     .as_hal::<wgpu::hal::api::Dx12>()
                     .ok_or_else(|| anyhow::anyhow!("not a D3D12 device"))?;
-                ferrous_nvenc::encoder::GpuEncoder::new(
+                ferrous_nvenc::session::SessionGroup::new(
                     hal.raw_device(),
-                    config,
-                    sink,
-                    hold_static,
+                    config.clone(),
+                    options.hold_static,
+                    ferrous_nvenc::session::GroupOptions { idle_grace: None },
                 )?
             };
+            let resources = group
+                .slot_resources()
+                .ok_or_else(|| anyhow::anyhow!("the encoder has no canvas slots"))?;
+            let ready = group
+                .ready_fence()
+                .ok_or_else(|| anyhow::anyhow!("the encoder has no ready fence"))?;
+            let stats = group
+                .stats()
+                .ok_or_else(|| anyhow::anyhow!("the encoder has no stats"))?;
             let size = wgpu::Extent3d {
                 width: self.width,
                 height: self.height,
@@ -740,11 +1004,26 @@ impl GpuCompositor {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Bgra8Unorm,
-                usage: wgpu::TextureUsages::COPY_DST,
+                // D1-B composes into a slot, so the wrapper needs a render-target usage. The
+                // underlying D3D11 texture is already a render target (the video processor reads
+                // it); off by default because it is part of the measured experiment.
+                usage: wgpu::TextureUsages::COPY_DST
+                    | if self.slot_shared {
+                        // D1-B: composed into (RENDER_ATTACHMENT) and read back by the test's parity
+                        // check (COPY_SRC); B1 will need RESOURCE to feed one conversion instead.
+                        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC
+                    } else {
+                        wgpu::TextureUsages::empty()
+                    },
                 view_formats: &[],
             };
-            let slots = enc
-                .slot_resources()
+            let hal_usage = if self.slot_shared {
+                // The first recorded use is the composite render pass that draws into the slot.
+                wgpu::TextureUses::COLOR_TARGET
+            } else {
+                wgpu::TextureUses::COPY_DST
+            };
+            let slots: Vec<wgpu::Texture> = resources
                 .iter()
                 .map(|r| {
                     // SAFETY: a BGRA texture of the canvas size, kept alive by the encoder (and by
@@ -759,44 +1038,82 @@ impl GpuCompositor {
                             1,
                         );
                         self.device.create_texture_from_hal::<wgpu::hal::api::Dx12>(
-                            hal_tex,
-                            &desc,
-                            wgpu::TextureUses::COPY_DST,
+                            hal_tex, &desc, hal_usage,
                         )
                     }
                 })
                 .collect();
-            let stats = enc.stats.clone();
-            self.encoders.push(AttachedEncoder {
-                enc,
+            let slot_views: Vec<wgpu::TextureView> = if self.slot_shared {
+                slots
+                    .iter()
+                    .map(|t| t.create_view(&Default::default()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            // The session starts with no consumer; attach this output before the first frame.
+            // (Dynamic-bitrate outputs are alone by construction, so the flag is not passed here:
+            // `group_accepts` already refuses to let anything else join them.)
+            let consumer = group.attach(attach_options.with_dynamic_bitrate(false))?;
+            let hash = group.config_hash().raw();
+            log::info!(
+                "GPU encoder group {:#x}: opened one {}x{} session ({} slots) for its first output{}",
+                hash,
+                self.width,
+                self.height,
+                slots.len(),
+                if self.slot_shared {
+                    ", composing into the slot (D1-B)"
+                } else {
+                    ""
+                }
+            );
+            self.encoders.push(EncoderGroup {
+                key,
+                session: group,
                 slots,
+                slot_views,
+                ready,
+                hold_static: options.hold_static,
+                nv12_pool: config.input_pool_size() as u64,
+                stats: stats.clone(),
                 seen: EncoderProgress::default(),
             });
-            Ok(stats)
+            Ok(EncoderAttachment {
+                key,
+                config_hash: hash,
+                stats,
+                consumer,
+                session_consumers: 1,
+                shared: false,
+                slot_shared: self.slot_shared,
+            })
         }
         #[cfg(not(windows))]
         {
-            let _ = (config, sink);
+            let _ = (config, options);
             anyhow::bail!("in-process hardware encoding is only available on Windows")
         }
     }
 
-    /// Once per output frame, after the program picture: repeats the last picture for encoders that
-    /// didn't get a new one, and drops encoders whose output has ended.
+    /// Once per output frame, after the program picture: repeats the last picture for groups that
+    /// didn't get a new one, and drops groups whose session has ended.
     pub fn encoders_tick(&mut self, pts: u64) {
         #[cfg(windows)]
         {
-            for a in &mut self.encoders {
-                a.enc.tick(pts);
+            for g in &mut self.encoders {
+                g.session.tick(pts);
             }
-            // Every 5 s at 60 fps: what each encoder has done, so a stream that looks wrong can be told
+            // Every 5 s at 60 fps: what each group has done, so a stream that looks wrong can be told
             // apart (frames repeated or skipped, no bytes coming out) from the log.
             if pts > 0 && pts.is_multiple_of(300) {
-                for a in &self.encoders {
-                    let st = &a.enc.stats;
+                for g in &self.encoders {
+                    let st = &g.stats;
                     use std::sync::atomic::Ordering::Relaxed;
                     log::info!(
-                        "GPU encoder: {}x{}: {} frames encoded, {} repeated, {} held, {} skipped, {} KB out",
+                        "GPU encoder group {:#x} ({} consumer(s)): {}x{}: {} frames encoded, {} repeated, {} held, {} skipped, {} KB out",
+                        g.session.config_hash().raw(),
+                        g.session.consumer_count(),
                         self.width,
                         self.height,
                         st.frames.load(Relaxed),
@@ -807,53 +1124,66 @@ impl GpuCompositor {
                     );
                 }
             }
-            self.encoders.retain(|a| {
-                let alive = a.enc.is_alive();
-                if !alive {
-                    log::info!(
-                        "GPU encoder stopped ({} frames, {} repeated, {} skipped)",
-                        a.enc
-                            .stats
-                            .frames
-                            .load(std::sync::atomic::Ordering::Relaxed),
-                        a.enc
-                            .stats
-                            .repeats
-                            .load(std::sync::atomic::Ordering::Relaxed),
-                        a.enc
-                            .stats
-                            .skipped
-                            .load(std::sync::atomic::Ordering::Relaxed)
-                    );
-                }
-                alive
-            });
+            self.retain_live_encoder_groups();
             self.poll_encoder_stats();
         }
         #[cfg(not(windows))]
         let _ = pts;
     }
 
-    /// Makes the next picture of every encoder that holds static frames an IDR, so a receiver that
+    /// Drops groups whose session has ended (last consumer detached, output failed, encoder error).
+    ///
+    /// The worker thread has already exited when a group is dead, so `SessionGroup::drop` joins a
+    /// finished thread and does not block the render thread.
+    #[cfg(windows)]
+    fn retain_live_encoder_groups(&mut self) {
+        self.encoders.retain(|g| {
+            let alive = g.session.is_alive();
+            if !alive {
+                use std::sync::atomic::Ordering::Relaxed;
+                log::info!(
+                    "GPU encoder group {:#x} stopped ({} frames, {} repeated, {} skipped)",
+                    g.session.config_hash().raw(),
+                    g.stats.frames.load(Relaxed),
+                    g.stats.repeats.load(Relaxed),
+                    g.stats.skipped.load(Relaxed)
+                );
+            }
+            alive
+        });
+    }
+
+    /// Makes the next picture of every group that holds static frames an IDR, so a receiver that
     /// joins while the scene is unchanged gets a fresh keyframe immediately.
     pub fn force_link_keyframes(&self) {
         #[cfg(windows)]
-        for a in &self.encoders {
-            if a.enc.hold_static() {
-                a.enc.force_keyframe();
+        for g in &self.encoders {
+            if g.hold_static {
+                g.session.force_keyframe();
             }
         }
     }
 
+    /// Groups currently encoding: at least one output attached and the session still running.
+    ///
+    /// A group whose last output detached is on its way out; it must not keep the canvas composing.
     pub fn encoder_count(&self) -> usize {
         #[cfg(windows)]
-        return self.encoders.len();
+        return self
+            .encoders
+            .iter()
+            .filter(|g| g.session.is_alive() && g.session.consumer_count() > 0)
+            .count();
         #[cfg(not(windows))]
         0
     }
 
-    /// Copies the canvas into each encoder's next free slot (in `enc`, before it is submitted) and
-    /// stages the fence signal the encoder waits for.
+    /// Copies the canvas into each group's next free slot (in `enc`, before it is submitted) and
+    /// stages the fence signal the session waits for.
+    ///
+    /// One copy and one signal per group, no matter how many outputs are attached (P0-2 / D1-A).
+    /// In the D1-B prototype the current frame may already have been composed into a group's slot;
+    /// that group only gets its fence and submit.
     #[cfg(windows)]
     fn feed_encoders(
         &mut self,
@@ -862,34 +1192,53 @@ impl GpuCompositor {
         let Some(pts) = self.encode_pts.take() else {
             return Vec::new();
         };
+        let prepared = self.slot_compose.take();
         let mut fed = Vec::new();
         let size = wgpu::Extent3d {
             width: self.width,
             height: self.height,
             depth_or_array_layers: 1,
         };
-        for (k, a) in self.encoders.iter_mut().enumerate() {
-            let Some(p) = a.enc.begin() else { continue };
-            enc.copy_texture_to_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &self.target,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                wgpu::TexelCopyTextureInfo {
-                    texture: &a.slots[p.slot],
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                size,
-            );
-            self.pipe.canvas_copies += 1;
-            // SAFETY: staging a signal on wgpu's own D3D12 queue for its next submit (ours, right after).
+        for (k, g) in self.encoders.iter_mut().enumerate() {
+            // A group whose last output detached is closing: copying into it would be wasted work
+            // (and its sink already told the worker to stop).
+            if g.session.consumer_count() == 0 {
+                continue;
+            }
+            let direct = match prepared {
+                Some((group, pending)) if group == k => Some(pending),
+                _ => None,
+            };
+            let Some(p) = direct.or_else(|| g.session.begin()) else {
+                continue;
+            };
+            if direct.is_none() {
+                enc.copy_texture_to_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &self.target,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &g.slots[p.slot],
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    size,
+                );
+                self.pipe.canvas_copies += 1;
+                self.pipe.encoder_slot_copies += 1;
+            } else {
+                // The picture is already in the slot: the composite pass drew it there.
+                self.pipe.encoder_direct_composes += 1;
+            }
+            // SAFETY: staging a signal on wgpu's own D3D12 queue for its next submit (ours, right
+            // after). One signal covers every consumer attached to the group.
             unsafe {
                 if let Some(q) = self.queue.as_hal::<wgpu::hal::api::Dx12>() {
-                    q.add_signal_fence(a.enc.ready_fence().clone(), p.value);
+                    q.add_signal_fence(g.ready.clone(), p.value);
                 }
             }
             self.pipe.encode_submits += 1;
@@ -903,20 +1252,20 @@ impl GpuCompositor {
     #[cfg(windows)]
     fn poll_encoder_stats(&mut self) {
         use std::sync::atomic::Ordering::Relaxed;
-        for a in &mut self.encoders {
-            let frames = a.enc.stats.frames.load(Relaxed);
-            let repeats = a.enc.stats.repeats.load(Relaxed);
-            let idle = a.enc.stats.idle.load(Relaxed);
-            let skipped = a.enc.stats.skipped.load(Relaxed);
-            self.pipe.video_processor_blits += frames.saturating_sub(a.seen.frames);
-            self.pipe.frame_repeats += repeats.saturating_sub(a.seen.repeats);
+        for g in &mut self.encoders {
+            let frames = g.stats.frames.load(Relaxed);
+            let repeats = g.stats.repeats.load(Relaxed);
+            let idle = g.stats.idle.load(Relaxed);
+            let skipped = g.stats.skipped.load(Relaxed);
+            self.pipe.video_processor_blits += frames.saturating_sub(g.seen.frames);
+            self.pipe.frame_repeats += repeats.saturating_sub(g.seen.repeats);
             // Worker::repeat copies the previous NV12 picture into the new pool texture (except when
             // the next slot is the same one). Counting repeats is the closest measure available
             // without a PIX trace of the encoder thread.
-            self.pipe.repeat_copies += repeats.saturating_sub(a.seen.repeats);
-            self.pipe.idle_holds += idle.saturating_sub(a.seen.idle);
-            self.pipe.skipped_frames += skipped.saturating_sub(a.seen.skipped);
-            a.seen = EncoderProgress {
+            self.pipe.repeat_copies += repeats.saturating_sub(g.seen.repeats);
+            self.pipe.idle_holds += idle.saturating_sub(g.seen.idle);
+            self.pipe.skipped_frames += skipped.saturating_sub(g.seen.skipped);
+            g.seen = EncoderProgress {
                 frames,
                 repeats,
                 idle,
@@ -1702,9 +2051,15 @@ pub struct GpuCompositor {
     /// Waits that gave up in a row, and in total (see `GPU_WAIT_LIMIT`).
     stalls: u32,
     stalls_total: u64,
-    /// In-process hardware encoders fed straight from the canvas texture (Windows, D3D12).
+    /// In-process hardware encoder groups fed straight from the canvas texture (Windows, D3D12).
+    /// One group per session; every output attached to it reads the group's slot copies.
     #[cfg(windows)]
-    encoders: Vec<AttachedEncoder>,
+    encoders: Vec<EncoderGroup>,
+    /// D1-B: the group and slot this frame composed into directly, waiting for its fence signal.
+    #[cfg(windows)]
+    slot_compose: Option<(usize, ferrous_nvenc::encoder::Pending)>,
+    /// D1-B: `FERROUS_ENCODER_SLOT_SHARED` read once at construction.
+    slot_shared: bool,
     /// Set while the program picture is being composed: its output-frame number.
     encode_pts: Option<u64>,
     /// Copy the finished picture back as BGRA. Off when nothing on the CPU needs the picture itself
@@ -2021,6 +2376,9 @@ impl GpuCompositor {
             stalls_total: 0,
             #[cfg(windows)]
             encoders: Vec::new(),
+            #[cfg(windows)]
+            slot_compose: None,
+            slot_shared: slot_shared_enabled(),
             encode_pts: None,
             want_bgra: true,
             nv12_jfif: false,
@@ -2062,13 +2420,25 @@ impl GpuCompositor {
     /// allocates nothing. The perf log and the pipeline bench both poll it once per composition.
     pub fn take_pipeline_counters(&mut self) -> PipelineCounters {
         #[cfg(windows)]
-        self.poll_encoder_stats();
+        {
+            self.poll_encoder_stats();
+            self.retain_live_encoder_groups();
+        }
         let mut out = std::mem::take(&mut self.pipe);
         out.prefix_layers = self.prefix_layers_gauge;
         out.damage_canvas_tiles = self.damage_canvas_tiles_gauge;
         out.compose_width = self.width;
         out.compose_height = self.height;
         out.encoder_sessions = self.encoder_count() as u64;
+        out.encoder_groups = out.encoder_sessions;
+        #[cfg(windows)]
+        {
+            out.encoder_consumers = self
+                .encoders
+                .iter()
+                .map(|g| g.session.consumer_count() as u64)
+                .sum();
+        }
         let (encoder, nv12, spare) = self.vram_estimate();
         out.vram_encoder_bytes = encoder;
         out.vram_nv12_bytes = nv12;
@@ -2094,20 +2464,13 @@ impl GpuCompositor {
         #[cfg(windows)]
         let mut encoder = 0u64;
         #[cfg(windows)]
-        for a in &self.encoders {
+        for g in &self.encoders {
             // The shared BGRA canvas slots (three per session; count what wgpu actually wraps).
-            encoder += a.slots.len() as u64 * canvas;
-            // The encoder thread's NV12 pool at the encoded size: 4 + lookahead + B-frames, the
-            // sizing in `ferrous-nvenc`'s `GpuEncoder::new`.
-            let (ow, oh) = a.enc.config.output;
-            let lookahead = if a.enc.config.lookahead { 20 } else { 0 };
-            let bframes = if a.enc.config.codec == ferrous_nvenc::Codec::Av1 {
-                0
-            } else {
-                a.enc.config.bframes.min(4)
-            };
-            let pool = 4 + lookahead + bframes;
-            encoder += u64::from(pool) * u64::from(ow) * u64::from(oh) * 3 / 2;
+            encoder += g.slots.len() as u64 * canvas;
+            // The encoder thread's NV12 pool at the encoded size (B-frames + look-ahead + 2, the
+            // sizing in `ferrous-nvenc`'s `GpuEncoder::new`), fixed when the session opened.
+            let (ow, oh) = g.session.config().output;
+            encoder += g.nv12_pool * u64::from(ow) * u64::from(oh) * 3 / 2;
         }
         #[cfg(not(windows))]
         let encoder = 0u64;
@@ -2840,7 +3203,21 @@ impl GpuCompositor {
         };
         // B3: decide the tile plan from the *previous* frame's layers before replacing them. This
         // also counts the frame as a full fallback when tiling isn't safe.
-        let tile = self.damage_plan(layers, plan);
+        let mut tile = self.damage_plan(layers, plan);
+        // D1-B: a frame that will be composed into a rotating encoder slot cannot reuse tiles (the
+        // slot does not hold last frame's picture), so it is a full compose. Decided here, where the
+        // damage counters are, even if the slot turns out to be busy and the copy path is used.
+        #[cfg(windows)]
+        if self.slot_shared
+            && self.encode_pts.is_some()
+            && !self.want_bgra
+            && self.preview_size().is_none()
+            && self.encoders.len() == 1
+            && self.encoders[0].session.consumer_count() > 0
+        {
+            tile.tile = false;
+            tile.wanted = false;
+        }
         self.pipe.damage_canvas_tiles_sum += u64::from(tile.total);
         if tile.tile {
             self.pipe.damage_tile_frames += 1;
@@ -3442,6 +3819,40 @@ impl GpuCompositor {
         true
     }
 
+    /// D1-B: pick a group slot to compose this frame into, when one exists and nothing else needs
+    /// the private canvas.
+    ///
+    /// The slot is only chosen when the frame is encoder-only (no BGRA read-back, no NV12, no
+    /// preview, no shared-preview ring) and exactly one live group would be fed: otherwise the
+    /// other consumers would read a canvas this frame did not update. The whole slot is redrawn, so
+    /// B3 damage tiles are dropped for this frame (a slot rotates and cannot carry the last
+    /// picture). Returns `None` for the ordinary compose-then-copy path.
+    #[cfg(windows)]
+    fn begin_slot_compose(
+        &mut self,
+        want_nv12: bool,
+    ) -> Option<(usize, ferrous_nvenc::encoder::Pending)> {
+        if !self.slot_shared
+            || self.shared_live
+            || self.encode_pts.is_none()
+            || self.want_bgra
+            || want_nv12
+            || self.preview_size().is_some()
+            || self.encoders.len() != 1
+        {
+            return None;
+        }
+        let g = self.encoders.first_mut()?;
+        if !g.session.is_alive() || g.session.consumer_count() == 0 || g.slot_views.is_empty() {
+            return None;
+        }
+        let pending = g.session.begin()?;
+        // A rotating slot has no persistent history: the next `record` must draw every layer.
+        self.tile_plan.tile = false;
+        self.tile_plan.wanted = false;
+        Some((0, pending))
+    }
+
     /// Draws the layers into the canvas and queues the copies into `slot`.
     ///
     /// Two modes: a full compose clears the whole canvas and draws every group (B4's prefix as one
@@ -3457,6 +3868,11 @@ impl GpuCompositor {
             prune_retired_rings();
         }
         let preview = self.preview_size();
+        // D1-B: the picture may be drawn straight into an encoder group's slot (P0-2's prototype).
+        #[cfg(windows)]
+        let slot_target = self.begin_slot_compose(nv12);
+        #[cfg(not(windows))]
+        let slot_target = None::<()>;
         // The private canvas is only needed when something downstream reads it. With the shared
         // preview on, a full compose draws straight into a ring slot, and this is the copy-out; a
         // tile compose always draws into the persistent canvas and copies it out instead.
@@ -3475,13 +3891,22 @@ impl GpuCompositor {
         // tile-safe (so the next frame can tile). Otherwise a full compose draws straight into the
         // rotating ring slot, as it always has.
         let compose_to_canvas = tile_mode || (tile.wanted && self.shared_live);
-        let (view, shared_texture) = if compose_to_canvas {
-            (self.target_view.clone(), None)
-        } else {
-            match shared_slot {
+        let composed_to_slot = slot_target.is_some();
+        let (view, shared_texture) = match slot_target {
+            // D1-B: the composite pass writes the group's slot; feed_encoders only signals its fence.
+            #[cfg(windows)]
+            Some((group, pending)) => {
+                let view = self.encoders[group].slot_views[pending.slot].clone();
+                self.slot_compose = slot_target;
+                (view, None)
+            }
+            #[cfg(not(windows))]
+            Some(()) => (self.target_view.clone(), None),
+            None if compose_to_canvas => (self.target_view.clone(), None),
+            None => match shared_slot {
                 Some(slot) => self.shared_frame_targets(slot),
                 None => (self.target_view.clone(), None),
-            }
+            },
         };
         let mut enc = self.device.create_command_encoder(&Default::default());
         let tint = tile_mode && self.damage_debug && !tile.runs.is_empty();
@@ -3555,6 +3980,10 @@ impl GpuCompositor {
                 }
             }
             self.canvas_fresh = true;
+        } else if composed_to_slot {
+            // D1-B drew into an encoder slot: the persistent canvas still holds an older picture, so
+            // the next tile-mode frame must fall back to a full compose.
+            self.canvas_fresh = false;
         } else {
             self.canvas_fresh = shared_texture.is_none() || target_needed;
             if let (Some(shared), true) = (&shared_texture, target_needed) {
@@ -3692,7 +4121,9 @@ impl GpuCompositor {
         let sub = self.queue.submit([enc.finish()]);
         #[cfg(windows)]
         for (k, p, pts) in fed {
-            self.encoders[k].enc.submitted(p, pts);
+            if let Some(g) = self.encoders.get(k) {
+                g.session.submitted(p, pts);
+            }
         }
         if let Some(slot) = shared_slot {
             if let Some(ring) = self.shared_ring.as_mut() {
@@ -6127,6 +6558,418 @@ mod tests {
         // The acceptance shape: a 320x240 webcam over the same static 1440p scene.
         let cam = vec![VideoFrame::solid(320, 240, [90, 160, 220, 255])];
         run(&mut tiles, "tile240", &cam);
+    }
+
+    /// Reads one group slot back (the D1-B parity check). Test-only: the production path never
+    /// reads a slot back.
+    #[cfg(windows)]
+    fn read_group_slot(g: &GpuCompositor, group: usize, slot: usize) -> Option<Vec<u8>> {
+        let (w, h) = (g.width, g.height);
+        let row = (w * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+            * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let buffer = g.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("slot readback"),
+            size: u64::from(row) * u64::from(h),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = g.device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &g.encoders[group].slots[slot],
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        g.queue.submit([enc.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        buffer.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = g.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(std::time::Duration::from_secs(5)),
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .ok()?
+            .ok()?;
+        let data = buffer.slice(..).get_mapped_range().ok()?.to_vec();
+        let mut out = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h as usize {
+            let start = y * row as usize;
+            out.extend_from_slice(&data[start..start + (w * 4) as usize]);
+        }
+        Some(out)
+    }
+
+    fn encoder_config(w: u32, h: u32) -> ferrous_nvenc::Config {
+        ferrous_nvenc::Config {
+            codec: ferrous_nvenc::Codec::H264,
+            input: (w, h),
+            output: (w, h),
+            fps: 30,
+            rate: ferrous_nvenc::Rate::Cbr(1000),
+            preset: 5,
+            keyframe_interval_frames: 30,
+            lookahead: false,
+            multipass: false,
+            bframes: 0,
+            b_ref: false,
+        }
+    }
+
+    #[test]
+    fn encoder_group_key_is_input_size_and_format_only() {
+        let a = EncoderGroupKey::bgra(1920, 1080);
+        assert_eq!(a, EncoderGroupKey::bgra(1920, 1080));
+        assert_ne!(a, EncoderGroupKey::bgra(1280, 720));
+        assert_ne!(EncoderGroupKey::bgra(1920, 1081), a);
+        assert_eq!(a.format, EncoderSlotFormat::Bgra8Unorm);
+        assert_eq!(a.bytes_per_frame(), 1920 * 1080 * 4);
+        // A group key is a hash-map key (the compositor keeps one entry per group).
+        let mut set = std::collections::HashSet::new();
+        set.insert(a);
+        set.insert(EncoderGroupKey::bgra(1920, 1080));
+        set.insert(EncoderGroupKey::bgra(1280, 720));
+        assert_eq!(set.len(), 2);
+    }
+
+    #[test]
+    fn group_policy_follows_the_d5_exclusions() {
+        let config = encoder_config(1920, 1080);
+        let key = EncoderGroupKey::bgra(1920, 1080);
+        let opts = EncoderGroupOptions::new(false);
+        assert!(group_accepts(key, &config, false, &config, opts));
+
+        // Dynamic bitrate: never shared, even with identical static settings.
+        assert!(!group_accepts(
+            key,
+            &config,
+            false,
+            &config,
+            opts.with_dynamic_bitrate(true)
+        ));
+
+        // A different keyframe cadence (a replay segment) needs its own session.
+        let mut replay = config.clone();
+        replay.keyframe_interval_frames = 15;
+        assert!(!group_accepts(key, &config, false, &replay, opts));
+
+        // Hold-static is a property of the encoder thread, so the behaviours cannot mix.
+        assert!(!group_accepts(
+            key,
+            &config,
+            false,
+            &config,
+            EncoderGroupOptions::new(true)
+        ));
+
+        // A different input size is a different slot key, and a different codec is a different
+        // encoding identity.
+        assert!(!group_accepts(
+            EncoderGroupKey::bgra(1280, 720),
+            &config,
+            false,
+            &config,
+            opts
+        ));
+        let mut hevc = config.clone();
+        hevc.codec = ferrous_nvenc::Codec::Hevc;
+        assert!(!group_accepts(key, &config, false, &hevc, opts));
+
+        // A per-consumer GOP is excluded from the identity but still has to match the session's.
+        let mut same = config.clone();
+        same.keyframe_interval_frames = config.keyframe_interval_frames;
+        assert!(group_accepts(key, &config, false, &same, opts));
+    }
+
+    /// P0-2 acceptance on hardware: two outputs with identical settings join one session, one
+    /// canvas copy per frame reaches both, and detaching one leaves the other running.
+    #[test]
+    #[ignore = "needs an NVIDIA GPU (NVENC) and a D3D12 compositor"]
+    fn hardware_encoder_group_copies_once_and_fans_out() {
+        use ferrous_nvenc::share::OverflowPolicy;
+        use std::time::{Duration, Instant};
+
+        let Some(mut g) = gpu(320, 240) else { return };
+        let config = encoder_config(320, 240);
+        let opts = EncoderGroupOptions::new(false)
+            .with_queue_capacity(32)
+            .with_overflow(OverflowPolicy::DropOldest);
+        let a = g
+            .add_encoder(config.clone(), opts)
+            .expect("first encoder consumer");
+        assert!(!a.shared);
+        assert_eq!(a.session_consumers, 1);
+        let b = g
+            .add_encoder(config.clone(), opts)
+            .expect("second encoder consumer");
+        assert!(b.shared, "identical settings must join the running session");
+        assert_eq!(b.session_consumers, 2);
+        assert_eq!(g.encoder_count(), 1, "one group, one session");
+
+        let frame = VideoFrame::solid(320, 240, [40, 120, 200, 255]);
+        let layers = [layer(&frame)];
+        g.set_want_bgra(false);
+        let mut pa = std::collections::BTreeMap::new();
+        let mut pb = std::collections::BTreeMap::new();
+        let mut fed = 0u64;
+        let deadline = Instant::now() + Duration::from_secs(50);
+        // Feed at least 60 frames and keep going until both consumers got a packet; the encoder may
+        // be behind whenever another GPU test runs alongside this one.
+        while fed < 600 && (fed < 60 || pa.is_empty() || pb.is_empty()) {
+            assert!(Instant::now() < deadline, "timed out feeding the encoder");
+            g.set_encode_pts(Some(fed));
+            let _ = g.compose_into(&layers, Vec::new(), false);
+            fed += 1;
+            while let Some(p) = a.consumer.try_recv() {
+                pa.insert(p.pts, p.data().to_vec());
+            }
+            while let Some(p) = b.consumer.try_recv() {
+                pb.insert(p.pts, p.data().to_vec());
+            }
+            if fed >= 60 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        // Give the worker a moment to collect the last pictures.
+        let settle = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < settle && (pa.is_empty() || pb.is_empty()) {
+            while let Some(p) = a.consumer.try_recv() {
+                pa.insert(p.pts, p.data().to_vec());
+            }
+            while let Some(p) = b.consumer.try_recv() {
+                pb.insert(p.pts, p.data().to_vec());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let common = *pa
+            .keys()
+            .find(|pts| pb.contains_key(pts))
+            .expect("both consumers received a packet");
+        assert_eq!(
+            pa[&common], pb[&common],
+            "the fan-out must be byte-identical"
+        );
+
+        let c = g.take_pipeline_counters();
+        println!(
+            "one session, two consumers: {} compositions, {} slot copies, {} direct composes, {} groups, {} skipped",
+            c.compose_passes,
+            c.encoder_slot_copies,
+            c.encoder_direct_composes,
+            c.encoder_groups,
+            a.stats.skipped.load(Ordering::Relaxed)
+        );
+        assert_eq!(c.encoder_groups, 1, "one group for both outputs");
+        assert_eq!(c.encoder_sessions, 1, "one NVENC session");
+        assert_eq!(c.encoder_consumers, 2);
+        assert!(
+            c.encoder_slot_copies <= c.compose_passes,
+            "{} copies for {} compositions: never more than one per group per frame",
+            c.encoder_slot_copies,
+            c.compose_passes
+        );
+        assert!(
+            c.encoder_direct_composes
+                + c.encoder_slot_copies
+                + a.stats.skipped.load(Ordering::Relaxed)
+                >= c.compose_passes,
+            "every composition got its one copy (or was drawn into the slot, or skipped a busy one)"
+        );
+        // The free fence, not a sleep, decides reuse: the unthrottled test loop may outrun the
+        // encoder (that is the skip counter, the documented back-pressure), but every recorded copy
+        // still belongs to a slot the fence said was free.
+        assert!(
+            a.stats.frames.load(Ordering::Relaxed) > 0,
+            "the encoder encoded something"
+        );
+
+        // Detaching one output leaves the other running on the same session.
+        a.consumer.detach();
+        let before = b.consumer.received();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut pts = fed;
+        while b.consumer.received() == before && Instant::now() < deadline {
+            g.set_encode_pts(Some(pts));
+            let _ = g.compose_into(&layers, Vec::new(), false);
+            while b.consumer.try_recv().is_some() {}
+            pts += 1;
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(g.encoder_count(), 1, "the shared group stays");
+        assert!(
+            b.consumer.received() > before,
+            "the remaining consumer keeps receiving"
+        );
+
+        b.consumer.detach();
+        // With the last consumer gone the hub asks the session to stop; the next tick reaps it.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while g.encoder_count() > 0 && Instant::now() < deadline {
+            g.encoders_tick(pts);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(g.encoder_count(), 0, "the last detach closes the session");
+        let c = g.take_pipeline_counters();
+        assert_eq!(c.encoder_groups, 0);
+        assert_eq!(c.encoder_sessions, 0);
+    }
+
+    /// D5: a dynamic-bitrate output never joins a running session even when its static settings
+    /// match, so it gets its own group (and its own copy).
+    #[test]
+    #[ignore = "needs an NVIDIA GPU (NVENC) and a D3D12 compositor"]
+    fn hardware_dynamic_bitrate_gets_its_own_group() {
+        use std::time::Instant;
+
+        let Some(mut g) = gpu(320, 240) else { return };
+        let config = encoder_config(320, 240);
+        let opts = EncoderGroupOptions::new(false).with_queue_capacity(8);
+        let shared = g.add_encoder(config.clone(), opts).expect("shared output");
+        let dynamic = g
+            .add_encoder(config.clone(), opts.with_dynamic_bitrate(true))
+            .expect("dynamic-bitrate output");
+        assert!(!dynamic.shared);
+        assert_eq!(g.encoder_count(), 2, "two groups, two sessions");
+
+        let frame = VideoFrame::solid(320, 240, [40, 120, 200, 255]);
+        let layers = [layer(&frame)];
+        g.set_want_bgra(false);
+        let mut got_shared = 0;
+        let mut got_dynamic = 0;
+        for pts in 0..10 {
+            g.set_encode_pts(Some(pts));
+            let _ = g.compose_into(&layers, Vec::new(), false);
+            while shared.consumer.try_recv().is_some() {
+                got_shared += 1;
+            }
+            while dynamic.consumer.try_recv().is_some() {
+                got_dynamic += 1;
+            }
+            // Pace it so both sessions keep up and the copy count is about both groups, not skips.
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let c = g.take_pipeline_counters();
+        assert_eq!(c.encoder_groups, 2);
+        assert!(
+            c.encoder_slot_copies <= c.compose_passes * 2,
+            "{} copies for {} compositions: one per group and no more",
+            c.encoder_slot_copies,
+            c.compose_passes
+        );
+        assert!(
+            got_shared > 0 && got_dynamic > 0,
+            "both groups encoded: {got_shared} and {got_dynamic} packets"
+        );
+        drop(shared);
+        drop(dynamic);
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        while g.encoder_count() > 0 && Instant::now() < deadline {
+            g.encoders_tick(0);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(g.encoder_count(), 0);
+    }
+
+    /// D1-B prototype: with `FERROUS_ENCODER_SLOT_SHARED=1` and a single consumer group, the frame
+    /// is composed straight into the group's slot and no canvas copy is made.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "needs an NVIDIA GPU (NVENC) and FERROUS_ENCODER_SLOT_SHARED=1"]
+    fn hardware_slot_shared_composes_without_a_copy() {
+        if !slot_shared_enabled() {
+            eprintln!("set FERROUS_ENCODER_SLOT_SHARED=1 to run the D1-B prototype");
+            return;
+        }
+        use std::time::{Duration, Instant};
+
+        let Some(mut g) = gpu(1920, 1080) else { return };
+        assert!(g.slot_shared, "the flag is read at construction");
+        let config = encoder_config(1920, 1080);
+        let a = g
+            .add_encoder(
+                config,
+                EncoderGroupOptions::new(false).with_queue_capacity(32),
+            )
+            .expect("encoder consumer");
+        assert!(a.slot_shared);
+
+        // `want_bgra` on would need the private canvas; the engine turns it off for encoder-only
+        // frames, which is the shape this prototype targets.
+        let frame = VideoFrame::solid(1920, 1080, [40, 120, 200, 255]);
+        let layers = [layer(&frame)];
+        g.set_want_bgra(false);
+        let sink = a.consumer;
+        let mut packets = 0u64;
+        let mut compose_time = Duration::ZERO;
+        let deadline = Instant::now() + Duration::from_secs(50);
+        for pts in 0..20u64 {
+            assert!(Instant::now() < deadline, "timed out feeding the encoder");
+            g.set_encode_pts(Some(pts));
+            let t = Instant::now();
+            let _ = g.compose_into(&layers, Vec::new(), false);
+            compose_time += t.elapsed();
+            while sink.try_recv().is_some() {
+                packets += 1;
+            }
+            // Pace it: the measurement is about the copy, not about the encoder being behind (a busy
+            // slot falls back to the canvas + copy path, which is correct but not what we measure).
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let c = g.take_pipeline_counters();
+        println!(
+            "D1-B: {} compositions, {} direct, {} slot copies, {} canvas copies, {} packets, {:.3} ms/compose",
+            c.compose_passes,
+            c.encoder_direct_composes,
+            c.encoder_slot_copies,
+            c.canvas_copies,
+            packets,
+            compose_time.as_secs_f64() * 1000.0 / c.compose_passes.max(1) as f64
+        );
+        assert_eq!(
+            c.encoder_direct_composes, c.compose_passes,
+            "every composed frame went into the slot"
+        );
+        assert_eq!(c.encoder_slot_copies, 0, "no canvas -> slot copy at all");
+        assert_eq!(c.canvas_copies, 0);
+        assert!(packets > 0, "the encoder produced packets");
+
+        // Parity: the slot holds the whole picture the composite pass drew (a slot may be written by
+        // any of the last frames, and all frames here are the same solid colour).
+        let expected = [40u8, 120, 200, 255];
+        let mut checked = 0;
+        for slot in 0..g.encoders[0].slots.len() {
+            let pixels = read_group_slot(&g, 0, slot).expect("slot read-back");
+            assert_eq!(pixels.len(), 1920 * 1080 * 4);
+            assert!(
+                pixels.as_chunks::<4>().0.iter().all(|p| p == &expected),
+                "slot {slot} holds the composed picture"
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, 3, "all three encoder slots were reachable");
+
+        sink.detach();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while g.encoder_count() > 0 && Instant::now() < deadline {
+            g.encoders_tick(20);
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }
 

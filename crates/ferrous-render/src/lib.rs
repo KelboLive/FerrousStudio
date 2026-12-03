@@ -17,7 +17,10 @@ use rayon::prelude::*;
 
 pub use ferrous_core::frame::FramePool;
 pub use ferrous_nvenc;
-pub use gpu::{share_window_device, GpuCompositor, PipelineCounters};
+pub use gpu::{
+    share_window_device, EncoderAttachment, EncoderGroupKey, EncoderGroupOptions,
+    EncoderSlotFormat, GpuCompositor, PipelineCounters,
+};
 pub use shared::{SharedPreview, SharedPreviewFormat, SharedPreviewLifetime};
 pub use wgpu;
 
@@ -241,16 +244,17 @@ impl Renderer {
         }
     }
 
-    /// Starts an in-process hardware encoder fed straight from the canvas texture (see
-    /// [`GpuCompositor::add_encoder`]).
+    /// Attaches an output to an in-process hardware encoder group fed straight from the canvas
+    /// texture (see [`GpuCompositor::add_encoder`]). Outputs with identical encoding settings share
+    /// one session and one canvas copy (P0-1/P0-2); the returned attachment carries this output's
+    /// own packet queue for a drain thread to consume.
     pub fn add_gpu_encoder(
         &mut self,
         config: ferrous_nvenc::Config,
-        sink: ferrous_nvenc::Sink,
-        hold_static: bool,
-    ) -> anyhow::Result<std::sync::Arc<ferrous_nvenc::Stats>> {
+        options: crate::EncoderGroupOptions,
+    ) -> anyhow::Result<crate::EncoderAttachment> {
         let r = match &mut self.backend {
-            Backend::Gpu(g) => g.add_encoder(config, sink, hold_static),
+            Backend::Gpu(g) => g.add_encoder(config, options),
             Backend::Cpu(_) => anyhow::bail!("the CPU compositor can't feed a GPU encoder"),
         };
         // A memoised (static) scene would never be drawn again, so the new encoder would never get

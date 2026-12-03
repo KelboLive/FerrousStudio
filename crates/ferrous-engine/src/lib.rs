@@ -711,7 +711,19 @@ struct Shared {
     stop: AtomicBool,
     /// Outputs waiting for the render thread to start their GPU encoder (it owns the compositor).
     encoder_requests: Mutex<Vec<EncoderRequest>>,
+    /// GPU encoder outputs currently attached to a shared session (P0-1/P0-2). Dropping a lease
+    /// stops its drain thread, which detaches the consumer; the last detach closes the session.
+    encoder_leases: Mutex<Vec<EncoderLease>>,
     events: Sender<EngineEvent>,
+}
+
+impl Shared {
+    /// Drops the GPU encoder leases for `kind`. Each lease's drain thread detaches its consumer on
+    /// its next poll, and the session closes when the last consumer leaves. Cheap and non-blocking:
+    /// dropping a lease only sets an atomic flag, so the UI thread can do it.
+    fn release_encoder_leases(&self, kind: EncoderKind) {
+        self.encoder_leases.lock().retain(|l| l.kind != kind);
+    }
 }
 
 pub struct Engine {
@@ -726,15 +738,41 @@ pub struct Engine {
 const MAX_RECONNECTS: u32 = 10;
 const REPLAY_SEGMENT_SECS: u32 = 2;
 
-/// A GPU encoder for the render thread to start on its compositor.
+/// A GPU encoder for the render thread to attach to a compositor encoder group.
 struct EncoderRequest {
     /// Attach to the vertical canvas's renderer instead of the program's.
     vertical: bool,
     config: ferrous_render::ferrous_nvenc::Config,
-    sink: ferrous_render::ferrous_nvenc::Sink,
-    /// Hold the last picture on unchanged frames instead of re-encoding it (a live link).
-    hold_static: bool,
-    reply: Sender<Result<(), String>>,
+    /// Sharing options (D5 exclusions, packet queue bound, hold-static) for this output.
+    options: ferrous_render::EncoderGroupOptions,
+    /// The attachment (its own consumer queue) or the reason the session could not be opened.
+    reply: Sender<Result<ferrous_render::EncoderAttachment, String>>,
+}
+
+/// What a GPU encoder lease belongs to; releasing a lease detaches that output's consumer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EncoderKind {
+    Record,
+    Stream,
+    Replay,
+    /// A Ferrous Link sender; owned by its [`ActiveLink`], not by an output.
+    Link,
+}
+
+/// Owns one output's end of a shared GPU encoder session.
+///
+/// The drain thread polls `stop`; dropping the lease (an output stopped) makes it [`Consumer::detach`]
+/// on its next poll, so the consumer does not wait for a packet that may never come. The last lease
+/// of a session closes it. Dropping is only an atomic store, so it is safe from the UI thread.
+struct EncoderLease {
+    kind: EncoderKind,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for EncoderLease {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
 }
 
 /// Where the GPU encoder's packets go before and after the FFmpeg muxer is up.
@@ -825,6 +863,53 @@ fn start_output_on(
     Output::start(cfg.clone(), subscribe_all(audio, &cfg))
 }
 
+/// Spawns the thread that drains one output's packet queue into its sink.
+///
+/// The encoder thread only ever appends to the bounded queue; this thread does the (possibly
+/// blocking) muxer send, so a slow output never back-pressures the encoder or the render thread
+/// (D5 invariant). Returns once the sink refuses a packet or the lease is dropped, after detaching
+/// from the shared session.
+fn spawn_packet_drain(
+    attachment: ferrous_render::EncoderAttachment,
+    mut sink: ferrous_render::ferrous_nvenc::Sink,
+    label: String,
+) -> Arc<AtomicBool> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let lease = stop.clone();
+    let spawned = thread::Builder::new()
+        .name(format!("gpu-encoder-drain-{label}"))
+        .spawn(move || {
+            let consumer = attachment.consumer;
+            loop {
+                match consumer.recv_timeout(Duration::from_millis(25)) {
+                    Ok(packet) => {
+                        let out = ferrous_render::ferrous_nvenc::Packet {
+                            data: packet.data(),
+                            pts: packet.pts,
+                            dts: packet.dts,
+                            keyframe: packet.keyframe,
+                        };
+                        if !sink(out) {
+                            break;
+                        }
+                    }
+                    Err(ferrous_render::ferrous_nvenc::share::RecvError::Timeout) => {
+                        if lease.load(Ordering::Relaxed) {
+                            break;
+                        }
+                    }
+                    Err(ferrous_render::ferrous_nvenc::share::RecvError::Disconnected) => break,
+                }
+            }
+            // Leaves the shared session; the last consumer to detach stops the encoder.
+            consumer.detach();
+        });
+    if let Err(e) = spawned {
+        log::warn!("GPU encoder: could not start the packet drain thread: {e}");
+    }
+    stop
+}
+
 fn start_zero_copy(
     shared: &Shared,
     audio: &AudioEngine,
@@ -833,6 +918,8 @@ fn start_zero_copy(
     format: &str,
     vertical: bool,
 ) -> anyhow::Result<Output> {
+    use ferrous_render::ferrous_nvenc::share::OverflowPolicy;
+
     let state = Arc::new(Mutex::new(SinkState::Waiting(Vec::new())));
     let sink: ferrous_render::ferrous_nvenc::Sink = {
         let state = state.clone();
@@ -855,23 +942,53 @@ fn start_zero_copy(
             }
         })
     };
+    // D5: a live stream keeps the newest pictures and drops the oldest unsent one; a file must not
+    // skip ahead in the frame order, so it keeps the oldest and drops the newest. Both are bounded,
+    // so a stalled muxer can never grow the queue.
+    let live = matches!(cfg.target, Target::Stream { .. });
+    let options = ferrous_render::EncoderGroupOptions::new(false)
+        .with_queue_capacity(if live { 8 } else { 32 })
+        .with_overflow(if live {
+            OverflowPolicy::DropOldest
+        } else {
+            OverflowPolicy::DropNewest
+        })
+        // No output can change its bitrate while running yet (no such setting); when one can, it
+        // must pass `true` here so it never shares a rate-controlled session.
+        .with_dynamic_bitrate(false);
+    let kind = match cfg.target {
+        Target::File { .. } => EncoderKind::Record,
+        Target::Stream { .. } => EncoderKind::Stream,
+        Target::Replay { .. } => EncoderKind::Replay,
+    };
     let (reply, rx) = crossbeam_channel::bounded(1);
     shared.encoder_requests.lock().push(EncoderRequest {
         vertical,
         config,
-        sink,
-        // Recordings and streams are constant-frame-rate: they keep repeating the last picture.
-        hold_static: false,
+        options,
         reply,
     });
-    match rx.recv_timeout(Duration::from_secs(3)) {
-        Ok(Ok(())) => {}
+    let attachment = match rx.recv_timeout(Duration::from_secs(3)) {
+        Ok(Ok(a)) => a,
         Ok(Err(e)) => anyhow::bail!(e),
         Err(_) => {
             *state.lock() = SinkState::Cancelled;
-            anyhow::bail!("the render thread didn't start it in time")
+            anyhow::bail!("the render thread didn't attach it in time")
         }
-    }
+    };
+    // The drain starts before the muxer: its packets are held in `SinkState::Waiting` (the first is
+    // the keyframe everything depends on) until FFmpeg is up.
+    let stop = spawn_packet_drain(
+        attachment,
+        sink,
+        match cfg.target {
+            Target::File { .. } => "record",
+            Target::Stream { .. } => "stream",
+            Target::Replay { .. } => "replay",
+        }
+        .to_string(),
+    );
+    let lease = EncoderLease { kind, stop };
     match Output::start_encoded(cfg.clone(), subscribe_all(audio, cfg), format) {
         Ok((out, packets)) => {
             let mut st = state.lock();
@@ -883,6 +1000,9 @@ fn start_zero_copy(
                 }
             }
             *st = SinkState::Ready(packets);
+            drop(st);
+            // The lease lives with the running output; releasing it (stop) detaches the consumer.
+            shared.encoder_leases.lock().push(lease);
             log::info!(
                 "{}: encoding on the GPU inside Ferrous Studio (zero copy)",
                 cfg.encoder.encoder
@@ -891,6 +1011,8 @@ fn start_zero_copy(
         }
         Err(e) => {
             *state.lock() = SinkState::Cancelled;
+            // `lease` drops here, which detaches the consumer and closes the session if it was last.
+            drop(lease);
             Err(e)
         }
     }
@@ -957,6 +1079,7 @@ impl Engine {
             source_view: Mutex::new(None),
             stop: AtomicBool::new(false),
             encoder_requests: Mutex::new(Vec::new()),
+            encoder_leases: Mutex::new(Vec::new()),
             events: tx,
         });
         let audio = Arc::new(AudioEngine::start(&settings.audio));
@@ -1438,6 +1561,9 @@ impl Control {
     }
 
     pub fn stop_recording(&self) {
+        // Detach this output from a shared GPU session first: the drain thread stops holding a
+        // consumer even if the encoder is between pictures.
+        self.shared.release_encoder_leases(EncoderKind::Record);
         let (out, path) = {
             let mut o = self.shared.outputs.lock();
             (o.record.take(), o.record_path.take())
@@ -1696,6 +1822,7 @@ impl Control {
     }
 
     pub fn stop_replay(&self) {
+        self.shared.release_encoder_leases(EncoderKind::Replay);
         let rv = self.shared.outputs.lock().replay_vertical.take();
         if let Some((out, dir)) = rv {
             thread::spawn(move || {
@@ -1779,6 +1906,9 @@ impl Control {
 
     pub fn stop_streaming(&self) {
         *self.shared.stream_config.lock() = None;
+        // Detach every stream (main and extras) from its shared GPU session. Dropping the leases
+        // only flags the drain threads; the outputs are still stopped gracefully below.
+        self.shared.release_encoder_leases(EncoderKind::Stream);
         let extras = std::mem::take(&mut self.shared.outputs.lock().extras);
         if !extras.is_empty() {
             thread::spawn(move || {
@@ -2364,8 +2494,7 @@ fn render_loop(
                     };
                     match sized {
                         Ok(()) => t
-                            .add_gpu_encoder(r.config, r.sink, r.hold_static)
-                            .map(|_| ())
+                            .add_gpu_encoder(r.config, r.options)
                             .map_err(|e| format!("{e:#}")),
                         Err(e) => Err(format!(
                             "could not restore the canvas before encoding: {e:#}"
@@ -3418,6 +3547,8 @@ fn render_loop(
         // hold their own encoder slots and NV12 pools.
         pipe.add_work(&vpipe);
         pipe.encoder_sessions += vpipe.encoder_sessions;
+        pipe.encoder_groups += vpipe.encoder_groups;
+        pipe.encoder_consumers += vpipe.encoder_consumers;
         pipe.vram_encoder_bytes += vpipe.vram_encoder_bytes;
         pipe.vram_nv12_bytes += vpipe.vram_nv12_bytes;
         pipe.vram_spare_bytes += vpipe.vram_spare_bytes;
@@ -3463,6 +3594,9 @@ fn render_loop(
 struct ActiveLink {
     cfg: ferrous_core::LinkOutputSettings,
     sender: Arc<ferrous_link::LinkSender>,
+    /// The shared GPU encoder consumer this link drains, when its Hardware codec runs in process.
+    /// (Held only for its Drop: releasing it detaches the consumer.)
+    _encoder_lease: Option<EncoderLease>,
     /// Link frames per second and the canvas rate they are sampled from. The push is driven by
     /// `frame_no`, not wall-clock elapsed time, so a slow tick cannot silently skip a 16.7 ms slot.
     fps: u32,
@@ -3521,7 +3655,7 @@ fn sync_links(shared: &Shared, audio: &AudioEngine, settings: &Settings) {
             external_stream: false,
         };
         match start_link_sender(shared, sc, cfg, settings) {
-            Ok(sender) => {
+            Ok((sender, encoder_lease)) => {
                 let sender = Arc::new(sender);
                 let audio_stop = Arc::new(AtomicBool::new(false));
                 if cfg.audio {
@@ -3542,6 +3676,7 @@ fn sync_links(shared: &Shared, audio: &AudioEngine, settings: &Settings) {
                 links.push(ActiveLink {
                     cfg: cfg.clone(),
                     sender,
+                    _encoder_lease: encoder_lease,
                     fps: fps.max(1),
                     canvas_fps: v.fps.max(1),
                     last_due: u64::MAX,
@@ -3567,7 +3702,7 @@ fn start_link_sender(
     mut sc: ferrous_link::sender::SenderConfig,
     cfg: &ferrous_core::LinkOutputSettings,
     settings: &Settings,
-) -> anyhow::Result<ferrous_link::LinkSender> {
+) -> anyhow::Result<(ferrous_link::LinkSender, Option<EncoderLease>)> {
     use ferrous_render::ferrous_nvenc::{Codec, Config, Rate};
     let v = &settings.video;
     let gpu = match &cfg.codec {
@@ -3625,22 +3760,32 @@ fn start_link_sender(
                 Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => false,
             }
         });
+        let options = ferrous_render::EncoderGroupOptions::new(true)
+            .with_queue_capacity(8)
+            .with_overflow(ferrous_render::ferrous_nvenc::share::OverflowPolicy::DropOldest);
         let (reply, rx) = crossbeam_channel::bounded(1);
         shared.encoder_requests.lock().push(EncoderRequest {
             vertical: false,
             config,
-            sink,
-            // A live link holds its last picture: static scenes must not cost an encode each tick.
-            hold_static: true,
+            options,
             reply,
         });
         match rx.recv_timeout(Duration::from_secs(3)) {
-            Ok(Ok(())) => {
+            Ok(Ok(attachment)) => {
                 log::info!(
-                    "Ferrous Link \"{}\": encoding on the GPU inside Ferrous Studio (zero copy)",
-                    cfg.name
+                    "Ferrous Link \"{}\": encoding on the GPU inside Ferrous Studio (zero copy, {} consumer(s) on the session)",
+                    cfg.name,
+                    attachment.session_consumers
                 );
-                return Ok(sender);
+                let stop = spawn_packet_drain(attachment, sink, cfg.name.clone());
+                // The lease travels with the link: dropping the ActiveLink detaches this consumer.
+                return Ok((
+                    sender,
+                    Some(EncoderLease {
+                        kind: EncoderKind::Link,
+                        stop,
+                    }),
+                ));
             }
             Ok(Err(e)) => log::warn!(
                 "Ferrous Link \"{}\": GPU encoder not used ({e}); using FFmpeg",
@@ -3655,7 +3800,7 @@ fn start_link_sender(
         drop(sender);
         sc.external_stream = false;
     }
-    ferrous_link::LinkSender::start(sc)
+    Ok((ferrous_link::LinkSender::start(sc)?, None))
 }
 
 struct ActiveTransition {
@@ -4937,6 +5082,32 @@ mod zero_copy_tests {
         assert!(!config.lookahead, "a live stream doesn't look ahead");
     }
 
+    /// P0-1/P0-2 can only share when both outputs have the same encoding identity. The target
+    /// profiles deliberately differ today (a recording gets multipass and B-frame references, a live
+    /// stream does not), so a recording does not join a running stream even when the user's encoder
+    /// settings are identical. That is D5-correct; making them share is a product decision (align
+    /// the profiles, or expose the knobs) and is reported as the remaining P0-1/P0-2 gap.
+    #[test]
+    fn recording_and_stream_profiles_hash_differently_so_they_do_not_share() {
+        use ferrous_render::ferrous_nvenc::share::ConfigHash;
+
+        let stream = tiktok(1920, 1080);
+        let mut file = stream.clone();
+        file.target = Target::File {
+            path: PathBuf::from("probe.mkv"),
+            format: ferrous_core::RecordingFormat::Mkv,
+        };
+        let (s, _) = zero_copy_config(&stream).expect("the stream takes the GPU path");
+        let (f, _) = zero_copy_config(&file).expect("the recording takes the GPU path");
+        assert_eq!((s.multipass, s.b_ref), (false, false));
+        assert_eq!((f.multipass, f.b_ref), (true, true));
+        assert_ne!(
+            ConfigHash::of(&s),
+            ConfigHash::of(&f),
+            "different target profiles must not share a session (D5)"
+        );
+    }
+
     #[test]
     fn custom_ffmpeg_options_keep_an_output_on_ffmpeg() {
         let mut cfg = tiktok(1080, 1920);
@@ -4945,6 +5116,92 @@ mod zero_copy_tests {
         cfg.encoder.custom_args.clear();
         cfg.video.zero_copy_encoding = false;
         assert!(zero_copy_config(&cfg).is_none());
+    }
+}
+
+#[cfg(test)]
+mod encoder_lease_tests {
+    use super::*;
+    use ferrous_render::ferrous_nvenc::share::{
+        AttachOptions, ConfigHash, ConsumerHub, OverflowPolicy,
+    };
+    use std::sync::atomic::AtomicU64;
+    use std::time::Instant;
+
+    fn config() -> ferrous_render::ferrous_nvenc::Config {
+        ferrous_render::ferrous_nvenc::Config {
+            codec: ferrous_render::ferrous_nvenc::Codec::H264,
+            input: (64, 48),
+            output: (64, 48),
+            fps: 30,
+            rate: ferrous_render::ferrous_nvenc::Rate::Cbr(1000),
+            preset: 5,
+            keyframe_interval_frames: 30,
+            lookahead: false,
+            multipass: false,
+            bframes: 0,
+            b_ref: false,
+        }
+    }
+
+    /// An output's drain thread delivers its queue to the muxer sink, and dropping the lease detaches
+    /// without waiting for one more packet (so stopping an output on a static scene still closes the
+    /// session when it was the last consumer).
+    #[test]
+    fn a_lease_detaches_without_waiting_for_a_packet() {
+        let config = config();
+        let hub = Arc::new(ConsumerHub::new(config.clone(), None));
+        let consumer = hub
+            .attach(
+                &config,
+                AttachOptions::new().with_overflow(OverflowPolicy::DropOldest),
+            )
+            .expect("consumer");
+        let attachment = ferrous_render::EncoderAttachment {
+            key: ferrous_render::EncoderGroupKey::bgra(64, 48),
+            config_hash: ConfigHash::of(&config).raw(),
+            stats: Arc::new(ferrous_render::ferrous_nvenc::Stats::default()),
+            consumer,
+            session_consumers: 1,
+            shared: false,
+            slot_shared: false,
+        };
+        let packets = Arc::new(AtomicU64::new(0));
+        let seen = packets.clone();
+        let sink: ferrous_render::ferrous_nvenc::Sink = Box::new(move |_p| {
+            seen.fetch_add(1, Ordering::Relaxed);
+            true
+        });
+        let stop = spawn_packet_drain(attachment, sink, "test".into());
+        assert_eq!(hub.consumer_count(), 1);
+
+        let packet = ferrous_render::ferrous_nvenc::Packet {
+            data: &[1, 2, 3],
+            pts: 0,
+            dts: 0,
+            keyframe: true,
+        };
+        assert!(hub.publish(packet));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while packets.load(Ordering::Relaxed) == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            packets.load(Ordering::Relaxed),
+            1,
+            "the sink got the packet"
+        );
+
+        // No further packet is published: the lease alone has to end the consumer.
+        drop(EncoderLease {
+            kind: EncoderKind::Record,
+            stop,
+        });
+        while hub.consumer_count() > 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(hub.consumer_count(), 0, "the lease detached the consumer");
+        assert!(hub.is_closed(), "the last detach closed the session");
     }
 }
 

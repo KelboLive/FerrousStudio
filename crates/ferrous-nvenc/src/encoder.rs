@@ -167,6 +167,7 @@ pub struct GpuEncoder {
 }
 
 /// A frame the render thread is about to copy into a slot.
+#[derive(Clone, Copy, Debug)]
 pub struct Pending {
     pub slot: usize,
     pub value: u64,
