@@ -1,9 +1,18 @@
 //! Browser source: a headless Chromium-family browser (Microsoft Edge is on
 //! every Windows 10/11 PC) driven over the Chrome DevTools Protocol.
-//! Frames come from `Page.startScreencast` as PNGs with a transparent page
-//! background, so overlays composite like they do in OBS.
+//! Frames come from `Page.startScreencast` with a transparent page background,
+//! so overlays composite like they do in OBS.
+//!
+//! Screencast frames are lossless (WebP, or PNG when `FERROUS_BROWSER_PNG` is
+//! set) while a page may have transparency. Once a page has proved fully
+//! opaque, the source asks for JPEG instead: Chromium's JPEG is cheaper to
+//! decode than lossless WebP/PNG, and its RGB output reaches BGRA in one pass
+//! with no intermediate RGBA buffer. A transparent page
+//! keeps the lossless format, because JPEG cannot carry the page background's
+//! alpha. Identical encoded frames are dropped before base64/image decoding,
+//! so a static page costs (almost) nothing after its first frame.
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Cursor};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -13,7 +22,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use ferrous_core::VideoFrame;
+use ferrous_core::{FramePool, VideoFrame};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use tungstenite::stream::MaybeTlsStream;
@@ -95,15 +104,430 @@ impl Cdp {
     }
 }
 
-/// Decodes a screencast frame (PNG or WebP) to straight-alpha BGRA.
-fn decode_frame(bytes: &[u8]) -> Option<VideoFrame> {
-    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
-    let (w, h) = img.dimensions();
-    let mut data = img.into_raw();
-    for px in data.as_chunks_mut::<4>().0.iter_mut() {
-        px.swap(0, 2);
+/// Screencast formats. Lossless keeps the page's alpha; JPEG has none.
+const LOSSLESS_WEBP: &str = "webp";
+const LOSSLESS_PNG: &str = "png";
+const JPEG: &str = "jpeg";
+
+/// Consecutive fully opaque lossless frames before the source asks for JPEG. A page that starts
+/// with an opaque splash (or is still loading) therefore stays lossless until its real content has
+/// painted; a page that animates opaquely switches in well under a second at 60 fps.
+const OPAQUE_FRAMES_BEFORE_JPEG: u32 = 8;
+
+/// JPEG quality for an opaque page. Kept high so text and gradients stay close to the lossless
+/// picture; quality does not change decode cost, only the payload size.
+/// `FERROUS_BROWSER_JPEG_QUALITY` overrides it.
+const DEFAULT_JPEG_QUALITY: u8 = 95;
+
+/// One decoded screencast frame plus what the caller needs for stats and the JPEG switch.
+struct Decoded {
+    frame: VideoFrame,
+    /// Every pixel has alpha 255. Only meaningful when the frame was decoded from a lossless
+    /// payload with `classify` set; JPEG frames are not classified.
+    opaque: bool,
+    /// Time in `read_image` (including buffer acquisition), for `FERROUS_CAPTURE_STATS=1`.
+    decode_us: u64,
+    /// Time converting the decoder's pixels to BGRA (alpha swap or RGB expansion).
+    convert_us: u64,
+}
+
+/// Drops a screencast frame whose encoded payload is the same as the previous one, before the
+/// base64 decode and the image decode. Chromium re-encodes the same picture to the same bytes, so
+/// comparing the payload is exact; holding the last base64 string avoids hashing every frame and
+/// keeps the comparison a straight `memcmp`.
+#[derive(Default)]
+struct RepeatFilter {
+    last: String,
+}
+
+impl RepeatFilter {
+    fn is_repeat(&mut self, payload: &str) -> bool {
+        if self.last == payload {
+            return true;
+        }
+        self.last.clear();
+        self.last.push_str(payload);
+        false
     }
-    Some(VideoFrame::new(w, h, data))
+
+    fn reset(&mut self) {
+        self.last.clear();
+    }
+}
+
+/// Base64-decodes `b64` into `buf`, reusing its allocation, and returns the number of bytes used.
+fn decode_base64(b64: &str, buf: &mut Vec<u8>) -> Option<usize> {
+    // 4 base64 characters carry 3 bytes; the `+ 3` covers a final unpadded group.
+    let need = b64.len() / 4 * 3 + 3;
+    if buf.len() < need {
+        buf.resize(need, 0);
+    }
+    base64::engine::general_purpose::STANDARD
+        .decode_slice(b64, buf.as_mut_slice())
+        .ok()
+}
+
+/// Decodes one screencast payload (JPEG, PNG or WebP) into BGRA, reusing `pool` for the frame
+/// buffer and `rgb` for a decoder that only emits RGB/luma. `classify` asks for transparency
+/// detection (only while the stream is lossless and may still switch to JPEG).
+fn decode_frame(
+    bytes: &[u8],
+    pool: &mut FramePool,
+    rgb: &mut Vec<u8>,
+    classify: bool,
+    measure: bool,
+) -> Option<Decoded> {
+    match image::guess_format(bytes).ok()? {
+        image::ImageFormat::Jpeg => decode_with(
+            image::codecs::jpeg::JpegDecoder::new(Cursor::new(bytes)).ok()?,
+            pool,
+            rgb,
+            classify,
+            measure,
+        ),
+        image::ImageFormat::Png => decode_with(
+            image::codecs::png::PngDecoder::new(Cursor::new(bytes)).ok()?,
+            pool,
+            rgb,
+            classify,
+            measure,
+        ),
+        image::ImageFormat::WebP => decode_with(
+            image::codecs::webp::WebPDecoder::new(Cursor::new(bytes)).ok()?,
+            pool,
+            rgb,
+            classify,
+            measure,
+        ),
+        _ => None,
+    }
+}
+
+/// Decodes with an `image` decoder straight into a recycled BGRA buffer. RGBA payloads are
+/// decoded into the frame buffer and have R/B swapped in place (one pass); RGB payloads are
+/// decoded into the reused `rgb` scratch and expanded to BGRA (one pass); JPEG therefore needs
+/// no intermediate RGBA copy at all.
+fn decode_with<D: image::ImageDecoder>(
+    decoder: D,
+    pool: &mut FramePool,
+    rgb: &mut Vec<u8>,
+    classify: bool,
+    measure: bool,
+) -> Option<Decoded> {
+    use image::ColorType;
+
+    let (w, h) = decoder.dimensions();
+    let (w, h) = (usize::try_from(w).ok()?, usize::try_from(h).ok()?);
+    let pixels = w.checked_mul(h)?;
+    if pixels == 0 {
+        return None;
+    }
+    let started = measure.then(Instant::now);
+    let decoded = |started: Option<Instant>| {
+        started.map_or(0, |t| {
+            u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX)
+        })
+    };
+
+    match decoder.color_type() {
+        ColorType::Rgba8 => {
+            // The frame buffer is the decode target: no separate RGBA allocation and no copy.
+            let (mut buf, _) = pool.take(pixels.checked_mul(4)?);
+            decoder.read_image(buf.as_mut_slice()).ok()?;
+            let decode_us = decoded(started);
+            let convert_started = measure.then(Instant::now);
+            let mut opaque = true;
+            for px in buf.as_chunks_mut::<4>().0.iter_mut() {
+                px.swap(0, 2);
+                if classify && px[3] != 255 {
+                    opaque = false;
+                }
+            }
+            let convert_us = decoded(convert_started);
+            let frame = VideoFrame::new(w as u32, h as u32, buf);
+            pool.track(&frame);
+            Some(Decoded {
+                frame,
+                opaque: classify && opaque,
+                decode_us,
+                convert_us,
+            })
+        }
+        ColorType::Rgb8 => {
+            let n = pixels.checked_mul(3)?;
+            rgb.resize(n, 0);
+            decoder.read_image(&mut rgb[..n]).ok()?;
+            let decode_us = decoded(started);
+            let convert_started = measure.then(Instant::now);
+            let (mut buf, _) = pool.take(pixels.checked_mul(4)?);
+            for (dst, src) in buf
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(rgb[..n].as_chunks::<3>().0)
+            {
+                dst[0] = src[2];
+                dst[1] = src[1];
+                dst[2] = src[0];
+                dst[3] = 255;
+            }
+            let convert_us = decoded(convert_started);
+            let frame = VideoFrame::new(w as u32, h as u32, buf);
+            pool.track(&frame);
+            Some(Decoded {
+                frame,
+                // Every pixel of an RGB image is opaque.
+                opaque: classify,
+                decode_us,
+                convert_us,
+            })
+        }
+        ColorType::L8 => {
+            let n = pixels;
+            rgb.resize(n, 0);
+            decoder.read_image(&mut rgb[..n]).ok()?;
+            let decode_us = decoded(started);
+            let convert_started = measure.then(Instant::now);
+            let (mut buf, _) = pool.take(pixels.checked_mul(4)?);
+            for (dst, &gray) in buf.as_chunks_mut::<4>().0.iter_mut().zip(&rgb[..n]) {
+                dst[0] = gray;
+                dst[1] = gray;
+                dst[2] = gray;
+                dst[3] = 255;
+            }
+            let convert_us = decoded(convert_started);
+            let frame = VideoFrame::new(w as u32, h as u32, buf);
+            pool.track(&frame);
+            Some(Decoded {
+                frame,
+                opaque: classify,
+                decode_us,
+                convert_us,
+            })
+        }
+        ColorType::La8 => {
+            let n = pixels.checked_mul(2)?;
+            rgb.resize(n, 0);
+            decoder.read_image(&mut rgb[..n]).ok()?;
+            let decode_us = decoded(started);
+            let convert_started = measure.then(Instant::now);
+            let (mut buf, _) = pool.take(pixels.checked_mul(4)?);
+            let mut opaque = true;
+            for (dst, src) in buf
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(rgb[..n].as_chunks::<2>().0)
+            {
+                dst[0] = src[0];
+                dst[1] = src[0];
+                dst[2] = src[0];
+                dst[3] = src[1];
+                if classify && src[1] != 255 {
+                    opaque = false;
+                }
+            }
+            let convert_us = decoded(convert_started);
+            let frame = VideoFrame::new(w as u32, h as u32, buf);
+            pool.track(&frame);
+            Some(Decoded {
+                frame,
+                opaque: classify && opaque,
+                decode_us,
+                convert_us,
+            })
+        }
+        // Chromium's screencast only produces 8-bit JPEG/PNG/WebP; anything else falls back to
+        // the lossless format rather than growing a second decode path here.
+        _ => None,
+    }
+}
+
+/// The viewport geometry Chromium reports with every screencast frame. CDP screencast frames are
+/// whole-viewport images: the protocol has no dirty rectangles (only `offsetTop` and the scroll
+/// offsets), so a changed sub-rect still costs a full decode/upload. The metadata is used as a
+/// size hint for the scratch buffers (so a size change does not reallocate mid-decode) and to log
+/// the delivered geometry. The emulation pins `deviceScaleFactor` to 1, so the DIP size is the
+/// frame's pixel size; `pageScaleFactor` (pinch zoom) changes the content inside the viewport, not
+/// the delivered image size, so it is logged but not multiplied in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FrameGeometry {
+    device_width: u32,
+    device_height: u32,
+    page_scale: f32,
+    offset_top: f32,
+    scroll_x: f32,
+    scroll_y: f32,
+}
+
+impl FrameGeometry {
+    fn from_metadata(m: &Value) -> Option<Self> {
+        Some(Self {
+            device_width: m["deviceWidth"].as_f64()?.max(0.0).round() as u32,
+            device_height: m["deviceHeight"].as_f64()?.max(0.0).round() as u32,
+            page_scale: m["pageScaleFactor"].as_f64().unwrap_or(1.0) as f32,
+            // Chromium reports the viewport's top offset and scroll position, not a dirty rect.
+            offset_top: m["offsetTop"].as_f64().unwrap_or(0.0) as f32,
+            scroll_x: m["scrollOffsetX"].as_f64().unwrap_or(0.0) as f32,
+            scroll_y: m["scrollOffsetY"].as_f64().unwrap_or(0.0) as f32,
+        })
+    }
+
+    /// Pixel size the screencast is expected to deliver, capped by the source's `maxWidth`/
+    /// `maxHeight` (Chromium scales the viewport down to fit). Only a hint: the decoder's own
+    /// dimensions remain authoritative.
+    fn pixel_size(self, max_width: u32, max_height: u32) -> (u32, u32) {
+        let (w, h) = (self.device_width, self.device_height);
+        if w == 0 || h == 0 {
+            return (max_width, max_height);
+        }
+        let fit = (max_width as f32 / w as f32)
+            .min(max_height as f32 / h as f32)
+            .min(1.0);
+        (
+            ((w as f32 * fit).round() as u32).max(1),
+            ((h as f32 * fit).round() as u32).max(1),
+        )
+    }
+}
+
+/// Grows the reusable scratch buffers to the size the next frame is expected to have. Reserving
+/// (rather than resizing) leaves the decode path to set the exact length it writes.
+fn reserve_scratch(rgb: &mut Vec<u8>, hint: (u32, u32)) {
+    if let Some(need) = (hint.0 as usize)
+        .checked_mul(hint.1 as usize)
+        .and_then(|n| n.checked_mul(3))
+    {
+        rgb.reserve(need.saturating_sub(rgb.len()));
+    }
+}
+
+/// Screencast counters for `FERROUS_CAPTURE_STATS=1`. Nothing here runs when the stats are off.
+struct BrowserStats {
+    on: bool,
+    frames: u64,
+    repeats: u64,
+    snapshots: u64,
+    decoded: u64,
+    failed: u64,
+    bytes: u64,
+    decode_us: u64,
+    convert_us: u64,
+    max_decode_us: u64,
+    last_size: (u32, u32),
+    last_log: Option<Instant>,
+}
+
+impl BrowserStats {
+    fn new(on: bool) -> Self {
+        Self {
+            on,
+            frames: 0,
+            repeats: 0,
+            snapshots: 0,
+            decoded: 0,
+            failed: 0,
+            bytes: 0,
+            decode_us: 0,
+            convert_us: 0,
+            max_decode_us: 0,
+            last_size: (0, 0),
+            last_log: None,
+        }
+    }
+
+    fn add(&mut self, decoded: &Decoded) {
+        if !self.on {
+            return;
+        }
+        self.decoded += 1;
+        self.decode_us += decoded.decode_us;
+        self.convert_us += decoded.convert_us;
+        self.max_decode_us = self.max_decode_us.max(decoded.decode_us);
+        self.last_size = (decoded.frame.width, decoded.frame.height);
+    }
+
+    /// Logs one line every [`STATS_INTERVAL`], then starts a new interval.
+    fn log(&mut self, hint: (u32, u32), format: &str) {
+        if !self.on {
+            return;
+        }
+        let Some(last) = self.last_log else {
+            self.last_log = Some(Instant::now());
+            return;
+        };
+        let elapsed = last.elapsed();
+        if elapsed < STATS_INTERVAL {
+            return;
+        }
+        self.last_log = Some(Instant::now());
+        let per_second = |n: u64| n as f64 / elapsed.as_secs_f64().max(f64::EPSILON);
+        let avg_ms = |us: u64, n: u64| {
+            if n == 0 {
+                0.0
+            } else {
+                us as f64 / n as f64 / 1000.0
+            }
+        };
+        let (w, h) = if self.last_size == (0, 0) {
+            hint
+        } else {
+            self.last_size
+        };
+        log::info!(
+            "browser: {w}x{h} frames {:.0}/s, decoded {:.0}/s, repeats {:.0}/s, snapshots {}, \
+             failed {}, {format}, decode avg {:.2} ms (max {:.2}), convert avg {:.2} ms, {:.0} KB/s",
+            per_second(self.frames),
+            per_second(self.decoded),
+            per_second(self.repeats),
+            self.snapshots,
+            self.failed,
+            avg_ms(self.decode_us, self.decoded),
+            self.max_decode_us as f64 / 1000.0,
+            avg_ms(self.convert_us, self.decoded),
+            self.bytes as f64 / 1024.0 / elapsed.as_secs_f64().max(f64::EPSILON),
+        );
+        self.frames = 0;
+        self.repeats = 0;
+        self.snapshots = 0;
+        self.decoded = 0;
+        self.failed = 0;
+        self.bytes = 0;
+        self.decode_us = 0;
+        self.convert_us = 0;
+        self.max_decode_us = 0;
+    }
+}
+
+/// How often a browser source logs its counters (approximately: the line lands on a frame).
+const STATS_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Screencast parameters for `format`. Quality only matters for JPEG; 100 keeps WebP lossless.
+fn screencast_params(format: &str, width: u32, height: u32, every_nth: u32) -> Value {
+    let quality = if format == JPEG {
+        std::env::var("FERROUS_BROWSER_JPEG_QUALITY")
+            .ok()
+            .and_then(|q| q.parse::<u8>().ok())
+            .unwrap_or(DEFAULT_JPEG_QUALITY)
+    } else {
+        100
+    };
+    json!({
+        "format": format,
+        "quality": quality,
+        "maxWidth": width,
+        "maxHeight": height,
+        "everyNthFrame": every_nth,
+    })
+}
+
+/// Restarts the screencast in another format. Both commands are sent without waiting for their
+/// replies: a frame painted in between must not be dropped (it would stay unacknowledged and
+/// stall delivery). Chromium processes them in order on the same socket.
+fn restart_screencast(cdp: &mut Cdp, session: &str, params: Value) -> anyhow::Result<()> {
+    cdp.send(Some(session), "Page.stopScreencast", json!({}))?;
+    cdp.send(Some(session), "Page.startScreencast", params)?;
+    Ok(())
 }
 
 /// The one browser all browser sources share (as in OBS, where every browser source is a page in one
@@ -548,21 +972,46 @@ fn run(
     } else {
         (60 / fps).max(1)
     };
-    // Lossless WebP: the same pixels and transparency as PNG (checked pixel for pixel), about 5x smaller and
-    // cheaper to decode. If frames in it ever can't be read, this source goes back to PNG.
-    let mut format = if std::env::var_os("FERROUS_BROWSER_PNG").is_some() {
-        "png"
+    // Lossless WebP: the same pixels and transparency as PNG (checked pixel for pixel), about 5x
+    // smaller and cheaper to decode. If frames in it ever can't be read, this source goes back to
+    // PNG. JPEG has no alpha, so it is only requested once a page has proved fully opaque (see the
+    // frame handler): that keeps transparent overlays compositing exactly as before while making
+    // an opaque page (a dashboard, a video page) cheaper per frame.
+    let png_only = std::env::var_os("FERROUS_BROWSER_PNG").is_some();
+    let force_lossless = png_only || std::env::var_os("FERROUS_BROWSER_LOSSLESS").is_some();
+    let lossless_format: &'static str = if png_only {
+        LOSSLESS_PNG
     } else {
-        "webp"
+        LOSSLESS_WEBP
     };
-    let screencast_params = |format: &str| json!({ "format": format, "quality": 100, "maxWidth": width, "maxHeight": height, "everyNthFrame": every_nth });
-    let screencast = |cdp: &mut Cdp, format: &str| {
-        cdp.call(s, "Page.startScreencast", screencast_params(format))
+    let forced_jpeg = std::env::var_os("FERROUS_BROWSER_JPEG").is_some();
+    let mut format: &'static str = if forced_jpeg {
+        // Explicit opt-in (testing/comparison): JPEG from the first frame, alpha sacrificed.
+        JPEG
+    } else {
+        lossless_format
     };
-    screencast(&mut cdp, format)?;
+    let mut jpeg_allowed = !force_lossless;
+    cdp.call(
+        s,
+        "Page.startScreencast",
+        screencast_params(format, width, height, every_nth),
+    )?;
     let mut bad_frames = 0;
     // Navigate last: the screencast must already be running on the page.
     cdp.send(s, "Page.navigate", json!({ "url": url }))?;
+
+    let stats_on = std::env::var("FERROUS_CAPTURE_STATS").is_ok_and(|v| v == "1");
+    let mut stats = BrowserStats::new(stats_on);
+    // Reused across frames: the base64 payload, the RGB/luma decode scratch, and the BGRA frame
+    // buffers (the latter come back from `FramePool` once every consumer has dropped them).
+    let mut payload = Vec::new();
+    let mut rgb = Vec::new();
+    let mut pool = FramePool::default();
+    let mut repeats = RepeatFilter::default();
+    let mut geometry: Option<FrameGeometry> = None;
+    let mut hint = (width, height);
+    let mut opaque_frames = 0u32;
 
     // The screencast only sends a frame when the page repaints, so a page that sits still (or a window
     // that missed its paint) can leave the source empty. After a quiet spell, one snapshot of the page
@@ -588,7 +1037,11 @@ fn run(
             screencasting = true;
             // Sent rather than called: waiting for the reply here would drop (and leave unacknowledged)
             // any frame the page painted in the meantime.
-            cdp.send(s, "Page.startScreencast", screencast_params(format))?;
+            cdp.send(
+                s,
+                "Page.startScreencast",
+                screencast_params(format, width, height, every_nth),
+            )?;
             last_frame = Instant::now();
             if snapshot.is_none() {
                 snapshot = Some(cdp.send(
@@ -620,14 +1073,58 @@ fn run(
             continue;
         };
         let v: Value = serde_json::from_str(&t)?;
+        // A page can become transparent on navigation. Switching back to lossless before the new
+        // page paints keeps its alpha correct; without this, an opaque -> transparent navigation
+        // would composite the page on black.
+        if v["method"] == "Page.frameNavigated"
+            && v["params"]["frame"]["parentId"].is_null()
+            && format == JPEG
+            && !forced_jpeg
+        {
+            format = lossless_format;
+            opaque_frames = 0;
+            bad_frames = 0;
+            repeats.reset();
+            log::debug!("browser source: navigation; requesting lossless frames again");
+            restart_screencast(
+                &mut cdp,
+                &session,
+                screencast_params(format, width, height, every_nth),
+            )?;
+        }
         if snapshot.is_some() && v["id"].as_u64() == snapshot {
             snapshot = None;
-            if let Some(f) = v["result"]["data"]
-                .as_str()
-                .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
-                .and_then(|b| decode_frame(&b))
-            {
-                *latest.lock() = Some(f);
+            if stats.on {
+                stats.snapshots += 1;
+            }
+            if let Some(b64) = v["result"]["data"].as_str() {
+                if let Some(n) = decode_base64(b64, &mut payload) {
+                    // Snapshots are PNG, so they can still prove transparency while the screencast
+                    // is on JPEG: a quiet page that turned transparent without navigating (a
+                    // client-side route, an overlay) is moved back to lossless instead of keeping
+                    // its background black.
+                    let classify = jpeg_allowed;
+                    if let Some(decoded) =
+                        decode_frame(&payload[..n], &mut pool, &mut rgb, classify, stats.on)
+                    {
+                        let transparent = classify && !decoded.opaque;
+                        stats.add(&decoded);
+                        *latest.lock() = Some(decoded.frame);
+                        if transparent && format == JPEG && !forced_jpeg {
+                            format = lossless_format;
+                            opaque_frames = 0;
+                            repeats.reset();
+                            log::info!(
+                                "browser source: page has transparency; requesting lossless frames again"
+                            );
+                            restart_screencast(
+                                &mut cdp,
+                                &session,
+                                screencast_params(format, width, height, every_nth),
+                            )?;
+                        }
+                    }
+                }
             }
         }
         if v["method"] == "Page.screencastFrame" {
@@ -640,26 +1137,111 @@ fn run(
                 continue;
             }
             last_frame = Instant::now();
-            if let Some(b64) = p["data"].as_str() {
-                if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
-                    match decode_frame(&bytes) {
-                        Some(f) => {
-                            bad_frames = 0;
-                            *latest.lock() = Some(f);
+            if let Some(m) = FrameGeometry::from_metadata(&p["metadata"]) {
+                hint = m.pixel_size(width, height);
+                if geometry != Some(m) {
+                    log::debug!(
+                        "browser source: viewport {}x{} (scale {}, offset top {}, scroll {},{}), \
+                         frame hint {}x{}",
+                        m.device_width,
+                        m.device_height,
+                        m.page_scale,
+                        m.offset_top,
+                        m.scroll_x,
+                        m.scroll_y,
+                        hint.0,
+                        hint.1
+                    );
+                    geometry = Some(m);
+                }
+            }
+            let Some(b64) = p["data"].as_str() else {
+                continue;
+            };
+            if stats.on {
+                stats.frames += 1;
+                stats.bytes += b64.len() as u64;
+            }
+            // The page re-encoded to exactly the same bytes: the last frame is still current, so
+            // there is nothing to decode, convert or hand to the compositor.
+            if repeats.is_repeat(b64) {
+                if stats.on {
+                    stats.repeats += 1;
+                }
+                stats.log(hint, format);
+                continue;
+            }
+            reserve_scratch(&mut rgb, hint);
+            let Some(n) = decode_base64(b64, &mut payload) else {
+                continue;
+            };
+            match decode_frame(
+                &payload[..n],
+                &mut pool,
+                &mut rgb,
+                jpeg_allowed && format != JPEG,
+                stats.on,
+            ) {
+                Some(decoded) => {
+                    bad_frames = 0;
+                    stats.add(&decoded);
+                    // Every pixel is opaque, so JPEG's missing alpha cannot change the picture.
+                    // Requiring a run of frames keeps an opaque splash screen (or a page that is
+                    // still compositing) from switching a page that is really transparent.
+                    if jpeg_allowed && format != JPEG && decoded.opaque {
+                        opaque_frames += 1;
+                        if opaque_frames >= OPAQUE_FRAMES_BEFORE_JPEG {
+                            format = JPEG;
+                            opaque_frames = 0;
+                            repeats.reset();
+                            log::info!(
+                                "browser source: page is fully opaque; requesting JPEG frames"
+                            );
+                            restart_screencast(
+                                &mut cdp,
+                                &session,
+                                screencast_params(format, width, height, every_nth),
+                            )?;
                         }
-                        None if format == "webp" => {
-                            bad_frames += 1;
-                            if bad_frames >= 3 {
-                                log::warn!("browser source: WebP frames can't be read here, switching this source to PNG");
-                                format = "png";
-                                cdp.call(s, "Page.stopScreencast", json!({}))?;
-                                screencast(&mut cdp, format)?;
-                            }
+                    } else if format != JPEG {
+                        opaque_frames = 0;
+                    }
+                    *latest.lock() = Some(decoded.frame);
+                }
+                None => {
+                    bad_frames += 1;
+                    if stats.on {
+                        stats.failed += 1;
+                    }
+                    if bad_frames >= 3 {
+                        // JPEG failed (or WebP can't be read here): fall back to a lossless
+                        // format, and stop trying JPEG for this source.
+                        let next = if format == JPEG {
+                            jpeg_allowed = false;
+                            lossless_format
+                        } else if format == LOSSLESS_WEBP {
+                            LOSSLESS_PNG
+                        } else {
+                            format
+                        };
+                        if next != format {
+                            log::warn!(
+                                "browser source: {format} frames can't be read here, switching this source to {next}"
+                            );
+                            format = next;
+                            opaque_frames = 0;
+                            repeats.reset();
+                            restart_screencast(
+                                &mut cdp,
+                                &session,
+                                screencast_params(format, width, height, every_nth),
+                            )?;
                         }
-                        None => {}
+                        bad_frames = 0;
                     }
                 }
             }
+            stats.log(hint, format);
         }
     }
     // Close this source's window; the browser itself stays for the other sources.
@@ -702,9 +1284,321 @@ impl Drop for BrowserSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::ImageEncoder as _;
 
     /// The tests share one browser, so they run one at a time.
     static SERIAL: Mutex<()> = Mutex::new(());
+
+    const W: u32 = 24;
+    const H: u32 = 16;
+
+    fn rgba<F: Fn(u32, u32) -> [u8; 4]>(pixel: F) -> Vec<u8> {
+        let mut out = Vec::with_capacity((W * H * 4) as usize);
+        for y in 0..H {
+            for x in 0..W {
+                out.extend_from_slice(&pixel(x, y));
+            }
+        }
+        out
+    }
+
+    fn encode_png(rgba: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut out)
+            .write_image(rgba, W, H, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        out
+    }
+
+    fn encode_webp(rgba: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        image::codecs::webp::WebPEncoder::new_lossless(&mut out)
+            .write_image(rgba, W, H, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        out
+    }
+
+    fn encode_jpeg(rgb: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 95)
+            .encode(rgb, W, H, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        out
+    }
+
+    fn decode(bytes: &[u8], classify: bool) -> Decoded {
+        decode_frame(
+            bytes,
+            &mut FramePool::default(),
+            &mut Vec::new(),
+            classify,
+            false,
+        )
+        .expect("decodes")
+    }
+
+    #[test]
+    fn repeat_filter_drops_identical_payloads_only() {
+        let mut filter = RepeatFilter::default();
+        assert!(!filter.is_repeat("first-frame"));
+        assert!(filter.is_repeat("first-frame"));
+        assert!(!filter.is_repeat("second-frame"));
+        assert!(filter.is_repeat("second-frame"));
+        // A reset (navigation or format change) must not skip the next picture.
+        filter.reset();
+        assert!(!filter.is_repeat("second-frame"));
+    }
+
+    #[test]
+    fn decodes_png_to_bgra_and_keeps_alpha() {
+        let png = encode_png(&rgba(|x, y| {
+            [10, 20, 30, if (x + y) % 2 == 0 { 255 } else { 0 }]
+        }));
+        let f = decode(&png, true);
+        assert_eq!((f.frame.width, f.frame.height), (W, H));
+        // Straight-alpha BGRA: R and B swapped, alpha untouched.
+        assert_eq!(&f.frame.data[..4], &[30, 20, 10, 255]);
+        assert_eq!(&f.frame.data[4..8], &[30, 20, 10, 0]);
+        // Some pixels are transparent, so the page must stay on a lossless format.
+        assert!(!f.opaque);
+    }
+
+    #[test]
+    fn classifies_a_fully_opaque_frame() {
+        let opaque_rgba = rgba(|x, y| [x as u8, y as u8, 90, 255]);
+        let png = encode_png(&opaque_rgba);
+        assert!(decode(&png, true).opaque);
+        // The same picture in WebP is opaque too.
+        assert!(decode(&encode_webp(&opaque_rgba), true).opaque);
+        // Ask for alpha twice: still opaque.
+        assert!(decode(&encode_png(&rgba(|_, _| [1, 2, 3, 255])), true).opaque);
+    }
+
+    #[test]
+    fn decodes_jpeg_straight_to_opaque_bgra() {
+        // A smooth gradient: JPEG's chroma subsampling stays well within the tolerance.
+        let rgb: Vec<u8> = (0..H)
+            .flat_map(|y| (0..W).flat_map(move |x| [(x * 8) as u8, (y * 10) as u8, 100]))
+            .collect();
+        let jpeg = encode_jpeg(&rgb);
+        let f = decode(&jpeg, true);
+        assert_eq!((f.frame.width, f.frame.height), (W, H));
+        // JPEG has no alpha; the BGRA conversion sets it.
+        assert!(f
+            .frame
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|px| px[3] == 255));
+        // The colour is close to the source, in BGRA order.
+        for (i, px) in f.frame.data.as_chunks::<4>().0.iter().enumerate() {
+            let src = &rgb[i * 3..i * 3 + 3];
+            let diff = |a: u8, b: u8| (a as i32 - b as i32).abs();
+            assert!(diff(px[2], src[0]) < 24, "red at {i}");
+            assert!(diff(px[1], src[1]) < 24, "green at {i}");
+            assert!(diff(px[0], src[2]) < 24, "blue at {i}");
+        }
+        // JPEG pixels are opaque by construction; no alpha scan is needed.
+        assert!(f.opaque);
+    }
+
+    #[test]
+    fn jpeg_decoding_reuses_its_buffers() {
+        let jpeg = encode_jpeg(&vec![120u8; (W * H * 3) as usize]);
+        let mut pool = FramePool::default();
+        let mut rgb = Vec::new();
+        let first = decode_frame(&jpeg, &mut pool, &mut rgb, false, true).expect("first");
+        let second = decode_frame(&jpeg, &mut pool, &mut rgb, false, true).expect("second");
+        assert_eq!(first.frame.width, second.frame.width);
+        // The RGB scratch was filled once, then reused (its capacity survives).
+        assert_eq!(rgb.len(), (W * H * 3) as usize);
+        assert!(rgb.capacity() >= rgb.len());
+        assert_eq!(first.frame.data.len(), second.frame.data.len());
+    }
+
+    #[test]
+    fn geometry_uses_the_viewport_as_a_size_hint() {
+        let g = FrameGeometry::from_metadata(&json!({
+            "deviceWidth": 1920,
+            "deviceHeight": 1080,
+            "pageScaleFactor": 1,
+            "offsetTop": 0,
+            "scrollOffsetX": 0,
+            "scrollOffsetY": 0
+        }))
+        .expect("metadata");
+        assert_eq!((g.offset_top, g.scroll_x, g.scroll_y), (0.0, 0.0, 0.0));
+        assert_eq!(g.pixel_size(1920, 1080), (1920, 1080));
+        // maxWidth/maxHeight scale the viewport down; the hint follows.
+        assert_eq!(g.pixel_size(960, 540), (960, 540));
+        let big = FrameGeometry {
+            device_width: 3840,
+            device_height: 2160,
+            ..g
+        };
+        assert_eq!(big.pixel_size(1920, 1080), (1920, 1080));
+        // A malformed metadata block is ignored rather than failing the frame.
+        assert!(FrameGeometry::from_metadata(&json!({})).is_none());
+    }
+
+    /// Diagnostic only: runs the real source for a few seconds on a static and an animated page
+    /// and prints the `FERROUS_CAPTURE_STATS=1` lines (set that in the environment). Run it once
+    /// normally (an opaque animated page ends up on JPEG), then with `FERROUS_BROWSER_LOSSLESS=1`
+    /// for the lossless picture this source used to decode:
+    /// `$env:FERROUS_CAPTURE_STATS='1'; cargo test -p ferrous-capture bench_live_capture -- --ignored --nocapture`
+    #[test]
+    #[ignore = "starts a browser and prints capture stats; run with --ignored --nocapture"]
+    fn bench_live_capture() {
+        struct StderrLogger;
+        impl log::Log for StderrLogger {
+            fn enabled(&self, metadata: &log::Metadata) -> bool {
+                metadata.level() <= log::Level::Info
+            }
+            fn log(&self, record: &log::Record) {
+                eprintln!("[{}] {}", record.level(), record.args());
+            }
+            fn flush(&self) {}
+        }
+        static LOGGER: StderrLogger = StderrLogger;
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let _ = log::set_logger(&LOGGER);
+            log::set_max_level(log::LevelFilter::Info);
+        });
+        let _one = SERIAL.lock();
+        if find_browser().is_none() {
+            eprintln!("no browser; skipping");
+            return;
+        }
+        // Both pages are fully opaque, so the source may switch them to JPEG.
+        let static_page = "data:text/html,<html><body style='margin:0'><div style='width:100vw;height:100vh;background:%23123456'></div></body></html>";
+        let animated_page = "data:text/html,<html><body style='margin:0;background:%23001020'><script>let n=0;setInterval(()=>{document.body.style.background=`rgb(${n++%256},40,80)`},16)</script>";
+        for (label, page) in [("static", static_page), ("animated", animated_page)] {
+            eprintln!("--- {label} page, 1920x1080@60 for 8 s ---");
+            let mut src = BrowserSource::start(page, 1920, 1080, 60, "").expect("start browser");
+            let end = Instant::now() + Duration::from_secs(8);
+            while Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(100));
+                let _ = src.latest_frame();
+            }
+        }
+    }
+
+    /// Diagnostic only: decode cost of the formats the screencast can deliver, on a 1080p
+    /// synthetic page. Run with
+    /// `cargo test -p ferrous-capture bench_decode_paths -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "prints decode timings; run with --ignored --nocapture"]
+    fn bench_decode_paths() {
+        const BW: u32 = 1920;
+        const BH: u32 = 1080;
+        const ITERS: u32 = 20;
+        // A page-like picture: gradient background, a few solid boxes, "text" stripes.
+        let mut rgba = Vec::with_capacity((BW * BH * 4) as usize);
+        for y in 0..BH {
+            for x in 0..BW {
+                let mut px = [
+                    (x * 255 / BW) as u8,
+                    (y * 255 / BH) as u8,
+                    ((x ^ y) & 0xff) as u8,
+                    255,
+                ];
+                if (200..400).contains(&x) && (150..300).contains(&y) {
+                    px = [240, 240, 240, 255];
+                }
+                if (600..1400).contains(&x) && (400..460).contains(&y) {
+                    px = if (x / 8) % 2 == 0 {
+                        [10, 10, 10, 255]
+                    } else {
+                        [250, 250, 250, 255]
+                    };
+                }
+                rgba.extend_from_slice(&px);
+            }
+        }
+        let rgb: Vec<u8> = rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0], p[1], p[2]])
+            .collect();
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(&rgba, BW, BH, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        let mut webp = Vec::new();
+        image::codecs::webp::WebPEncoder::new_lossless(&mut webp)
+            .write_image(&rgba, BW, BH, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 95)
+            .encode(&rgb, BW, BH, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        drop(rgb);
+
+        // The decode this source used before this change: decode to RGBA, then swap in place.
+        fn decode_like_before(bytes: &[u8]) -> Option<VideoFrame> {
+            let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+            let (w, h) = img.dimensions();
+            let mut data = img.into_raw();
+            for px in data.as_chunks_mut::<4>().0.iter_mut() {
+                px.swap(0, 2);
+            }
+            Some(VideoFrame::new(w, h, data))
+        }
+
+        for (name, payload, classify) in [
+            ("webp lossless", &webp, true),
+            ("png", &png, true),
+            ("jpeg q95", &jpeg, false),
+        ] {
+            let mut pool = FramePool::default();
+            let mut scratch = Vec::new();
+            let mut decode_us = 0u64;
+            let mut convert_us = 0u64;
+            let mut wall_us = 0u64;
+            for _ in 0..ITERS {
+                let t = Instant::now();
+                let d =
+                    decode_frame(payload, &mut pool, &mut scratch, classify, true).expect("decode");
+                wall_us += u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX);
+                decode_us += d.decode_us;
+                convert_us += d.convert_us;
+                drop(d);
+            }
+            let mut before_us = 0u64;
+            for _ in 0..ITERS {
+                let t = Instant::now();
+                drop(decode_like_before(payload).expect("decode"));
+                before_us += u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX);
+            }
+            let n = u64::from(ITERS);
+            eprintln!(
+                "{name}: {} KB payload, before {:.2} ms, after {:.2} ms/frame \
+                 (decode {:.2}, convert {:.2})",
+                payload.len() / 1024,
+                before_us as f64 / n as f64 / 1000.0,
+                wall_us as f64 / n as f64 / 1000.0,
+                decode_us as f64 / n as f64 / 1000.0,
+                convert_us as f64 / n as f64 / 1000.0,
+            );
+        }
+
+        // The repeat check is a memcmp of the encoded payload, before any base64/decode work.
+        let mut filter = RepeatFilter::default();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
+        assert!(!filter.is_repeat(&b64));
+        let t = Instant::now();
+        for _ in 0..ITERS {
+            assert!(filter.is_repeat(&b64));
+        }
+        eprintln!(
+            "identical-frame check: {:.3} ms/frame ({} KB base64)",
+            t.elapsed().as_secs_f64() * 1000.0 / f64::from(ITERS),
+            b64.len() / 1024
+        );
+    }
 
     #[test]
     fn renders_page_with_transparent_background() {
@@ -924,6 +1818,156 @@ mod tests {
             }
             eprintln!("{f}: last frame {} bytes", last.len());
             std::fs::write(format!("/tmp/probe.{f}"), &last).unwrap();
+        }
+    }
+
+    /// Diagnostic only: the same opaque page delivered losslessly and as JPEG, compared pixel for
+    /// pixel (the visual-diff check for the JPEG switch). Run with
+    /// `cargo test -p ferrous-capture probe_screencast_jpeg_visual_diff -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "starts a browser and prints a visual diff"]
+    fn probe_screencast_jpeg_visual_diff() {
+        let _one = SERIAL.lock();
+        if find_browser().is_none() {
+            eprintln!("no browser; skipping");
+            return;
+        }
+        let browser = SharedBrowser::acquire().unwrap();
+        const W: u32 = 1280;
+        const H: u32 = 720;
+        // A page with text, a hard-edged gradient and a translucent panel over an opaque body:
+        // the content most likely to show JPEG artifacts.
+        let page = "data:text/html,<body style='margin:0;background:%23101828;color:%23e8eef7'><div style='font:24px sans-serif;padding:32px'>Sharp text 0123456789 - Ferrous browser source</div><div style='margin:8px 32px;width:760px;height:160px;background:linear-gradient(90deg,%23ff0040,%2300a0ff,%23ffee00)'></div><div style='margin:16px 32px;width:420px;height:140px;border-radius:24px;background:rgba(255,255,255,0.18);border:2px solid white'></div></body>";
+        let capture = |format: &str, quality: u32| -> VideoFrame {
+            let (ws, _) = tungstenite::connect(browser.ws_url.as_str()).unwrap();
+            if let MaybeTlsStream::Plain(s) = ws.get_ref() {
+                s.set_read_timeout(Some(Duration::from_millis(200)))
+                    .unwrap();
+            }
+            let mut cdp = Cdp { ws, next_id: 0 };
+            let t = cdp
+                .call(
+                    None,
+                    "Target.createTarget",
+                    json!({ "url": "about:blank", "width": W, "height": H, "newWindow": true }),
+                )
+                .unwrap();
+            let target_id = t["targetId"].as_str().unwrap().to_string();
+            let a = cdp
+                .call(
+                    None,
+                    "Target.attachToTarget",
+                    json!({ "targetId": target_id, "flatten": true }),
+                )
+                .unwrap();
+            let session = a["sessionId"].as_str().unwrap().to_string();
+            let s = Some(session.as_str());
+            cdp.call(s, "Page.enable", json!({})).unwrap();
+            cdp.call(
+                s,
+                "Emulation.setDeviceMetricsOverride",
+                json!({ "width": W, "height": H, "deviceScaleFactor": 1, "mobile": false }),
+            )
+            .unwrap();
+            cdp.call(
+                s,
+                "Emulation.setDefaultBackgroundColorOverride",
+                json!({ "color": { "r": 0, "g": 0, "b": 0, "a": 0 } }),
+            )
+            .unwrap();
+            cdp.call(
+                s,
+                "Page.startScreencast",
+                json!({
+                    "format": format,
+                    "quality": quality,
+                    "maxWidth": W,
+                    "maxHeight": H,
+                    "everyNthFrame": 1
+                }),
+            )
+            .unwrap();
+            cdp.send(s, "Page.navigate", json!({ "url": page }))
+                .unwrap();
+            let end = Instant::now() + Duration::from_secs(3);
+            let mut last = Vec::new();
+            while Instant::now() < end {
+                let Ok(Message::Text(t)) = cdp.ws.read() else {
+                    continue;
+                };
+                let v: Value = serde_json::from_str(&t).unwrap();
+                if v["method"] == "Page.screencastFrame" {
+                    last = base64::engine::general_purpose::STANDARD
+                        .decode(v["params"]["data"].as_str().unwrap())
+                        .unwrap();
+                    cdp.send(
+                        s,
+                        "Page.screencastFrameAck",
+                        json!({ "sessionId": v["params"]["sessionId"] }),
+                    )
+                    .unwrap();
+                }
+            }
+            let _ = cdp.send(None, "Target.closeTarget", json!({ "targetId": target_id }));
+            assert!(!last.is_empty(), "no {format} frame");
+            decode_frame(
+                &last,
+                &mut FramePool::default(),
+                &mut Vec::new(),
+                true,
+                false,
+            )
+            .expect("decodes")
+            .frame
+        };
+
+        let lossless = capture("webp", 100);
+        for quality in [95u32, 100] {
+            let jpeg = capture("jpeg", quality);
+            assert_eq!(
+                (lossless.width, lossless.height),
+                (jpeg.width, jpeg.height),
+                "the two formats must describe the same frame"
+            );
+            let px = lossless.data.as_chunks::<4>().0;
+            let jp = jpeg.data.as_chunks::<4>().0;
+            let mut sum = 0u64;
+            let mut mse = 0f64;
+            let mut max = 0i32;
+            let (mut over8, mut over16) = (0usize, 0usize);
+            for (a, b) in px.iter().zip(jp) {
+                let mut worst = 0i32;
+                for c in 0..3 {
+                    let d = (a[c] as i32 - b[c] as i32).abs();
+                    sum += d as u64;
+                    mse += f64::from(d * d);
+                    worst = worst.max(d);
+                }
+                max = max.max(worst);
+                over8 += usize::from(worst > 8);
+                over16 += usize::from(worst > 16);
+            }
+            let n = (lossless.width * lossless.height) as f64;
+            let mean = sum as f64 / (n * 3.0);
+            let psnr = if mse == 0.0 {
+                f64::INFINITY
+            } else {
+                10.0 * (255.0 * 255.0 * n * 3.0 / mse).log10()
+            };
+            eprintln!(
+                "jpeg q{quality} vs lossless webp ({}x{}): mean abs {mean:.2}/255, max {max}, \
+                 PSNR {psnr:.1} dB, >8 on {:.3}% of pixels, >16 on {:.3}%",
+                lossless.width,
+                lossless.height,
+                over8 as f64 / n * 100.0,
+                over16 as f64 / n * 100.0,
+            );
+            assert!(
+                jp.iter().all(|p| p[3] == 255),
+                "JPEG frames are opaque by construction"
+            );
+            // Diagnostic, but a big regression should not pass unnoticed.
+            assert!(mean < 8.0, "JPEG q{quality} drifted too far from lossless");
         }
     }
 }
