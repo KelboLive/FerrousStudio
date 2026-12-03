@@ -1,0 +1,31 @@
+qt-wgpu-share-spike
+  format=RGBA16F size=640x360 frames=30 readback=true simultaneous=true initial=Uninitialized validation=true
+  adapter: NVIDIA GeForce RTX 4070 Ti SUPER (Dx12, DiscreteGpu)
+  D3D12 debug layer: available (0 stale messages dropped)
+  shared texture created: 640x360 RGBA16F handle=0x618 fence_handle=0x61C luid=00000000:0000F393
+  heap_flags = SHARED | resource_flags = ALLOW_RENDER_TARGET | ALLOW_SIMULTANEOUS_ACCESS
+  D3D11 device opened the shared texture (OpenSharedResource1)
+  frame 0 readback 640x360 RGBA16F:
+    TL(160,90)=F16 bits 3C00 0000 0000 3C00  TR(480,90)=F16 bits 0000 3C00 0000 3C00  BL(160,270)=F16 bits 0000 0000 3C00 3C00  BR(480,270)=F16 bits 3C00 3C00 3C00 3C00
+    moving bar x=0..8 at (4,90)=F16 bits 3C00 3C00 0000 3C00
+  frame 5 readback 640x360 RGBA16F:
+    TL(160,90)=F16 bits 3C00 0000 0000 3C00  TR(480,90)=F16 bits 0000 3C00 0000 3C00  BL(160,270)=F16 bits 0000 0000 3C00 3C00  BR(480,270)=F16 bits 3C00 3C00 3C00 3C00
+    moving bar x=20..28 at (24,90)=F16 bits 3C00 3C00 0000 3C00
+  frame 29 readback 640x360 RGBA16F:
+    TL(160,90)=F16 bits 3C00 0000 0000 3C00  TR(480,90)=F16 bits 0000 3C00 0000 3C00  BL(160,270)=F16 bits 0000 0000 3C00 3C00  BR(480,270)=F16 bits 3C00 3C00 3C00 3C00
+    moving bar x=116..124 at (120,90)=F16 bits 3C00 3C00 0000 3C00
+
+  pixel verification: 30 / 30 frames clean (0 mismatched bytes total)
+  D3D12 validation: 0 errors, 0 warnings (0 messages during the run)
+
+  per-frame CPU cost (microseconds):
+    record+encode: min   79.2  avg  144.5  p50   97.2  p95  342.4  max  772.9
+    queue.submit:  min   78.0  avg  156.2  p50  104.5  p95  430.7  max 1282.6
+    D3D11 readback (wait+copy+map): min  509.6  avg  545.3  p50  529.0  p95  609.7  max  949.2
+    production path (encode+submit+readback if enabled): min  698.1  avg  847.0  p50  730.1  p95 1326.9  max 3006.2
+    CPU pixel verification (test only): min 4847.4  avg 4989.1  p50 4966.9  p95 5315.9  max 5325.9
+
+  evidence image: evidence\readback_rgba16f_frame000.ppm
+  evidence image: evidence\readback_rgba16f_frame005.ppm
+  evidence image: evidence\readback_rgba16f_frame029.ppm
+  result: PASS

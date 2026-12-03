@@ -1,0 +1,31 @@
+qt-wgpu-share-spike
+  format=RGBA8 size=640x360 frames=10 readback=true simultaneous=true initial=Uninitialized validation=true
+  adapter: NVIDIA GeForce RTX 4070 Ti SUPER (Dx12, DiscreteGpu)
+  D3D12 debug layer: available (0 stale messages dropped)
+  shared texture created: 640x360 RGBA8 handle=0x630 fence_handle=0x634 luid=00000000:0000F393
+  heap_flags = SHARED | resource_flags = ALLOW_RENDER_TARGET | ALLOW_SIMULTANEOUS_ACCESS
+  D3D11 device opened the shared texture (OpenSharedResource1)
+  frame 0 readback 640x360 RGBA8:
+    TL(160,90)=RGBA FF 00 00 FF  TR(480,90)=RGBA 00 FF 00 FF  BL(160,270)=RGBA 00 00 FF FF  BR(480,270)=RGBA FF FF FF FF
+    moving bar x=0..8 at (4,90)=RGBA FF FF 00 FF
+  frame 5 readback 640x360 RGBA8:
+    TL(160,90)=RGBA FF 00 00 FF  TR(480,90)=RGBA 00 FF 00 FF  BL(160,270)=RGBA 00 00 FF FF  BR(480,270)=RGBA FF FF FF FF
+    moving bar x=20..28 at (24,90)=RGBA FF FF 00 FF
+  frame 9 readback 640x360 RGBA8:
+    TL(160,90)=RGBA FF 00 00 FF  TR(480,90)=RGBA 00 FF 00 FF  BL(160,270)=RGBA 00 00 FF FF  BR(480,270)=RGBA FF FF FF FF
+    moving bar x=36..44 at (40,90)=RGBA FF FF 00 FF
+
+  pixel verification: 10 / 10 frames clean (0 mismatched bytes total)
+  D3D12 validation: 0 errors, 0 warnings (0 messages during the run)
+
+  per-frame CPU cost (microseconds):
+    record+encode: min   75.4  avg  214.8  p50   87.1  p95  746.7  max  746.7
+    queue.submit:  min   69.7  avg  250.4  p50   99.2  p95 1299.6  max 1299.6
+    D3D11 readback (wait+copy+map): min  285.3  avg  387.7  p50  392.9  p95  697.9  max  697.9
+    production path (encode+submit+readback if enabled): min  462.0  avg  853.8  p50  591.1  p95 2745.2  max 2745.2
+    CPU pixel verification (test only): min 5010.2  avg 5065.3  p50 5048.6  p95 5281.2  max 5281.2
+
+  evidence image: evidence\readback_rgba8_frame000.ppm
+  evidence image: evidence\readback_rgba8_frame005.ppm
+  evidence image: evidence\readback_rgba8_frame009.ppm
+  result: PASS
