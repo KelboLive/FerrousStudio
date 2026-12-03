@@ -16,7 +16,7 @@ use rayon::prelude::*;
 
 pub use ferrous_core::frame::FramePool;
 pub use ferrous_nvenc;
-pub use gpu::{share_window_device, GpuCompositor};
+pub use gpu::{share_window_device, GpuCompositor, PipelineCounters};
 pub use wgpu;
 
 pub struct Composed {
@@ -481,6 +481,23 @@ impl Renderer {
         match &mut self.backend {
             Backend::Gpu(g) => g.take_perf_ms(),
             Backend::Cpu(_) => (None, None),
+        }
+    }
+
+    /// Pipeline work since the last call (compose/filter/NV12 passes, canvas copies, read-backs,
+    /// encoder submits and VRAM gauges). Zero on the CPU path, which allocates nothing per frame.
+    pub fn take_pipeline_counters(&mut self) -> PipelineCounters {
+        match &mut self.backend {
+            Backend::Gpu(g) => g.take_pipeline_counters(),
+            Backend::Cpu(_) => PipelineCounters::default(),
+        }
+    }
+
+    /// The counters the last [`Self::take_pipeline_counters`] call handed out.
+    pub fn pipeline_counters(&self) -> PipelineCounters {
+        match &self.backend {
+            Backend::Gpu(g) => g.pipeline_counters(),
+            Backend::Cpu(_) => PipelineCounters::default(),
         }
     }
 

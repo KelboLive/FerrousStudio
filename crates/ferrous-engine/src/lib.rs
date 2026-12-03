@@ -15,7 +15,7 @@ use ferrous_audio::{AudioEngine, Mixer};
 use ferrous_capture::Source;
 use ferrous_core::{SceneCollection, Settings, SourceConfig, VideoFrame};
 use ferrous_output::{Output, OutputConfig, Target};
-use ferrous_render::{Layer, Renderer};
+use ferrous_render::{Layer, PipelineCounters, Renderer};
 use parking_lot::Mutex;
 
 pub use ferrous_output::OutputStats;
@@ -73,6 +73,9 @@ pub struct FrameSample {
     pub work_ms: f32,
     /// Where it went: see [`FRAME_STAGES`].
     pub stages_ms: [f32; 6],
+    /// GPU time of the main composite pass for the frame collected this tick, when timestamps are
+    /// available (the GPU path; `None` on the CPU path or without timestamp support).
+    pub gpu_ms: Option<f32>,
 }
 
 /// Names of [`FrameSample::stages_ms`].
@@ -120,6 +123,8 @@ struct PerfLog {
     main_reasons: [u32; MAIN_REASONS.len()],
     /// GPU time sums and sample counts (see [`GPU_PASSES`]); a pass is only timed on frames it ran.
     gpu: [(f32, u32); GPU_PASSES.len()],
+    /// Pipeline work counters summed over the interval (see [`ferrous_render::PipelineCounters`]).
+    pipe: PipelineCounters,
 }
 
 /// The GPU passes whose time the perf log reports.
@@ -155,7 +160,13 @@ impl PerfLog {
             main_frames: 0,
             main_reasons: [0; MAIN_REASONS.len()],
             gpu: [(0.0, 0); GPU_PASSES.len()],
+            pipe: PipelineCounters::default(),
         }
+    }
+
+    /// Pipeline work measured this frame (main and vertical compositors together).
+    fn pipeline(&mut self, c: PipelineCounters) {
+        self.pipe += c;
     }
 
     /// Notes whether this frame composed the main canvas, and what kept it on.
@@ -241,6 +252,7 @@ impl PerfLog {
         } else {
             format!("; kept on by: {}", on.join(", "))
         });
+        line.push_str(&format!(" | pipe/frame: {}", self.pipe.summary(n as u64)));
         log::info!("{line}");
         *self = Self::new();
     }
@@ -300,6 +312,10 @@ pub struct EngineStatus {
     pub gpu_wait_ms: f32,
     /// Frames given up because the GPU didn't finish them in time (0 on a healthy system).
     pub gpu_stalls: u64,
+    /// Pipeline work counters accumulated since startup (see `ferrous_render::PipelineCounters`).
+    pub pipeline: PipelineCounters,
+    /// Number of frames `pipeline` covers: divide a counter by it for a per-frame figure.
+    pub pipeline_frames: u64,
 }
 
 struct CachedSource {
@@ -1058,6 +1074,14 @@ impl Engine {
         st.recording_path = outs.record_path.clone();
         st.streaming = output_status(outs.stream.as_ref(), outs.stream_retry.is_some());
         st
+    }
+
+    /// Pipeline work counters accumulated since startup and the frames they cover, for benches
+    /// (`status().pipeline` carries the same snapshot). Subtract two calls and divide by the frame
+    /// difference for a per-frame figure; the VRAM/session fields are the latest gauges.
+    pub fn pipeline_counters(&self) -> (PipelineCounters, u64) {
+        let st = self.shared.status.lock();
+        (st.pipeline, st.pipeline_frames)
     }
 
     pub fn drain_events(&self) -> Vec<EngineEvent> {
@@ -2002,6 +2026,10 @@ fn render_loop(
     let mut perf_log = std::env::var_os("FERROUS_PERF_LOG")
         .filter(|v| !v.is_empty() && v != "0")
         .map(|_| PerfLog::new());
+    // Pipeline counters for the status (benches) and the perf log. Cumulative, so a consumer can
+    // subtract two snapshots; gauges (sessions/VRAM) are always the latest frame's.
+    let mut pipe_total = PipelineCounters::default();
+    let mut pipe_frames = 0u64;
     // The program index and the collection it was taken from (a pointer
     // copy), so a transition can start from the scene as it was.
     let mut last_program: Option<(usize, Arc<SceneCollection>)> = None;
@@ -2949,17 +2977,36 @@ fn render_loop(
                 interval_ms,
                 work_ms: ms,
                 stages_ms: laps.ms,
+                gpu_ms: compositor.last_gpu_ms(),
             });
         }
         max_frame_ms = max_frame_ms.max(ms);
         render_ms_avg = render_ms_avg * 0.95 + ms * 0.05;
+        // Pipeline counters: the work this frame queued (compose/filter/NV12 passes, canvas copies,
+        // read-backs, encoder submits) plus the encoder threads' latest stats. Pulled even when the
+        // perf log is off, so the status/bench snapshot stays current; it allocates nothing.
+        let mut pipe = compositor.take_pipeline_counters();
+        let (main_pass, main_yuv) = compositor.take_perf_ms();
+        let (vert_pass, vert_yuv, vpipe) = match vertical.as_mut() {
+            Some((_, vr)) => {
+                let (pass, yuv) = vr.take_perf_ms();
+                (pass, yuv, vr.take_pipeline_counters())
+            }
+            None => (None, None, PipelineCounters::default()),
+        };
+        // Add the vertical compositor's work. Its gauges are summed, not replaced: both canvases
+        // hold their own encoder slots and NV12 pools.
+        pipe.add_work(&vpipe);
+        pipe.encoder_sessions += vpipe.encoder_sessions;
+        pipe.vram_encoder_bytes += vpipe.vram_encoder_bytes;
+        pipe.vram_nv12_bytes += vpipe.vram_nv12_bytes;
+        pipe.vram_spare_bytes += vpipe.vram_spare_bytes;
+        pipe.vram_bytes += vpipe.vram_bytes;
+        pipe_total += pipe;
+        pipe_frames += 1;
         if let Some(p) = &mut perf_log {
-            let (main_pass, main_yuv) = compositor.take_perf_ms();
-            let (vert_pass, vert_yuv) = vertical
-                .as_mut()
-                .map(|(_, vr)| vr.take_perf_ms())
-                .unwrap_or((None, None));
             p.gpu_passes([main_pass, vert_pass, main_yuv, vert_yuv]);
+            p.pipeline(pipe);
             p.frame(interval_ms, ms, laps.ms, compositor.gpu_wait_ms(), lagged);
         }
         let (in_a_row, total) = compositor.gpu_stalls();
@@ -2985,6 +3032,8 @@ fn render_loop(
             st.gpu_ms = compositor.last_gpu_ms();
             st.gpu_wait_ms = compositor.gpu_wait_ms();
             st.gpu_stalls = total;
+            st.pipeline = pipe_total;
+            st.pipeline_frames = pipe_frames;
             max_frame_ms = 0.0;
             fps_window = (Instant::now(), 0);
         }

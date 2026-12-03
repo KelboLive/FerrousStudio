@@ -14,6 +14,144 @@ use ferrous_core::VideoFrame;
 use crate::gpufx::Fx;
 use crate::Layer;
 
+/// What the pipeline was asked to do, counted per composition (D8's counts).
+///
+/// All fields are plain integers: a sample is `Copy`, so collecting counters never allocates. Work
+/// counters accumulate between [`GpuCompositor::take_pipeline_counters`] calls; the gauge fields
+/// ([`Self::encoder_sessions`] and the VRAM estimate) describe the moment of the call.
+///
+/// `canvas_copies` is the number of `copy_texture_to_texture` calls (the D3D12 `CopyResource` on the
+/// queue) that copy the finished canvas into an encoder slot. `video_processor_blits`,
+/// `frame_repeats`, `repeat_copies`, `idle_holds` and `skipped_frames` come from the encoder thread's
+/// [`ferrous_nvenc::Stats`] deltas, so they trail the render thread by a frame or two.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PipelineCounters {
+    /// Render passes over the canvas (one per `record`, so a pipelined prime counts two submits).
+    pub compose_passes: u64,
+    /// Full-screen filter passes (`GpuFilter`s run over a layer), one per filter.
+    pub filter_passes: u64,
+    /// NV12 conversion render passes (two per conversion: luma and chroma).
+    pub nv12_passes: u64,
+    /// Ingest conversion passes: an NV12 source converted to BGRA before compositing.
+    pub source_nv12_passes: u64,
+    /// Canvas -> encoder slot copies (`copy_texture_to_texture`, one per encoder per frame).
+    pub canvas_copies: u64,
+    /// NVENC worker `CopyResource`s for repeated frames (one per repeat, an upper bound).
+    pub repeat_copies: u64,
+    /// Picture read-backs queued for the CPU (BGRA, preview, or one NV12 frame).
+    pub readbacks: u64,
+    /// `VideoProcessorBlt` calls (one per fresh picture handed to NVENC), from encoder stats.
+    pub video_processor_blits: u64,
+    /// Fresh pictures submitted to an encoder (`GpuEncoder::submitted`).
+    pub encode_submits: u64,
+    /// Frames encoded again because no new picture was composed (static scenes / catch-up).
+    pub frame_repeats: u64,
+    /// Ticks a static-holding Link kept the last picture without encoding.
+    pub idle_holds: u64,
+    /// Frames the render thread left out because the encoder was behind.
+    pub skipped_frames: u64,
+    /// Live in-process encoder sessions on this compositor (gauge).
+    pub encoder_sessions: u64,
+    /// Encoder slot textures: sessions x slots x canvas BGRA (gauge).
+    pub vram_encoder_bytes: u64,
+    /// NVENC NV12 pool plus the NV12 conversion targets and read-back buffers (gauge).
+    pub vram_nv12_bytes: u64,
+    /// Pooled BGRA and NV12 conversion textures kept for reuse (gauge).
+    pub vram_spare_bytes: u64,
+    /// Total of the three pools above (encoder slots + NVENC NV12 pool + spare pools); the canvas
+    /// and preview targets are not counted (gauge).
+    pub vram_bytes: u64,
+}
+
+impl PipelineCounters {
+    /// Adds another sample's work into this one and leaves the gauges alone.
+    pub fn add_work(&mut self, other: &Self) {
+        self.compose_passes += other.compose_passes;
+        self.filter_passes += other.filter_passes;
+        self.nv12_passes += other.nv12_passes;
+        self.source_nv12_passes += other.source_nv12_passes;
+        self.canvas_copies += other.canvas_copies;
+        self.repeat_copies += other.repeat_copies;
+        self.readbacks += other.readbacks;
+        self.video_processor_blits += other.video_processor_blits;
+        self.encode_submits += other.encode_submits;
+        self.frame_repeats += other.frame_repeats;
+        self.idle_holds += other.idle_holds;
+        self.skipped_frames += other.skipped_frames;
+    }
+
+    /// Adds another sample's work into this one. Gauges take `other`'s value: they describe an
+    /// instant, not a sum, so this doubles as "remember the latest resource footprint". Sum work
+    /// from several compositors with [`Self::add_work`] first, then set their gauges explicitly.
+    pub fn accumulate(&mut self, other: &Self) {
+        self.add_work(other);
+        self.encoder_sessions = other.encoder_sessions;
+        self.vram_encoder_bytes = other.vram_encoder_bytes;
+        self.vram_nv12_bytes = other.vram_nv12_bytes;
+        self.vram_spare_bytes = other.vram_spare_bytes;
+        self.vram_bytes = other.vram_bytes;
+    }
+
+    /// The work done since `before`, with `self`'s gauges. Saturates, so a counter reset (a new
+    /// compositor) can't make the difference wrap.
+    pub fn since(&self, before: &Self) -> Self {
+        Self {
+            compose_passes: self.compose_passes.saturating_sub(before.compose_passes),
+            filter_passes: self.filter_passes.saturating_sub(before.filter_passes),
+            nv12_passes: self.nv12_passes.saturating_sub(before.nv12_passes),
+            source_nv12_passes: self
+                .source_nv12_passes
+                .saturating_sub(before.source_nv12_passes),
+            canvas_copies: self.canvas_copies.saturating_sub(before.canvas_copies),
+            repeat_copies: self.repeat_copies.saturating_sub(before.repeat_copies),
+            readbacks: self.readbacks.saturating_sub(before.readbacks),
+            video_processor_blits: self
+                .video_processor_blits
+                .saturating_sub(before.video_processor_blits),
+            encode_submits: self.encode_submits.saturating_sub(before.encode_submits),
+            frame_repeats: self.frame_repeats.saturating_sub(before.frame_repeats),
+            idle_holds: self.idle_holds.saturating_sub(before.idle_holds),
+            skipped_frames: self.skipped_frames.saturating_sub(before.skipped_frames),
+            ..*self
+        }
+    }
+
+    /// A compact per-frame summary (allocates: call it only when logging).
+    pub fn summary(&self, frames: u64) -> String {
+        let n = frames.max(1) as f64;
+        let per = |v: u64| v as f64 / n;
+        let mb = |v: u64| v as f64 / (1024.0 * 1024.0);
+        format!(
+            "compose passes {:.2}, filter passes {:.2}, nv12 passes {:.2}, source nv12 {:.2}, canvas copies {:.2}, repeat copies {:.2}, \
+             readbacks {:.2}, vp blits {:.2}, encode submits {:.2}, repeats {:.2}, idle {:.2}, skipped {:.2}, \
+             sessions {}, vram {:.0} MB (encoder {:.0} / nv12 {:.0} / spare {:.0})",
+            per(self.compose_passes),
+            per(self.filter_passes),
+            per(self.nv12_passes),
+            per(self.source_nv12_passes),
+            per(self.canvas_copies),
+            per(self.repeat_copies),
+            per(self.readbacks),
+            per(self.video_processor_blits),
+            per(self.encode_submits),
+            per(self.frame_repeats),
+            per(self.idle_holds),
+            per(self.skipped_frames),
+            self.encoder_sessions,
+            mb(self.vram_bytes),
+            mb(self.vram_encoder_bytes),
+            mb(self.vram_nv12_bytes),
+            mb(self.vram_spare_bytes),
+        )
+    }
+}
+
+impl std::ops::AddAssign for PipelineCounters {
+    fn add_assign(&mut self, rhs: Self) {
+        self.accumulate(&rhs);
+    }
+}
+
 const SHADER: &str = r#"
 struct Params {
     center: vec4<f32>,   // centre x, y (canvas px), half width, half height
@@ -263,6 +401,18 @@ fn probe_nvenc(device: &wgpu::Device) {
 struct AttachedEncoder {
     enc: ferrous_nvenc::encoder::GpuEncoder,
     slots: Vec<wgpu::Texture>,
+    /// Encoder-thread counters already folded into [`PipelineCounters`].
+    seen: EncoderProgress,
+}
+
+/// The encoder thread's counters as of the last poll (see [`GpuCompositor::poll_encoder_stats`]).
+#[cfg(windows)]
+#[derive(Clone, Copy, Default)]
+struct EncoderProgress {
+    frames: u64,
+    repeats: u64,
+    idle: u64,
+    skipped: u64,
 }
 
 impl GpuCompositor {
@@ -390,7 +540,11 @@ impl GpuCompositor {
                 })
                 .collect();
             let stats = enc.stats.clone();
-            self.encoders.push(AttachedEncoder { enc, slots });
+            self.encoders.push(AttachedEncoder {
+                enc,
+                slots,
+                seen: EncoderProgress::default(),
+            });
             Ok(stats)
         }
         #[cfg(not(windows))]
@@ -447,6 +601,7 @@ impl GpuCompositor {
                 }
                 alive
             });
+            self.poll_encoder_stats();
         }
         #[cfg(not(windows))]
         let _ = pts;
@@ -503,15 +658,44 @@ impl GpuCompositor {
                 },
                 size,
             );
+            self.pipe.canvas_copies += 1;
             // SAFETY: staging a signal on wgpu's own D3D12 queue for its next submit (ours, right after).
             unsafe {
                 if let Some(q) = self.queue.as_hal::<wgpu::hal::api::Dx12>() {
                     q.add_signal_fence(a.enc.ready_fence().clone(), p.value);
                 }
             }
+            self.pipe.encode_submits += 1;
             fed.push((k, p, pts));
         }
         fed
+    }
+
+    /// Folds the encoder threads' counters into [`Self::pipe`]. Deltas, so a poll in `encoders_tick`
+    /// and a later one in `take_pipeline_counters` don't count the same picture twice.
+    #[cfg(windows)]
+    fn poll_encoder_stats(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        for a in &mut self.encoders {
+            let frames = a.enc.stats.frames.load(Relaxed);
+            let repeats = a.enc.stats.repeats.load(Relaxed);
+            let idle = a.enc.stats.idle.load(Relaxed);
+            let skipped = a.enc.stats.skipped.load(Relaxed);
+            self.pipe.video_processor_blits += frames.saturating_sub(a.seen.frames);
+            self.pipe.frame_repeats += repeats.saturating_sub(a.seen.repeats);
+            // Worker::repeat copies the previous NV12 picture into the new pool texture (except when
+            // the next slot is the same one). Counting repeats is the closest measure available
+            // without a PIX trace of the encoder thread.
+            self.pipe.repeat_copies += repeats.saturating_sub(a.seen.repeats);
+            self.pipe.idle_holds += idle.saturating_sub(a.seen.idle);
+            self.pipe.skipped_frames += skipped.saturating_sub(a.seen.skipped);
+            a.seen = EncoderProgress {
+                frames,
+                repeats,
+                idle,
+                skipped,
+            };
+        }
     }
 }
 
@@ -838,6 +1022,14 @@ pub struct GpuCompositor {
     nv12_pool: Vec<Arc<Vec<u8>>>,
     /// The canvas target's view (made once, not every frame).
     target_view: wgpu::TextureView,
+    /// Pipeline work accumulated since the last [`Self::take_pipeline_counters`] call.
+    pipe: PipelineCounters,
+    /// The last counters handed out (for the read-only [`Self::pipeline_counters`]).
+    pipe_last: PipelineCounters,
+    /// Everything since startup, for the opt-in GPU stats log.
+    pipe_total: PipelineCounters,
+    /// `FERROUS_GPU_STATS` read once at startup: the hot path must not look up environment variables.
+    gpu_stats_log: bool,
 }
 
 impl GpuCompositor {
@@ -1089,6 +1281,10 @@ impl GpuCompositor {
             preview_drawn: false,
             nv12_pool: Vec::new(),
             target_view,
+            pipe: PipelineCounters::default(),
+            pipe_last: PipelineCounters::default(),
+            pipe_total: PipelineCounters::default(),
+            gpu_stats_log: std::env::var_os("FERROUS_GPU_STATS").is_some(),
         })
     }
 
@@ -1101,6 +1297,82 @@ impl GpuCompositor {
     /// (None when nothing new, or no timestamp support).
     pub fn take_perf_ms(&mut self) -> (Option<f32>, Option<f32>) {
         (self.perf_pass_ms.take(), self.perf_yuv_ms.take())
+    }
+
+    /// Pipeline work since the last call, with the current encoder/VRAM gauges (D8's counts).
+    ///
+    /// Cheap enough to call every frame: it only adds integers and reads the encoders' atomics; it
+    /// allocates nothing. The perf log and the pipeline bench both poll it once per composition.
+    pub fn take_pipeline_counters(&mut self) -> PipelineCounters {
+        #[cfg(windows)]
+        self.poll_encoder_stats();
+        let mut out = std::mem::take(&mut self.pipe);
+        out.encoder_sessions = self.encoder_count() as u64;
+        let (encoder, nv12, spare) = self.vram_estimate();
+        out.vram_encoder_bytes = encoder;
+        out.vram_nv12_bytes = nv12;
+        out.vram_spare_bytes = spare;
+        // The brief's three pools only (encoder slots + NVENC NV12 pool + spare pools); the canvas
+        // and preview targets are not counted.
+        out.vram_bytes = encoder + nv12 + spare;
+        self.pipe_total.accumulate(&out);
+        self.pipe_last = out;
+        out
+    }
+
+    /// The counters handed out by the last [`Self::take_pipeline_counters`] call.
+    pub fn pipeline_counters(&self) -> PipelineCounters {
+        self.pipe_last
+    }
+
+    /// VRAM estimate for the encoder slots and NV12 pool, the NV12 conversion targets/read-backs,
+    /// and the spare texture pools. All three are gauges; the estimate assumes one mip and BGRA8 /
+    /// NV12 layouts. GPU filter pool textures and live source textures are not included.
+    fn vram_estimate(&self) -> (u64, u64, u64) {
+        let canvas = u64::from(self.width) * u64::from(self.height) * 4;
+        #[cfg(windows)]
+        let mut encoder = 0u64;
+        #[cfg(windows)]
+        for a in &self.encoders {
+            // The shared BGRA canvas slots (three per session; count what wgpu actually wraps).
+            encoder += a.slots.len() as u64 * canvas;
+            // The encoder thread's NV12 pool at the encoded size: 4 + lookahead + B-frames, the
+            // sizing in `ferrous-nvenc`'s `GpuEncoder::new`.
+            let (ow, oh) = a.enc.config.output;
+            let lookahead = if a.enc.config.lookahead { 20 } else { 0 };
+            let bframes = if a.enc.config.codec == ferrous_nvenc::Codec::Av1 {
+                0
+            } else {
+                a.enc.config.bframes.min(4)
+            };
+            let pool = 4 + lookahead + bframes;
+            encoder += u64::from(pool) * u64::from(ow) * u64::from(oh) * 3 / 2;
+        }
+        #[cfg(not(windows))]
+        let encoder = 0u64;
+
+        let mut nv12 = 0u64;
+        if let Some(p) = &self.nv12 {
+            // The two conversion targets: luma (w x h) and interleaved chroma (w/2 x h/2 x 2).
+            nv12 += u64::from(self.width) * u64::from(self.height) * 3 / 2;
+            // Per read-back slot, the luma and chroma buffers (padded rows).
+            nv12 += self.slots.len() as u64
+                * (u64::from(p.y_row) * u64::from(self.height)
+                    + u64::from(p.uv_row) * u64::from(self.height / 2));
+        }
+
+        let mut spare = 0u64;
+        for ((w, h), _, _) in &self.spare {
+            spare += u64::from(*w) * u64::from(*h) * 4;
+        }
+        for set in &self.spare_yuv {
+            let (w, h) = set.size;
+            // Conversion target (BGRA) plus the two source planes.
+            spare += u64::from(w) * u64::from(h) * 4
+                + u64::from(w) * u64::from(h)
+                + u64::from(w) * u64::from(h) / 2;
+        }
+        (encoder, nv12, spare)
     }
 
     /// Milliseconds the last read-back blocked waiting for the GPU.
@@ -1567,6 +1839,7 @@ impl GpuCompositor {
         if self.timing.is_some() && self.yuv_timed_now < YUV_TIMED {
             self.yuv_timed_now += 1;
         }
+        self.pipe.source_nv12_passes += 1;
         self.queue.submit([enc.finish()]);
         self.cache.insert(
             key,
@@ -1723,6 +1996,7 @@ impl GpuCompositor {
             fx.begin_frame(&live_luts);
         }
         let mut fx_encoder = None;
+        let mut filter_passes = 0u64;
         let views: Vec<Option<wgpu::TextureView>> = layers
             .iter()
             .zip(&keys)
@@ -1730,6 +2004,10 @@ impl GpuCompositor {
                 let src = self.view_for((*key)?);
                 if l.filters.is_empty() {
                     return Some(src);
+                }
+                // `fx.run` draws one pass per filter; only count them when the filter pipeline exists.
+                if self.fx.is_some() {
+                    filter_passes += l.filters.len() as u64;
                 }
                 let enc = fx_encoder.get_or_insert_with(|| {
                     self.device
@@ -1750,6 +2028,7 @@ impl GpuCompositor {
                 })
             })
             .collect();
+        self.pipe.filter_passes += filter_passes;
         if let Some(enc) = fx_encoder {
             self.queue.submit([enc.finish()]);
         }
@@ -1848,11 +2127,15 @@ impl GpuCompositor {
         // Only what this frame drew is kept, so a bind group never holds on to a retired texture.
         self.layer_binds.retain(|_, (_, used)| *used == frames);
 
-        // Opt-in diagnostics for tracking GPU-resident resources across a long session.
-        if std::env::var_os("FERROUS_GPU_STATS").is_some() && frames.is_multiple_of(300) {
+        // Opt-in diagnostics for tracking GPU-resident resources across a long session. The env
+        // flag was cached at startup, so this costs one bool test per frame.
+        if self.gpu_stats_log && frames.is_multiple_of(300) {
+            let (encoder, nv12, spare) = self.vram_estimate();
+            let vram = encoder + nv12 + spare;
+            let p = &self.pipe_total;
             #[cfg(windows)]
             log::info!(
-                "GPU stats: {frames} frames, cache {}, shared {}, fences {}, binds {}, spare {}/{}, encoders {}, preview gen {}",
+                "GPU stats: {frames} frames, cache {}, shared {}, fences {}, binds {}, spare {}/{}, encoders {}, preview gen {} | pipe: compose {}, filters {}, nv12 {}, source nv12 {}, canvas copies {}, repeat copies {}, readbacks {}, vp blits {}, encodes {}, repeats {}, idle {}, skipped {} | vram {} MB (encoder {} / nv12 {} / spare {})",
                 self.cache.len(),
                 self.shared.len(),
                 self.fences.len(),
@@ -1861,16 +2144,41 @@ impl GpuCompositor {
                 self.spare_yuv.len(),
                 self.encoders.len(),
                 self.preview_generation,
+                p.compose_passes,
+                p.filter_passes,
+                p.nv12_passes,
+                p.source_nv12_passes,
+                p.canvas_copies,
+                p.repeat_copies,
+                p.readbacks,
+                p.video_processor_blits,
+                p.encode_submits,
+                p.frame_repeats,
+                p.idle_holds,
+                p.skipped_frames,
+                vram / (1024 * 1024),
+                encoder / (1024 * 1024),
+                nv12 / (1024 * 1024),
+                spare / (1024 * 1024),
             );
             #[cfg(not(windows))]
             log::info!(
-                "GPU stats: {frames} frames, cache {}, shared {}, binds {}, spare {}/{}, preview gen {}",
+                "GPU stats: {frames} frames, cache {}, shared {}, binds {}, spare {}/{}, preview gen {} | pipe: compose {}, filters {}, nv12 {}, source nv12 {}, readbacks {} | vram {} MB (encoder {} / nv12 {} / spare {})",
                 self.cache.len(),
                 self.shared.len(),
                 self.layer_binds.len(),
                 self.spare.len(),
                 self.spare_yuv.len(),
                 self.preview_generation,
+                p.compose_passes,
+                p.filter_passes,
+                p.nv12_passes,
+                p.source_nv12_passes,
+                p.readbacks,
+                vram / (1024 * 1024),
+                encoder / (1024 * 1024),
+                nv12 / (1024 * 1024),
+                spare / (1024 * 1024),
             );
         }
 
@@ -1910,6 +2218,7 @@ impl GpuCompositor {
     /// Draws the layers into the canvas and queues the copies into `slot`.
     fn record(&mut self, groups: &[(wgpu::BindGroup, usize)], slot: usize, want_nv12: bool) {
         let nv12 = want_nv12 && self.ensure_nv12();
+        self.pipe.compose_passes += 1;
         let view = self.target_view.clone();
         let mut enc = self.device.create_command_encoder(&Default::default());
         {
@@ -1972,6 +2281,8 @@ impl GpuCompositor {
         if nv12 {
             if let (Some(n), Some((yb, uvb))) = (&self.nv12, &s.planes) {
                 n.encode(&mut enc, yb, uvb, w, h);
+                // Luma and chroma are two full-screen passes.
+                self.pipe.nv12_passes += 2;
             }
         }
         let preview = self.preview_size();
@@ -2052,10 +2363,12 @@ impl GpuCompositor {
         };
         if bgra {
             map(&s.bgra);
+            self.pipe.readbacks += 1;
         }
         if preview.is_some() {
             if let Some((b, ..)) = &s.preview {
                 map(b);
+                self.pipe.readbacks += 1;
             }
         }
         if let Some(ts) = &s.ts {
@@ -2065,6 +2378,8 @@ impl GpuCompositor {
             if let Some((yb, uvb)) = &s.planes {
                 map(yb);
                 map(uvb);
+                // The pair is one picture read-back.
+                self.pipe.readbacks += 1;
             }
         }
         s.expect = expect;
@@ -2907,6 +3222,61 @@ mod tests {
         g.discard_pending();
         let (piped, _) = g.compose_pipelined(&[layer(&frames[0])], Vec::new(), false);
         assert_eq!(sync.data, piped.data);
+    }
+
+    #[test]
+    fn pipeline_counters_count_passes_and_readbacks() {
+        let Some(mut g) = gpu(64, 48) else { return };
+        let frames = scene();
+        let filter = crate::filters::GpuFilter::Scroll { dx: 1.0, dy: 0.0 };
+        let filtered = [Layer {
+            frame: &frames[0],
+            transform: Transform::default(),
+            filters: std::slice::from_ref(&filter),
+        }];
+        let _ = g.compose(&filtered);
+        let c = g.take_pipeline_counters();
+        assert_eq!(c.compose_passes, 1, "one canvas render pass");
+        assert_eq!(c.filter_passes, 1, "one filter pass");
+        assert!(c.readbacks >= 1, "the BGRA picture is read back");
+        assert_eq!(c.encoder_sessions, 0, "no encoder attached");
+        assert_eq!(c.vram_bytes, 0, "no encoder slots, NV12 pool or spares yet");
+        assert_eq!(c.canvas_copies, 0, "no encoder slot to copy into");
+
+        // Counters reset per take, so a plain frame reports no filter work.
+        let plain = [layer(&frames[1])];
+        let _ = g.compose(&plain);
+        let c = g.take_pipeline_counters();
+        assert_eq!(c.compose_passes, 1);
+        assert_eq!(c.filter_passes, 0);
+    }
+
+    #[test]
+    fn pipeline_counter_since_ignores_history_and_keeps_gauges() {
+        let before = PipelineCounters {
+            compose_passes: 3,
+            canvas_copies: 2,
+            ..Default::default()
+        };
+        let after = PipelineCounters {
+            compose_passes: 5,
+            canvas_copies: 2,
+            encoder_sessions: 1,
+            vram_bytes: 4096,
+            ..before
+        };
+        let d = after.since(&before);
+        assert_eq!(d.compose_passes, 2);
+        assert_eq!(d.canvas_copies, 0);
+        assert_eq!(d.encoder_sessions, 1);
+        assert_eq!(d.vram_bytes, 4096);
+
+        // Summing work leaves the gauges from the compositor that owns them.
+        let mut total = after;
+        total.add_work(&PipelineCounters::default());
+        assert_eq!(total.vram_bytes, 4096);
+        assert_eq!(total.encoder_sessions, 1);
+        assert_eq!(total.compose_passes, 5);
     }
 
     /// Shrinking must average the source, not skip over it: 1-pixel white lines every 4th pixel,

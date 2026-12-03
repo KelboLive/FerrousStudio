@@ -1,10 +1,12 @@
 //! Render-loop frame pacing and per-stage cost under a realistic load.
-//! `cargo run --release -p ferrous-engine --example render_bench -- [secs] [cpu|gpu] [light|heavy]`
+//! `cargo run --release -p ferrous-engine --example render_bench -- [secs] [cpu|gpu] [light|heavy|4k]`
 //!
 //! light: 1080p60 canvas, a moving full-screen source (stand-in for game
 //!        capture), a scaled overlay, text, preview on.
 //! heavy: light + 1080x1920 vertical canvas + an Ferrous Link JPEG output
 //!        with a receiver attached (shares the CPU, like a real setup).
+//! 4k:    3840x2160 canvas -> 1080p output (the P0-6 shape); the pipeline line reports the
+//!        per-frame compose pass GPU time and canvas copies so that change can be measured.
 #![allow(clippy::field_reassign_with_default)]
 use std::time::Duration;
 
@@ -23,11 +25,16 @@ fn main() {
     let a: Vec<String> = std::env::args().collect();
     let secs: u64 = a.get(1).and_then(|s| s.parse().ok()).unwrap_or(10);
     let gpu = a.get(2).is_some_and(|s| s == "gpu");
-    let heavy = a.get(3).is_some_and(|s| s == "heavy");
+    let scene = a.get(3).map(String::as_str).unwrap_or("light");
+    let heavy = scene == "heavy";
+    // 4K canvas -> 1080p output: the shape P0-6 changes, kept here so the pipeline counters can
+    // show the compose pass and copy cost at both ends of that decision.
+    let uhd = scene == "4k";
+    let (base_w, base_h) = if uhd { (3840, 2160) } else { (1920, 1080) };
     let mut settings = Settings::default();
     settings.video = VideoSettings {
-        base_width: 1920,
-        base_height: 1080,
+        base_width: base_w,
+        base_height: base_h,
         output_width: 1920,
         output_height: 1080,
         fps: 60,
@@ -68,8 +75,8 @@ fn main() {
     scenes.add_item(
         "Game",
         SourceConfig::TestPattern {
-            width: 1920,
-            height: 1080,
+            width: base_w,
+            height: base_h,
         },
     );
     let cam = scenes.add_item(
@@ -100,8 +107,8 @@ fn main() {
         .find(|i| i.id == cam)
     {
         i.transform = Transform {
-            x: 1380.0,
-            y: 760.0,
+            x: base_w as f32 - 540.0,
+            y: base_h as f32 - 320.0,
             scale_x: 0.8,
             scale_y: 0.8,
             ..Default::default()
@@ -127,9 +134,11 @@ fn main() {
         )
     });
     std::thread::sleep(Duration::from_secs(3)); // warm up
+    let (pipe_before, pipe_frames_before) = engine.pipeline_counters();
     let lag0 = engine.status().lagged_frames;
     std::thread::sleep(Duration::from_secs(secs));
     let st = engine.status();
+    let (pipe_after, pipe_frames_after) = engine.pipeline_counters();
     let ft = engine.frame_times();
     let n = (secs as usize * 60).min(ft.len());
     let ft = &ft[ft.len() - n..];
@@ -140,11 +149,12 @@ fn main() {
     let isd = (iv.iter().map(|x| (x - imean).powi(2)).sum::<f32>() / iv.len() as f32).sqrt();
     let late = iv.iter().filter(|x| **x > 16.67 * 1.5).count();
     println!(
-        "{} {:<5} | {} | frame interval {imean:.2} ms (sd {isd:.2}, p99 {:.1}, max {:.1}), >25ms: {late} | work mean {wmean:.2} p99 {:.1} max {:.1} ms | lagged {}",
+        "{} {:<5} | {} | frame interval {imean:.2} ms (sd {isd:.2}, p99 {:.1}, max {:.1}), >25ms: {late} | work mean {wmean:.2} p95 {:.2} p99 {:.2} max {:.2} ms | lagged {}",
         if gpu { "GPU" } else { "CPU" },
-        if heavy { "heavy" } else { "light" },
+        if uhd { "4k" } else if heavy { "heavy" } else { "light" },
         st.renderer,
         pct(&mut iv, 0.99), iv.last().copied().unwrap_or(0.0),
+        pct(&mut wk.clone(), 0.95),
         pct(&mut wk.clone(), 0.99), { wk.sort_by(|a, b| a.partial_cmp(b).unwrap()); wk.last().copied().unwrap_or(0.0) },
         st.lagged_frames - lag0,
     );
@@ -156,5 +166,22 @@ fn main() {
             pct(&mut v, 0.99),
             v.last().copied().unwrap_or(0.0)
         );
+    }
+    let mut gpu: Vec<f32> = ft.iter().filter_map(|f| f.gpu_ms).collect();
+    if !gpu.is_empty() {
+        let m = mean(&gpu);
+        println!(
+            "    {:<18} mean {m:6.2} ms  p95 {:6.2}  max {:6.2}",
+            "compose GPU",
+            pct(&mut gpu, 0.95),
+            gpu.last().copied().unwrap_or(0.0)
+        );
+    }
+    let pipe_frames = pipe_frames_after.saturating_sub(pipe_frames_before);
+    let pipe = pipe_after.since(&pipe_before);
+    if pipe_frames == 0 {
+        println!("    pipe/frame: counters unavailable (render thread not sampling)");
+    } else {
+        println!("    pipe/frame: {}", pipe.summary(pipe_frames));
     }
 }
