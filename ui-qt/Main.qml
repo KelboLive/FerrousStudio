@@ -104,6 +104,7 @@ ApplicationWindow {
                || root.toastText !== ""
                || root.viewMenuOpen
                || previewPanel.overlayItemOpen
+               || setupDialog.visible
     }
 
     // The VST3 editor is a native child HWND over `vst3Panel.editorItem`, so it
@@ -117,6 +118,7 @@ ApplicationWindow {
                || root.toastText !== ""
                || root.viewMenuOpen
                || previewPanel.overlayItemOpen
+               || setupDialog.visible
     }
 
     onNativeFallbackChanged: {
@@ -490,6 +492,7 @@ ApplicationWindow {
             onSaveLayoutRequested: dockLayout.save()
             onRestoreLayoutRequested: dockLayout.restore()
             onResetLayoutRequested: dockLayout.resetToDefault()
+            onSetupRequested: setupDialog.openDialog()
         }
 
         // KDDockWidgets owns this area: tabs, floating native windows, nested
@@ -1580,11 +1583,202 @@ ApplicationWindow {
                 Theme.style = Theme.Style.Graphite
                 break
             case 98:
-                console.log("[verify] controls/mixer evidence done | replay:",
+                // ---- Setup & Benchmark: Auto-tune this PC ------------------
+                // Availability, the config the dialog would send, and the
+                // event-kind mapping. The injected phases only drive the
+                // real mapping code; no sweep is started here.
+                console.log("[verify] autotune:", autotuneBridge.report())
+                console.log("[verify] autotune config:", autotuneBridge.configJson)
+                console.log("[verify] autotune phase mapping:",
+                            autotuneBridge.injectPhaseForVerify(1, 0, 0, ""),
+                            autotuneBridge.progress,
+                            "|",
+                            autotuneBridge.injectPhaseForVerify(3, 2, 8, "NVENC H.264 p5"),
+                            autotuneBridge.progress,
+                            autotuneBridge.phaseText,
+                            "|",
+                            autotuneBridge.injectPhaseForVerify(4, 2, 8, ""),
+                            autotuneBridge.progress,
+                            "|",
+                            autotuneBridge.injectPhaseForVerify(5, 0, 0, ""),
+                            autotuneBridge.progress)
+                autotuneBridge.discardResult()
+                root.verifyWaitTicks = 0
+                setupDialog.openDialog()
+                break
+            case 99:
+                dockLayout.captureRoot(verifyDir + "/57-setup-autotune-graphite.png")
+                console.log("[verify] setup dialog open:", setupDialog.visible,
+                            "| phase:", autotuneBridge.phase,
+                            "| advanced:", setupDialog.advancedOpen)
+                break
+            case 100:
+                // The documented disabled run: DONE at once, FFmpeg untouched,
+                // chosen == null and one "disabled" note.
+                {
+                    const started = autotuneBridge.startWithConfig("{\"enabled\": false}")
+                    console.log("[verify] autotune disabled run accepted:", started,
+                                "| phase:", autotuneBridge.phase,
+                                "| running:", autotuneBridge.running,
+                                "| handle:", autotuneBridge.handleLive)
+                    if (!started)
+                        console.log("[verify] autotune start error:", autotuneBridge.errorText)
+                }
+                break
+            case 101:
+                if (autotuneBridge.running && root.verifyWaitTicks < 10) {
+                    root.verifyWaitTicks += 1
+                    root.verifyStep = 100 // re-enter this wait on the next tick
+                    console.log("[verify] autotune waiting for the disabled run:",
+                                autotuneBridge.phase, autotuneBridge.statusText)
+                } else {
+                    console.log("[verify] autotune disabled result:",
+                                autotuneBridge.resultReport(),
+                                "|", autotuneBridge.statusText,
+                                "| handle:", autotuneBridge.handleLive,
+                                "| enabled:", autotuneBridge.result.enabled)
+                    dockLayout.captureRoot(verifyDir + "/58-setup-autotune-disabled.png")
+                }
+                break
+            case 102:
+                // A rejected config must not disturb the state or the result.
+                {
+                    const beforeRunning = autotuneBridge.running
+                    const accepted = autotuneBridge.startWithConfig(
+                                "{\"width\": 100, \"height\": 100}")
+                    console.log("[verify] autotune invalid config rejected:", !accepted,
+                                "| accepted:", accepted,
+                                "| running before:", beforeRunning,
+                                "| running after:", autotuneBridge.running,
+                                "| handle:", autotuneBridge.handleLive,
+                                "| result kept:", autotuneBridge.hasResult,
+                                "| error:", autotuneBridge.errorText)
+                }
+                break
+            case 103:
+                // Parser/table evidence without a 30-95 s hardware sweep. The
+                // labels say "(fixture)" so a screenshot cannot be mistaken for
+                // a measurement; the document goes through the same mapping a
+                // real DONE event does.
+                {
+                    const fixture = {
+                        "schema": "ferrous.autotune/1",
+                        "generated_unix_secs": 1764800000,
+                        "enabled": true,
+                        "host": { "os": "windows", "arch": "x86_64", "cpu_threads": 24,
+                                  "ffmpeg_version": "n7.1" },
+                        "config": { "width": 1920, "height": 1080, "fps": 60,
+                                    "clip_secs": 2.0 },
+                        "quality_metric": "vmaf",
+                        "quality_target": 93,
+                        "candidates": [
+                            { "label": "NVENC H.264 p5 (fixture)", "encoder": "h264_nvenc",
+                              "codec": "h264", "vendor": "nvidia", "width": 1920,
+                              "height": 1080, "target_fps": 60, "achieved_fps": 168.4,
+                              "speed_x": 2.81, "status": "ok", "reason": "",
+                              "measured_bitrate_kbps": 9840, "quality_metric": "vmaf",
+                              "quality_value": 95.2, "quality_target": 93,
+                              "meets_quality": true },
+                            { "label": "NVENC H.265 p6 (fixture)", "encoder": "hevc_nvenc",
+                              "codec": "hevc", "vendor": "nvidia", "width": 1920,
+                              "height": 1080, "target_fps": 60, "achieved_fps": 121.0,
+                              "speed_x": 2.02, "status": "ok", "reason": "",
+                              "measured_bitrate_kbps": 7410, "quality_metric": "vmaf",
+                              "quality_value": 96.1, "quality_target": 93,
+                              "meets_quality": true },
+                            { "label": "libx264 veryfast (fixture)", "encoder": "libx264",
+                              "codec": "h264", "vendor": "cpu", "width": 1920,
+                              "height": 1080, "target_fps": 60, "achieved_fps": 74.2,
+                              "speed_x": 1.24, "status": "ok", "reason": "",
+                              "measured_bitrate_kbps": 10950, "quality_metric": "vmaf",
+                              "quality_value": 94.0, "quality_target": 93,
+                              "meets_quality": true }
+                        ],
+                        "skipped": [ { "encoder": "av1_nvenc",
+                                       "reason": "no AV1 encode device" } ],
+                        "chosen": {
+                            "label": "NVENC H.264 p5 (fixture)", "encoder": "h264_nvenc",
+                            "codec": "h264", "vendor": "nvidia", "preset": "p5",
+                            "rate_control": "cbr", "quality_setting": "cbr 10000 kbps",
+                            "quality_metric": "vmaf", "quality_value": 95.2,
+                            "quality_target": 93, "width": 1920, "height": 1080,
+                            "target_fps": 60, "achieved_fps": 168.4, "speed_x": 2.81,
+                            "headroom": 2.81, "first_packet_ms": 41,
+                            "dropped_frames_realtime": 0,
+                            "measured_bitrate_kbps": 9840,
+                            "settings": { "encoder": "h264_nvenc", "rate_control": "cbr",
+                                          "bitrate_kbps": 10000, "quality": 20,
+                                          "preset": "p5", "keyframe_interval_secs": 2,
+                                          "b_frames": 2, "custom_args": "" },
+                            "rationale": [ "Fastest encoder with VMAF above the target.",
+                                           "2.81x real time leaves headroom for the compositor.",
+                                           "NVENC keeps the CPU free for capture." ]
+                        },
+                        "notes": [ "Fixture document: parser and table check only." ],
+                        "runtime_secs": 41.2
+                    }
+                    const loaded = autotuneBridge.loadResultForVerify(JSON.stringify(fixture))
+                    console.log("[verify] autotune fixture loaded:", loaded,
+                                "|", autotuneBridge.resultReport(),
+                                "| rationale:",
+                                autotuneBridge.chosen.rationale !== undefined)
+                    // The patch Apply would merge into the engine settings:
+                    // encoder sections + output size/fps only (no stream key).
+                    console.log("[verify] autotune apply patch:",
+                                autotuneBridge.applyPatchForVerify())
+                }
+                break
+            case 104:
+                Theme.style = Theme.Style.Glass
+                Theme.glassLevel = 2
+                break
+            case 105:
+                dockLayout.captureRoot(verifyDir + "/59-setup-autotune-glass.png")
+                console.log("[verify] setup dialog glass:", setupDialog.visible,
+                            "| rows:", autotuneBridge.rows.length,
+                            "| warnings:", autotuneBridge.warnings.length,
+                            "| canApply:", autotuneBridge.canApply)
+                Theme.style = Theme.Style.Broadcast
+                break
+            case 106:
+                dockLayout.captureRoot(verifyDir + "/60-setup-autotune-broadcast.png")
+                console.log("[verify] setup dialog broadcast:", setupDialog.visible,
+                            "| chosen:", autotuneBridge.chosen.label,
+                            "|", autotuneBridge.chosen.bitrate)
+                Theme.style = Theme.Style.Graphite
+                break
+            case 107:
+                {
+                    // Cancel with no run in flight is a no-op, and Apply must be
+                    // refused while the engine is not running. The refusal uses
+                    // the bridge's real guard; the override only makes the
+                    // "engine not running" branch reachable in a live run.
+                    const cancelled = autotuneBridge.cancel()
+                    const forced = autotuneBridge.verifySetEngineReady(false)
+                    const applied = autotuneBridge.applyRecommended()
+                    console.log("[verify] autotune cancel before start:", cancelled,
+                                "| override:", forced,
+                                "| apply refused:", !applied,
+                                "| state:", autotuneBridge.applyState,
+                                "| text:", autotuneBridge.applyText,
+                                "| handle:", autotuneBridge.handleLive)
+                    autotuneBridge.verifySetEngineReady(true)
+                    setupDialog.closeDialog()
+                }
+                break
+            case 108:
+                console.log("[verify] autotune after dialog close:",
+                            autotuneBridge.report(),
+                            "| running:", autotuneBridge.running,
+                            "| handle:", autotuneBridge.handleLive,
+                            "| result kept:", autotuneBridge.hasResult)
+                autotuneBridge.discardResult()
+                console.log("[verify] controls/mixer/autotune evidence done | replay:",
                             root.verifyReplayStarted,
                             "| invalid stream rejected:", root.verifyStreamRejected,
                             "| controls:", controlsBridge.available,
-                            "| mixer:", mixerBridge.available)
+                            "| mixer:", mixerBridge.available,
+                            "| autotune:", autotuneBridge.available)
                 verifyTimer.stop()
                 Qt.quit()
                 break
@@ -1749,5 +1943,12 @@ ApplicationWindow {
             }
             root.verifyStep += 1
         }
+    }
+
+    // Setup & Benchmark (Auto-tune this PC). A Popup in the overlay layer, not
+    // a dock: it is deliberately absent from the KDDW manifest and the dock
+    // schema. View → Setup & Benchmark… opens it.
+    SetupDialog {
+        id: setupDialog
     }
 }

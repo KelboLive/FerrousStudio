@@ -27,6 +27,7 @@ Rectangle {
     signal saveLayoutRequested()
     signal restoreLayoutRequested()
     signal resetLayoutRequested()
+    signal setupRequested()
 
     function openViewMenu() {
         viewMenu.open()
@@ -275,6 +276,13 @@ Rectangle {
                     border.width: 1
                     border.color: Theme.border
                 }
+
+                MenuItem {
+                    text: "Setup & Benchmark…"
+                    onTriggered: root.setupRequested()
+                }
+
+                MenuSeparator { }
 
                 MenuItem {
                     text: "Browser dock"

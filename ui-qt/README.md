@@ -33,6 +33,13 @@ virtual-camera through the output ABI, and `MixerBridge` is the mixer channel
 model over `ferrous_audio_snapshot`. See “Controls dock (engine outputs)” and
 “Mixer dock (engine audio)”.
 
+**Setup & Benchmark** (View → Setup & Benchmark…) is the first piece of the Qt
+Setup wizard: a QML dialog that runs the bounded auto-tune sweep through
+`ferrous_autotune_ffi.dll`, shows phase/progress, presents the recommendation and
+applies it through `ferrous_engine_apply_settings_async` on request. It is a
+Popup, not a dock: the dock manifest and schema are unchanged. See “Setup &
+Benchmark (Auto-tune this PC)”.
+
 The shell still starts and renders without the DLL: the engine chip reports
 `engine: not built`, the preview keeps rendering its local shared texture, and
 every other control works.
@@ -176,6 +183,18 @@ copy /Y target\release\ferrous_vst3_ffi.dll ui-qt\build\
 ```
 
 A missing VST3 DLL is non-fatal (the dock reports “VST3 bridge unavailable”).
+
+The Setup dialog needs `ferrous_autotune_ffi.dll` beside the exe (also loaded
+with `QLibrary`, so a missing copy only disables Auto-tune). The header is
+`crates/ferrous-autotune-ffi/include/ferrous_autotune.h`:
+
+```bat
+cargo build --release -p ferrous-autotune-ffi
+copy /Y target\release\ferrous_autotune_ffi.dll ui-qt\build\
+```
+
+CMake copies it when present and `package-qt.ps1` stages and checks it with the
+other three FFI DLLs.
 
 ## Deploy and run
 
@@ -1317,6 +1336,191 @@ qml: [verify-restore] vst3 dock: true floating: true loaded: true params: 6
   plugin (the ABI has no separate `set_state`); this is intentional, and the
   editor is closed first.
 
+## Setup & Benchmark (Auto-tune this PC)
+
+`SetupDialog.qml` is the dialog and `autotunebridge.{h,cpp}` is the C++ side
+(context property `autotuneBridge`). It is not a dock. It runs the bounded sweep
+from `crates/ferrous-autotune-ffi` — the **recommendation** step of the Setup
+wizard — shows progress, and applies the chosen `EncoderSettings` only when the
+user presses Apply.
+
+### Dialog
+
+A QML `Popup` in the main window's `Overlay.overlay` layer (modal, Esc closes).
+Being in-scene, `--verify`'s root-window capture includes it, and the Browser
+page / VST3 editor are hidden while it is visible (`setupDialog.visible` is part
+of the two airspace guard bindings in `Main.qml`). It is deliberately absent
+from `Main.qml`'s KDDW panel manifest and from `DockLayoutController`, so the
+`ferrous.dock-layout` schema stays at v7.
+
+| Region | Content |
+|---|---|
+| header | “Setup & Benchmark”, subtitle, ABI chip, Close |
+| system summary | renderer string, engine version, auto-tune version, DLL name |
+| sweep | one-line config summary + **Advanced** expander |
+| advanced | resolution, frame rate, clip length, headroom, time budget, rate control, quality |
+| actions | Start sweep / Cancel, apply result text |
+| progress | phase chip, status line, elapsed, determinate bar or indeterminate sweep |
+| results | chosen card (label, encoder, resolution, fps, bitrate, quality, speed, headroom, rationale), candidate table (encoder/resolution/fps/bitrate/quality/status), notes/skipped warnings |
+| footer | policy note, run state, **Apply**, **Discard** |
+
+The dialog shows no stream keys (the auto-tune config/result contain only
+encoder settings and measurements). Type sizes are integers: Qt 6.8.3 `qml.exe`
+rejects fractional `font.pixelSize` at load time.
+
+### ABI and threading
+
+Every entry point is resolved explicitly with `QLibrary`
+(`QLibrary::PreventUnloadHint`) from:
+
+1. `FERROUS_AUTOTUNE_DLL` (file or directory);
+2. `<exe dir>\ferrous_autotune_ffi.dll`;
+3. `<exe dir>\..\..\target\{release,debug}\ferrous_autotune_ffi.dll`;
+4. `target\release\ferrous_autotune_ffi.dll` from the working directory.
+
+`ferrous_autotune_abi_version() >> 16 == 1` (exactly `0x00010000`) is required;
+a missing/incomplete DLL leaves `available == false` and `detail` lists the
+paths tried plus the `cargo build` line. The dialog reports “Auto-tune bridge
+unavailable” and the rest of the shell is unchanged.
+
+| Export | Use |
+|---|---|
+| `ferrous_autotune_abi_version`, `_version_string` | availability, ABI check, header line |
+| `ferrous_autotune_default_config_json` | initial advanced-form values and the `base` template |
+| `ferrous_autotune_start`, `_cancel`, `_free`, `_state` | run lifecycle |
+| `ferrous_autotune_poll_event` | bounded event drain (16 per poll) |
+| `ferrous_autotune_result_json` | fallback when the DONE event text is unusable |
+| `ferrous_autotune_last_error`, `_string_free` | error text / release every Rust string |
+
+Threading: the sweep runs on the library's own `ferrous-autotune` worker. The
+notify callback is a static thunk that does **one** queued
+`QMetaObject::invokeMethod(self, &AutotuneBridge::wake, Qt::QueuedConnection)`
+and returns; it never touches a QObject, never blocks and never calls `free`.
+`wake()` is connected to `poll()` with a queued connection, so it only wakes the
+poller. Qt removes a queued call whose receiver was destroyed, and the callback
+cannot run after `ferrous_autotune_free` returns — which happens before QObject
+teardown.
+
+Polling is **one** `QTimer` at 33 ms (~30 Hz), started by `start()` and stopped
+by the terminal event. There is no second event pump and no `start`-time
+blocking: `ferrous_autotune_start` validates the config on the caller's thread
+and returns at once.
+
+The handle is released by `releaseHandle()` on DONE, FAILED and CANCELLED (so
+the one-enabled-run-per-process slot is free again), and in the destructor
+(`free` cancels and waits up to ~3 s). Closing the dialog while a run is in
+flight calls `cancel()`; the fixed result stays readable.
+
+### Event mapping
+
+| Event | `phase` | `progress` | `statusText` |
+|---|---|---|---|
+| `EV_PROBING` | `PROBING` | -1 (indeterminate) | locating FFmpeg / testing encoders |
+| `EV_PREPARING` | `PREPARING` | -1 | building the lossless reference clip |
+| `EV_ENCODING` | `ENCODING` | `(done + 0.5) / total` | `Encoding <label> (<done+1> of <total>)` |
+| `EV_MEASURING` | `MEASURING` | `(done + 0.5) / total` | `Measuring quality (<n> of <total>)` |
+| `EV_VERIFYING` | `VERIFYING` | -1 | verifying finalists at real time |
+| `EV_DONE` | `DONE` | 1.0 | recommendation ready in `<elapsed>` s |
+| `EV_FAILED` | `FAILED` | -1 | sweep failed, `errorText` = message |
+| `EV_CANCELLED` | `CANCELLED` | -1 | cancelled after `<elapsed>` s |
+
+`phaseText` adds the candidate detail (`ENCODING 3/8 - NVENC H.264 p5`) and
+`phaseLabel`/`phaseDone`/`phaseTotal` expose the raw fields. `elapsedMs` is the
+wall clock of the run; `droppedEvents` counts progress events the bounded queue
+lost (the bridge drains 16 per poll at 30 Hz, so a normal run loses none).
+
+### Config JSON
+
+`start()` sends the advanced values merged into the library's default `base`:
+
+```json
+{ "enabled": true, "width": 1920, "height": 1080, "fps": 60,
+  "clip_secs": 2.0, "headroom": 1.2, "time_budget_secs": 75.0,
+  "base": { "encoder": "libx264", "rate_control": "Quality", "bitrate_kbps": 40000,
+            "quality": 20, "preset": "veryfast", "keyframe_interval_secs": 2,
+            "b_frames": 2, "custom_args": "" } }
+```
+
+`base.rate_control`/`base.quality` come from the dialog; the rest of `base` is
+the library default (the sweep overwrites encoder/preset per candidate). The
+properties clamp to the documented ranges (320x180 minimum clip, 1–240 fps,
+0.5–60 s clip, 10–300 s budget, 1–51 quality); a config the library rejects is
+reported by `ferrous_autotune_last_error` and `startWithConfig()` returns false
+**without** starting a handle or clearing the previous result.
+
+### Result mapping
+
+`result` is the parsed `ferrous.autotune/1` document (non-destructive; it is
+captured from the DONE event, with `result_json` as fallback). On top of it:
+
+- `chosen` — formatted map: `label`, `encoder`, `codec`, `vendor`,
+  `rateControl`, `qualitySetting`, `width`, `height`, `resolution`, `fps`,
+  `achievedFps`, `speedX`, `headroom`, `firstPacketMs`, `droppedFrames`,
+  `bitrate`, `quality`, `qualityMetric`, `rationale`, `settings`;
+- `rows` — one formatted row per candidate (`label`, `encoder`, `resolution`,
+  `fps`, `bitrate`, `quality`, `status`, `meets`, `reason`, `chosen`);
+- `warnings` — `skipped[]` entries, failed candidate reasons, `notes[]`, and
+  “no candidate met the target” when `chosen` is null;
+- `runtimeSecs`.
+
+`quality` reads `VMAF 95.2 / 93.0` (or `SSIM … dB`, or `-` when neither was
+measured); `bitrate` prefers `measured_bitrate_kbps` over `bitrate_kbps`.
+
+### Apply
+
+`applyRecommended()` is refused while a sweep is running, without a result, or
+when the engine is not running (`EngineBridge::running() && ready()`). It never
+blocks the GUI thread:
+
+1. read the engine's current document with `ferrous_engine_settings_json`;
+2. set `stream.encoder` and `record.encoder` (plus `record.same_as_stream =
+   false`) to `chosen.settings`, and `video.output_width/height/fps` from
+   `chosen` when present — the same fields the egui Setup wizard applies;
+3. queue the whole document with `ferrous_engine_apply_settings_async` and
+   report `applyState = applying`;
+4. `EngineBridge::eventLogged` turns `settings_applied` / `settings_failed` into
+   `applyState = applied/failed` + `applyText`.
+
+The document is based on the engine's own settings, never a bare patch, so
+unrelated settings are not reset to serde defaults.
+
+### Offline evidence
+
+`--verify` (cases 98–108) covers the bridge without a 30–95 s sweep:
+
+- `57-setup-autotune-graphite.png` — the dialog open in Graphite, advanced
+  collapsed, idle state.
+- `58-setup-autotune-disabled.png` — after a real `{"enabled": false}` run: DONE
+  in ~1 ms, `chosen = null`, one note, no FFmpeg, handle freed.
+- `59-setup-autotune-glass.png` — a `ferrous.autotune/1` **fixture** through the
+  real parser (labels end in `(fixture)`), chosen card + three-row table +
+  notes, Studio Glass.
+- `60-setup-autotune-broadcast.png` — the same document under Broadcast.
+
+The run also logs the event mapping (PROBING/ENCODING 3/8/MEASURING/VERIFYING),
+the composed config, the disabled result, an invalid-config rejection that keeps
+the previous result, `cancel()` before start (no-op), Apply refused with the
+engine reported not running, and the handle state after the dialog closes
+(`handle=freed`, result kept). The verify-only helpers
+(`injectPhaseForVerify`, `verifySetEngineReady`, `loadResultForVerify`) only act
+with `setVerifyMode(true)`, so a normal run cannot use them. No encoder session
+or temp clip is created by a verify run.
+
+### Left for the rest of Setup
+
+- **Benchmark** tab (Setup & Benchmark in the egui shell): the render/encode
+  benchmark and the storage/network measurements, so the dialog can show
+  measured numbers next to the auto-tune recommendation.
+- **Pre-flight checks**: FFmpeg present and version, hardware encoder probe,
+  ingest reachability, audio devices, hotkey conflicts, free disk space and
+  writable recording folder — each with a fix-it link.
+- **Wizard flow**: platform/service selection, stream key entry (masked, never
+  logged), the `ui.setup_done` flag so Setup runs once on first launch, and a
+  first-run redirect to the dialog.
+- **Apply scope**: per-output choice (stream only / record only) and surfacing
+  the chosen `rationale` during review; today Apply updates both encoders and
+  the output size in one step.
+
 ## Engine DLL lookup order
 
 `EngineBridge` checks, in order:
@@ -1522,7 +1726,12 @@ thread (system VST3 folders + the staged test bundle), loads the test effect
 (no-view editor path), loads a real plugin with an editor (MJUCjr here), saves
 and restores a plugin state document, opens the embedded editor, resizes the
 float, tabs the dock into the Preview group while the editor is open, closes the
-editor, closes/reopens the VST3 dock and saves the schema-v6 envelope.
+editor, closes/reopens the VST3 dock and saves the schema-v6 envelope. It then
+covers Controls/Mixer (panel captures, replay pending transition, invalid stream
+JSON rejection, fader round-trip) and Setup & Benchmark: bridge availability and
+config, the event-kind mapping, a real disabled auto-tune run, an invalid config
+rejection, a fixture result through the parser, Apply refused while the engine
+is not running, and the dialog open in the three themes.
 `--verify-restore` is a **fresh process** that loads that envelope and captures
 the restored workspace, then reopens Soundboard, both TikTok docks and VST3 to
 show the pads, `tiktok.json` and `vst3-state.json` loaded from disk. `--verify-bad` loads a
@@ -1587,6 +1796,35 @@ already existed at
 was copied to `ui-qt\build\ferrous_ffi.dll` for the run. Rebuilding the shell
 would make CMake copy the older release DLL again, so re-copy the CRUD build
 after a shell rebuild until the release build is fixed.
+
+### Setup & Benchmark (auto-tune) evidence
+
+`--verify` cases 98–108; the lines below are from the run that produced
+screenshots 57–60 (the sweep is disabled or a fixture, never a real encode):
+
+```text
+qml: [verify] autotune: available=yes | ... | ABI=0x00010000 | poll=30 Hz | phase=IDLE | running=no | progress=-1.00 | handle=freed
+qml: [verify] autotune config: {"base":{...,"rate_control":"Quality",...},"clip_secs":2,"enabled":true,"fps":60,"headroom":1.2,...}
+qml: [verify] autotune phase mapping: PROBING -1 | ENCODING 0.3125 ENCODING 3/8 - NVENC H.264 p5 | MEASURING 0.3125 | VERIFYING -1
+[autotune] start {"enabled": false}
+[autotune] done in 1 ms | chosen:  | runtime: 0.00 s | rows: 0 | warnings: 1
+qml: [verify] autotune disabled result: ... | enabled=no | handle: false
+[autotune] start rejected: invalid config: clip must be at least 320x180
+qml: [verify] autotune invalid config rejected: true | running before: false | running after: false | handle: false | result kept: true
+[autotune] (verify) fixture result loaded: chosen NVENC H.264 p5 (fixture) | rows 3 | warnings 2 - parser/table check, not a measurement
+qml: [verify] autotune apply patch: {"record":{"encoder":{...,"encoder":"h264_nvenc",...},"same_as_stream":false},"stream":{"encoder":{...}},"video":{"fps":60,"output_height":1080,"output_width":1920}}
+qml: [verify] setup dialog glass: true | rows: 3 | warnings: 2 | canApply: true
+[autotune] cancel ignored: no run in flight
+[autotune] apply refused: engine not running
+qml: [verify] autotune cancel before start: false | override: true | apply refused: true | state: refused | text: Refused: the engine is not running
+[autotune] dialog closed; no run in flight (handle live: false )
+qml: [verify] autotune after dialog close: ... | running: false | handle: false | result kept: true
+```
+
+The `apply refused` case forces the bridge's engine-ready guard to report “not
+running” (`verifySetEngineReady(false)`, verify mode only) because `--verify` runs
+with a live engine; every other case uses the real code path. `--verify-restore`
+does not reopen the dialog (it is not part of the saved workspace) and exits 0.
 
 ### Engine shared preview evidence
 
@@ -1729,6 +1967,10 @@ directories keep the same capture set for reference):
 | `51-vst3-closed.png` | VST3 dock closed before the schema-v6 save |
 | `52-vst3-reopened.png` | View → VST3 plugin dock reopens the tab in Properties |
 | `52-vst3-restored.png` / `52b-vst3-restored-root.png` | **Persistence**: fresh process restores `vst3-state.json` (MJUCjr, 6 params) |
+| `57-setup-autotune-graphite.png` | **Setup & Benchmark**: auto-tune dialog, Graphite, idle (advanced collapsed) |
+| `58-setup-autotune-disabled.png` | Real `{"enabled": false}` run: pending → DONE in ~1 ms, no candidate, documented note |
+| `59-setup-autotune-glass.png` | Fixture `ferrous.autotune/1`: chosen card, three-row candidate table, notes, Studio Glass |
+| `60-setup-autotune-broadcast.png` | Same result document under Broadcast |
 
 The 21–27 sequence is generated entirely through the FFI in `--verify` cases
 35–42; cases 43–45 apply a 1280×720 settings document to force a ring generation
@@ -1968,6 +2210,10 @@ ui-qt/
   ChannelStrip.qml         engine channel strip: fader, peak/RMS/held meter, M/MON
   mixerbridge.h/.cpp       QAbstractListModel over ferrous_audio_snapshot; the
                            single meter consumer (30 Hz focused / 10 Hz idle)
+  SetupDialog.qml          Setup & Benchmark popup: config, progress, results, apply
+  autotunebridge.h/.cpp    ferrous_autotune_ffi.dll binding: 30 Hz poll + queued
+                           notify wake, phase/progress mapping, result table,
+                           settings patch through apply_settings_async
   StatsPanel.qml           Stats placeholder dock (render/present/encode counters)
   PerformancePanel.qml     Performance placeholder dock (CPU/GPU/disk bars)
   FerrousButton.qml        flat button with HoverHandler + 90 ms animation

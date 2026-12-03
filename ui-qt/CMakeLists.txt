@@ -60,6 +60,8 @@ qt_add_executable(ferrous_qt
     soundboardstore.cpp
     controlsbridge.h
     controlsbridge.cpp
+    autotunebridge.h
+    autotunebridge.cpp
     mixerbridge.h
     mixerbridge.cpp
     tiktokchatmodel.h
@@ -98,6 +100,7 @@ set(FERROUS_QML_FILES
     Vst3Panel.qml
     ControlsPanel.qml
     MixerPanel.qml
+    SetupDialog.qml
     StatsPanel.qml
     PerformancePanel.qml
     ChannelStrip.qml
@@ -137,6 +140,7 @@ target_include_directories(ferrous_qt PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/../crates/ferrous-ffi/include"
     "${CMAKE_CURRENT_SOURCE_DIR}/../crates/ferrous-tiktok-ffi/include"
     "${CMAKE_CURRENT_SOURCE_DIR}/../crates/ferrous-vst3-ffi/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../crates/ferrous-autotune-ffi/include"
 )
 
 target_link_libraries(ferrous_qt PRIVATE
@@ -251,6 +255,23 @@ else()
     message(WARNING
         "ferrous_vst3_ffi.dll not built: the VST3 dock will report "
         "'VST3 bridge unavailable'. Run cargo build --release -p ferrous-vst3-ffi.")
+endif()
+# Auto-tune sweep ABI (Setup & Benchmark). The dialog loads it with QLibrary;
+# a missing DLL only disables Auto-tune.
+set(FERROUS_AUTOTUNE_FFI_DLL
+    "${CMAKE_CURRENT_SOURCE_DIR}/../target/release/ferrous_autotune_ffi.dll")
+if(EXISTS "${FERROUS_AUTOTUNE_FFI_DLL}")
+    add_custom_command(TARGET ferrous_qt POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${FERROUS_AUTOTUNE_FFI_DLL}"
+            "$<TARGET_FILE_DIR:ferrous_qt>/ferrous_autotune_ffi.dll"
+        COMMENT "Copying ferrous_autotune_ffi.dll next to ferrous_qt.exe"
+        VERBATIM
+    )
+else()
+    message(WARNING
+        "ferrous_autotune_ffi.dll not built: Setup & Benchmark will report "
+        "'Auto-tune bridge unavailable'. Run cargo build --release -p ferrous-autotune-ffi.")
 endif()
 
 # Development-only VST3 bundle: the workspace's test effect is built by

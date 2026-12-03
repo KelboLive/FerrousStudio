@@ -1,4 +1,5 @@
 #include "docklayoutcontroller.h"
+#include "autotunebridge.h"
 #include "controlsbridge.h"
 #include "enginebridge.h"
 #include "mixerbridge.h"
@@ -312,6 +313,23 @@ int main(int argc, char *argv[])
     if (!vst3.available())
         qInfo().noquote() << "vst3 detail:" << vst3.detail().split(QLatin1Char('\n')).constFirst();
 
+    // Setup & Benchmark: the auto-tune sweep ABI (ferrous_autotune_ffi.dll). The
+    // bridge polls its bounded event queue at 30 Hz only while a run is active
+    // and owns the handle; the dialog is a QML popup, not a KDDW dock. Evidence
+    // runs enable the verify-only injection helpers (never a real sweep).
+    AutotuneBridge autotune(&bridge);
+    autotune.setVerifyMode(verifyMode);
+    qInfo().noquote() << "autotune status:"
+                      << (autotune.available() ? "available" : "unavailable")
+                      << "| path:" << autotune.libraryPath()
+                      << "| ABI:" << autotune.abiVersion()
+                      << "| version:" << autotune.versionString()
+                      << "| poll:" << autotune.pollHz() << "Hz";
+    if (!autotune.available())
+        qInfo().noquote()
+            << "autotune detail:"
+            << autotune.detail().split(QLatin1Char('\n')).constFirst();
+
     QQmlApplicationEngine qml;
 
     // KDDockWidgets' shared QtQuick build ships the com/kdab/dockwidgets QML
@@ -345,6 +363,7 @@ int main(int argc, char *argv[])
     qml.rootContext()->setContextProperty(QStringLiteral("tiktokBridge"), &tiktok);
     qml.rootContext()->setContextProperty(QStringLiteral("tiktokChat"), tiktok.chatModel());
     qml.rootContext()->setContextProperty(QStringLiteral("vst3Bridge"), &vst3);
+    qml.rootContext()->setContextProperty(QStringLiteral("autotuneBridge"), &autotune);
     qml.rootContext()->setContextProperty(QStringLiteral("verifyMode"), verifyMode);
     qml.rootContext()->setContextProperty(QStringLiteral("verifyRestoreMode"),
                                           verifyRestoreMode);

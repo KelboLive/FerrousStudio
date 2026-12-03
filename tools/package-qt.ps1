@@ -496,13 +496,14 @@ function Invoke-StagedLaunchCheck {
     $ffi = Join-Path $StagingDir 'ferrous_ffi.dll'
     $tiktokFfi = Join-Path $StagingDir 'ferrous_tiktok_ffi.dll'
     $vst3Ffi = Join-Path $StagingDir 'ferrous_vst3_ffi.dll'
+    $autotuneFfi = Join-Path $StagingDir 'ferrous_autotune_ffi.dll'
     $webViewLoader = Join-Path $StagingDir 'WebView2Loader.dll'
     $kddwDll = Join-Path $StagingDir 'kddockwidgets-qt62.dll'
 
     $envNames = @(
         'APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP',
         'KDDW_QML_IMPORT', 'FERROUS_FFI_DLL', 'FERRROUS_FFI_DLL', 'FERROUS_TIKTOK_DLL',
-        'FERROUS_VST3_DLL', 'FERROUS_VST3_PATHS',
+        'FERROUS_VST3_DLL', 'FERROUS_VST3_PATHS', 'FERROUS_AUTOTUNE_DLL',
         'QT_ASSUME_STDERR_HAS_CONSOLE', 'QML_IMPORT_TRACE',
         'QML_IMPORT_PATH', 'QML2_IMPORT_PATH'
     )
@@ -527,6 +528,7 @@ function Invoke-StagedLaunchCheck {
         Remove-Item Env:FERROUS_TIKTOK_DLL -ErrorAction SilentlyContinue
         Remove-Item Env:FERROUS_VST3_DLL -ErrorAction SilentlyContinue
         Remove-Item Env:FERROUS_VST3_PATHS -ErrorAction SilentlyContinue
+        Remove-Item Env:FERROUS_AUTOTUNE_DLL -ErrorAction SilentlyContinue
         Remove-Item Env:QML_IMPORT_PATH -ErrorAction SilentlyContinue
         Remove-Item Env:QML2_IMPORT_PATH -ErrorAction SilentlyContinue
         Set-Item -Path Env:QT_ASSUME_STDERR_HAS_CONSOLE -Value '1'
@@ -606,6 +608,16 @@ function Invoke-StagedLaunchCheck {
                 "$($vst3Module.FileName) (expected $vst3Ffi)")
         }
 
+        $autotuneModule = $modules | Where-Object { $_.ModuleName -ieq 'ferrous_autotune_ffi.dll' } | Select-Object -First 1
+        if (-not $autotuneModule) {
+            throw 'ferrous_autotune_ffi.dll was not loaded by the staged process.'
+        }
+        if (-not [string]::Equals([IO.Path]::GetFullPath($autotuneModule.FileName),
+                [IO.Path]::GetFullPath($autotuneFfi), [StringComparison]::OrdinalIgnoreCase)) {
+            throw ("ferrous_autotune_ffi.dll loaded from the wrong location: " +
+                "$($autotuneModule.FileName) (expected $autotuneFfi)")
+        }
+
         $webViewModule = $modules | Where-Object { $_.ModuleName -ieq 'WebView2Loader.dll' } | Select-Object -First 1
         if (-not $webViewModule) {
             throw 'WebView2Loader.dll was not loaded by the staged process.'
@@ -646,6 +658,9 @@ function Invoke-StagedLaunchCheck {
         if ($log -notmatch [regex]::Escape($vst3Ffi)) {
             throw "Qt log does not reference the staged ferrous_vst3_ffi.dll: $vst3Ffi"
         }
+        if ($log -notmatch [regex]::Escape($autotuneFfi)) {
+            throw "Qt log does not reference the staged ferrous_autotune_ffi.dll: $autotuneFfi"
+        }
 
         # This dev build's executable still contains the compile-time
         # KDDW_QML_IMPORT_DIR fallback. Record which qmldir actually won so the
@@ -668,6 +683,7 @@ function Invoke-StagedLaunchCheck {
             "ferrous_ffi.dll=$($ffiModule.FileName)",
             "ferrous_tiktok_ffi.dll=$($tiktokModule.FileName)",
             "ferrous_vst3_ffi.dll=$($vst3Module.FileName)",
+            "ferrous_autotune_ffi.dll=$($autotuneModule.FileName)",
             "WebView2Loader.dll=$($webViewModule.FileName)",
             "kddw_qml_qmldir=$kddwQmlFrom",
             "staging=$StagingDir",
@@ -757,6 +773,8 @@ $tiktokFfiDll = Join-Path $RepoRoot 'target\release\ferrous_tiktok_ffi.dll'
 Assert-PathExists $tiktokFfiDll 'ferrous_tiktok_ffi.dll (run cargo build --release -p ferrous-tiktok-ffi)'
 $vst3FfiDll = Join-Path $RepoRoot 'target\release\ferrous_vst3_ffi.dll'
 Assert-PathExists $vst3FfiDll 'ferrous_vst3_ffi.dll (run cargo build --release -p ferrous-vst3-ffi)'
+$autotuneFfiDll = Join-Path $RepoRoot 'target\release\ferrous_autotune_ffi.dll'
+Assert-PathExists $autotuneFfiDll 'ferrous_autotune_ffi.dll (run cargo build --release -p ferrous-autotune-ffi)'
 # WebView2Loader is a load-time import of ferrous_qt.exe. CMake copies it into
 # the build directory; windeployqt does not know about it, so stage it here.
 $webView2Loader = Join-Path $BuildDir 'WebView2Loader.dll'
@@ -826,6 +844,7 @@ Copy-Item -LiteralPath $exe -Destination (Join-Path $Staging 'ferrous_qt.exe') -
 Copy-Item -LiteralPath $ffiDll -Destination (Join-Path $Staging 'ferrous_ffi.dll') -Force
 Copy-Item -LiteralPath $tiktokFfiDll -Destination (Join-Path $Staging 'ferrous_tiktok_ffi.dll') -Force
 Copy-Item -LiteralPath $vst3FfiDll -Destination (Join-Path $Staging 'ferrous_vst3_ffi.dll') -Force
+Copy-Item -LiteralPath $autotuneFfiDll -Destination (Join-Path $Staging 'ferrous_autotune_ffi.dll') -Force
 Copy-Item -LiteralPath $webView2Loader -Destination (Join-Path $Staging 'WebView2Loader.dll') -Force
 Copy-Item -LiteralPath $kddwRuntime -Destination (Join-Path $Staging 'kddockwidgets-qt62.dll') -Force
 
@@ -843,6 +862,7 @@ Assert-StagedFile $Staging 'ferrous_qt.exe' 'ferrous_qt.exe'
 Assert-StagedFile $Staging 'ferrous_ffi.dll' 'ferrous_ffi.dll'
 Assert-StagedFile $Staging 'ferrous_tiktok_ffi.dll' 'ferrous_tiktok_ffi.dll'
 Assert-StagedFile $Staging 'ferrous_vst3_ffi.dll' 'ferrous_vst3_ffi.dll'
+Assert-StagedFile $Staging 'ferrous_autotune_ffi.dll' 'ferrous_autotune_ffi.dll'
 Assert-StagedFile $Staging 'WebView2Loader.dll' 'WebView2Loader.dll'
 Assert-StagedFile $Staging 'kddockwidgets-qt62.dll' 'kddockwidgets-qt62.dll'
 Assert-StagedFile $Staging 'com\kdab\dockwidgets\qmldir' 'KDDW QML qmldir'
