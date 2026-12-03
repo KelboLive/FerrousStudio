@@ -2,6 +2,7 @@
 #include "enginebridge.h"
 #include "previewcontroller.h"
 #include "sharedpreviewcontroller.h"
+#include "soundboardstore.h"
 #include "webviewhost.h"
 
 #include <kddockwidgets/Config.h>
@@ -134,6 +135,10 @@ int main(int argc, char *argv[])
     if (verifyDirIndex >= 0 && verifyDirIndex + 1 < arguments.size()) {
         verifyDir = arguments.at(verifyDirIndex + 1);
     }
+    // Capture helpers resolve relative paths against the layout file's
+    // directory, so normalise the evidence directory once instead of producing
+    // doubled relative paths (verify/verify/…).
+    verifyDir = QDir(verifyDir).absolutePath();
 
     // Lifecycle stress hooks: re-scan while async work is in flight and/or quit
     // while the worker is still starting/applying. Used by the shutdown checks in
@@ -212,6 +217,16 @@ int main(int argc, char *argv[])
     qInfo().noquote() << "browser: WebView2 profile" << QDir::toNativeSeparators(browserProfile)
                       << "| COM STA" << (comReady ? "ready" : "already initialised");
 
+    // Soundboard has no audio backend yet: the store only persists the pad model
+    // to a temp JSON document. Evidence runs keep it beside the layout fixture.
+    SoundboardStore soundboard;
+    const QString soundboardFile =
+        (restoreMode || benchMode)
+            ? QDir(verifyDir).filePath(QStringLiteral("soundboard-pads.json"))
+            : QDir(QStandardPaths::writableLocation(QStandardPaths::TempLocation))
+                  .filePath(QStringLiteral("ferrous-qt-soundboard.json"));
+    soundboard.setStoragePath(soundboardFile);
+
     QQmlApplicationEngine qml;
 
     // KDDockWidgets' shared QtQuick build ships the com/kdab/dockwidgets QML
@@ -239,6 +254,7 @@ int main(int argc, char *argv[])
     qml.rootContext()->setContextProperty(QStringLiteral("sharedPreview"), &sharedPreview);
     qml.rootContext()->setContextProperty(QStringLiteral("dockLayout"), &dockLayout);
     qml.rootContext()->setContextProperty(QStringLiteral("browserBridge"), &browser);
+    qml.rootContext()->setContextProperty(QStringLiteral("soundboardStore"), &soundboard);
     qml.rootContext()->setContextProperty(QStringLiteral("verifyMode"), verifyMode);
     qml.rootContext()->setContextProperty(QStringLiteral("verifyRestoreMode"),
                                           verifyRestoreMode);

@@ -2,7 +2,17 @@
 
 Ported from the egui Soundboard dock (`app/src/app.rs:4456-4793`, inventory row
 `docs/QT-UI-INVENTORY.md`). This is a self-contained QML slice: there is no
-audio-backend or CMake wiring in this change, and no Rust files were touched.
+audio-backend wiring in the components, and no Rust files were touched.
+
+> **Integrated in the Qt shell.** The three production files are registered in
+> `ui-qt/CMakeLists.txt`, and the shell declares the closed-by-default
+> `soundboard` dock (`dw-soundboard`, View → Soundboard) with
+> `columns: 4`, `rows: 4`, `seedDemoPads: false`. Until the Rust audio backend
+> exists, `ui-qt/soundboardstore.h/.cpp` logs the play/release/stop signals and
+> persists the pad model to a temp JSON document. See `ui-qt/README.md`
+> § “Soundboard dock (stub audio)” for the live wiring and follow-up hook. The
+> integration notes at the end of this file are kept as the original component
+> design record; steps 1–4 are done.
 
 ## Files
 

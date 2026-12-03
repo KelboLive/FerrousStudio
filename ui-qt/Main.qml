@@ -13,13 +13,19 @@ import com.kdab.dockwidgets 2.0 as KDDW
 //
 // KDDW panel ids are the stable manifest used by docklayoutcontroller.*:
 //   scenes, sources, preview, controls, properties, mixer, stats, performance,
-//   browser
+//   browser, soundboard
 //
 // The Browser dock (Custom Browser Dock in the egui app) is a WebView2 child
 // HWND over browserArea. It is declared but closed in the default layout and
 // opened from View → Browser. The native page composites above QML, so the
 // airspace guard (`browserBridge.covered`) hides it while an in-scene overlay
 // covers the dock.
+//
+// The Soundboard dock is also closed by default (the egui presets do not include
+// it) and opens from View → Soundboard. Its audio backend is a follow-up:
+// padTriggered/padReleased/stopAllRequested update the status bar and
+// padAdded/padRemoved/padPatched persist the pad model through
+// soundboardStore (temp JSON, or <verify-dir>/soundboard-pads.json).
 ApplicationWindow {
     id: root
 
@@ -68,6 +74,8 @@ ApplicationWindow {
     property bool nativeFallback: false
     // View → Browser reflects the Browser dock's KDDW open state.
     readonly property bool browserOpen: browserDw.isOpen
+    // View → Soundboard reflects the Soundboard dock's KDDW open state.
+    readonly property bool soundboardOpen: soundboardDw.isOpen
     property bool viewMenuOpen: false
 
     // Native WebView2 airspace guard: in-scene QML cannot draw over the child
@@ -110,6 +118,11 @@ ApplicationWindow {
         dockArea.addDockWidget(statsDw, KDDW.KDDockWidgets.Location_OnRight, mixerDw,
                                Qt.size(300, 0));
         statsDw.addDockWidgetAsTab(performanceDw);
+        // Soundboard (egui View → Docks) is out of the default layout. Declaring
+        // it as a closed tab in the bottom-right group gives View → Soundboard a
+        // place to reopen it, matching the Browser pattern.
+        statsDw.addDockWidgetAsTab(soundboardDw);
+        soundboardDw.close();
     }
 
     // KDDW's nested bottom split can collapse the left/right column to the
@@ -123,6 +136,41 @@ ApplicationWindow {
         const right = dockLayout.panelWidth("controls")
         if (right > 0 && right < 340)
             dockLayout.resizePanel("preview", 0, 0, right - 340, 0)
+    }
+
+    // --------------------------------------------------------------- soundboard
+    // Local stub wiring until the audio backend exists. The panel stays the
+    // owner of its model; these helpers only marshal the ListModel roles to
+    // soundboardStore, which writes a temp JSON document atomically.
+    function soundboardPadList() {
+        const list = []
+        const model = soundboardPanel.pads
+        for (let i = 0; i < model.count; ++i) {
+            const pad = model.get(i)
+            list.push({
+                          "padId": pad.padId,
+                          "label": pad.label,
+                          "soundName": pad.soundName,
+                          "soundSlot": pad.soundSlot,
+                          "hotkey": pad.hotkey,
+                          "color": pad.color,
+                          "holdMode": pad.holdMode,
+                          "retrigger": pad.retrigger,
+                          "volume": pad.volume,
+                          "playing": pad.playing
+                      })
+        }
+        return list
+    }
+
+    function persistSoundboardPads() {
+        soundboardStore.persist(root.soundboardPadList())
+    }
+
+    function loadSoundboardPads() {
+        const pads = soundboardStore.load()
+        if (pads && pads.length > 0)
+            soundboardPanel.setPads(pads)
     }
 
     background: Item {
@@ -355,6 +403,7 @@ ApplicationWindow {
             measuredFps: root.measuredFps
             nativeFallback: root.nativeFallback
             browserOpen: root.browserOpen
+            soundboardOpen: root.soundboardOpen
             onNativeFallbackToggled: function (value) {
                 root.nativeFallback = value
             }
@@ -366,6 +415,12 @@ ApplicationWindow {
                     browserDw.close()
                 else
                     browserDw.open()
+            }
+            onSoundboardToggleRequested: {
+                if (soundboardDw.isOpen)
+                    soundboardDw.close()
+                else
+                    soundboardDw.open()
             }
             onSaveLayoutRequested: dockLayout.save()
             onRestoreLayoutRequested: dockLayout.restore()
@@ -480,6 +535,30 @@ ApplicationWindow {
                     id: browserPanel
                 }
             }
+
+            KDDW.DockWidget {
+                id: soundboardDw
+                uniqueName: "soundboard"
+                title: "Soundboard"
+                objectName: "dw-soundboard"
+
+                SoundboardPanel {
+                    id: soundboardPanel
+                    columns: 4
+                    rows: 4
+                    seedDemoPads: false
+
+                    // Stub wiring: status bar/log until the Rust audio backend
+                    // lands; persistence is local JSON only.
+                    onPadTriggered: function (pad) { soundboardStore.noteTriggered(pad) }
+                    onPadReleased: function (padId) { soundboardStore.noteReleased(padId) }
+                    onStopAllRequested: soundboardStore.noteStopAll()
+                    onPadAdded: function (pad) { root.persistSoundboardPads() }
+                    onPadRemoved: function (padId) { root.persistSoundboardPads() }
+                    onPadPatched: function (patch) { root.persistSoundboardPads() }
+                    onBrowseRequested: function (padId) { soundboardStore.noteBrowse(padId) }
+                }
+            }
         }
 
         StatusBar {
@@ -500,6 +579,11 @@ ApplicationWindow {
         // Browser dock: attach the placeholder; WebView2 starts lazily the
         // first time the dock becomes visible (View → Browser).
         browserBridge.attach(root, browserPanel.browserItem)
+
+        // Soundboard stub: restore the persisted pad model in normal and
+        // restore runs. --verify starts empty so its fixture is deterministic.
+        if (!verifyMode)
+            root.loadSoundboardPads()
 
         if (verifyMode || verifyRestoreMode)
             root.requestActivate()
@@ -911,6 +995,98 @@ ApplicationWindow {
                             "pageVisible:", browserBridge.pageVisible)
                 break
             case 57:
+                // Soundboard: closed by default, opened from View → Soundboard.
+                // The fixture goes through the component's own addPad(), so
+                // padAdded → soundboardStore.persist() is exercised. A wide
+                // float gives the 4-column grid and the inline editor room.
+                if (!soundboardDw.isOpen)
+                    soundboardDw.open()
+                if (soundboardPanel.padCount === 0) {
+                    soundboardPanel.setPads([])
+                    soundboardPanel.idCounter = 0
+                    const demoPads = [
+                        { label: "Air Horn", soundName: "airhorn.wav", soundSlot: "1",
+                          hotkey: "1", color: "#f2c04a", holdMode: "momentary",
+                          retrigger: "restart", volume: 1.0 },
+                        { label: "Applause", soundName: "applause.ogg", soundSlot: "2",
+                          hotkey: "2", color: "#46c97a", holdMode: "latch",
+                          retrigger: "restart", volume: 1.0 },
+                        { label: "Rimshot", soundName: "rimshot.wav", soundSlot: "3",
+                          hotkey: "3", color: "#e5484d", holdMode: "toggle",
+                          retrigger: "stop", volume: 1.0 },
+                        { label: "Ba Dum Tss", soundName: "ba-dum-tss.wav", soundSlot: "4",
+                          hotkey: "4", color: "#6aa7ff", holdMode: "latch",
+                          retrigger: "overlap", volume: 1.0 },
+                        { label: "Drum Roll", soundName: "drum-roll.ogg", soundSlot: "5",
+                          hotkey: "5", color: "#a78bfa", holdMode: "toggle",
+                          retrigger: "stop", volume: 1.0 },
+                        { label: "Sad Trombone", soundName: "sad-trombone.wav", soundSlot: "6",
+                          hotkey: "6", color: "#ff8a3d", holdMode: "latch",
+                          retrigger: "stop", volume: 1.0 }
+                    ]
+                    for (let i = 0; i < demoPads.length; ++i)
+                        soundboardPanel.addPad(demoPads[i])
+                    soundboardPanel.closeEditor()
+                }
+                if (!dockLayout.floatPanel("soundboard", 640, 420))
+                    console.warn("[verify] float soundboard failed:", dockLayout.lastError)
+                console.log("[verify] soundboard:", soundboardPanel.padCount,
+                            "pads |", soundboardStore.statusText,
+                            "|", soundboardStore.storagePath)
+                break
+            case 58:
+                dockLayout.captureFloating(verifyDir + "/35-soundboard-dock.png")
+                dockLayout.captureRoot(verifyDir + "/35b-soundboard-dock-root.png")
+                console.log("[verify] soundboard floating:", soundboardDw.isFloating,
+                            "columns:", soundboardPanel.effectiveColumns)
+                break
+            case 59:
+                // Momentary pad held down: bright fill, green border, level bars
+                // and the stub line in the status bar.
+                soundboardPanel.pressPad("pad-1")
+                break
+            case 60:
+                dockLayout.captureFloating(verifyDir + "/36-soundboard-pressed.png")
+                console.log("[verify] soundboard pressed:",
+                            soundboardStore.lastAction,
+                            "| playing:", soundboardPanel.playingCount)
+                break
+            case 61:
+                soundboardPanel.releasePad("pad-1")
+                soundboardPanel.openEditor("pad-2")
+                break
+            case 62:
+                dockLayout.captureFloating(verifyDir + "/37-soundboard-editor.png")
+                break
+            case 63:
+                // padPatched persistence through the editor's Apply path.
+                soundboardPanel.applyPatch({
+                    padId: "pad-2",
+                    label: "Applause (Big)",
+                    color: "#e5484d",
+                    holdMode: "toggle",
+                    retrigger: "stop"
+                })
+                console.log("[verify] soundboard patched:",
+                            soundboardStore.lastAction,
+                            "| pads:", soundboardPanel.padCount)
+                break
+            case 64:
+                // Back to the default: Soundboard (and Browser) are closed, and
+                // the envelope records them as closed-dock entries.
+                soundboardPanel.closeEditor()
+                soundboardDw.close()
+                if (browserDw.isOpen)
+                    browserDw.close()
+                dockLayout.save()
+                console.log("[verify] soundboard closed:", !soundboardDw.isOpen,
+                            "| layout:", dockLayout.statusText,
+                            "| pads:", soundboardStore.statusText)
+                break
+            case 65:
+                previewBridge.capture("38-soundboard-closed")
+                break
+            case 66:
                 verifyTimer.stop()
                 Qt.quit()
                 break
@@ -966,6 +1142,31 @@ ApplicationWindow {
                             dockLayout.panelReport())
                 break
             case 2:
+                // Soundboard is saved as a closed-dock entry. Reopen it from
+                // the restored workspace to prove the pad model survived in
+                // <verify-dir>/soundboard-pads.json.
+                if (!verifyBadMode) {
+                    if (!soundboardDw.isOpen)
+                        soundboardDw.open()
+                    if (!dockLayout.floatPanel("soundboard", 640, 420))
+                        console.warn("[verify-restore] float soundboard failed:",
+                                     dockLayout.lastError)
+                }
+                break
+            case 3:
+                if (!verifyBadMode) {
+                    dockLayout.captureFloating(verifyDir + "/39-soundboard-restored.png")
+                    dockLayout.captureRoot(verifyDir + "/39b-soundboard-restored-root.png")
+                    console.log("[verify-restore] soundboard:", soundboardDw.isOpen,
+                                "pads:", soundboardPanel.padCount,
+                                "first:", soundboardPanel.padCount > 0
+                                         ? soundboardPanel.pads.get(0).label : "",
+                                "second:", soundboardPanel.padCount > 1
+                                          ? soundboardPanel.pads.get(1).label : "",
+                                "|", soundboardStore.statusText)
+                }
+                break
+            case 4:
                 restoreVerifyTimer.stop()
                 Qt.quit()
                 break

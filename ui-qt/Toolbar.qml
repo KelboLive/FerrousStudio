@@ -12,9 +12,11 @@ Rectangle {
     property real measuredFps: 0
     property bool nativeFallback: false
     property bool browserOpen: false
+    property bool soundboardOpen: false
 
     signal nativeFallbackToggled(bool value)
     signal browserToggleRequested()
+    signal soundboardToggleRequested()
     signal menuOpenChanged(bool open)
     signal saveLayoutRequested()
     signal restoreLayoutRequested()
@@ -273,6 +275,13 @@ Rectangle {
                     checkable: true
                     checked: root.browserOpen
                     onTriggered: root.browserToggleRequested()
+                }
+
+                MenuItem {
+                    text: "Soundboard dock"
+                    checkable: true
+                    checked: root.soundboardOpen
+                    onTriggered: root.soundboardToggleRequested()
                 }
 
                 MenuSeparator { }

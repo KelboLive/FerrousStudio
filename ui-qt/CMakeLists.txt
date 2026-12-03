@@ -56,6 +56,8 @@ qt_add_executable(ferrous_qt
     videoproducer.cpp
     webviewhost.h
     webviewhost.cpp
+    soundboardstore.h
+    soundboardstore.cpp
 )
 
 set_source_files_properties(Theme.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
@@ -81,6 +83,9 @@ qt_add_qml_module(ferrous_qt
         RenameDialog.qml
         PreviewPanel.qml
         BrowserPanel.qml
+        SoundboardPad.qml
+        SoundboardPanel.qml
+        PadEditor.qml
         ControlsPanel.qml
         MixerPanel.qml
         StatsPanel.qml

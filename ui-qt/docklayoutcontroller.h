@@ -69,7 +69,7 @@ public:
 
     // Small automation helpers used by the toolbar and --verify run.
     Q_INVOKABLE bool tabPanel(const QString &dock, const QString &into);
-    Q_INVOKABLE bool floatPanel(const QString &name);
+    Q_INVOKABLE bool floatPanel(const QString &name, int width = 440, int height = 300);
     Q_INVOKABLE bool dockPanel(const QString &name);
     // Geometry helper: KDDW's nested OnBottom splits can inherit a collapsed
     // width. The shell measures a panel after first layout and nudges the

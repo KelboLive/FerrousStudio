@@ -13,11 +13,12 @@ The layout is now **KDDockWidgets 2.5.1 (QtQuick frontend)**: the declarative
 docks are Scenes (left), Sources (left, below Scenes), Preview (centre, hosting
 the shared-texture `TextureItem`), Controls (right, with Video/Audio/Output
 tabs), Properties (right, below Controls), Mixer (bottom), Stats +
-Performance (tabbed placeholders in a nested bottom-right split), and the
+Performance (tabbed placeholders in a nested bottom-right split), the
 closed-by-default **Browser** dock (View → Browser) that hosts a live WebView2
-page. Panels can be tabbed together, floated into real native windows, split
-arbitrarily, and re-docked by dragging. A versioned `ferrous.dock-layout`
-envelope persists the workspace.
+page, and the closed-by-default **Soundboard** dock (View → Soundboard) that
+hosts the 4×4 pad grid and inline pad editor. Panels can be tabbed together,
+floated into real native windows, split arbitrarily, and re-docked by dragging.
+A versioned `ferrous.dock-layout` envelope persists the workspace.
 
 Scenes, Sources and Properties are **engine-backed**: `EngineBridge` parses
 `ferrous_engine_collection_json()` into `scenes`/`sources`, and the panels call
@@ -177,7 +178,7 @@ ui-qt\build\ferrous_qt.exe 2> ui-qt\build\stderr.log
 
 ## Docking (KDDockWidgets 2.5.1)
 
-`Main.qml` declares a `KDDW.DockingArea` with `uniqueName: "FerrousMain"` and nine
+`Main.qml` declares a `KDDW.DockingArea` with `uniqueName: "FerrousMain"` and ten
 `KDDW.DockWidget`s. The stable panel manifest is:
 
 | id | title | default position | content |
@@ -191,6 +192,7 @@ ui-qt\build\ferrous_qt.exe 2> ui-qt\build\stderr.log
 | `stats` | Stats | tabbed bottom-right | `StatsPanel` placeholder |
 | `performance` | Performance | tabbed bottom-right | `PerformancePanel` placeholder |
 | `browser` | Browser | **closed** tab in Controls; View → Browser | `BrowserPanel` + WebView2 child |
+| `soundboard` | Soundboard | **closed** tab in the bottom-right group; View → Soundboard | `SoundboardPanel` (4×4 pad grid + `PadEditor`) |
 
 The default layout is built in `Main.qml::buildDefaultLayout()` with
 `addDockWidget`/`addDockWidgetAsTab`:
@@ -205,6 +207,7 @@ preview centre
 │  └─ stats + performance tabbed right (300 px)
 
 browser: a closed tab in the Controls group, not visible until View → Browser
+soundboard: a closed tab in the bottom-right group, not visible until View → Soundboard
 ```
 
 KDDW 2.5.1 can collapse a nested `OnBottom` split to the guest's minimum width
@@ -227,7 +230,7 @@ versioned envelope; the raw `LayoutSaver` JSON is a *projection* inside it:
 ```json
 {
   "schema": "ferrous.dock-layout",
-  "schemaVersion": 3,
+  "schemaVersion": 4,
   "app": "FerrousStudio",
   "kddwVersion": "2.5.1",
   "qtVersion": "6.8.3",
@@ -260,6 +263,12 @@ versioned envelope; the raw `LayoutSaver` JSON is a *projection* inside it:
   kept; the old projection has no Browser dock, so it is not migrated. The
   floating flag of a closed dock is normalised to `false` (KDDW 2.5.1 can
   report a stale `isFloating()` for a tabbed-then-closed dock).
+- **Schema v4**: the manifest grew to ten panels with the Soundboard dock,
+  which is closed by default. The workspace records it as
+  `{ "name": "soundboard", "open": false }` and the KDDW projection lists it in
+  `closedDockWidgets`; that is the closed-dock entry for this schema. A v3 (or
+  older) envelope is refused before restore and the default layout is kept.
+  View → Soundboard reopens it as a tab in the bottom-right group.
 - **Atomic write**: `QSaveFile`; `layoutVersion` increments on every save.
 - **Save/load timing**: normal runs save on `aboutToQuit`; evidence runs save
   explicitly at the point they want captured. `--verify` does not auto-save on
@@ -268,7 +277,7 @@ versioned envelope; the raw `LayoutSaver` JSON is a *projection* inside it:
   (`2.5.1`), `serializationVersion == 3`, main window `FerrousMain`, the
   `allDockWidgets` set equals the panel manifest, no duplicate/unknown ids in
   frames or closed docks, valid `currentTabIndex`, and the workspace manifest
-  contains exactly the nine known panel ids. Unknown ids are refused before
+  contains exactly the ten known panel ids. Unknown ids are refused before
   `restoreLayout()` is called.
 - **Defensive restore / rollback**: `LayoutSaver::restoreLayout()` is not
   transactional in 2.5.1. The adapter snapshots the current layout first,
@@ -658,6 +667,72 @@ path (`Toolbar.openViewMenu()` → native Menu → `menuOpenChanged`) is covered
 the `--verify` airspace cases; the menu item itself calls the same
 `browserToggleRequested` handler used by the dock.
 
+## Soundboard dock (stub audio)
+
+The egui **Soundboard** dock (`app.rs:4456-4793`) is ported as
+`SoundboardPanel`, `SoundboardPad` and `PadEditor` (behaviour/API in
+`SOUNDBOARD.md`). The dock id is `soundboard` (objectName `dw-soundboard`), the
+title is **Soundboard**. It is declared in `Main.qml`, added as a closed tab in
+the bottom-right Stats/Performance group during `buildDefaultLayout()`, and
+opened from **View → Soundboard**. It is deliberately absent from the default
+layout, matching the egui presets.
+
+The dock hosts a 4-column / 4-row grid with `seedDemoPads: false`; production
+pads come from the persisted model. `SoundboardPanel`'s public API is
+unchanged.
+
+### Current wiring (no audio backend yet)
+
+The Rust Soundboard FFI is a follow-up. `SoundboardStore`
+(`soundboardstore.h/.cpp`, context property `soundboardStore`) is a small local
+adapter:
+
+| Component signal | Stub behaviour |
+|---|---|
+| `padTriggered(pad)` | `[soundboard] padTriggered …` log + status bar `soundboard: triggered <label> · <hold>` |
+| `padReleased(padId)` | `[soundboard] padReleased …` log + status bar |
+| `stopAllRequested()` | `[soundboard] stopAllRequested` log + status bar |
+| `padAdded(pad)` / `padRemoved(padId)` / `padPatched(patch)` | rewrite the whole pad model to JSON (`QSaveFile`, atomic) |
+| `browseRequested(padId)` | status/log only; the native file picker comes with the backend |
+
+No audio is played or stopped, and the pad visual is still driven by the
+component's own state machine (`setPadPlaying()` stays available for the real
+engine). The status bar line sits next to the engine chips and is hidden while
+no action has happened.
+
+The document is `ferrous.soundboard-pads` schema 1:
+
+```json
+{ "schema": "ferrous.soundboard-pads", "schemaVersion": 1,
+  "padCount": 2,
+  "pads": [ { "padId": "pad-1", "label": "Air Horn", "soundName": "airhorn.wav",
+              "soundSlot": "1", "hotkey": "1", "color": "#f2c04a",
+              "holdMode": "momentary", "retrigger": "restart",
+              "volume": 1.0, "playing": false } ] }
+```
+
+- Normal runs use `%TEMP%\ferrous-qt-soundboard.json`; the shell does not read
+  or write the user profile yet.
+- `--verify` / `--verify-restore` / `--bench` use
+  `<verify-dir>/soundboard-pads.json`, so evidence is self-contained.
+- The model is loaded once at startup and pushed through `setPads()`;
+  `--verify` starts empty so its fixture is deterministic.
+
+### Follow-up: real audio backend
+
+Wire the same signals to the FFI when it exists: `onPadTriggered` starts
+`soundName` with `holdMode`/`retrigger`/`volume`; `onPadReleased` releases the
+momentary voice; `onStopAllRequested` calls the engine stop-all;
+`onBrowseRequested` opens the native picker and then
+`applyPatch({ padId, soundName: path })`; engine playback calls
+`setPadPlaying(id, playing)`; and `SoundboardStore::persist()` becomes the
+`SoundboardSettings.pads` write. The component API and the dock manifest do not
+change.
+
+Automation helper: `dockLayout.floatPanel(name, width, height)` (default
+440×300) floats a dock at a chosen size; the soundboard evidence uses
+640×420 so the 4-column grid and the inline editor fit.
+
 ## Engine DLL lookup order
 
 `EngineBridge` checks, in order:
@@ -846,11 +921,16 @@ ui-qt\build\ferrous_qt.exe --verify-bad --verify-dir ui-qt\build\verify\rollback
 `<exe dir>\verify`). `--verify` captures the preview and docking sequence, then
 builds a three-scene/five-source collection through the FFI, captures the
 Scenes/Sources/Properties sequence, writes `<verify-dir>/collection.json`,
-saves the envelope with the tab group + floating group present before exiting,
-and finally opens the Browser dock: page loaded + URL bar, a window resize,
-float the dock into its own native window, re-dock it, and the airspace guard.
+saves the envelope with the tab group + floating group present, opens the
+Browser dock (page loaded + URL bar, a window resize, float into its own native
+window, re-dock, airspace guard), and finally opens the Soundboard dock as a
+640×420 float: six pads are added through `addPad()` (each `padAdded` rewrites
+`<verify-dir>/soundboard-pads.json`), a momentary pad is held for a screenshot,
+the inline editor is opened, a pad is patched, and both docks are closed before
+the schema-v4 envelope is saved.
 `--verify-restore` is a **fresh process** that loads that envelope and captures
-the restored workspace. `--verify-bad` loads a deliberately invalid envelope and
+the restored workspace, then reopens Soundboard to show the pads loaded from
+`soundboard-pads.json`. `--verify-bad` loads a deliberately invalid envelope and
 captures the default-layout fallback; the second invocation uses a fixture that
 passes preflight but lies about a panel's floating state, exercising the
 snapshot/rollback path. `--bench` is a no-capture cadence run: it logs for 8 s
@@ -1026,10 +1106,21 @@ directories keep the same capture set for reference):
 | `33-browser-airspace-guard.png` | **Airspace evidence**: the real View menu is open; `browserBridge.covered` hid the native page instead of letting the page paint over QML |
 | `33b-browser-airspace-menu-desktop.png` | Desktop context while the guard is active; the page stays hidden until the menu closes |
 | `34-browser-airspace-restored.png` | Page restored after the menu closes (`covered:false`, `pageVisible:true`) |
+| `35-soundboard-dock.png` | **Soundboard dock**: View → Soundboard opened as a 640×420 float; six pads in the 4-column grid, header (+ / ✎ / ■) and footer |
+| `35b-soundboard-dock-root.png` | Root context for the floating Soundboard; the status bar reads `soundboard: saved 6 pad(s)` |
+| `36-soundboard-pressed.png` | **Pressed pad**: Air Horn held in momentary mode — bright fill, green border, level bars, footer `1 playing` |
+| `37-soundboard-editor.png` | Inline `PadEditor` for Applause (label, sound, hotkey, slot, hold mode, retrigger, volume) |
+| `38-soundboard-closed.png` | Both closed-by-default docks closed again before the schema-v4 envelope is saved |
+| `39-soundboard-restored.png` | **Persistence**: fresh `--verify-restore` process reopens Soundboard; six pads loaded from `soundboard-pads.json`, including the patched `Applause (Big)` red pad |
+| `39b-soundboard-restored-root.png` | Restored root workspace (`layout v36`, open 8, floating 0) with the reopened Soundboard floating |
 
 The 21–27 sequence is generated entirely through the FFI in `--verify` cases
 35–42; cases 43–45 apply a 1280×720 settings document to force a ring generation
-change and capture `28-generation-change.png`. No profile, `collections/*.json`,
+change and capture `28-generation-change.png`; cases 45–56 cover the Browser
+dock. Cases 57–66 build the Soundboard fixture through `addPad()` (six pads,
+persisted per `padAdded`), capture the floating dock, a held pad and the inline
+editor, patch a pad through `applyPatch()`, close Soundboard + Browser and save
+the schema-v4 envelope. No profile, `collections/*.json`,
 or `active.json` is read or written;
 the resulting document is `<verify-dir>/collection.json` (2,043 bytes in this
 run). Its active scene contains the default `Display Capture` plus `Hero Color
@@ -1101,10 +1192,12 @@ sequence and confirms physical-pixel mapping and page scaling:
 `29-browser-page.png` in that directory shows the WebView2 page at
 `devicePixelRatio` 1.25 with the same logical layout.
 
-Restore was re-run against the v3 envelope (nine panels, Browser closed) in a
-fresh process: `[layout] restored ... version 25`, `open: 8 floating: 1 tabbed:
-2 windows: 1`, no error. The closed Browser is not part of the visible default
-layout.
+Restore was re-run against the v4 envelope (ten panels, Browser and Soundboard
+closed) in a fresh process: `[layout] restored ... version 36`, `open: 8
+floating: 0 tabbed: 2 windows: 0`, no error, and
+`[soundboard] loaded 6 pad(s)`. Neither closed-by-default dock is part of the
+visible default layout; reopening Soundboard from View shows the persisted pads
+(`39-soundboard-restored.png`).
 
 ### Measured frame cadence
 
@@ -1201,9 +1294,10 @@ ui-qt/
   webviewhost.h/.cpp       WebView2 environment/controller, physical-pixel bounds,
                            rounded region, focus bridge, hide-until-painted,
                            float reparenting, clean shutdown
+  soundboardstore.h/.cpp   stub audio hooks + pad-model JSON persistence (QSaveFile)
   Theme.qml                pragma Singleton, three palettes, glass levels, tokens
   GlassBackdrop.qml        cached Canvas bg + 3 static Glass blobs
-  Main.qml                 1440x860 window, KDDW DockingArea + nine docks, default layout,
+  Main.qml                 1440x860 window, KDDW DockingArea + ten docks, default layout,
                            save/restore/reset, preview-mode switch, verify runs
   Toolbar.qml              brand, scene, theme/glass, layout save/restore/reset, chips
   ScenesPanel.qml          engine scene list, add/remove/rename/drag-reorder
@@ -1216,6 +1310,10 @@ ui-qt/
   PreviewPanel.qml         previewArea + TextureItem + rounded mask + overlays
   BrowserPanel.qml         Browser dock chrome + browserArea WebView2 placeholder
   web/browser-home.html    bundled virtual-host page for the Browser dock
+  SoundboardPanel.qml      Soundboard dock: pad grid, header, editor host, hotkeys
+  SoundboardPad.qml        one pad: label/slot/hotkey/colour, hold modes, animation
+  PadEditor.qml            inline pad editor (label, sound, hotkey, mode, volume, colour)
+  SOUNDBOARD.md            component API, hold modes and integration notes
   ControlsPanel.qml        right dock, Video/Audio/Output tabs
   ParamRow.qml             label + value + slider row
   MixerPanel.qml           bottom mixer strip, six channels + master
@@ -1302,8 +1400,15 @@ ui-qt/
 - Settings are the engine defaults, recorded to `%TEMP%` and pushed back; the
   shell does not read `%APPDATA%\Ferrous Studio` yet. The egui and Qt shells
   must not share a live profile once real profile loading lands.
+- **Soundboard has no audio backend yet.** `padTriggered` / `padReleased` /
+  `stopAllRequested` only log and update the status bar; pad edits persist to
+  `%TEMP%\ferrous-qt-soundboard.json` (or the verify dir). No sound is played,
+  the pad visual is local, and there is no global hotkey registration or file
+  picker. See “Soundboard dock (stub audio)” for the FFI hook. The dock is
+  closed by default and reopened from View → Soundboard.
 - The Mixer and Controls panels are still visual placeholders; Scenes, Sources,
-  Properties, the engine lifecycle/status and the preview paths are wired.
+  Properties, the engine lifecycle/status, the preview paths and the Soundboard
+  pad model are wired.
 - Screenshots are SDR `PrintWindow` captures at DPR 1.0 and forced DPR 1.25;
   mixed-DPI multi-monitor moves were not exercised in this slice.
 - The engine status renderer string is populated by the engine's render thread

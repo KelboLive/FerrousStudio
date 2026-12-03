@@ -88,6 +88,23 @@ Rectangle {
             font.pixelSize: 9
         }
 
+        // Soundboard stub activity: last padTriggered/padReleased/stopAll. The
+        // audio backend is a follow-up; this line is the visible acknowledgement
+        // while pad edits persist through SoundboardStore.
+        Text {
+            text: "soundboard: " + soundboardStore.lastAction
+            visible: soundboardStore.lastAction !== ""
+            color: Theme.faint
+            font.family: Theme.uiFont
+            font.pixelSize: 10
+            elide: Text.ElideRight
+            Layout.maximumWidth: 190
+            ToolTip.visible: soundboardHover.hovered
+            ToolTip.text: soundboardStore.statusText + "\n" + soundboardStore.storagePath
+
+            HoverHandler { id: soundboardHover }
+        }
+
         Text {
             text: "last error: " + engineBridge.lastError
             visible: engineBridge.lastError !== ""

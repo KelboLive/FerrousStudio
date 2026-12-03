@@ -32,7 +32,7 @@
 namespace {
 
 constexpr const char *kSchema = "ferrous.dock-layout";
-constexpr int kSchemaVersion = 3;
+constexpr int kSchemaVersion = 4;
 constexpr const char *kMainWindowName = "FerrousMain";
 
 QString kddwVersion()
@@ -60,6 +60,8 @@ QString dockTitle(const QString &name)
         return QStringLiteral("Performance");
     if (name == QStringLiteral("browser"))
         return QStringLiteral("Browser");
+    if (name == QStringLiteral("soundboard"))
+        return QStringLiteral("Soundboard");
     return name;
 }
 
@@ -90,7 +92,7 @@ QStringList DockLayoutController::panelNames()
              QStringLiteral("preview"), QStringLiteral("controls"),
              QStringLiteral("properties"), QStringLiteral("mixer"),
              QStringLiteral("stats"), QStringLiteral("performance"),
-             QStringLiteral("browser") };
+             QStringLiteral("browser"), QStringLiteral("soundboard") };
 }
 
 QString DockLayoutController::panelTitle(const QString &name)
@@ -312,8 +314,9 @@ bool DockLayoutController::validateEnvelope(const QJsonObject &envelope, QString
             return false;
     }
 
-    // The Ferrous manifest is canonical: all nine panels must be present and
-    // uniquely described.
+    // The Ferrous manifest is canonical: all ten panels must be present and
+    // uniquely described. Closed-by-default docks (Browser, Soundboard) still
+    // appear with `open: false`; that is the closed-dock entry for this schema.
     const QJsonArray panels = envelope.value("workspace").toObject().value("panels").toArray();
     if (panels.size() != manifest.size())
         return fail(QStringLiteral("workspace manifest has %1 panels, expected %2")
@@ -649,7 +652,7 @@ bool DockLayoutController::tabPanel(const QString &dockName, const QString &into
     return dock->isTabbed();
 }
 
-bool DockLayoutController::floatPanel(const QString &name)
+bool DockLayoutController::floatPanel(const QString &name, int width, int height)
 {
     auto *dock = KDDockWidgets::DockRegistry::self()->dockByName(name);
     if (!dock) {
@@ -666,10 +669,14 @@ bool DockLayoutController::floatPanel(const QString &name)
         QScreen *screen = root ? root->screen() : QGuiApplication::primaryScreen();
         const QRect available = screen ? screen->availableGeometry() : QRect(0, 0, 1600, 900);
         const QRect rootGeo = root ? root->geometry() : available;
-        QRect geo(rootGeo.right() + 40, rootGeo.top() + 90, 440, 300);
+        QRect geo(rootGeo.right() + 40, rootGeo.top() + 90, width, height);
         if (!available.contains(geo)) {
             geo.moveRight(available.right() - 20);
             geo.moveTop(available.top() + 90);
+            if (!available.contains(geo)) {
+                geo.moveLeft(available.left() + 20);
+                geo.moveTop(available.top() + 20);
+            }
         }
         dock->setFloatingGeometry(geo);
     }
