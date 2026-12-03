@@ -1094,7 +1094,7 @@ fn shared_preview_enable_acquire_release_and_disable() {
                 assert!(out.width > 0 && out.height > 0);
                 assert!(out.generation >= 1);
                 assert!(out.signal_value >= 1);
-                assert_eq!(out.free_value, out.signal_value);
+                assert_eq!(out.free_value, out.signal_value + 1);
                 assert!(!out.texture_handle.is_null());
                 assert!(!out.fence_handle.is_null());
                 assert_eq!(

@@ -96,7 +96,8 @@ pub struct FerrousSharedPreview {
     /// Wait for the shared fence to reach this value before sampling the texture.
     pub signal_value: u64,
     /// Signal the shared fence with this value after the sampling commands have been submitted
-    /// (from `afterFrameEnd`, not `afterRendering`).
+    /// (from `afterFrameEnd`, not `afterRendering`). Always `signal_value + 1`; the producer waits
+    /// for it before reusing the slot.
     pub free_value: u64,
     /// Producer frame counter, for diagnostics only.
     pub serial: u64,

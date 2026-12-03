@@ -6248,9 +6248,13 @@ mod shared_preview_tests {
             assert_eq!((meta.width, meta.height), (W, H));
             assert_eq!(meta.ring_size, 3);
             assert_eq!(meta.slot, frame_no % 3);
-            assert_eq!(meta.generation, 1);
-            assert!(meta.signal_value >= 1);
-            assert_eq!(meta.free_value, meta.signal_value);
+            // The generation counter is process-wide and other shared-preview tests may create
+            // rings concurrently, so only require a real generation.
+            assert!(meta.generation >= 1);
+            // Per-slot fence values are disjoint: producer signals odd, consumer frees even.
+            let cycle = u64::from(frame_no / 3);
+            assert_eq!(meta.signal_value, 2 * cycle + 1);
+            assert_eq!(meta.free_value, meta.signal_value + 1);
 
             let luid = luid_from_i64(meta.luid);
             let reader = readers
@@ -6458,6 +6462,193 @@ mod shared_preview_tests {
             c.damage_tile_frames >= 6,
             "the shared-preview run should tile after the prefix build: {c:?}"
         );
+        drop(readers);
+        compositor.disable_shared_preview();
+    }
+
+    /// The consumer holds slot 0 past its first frame. After the other two slots cycle, the
+    /// producer must stage a GPU wait on slot 0's `free_value` instead of reusing the texture.
+    /// Signalling free then lets the queued frame complete and the slot is reused with new values.
+    #[test]
+    fn shared_preview_reuse_waits_for_the_consumer_free_value() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::DX12,
+            flags: wgpu::InstanceFlags::debugging(),
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let adapter =
+            match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                force_fallback_adapter: false,
+                compatible_surface: None,
+                ..Default::default()
+            })) {
+                Ok(adapter) => adapter,
+                Err(error) => {
+                    eprintln!("skip shared preview test: no DX12 adapter ({error})");
+                    return;
+                }
+            };
+        let (device, queue) =
+            match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("ferrous-shared-fence-test"),
+                ..Default::default()
+            })) {
+                Ok(pair) => pair,
+                Err(error) => {
+                    eprintln!("skip shared preview test: no DX12 device ({error})");
+                    return;
+                }
+            };
+        let mut compositor = match GpuCompositor::from_device(&adapter, device, queue, W, H, false)
+        {
+            Ok(compositor) => compositor,
+            Err(error) => {
+                eprintln!("skip shared preview test: {error:#}");
+                return;
+            }
+        };
+        if let Err(reason) = compositor.shared_preview_supported() {
+            eprintln!("skip shared preview test: {reason}");
+            return;
+        }
+        compositor
+            .enable_shared_preview(SharedPreviewFormat::Bgra8)
+            .expect("shared ring");
+        compositor.set_shared_preview_live(true);
+
+        let bg = pattern_frame(16);
+        let box_ = VideoFrame::solid(8, 8, [30, 90, 200, 255]);
+        let mut readers: HashMap<(u64, u32), D3d11Readback> = HashMap::new();
+        let mut held_frames: Vec<(u64, u32, u64)> = Vec::new();
+
+        // Frames 0..2: read each slot but deliberately do not signal free yet.
+        let hold_layer = |x: f32| {
+            [
+                Layer {
+                    frame: &bg,
+                    transform: Transform::default(),
+                    filters: &[],
+                },
+                Layer {
+                    frame: &box_,
+                    transform: Transform {
+                        x,
+                        y: 4.0,
+                        ..Transform::default()
+                    },
+                    filters: &[],
+                },
+            ]
+        };
+        let _out0 = compositor.compose_into(&hold_layer(4.0), Vec::new(), false);
+        let meta0 = compositor.shared_preview().expect("frame 0 published");
+        assert_eq!(
+            (meta0.slot, meta0.signal_value, meta0.free_value),
+            (0, 1, 2)
+        );
+        // The GPU tests bypass `Engine::acquire_shared_preview`, so mark the slot acquired the
+        // same way it does: otherwise the producer treats it as never handed out.
+        meta0
+            .slot_acquired
+            .fetch_max(meta0.signal_value, std::sync::atomic::Ordering::AcqRel);
+        {
+            let reader = readers
+                .entry((meta0.generation, meta0.slot))
+                .or_insert_with(|| {
+                    D3d11Readback::new(
+                        luid_from_i64(meta0.luid),
+                        HANDLE(meta0.handle as *mut _),
+                        HANDLE(meta0.fence_handle as *mut _),
+                    )
+                    .expect("open the shared texture and fence on D3D11")
+                });
+            reader.read(meta0.signal_value).expect("read frame 0");
+        }
+        held_frames.push((meta0.generation, meta0.slot, meta0.free_value));
+
+        // Frames 1 and 2 use the other slots; hold them too.
+        for i in 1..3u32 {
+            let _out =
+                compositor.compose_into(&hold_layer(4.0 + i as f32 * 4.0), Vec::new(), false);
+            let meta = compositor.shared_preview().expect("frame published");
+            assert_eq!(meta.slot, i);
+            meta.slot_acquired
+                .fetch_max(meta.signal_value, std::sync::atomic::Ordering::AcqRel);
+            let reader = readers
+                .entry((meta.generation, meta.slot))
+                .or_insert_with(|| {
+                    D3d11Readback::new(
+                        luid_from_i64(meta.luid),
+                        HANDLE(meta.handle as *mut _),
+                        HANDLE(meta.fence_handle as *mut _),
+                    )
+                    .expect("open the shared texture and fence on D3D11")
+                });
+            reader.read(meta.signal_value).expect("read frame");
+            held_frames.push((meta.generation, meta.slot, meta.free_value));
+        }
+
+        // Frame 3 lands on slot 0 again. Slot 0 is acquired but not free, so prepare must stage
+        // a wait on free_value=2 before overwriting it. Release it from another thread while the
+        // synchronous read-back waits, exactly like a live Qt consumer would.
+        let free0 = meta0.free_value;
+        let luid0 = meta0.luid;
+        let texture0 = meta0.handle;
+        let fence0 = meta0.fence_handle;
+        let (out_last, meta3) = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                let signaler = D3d11Readback::new(
+                    luid_from_i64(luid0),
+                    HANDLE(texture0 as *mut _),
+                    HANDLE(fence0 as *mut _),
+                )
+                .expect("open slot 0 to signal free");
+                signaler.release(free0).expect("release frame 0");
+            });
+            let out = compositor.compose_into(&hold_layer(16.0), Vec::new(), false);
+            let meta = compositor.shared_preview().expect("frame 3 published");
+            (out, meta)
+        });
+        assert_eq!(meta3.slot, 0);
+        assert_eq!((meta3.signal_value, meta3.free_value), (3, 4));
+        meta3
+            .slot_acquired
+            .fetch_max(meta3.signal_value, std::sync::atomic::Ordering::AcqRel);
+        let waits = compositor.shared_ring.as_ref().expect("ring").wait_count();
+        assert!(
+            waits >= 1,
+            "producer did not wait for the consumer's free value"
+        );
+
+        // Slot 0 was released by the thread above; release the other held slots too.
+        for (generation, slot, free) in &held_frames {
+            if *slot == meta0.slot {
+                continue;
+            }
+            readers
+                .get(&(*generation, *slot))
+                .expect("held slot reader")
+                .release(*free)
+                .expect("release held frame");
+        }
+        let reader = readers
+            .get(&(meta0.generation, meta0.slot))
+            .expect("slot 0 reader");
+        let (pitch, pixels) = reader.read(meta3.signal_value).expect("read frame 3");
+        let mut mismatched = 0usize;
+        for y in 0..H {
+            for x in 0..W {
+                let expected = &out_last.data[((y * W + x) * 4) as usize..][..4];
+                if expected != D3d11Readback::pixel(&pixels, pitch, x, y) {
+                    mismatched += 1;
+                }
+            }
+        }
+        assert_eq!(mismatched, 0, "reused slot differs from the compositor");
+        reader.release(meta3.free_value).expect("release frame 3");
+
         drop(readers);
         compositor.disable_shared_preview();
     }

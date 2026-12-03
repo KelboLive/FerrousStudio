@@ -183,7 +183,8 @@ typedef struct FerrousSharedPreview {
     uint64_t signal_value;
     /**
      * Signal the shared fence with this value after the sampling commands have been submitted
-     * (from `afterFrameEnd`, not `afterRendering`).
+     * (from `afterFrameEnd`, not `afterRendering`). Always `signal_value + 1`; the producer waits
+     * for it before reusing the slot.
      */
     uint64_t free_value;
     /**

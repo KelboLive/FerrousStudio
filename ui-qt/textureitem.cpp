@@ -479,19 +479,17 @@ public:
                     }
                 }
             }
-            // The engine currently publishes free_value == signal_value, and
-            // the producer signals that value itself. After our Wait the fence
-            // has already reached it, so signalling again is a no-op that D3D11
-            // rejects with E_INVALIDARG. Only signal a value the fence has not
-            // reached; this also covers a future free_value = signal + 1.
+            // The engine publishes free_value = signal_value + 1, so this
+            // Signal moves the slot's fence past the value we waited on and
+            // tells the producer the texture is safe to reuse. The
+            // lastSignalled guard only suppresses a duplicate afterFrameEnd
+            // for the same lease; it is not suppressing a redundant equal-value
+            // signal.
             if (m_context4 && (!slot || m_enginePendingFree > slot->lastSignalled)) {
-                const UINT64 completed = m_enginePendingFence->GetCompletedValue();
-                if (completed < m_enginePendingFree) {
-                    const HRESULT hr = m_context4->Signal(
-                        m_enginePendingFence.Get(), m_enginePendingFree);
-                    if (FAILED(hr) && m_engineSource)
-                        m_engineSource->noteDeviceError(int(hr));
-                }
+                const HRESULT hr = m_context4->Signal(
+                    m_enginePendingFence.Get(), m_enginePendingFree);
+                if (FAILED(hr) && m_engineSource)
+                    m_engineSource->noteDeviceError(int(hr));
                 if (slot)
                     slot->lastSignalled = m_enginePendingFree;
                 m_context4->Flush();
@@ -817,7 +815,12 @@ void TextureItem::onTick()
 
     const quint64 serial = m_engineSource ? m_engineSource->serial()
                                           : m_producer->frameSerial();
-    if (serial != m_lastSerial) {
+    // The engine ring publishes with its own serial; serial is only refreshed
+    // inside updatePaintNode, so an unchanged serial must not stop the poll.
+    // Re-poll every tick while the engine preview is enabled so a slow or
+    // stalled engine cannot break the acquire -> Wait -> draw -> signal loop.
+    const bool engineLive = m_engineSource && m_engineSource->enabled();
+    if (serial != m_lastSerial || engineLive) {
         m_lastSerial = serial;
         update();
     }

@@ -10,8 +10,14 @@
 //! * resource `ALLOW_RENDER_TARGET | ALLOW_SIMULTANEOUS_ACCESS`,
 //! * initial state `COMMON` (wgpu is told `UNINITIALIZED`, so it emits the first
 //!   `COMMON -> RENDER_TARGET` barrier),
-//! * one shared fence per ring slot, signalled after each submit and waited on before a slot is
-//!   reused.
+//! * one shared fence per ring slot with two values per published frame: the producer signals
+//!   `signal_value` after the submit that wrote the slot, and the consumer signals
+//!   `free_value = signal_value + 1` after its sampling commands are submitted. The producer
+//!   waits for `free_value` before overwriting a slot that was handed to a consumer.
+//!
+//! The ring texture is created with `RENDER_ATTACHMENT | TEXTURE_BINDING | COPY_SRC | COPY_DST`
+//! so either hand-off shape is legal: the current damage-tile path uses a render-pass blit, and
+//! a direct texel copy into a slot is also permitted.
 //!
 //! `ALLOW_SIMULTANEOUS_ACCESS` lets the D3D11/Qt device read the texture and makes D3D12
 //! implicitly promote `COMMON -> RENDER_TARGET` (and decay back to `COMMON` when the GPU work
@@ -122,9 +128,12 @@ pub struct SharedPreview {
     pub fence_handle: usize,
     /// Adapter LUID of the producing device. The consumer must open the handles on this adapter.
     pub luid: i64,
-    /// Monotonic value the producer signalled after submitting this frame.
+    /// Monotonic value the producer signalled after submitting this frame. Per slot the values
+    /// are `1, 3, 5, ...`.
     pub signal_value: u64,
-    /// Value the consumer must signal after it has submitted its sampling commands.
+    /// Value the consumer must signal after it has submitted its sampling commands. Always
+    /// `signal_value + 1`; the producer waits for it before reusing the slot. Per slot the values
+    /// are `2, 4, 6, ...`.
     pub free_value: u64,
     /// Producer frame counter, for diagnostics.
     pub serial: u64,
@@ -138,18 +147,28 @@ pub struct SharedPreview {
 /// Pick the next ring slot and whether the producer must stage a fence wait before writing it.
 ///
 /// A slot is free when it has never been submitted (`signal == 0`), when no consumer ever acquired
-/// that signal, or when the shared fence has reached the signal (the consumer released it). If no
-/// slot is free the producer picks the round-robin slot and stages a GPU wait, which applies
-/// back-pressure without blocking the CPU.
+/// that signal, or when the shared fence has reached that frame's `free` value (the consumer
+/// finished sampling and signalled it). If no slot is free the producer picks the round-robin slot
+/// and stages a GPU wait on its `free` value, which applies back-pressure without blocking the CPU.
+///
+/// `completed` is the fence's current completed value. It must be compared with `free`, never
+/// with `signal`: after the consumer's `Wait(signal)` the fence is at `signal`, so using `signal`
+/// would let the producer overwrite a texture the consumer is still sampling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SlotChoice {
     index: usize,
     wait: bool,
 }
 
-fn choose_slot(signals: &[u64], acquired: &[u64], completed: &[u64], next: usize) -> SlotChoice {
+fn choose_slot(
+    signals: &[u64],
+    frees: &[u64],
+    acquired: &[u64],
+    completed: &[u64],
+    next: usize,
+) -> SlotChoice {
     let len = signals.len();
-    debug_assert!(len > 0 && acquired.len() == len && completed.len() == len);
+    debug_assert!(len > 0 && frees.len() == len && acquired.len() == len && completed.len() == len);
     for offset in 0..len {
         let index = (next + offset) % len;
         let signal = signals[index];
@@ -160,8 +179,13 @@ fn choose_slot(signals: &[u64], acquired: &[u64], completed: &[u64], next: usize
         if acquired[index] < signal {
             return SlotChoice { index, wait: false };
         }
-        // The consumer finished with the slot (or released it before the producer came back).
-        if completed[index] >= signal {
+        // The consumer finished with the slot (the fence reached free_value).
+        let free = frees[index];
+        debug_assert!(
+            free > signal,
+            "slot {index}: free_value must exceed signal_value"
+        );
+        if free > signal && completed[index] >= free {
             return SlotChoice { index, wait: false };
         }
     }
@@ -320,7 +344,8 @@ mod dx12 {
                 format: format.wgpu(),
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                     | wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_SRC,
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             };
 
@@ -402,13 +427,22 @@ mod dx12 {
 
     struct SharedSlot {
         canvas: SharedCanvas,
-        /// Last value the producer signalled on this slot's fence.
+        /// Last value the producer signalled on this slot's fence (the current frame's
+        /// `signal_value`; odd).
         signal: u64,
+        /// Value the consumer must signal after sampling the frame identified by `signal`
+        /// (`signal + 1`; even). The next producer reuse waits for this value.
+        free: u64,
         /// Highest signal value handed to a consumer by `acquire`.
         acquired: Arc<AtomicU64>,
     }
 
     /// Three shared canvases and one shared fence per slot, with monotonic per-slot values.
+    ///
+    /// For each slot the producer publishes `signal = 1, 3, 5, ...` and asks the consumer for
+    /// `free = 2, 4, 6, ...`. A slot may be overwritten when it was never acquired, or when the
+    /// fence has reached that frame's `free` value. Otherwise `prepare` stages a wait on `free`
+    /// after the new frame's signal, so the render thread never blocks on the consumer.
     pub struct SharedCanvasRing {
         slots: Vec<SharedSlot>,
         next: usize,
@@ -419,6 +453,10 @@ mod dx12 {
         format: SharedPreviewFormat,
         luid: i64,
         lifetime: SharedPreviewLifetime,
+        /// Number of GPU waits staged because every slot was still held by a consumer. Test-only;
+        /// used by the shared-preview integration test to prove reuse waits for `free_value`.
+        #[cfg(test)]
+        waits: u64,
     }
 
     impl SharedCanvasRing {
@@ -433,6 +471,7 @@ mod dx12 {
                 slots.push(SharedSlot {
                     canvas: SharedCanvas::new(device, size, format)?,
                     signal: 0,
+                    free: 0,
                     acquired: Arc::new(AtomicU64::new(0)),
                 });
             }
@@ -450,6 +489,8 @@ mod dx12 {
                 format,
                 luid,
                 lifetime: SharedPreviewLifetime::default(),
+                #[cfg(test)]
+                waits: 0,
             })
         }
 
@@ -458,6 +499,12 @@ mod dx12 {
                 * u64::from(self.height)
                 * u64::from(self.format.bytes_per_pixel())
                 * RING_SIZE as u64
+        }
+
+        /// Number of slot-reuse waits staged by [`Self::prepare`] (test instrumentation).
+        #[cfg(test)]
+        pub(crate) fn wait_count(&self) -> u64 {
+            self.waits
         }
 
         pub fn in_use(&self) -> bool {
@@ -476,23 +523,40 @@ mod dx12 {
         /// submit. Returns the slot index. The caller submits, then calls [`Self::publish`].
         pub fn prepare(&mut self, queue: &wgpu::Queue) -> Result<usize> {
             let mut signals = [0u64; RING_SIZE];
+            let mut frees = [0u64; RING_SIZE];
             let mut acquired = [0u64; RING_SIZE];
             let mut completed = [0u64; RING_SIZE];
             for (i, slot) in self.slots.iter().enumerate() {
                 signals[i] = slot.signal;
+                frees[i] = slot.free;
                 acquired[i] = slot.acquired.load(Ordering::Acquire);
                 completed[i] = slot.canvas.completed();
             }
-            let choice = choose_slot(&signals, &acquired, &completed, self.next);
+            let choice = choose_slot(&signals, &frees, &acquired, &completed, self.next);
             self.next = (choice.index + 1) % self.slots.len();
 
-            let slot = &mut self.slots[choice.index];
-            if choice.wait && slot.signal > 0 {
-                slot.canvas.stage_wait(queue, slot.signal)?;
+            {
+                let slot = &mut self.slots[choice.index];
+                if choice.wait {
+                    // Every slot is handed to a live consumer. Wait for the one we picked to reach
+                    // its free value before the new frame overwrites it; the wait stays on the GPU.
+                    let free = slot.free;
+                    if free > 0 {
+                        slot.canvas.stage_wait(queue, free)?;
+                    }
+                }
+                // Keep signal/free monotonic across a reuse: free for the previous frame is
+                // signal + 1, so base the new pair on the larger of the two.
+                let base = slot.signal.max(slot.free);
+                let signal = base.saturating_add(1);
+                slot.canvas.stage_signal(queue, signal)?;
+                slot.signal = signal;
+                slot.free = signal.saturating_add(1);
             }
-            let signal = slot.signal.saturating_add(1);
-            slot.canvas.stage_signal(queue, signal)?;
-            slot.signal = signal;
+            #[cfg(test)]
+            if choice.wait {
+                self.waits += 1;
+            }
             Ok(choice.index)
         }
 
@@ -511,7 +575,7 @@ mod dx12 {
                 fence_handle: slot.canvas.fence_handle,
                 luid: self.luid,
                 signal_value: slot.signal,
-                free_value: slot.signal,
+                free_value: slot.free,
                 serial: self.serial,
                 lifetime: self.lifetime.clone(),
                 slot_acquired: slot.acquired.clone(),
@@ -530,9 +594,10 @@ mod tests {
     #[test]
     fn a_ring_cycles_through_every_slot_when_all_are_free() {
         let signals = [0, 0, 0];
+        let frees = [0, 0, 0];
         let acquired = [0, 0, 0];
         let completed = [0, 0, 0];
-        let first = choose_slot(&signals, &acquired, &completed, 0);
+        let first = choose_slot(&signals, &frees, &acquired, &completed, 0);
         assert_eq!(
             first,
             SlotChoice {
@@ -540,7 +605,7 @@ mod tests {
                 wait: false
             }
         );
-        let second = choose_slot(&signals, &acquired, &completed, 1);
+        let second = choose_slot(&signals, &frees, &acquired, &completed, 1);
         assert_eq!(
             second,
             SlotChoice {
@@ -548,7 +613,7 @@ mod tests {
                 wait: false
             }
         );
-        let third = choose_slot(&signals, &acquired, &completed, 2);
+        let third = choose_slot(&signals, &frees, &acquired, &completed, 2);
         assert_eq!(
             third,
             SlotChoice {
@@ -561,9 +626,10 @@ mod tests {
     #[test]
     fn an_acquired_slot_is_waited_on_before_reuse() {
         let signals = [4, 0, 0];
+        let frees = [5, 0, 0];
         let acquired = [4, 0, 0];
         let completed = [3, 0, 0];
-        let choice = choose_slot(&signals, &acquired, &completed, 0);
+        let choice = choose_slot(&signals, &frees, &acquired, &completed, 0);
         assert_eq!(
             choice,
             SlotChoice {
@@ -571,8 +637,22 @@ mod tests {
                 wait: false
             }
         );
-        // Only the acquired, unfinished slot remains if the others are busy: stage the wait.
-        let choice = choose_slot(&[4, 5, 6], &[4, 5, 6], &[3, 4, 5], 0);
+        // Only acquired, unfinished slots remain if the others are busy: stage a wait on free.
+        let choice = choose_slot(&[4, 5, 6], &[5, 6, 7], &[4, 5, 6], &[3, 4, 5], 0);
+        assert_eq!(
+            choice,
+            SlotChoice {
+                index: 0,
+                wait: true
+            }
+        );
+    }
+
+    #[test]
+    fn a_fence_that_reached_signal_but_not_free_still_needs_a_wait() {
+        // After the consumer's Wait(signal) the fence is at signal, but the texture is still in
+        // use. Reuse must wait for free_value = signal + 1.
+        let choice = choose_slot(&[7], &[8], &[7], &[7], 0);
         assert_eq!(
             choice,
             SlotChoice {
@@ -585,9 +665,10 @@ mod tests {
     #[test]
     fn a_slot_never_acquired_is_overwritten_without_a_wait() {
         let signals = [9, 0, 0];
+        let frees = [10, 0, 0];
         let acquired = [0, 0, 0];
         let completed = [0, 0, 0];
-        let choice = choose_slot(&signals, &acquired, &completed, 0);
+        let choice = choose_slot(&signals, &frees, &acquired, &completed, 0);
         assert_eq!(
             choice,
             SlotChoice {
@@ -598,8 +679,8 @@ mod tests {
     }
 
     #[test]
-    fn a_completed_slot_is_free() {
-        let choice = choose_slot(&[7], &[7], &[7], 0);
+    fn a_slot_whose_fence_reached_free_is_reusable() {
+        let choice = choose_slot(&[7], &[8], &[7], &[8], 0);
         assert_eq!(
             choice,
             SlotChoice {
