@@ -2,18 +2,26 @@
 //!
 //! [`SessionGroup`] owns exactly one [`GpuEncoder`] and exposes:
 //!
-//! * the render-thread feeding calls (`begin`, `submitted`, `tick`) — one call per frame for the
-//!   whole group, not per output;
+//! * the render-thread feeding calls (`begin`, `submitted`, `feed`, `tick`) — one call per frame
+//!   for the whole session, not per output;
 //! * [`SessionGroup::attach_consumer`], which gives an output a [`Consumer`] with its own bounded
 //!   packet queue, and [`Consumer::detach`], which leaves the group;
 //! * [`NvencRegistry`], a map from [`ConfigHash`] to live groups so a second output with the same
 //!   sleeping settings joins instead of opening another session.
 //!
+//! Since B1 the session does not own the picture it encodes: [`SessionGroup::new_on_ring`] builds
+//! it on a group's shared conversion ring, so every session of a group reads the same NV12
+//! textures and the group runs one BGRA→NV12 conversion per frame. The lifetime protocol between
+//! the conversion thread and the sessions is documented in [`crate::fabric`].
+//!
 //! ## Ownership and threading
 //!
 //! * The render thread owns the group (it is created from the compositor's D3D12 device) and calls
-//!   `begin`/`submitted`/`tick`. `begin` returns a canvas slot; the render thread copies into it once
-//!   for the group and then calls `submitted`. This is the one-copy saving P0-2 builds on.
+//!   `begin`/`submitted`/`tick`. `begin` returns a BGRA canvas slot; the render thread copies into
+//!   it once for the group and then calls `submitted`, which queues the group's one conversion and
+//!   tells this session to encode the converted frame.
+//! * The conversion thread (owned by the ring) waits for the ready fence, blits into the shared
+//!   NV12 slot and signals `resolved`.
 //! * The encoder thread calls the fan-out sink inside [`GpuEncoder`], which only appends to bounded
 //!   consumer queues. It never waits for a muxer.
 //! * Each output has a [`Consumer`] drained on its own thread. `detach` may run on any control
@@ -30,6 +38,7 @@ use parking_lot::Mutex;
 use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Fence, ID3D12Resource};
 
 use crate::encoder::{GpuEncoder, Pending};
+use crate::fabric::{ConversionKey, Conversions};
 use crate::share::{
     AttachError, AttachOptions, ConfigHash, Consumer, ConsumerHub, GroupMeta, SessionControl,
     SessionRegistry,
@@ -95,10 +104,12 @@ pub struct SessionGroup {
     hash: ConfigHash,
     hub: Arc<ConsumerHub>,
     control: Arc<EncoderControl>,
+    /// The group's shared conversion ring. A private ring for the single-session constructor.
+    ring: Arc<Conversions>,
 }
 
 impl SessionGroup {
-    /// Opens the session and starts its encoder thread. The first consumer is not attached yet.
+    /// Opens a session with its own private conversion ring (the single-session path).
     ///
     /// # Safety
     /// `d3d12` must be the compositor's live device, as for [`GpuEncoder::new`].
@@ -108,11 +119,28 @@ impl SessionGroup {
         hold_static: bool,
         options: GroupOptions,
     ) -> anyhow::Result<Self> {
+        let key = ConversionKey::nv12(config.input, config.output);
+        let ring = Conversions::new(d3d12, key, config.fps, config.input_pool_size())?;
+        Self::new_on_ring(ring, config, hold_static, options)
+    }
+
+    /// Opens a session that reads a group's existing conversion ring (B1).
+    ///
+    /// Every session built on the same ring registers the ring's NV12 textures, so the group runs
+    /// one BGRA→NV12 conversion per frame instead of one per session. The ring must be for this
+    /// config's input/output size and colour.
+    pub fn new_on_ring(
+        ring: Arc<Conversions>,
+        config: Config,
+        hold_static: bool,
+        options: GroupOptions,
+    ) -> anyhow::Result<Self> {
         let hash = ConfigHash::of(&config);
         let hub = Arc::new(ConsumerHub::new(config.clone(), options.idle_grace));
         let sink_hub = Arc::clone(&hub);
         let sink: Sink = Box::new(move |packet| sink_hub.publish(packet));
-        let encoder = GpuEncoder::new(d3d12, config.clone(), sink, hold_static)?;
+        let encoder =
+            GpuEncoder::new_on_ring(Arc::clone(&ring), config.clone(), sink, hold_static)?;
         let control = Arc::new(EncoderControl {
             encoder: Mutex::new(Some(encoder)),
         });
@@ -125,7 +153,13 @@ impl SessionGroup {
             hash,
             hub,
             control,
+            ring,
         })
+    }
+
+    /// The conversion ring the group's sessions share.
+    pub fn ring(&self) -> &Arc<Conversions> {
+        &self.ring
     }
 
     /// The config the session was created with. Consumers may only differ in per-consumer fields
@@ -159,12 +193,12 @@ impl SessionGroup {
     /// The shared canvas slots, copied out for the renderer to wrap and copy into. Cache them at
     /// group creation; they never change for a group.
     pub fn slot_resources(&self) -> Option<Vec<ID3D12Resource>> {
-        self.control.with(|e| e.slot_resources().to_vec())
+        Some(self.ring.bg_resources())
     }
 
     /// The fence the renderer's queue must signal (with [`Pending::value`]) after its copy.
     pub fn ready_fence(&self) -> Option<ID3D12Fence> {
-        self.control.with(|e| e.ready_fence().clone())
+        Some(self.ring.ready_fence())
     }
 
     /// The render-thread half of [`GpuEncoder::begin`], for the whole group.
@@ -175,6 +209,11 @@ impl SessionGroup {
     /// The render-thread half of [`GpuEncoder::submitted`], for the whole group.
     pub fn submitted(&self, pending: Pending, pts: u64) {
         self.control.with(|e| e.submitted(pending, pts));
+    }
+
+    /// Feed a frame whose conversion another session of this ring already queued.
+    pub fn feed(&self, value: u64, pts: u64) {
+        self.control.with(|e| e.feed(value, pts));
     }
 
     /// Repeats/holds the last picture and closes an idle group whose grace has expired.

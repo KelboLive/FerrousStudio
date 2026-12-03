@@ -1,11 +1,20 @@
 //! Zero-copy NVENC encoding of the compositor's canvas (Windows).
 //!
 //! The canvas lives in a Direct3D 12 texture owned by wgpu. Each frame it is copied, GPU to GPU, into
-//! one of a few textures shared with a Direct3D 11 device on the same graphics card. On that device
-//! the GPU's video processor converts it to NV12 (BT.709, limited range, scaled if the output size
-//! differs) and NVENC encodes it. Two shared fences keep the devices in step without the CPU waiting:
-//! "ready" (D3D12 signals once a copy has landed, D3D11 waits for it) and "free" (D3D11 signals once
-//! the video processor has read a slot; the render thread only reuses a slot that is free).
+//! one of a few BGRA textures shared with a Direct3D 11 device on the same graphics card. On that
+//! device the GPU's video processor converts it to NV12 (BT.709, limited range, scaled if the output
+//! size differs) and NVENC encodes it.
+//!
+//! Since B1 the conversion is **not** per session: [`crate::fabric::Conversions`] owns the BGRA
+//! slots, the video processor and the shared NV12 ring, converts a frame once per output group, and
+//! every session of the group registers the same NV12 textures. This encoder is then only the NVENC
+//! half: it waits for the group's conversion, encodes the shared slot and fans packets out. The
+//! single-session case is just a group with one session, so there is one code path.
+//!
+//! Two shared fences keep the devices in step without the CPU waiting on the render thread: "ready"
+//! (D3D12 signals once a copy has landed, D3D11's conversion thread waits for it) and "free"
+//! (D3D11 signals once the video processor has read a slot; the render thread only reuses a slot
+//! that is free). A third, "resolved", tells the sessions which frame the ring holds.
 //!
 //! The encoder runs on its own thread and hands each compressed frame to a sink, which in Ferrous is
 //! an FFmpeg process that only muxes (`-c:v copy`). This is the path OBS takes: the picture never
@@ -16,11 +25,12 @@
 //! A static scene must not copy the NV12 picture every tick. The NV12 inputs and the compressed
 //! bitstreams are therefore two independent rings:
 //!
-//! * An **input** holds a converted picture. A new frame writes one (with `VideoProcessorBlt`) only
-//!   when no outstanding submission uses it, and the last collection unmaps it. A repeat submits the
-//!   *same* input again while earlier submissions using it are still in flight. That is safe because
-//!   the input is read-only from the moment it becomes the last picture: no later frame writes it
-//!   until every submission that used it has been collected, and every submission is a read of the
+//! * An **input** (a slot of the shared ring) holds a converted picture. A new frame reads the slot
+//!   the group converted, and only when no outstanding submission of this session uses it. A repeat
+//!   submits the *same* slot again while earlier submissions using it are still in flight. That is
+//!   safe because the slot is read-only from the moment the group publishes it: no later frame
+//!   writes it until every session's cursor has passed it and every submission using it has been
+//!   collected (see the lifetime protocol in [`crate::fabric`]). Every submission is a read of the
 //!   same immutable NV12 image.
 //! * A **bitstream** belongs to one submission, not to an input. It is reused only after the packet
 //!   it holds has been locked, delivered to the sink and unlocked, so a repeat can never overwrite a
@@ -58,65 +68,56 @@
 //!    collection order can stay submission order (decode order) even if events fire out of order
 //!    with B-frames. Do not assume completion order for `pts`/`dts`.
 //! 4. **Fence handshake.** The existing D3D12→D3D11 contract does not change: the render thread
-//!    signals `ready` after copying into a canvas slot, the encoder thread waits for it before
+//!    signals `ready` after copying into a canvas slot, the conversion thread waits for it before
 //!    `VideoProcessorBlt`, then signals `free` so the canvas slot can be reused. The canvas slot is
 //!    free as soon as the video processor has read it; NVENC completion is irrelevant to it. The
-//!    NV12 input, by contrast, is free only when `input_refs` reaches zero (or, today, when the last
-//!    submission using it is collected).
+//!    NV12 slot, by contrast, is free only when its reader count reaches zero.
 //! 5. **Failure path.** A failed/aborted encode must still unregister its events and unmap its
 //!    inputs; `Worker::drop` is the backstop but cannot know which events are in flight, so the
 //!    flush path must wait for every submitted entry before dropping.
 //!
 //! Call sites that would need changes (all on the encoder thread unless noted):
 //!
-//! - `Submissions::plan_frame` / `plan_repeat` / `Submissions::collect_finish` — wait on an
-//!   input's events before a frame writes it, and on every event of the last submission before
+//! - `Submissions::plan_frame_on` / `plan_repeat` / `Submissions::collect_finish` — wait on an
+//!   input's events before a frame reads it, and on every event of the last submission before
 //!   unmapping it (step 2).
 //! - `Worker::encode` / `Worker::collect_one` — pass `completionEvent`, keep the map until the
 //!   event, then unmap (steps 2–3).
 //! - `Worker::flush` / `Worker::drop` — wait for in-flight events, unregister (step 5).
-//! - `GpuEncoder::begin` / `submitted` — no change: they gate canvas slots by the `free` fence, not
-//!   by NVENC. Keeping them non-blocking is what keeps the render thread clean.
-//! - No change is needed in `ferrous-render` or `ferrous-engine` for the protocol above. The only
-//!   engine touch would be exposing an async toggle next to `lookahead` in
-//!   `ferrous-engine::zero_copy_config`; do that only once the protocol and a 4K two-session test
-//!   exist.
-//! - `ferrous-output` sees the same packets; async must not change packet order or timestamps.
+//! - `GpuEncoder::begin` / `feed` — no change: they only hand out BGRA slots/values. Keeping them
+//!   non-blocking is what keeps the render thread clean.
+//! - `ferrous-render`: no change for async; the group boundary is the same.
 
 use std::ffi::c_void;
-use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, TrySendError};
 use windows::core::{Interface, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, HMODULE, LUID};
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
-use windows::Win32::Graphics::Direct3D11::*;
-use windows::Win32::Graphics::Direct3D12::{
-    ID3D12Device, ID3D12Fence, ID3D12Resource, D3D12_FENCE_FLAG_SHARED,
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Graphics::Direct3D11::{
+    ID3D11Device, ID3D11Device1, ID3D11DeviceContext, ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4, IDXGIResource1,
-};
+use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Fence, ID3D12Resource};
 
+use crate::fabric::{ConversionKey, Conversions, Cursor};
 use crate::sys::*;
 use crate::{check, struct_ver, Api, Codec, Config, Rate, Sink, Stats};
 
-/// Shared canvas slots: one being written, one being converted, one spare.
-///
-/// This ring is about the D3D12→D3D11 copy, not about NVENC's input pool (which lives on the encoder
-/// thread and is sized by [`Config::input_pool_size`]). The fence protocol is unchanged: a slot is
-/// reused only once the `free` fence has reached the value that was signalled for its last copy.
-const SLOTS: usize = 3;
-/// GENERIC_ALL, for shared handles.
-const GENERIC_ALL: u32 = 0x1000_0000;
+pub use crate::fabric::Pending;
+
+/// Jobs the render thread may queue ahead of the encoder thread. Covers a frame plus the repeats
+/// that fill a short gap without blocking rendering.
+const JOB_QUEUE: usize = 8;
+/// How long a session waits for the group's conversion of one frame before treating it as dropped.
+/// Generous (the GPU can be busy), but finite so a failed conversion cannot wedge the flush.
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(2);
 
 enum Job {
-    /// The canvas is in `slot` once the ready fence reaches `ready`.
-    Frame { slot: usize, ready: u64, pts: u64 },
+    /// The group converted frame `value` for `pts`; encode it (or repeat when it was dropped).
+    Frame { value: u64, pts: u64 },
     /// No new picture this tick (a static scene): encode the previous one again.
     Repeat { pts: u64 },
     /// No new picture this tick on a link that holds its last frame: advance the timeline without
@@ -133,27 +134,18 @@ fn catch_up(next: Option<u64>, pts: u64) -> Option<std::ops::Range<u64>> {
         .map(|n| n..pts)
 }
 
-/// The first of the `SLOTS` canvas slots that is free, scanning from `next`. A slot is free when
-/// the encoder has signalled `free` at least to the value stored for its last copy (`last_use`).
-fn free_slot(last_use: &[u64; SLOTS], next: usize, done: u64) -> Option<usize> {
-    (0..SLOTS)
-        .map(|k| (next + k) % SLOTS)
-        .find(|&slot| last_use[slot] <= done)
-}
-
-// SAFETY: D3D11/D3D12 devices, textures and fences are free-threaded COM objects; each is used by one
-// thread at a time here (the immediate context only ever on the encoder thread).
+// SAFETY: D3D11 devices, textures and fences are free-threaded COM objects, but the raw NVENC
+// handles in `Worker` are not `Send`. The worker is moved to its own thread whole and never shared.
 struct SendBox<T>(T);
 unsafe impl<T> Send for SendBox<T> {}
 
-/// The render thread's half: owns the shared slots and decides which one to fill each frame.
+/// The render thread's half: owns this session's place in the shared ring and decides when to feed
+/// it. The NV12 conversion itself belongs to the group ([`Conversions`]).
 pub struct GpuEncoder {
-    slots: Vec<ID3D12Resource>,
-    last_use: [u64; SLOTS],
-    ready: ID3D12Fence,
-    free: ID3D12Fence,
-    value: u64,
-    next: usize,
+    /// The group's shared conversion ring (private to this encoder for the single-session path).
+    ring: Arc<Conversions>,
+    /// This session's reader position in the ring.
+    cursor: Arc<Cursor>,
     /// Highest pts sent to the encoder thread.
     sent_pts: Option<u64>,
     /// A link that holds its last picture when the canvas is unchanged, instead of re-encoding it.
@@ -166,15 +158,8 @@ pub struct GpuEncoder {
     pub config: Config,
 }
 
-/// A frame the render thread is about to copy into a slot.
-#[derive(Clone, Copy, Debug)]
-pub struct Pending {
-    pub slot: usize,
-    pub value: u64,
-}
-
 impl GpuEncoder {
-    /// Sets up the shared slots, the D3D11 device on the same GPU and the NVENC session.
+    /// Opens a private conversion ring for one session and starts its encoder thread.
     ///
     /// # Safety
     /// `d3d12` must be the compositor's live device.
@@ -184,206 +169,81 @@ impl GpuEncoder {
         sink: Sink,
         hold_static: bool,
     ) -> anyhow::Result<Self> {
+        let key = ConversionKey::nv12(config.input, config.output);
+        let ring = Conversions::new(d3d12, key, config.fps, config.input_pool_size())?;
+        Self::new_on_ring(ring, config, sink, hold_static)
+    }
+
+    /// Opens the NVENC session on a group's existing ring: the session registers the ring's NV12
+    /// textures instead of allocating (or converting) its own.
+    ///
+    /// The ring must be for this config's input/output size and colour; the group's key check has
+    /// already established that, and this asserts it again.
+    pub fn new_on_ring(
+        ring: Arc<Conversions>,
+        config: Config,
+        sink: Sink,
+        hold_static: bool,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            ring.key() == ConversionKey::nv12(config.input, config.output),
+            "the conversion ring is for another size or colour space"
+        );
         let api = Arc::new(Api::load()?);
-        let luid: LUID = d3d12.GetAdapterLuid();
-        let factory: IDXGIFactory4 = CreateDXGIFactory1()?;
-        let adapter: IDXGIAdapter = factory.EnumAdapterByLuid(luid)?;
-        let mut device = None;
-        let mut context = None;
-        D3D11CreateDevice(
-            &adapter,
-            D3D_DRIVER_TYPE_UNKNOWN,
-            HMODULE::default(),
-            D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-            None,
-            D3D11_SDK_VERSION,
-            Some(&mut device),
-            None,
-            Some(&mut context),
-        )?;
-        let device: ID3D11Device = device.ok_or_else(|| anyhow::anyhow!("no D3D11 device"))?;
-        let context: ID3D11DeviceContext =
-            context.ok_or_else(|| anyhow::anyhow!("no D3D11 context"))?;
-        let device5: ID3D11Device5 = device.cast()?;
-        let context4: ID3D11DeviceContext4 = context.cast()?;
-
-        // Fences, created on D3D12 (shared) and opened on D3D11.
-        let ready: ID3D12Fence = d3d12.CreateFence(0, D3D12_FENCE_FLAG_SHARED)?;
-        let free: ID3D12Fence = d3d12.CreateFence(0, D3D12_FENCE_FLAG_SHARED)?;
-        let open_fence = |f: &ID3D12Fence| -> anyhow::Result<ID3D11Fence> {
-            let h = d3d12.CreateSharedHandle(f, None, GENERIC_ALL, PCWSTR::null())?;
-            let mut out: Option<ID3D11Fence> = None;
-            let r = device5.OpenSharedFence(h, &mut out);
-            let _ = CloseHandle(h);
-            r?;
-            out.ok_or_else(|| anyhow::anyhow!("couldn't open a shared fence"))
-        };
-        let ready11 = open_fence(&ready)?;
-        let free11 = open_fence(&free)?;
-
-        // Shared BGRA canvas slots, created on D3D11 and opened on D3D12.
-        let (iw, ih) = config.input;
-        let bgra_desc = D3D11_TEXTURE2D_DESC {
-            Width: iw,
-            Height: ih,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
-            CPUAccessFlags: 0,
-            MiscFlags: (D3D11_RESOURCE_MISC_SHARED.0 | D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0)
-                as u32,
-        };
-        let mut slots11 = Vec::new();
-        let mut slots12 = Vec::new();
-        for _ in 0..SLOTS {
-            let mut tex: Option<ID3D11Texture2D> = None;
-            device.CreateTexture2D(&bgra_desc, None, Some(&mut tex))?;
-            let tex = tex.ok_or_else(|| anyhow::anyhow!("no slot texture"))?;
-            let h = tex.cast::<IDXGIResource1>()?.CreateSharedHandle(
-                None,
-                0x8000_0001,
-                PCWSTR::null(),
-            )?;
-            let mut res: Option<ID3D12Resource> = None;
-            let r = d3d12.OpenSharedHandle(h, &mut res);
-            let _ = CloseHandle(h);
-            r?;
-            slots12.push(res.ok_or_else(|| anyhow::anyhow!("couldn't open a slot on D3D12"))?);
-            slots11.push(tex);
-        }
-
-        // Video processor: BGRA (sRGB-encoded, full range) -> NV12 (BT.709, limited range), scaling.
-        let (ow, oh) = config.output;
-        let vdev: ID3D11VideoDevice = device.cast()?;
-        let vctx: ID3D11VideoContext1 = context.cast()?;
-        let rate = DXGI_RATIONAL {
-            Numerator: config.fps.max(1),
-            Denominator: 1,
-        };
-        let content = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
-            InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-            InputFrameRate: rate,
-            InputWidth: iw,
-            InputHeight: ih,
-            OutputFrameRate: rate,
-            OutputWidth: ow,
-            OutputHeight: oh,
-            Usage: D3D11_VIDEO_USAGE_OPTIMAL_QUALITY,
-        };
-        let vp_enum = vdev.CreateVideoProcessorEnumerator(&content)?;
-        let vp = vdev.CreateVideoProcessor(&vp_enum, 0)?;
-        vctx.VideoProcessorSetStreamAutoProcessingMode(&vp, 0, false);
-        vctx.VideoProcessorSetStreamColorSpace1(&vp, 0, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
-        vctx.VideoProcessorSetOutputColorSpace1(&vp, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
-        let mut in_views = Vec::new();
-        for t in &slots11 {
-            let desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-                FourCC: 0,
-                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
-                    Texture2D: D3D11_TEX2D_VPIV {
-                        MipSlice: 0,
-                        ArraySlice: 0,
-                    },
-                },
-            };
-            let mut v = None;
-            vdev.CreateVideoProcessorInputView(t, &vp_enum, &desc, Some(&mut v))?;
-            in_views.push(v.ok_or_else(|| anyhow::anyhow!("no input view"))?);
-        }
-
-        // NVENC session on the D3D11 device, and its pool of NV12 inputs and bitstream buffers.
-        let session = Session::open(api.clone(), device.as_raw())?;
         // Look-ahead is a depth now: 0 for live streams, 8 for recordings by default (see Config).
         // The old fixed depth was 20, which held 12 more pictures back at the cost of latency and
         // VRAM and did not buy a visible quality difference on the presets Ferrous ships.
         let lookahead = config.lookahead_depth() as u16;
         let bframes = config.effective_bframes();
-        // B-frames + look-ahead + 2. The extras and the minimum are explained on Config and in
-        // `input_pool_size_for`: one entry is being submitted, one is waiting to be collected, the
-        // rest cover the B-frame reorder queue and the look-ahead window. This is the most the
-        // synchronous API needs, not a quality knob.
         let pool = config.input_pool_size();
-        let enc = session.initialize(&config, lookahead, bframes)?;
-        let nv12_desc = D3D11_TEXTURE2D_DESC {
-            Width: ow,
-            Height: oh,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_NV12,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
-            CPUAccessFlags: 0,
-            MiscFlags: 0,
+        // The shared ring must be able to hold every picture this session may keep in flight. It is
+        // a control-path growth (a new session joining), never per frame.
+        ring.ensure_depth(pool)?;
+        // NVENC's D3D11 path is driven from one thread per device, so each session gets its own
+        // device on the ring's adapter and opens the ring's NV12 textures through their shared
+        // handles. That is what lets one conversion feed several sessions without sharing a device.
+        let (device, context) = crate::fabric::create_device(ring.luid())?;
+        let device1: ID3D11Device1 = device.cast()?;
+        // SAFETY: the device is live for as long as the ring and the session.
+        let enc = unsafe {
+            let session = Session::open(api.clone(), device.as_raw())?;
+            session.initialize(&config, lookahead, bframes)?
         };
-        // The NV12 inputs are written by the video processor and re-read by repeats; the bitstream
-        // buffers belong to submissions, not inputs (see "Static repeats" in the module docs). Both
-        // rings have `pool` entries, so at most `pool - 1` submissions are in flight and the next
+        // The bitstreams belong to submissions, not inputs (see "Static repeats" in the module
+        // docs). `pool` of them means at most `pool - 1` submissions in flight and the next
         // bitstream slot is always one whose packet has been collected.
-        let mut inputs = Vec::new();
-        for _ in 0..pool {
-            let mut tex: Option<ID3D11Texture2D> = None;
-            device.CreateTexture2D(&nv12_desc, None, Some(&mut tex))?;
-            let tex = tex.ok_or_else(|| anyhow::anyhow!("no NV12 texture"))?;
-            let desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
-                    Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
-                },
-            };
-            let mut view = None;
-            vdev.CreateVideoProcessorOutputView(&tex, &vp_enum, &desc, Some(&mut view))?;
-            let registered = enc.register(tex.as_raw(), ow, oh)?;
-            inputs.push(NvInput {
-                _tex: tex,
-                view: view.ok_or_else(|| anyhow::anyhow!("no output view"))?,
-                registered,
-                mapped: std::ptr::null_mut(),
-                buffer_format: _NV_ENC_BUFFER_FORMAT_NV_ENC_BUFFER_FORMAT_NV12,
-            });
-        }
         let mut bitstreams = Vec::with_capacity(pool);
         for _ in 0..pool {
-            bitstreams.push(enc.bitstream_buffer()?);
+            // SAFETY: the session is open and owns the buffer.
+            bitstreams.push(unsafe { enc.bitstream_buffer() }?);
         }
         let submissions = Submissions::new(pool);
+        let resolved_event = create_event()?;
 
         let stats = Arc::new(Stats::default());
         let force_key = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = crossbeam_channel::bounded::<Job>(SLOTS + 2);
+        let cursor = ring.join_cursor();
+        let (tx, rx) = crossbeam_channel::bounded::<Job>(JOB_QUEUE);
         let worker = Worker {
             enc,
+            ring: Arc::clone(&ring),
+            cursor: Arc::clone(&cursor),
             force_key: force_key.clone(),
-            context: context.clone(),
-            context4,
-            vctx,
-            vp,
-            in_views,
-            ready11,
-            free11,
-            inputs,
+            device1,
+            inputs: Vec::new(),
             bitstreams,
             submissions,
+            resolved_event,
             first: true,
             first_pts: None,
             output_delay: i64::from(bframes),
             ended: false,
             stats: stats.clone(),
             sink,
-            output: (ow, oh),
-            _slots11: slots11,
-            _device: device,
+            output: config.output,
             _api: api,
+            _device: device,
+            _context: context,
         };
         let job_rx = SendBox((worker, rx));
         let thread = std::thread::Builder::new()
@@ -395,19 +255,21 @@ impl GpuEncoder {
                 w.run(rx);
             })?;
         log::info!(
-            "GPU encoder: {:?} {}x{} -> {}x{} at {} fps, {:?}, p{}, look-ahead {}, B-frames {}, {} NV12 inputs ({} MiB)",
+            "GPU encoder: {:?} {}x{} -> {}x{} at {} fps, {:?}, p{}, look-ahead {}, B-frames {}, {} NV12 inputs ({} MiB), {} ring slot(s) shared",
             config.codec,
-            iw,
-            ih,
-            ow,
-            oh,
+            config.input.0,
+            config.input.1,
+            config.output.0,
+            config.output.1,
             config.fps,
             config.rate,
             config.preset,
             lookahead,
             bframes,
             pool,
-            (pool as u64 * u64::from(ow) * u64::from(oh) * 3 / 2) / (1024 * 1024)
+            (pool as u64 * u64::from(config.output.0) * u64::from(config.output.1) * 3 / 2)
+                / (1024 * 1024),
+            ring.depth()
         );
         // One line per session, so the log states the latency trade-off that was actually chosen
         // (including a FERROUS_NVENC_LOOKAHEAD override) without needing a PIX trace.
@@ -416,12 +278,8 @@ impl GpuEncoder {
             config.latency_settings()
         );
         Ok(Self {
-            slots: slots12,
-            last_use: [0; SLOTS],
-            ready,
-            free,
-            value: 0,
-            next: 0,
+            ring,
+            cursor,
             sent_pts: None,
             hold_static,
             force_key,
@@ -432,14 +290,19 @@ impl GpuEncoder {
         })
     }
 
-    /// The shared slot textures, for the renderer to wrap and copy into.
-    pub fn slot_resources(&self) -> &[ID3D12Resource] {
-        &self.slots
+    /// The group's conversion ring (shared with the other sessions of the group).
+    pub fn ring(&self) -> &Arc<Conversions> {
+        &self.ring
+    }
+
+    /// The shared BGRA slot textures, for the renderer to wrap and copy into.
+    pub fn slot_resources(&self) -> Vec<ID3D12Resource> {
+        self.ring.bg_resources()
     }
 
     /// The fence the renderer's queue must signal (with [`Pending::value`]) after its copy.
-    pub fn ready_fence(&self) -> &ID3D12Fence {
-        &self.ready
+    pub fn ready_fence(&self) -> ID3D12Fence {
+        self.ring.ready_fence()
     }
 
     /// False once the encoder thread has stopped (the output ended or encoding failed).
@@ -447,39 +310,32 @@ impl GpuEncoder {
         self.thread.as_ref().is_some_and(|t| !t.is_finished())
     }
 
-    /// The slot to copy this frame into, or `None` when the encoder hasn't finished with any of
-    /// them yet (it is behind; the frame is left out and repeated instead).
-    ///
-    /// All `SLOTS` slots are scanned, starting at the one after the last submission, not only
-    /// `next`: a slot whose fence has completed is free even if the worker is still busy with a
-    /// later one, and using it avoids a needless skip. The fence check is the whole protocol; the
-    /// scan only chooses among slots that are already free.
+    /// The BGRA slot to copy this frame into, or `None` when the group's converter is behind (the
+    /// frame is left out and repeated instead).
     pub fn begin(&mut self) -> Option<Pending> {
         if !self.is_alive() {
             return None;
         }
-        // SAFETY: reading a fence's completed value is always allowed.
-        let done = unsafe { self.free.GetCompletedValue() };
-        let Some(slot) = free_slot(&self.last_use, self.next, done) else {
+        let pending = self.ring.begin();
+        if pending.is_none() {
             self.stats.skipped.fetch_add(1, Ordering::Relaxed);
-            return None;
-        };
-        self.value += 1;
-        Some(Pending {
-            slot,
-            value: self.value,
-        })
+        }
+        pending
     }
 
-    /// The copy for `p` has been submitted (with the ready fence signalled after it).
+    /// The copy for `p` has been submitted (with the ready fence signalled after it): queue the
+    /// group's one conversion and tell this session to encode the converted frame.
     pub fn submitted(&mut self, p: Pending, pts: u64) {
-        self.last_use[p.slot] = p.value;
-        self.next = (p.slot + 1) % SLOTS;
+        self.ring.convert(p, pts);
         self.send(Job::Frame {
-            slot: p.slot,
-            ready: p.value,
+            value: p.value,
             pts,
         });
+    }
+
+    /// Feed a frame another session of the group already queued the conversion for.
+    pub fn feed(&mut self, value: u64, pts: u64) {
+        self.send(Job::Frame { value, pts });
     }
 
     /// Called once per output frame after the program picture was produced: if no new frame was
@@ -518,6 +374,9 @@ impl GpuEncoder {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+        // Every submission has been collected by the flush above; the ring may now rewrite the
+        // frames this session was holding.
+        self.cursor.finish();
     }
 
     /// Whether this encoder holds its last picture on unchanged frames (see [`Job::Idle`]).
@@ -834,11 +693,10 @@ fn preset_guid(p: u8) -> GUID {
     }
 }
 
-/// One NVENC input (an NV12 texture) without a bitstream of its own.
+/// One NVENC input: a slot of the group's shared NV12 ring, registered by this session.
 struct NvInput {
-    /// Owned so the registered resource and output view stay alive for the session's lifetime.
+    /// Keeps the shared texture alive for as long as the registration points at it.
     _tex: ID3D11Texture2D,
-    view: ID3D11VideoProcessorOutputView,
     registered: *mut c_void,
     mapped: *mut c_void,
     buffer_format: NV_ENC_BUFFER_FORMAT,
@@ -850,7 +708,7 @@ struct NvInput {
 /// picture and never copies it into another input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Plan {
-    /// A new picture: write the canvas into `input` with `VideoProcessorBlt`, then encode it.
+    /// A new picture: read `input` (the slot the group converted), then encode it.
     Convert { input: usize, bitstream: usize },
     /// The same picture again: encode `input` unchanged, with no NV12 copy.
     ReEncode { input: usize, bitstream: usize },
@@ -860,17 +718,15 @@ enum Plan {
 ///
 /// This is deliberately hardware-free so the rules can be tested without an NVIDIA GPU.
 struct Submissions {
-    /// Outstanding submissions that use each input texture. An input may be written again only
-    /// when this is zero (the last collection also unmapped it).
+    /// Outstanding submissions that use each ring slot. The shared ring tracks the same thing
+    /// globally; this is the session's own view (it decides when to unmap its NVENC input).
     input_refs: Vec<u32>,
     /// Input used by the in-flight submission whose bitstream slot this is.
     in_flight_inputs: Vec<usize>,
-    /// Where the next free-input scan starts, so moving frames rotate through the pool.
-    next_input: usize,
     /// Submissions made and packets collected. These are also the counts `pts`/`dts` use.
     submitted: u64,
     collected: u64,
-    /// Input holding the most recent picture; repeats re-submit this one unchanged.
+    /// Slot holding the most recent picture; repeats re-submit this one unchanged.
     last_input: Option<usize>,
 }
 
@@ -882,15 +738,21 @@ struct CollectStep {
 }
 
 impl Submissions {
-    fn new(inputs: usize) -> Self {
-        assert!(inputs > 0, "an encoder needs at least one NV12 input");
+    fn new(slots: usize) -> Self {
+        assert!(slots > 0, "an encoder needs at least one NV12 input");
         Self {
-            input_refs: vec![0; inputs],
-            in_flight_inputs: vec![usize::MAX; inputs],
-            next_input: 0,
+            input_refs: vec![0; slots],
+            in_flight_inputs: vec![usize::MAX; slots],
             submitted: 0,
             collected: 0,
             last_input: None,
+        }
+    }
+
+    /// The group's ring may grow when a session with a deeper pipeline joins.
+    fn ensure_inputs(&mut self, slots: usize) {
+        if self.input_refs.len() < slots {
+            self.input_refs.resize(slots, 0);
         }
     }
 
@@ -903,16 +765,12 @@ impl Submissions {
         self.collected < self.submitted
     }
 
-    /// Plan a new picture, writing an input that no outstanding submission uses.
-    fn plan_frame(&mut self) -> Option<Plan> {
+    /// Plan a new picture in the slot the group converted for this frame.
+    fn plan_frame_on(&mut self, input: usize) -> Option<Plan> {
         if !self.has_room() {
             return None;
         }
-        let n = self.input_refs.len();
-        let input = (0..n)
-            .map(|k| (self.next_input + k) % n)
-            .find(|&i| self.input_refs[i] == 0)?;
-        self.next_input = (input + 1) % n;
+        debug_assert!(input < self.input_refs.len());
         Some(self.plan(input, true))
     }
 
@@ -933,6 +791,12 @@ impl Submissions {
             usize::MAX,
             "bitstream slot reused while its packet was uncollected"
         );
+        if convert {
+            debug_assert_eq!(
+                self.input_refs[input], 0,
+                "a frame was written into a slot this session still reads"
+            );
+        }
         self.in_flight_inputs[bitstream] = input;
         self.input_refs[input] += 1;
         self.submitted += 1;
@@ -975,17 +839,19 @@ impl Submissions {
 /// The encoder thread's half.
 struct Worker {
     enc: Session,
-    context: ID3D11DeviceContext,
-    context4: ID3D11DeviceContext4,
-    vctx: ID3D11VideoContext1,
-    vp: ID3D11VideoProcessor,
-    in_views: Vec<ID3D11VideoProcessorInputView>,
-    ready11: ID3D11Fence,
-    free11: ID3D11Fence,
-    inputs: Vec<NvInput>,
+    /// The group's shared ring: slots, conversion fence and reader bookkeeping.
+    ring: Arc<Conversions>,
+    /// This session's cursor in the ring (see the lifetime protocol in [`crate::fabric`]).
+    cursor: Arc<Cursor>,
+    /// Opens the ring's shared NV12 textures on this session's own device.
+    device1: ID3D11Device1,
+    /// Per-ring-slot NVENC registration for this session, filled lazily as the ring grows.
+    inputs: Vec<Option<NvInput>>,
     /// One buffer per in-flight submission. A slot is reused only after its packet was collected.
     bitstreams: Vec<*mut c_void>,
     submissions: Submissions,
+    /// Auto-reset event used to wait for the group's conversion fence.
+    resolved_event: HANDLE,
     first: bool,
     /// Set by the render thread when the next picture must be an IDR.
     force_key: Arc<AtomicBool>,
@@ -1000,13 +866,20 @@ struct Worker {
     stats: Arc<Stats>,
     sink: Sink,
     output: (u32, u32),
-    _slots11: Vec<ID3D11Texture2D>,
-    _device: ID3D11Device,
     _api: Arc<Api>,
+    /// The session's own D3D11 device and its immediate context (NVENC drives both).
+    _device: ID3D11Device,
+    _context: ID3D11DeviceContext,
 }
 
 impl Worker {
     fn run(&mut self, rx: Receiver<Job>) {
+        self.run_jobs(rx);
+        // Even on an error path, the ring must know this session will not read another slot.
+        self.cursor.finish();
+    }
+
+    fn run_jobs(&mut self, rx: Receiver<Job>) {
         let mut next_pts: Option<u64> = None;
         for job in rx {
             let pts = match &job {
@@ -1028,7 +901,7 @@ impl Worker {
                 }
             }
             let r = match job {
-                Job::Frame { slot, ready, pts } => self.frame(slot, ready, pts),
+                Job::Frame { value, pts } => self.frame(value, pts),
                 Job::Repeat { pts } => self.repeat(pts),
                 Job::Idle { .. } => Ok(()),
             };
@@ -1050,45 +923,76 @@ impl Worker {
         }
     }
 
-    fn frame(&mut self, slot: usize, ready: u64, pts: u64) -> anyhow::Result<()> {
+    /// Encode the frame the group converted for `value` (or repeat when it was dropped).
+    fn frame(&mut self, value: u64, pts: u64) -> anyhow::Result<()> {
         self.make_room()?;
-        let Some(Plan::Convert { input, bitstream }) = self.submissions.plan_frame() else {
-            anyhow::bail!("no free NV12 input for a frame");
+        self.submissions.ensure_inputs(self.ring.depth());
+        let Some(input) = self.await_frame(value)? else {
+            // The ring dropped this frame (no NV12 slot free in time): encode the last picture again
+            // so the timeline stays exact, exactly like a frame the render thread skipped.
+            self.stats.skipped.fetch_add(1, Ordering::Relaxed);
+            return self.repeat(pts);
         };
-        // SAFETY: all objects belong to this device; the stream struct's views are released below.
-        unsafe {
-            self.context4.Wait(&self.ready11, ready)?;
-            let stream = D3D11_VIDEO_PROCESSOR_STREAM {
-                Enable: true.into(),
-                pInputSurface: ManuallyDrop::new(Some(self.in_views[slot].clone())),
-                ..Default::default()
-            };
-            let streams = [stream];
-            let r = self
-                .vctx
-                .VideoProcessorBlt(&self.vp, &self.inputs[input].view, 0, &streams);
-            let [mut stream] = streams;
-            ManuallyDrop::drop(&mut stream.pInputSurface);
-            r?;
-            // The canvas slot may be overwritten once the conversion above has run.
-            self.context4.Signal(&self.free11, ready)?;
-            self.context.Flush();
-        }
+        // The ring may have grown while this frame was waiting (another session joined): make sure
+        // this session's per-slot bookkeeping covers the slot the converter published.
+        self.submissions.ensure_inputs(self.ring.depth());
+        let Some(Plan::Convert { input, bitstream }) = self.submissions.plan_frame_on(input) else {
+            anyhow::bail!("no bitstream for a frame");
+        };
+        // Acquire before advancing the cursor: the writer must not reuse the slot between the two.
+        // The cursor stays *on* this frame (not `+ 1`): the last picture is kept for repeats.
+        self.ring.acquire(input);
+        self.cursor.reach(value);
         self.encode(input, bitstream, pts)?;
         self.stats.frames.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
+    /// Wait for the group's conversion of `value` and return the shared slot holding it.
+    ///
+    /// Collecting here is what keeps the ring moving: a session that waits while holding every NV12
+    /// slot would deadlock the group, so when its pool is full (a packet is guaranteed) it collects.
+    fn await_frame(&mut self, value: u64) -> anyhow::Result<Option<usize>> {
+        let fence = self.ring.resolved_fence();
+        // A conversion that never resolves (a failed blit, a stopped ring) must not wedge the
+        // session or its flush: after this long the frame is treated as dropped.
+        let deadline = Instant::now() + RESOLVE_TIMEOUT;
+        loop {
+            // SAFETY: reading a fence's completed value is always allowed.
+            if unsafe { fence.GetCompletedValue() } >= value {
+                break;
+            }
+            if Instant::now() >= deadline {
+                log::error!(
+                    "GPU encoder: frame {value} was never converted; repeating the last picture"
+                );
+                return Ok(None);
+            }
+            if !self.submissions.has_room() {
+                self.collect_one()?;
+                continue;
+            }
+            // Bounded wait, so the loop can re-check the pool and the deadline.
+            let _ = crate::fabric::wait_for_fence(&fence, value, self.resolved_event);
+        }
+        Ok(self.ring.find_slot(value))
+    }
+
     fn repeat(&mut self, pts: u64) -> anyhow::Result<()> {
-        // Re-submit the input that already holds the picture. No `CopyResource`, no
-        // `VideoProcessorBlt`: the input is immutable until every submission that used it has been
-        // collected, and the bitstream ring gives this submission a buffer whose previous packet
-        // was already delivered (see `Submissions` and "Static repeats" in the module docs).
+        // Re-submit the slot that already holds the picture. No `CopyResource`, no
+        // `VideoProcessorBlt`: the slot is immutable until every session's cursor has passed it and
+        // every submission that used it was collected, and the bitstream ring gives this submission
+        // a buffer whose previous packet was already delivered (see `Submissions` and "Static
+        // repeats" in the module docs).
         self.make_room()?;
-        let Some(Plan::ReEncode { input, bitstream }) = self.submissions.plan_repeat() else {
+        let Some(plan) = self.submissions.plan_repeat() else {
             // No picture has been encoded yet (the output just started); there is nothing to repeat.
             return Ok(());
         };
+        let Plan::ReEncode { input, bitstream } = plan else {
+            unreachable!("plan_repeat never converts")
+        };
+        self.ring.acquire(input);
         self.encode(input, bitstream, pts)?;
         self.stats.repeats.fetch_add(1, Ordering::Relaxed);
         Ok(())
@@ -1102,34 +1006,75 @@ impl Worker {
         Ok(())
     }
 
-    fn encode(&mut self, input: usize, bitstream: usize, pts: u64) -> anyhow::Result<()> {
-        let f = &self.enc.api.f;
-        let (map, encode) = (
-            f.nvEncMapInputResource
-                .ok_or_else(|| anyhow::anyhow!("no map entry"))?,
-            f.nvEncEncodePicture
-                .ok_or_else(|| anyhow::anyhow!("no encode entry"))?,
-        );
-        // SAFETY: the texture was registered with this session. It is either free (a frame just
-        // wrote it) or the last picture, which is immutable while repeats read it; either way the
-        // mapping is already valid or can be created now.
-        unsafe {
-            if self.inputs[input].mapped.is_null() {
+    /// Register slot `input` with this session on first use, and map it for encoding.
+    fn mapped_input(&mut self, input: usize) -> anyhow::Result<*mut c_void> {
+        if self.inputs.len() <= input {
+            self.inputs.resize_with(input + 1, || None);
+        }
+        if self.inputs[input].is_none() {
+            let handle = self
+                .ring
+                .slot_handle(input)
+                .ok_or_else(|| anyhow::anyhow!("no NV12 handle for slot {input}"))?;
+            // SAFETY: the handle belongs to the ring's shared texture; the opened texture is kept
+            // alive by `NvInput` for as long as the registration.
+            let texture: ID3D11Texture2D = unsafe { self.device1.OpenSharedResource1(handle)? };
+            // SAFETY: the texture is live on this session's device.
+            let registered = unsafe {
+                self.enc
+                    .register(texture.as_raw(), self.output.0, self.output.1)?
+            };
+            self.inputs[input] = Some(NvInput {
+                _tex: texture,
+                registered,
+                mapped: std::ptr::null_mut(),
+                buffer_format: _NV_ENC_BUFFER_FORMAT_NV_ENC_BUFFER_FORMAT_NV12,
+            });
+        }
+        let input_state = self.inputs[input]
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("no NVENC input for slot {input}"))?;
+        if input_state.mapped.is_null() {
+            let f = &self.enc.api.f;
+            let map = f
+                .nvEncMapInputResource
+                .ok_or_else(|| anyhow::anyhow!("no map entry"))?;
+            // SAFETY: the texture was registered with this session.
+            unsafe {
                 let mut m: NV_ENC_MAP_INPUT_RESOURCE = std::mem::zeroed();
                 m.version = struct_ver(4);
-                m.registeredResource = self.inputs[input].registered;
+                m.registeredResource = input_state.registered;
                 check("map input", map(self.enc.enc, &mut m))?;
-                self.inputs[input].mapped = m.mappedResource;
-                self.inputs[input].buffer_format = m.mappedBufferFmt;
+                input_state.mapped = m.mappedResource;
+                input_state.buffer_format = m.mappedBufferFmt;
             }
+        }
+        Ok(input_state.mapped)
+    }
+
+    fn encode(&mut self, input: usize, bitstream: usize, pts: u64) -> anyhow::Result<()> {
+        let mapped = self.mapped_input(input)?;
+        let buffer_format = self.inputs[input]
+            .as_ref()
+            .map(|i| i.buffer_format)
+            .unwrap_or(_NV_ENC_BUFFER_FORMAT_NV_ENC_BUFFER_FORMAT_NV12);
+        let encode = self
+            .enc
+            .api
+            .f
+            .nvEncEncodePicture
+            .ok_or_else(|| anyhow::anyhow!("no encode entry"))?;
+        // SAFETY: the mapped resource belongs to this session and is not being written while it is
+        // in flight (the shared ring only rewrites a slot once every submission using it is done).
+        unsafe {
             let mut p: NV_ENC_PIC_PARAMS = std::mem::zeroed();
             p.version = struct_ver(7) | (1 << 31);
             p.inputWidth = self.output.0;
             p.inputHeight = self.output.1;
             p.inputPitch = self.output.0;
-            p.inputBuffer = self.inputs[input].mapped;
+            p.inputBuffer = mapped;
             p.outputBitstream = self.bitstreams[bitstream];
-            p.bufferFmt = self.inputs[input].buffer_format;
+            p.bufferFmt = buffer_format;
             p.pictureStruct = _NV_ENC_PIC_STRUCT_NV_ENC_PIC_STRUCT_FRAME;
             p.inputTimeStamp = pts;
             p.frameIdx = pts as u32;
@@ -1198,15 +1143,18 @@ impl Worker {
                 unlock(self.enc.enc, self.bitstreams[step.bitstream]),
             )?;
             let release = self.submissions.collect_finish(step);
-            if release && !self.inputs[step.input].mapped.is_null() {
-                check(
-                    "unmap input",
-                    unmap(self.enc.enc, self.inputs[step.input].mapped),
-                )?;
-                self.inputs[step.input].mapped = std::ptr::null_mut();
+            if release {
+                if let Some(input) = self.inputs.get_mut(step.input).and_then(|i| i.as_mut()) {
+                    if !input.mapped.is_null() {
+                        check("unmap input", unmap(self.enc.enc, input.mapped))?;
+                        input.mapped = std::ptr::null_mut();
+                    }
+                }
             }
             ok
         };
+        // One reference per submission: the shared slot is one step closer to being rewritable.
+        self.ring.release(step.input);
         if !keep_going {
             self.ended = true;
         }
@@ -1234,13 +1182,15 @@ impl Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         let f = &self.enc.api.f;
-        // SAFETY: releases this session's resources before the session itself (dropped after).
+        // SAFETY: releases this session's resources before the session itself (dropped after). The
+        // textures themselves belong to the ring; only the registration and mapping are per session.
         unsafe {
-            for input in &self.inputs {
+            for input in self.inputs.iter_mut().flatten() {
                 if !input.mapped.is_null() {
                     if let Some(u) = f.nvEncUnmapInputResource {
                         u(self.enc.enc, input.mapped);
                     }
+                    input.mapped = std::ptr::null_mut();
                 }
                 if let Some(u) = f.nvEncUnregisterResource {
                     u(self.enc.enc, input.registered);
@@ -1252,6 +1202,22 @@ impl Drop for Worker {
                 }
             }
         }
+        // SAFETY: the event was created for this worker and is closed once.
+        unsafe {
+            let _ = CloseHandle(self.resolved_event);
+        }
+    }
+}
+
+fn create_event() -> anyhow::Result<HANDLE> {
+    // SAFETY: a plain auto-reset event with no name; owned by the worker.
+    unsafe {
+        Ok(windows::Win32::System::Threading::CreateEventW(
+            None,
+            false,
+            false,
+            PCWSTR::null(),
+        )?)
     }
 }
 
@@ -1276,11 +1242,20 @@ mod submissions_tests {
         s.collect_finish(step);
     }
 
+    /// The first slot this session does not read, as the shared ring's `claim_slot` would pick.
+    fn free_input(s: &Submissions) -> usize {
+        s.input_refs
+            .iter()
+            .position(|&n| n == 0)
+            .expect("a free input")
+    }
+
     #[test]
     fn a_static_scene_repeats_without_copying_or_skipping() {
         // Five inputs/bitstreams, the shape of a live pool without look-ahead.
         let mut s = Submissions::new(5);
-        let Plan::Convert { input: picture, .. } = s.plan_frame().expect("first picture") else {
+        let Plan::Convert { input: picture, .. } = s.plan_frame_on(0).expect("first picture")
+        else {
             panic!("the first picture must be converted");
         };
 
@@ -1316,14 +1291,13 @@ mod submissions_tests {
             while !s.has_room() {
                 collect_oldest(&mut s);
             }
-            let free: Vec<bool> = s.input_refs.iter().map(|&n| n == 0).collect();
-            let plan = s.plan_frame().expect("a moving frame must not be skipped");
+            let free = free_input(&s);
+            let plan = s
+                .plan_frame_on(free)
+                .expect("a moving frame must not be skipped");
             assert!(matches!(plan, Plan::Convert { .. }));
-            let input = input_of(plan);
-            assert!(
-                free[input],
-                "a frame was written into an input that was still in flight"
-            );
+            assert_eq!(input_of(plan), free);
+            assert!(s.input_refs[free] > 0);
         }
     }
 
@@ -1331,8 +1305,8 @@ mod submissions_tests {
     fn bitstreams_are_not_reused_until_their_packet_is_collected() {
         let mut s = Submissions::new(3);
         let mut in_flight = [false; 3];
-        for _ in 0..3 {
-            let plan = s.plan_frame().expect("room for three submissions");
+        for slot in 0..3 {
+            let plan = s.plan_frame_on(slot).expect("room for three submissions");
             let b = bitstream_of(plan);
             assert!(!in_flight[b], "bitstream {b} was reused while uncollected");
             in_flight[b] = true;
@@ -1344,25 +1318,26 @@ mod submissions_tests {
         assert_eq!(step.bitstream, 0);
         s.collect_finish(step);
         assert!(s.has_room());
-        let plan = s.plan_frame().expect("room after a collection");
+        let plan = s.plan_frame_on(0).expect("room after a collection");
         assert_eq!(bitstream_of(plan), 0);
     }
 
     #[test]
     fn an_input_is_released_only_after_its_last_submission_is_collected() {
         let mut s = Submissions::new(3);
-        let Plan::Convert { input: picture, .. } = s.plan_frame().unwrap() else {
+        let Plan::Convert { input: picture, .. } = s.plan_frame_on(0).unwrap() else {
             panic!("first picture");
         };
         s.plan_repeat().unwrap();
         s.plan_repeat().unwrap();
         assert_eq!(s.input_refs[picture], 3);
 
-        // Free one bitstream/input without touching the picture: a new frame must then use another
-        // input rather than write the one three submissions are still reading.
+        // Free one bitstream/input without touching the picture: the next frame must not be planned
+        // on the slot three submissions are still reading.
         collect_oldest(&mut s);
         assert_eq!(s.input_refs[picture], 2);
-        let plan = s.plan_frame().expect("another input is free");
+        assert_eq!(free_input(&s), 1);
+        let plan = s.plan_frame_on(1).expect("another input is free");
         assert_eq!(input_of(plan), 1);
         assert_eq!(s.input_refs[picture], 2);
 
@@ -1389,7 +1364,7 @@ mod submissions_tests {
         // Two inputs mean at most one submission in flight; a second repeat has to wait for the
         // packet. It is refused (the caller collects), never submitted into a live bitstream.
         let mut s = Submissions::new(2);
-        s.plan_frame().unwrap();
+        s.plan_frame_on(0).unwrap();
         while !s.has_room() {
             collect_oldest(&mut s);
         }
@@ -1399,11 +1374,23 @@ mod submissions_tests {
         collect_oldest(&mut s);
         assert!(s.has_room());
     }
+
+    #[test]
+    fn the_ring_can_grow_under_a_running_session() {
+        // A session that opened before a deeper one joined must accept larger slot indices.
+        let mut s = Submissions::new(2);
+        assert_eq!(s.input_refs.len(), 2);
+        s.ensure_inputs(6);
+        assert_eq!(s.input_refs.len(), 6);
+        assert!(s.plan_frame_on(5).is_some());
+        s.ensure_inputs(4); // never shrinks under live refs
+        assert_eq!(s.input_refs.len(), 6);
+    }
 }
 
 #[cfg(test)]
 mod catch_up_tests {
-    use super::{catch_up, free_slot, SLOTS};
+    use super::catch_up;
 
     #[test]
     fn a_short_gap_is_filled_and_a_long_hold_is_not() {
@@ -1412,23 +1399,5 @@ mod catch_up_tests {
         // A held or paused output: never burst a backlog of duplicate encodes.
         assert_eq!(catch_up(Some(10), 19), None);
         assert_eq!(catch_up(None, 19), None);
-    }
-
-    #[test]
-    fn slot_scan_uses_any_free_slot_not_only_next() {
-        let mut use_of = [0u64; SLOTS];
-        // All free: the walk starts at `next`, so the ring still rotates.
-        assert_eq!(free_slot(&use_of, 0, 0), Some(0));
-        assert_eq!(free_slot(&use_of, 2, 0), Some(2));
-        // `next` is still in use, the one after it is free: use it instead of skipping the frame.
-        use_of[0] = 7;
-        assert_eq!(free_slot(&use_of, 0, 6), Some(1));
-        // Fence values are inclusive: the encoder signalling 7 means slot 0 is reusable.
-        assert_eq!(free_slot(&use_of, 0, 7), Some(0));
-        // A busy slot behind `next` is skipped, and the wrap is honoured.
-        use_of = [7, 8, 9];
-        assert_eq!(free_slot(&use_of, 1, 7), Some(0));
-        // Nothing free: the caller skips and repeats.
-        assert_eq!(free_slot(&use_of, 0, 6), None);
     }
 }

@@ -29,6 +29,8 @@
 #[cfg(windows)]
 pub mod encoder;
 #[cfg(windows)]
+pub mod fabric;
+#[cfg(windows)]
 pub mod session;
 /// Sharing one session between outputs: config hash and bounded packet fan-out (platform-neutral).
 pub mod share;
