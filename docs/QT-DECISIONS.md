@@ -29,6 +29,16 @@ Allocate a shareable texture outside wgpu (wgpu's DX12 backend cannot export),
 adopt it in wgpu as the render target, open it on Qt's RHI device and draw it in
 a `QSGSimpleTextureNode`. Verified in `qt-texture-spike/` with BGRA8, RGBA8 and
 RGBA16F, popups/ComboBox/floating windows over the video, resize and DPR 1.25.
+The engine half is proven in `qt-wgpu-share-spike/`: a D3D12 heap with
+`D3D12_HEAP_FLAG_SHARED` and a resource with
+`ALLOW_RENDER_TARGET | ALLOW_SIMULTANEOUS_ACCESS`, created `COMMON` (an
+`_SRGB`/simultaneous-access heap flag does not exist); 90/90 frames matched
+byte-for-byte in BGRA8, 10/10 RGBA8, 30/30 RGBA16F, 10/10 at 1080p, with zero
+D3D12 validation errors. Use a **3-buffer ring** with one shared fence and
+per-slot monotonic values; a single texture serialises producer and Qt.
+`SharedCanvas` (spike `src/shared.rs`) is the integration shape for
+`ferrous-render`. Qt must check the LUID, use `OpenSharedResource1` +
+`ID3D11DeviceContext4::Wait/Signal`, and release from `afterFrameEnd`.
 The child-HWND swapchain stays as a bring-up/diagnostic fallback only: it is
 composited above QML, so popups cannot overlap it and clicks bypass QML
 (`qt-preview-spike/README.md`).
