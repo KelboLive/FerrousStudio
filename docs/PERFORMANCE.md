@@ -161,8 +161,12 @@ first, with **Copy** following only if frames are copied or read back. `-Warn3D 
 script exit with code 2 if 3D goes above 30 % (average or maximum), so it can be used as a
 regression check.
 
-The script deliberately uses one `Get-Counter` query for the whole run: Windows needs two samples
-before it reports a rate, and repeated one-shot calls produced bogus spikes.
+The sampler caches the process's `GPU Engine` instance paths and reads each with its own
+`PerformanceCounter`, re-enumerating the paths every few seconds so a newly engaged engine is
+picked up. Windows still needs two samples before it reports a rate, and each counter is primed
+at startup. A stale or invalid instance path now only drops that engine: a wildcard
+`Get-Counter` query could fail the whole run with "The data in one of the performance counter
+samples is not valid" on machines with many stale GPU Engine instances.
 
 An early reading from 1.1.6, as measurement guidance rather than a diagnosis: a 2560×1440 Display
 Capture on a 240 Hz HDR display measured about 19–23 % **3D** with **Copy**, **Video Encode** and
@@ -245,7 +249,9 @@ and [`vendor/egui/FERROUS-PATCH.md`](../vendor/egui/FERROUS-PATCH.md); the sampl
 while you mark phases from its console, then prints a per-phase summary and the hottest seconds.
 Use it when a spike reproduces but `gpu-watch.ps1` cannot say which action caused it. The header and
 the summary print the probed executable's path, file version, size, SHA-256 and start time, so an
-old copy is visible in the output rather than guessed from the window title.
+old copy is visible in the output rather than guessed from the window title. It uses the same
+cached per-path sampler as `gpu-watch.ps1`, so a stale GPU engine instance cannot stop the
+background job; if the process exits, later rows read 0 and the summary says so.
 
 ```powershell
 # attach to the running app (reads %APPDATA%\Ferrous Studio\ferrous-studio.log)

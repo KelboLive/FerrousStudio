@@ -28,9 +28,15 @@
 # at the end of the run.
 #
 # Notes:
-# - A single PDH query is used for the whole run (two samples are required
-#   before Windows reports a rate); do not poll with separate Get-Counter
-#   calls, which can report bogus first-sample spikes.
+# - The GPU Engine instance paths for this pid are discovered once, cached, and
+#   then read with one PerformanceCounter per path. A stale or invalid instance
+#   only drops that path; it cannot abort the run. (A wildcard Get-Counter query
+#   intermittently fails here with "The data in one of the performance counter
+#   samples is not valid" when the machine has many stale GPU Engine instances.)
+# - The path list is re-enumerated every few seconds, so a new engine type is
+#   picked up a little late instead of being missed for the whole run.
+# - Each counter is primed at startup: Windows needs two samples before it
+#   reports a rate, and priming keeps the first CSV row meaningful.
 # - Values outside 0..100 are discarded as invalid samples.
 # - Exit code: 0 normally, 1 if the process disappears, 2 if 3D stays above
 #   -Warn3D (average or maximum) when -Warn3D is set above 0.
@@ -61,29 +67,91 @@ if (-not $Csv) {
 }
 
 $samples = [Math]::Max(2, [Math]::Ceiling($Seconds / $Interval))
+$enumerateEvery = [Math]::Max(1, [int][Math]::Ceiling(5 / $Interval))
 Write-Host "Watching pid $ProcessId for $Seconds s at $Interval s -> $Csv"
 
-$raw = Get-Counter '\GPU Engine(*)\Utilization Percentage' `
-    -SampleInterval $Interval `
-    -MaxSamples $samples `
-    -ErrorAction Stop
+try {
+    $category = [System.Diagnostics.PerformanceCounterCategory]::new('GPU Engine')
+} catch {
+    throw "GPU Engine performance counters are unavailable: $($_.Exception.Message)"
+}
 
-$rows = foreach ($set in $raw) {
-    $engines = @{}
-    foreach ($c in $set.CounterSamples) {
-        if ($c.InstanceName -notlike "*pid_${ProcessId}_*") { continue }
-        if ($c.CookedValue -lt 0 -or $c.CookedValue -gt 100) { continue }
+# One PerformanceCounter per cached instance path. A stale path throws on
+# NextValue and is dropped; the wildcard Get-Counter query used here before
+# failed the whole sample when any one of the many engine instances was stale.
+$counters = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
 
-        $type = ($c.InstanceName -split "engtype_")[-1]
-        $key = switch -Regex ($type) {
-            '^3d$'            { '3D' }
-            '^copy$'          { 'Copy' }
-            '^videoencode$'   { 'VideoEncode' }
-            '^videodecode$'   { 'VideoDecode' }
-            default           { $type }
+function Get-EngineKey([string]$instance) {
+    $type = if ($instance -match 'engtype_([^#]+)') { $Matches[1] } else { ($instance -split 'engtype_')[-1] }
+    switch -Regex ($type) {
+        '^3d$'          { return '3D' }
+        '^copy$'        { return 'Copy' }
+        '^videoencode$' { return 'VideoEncode' }
+        '^videodecode$' { return 'VideoDecode' }
+        default         { return $type }
+    }
+}
+
+function Update-EngineCounters {
+    param($Category, [int]$TargetPid, $Counters)
+    try {
+        $names = @($Category.GetInstanceNames())
+    } catch {
+        return $false
+    }
+
+    $wanted = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($name in $names) {
+        if ($name -notlike "*pid_${TargetPid}_*") { continue }
+        [void]$wanted.Add($name)
+        if ($Counters.ContainsKey($name)) { continue }
+
+        $counter = $null
+        try {
+            $counter = [System.Diagnostics.PerformanceCounter]::new(
+                'GPU Engine', 'Utilization Percentage', $name, $true)
+            [void]$counter.NextValue()   # prime: the first call has no delta
+            $Counters[$name] = [pscustomobject]@{
+                Counter = $counter
+                Key     = Get-EngineKey $name
+            }
+        } catch {
+            if ($counter) { try { $counter.Dispose() } catch { } }
         }
-        if (-not $engines.ContainsKey($key) -or $c.CookedValue -gt $engines[$key]) {
-            $engines[$key] = $c.CookedValue
+    }
+
+    foreach ($name in @($Counters.Keys)) {
+        if ($wanted.Contains($name)) { continue }
+        try { $Counters[$name].Counter.Dispose() } catch { }
+        [void]$Counters.Remove($name)
+    }
+    return $true
+}
+
+$needEnumerate = -not (Update-EngineCounters $category $ProcessId $counters)
+$rows = [System.Collections.Generic.List[object]]::new()
+
+for ($i = 0; $i -lt $samples; $i++) {
+    Start-Sleep -Seconds $Interval
+    if ($needEnumerate -or ($i -gt 0 -and ($i % $enumerateEvery) -eq 0)) {
+        $needEnumerate = -not (Update-EngineCounters $category $ProcessId $counters)
+    }
+
+    $engines = @{}
+    foreach ($name in @($counters.Keys)) {
+        $entry = $counters[$name]
+        try {
+            $value = [double]$entry.Counter.NextValue()
+        } catch {
+            try { $entry.Counter.Dispose() } catch { }
+            [void]$counters.Remove($name)
+            $needEnumerate = $true
+            continue
+        }
+        if ($value -lt 0 -or $value -gt 100) { continue }
+
+        if (-not $engines.ContainsKey($entry.Key) -or $value -gt $engines[$entry.Key]) {
+            $engines[$entry.Key] = $value
         }
     }
 
@@ -91,18 +159,23 @@ $rows = foreach ($set in $raw) {
         ($engines.Values | Measure-Object -Maximum).Maximum
     } else { 0 }
 
-    [pscustomobject]@{
-        Time        = $set.Timestamp.ToString("HH:mm:ss")
+    $rows.Add([pscustomobject]@{
+        Time        = (Get-Date).ToString("HH:mm:ss")
         PID         = $ProcessId
         '3D'        = [Math]::Round(($engines['3D']), 2)
         Copy        = [Math]::Round(($engines['Copy']), 2)
         VideoEncode = [Math]::Round(($engines['VideoEncode']), 2)
         VideoDecode = [Math]::Round(($engines['VideoDecode']), 2)
         Max         = [Math]::Round($max, 2)
-    }
+    })
 }
 
-$rows | Export-Csv -Path $Csv -NoTypeInformation
+foreach ($entry in $counters.Values) {
+    try { $entry.Counter.Dispose() } catch { }
+}
+$rows = $rows.ToArray()
+
+$rows | Export-Csv -Path $Csv
 
 $proc = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
 $state = if ($proc) { "alive" } else { "gone" }

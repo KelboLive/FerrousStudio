@@ -238,38 +238,116 @@ Add-Label 'start'
 
 # ---------------------------------------------------------------- sampler job
 # Rows are appended as they arrive, so Q (or a stopped job) keeps everything
-# collected so far. One Get-Counter query for the whole run: Windows needs two
-# samples before it reports a rate.
+# collected so far. The GPU Engine instance paths are cached and each is read
+# with its own PerformanceCounter: a stale path only drops that engine instead
+# of aborting the wildcard query with "The data in one of the performance
+# counter samples is not valid". Paths are re-enumerated every few seconds so
+# a newly engaged engine type is picked up.
 $job = Start-Job -ArgumentList $ProcessId, $dwmId, $sampleFile, ($MaxSeconds + 1), $Interval -ScriptBlock {
     param($ferrousPid, $dwmPid, $out, $sampleCount, $sampleInterval)
     $inv = [Globalization.CultureInfo]::InvariantCulture
-    Get-Counter '\GPU Engine(*)\Utilization Percentage' -SampleInterval $sampleInterval -MaxSamples $sampleCount |
-        ForEach-Object {
-            $set = $_
-            $ferrous3d = 0.0; $ferrousMax = 0.0; $dwm3d = 0.0; $all3d = 0.0
-            foreach ($c in $set.CounterSamples) {
-                $value = [double]$c.CookedValue
-                if ($value -lt 0 -or $value -gt 100) { continue }
-                $type = ($c.InstanceName -split 'engtype_')[-1]
-                if ($type -eq '3D') { $all3d += $value }
-                if ($c.InstanceName -like "*pid_${ferrousPid}_*") {
-                    if ($type -eq '3D' -and $value -gt $ferrous3d) { $ferrous3d = $value }
-                    if ($value -gt $ferrousMax) { $ferrousMax = $value }
-                }
-                if ($dwmPid -ne 0 -and $type -eq '3D' -and
-                    $c.InstanceName -like "*pid_${dwmPid}_*" -and $value -gt $dwm3d) {
-                    $dwm3d = $value
-                }
-            }
-            $fields = @(
-                $set.Timestamp.ToString('yyyy-MM-dd HH:mm:ss', $inv)
-                $ferrous3d.ToString('F2', $inv)
-                $ferrousMax.ToString('F2', $inv)
-                $dwm3d.ToString('F2', $inv)
-                $all3d.ToString('F2', $inv)
-            )
-            Add-Content -LiteralPath $out -Value ($fields -join ',')
+    $ErrorActionPreference = 'Stop'
+
+    $category = [System.Diagnostics.PerformanceCounterCategory]::new('GPU Engine')
+    $counters = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+    $enumerateEvery = [Math]::Max(1, [int][Math]::Ceiling(5 / $sampleInterval))
+
+    function Get-InstancePid([string]$name) {
+        if ($name -match '^pid_(\d+)_') { return [int]$Matches[1] }
+        return 0
+    }
+
+    function Get-InstanceType([string]$name) {
+        if ($name -match 'engtype_([^#]+)') { return $Matches[1] }
+        return ($name -split 'engtype_')[-1]
+    }
+
+    function Update-Counters {
+        try {
+            $names = @($category.GetInstanceNames())
+        } catch {
+            return $false
         }
+
+        $wanted = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($name in $names) {
+            $instancePid = Get-InstancePid $name
+            if ($instancePid -eq 0) { continue }
+            $type = Get-InstanceType $name
+            $is3d = ($type -eq '3D')
+            if ($instancePid -ne $ferrousPid -and -not $is3d) { continue }
+
+            [void]$wanted.Add($name)
+            if ($counters.ContainsKey($name)) { continue }
+
+            $counter = $null
+            try {
+                $counter = [System.Diagnostics.PerformanceCounter]::new(
+                    'GPU Engine', 'Utilization Percentage', $name, $true)
+                [void]$counter.NextValue()   # prime: the first call has no delta
+                $counters[$name] = [pscustomobject]@{
+                    Counter = $counter
+                    Pid     = $instancePid
+                    Type    = $type
+                    Is3D    = $is3d
+                }
+            } catch {
+                if ($counter) { try { $counter.Dispose() } catch { } }
+            }
+        }
+
+        foreach ($name in @($counters.Keys)) {
+            if ($wanted.Contains($name)) { continue }
+            try { $counters[$name].Counter.Dispose() } catch { }
+            [void]$counters.Remove($name)
+        }
+        return $true
+    }
+
+    $needEnumerate = -not (Update-Counters)
+    for ($i = 0; $i -lt $sampleCount; $i++) {
+        Start-Sleep -Seconds $sampleInterval
+        if ($needEnumerate -or ($counters.Count -eq 0) -or
+            ($i -gt 0 -and ($i % $enumerateEvery) -eq 0)) {
+            $needEnumerate = -not (Update-Counters)
+        }
+
+        $ferrous3d = 0.0; $ferrousMax = 0.0; $dwm3d = 0.0; $all3d = 0.0
+        foreach ($name in @($counters.Keys)) {
+            $entry = $counters[$name]
+            try {
+                $value = [double]$entry.Counter.NextValue()
+            } catch {
+                try { $entry.Counter.Dispose() } catch { }
+                [void]$counters.Remove($name)
+                $needEnumerate = $true
+                continue
+            }
+            if ($value -lt 0 -or $value -gt 100) { continue }
+
+            if ($entry.Is3D) { $all3d += $value }
+            if ($entry.Pid -eq $ferrousPid) {
+                if ($entry.Is3D -and $value -gt $ferrous3d) { $ferrous3d = $value }
+                if ($value -gt $ferrousMax) { $ferrousMax = $value }
+            }
+            if ($entry.Pid -eq $dwmPid -and $entry.Is3D -and $value -gt $dwm3d) {
+                $dwm3d = $value
+            }
+        }
+
+        $fields = @(
+            (Get-Date).ToString('yyyy-MM-dd HH:mm:ss', $inv)
+            $ferrous3d.ToString('F2', $inv)
+            $ferrousMax.ToString('F2', $inv)
+            $dwm3d.ToString('F2', $inv)
+            $all3d.ToString('F2', $inv)
+        )
+        Add-Content -LiteralPath $out -Value ($fields -join ',')
+    }
+
+    foreach ($entry in $counters.Values) {
+        try { $entry.Counter.Dispose() } catch { }
+    }
 }
 
 # ---------------------------------------------------------------- key loop
