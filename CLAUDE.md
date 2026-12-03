@@ -1,0 +1,96 @@
+# CLAUDE.md — Ferrous Studio onboarding
+
+This file is the entry point for an AI collaborator. Read it first, then follow the "read order".
+
+## What this is
+
+Ferrous Studio is a Windows streaming/recording app: a Rust engine (capture, compositor,
+NVENC/FFmpeg outputs, audio, Ferrous Link) with two shells:
+
+- `app/` — the **shipping** egui/eframe shell (1.1.x). Do not rewrite it casually.
+- `ui-qt/` — the **in-progress** Qt 6.8/QML shell, talking to the Rust engine through
+  `crates/ferrous-ffi` (C ABI).
+
+Repository: `D:\Kelbo AI Dashboard Projects\FerrousStudio`, branch `ui/modern-shell`.
+GPL-3.0-or-later. Qt is LGPLv3, KDDockWidgets GPL-2.0/3.0, wry MIT/Apache.
+
+## Read order
+
+1. `docs/REBUILD-PROGRESS.md` — where we are, what is in flight, next queue.
+2. `docs/PIPELINE-REBUILD-BRIEF.md` — **the plan of record** for the pipeline; §6 metrics and
+   §7 invariants are binding.
+3. `docs/BEYOND-OBS.md` — the designs beyond OBS (B1–B12), with the status log.
+4. `docs/GPU-BUDGET.md` — **binding**: no change may raise app GPU usage; measure before/after.
+5. `docs/STARTUP-UI-BUDGET.md` — launch/idle targets.
+6. Qt: `docs/QT-DECISIONS.md`, `docs/QT-UI-INVENTORY.md`, `docs/QT-ENGINE-ABI.md`,
+   `docs/QT-LICENSING.md`, `docs/QT-PACKAGING.md`, `docs/QT-CI.md`.
+7. `docs/PLUGIN-ISOLATION.md` for plugin-host/device-loss work.
+8. `docs/ARCHITECTURE.md`, `docs/RUN-HANDOFF.md`, `docs/BENCHMARKS.md` for background.
+
+## Ownership map
+
+- Engine/render: `crates/ferrous-engine`, `ferrous-render` (`gpu.rs` compositor, B3/B4 caches,
+  shared preview ring), `ferrous-core` (scenes/settings/frames).
+- Capture: `crates/ferrous-capture` (DXGI/WGC held rings, MF media, browser).
+- Encode/output: `ferrous-nvenc` (pools, session sharing), `ferrous-output` (FFmpeg, keyframes).
+- Link/audio/plugins: `ferrous-link`, `ferrous-audio`, `ferrous-obs`, `tools/obs-host`.
+- FFI: `crates/ferrous-ffi` + `include/ferrous.h` (cbindgen).
+- UI: `app/` (egui, shipping) and `ui-qt/` (Qt, in progress).
+- Docs: `docs/`. Do not rewrite the briefs; update task logs with evidence.
+
+## Commands
+
+```powershell
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all -- --check
+cargo run --release -p ferrous-engine --example render_bench -- 10 gpu light
+pwsh -File tools/pipeline-budget.ps1
+pwsh -File tools/gpu-probe.ps1 -Launch            # live GPU phases
+pwsh -File tools/package-qt.ps1                   # Qt payload + zip
+```
+
+Qt build (VS 18 + Qt 6.8.3 at `D:\Qt\6.8.3\msvc2022_64`, KDDW at `D:\build\kddw-install`):
+
+```bat
+call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat"
+cmake -S ui-qt -B ui-qt\build -G Ninja -DCMAKE_BUILD_TYPE=Release ^
+  -DCMAKE_PREFIX_PATH="D:\Qt\6.8.3\msvc2022_64;D:\build\kddw-install" ^
+  -DKDDW_QML_IMPORT_DIR=D:/build/kddw
+cmake --build ui-qt\build
+```
+
+## Ground rules
+
+- One task per branch/PR; keep changes inside the task's ownership. Do not edit another task's
+  files unless coordinated.
+- Measure. Any speed change needs before/after numbers from `render_bench`, the pipeline budget,
+  or `gpu-probe`; any pixel change needs SSIM/VMAF parity.
+- Never regress the brief's §7 invariants (render thread never blocks, bounded queues, fences not
+  sleeps, read back only what the frame needs, idle stays idle, same-LUID encoder, CPU fallback).
+- `GPU-BUDGET.md` classifies GPU-busier changes as needs-proof/rejected; do not add GPU passes
+  without a measured product decision.
+- Nothing is published, tagged or signed without the owner's approval. Do not touch
+  `release/` or `dist/` unless the task is packaging.
+- Commit messages explain the measured change. Update the task log/result line in the brief.
+
+## Current queue (check REBUILD-PROGRESS for the live version)
+
+P0-6 compose at output resolution; B1 encoder fabric (after P0-1/P0-2); M1 plugin crash recovery;
+Qt browser dock, Soundboard wiring, TikTok FFI/docks, vertical canvas; startup-budget remainder;
+hardware validation matrix.
+
+## Gotchas
+
+- `target/` is disposable and may have been cleaned; a full Rust rebuild takes several minutes.
+- KDDW's `com/kdab/dockwidgets` is **not** installed by `windeployqt`; `package-qt.ps1` stages it.
+- Qt 6.8.3 `qml.exe` silently fails on fractional `font.pixelSize`; use integers.
+- KDDW QML frontend: no tab reordering (`moveTabTo` no-op), no side bars (crash), non-transactional
+  `LayoutSaver` (the shell validates and rolls back).
+- Shared preview: ring texture needs `COPY_DST`; fence `free_value = signal + 1`; Qt signals from
+  `afterFrameEnd`; check the LUID before opening.
+- WGC is the zero-copy capture path; DXGI held frames are not poolable (opt-in, watchdog).
+- Native child HWNDs (WebView2, preview fallback) always composite above QML; design around
+  airspace.
+- Use `FERROUS_PERF_LOG=1`, `FERROUS_GPU_STATS=1`, `FERROUS_CAPTURE_STATS=1`,
+  `FERROUS_STARTUP_LOG=1` for evidence.
