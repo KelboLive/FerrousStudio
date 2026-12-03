@@ -466,6 +466,23 @@ impl GpuEncoder {
         self.force_key.store(true, Ordering::Relaxed);
     }
 
+    /// Asks the encoder thread to flush and finish, without waiting for it.
+    ///
+    /// Closing the job channel is what makes the worker leave its loop and flush NVENC. The thread
+    /// is joined by [`GpuEncoder::shutdown`] (or by `Drop`); this method is the non-blocking half
+    /// used when the last shared consumer detaches.
+    pub fn stop_async(&mut self) {
+        self.tx = None;
+    }
+
+    /// Stops and joins the encoder thread, flushing whatever NVENC still holds.
+    pub fn shutdown(&mut self) {
+        self.tx = None;
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+
     /// Whether this encoder holds its last picture on unchanged frames (see [`Job::Idle`]).
     pub fn hold_static(&self) -> bool {
         self.hold_static
@@ -490,10 +507,7 @@ impl GpuEncoder {
 impl Drop for GpuEncoder {
     fn drop(&mut self) {
         // Closing the channel lets the thread flush the encoder and end.
-        self.tx = None;
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
+        self.shutdown();
     }
 }
 

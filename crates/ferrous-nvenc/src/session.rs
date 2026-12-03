@@ -1,0 +1,520 @@
+//! A shared NVENC session for outputs with identical encoding settings (Windows).
+//!
+//! [`SessionGroup`] owns exactly one [`GpuEncoder`] and exposes:
+//!
+//! * the render-thread feeding calls (`begin`, `submitted`, `tick`) — one call per frame for the
+//!   whole group, not per output;
+//! * [`SessionGroup::attach_consumer`], which gives an output a [`Consumer`] with its own bounded
+//!   packet queue, and [`Consumer::detach`], which leaves the group;
+//! * [`NvencRegistry`], a map from [`ConfigHash`] to live groups so a second output with the same
+//!   sleeping settings joins instead of opening another session.
+//!
+//! ## Ownership and threading
+//!
+//! * The render thread owns the group (it is created from the compositor's D3D12 device) and calls
+//!   `begin`/`submitted`/`tick`. `begin` returns a canvas slot; the render thread copies into it once
+//!   for the group and then calls `submitted`. This is the one-copy saving P0-2 builds on.
+//! * The encoder thread calls the fan-out sink inside [`GpuEncoder`], which only appends to bounded
+//!   consumer queues. It never waits for a muxer.
+//! * Each output has a [`Consumer`] drained on its own thread. `detach` may run on any control
+//!   thread; it asks the encoder to stop asynchronously when the last consumer leaves and does not
+//!   join the encoder thread. The session is closed when the worker exits (or by `shutdown`/`Drop`,
+//!   which join and therefore must not run on the render hot path).
+//! * The registry is meant to live next to the compositor, on the render thread; `acquire` creates a
+//!   session when needed and is control-path work.
+
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Fence, ID3D12Resource};
+
+use crate::encoder::{GpuEncoder, Pending};
+use crate::share::{
+    AttachError, AttachOptions, ConfigHash, Consumer, ConsumerHub, GroupMeta, SessionControl,
+    SessionRegistry,
+};
+use crate::{Config, Sink, Stats};
+
+/// Options for a shared group.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GroupOptions {
+    /// How long to keep the session after the last consumer detaches, so a quick re-attach (for
+    /// example a recording restarted while streaming) can reuse it. `None` closes immediately.
+    pub idle_grace: Option<Duration>,
+}
+
+/// A registry of shared NVENC sessions keyed by encoding identity.
+pub type NvencRegistry = SessionRegistry<SessionGroup>;
+
+/// The session's control half, shared with the fan-out hub through a weak reference.
+struct EncoderControl {
+    encoder: Mutex<Option<GpuEncoder>>,
+}
+
+impl EncoderControl {
+    fn with<R>(&self, f: impl FnOnce(&mut GpuEncoder) -> R) -> Option<R> {
+        self.encoder.lock().as_mut().map(f)
+    }
+
+    fn shutdown(&self) {
+        if let Some(mut encoder) = self.encoder.lock().take() {
+            encoder.shutdown();
+        }
+    }
+}
+
+impl SessionControl for EncoderControl {
+    fn stop_async(&self) {
+        if let Some(encoder) = self.encoder.lock().as_mut() {
+            encoder.stop_async();
+        }
+    }
+
+    fn force_keyframe(&self) {
+        if let Some(encoder) = self.encoder.lock().as_mut() {
+            encoder.force_keyframe();
+        }
+    }
+
+    fn is_alive(&self) -> bool {
+        self.encoder
+            .lock()
+            .as_ref()
+            .is_some_and(GpuEncoder::is_alive)
+    }
+}
+
+/// One NVENC session shared by one or more outputs.
+///
+/// Create it once, attach every compatible output, and feed it once per frame. It closes when the
+/// last consumer detaches (or after [`GroupOptions::idle_grace`]), when the encoder fails, or when
+/// the group is dropped.
+pub struct SessionGroup {
+    config: Config,
+    hash: ConfigHash,
+    hub: Arc<ConsumerHub>,
+    control: Arc<EncoderControl>,
+}
+
+impl SessionGroup {
+    /// Opens the session and starts its encoder thread. The first consumer is not attached yet.
+    ///
+    /// # Safety
+    /// `d3d12` must be the compositor's live device, as for [`GpuEncoder::new`].
+    pub unsafe fn new(
+        d3d12: &ID3D12Device,
+        config: Config,
+        hold_static: bool,
+        options: GroupOptions,
+    ) -> anyhow::Result<Self> {
+        let hash = ConfigHash::of(&config);
+        let hub = Arc::new(ConsumerHub::new(config.clone(), options.idle_grace));
+        let sink_hub = Arc::clone(&hub);
+        let sink: Sink = Box::new(move |packet| sink_hub.publish(packet));
+        let encoder = GpuEncoder::new(d3d12, config.clone(), sink, hold_static)?;
+        let control = Arc::new(EncoderControl {
+            encoder: Mutex::new(Some(encoder)),
+        });
+        let control_dyn: Arc<dyn SessionControl> = Arc::clone(&control) as Arc<dyn SessionControl>;
+        let weak: Weak<dyn SessionControl> = Arc::downgrade(&control_dyn);
+        drop(control_dyn);
+        hub.set_control(weak);
+        Ok(Self {
+            config,
+            hash,
+            hub,
+            control,
+        })
+    }
+
+    /// The config the session was created with. Consumers may only differ in per-consumer fields
+    /// (and the keyframe cadence must match; see [`AttachError`]).
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    pub fn config_hash(&self) -> ConfigHash {
+        self.hash
+    }
+
+    /// Attach one output to this session. The returned consumer has its own bounded queue.
+    pub fn attach_consumer(
+        &self,
+        config: &Config,
+        options: AttachOptions,
+    ) -> Result<Consumer, AttachError> {
+        self.hub.attach(config, options)
+    }
+
+    /// Attach an output whose encoding config is the session's config, with the given queue options.
+    pub fn attach(&self, options: AttachOptions) -> Result<Consumer, AttachError> {
+        self.hub.attach(&self.config, options)
+    }
+
+    pub fn consumer_count(&self) -> usize {
+        self.hub.consumer_count()
+    }
+
+    /// The shared canvas slots, copied out for the renderer to wrap and copy into. Cache them at
+    /// group creation; they never change for a group.
+    pub fn slot_resources(&self) -> Option<Vec<ID3D12Resource>> {
+        self.control.with(|e| e.slot_resources().to_vec())
+    }
+
+    /// The fence the renderer's queue must signal (with [`Pending::value`]) after its copy.
+    pub fn ready_fence(&self) -> Option<ID3D12Fence> {
+        self.control.with(|e| e.ready_fence().clone())
+    }
+
+    /// The render-thread half of [`GpuEncoder::begin`], for the whole group.
+    pub fn begin(&self) -> Option<Pending> {
+        self.control.with(GpuEncoder::begin).flatten()
+    }
+
+    /// The render-thread half of [`GpuEncoder::submitted`], for the whole group.
+    pub fn submitted(&self, pending: Pending, pts: u64) {
+        self.control.with(|e| e.submitted(pending, pts));
+    }
+
+    /// Repeats/holds the last picture and closes an idle group whose grace has expired.
+    pub fn tick(&self, pts: u64) {
+        self.control.with(|e| e.tick(pts));
+        if self.hub.expire_idle(Instant::now()) {
+            // `expire_idle` already asked the hub's control to stop; this is the same call, kept
+            // explicit so the lifetime is obvious at the call site.
+            self.control.stop_async();
+        }
+    }
+
+    pub fn force_keyframe(&self) {
+        self.control.force_keyframe();
+    }
+
+    pub fn is_alive(&self) -> bool {
+        !self.hub.is_closed() && self.control.is_alive()
+    }
+
+    pub fn stats(&self) -> Option<Arc<Stats>> {
+        self.control.with(|e| Arc::clone(&e.stats))
+    }
+
+    /// Stops and joins the encoder thread. Idempotent. Do not call from the render hot path.
+    pub fn shutdown(&self) {
+        self.hub.close_all();
+        self.control.shutdown();
+    }
+}
+
+impl GroupMeta for SessionGroup {
+    fn config_hash(&self) -> ConfigHash {
+        self.hash
+    }
+
+    fn keyframe_interval_frames(&self) -> u32 {
+        self.config.keyframe_interval_frames
+    }
+
+    fn is_alive(&self) -> bool {
+        SessionGroup::is_alive(self)
+    }
+
+    fn consumer_count(&self) -> usize {
+        self.hub.consumer_count()
+    }
+}
+
+impl Drop for SessionGroup {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::share::OverflowPolicy;
+    use crate::{Codec, Rate};
+    use std::collections::BTreeMap;
+    use std::mem::ManuallyDrop;
+    use std::thread;
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    /// Clears each encoder canvas slot on the compositor's D3D12 device and signals the group's
+    /// ready fence, exactly the handshake `feed_encoders` performs with a wgpu copy.
+    struct Feeder {
+        queue: ID3D12CommandQueue,
+        allocator: ID3D12CommandAllocator,
+        list: ID3D12GraphicsCommandList,
+        heap: ID3D12DescriptorHeap,
+        rtv_step: u32,
+        done: ID3D12Fence,
+        done_value: u64,
+        ready: ID3D12Fence,
+        slots: Vec<ID3D12Resource>,
+    }
+
+    impl Feeder {
+        unsafe fn new(device: &ID3D12Device, group: &SessionGroup) -> anyhow::Result<Self> {
+            let queue: ID3D12CommandQueue =
+                device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    Priority: 0,
+                    Flags: D3D12_COMMAND_QUEUE_FLAG_NONE,
+                    NodeMask: 0,
+                })?;
+            let allocator: ID3D12CommandAllocator =
+                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(
+                0,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                &allocator,
+                None::<&ID3D12PipelineState>,
+            )?;
+            // A freshly created list is open; close it so `clear` can reset the allocator.
+            list.Close()?;
+            let slots = group
+                .slot_resources()
+                .ok_or_else(|| anyhow::anyhow!("no live encoder slot resources"))?;
+            let ready = group
+                .ready_fence()
+                .ok_or_else(|| anyhow::anyhow!("no live encoder ready fence"))?;
+            let heap: ID3D12DescriptorHeap =
+                device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                    NumDescriptors: slots.len() as u32,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                    NodeMask: 0,
+                })?;
+            let rtv_step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+            let base = heap.GetCPUDescriptorHandleForHeapStart();
+            for (i, slot) in slots.iter().enumerate() {
+                let handle = D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: base.ptr + i * rtv_step as usize,
+                };
+                device.CreateRenderTargetView(slot, None, handle);
+            }
+            let done: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+            Ok(Self {
+                queue,
+                allocator,
+                list,
+                heap,
+                rtv_step,
+                done,
+                done_value: 0,
+                ready,
+                slots,
+            })
+        }
+
+        unsafe fn clear(&mut self, slot: usize, ready_value: u64, pts: u64) -> anyhow::Result<()> {
+            // The previous command list must be finished before its allocator is reset.
+            wait_fence(&self.done, self.done_value);
+            self.allocator.Reset()?;
+            self.list.Reset(&self.allocator, None)?;
+            let resource = &self.slots[slot];
+            let to_rt = transition(
+                resource,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+            );
+            self.list.ResourceBarrier(&[to_rt]);
+            let handle = D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: self.heap.GetCPUDescriptorHandleForHeapStart().ptr
+                    + slot * self.rtv_step as usize,
+            };
+            self.list.OMSetRenderTargets(1, Some(&handle), false, None);
+            let shade = (pts % 16) as f32 / 16.0;
+            self.list
+                .ClearRenderTargetView(handle, &[shade, 0.25, 0.75, 1.0], None);
+            let to_common = transition(
+                resource,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_COMMON,
+            );
+            self.list.ResourceBarrier(&[to_common]);
+            self.list.Close()?;
+            let cmd: ID3D12CommandList = self.list.cast()?;
+            self.queue.ExecuteCommandLists(&[Some(cmd)]);
+            self.done_value += 1;
+            self.queue.Signal(&self.done, self.done_value)?;
+            // Ordered after the clear on this queue: the encoder thread may now read the slot.
+            self.queue.Signal(&self.ready, ready_value)?;
+            Ok(())
+        }
+    }
+
+    fn transition(
+        resource: &ID3D12Resource,
+        before: D3D12_RESOURCE_STATES,
+        after: D3D12_RESOURCE_STATES,
+    ) -> D3D12_RESOURCE_BARRIER {
+        D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    // The barrier is short-lived; this reference is deliberately not released in
+                    // the probe.
+                    pResource: ManuallyDrop::new(Some(resource.clone())),
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: before,
+                    StateAfter: after,
+                }),
+            },
+        }
+    }
+
+    fn wait_fence(fence: &ID3D12Fence, value: u64) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while unsafe { fence.GetCompletedValue() } < value {
+            assert!(Instant::now() < deadline, "D3D12 fence timed out");
+            thread::yield_now();
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn drain(consumer: &Consumer, map: &mut BTreeMap<u64, Vec<u8>>) {
+        while let Some(packet) = consumer.try_recv() {
+            map.insert(packet.pts, packet.data().to_vec());
+        }
+    }
+
+    fn feed(
+        group: &SessionGroup,
+        feeder: &mut Feeder,
+        start: u64,
+        count: u64,
+        sinks: &mut [(&Consumer, &mut BTreeMap<u64, Vec<u8>>)],
+    ) -> u64 {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut pts = start;
+        while pts < start + count {
+            assert!(Instant::now() < deadline, "timed out feeding frames");
+            if let Some(pending) = group.begin() {
+                // SAFETY: the D3D12 device and the group's slots/fence are live.
+                unsafe { feeder.clear(pending.slot, pending.value, pts) }
+                    .expect("clear canvas slot");
+                group.submitted(pending, pts);
+                pts += 1;
+            } else {
+                thread::sleep(Duration::from_millis(2));
+            }
+            for (consumer, map) in sinks.iter_mut() {
+                drain(consumer, map);
+            }
+        }
+        // Give the worker a moment to collect the last pictures.
+        let settle = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < settle && sinks.iter().any(|(_, map)| map.is_empty()) {
+            for (consumer, map) in sinks.iter_mut() {
+                drain(consumer, map);
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        pts
+    }
+
+    /// One real NVENC session, two consumers, identical packets, then one detaches. Ignored by
+    /// default because it needs an NVIDIA GPU; run with
+    /// `cargo test -p ferrous-nvenc hardware_probe -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs an NVIDIA GPU and a D3D12 device"]
+    fn hardware_probe_shared_session_two_consumers() {
+        let config = Config {
+            codec: Codec::H264,
+            input: (320, 240),
+            output: (320, 240),
+            fps: 30,
+            rate: Rate::Cbr(1000),
+            preset: 5,
+            keyframe_interval_frames: 30,
+            lookahead: false,
+            multipass: false,
+            bframes: 0,
+            b_ref: false,
+        };
+        // SAFETY: a D3D12 device is created below and outlives the group.
+        unsafe {
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device).expect("a D3D12 device");
+            let device = device.expect("a D3D12 device");
+            let group = SessionGroup::new(&device, config.clone(), false, GroupOptions::default())
+                .expect("NVENC session");
+            let a = group
+                .attach_consumer(
+                    &config,
+                    AttachOptions::new()
+                        .with_queue_capacity(64)
+                        .with_overflow(OverflowPolicy::DropOldest),
+                )
+                .expect("first consumer");
+            let b = group
+                .attach_consumer(
+                    &config,
+                    AttachOptions::new()
+                        .with_queue_capacity(64)
+                        .with_overflow(OverflowPolicy::DropOldest),
+                )
+                .expect("second consumer");
+            assert_eq!(group.consumer_count(), 2);
+
+            let mut feeder = Feeder::new(&device, &group).expect("D3D12 feeder");
+            let mut pa = BTreeMap::new();
+            let mut pb = BTreeMap::new();
+            let end = feed(
+                &group,
+                &mut feeder,
+                0,
+                20,
+                &mut [(&a, &mut pa), (&b, &mut pb)],
+            );
+            let common = pa
+                .keys()
+                .find(|pts| pb.contains_key(pts))
+                .copied()
+                .expect("both consumers received a packet");
+            assert_eq!(pa[&common], pb[&common], "fan-out must be byte-identical");
+            let stats = group.stats().expect("stats");
+            let frames = stats.frames.load(std::sync::atomic::Ordering::Relaxed);
+            let bytes = stats.bytes.load(std::sync::atomic::Ordering::Relaxed);
+            assert!(frames > 0);
+            println!(
+                "probe: one session, {} consumers, {} frames / {} bytes; {} packets each, first common pts {} ({} B) identical",
+                group.consumer_count(),
+                frames,
+                bytes,
+                pa.len(),
+                common,
+                pa[&common].len(),
+            );
+
+            let before = b.received();
+            a.detach();
+            assert_eq!(group.consumer_count(), 1);
+            let next = feed(&group, &mut feeder, end, 10, &mut [(&b, &mut pb)]);
+            assert!(
+                b.received() > before,
+                "the remaining consumer keeps receiving"
+            );
+            assert!(
+                pb.keys().any(|pts| *pts >= end),
+                "new packets after the other consumer detached"
+            );
+            assert!(next > end);
+            assert!(group.is_alive());
+            println!(
+                "probe: first consumer detached; second still received {} more packet(s), session alive",
+                b.received() - before
+            );
+
+            b.detach();
+            assert_eq!(group.consumer_count(), 0);
+            group.shutdown();
+            assert!(!group.is_alive());
+        }
+    }
+}
