@@ -3,6 +3,7 @@
 #include "sharedpreviewcontroller.h"
 
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFont>
 #include <QFontDatabase>
 #include <QGuiApplication>
@@ -14,6 +15,7 @@
 
 #include <QDebug>
 #include <QFileInfo>
+#include <QTimer>
 
 namespace {
 
@@ -91,14 +93,27 @@ int main(int argc, char *argv[])
     qInfo().noquote() << "font:" << uiFont << "| mono:" << monoFamily();
     qInfo() << "RHI: Direct3D11";
 
-    const bool verifyMode = QCoreApplication::arguments().contains(QStringLiteral("--verify"));
-    const bool benchMode = QCoreApplication::arguments().contains(QStringLiteral("--bench"));
+    const QStringList arguments = QCoreApplication::arguments();
+    const bool verifyMode = arguments.contains(QStringLiteral("--verify"));
+    const bool benchMode = arguments.contains(QStringLiteral("--bench"));
     QString verifyDir = QDir(QCoreApplication::applicationDirPath())
                             .filePath(QStringLiteral("verify"));
-    const int verifyDirIndex = QCoreApplication::arguments().indexOf(QStringLiteral("--verify-dir"));
-    if (verifyDirIndex >= 0 && verifyDirIndex + 1 < QCoreApplication::arguments().size()) {
-        verifyDir = QCoreApplication::arguments().at(verifyDirIndex + 1);
+    const int verifyDirIndex = arguments.indexOf(QStringLiteral("--verify-dir"));
+    if (verifyDirIndex >= 0 && verifyDirIndex + 1 < arguments.size()) {
+        verifyDir = arguments.at(verifyDirIndex + 1);
     }
+
+    // Lifecycle stress hooks: re-scan while async work is in flight and/or quit
+    // while the worker is still starting/applying. Used by the shutdown checks in
+    // README.md; harmless when absent.
+    int rescanAfterMs = -1;
+    const int rescanIndex = arguments.indexOf(QStringLiteral("--rescan-after"));
+    if (rescanIndex >= 0 && rescanIndex + 1 < arguments.size())
+        rescanAfterMs = arguments.at(rescanIndex + 1).toInt();
+    int quitAfterMs = -1;
+    const int quitIndex = arguments.indexOf(QStringLiteral("--quit-after"));
+    if (quitIndex >= 0 && quitIndex + 1 < arguments.size())
+        quitAfterMs = arguments.at(quitIndex + 1).toInt();
 
     // Probe/start before the QML engine loads so the first binding already has
     // the status. A missing DLL or a failed engine start is non-fatal.
@@ -108,6 +123,20 @@ int main(int argc, char *argv[])
     qInfo().noquote() << "engine renderer:" << bridge.renderer()
                       << "| scenes:" << bridge.sceneCount()
                       << "| last error:" << bridge.lastError();
+
+    if (rescanAfterMs >= 0) {
+        QTimer::singleShot(rescanAfterMs, &bridge, [&bridge, rescanAfterMs]() {
+            qInfo().noquote() << "[test] re-scan after" << rescanAfterMs
+                              << "ms (async work may be in flight)";
+            bridge.probe();
+        });
+    }
+    if (quitAfterMs >= 0) {
+        QTimer::singleShot(quitAfterMs, &app, [quitAfterMs]() {
+            qInfo().noquote() << "[test] quitting after" << quitAfterMs << "ms";
+            QCoreApplication::quit();
+        });
+    }
 
     PreviewController preview;
     preview.setShotsDir(verifyDir);
@@ -138,6 +167,25 @@ int main(int argc, char *argv[])
             window->setPosition(40, 40);
             window->requestActivate();
         }
+
+        // --------------------------------------------------------- startup timing
+        // The engine starts asynchronously, so the window is shown long before
+        // ENGINE_STARTED. Measure both from "window shown" and log them in the
+        // bridge (first frame is logged here, the start event in EngineBridge).
+        bridge.noteWindowShown();
+        qInfo().noquote() << "[startup] window shown; waiting for first frame and"
+                             " FERROUS_EV_ENGINE_STARTED";
+
+        QElapsedTimer windowClock;
+        windowClock.start();
+        QObject::connect(window, &QQuickWindow::frameSwapped, window,
+                         [&bridge, windowClock, firstFrame = false]() mutable {
+                             if (firstFrame)
+                                 return;
+                             firstFrame = true;
+                             const qint64 elapsed = windowClock.elapsed();
+                             bridge.noteFirstFrame(elapsed);
+                         });
     }
 
     if (verifyMode)

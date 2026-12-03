@@ -240,7 +240,7 @@ Rectangle {
 
         StatusChip {
             label: engineBridge.status
-            dotColor: engineBridge.running ? Theme.ok
+            dotColor: engineBridge.ready ? Theme.ok
                       : engineBridge.loaded ? Theme.warn
                                             : Theme.faint
             tooltip: engineBridge.detail

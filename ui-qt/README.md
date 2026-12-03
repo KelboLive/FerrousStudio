@@ -18,9 +18,11 @@ every other control works.
   `GlassBackdrop.qml` for the static Studio Glass blobs. `1`/`2`/`3` switch
   palettes; the toolbar has the same buttons and `S`/`L`/`F` glass levels.
 - Engine: `EngineBridge` resolves every FFI symbol explicitly, checks
-  `FERROUS_ABI_VERSION`, creates the engine, applies a whole settings JSON
-  document, re-applies the default collection, polls `status_json` at 1 Hz, and
-  destroys the handle before the DLL is released.
+  `FERROUS_ABI_VERSION`, starts the engine with `ferrous_engine_start_async`,
+  applies settings with `ferrous_engine_apply_settings_async`, polls
+  `ferrous_engine_poll_event` from a 50 Hz GUI timer, keeps the last 100 events
+  in memory, and destroys the handle before the DLL is released. Older DLLs
+  without the async entry points fall back to the original synchronous path.
 - Preview: `SharedPreviewController` + `VideoProducer` + `TextureItem` render
   off-Qt into an NT-handle texture and draw it as a normal `QSGSimpleTextureNode`.
   `PreviewController` still owns the optional child-HWND/swap-chain fallback.
@@ -181,32 +183,79 @@ incomplete DLL is never fatal. Toolbar and status bar report one of:
 | `engine: ABI invalid` | `ferrous_abi_version()` returned 0. |
 | `engine: ABI mismatch` | The DLL ABI is not this shell's `0x00010000`. |
 | `engine: ABI incomplete` | ABI matches but a required entry point is missing. |
-| `engine: create failed` | `ferrous_engine_create()` returned null. |
+| `engine: create failed` | `ferrous_engine_create()` / `start_async()` returned null. |
+| `engine: starting…` | Async start is in flight; waiting for `FERROUS_EV_ENGINE_STARTED`. |
+| `engine: applying…` | Async settings apply is queued/in flight; waiting for `FERROUS_EV_SETTINGS_APPLIED`. |
+| `engine: start failed` | The completion event reported a failed async start. |
 | `engine: GPU · v1.1.6 · N scene(s)` | The engine is live; renderer family, version and scene count. |
 
+`ready` is only set by the `FERROUS_EV_ENGINE_STARTED` completion event (or by
+the synchronous fallback after `ferrous_engine_create`). `state` is one of
+`absent`, `loaded`, `starting`, `running`, `applying`, `busy` or `failed`.
+
 The full tooltip/status bar adds the engine version, ABI, full renderer string,
-scene count, settings/collection apply results, last error and DLL path.
+lifecycle state, scene count, settings/collection apply results, event counts,
+last event, last error and DLL path.
 
 ## Engine lifecycle in this slice
 
 On startup `EngineBridge::probe()`:
 
 1. resolves `ferrous_abi_version`, `ferrous_version_string`,
-   `ferrous_engine_create`/`_destroy`, `_apply_settings`, `_settings_json`,
-   `_set_collection`, `_collection_json`, `_scene_count`, `_status_json`,
-   `_last_error`, `_renderer`, `ferrous_string_free`, `ferrous_last_error`;
+   `ferrous_engine_create`/`_destroy`, `_apply_settings`,
+   `_apply_settings_async`, `_settings_json`, `_set_collection`,
+   `_collection_json`, `_scene_count`, `_status_json`, `_last_error`,
+   `_renderer`, `_poll_event`, `ferrous_string_free`, `ferrous_last_error`.
+   `start_async`, `apply_settings_async` and `poll_event` are optional; a
+   pre-async DLL falls back to the blocking `create`/`apply_settings` path;
 2. checks the ABI against `FERROUS_ABI_VERSION` (`0x00010000`);
-3. calls `ferrous_engine_create()` (blocks ~1 s on the GUI thread; documented
-   as a first-slice simplification);
-4. reads `ferrous_engine_settings_json()` and writes that document to
-   `%TEMP%\ferrous-qt-shell-settings.json`, then pushes the same complete JSON
-   through `ferrous_engine_apply_settings()`. It never reads or writes the
-   user's live profile;
-5. reads `ferrous_engine_collection_json()` and re-applies it through
-   `ferrous_engine_set_collection()` as an idempotent smoke test;
-6. reads scene count, status JSON and renderer, then polls status at 1 Hz;
-7. on shutdown (`EngineBridge` destructor, after the Qt window is gone) calls
-   `ferrous_engine_destroy()` before the `QLibrary` is released.
+3. calls `ferrous_engine_start_async()`, which returns immediately. The status
+   chip reads `engine: starting…`, `ready` stays false, and no engine-dependent
+   call is made until the completion event arrives;
+4. polls `ferrous_engine_poll_event()` every 20 ms (50 Hz) on the GUI thread,
+   up to 64 events per tick. `FERROUS_EV_ENGINE_STARTED` sets `ready`/`running`
+   and logs the startup timeline; `..._ENGINE_START_FAILED` records the payload
+   as `lastError` and leaves the shell usable;
+5. on `ENGINE_STARTED`, reads `ferrous_engine_settings_json()`, writes that
+   document to `%TEMP%\ferrous-qt-shell-settings.json`, and queues the same
+   complete JSON with `ferrous_engine_apply_settings_async()`. The status chip
+   reads `engine: applying…` until `FERROUS_EV_SETTINGS_APPLIED` or
+   `..._SETTINGS_FAILED`. It never reads or writes the user's live profile;
+6. after the settings completion, reads `ferrous_engine_collection_json()` and
+   re-applies it through `ferrous_engine_set_collection()` as an idempotent
+   smoke test. `FERROUS_E_BUSY`/`FERROUS_E_AGAIN` schedule a short retry instead
+   of failing the UI;
+7. polls `status_json` at 1 Hz for renderer/fps/scene count and the `state` /
+   `ready` fields. Polling is non-blocking: `state:"busy"` is reported rather
+   than waiting, and the state machine never flips `ready` before the start
+   event;
+8. on shutdown (or Re-scan) stops both timers first, then calls
+   `ferrous_engine_destroy()` before the `QLibrary` is released. `destroy`
+   joins an in-flight async start/apply, so Re-scan and close are safe during
+   `starting`/`applying`; the join is synchronous and is logged with its
+   elapsed time.
+
+### Events
+
+Each polled `FerrousEvent` is copied into the bounded in-memory log (last 100
+lines). Info events are emitted as `qInfo` + a toast; errors, failed starts and
+failed settings are `qWarning` and keep the toast red. The status bar shows the
+current `state`, total event count, dropped count and the last event, e.g.:
+
+```text
+engine: GPU · v1.1.6 · 1 scene · state: running · ready · events: 2
+event: settings_applied · settings applied
+```
+
+Handled event codes: `INFO`, `ERROR`, `ENGINE_STARTED`, `ENGINE_START_FAILED`,
+`SETTINGS_APPLIED`, `SETTINGS_FAILED`, `EVENTS_DROPPED`, plus the reserved
+`OUTPUT_*`, `SOURCE_ERROR`, `PREVIEW_READY` and `DEVICE_LOST` kinds (the latter
+records `lastError`). `EVENTS_DROPPED` parses the payload's `dropped` count,
+adds it to the status-bar counter and logs one coalesced warning. Other error
+codes handled gracefully: `FERROUS_E_BUSY` (-3) and `FERROUS_E_AGAIN` (-8)
+retry settings/collection work; `FERROUS_E_NOT_RUNNING` (-2) is shown as a
+sticky start failure; `FERROUS_E_INVALID` (-1) rejects malformed settings JSON
+before it is queued.
 
 `ferrous_engine_last_error()` is polled every second. It is sticky by design,
 so a cleared error does not disappear from the engine; the UI simply shows the
@@ -222,61 +271,103 @@ Command used for the evidence runs:
 
 ```bat
 set QT_ASSUME_STDERR_HAS_CONSOLE=1
-ui-qt\build\ferrous_qt.exe --verify --verify-dir ui-qt\build\verify\dpr100
+ui-qt\build\ferrous_qt.exe --verify --verify-dir ui-qt\build\verify
 ```
 
 `--verify-dir <path>` selects the screenshot/log directory (the default is
 `<exe dir>\verify`). `--bench` is a no-capture cadence run: it logs for 8 s and
-quits.
-
-While the process was alive, `Get-Process ferrous_qt | Select-Object -Expand
-Modules` listed (also saved in `ui-qt\build\verify\dpr100\modules.txt`):
-
-```text
-ferrous_ffi.dll    D:\...\ui-qt\build\ferrous_ffi.dll
-Qt6Quick.dll       D:\...\ui-qt\build\Qt6Quick.dll
-Qt6QuickEffects.dll D:\...\ui-qt\build\Qt6QuickEffects.dll
-d3d11.dll          C:\WINDOWS\SYSTEM32\d3d11.dll
-```
+quits. Two lifecycle stress hooks are available for the shutdown checks below:
+`--rescan-after <ms>` calls `EngineBridge::probe()` at that time (including
+while an async start/apply is in flight) and `--quit-after <ms>` quits the
+event loop at that time. Both are ignored unless present.
 
 The engine status shown in the toolbar/status bar was:
 
 ```text
 engine: GPU · v1.1.6 · 1 scene
-Ferrous Studio 1.1.6 (engine ABI 1.0.0) · GPU: NVIDIA GeForce RTX 4070 Ti SUPER (DX12)
-1 scene · D:\Kelbo AI Dashboard Projects\FerrousStudio\ui-qt\build\ferrous_ffi.dll
+state: running · ready · events: 2
+event: settings_applied · settings applied
 ```
 
-Engine calls in `ui-qt\build\verify\dpr100\run.log` (none returned an error):
+Engine and event calls in `ui-qt\build\verify\run.log` (none returned an error):
 
 ```text
-[engine] version: Ferrous Studio 1.1.6 (engine ABI 1.0.0) | ABI: 1
+[engine] async entry points: start_async | apply_settings_async | poll_event
+[engine] start_async returned in 0 ms; waiting for FERROUS_EV_ENGINE_STARTED
+[startup] ENGINE_STARTED observed at 238 ms from app start (start_async requested at 2 ms; completion within 236 ms) | 3 ms after window show (window shown at 235 ms)
+[startup] first frame after 19 ms from window show | 256 ms from app start
 [engine] settings document: ...\Temp\ferrous-qt-shell-settings.json 2150 bytes
-[engine] apply_settings -> OK
+[engine] apply_settings_async queued ( 2150 bytes)
+[event] engine_started · engine started
+[engine] apply_settings_async completed (SETTINGS_APPLIED)
 [engine] set_collection (defaults) -> OK
+[event] settings_applied · settings applied
 ```
+
+### Startup timing (no ~1 s GUI stall)
+
+`EngineBridge` starts its app clock in the constructor, logs the point where the
+QML root is shown, the first `frameSwapped`, and the `ENGINE_STARTED` event on
+the same timeline (`run.log`, this run):
+
+```text
+[startup] window shown at 235 ms from app start
+[startup] ENGINE_STARTED observed at 238 ms from app start (start_async requested at 2 ms; completion within 236 ms) | 3 ms after window show (window shown at 235 ms)
+[startup] first frame after 19 ms from window show | 256 ms from app start
+```
+
+The window is visible after ~0.24 s and presents its first frame 19 ms later; the
+engine completion was already queued when the window was shown (upper bound
+236 ms after the request, including the ~0.24 s QML load). The async settings
+apply then runs without blocking the GUI. Compare the previous slice, where
+`ferrous_engine_create()` ran on the GUI thread and pushed the first window out
+by roughly a second.
+
+### Async lifecycle / shutdown stress
+
+`--quit-after 50` (quit just after the first frame) and
+`--rescan-after 5 --quit-after 600` (destroy and re-create while the async start
+was in flight) both exited 0. Re-scan stopped the poll timer, called
+`ferrous_engine_destroy()`, and logged the join before loading/resolving the
+DLL again:
+
+```text
+[test] re-scan after 5 ms (async work may be in flight)
+[engine] destroying handle 0x... (destroy joins any in-flight async start/apply)
+[engine] destroy/join returned in 4959 ms
+[engine] loaded ...\ui-qt\build\ferrous_ffi.dll
+[engine] start_async returned in 0 ms; waiting for FERROUS_EV_ENGINE_STARTED
+```
+
+The join is inherently synchronous (the DLL stops render/audio/Link and joins
+its worker), so Re-scan and process exit can pause for several seconds when it
+lands mid-start; correctness is preserved and no call touches the handle after
+destroy. The normal `--verify` exit (engine already running, no work in flight)
+joined in 53 ms and exited 0.
 
 ### Screenshots
 
-DPR 1.0, `ui-qt\build\verify\dpr100\`:
+Current run (DPR 1.0), `ui-qt\build\verify\` (earlier `dpr100\`/`dpr125\`
+directories keep the same capture set for reference):
 
 | File | Shows |
 |---|---|
-| `01-default-texture.png` | Default shared-texture preview, Graphite, engine chip, orientation bars, ComboBox/Popup overlays |
+| `01-default-texture.png` | Default shared-texture preview, Graphite, engine chip, orientation bars, ComboBox/Popup overlays, and the live `settings_applied` event toast + `state: running · ready` status bar |
 | `02-popup-over-texture.png` | **Key image**: QML `Popup` fully visible over the imported BGRA8 texture |
 | `03-combobox-over-texture.png` | **Key image**: in-scene ComboBox dropdown covering the texture |
 | `04-studio-glass-texture.png` | Studio Glass palette, glass levels S/L/F, shared texture still live |
 | `05-broadcast-texture.png` | Broadcast red-tally shell, shared texture |
-| `06-window-resize.png` | Window resized to 1280 × 760; texture recreated to 650 × 366 |
-| `07-splitter.png` | Controls widened to 420 px; texture recreated to 560 × 315 |
+| `06-window-resize.png` | Window resized to 1280 × 760; texture recreated |
+| `07-splitter.png` | Controls widened to 420 px; texture recreated |
 | `08-texture-restored.png` | Restored 1440 × 860 shell; texture back to 810 × 456 |
 | `09-native-child-fallback.png` | Toolbar fallback: native child HWND + swapchain, QML overlay hidden |
 | `10-native-child-only.png` | Fallback child HWND only, rounded `SetWindowRgn` corners |
 | `11-engine-loaded.png` | Restored shared texture after switching back; engine status loaded |
+| `12-engine-ready-events.png` | **Async/event evidence**: toolbar engine chip, status bar `state: running · ready`, `events: 2`, `event: settings_applied · settings applied` (the toast shows the same text live) |
 
 DPR 1.25 (run with `QT_SCALE_FACTOR=1.25`), `ui-qt\build\verify\dpr125\`:
-same eleven states, captured at full physical resolution (1816 × 1114 for the
-full frame). Logs confirm exact physical sizes:
+the original eleven states, captured at full physical resolution (1816 × 1114
+for the full frame). Logs confirm exact physical sizes:
 
 ```text
 item 810 x 455.625 @ DPR 1.25  -> texture 1013 x 570
@@ -318,8 +409,14 @@ Both `--verify` and `--bench` exit with code 0. The sequence is:
 [texture] releaseResources called
 [texture] ~TextureItem
 [producer] render thread stopped after M frames (0 skipped)
-[engine] destroying handle ...
+[engine] destroying handle ... (destroy joins any in-flight async start/apply)
+[engine] destroy/join returned in 53 ms
 ```
+
+Exit is 0 in both modes. The join took 53 ms with the engine idle in `--verify`
+and up to ~5 s in the `--rescan-after`/`--quit-after` stress runs where the
+handle was destroyed mid-start; `destroy` is the only call allowed after
+shutdown starts, and the handle pointer is nulled immediately afterwards.
 
 The `ReleaseSync(0)` happens in `afterFrameEnd` for every frame. At process
 exit Qt 6.8 deletes the item's QSG node before `releaseResources()` and before
@@ -335,8 +432,8 @@ render-thread job scheduled before RHI teardown.
 ```
 ui-qt/
   CMakeLists.txt           qt_add_executable + qt_add_qml_module (URI FerrousShell)
-  main.cpp                 D3D11 RHI, font, EngineBridge, controllers, --verify/--bench
-  enginebridge.h/.cpp      explicit FFI symbol resolution, ABI check, lifecycle
+  main.cpp                 D3D11 RHI, font, EngineBridge, controllers, --verify/--bench, shutdown hooks
+  enginebridge.h/.cpp      explicit FFI resolution, ABI check, async lifecycle, 50 Hz event poll, log
   sharedpreviewcontroller.* owns VideoProducer, exposes preview stats to QML
   videoproducer.*          off-Qt D3D11 producer, shared NT handle + keyed mutex
   textureitem.*            QQuickItem + QSGSimpleTextureNode, RHI import, resize/DPR
@@ -355,7 +452,7 @@ ui-qt/
   ChannelStrip.qml         reusable fader/meter/M-S strip
   FerrousButton.qml        flat button with HoverHandler + 90 ms animation
   TabBtn.qml               underline tab delegate
-  StatusBar.qml            engine/version/renderer/scenes/error/path/preview/size
+  StatusBar.qml            engine/state/events/error/path/preview/theme/size
 ```
 
 ## Known limits
@@ -386,9 +483,12 @@ ui-qt/
 - **Fallback gradient differs.** `D3DRenderer` draws a smooth two-colour
   gradient without the shared path's orientation bars or sweep, so the two
   paths are not pixel-identical by design.
-- `ferrous_engine_create()` and `apply_settings()` run on the GUI thread at
-  startup, so the first window appears after roughly 1 s. Move them to a worker
-  (with a startup placeholder) before production.
+- **Re-scan/exit join is synchronous.** `ferrous_engine_destroy()` joins the
+  async worker and stops render/audio/Link. When Re-scan or close lands during
+  `starting`/`applying`, the GUI thread can pause for several seconds (measured
+  ~5 s mid-start in this environment; 53 ms when idle). Correctness is
+  preserved; a background destroy plus a "restarting" placeholder would keep
+  the UI animating during that join.
 - Settings are the engine defaults, recorded to `%TEMP%` and pushed back; the
   shell does not read `%APPDATA%\Ferrous Studio` yet. The egui and Qt shells
   must not share a live profile once real profile loading lands.

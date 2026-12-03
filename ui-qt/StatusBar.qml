@@ -31,7 +31,7 @@ Rectangle {
             width: 6
             height: 6
             radius: 3
-            color: engineBridge.running ? Theme.ok
+            color: engineBridge.ready ? Theme.ok
                    : engineBridge.loaded ? Theme.warn
                                          : Theme.faint
 
@@ -40,7 +40,7 @@ Rectangle {
 
         Text {
             text: engineBridge.status
-            color: engineBridge.running ? Theme.muted : Theme.faint
+            color: engineBridge.ready ? Theme.muted : Theme.faint
             font.family: Theme.uiFont
             font.pixelSize: 10
             elide: Text.ElideRight
@@ -48,28 +48,41 @@ Rectangle {
         }
 
         Text {
-            text: "· " + engineBridge.engineVersion
-            visible: engineBridge.running && engineBridge.engineVersion !== ""
-            color: Theme.faint
+            text: "· state: " + engineBridge.state
+                  + (engineBridge.ready ? " · ready" : "")
+            visible: engineBridge.state !== ""
+            color: engineBridge.ready ? Theme.ok
+                   : engineBridge.state === "failed" ? Theme.warn
+                                                     : Theme.faint
             font.family: Theme.monoFont
             font.pixelSize: 9
             elide: Text.ElideRight
-            Layout.maximumWidth: 230
+            Layout.maximumWidth: 170
         }
 
         Text {
-            text: "· " + engineBridge.renderer
-            visible: engineBridge.running && engineBridge.renderer !== ""
-            color: Theme.faint
+            text: "· events: " + engineBridge.eventCount
+                  + (engineBridge.droppedEvents > 0
+                     ? " · dropped: " + engineBridge.droppedEvents : "")
+            visible: engineBridge.eventCount > 0
+            color: engineBridge.droppedEvents > 0 ? Theme.warn : Theme.faint
+            font.family: Theme.monoFont
+            font.pixelSize: 9
+        }
+
+        Text {
+            text: "event: " + engineBridge.lastEventKind + " · " + engineBridge.lastEvent
+            visible: engineBridge.lastEvent !== ""
+            color: engineBridge.lastEventError ? Theme.warn : Theme.muted
             font.family: Theme.monoFont
             font.pixelSize: 9
             elide: Text.ElideRight
-            Layout.maximumWidth: 240
+            Layout.maximumWidth: 300
         }
 
         Text {
             text: "· " + engineBridge.sceneCount + (engineBridge.sceneCount === 1 ? " scene" : " scenes")
-            visible: engineBridge.running
+            visible: engineBridge.ready
             color: Theme.faint
             font.family: Theme.monoFont
             font.pixelSize: 9

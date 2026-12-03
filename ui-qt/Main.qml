@@ -23,6 +23,9 @@ ApplicationWindow {
     property int framesThisSecond: 0
     property real measuredFps: 0
     property int verifyStep: 0
+    property int verifyWaitTicks: 0
+    property string toastText: ""
+    property bool toastError: false
     // false = shared texture + QSG item (default); true = child-HWND fallback.
     property bool nativeFallback: false
 
@@ -41,6 +44,65 @@ ApplicationWindow {
         // flat shells, where the Rectangle above is the exact palette bg.
         GlassBackdrop {
             anchors.fill: parent
+        }
+    }
+
+    // Engine event toast: the bounded log lives in EngineBridge; this is the
+    // visible "last event" acknowledgement. The status bar keeps the durable
+    // state/event readout for screenshots.
+    Timer {
+        id: toastTimer
+        interval: 6000
+        repeat: false
+        onTriggered: root.toastText = ""
+    }
+
+    Connections {
+        target: engineBridge
+        function onEventLogged(kind, message, error) {
+            root.toastText = kind + " · " + message
+            root.toastError = error
+            toastTimer.restart()
+        }
+    }
+
+    Rectangle {
+        id: engineToast
+
+        visible: root.toastText !== ""
+        z: 1000
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        anchors.rightMargin: 16
+        anchors.bottomMargin: 38
+        width: Math.min(560, engineToastText.implicitWidth + 34)
+        height: 34
+        radius: Theme.radiusSm
+        color: Theme.surface
+        border.width: 1
+        border.color: root.toastError ? Theme.warn : Theme.border
+
+        Row {
+            anchors.centerIn: parent
+            spacing: 8
+
+            Rectangle {
+                width: 7
+                height: 7
+                radius: 3.5
+                color: root.toastError ? Theme.warn : Theme.ok
+                anchors.verticalCenter: parent.verticalCenter
+            }
+
+            Text {
+                id: engineToastText
+                text: root.toastText
+                color: Theme.text
+                font.family: Theme.monoFont
+                font.pixelSize: 10
+                elide: Text.ElideRight
+                width: Math.min(implicitWidth, 520)
+            }
         }
     }
 
@@ -260,9 +322,24 @@ ApplicationWindow {
                 root.nativeFallback = false
                 break
             case 21:
-                previewBridge.capture("11-engine-loaded")
+                // Wait for the async lifecycle's ENGINE_STARTED (ready) and at
+                // least one surfaced event before the final evidence shots.
+                if ((!engineBridge.ready || engineBridge.eventCount === 0)
+                        && root.verifyWaitTicks < 30) {
+                    root.verifyWaitTicks += 1
+                    root.verifyStep = 20 // re-enter this case on the next tick
+                    console.log("[verify] waiting for engine ready/events: state",
+                                engineBridge.state, "ready", engineBridge.ready,
+                                "events", engineBridge.eventCount)
+                } else {
+                    previewBridge.capture("11-engine-loaded")
+                }
                 break
             case 22:
+                // State/ready plus the last engine event in the status bar.
+                previewBridge.capture("12-engine-ready-events")
+                break
+            case 23:
                 verifyTimer.stop()
                 Qt.quit()
                 break
