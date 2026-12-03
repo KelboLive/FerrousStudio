@@ -1,20 +1,25 @@
 # Rebuild progress: Qt shell and pipeline
 
-**Branch:** `ui/modern-shell` · **Since:** `061f0ac` (1.1.6, 2026-12-02) · **Commits:** 45
+**Branch:** `ui/modern-shell` · **Since:** `061f0ac` (1.1.6, 2026-12-02) · **Commits:** 78
 **Written:** 2026-12-03. Handoff page, not a release note. Sources: commits below, the
 pipeline/startup status logs and the measurement reports they cite.
 
 ## Status
 
-The pipeline rebuild has landed its first structural wins: NVENC pool/look-ahead sizing (P0-3,
-sync half), GPU media frames (P0-4), the browser JPEG/dedup interim (P0-5), pipeline counters
-(D8), the static-layer atlas (B4), damage/tile compositing (B3) and copy-free static repeats
-(P1-2). The encoder fabric is **not** done: session-sharing code exists in `ferrous-nvenc` but
-is not wired, so P0-1/P0-2 and B1 remain open. Qt Phase 1 is complete: the connected `ui-qt`
-slice has the real FFI engine, async lifecycle, engine shared-texture preview at 60 fps,
-KDDockWidgets persistence, engine-backed panels and a reproducible package script. Shipping
-1.1.x stays egui until Qt parity. In the tree: startup deferral (S7/S8/U1), startup marks, a
-shared-preview fence/`COPY_DST` fix, encoder target profiles and Qt CI.
+The pipeline rebuild's **P0 series is complete**: NVENC pool/look-ahead sizing (P0-3, sync half),
+GPU media frames (P0-4), the browser JPEG/dedup interim (P0-5), compose at output resolution
+(P0-6), and the encoder fabric (P0-2 session groups plus B1's shared NV12 conversion ring), on
+top of pipeline counters (D8), the static-layer atlas (B4), damage/tile compositing (B3) and
+copy-free static repeats (P1-2). Bench scenes and a pipeline regression gate make the numbers
+repeatable. What remains in the pipeline is P1 (filters, scaling, timestamps), M1 plugin
+recovery and the hardware matrix.
+
+Qt Phase 2 is well under way: the shell has the real FFI engine, async lifecycle, engine
+shared-texture preview at 60 fps, KDDockWidgets persistence (schema v6), engine-backed
+Scenes/Sources/Properties, a WebView2 browser dock, Soundboard, TikTok + live-chat docks with a
+secure hand-off, and a VST3 dock that embeds the plugin's own editor. The C ABIs landed today
+(outputs, audio mixer, auto-tune) are what the remaining Controls, Mixer and Setup panels
+consume. Shipping 1.1.x stays egui until Qt parity.
 
 **Status-log caveat:** Appendix D and `BEYOND-OBS.md` §8 lag the commits (P1-2, B2 and B12 are
 still marked open); this page follows the commits and code comments.
@@ -33,6 +38,10 @@ still marked open); this page follows the commits and code comments.
 | B3 damage/tile compositing | `e7e8356` | Persistent canvas + 32 px damage tiles. 320×240 webcam over static 1440p: 2.7 % of tiles, compose GPU 0.006 ms, byte-identical parity. `FERROUS_NO_DAMAGE=1` / `FERROUS_DAMAGE_DEBUG=1`. |
 | P1-2 repeat without copy | `af35c85` | Static frames re-submit the same immutable NV12 input; separate bitstream ring. 10-minute static run: 0 NV12 copies, 0 skipped ticks, one packet per tick. Acceptance test `hardware_static_scene_repeats_without_copies` is hardware-only/`#[ignore]`. |
 | B2 held-frame capture | `a41ed25` | WGC and DXGI publish the API's own surface; no `CopyResource` in steady state; `MAX_HELD = 3`, newest frame dropped if all lanes are held. No before/after hardware number logged yet. |
+| P0-2 encoder groups | `a2eab59` | Identical outputs share one canvas→slot copy and one NVENC session; a differing profile keeps its own session on the shared ring. Two consumers = 1 copy/frame instead of 2, byte-identical packets; D1-B direct compose behind `FERROUS_ENCODER_SLOT_SHARED=1` (0 copies, 0.966 ms/compose). |
+| P0-6 output-res compose | `e015379` | Encoder-only canvases compose at the output size; 4K→1080p tile work 8160→2040, compose GPU −20 %, SSIM 1.00000. The base path is kept when a preview or projector is due. |
+| B1 shared conversion ring | `5be7f4d` | One BGRA→NV12 video-processor blit per group feeds an NV12 ring that every session in the group encodes from, each on its own D3D11 device via NT handles (two sessions on one device returns `NV_ENC_ERR_INVALID_DEVICE`). Stream+record at 640×360: 2 conversions / 2 copies / 6 BGRA / 12 NV12 → 1 / 1 / 3 / 10; at 1080p ≈106→68 MB encoder VRAM and one full-frame NV12 write removed. Bounded: 100 ms slot wait, then drop + session repeat; the render thread never waits. Only a different output size/colour/adapter still needs its own ring. |
+| Tooling: gate, soak, scenes | `390dde0`, `2f9f51e`, `0a1dcd3` | `pipeline-budget.ps1` regression gate, A/V soak + capture matrix scripts, bench scenes `static`/`filters`/`encode` for the B3/B4 counters. The gate's baseline still needs the new scenes. |
 
 ### Qt shell
 
@@ -45,6 +54,14 @@ still marked open); this page follows the commits and code comments.
 | Scenes/Sources/Properties | `c792658`, `e15de1b` | Engine-backed lists and CRUD; `--verify` builds 3 scenes/5 sources through FFI and writes `collection.json`; transforms use partial patches. |
 | Qt packaging | `3110309` | `tools/package-qt.ps1` builds, `windeployqt`s, stages KDDW QML + licences, smoke-tests from a clean profile, and zips to `target/qt-package`. |
 | TikTok service split | `f1ebbd4` | Headless service separated from the egui dock; the Qt panel is not ported. |
+| WebView2 browser dock | `cecc4e6`, `03bcfcb` | `ferrous-webdock` C ABI (18 exports) over wry/WebView2, Qt dock with hide-until-paint and an airspace guard that hides the native child behind root overlays and menus. |
+| Soundboard dock | `a3363b7` | Engine-backed pads with a persisted pad store. |
+| TikTok + chat docks | `0e3057c`, `3fd7f05` | TikTok C ABI (30 exports) over the headless service; stream key handed off without echoing it; live chat dock. |
+| VST3 C ABI | `108dc7b` | `ferrous-vst3-ffi` (8 exports): scan/load, parameters, programs, state, editor embedding. 8/8 tests, header compiles as C and C++. |
+| VST3 dock + editor | `5377228` | Plugin picker/scan off the GUI thread, bounded models, state save/load, and the plugin's own editor inside a Win32 child HWND clipped to the placeholder (MJUCjr verified; float/re-dock reparents; DPI and focus handled). Dock schema v6. |
+| Output controls ABI | `01aa5e0` | Record, stream, replay and vcam as queued jobs on the handle worker: start returns "accepted", completion arrives as `OUTPUT_STARTED/_STOPPED/_FAILED`; `ferrous_outputs_get_json` snapshot. 13/13 ABI tests. Fixed a real crash: shared-preview enable touched the render thread before support was reported. |
+| Audio mixer ABI | `1cb64a7` | Channels, volume/mute/tracks/monitor/delay, devices (worker thread), destructive one-consumer meters and non-destructive peak hold. 5/5 tests. No solo: the audio engine has no solo concept yet. |
+| Auto-tune ABI | `65980b3` | `ferrous-autotune-ffi` over `ferrous_bench::autotune`: worker thread, bounded event queue (`PROBING`…`DONE/{FAILED/CANCELLED}`), cancel/free with a bounded join, `ferrous.autotune/1` result. 36 tests (the real encode stays an ignored hardware probe). |
 
 ### egui shell (still shipping)
 
@@ -58,30 +75,26 @@ still marked open); this page follows the commits and code comments.
 
 | Area | Scope | Uncommitted |
 |---|---|---|
-| Startup budget / marks | Defer monitor + GoXLR enumeration and `ffmpeg::locate` past the first frame; remove the unconditional 250 ms tick; add `[startup]` marks. S7/S8/U1 plus the S1 measurement. | `app/src/startup.rs` (new), `app/src/app.rs`, `main.rs`, `settings_ui.rs`, `docks.rs`, `update.rs`, `tiktok.rs`; `docs/README.md` index; `docs/GPU-BUDGET.md`, `docs/STARTUP-UI-BUDGET.md` (new/untracked). |
-| Shared-preview hand-off | Per-slot `free_value = signal + 1` so reuse waits for the consumer; add `COPY_DST` to the ring texture; remove the Qt `FERROUS_NO_DAMAGE=1` workaround; debug via `FERROUS_FENCE_DEBUG`. | `crates/ferrous-render/src/shared.rs`, `gpu.rs`; `crates/ferrous-ffi/src/preview.rs`, `include/ferrous.h`, `tests/abi.rs`; `ui-qt/textureitem.cpp`, `ui-qt/main.cpp`. |
-| Encoder fabric | Wire `ferrous-nvenc` session groups into the engine, then remove the per-output canvas copy. P0-1/P0-2 remain open; B1 is blocked on them. | None beyond `53aae06`; no engine/output changes yet. |
-| Encoder defaults (P2-1) | Recording/live/replay target profiles and a once-per-session latency log in `ferrous-nvenc`; `zero_copy_config` does not apply them yet. | `crates/ferrous-nvenc/src/lib.rs`, `encoder.rs`. |
-| Qt CI + soak | Windows packaging check for `ui-qt` (build, package, smoke test; no release), plus an A/V soak script for long record validation. | `.github/workflows/qt.yml`, `docs/QT-CI.md`, `tools/soak-av.ps1` (untracked). |
-| Plugin recovery (B10/M1) | Design only: bounded backoff, registry republish, last-frame hold. M1 is the next code milestone; M2 device-loss rebuild has a cross-crate window-device blocker. | None; `docs/PLUGIN-ISOLATION.md` is committed. |
-| Qt browser/TikTok/vertical | Browser dock host still undecided (keep `wry` child HWND vs Qt WebEngine); TikTok panel still egui; vertical canvas/editor and projector windows not ported. | None for Qt; the service split is committed. |
+| Qt Controls + Mixer panels | Drive the new output and audio ABIs: queued-start pending state, 4 Hz output snapshot, one meter consumer at 30/10 Hz, dock schema v7. Agent working. | `ui-qt/**` only. |
+| Plugin recovery (B10/M1) | Backoff 0.5→8 s (max 5), registry republish on every start, 5 s last-frame hold, host epoch, no restart on intentional drop. Agent working. | `crates/ferrous-capture/src/obs.rs`, `crates/ferrous-obs/**`, engine event/state. |
+| Pipeline budget baseline | Add the new `static`/`filters`/`encode` scenes to `pipeline-budget.ps1` and record a baseline now that B1 settled the counters. | `tools/pipeline-budget.ps1`, `docs/PIPELINE-BUDGET.md`. |
+| Qt remaining panels | Setup wizard (consumes auto-tune), Settings, Stats/Performance, filters/presets, Link/audio, projector/multiview, vertical canvas. | None yet. |
+| Encoder defaults (P2-1) | Recording/live/replay target profiles and a once-per-session latency log in `ferrous-nvenc`; `zero_copy_config` does not apply them yet. Stream+record cannot share a session while the profiles differ (multipass/b_ref). | `crates/ferrous-nvenc/src/lib.rs`, `encoder.rs`. |
 
 ## Next queue (dependency order)
 
-1. **P0-1 → P0-2 → B1.** Wire session sharing into the engine, collapse identical outputs to
-   one session, then remove the per-output canvas copy. Do not start B1 before that ownership
-   decision settles.
-2. **P0-6.** Compose encoder-only canvases at output resolution; keep the base path when a
-   preview/projector is due. `render_bench ... 4k` already models the shape.
-3. **M1 plugin recovery.** Backoff, registry republish, last-frame hold, bounded retries.
-   M2 (device loss) after the window-device ownership question.
-4. **Qt browser / TikTok / vertical.** Choose the browser host and re-test z-order, focus and
-   alpha; port the TikTok panel onto the split service; add the vertical canvas + projectors.
+1. **P1 filter/scale/timestamp path.** The next real pipeline win after P0; measure each stage
+   against the pipeline budget gate.
+2. **M1 plugin recovery.** Backoff, registry republish, last-frame hold, bounded retries (in
+   flight). M2 (device loss) after the window-device ownership question.
+3. **Qt Controls, Mixer, Setup, Settings and Stats panels** (Controls/Mixer in flight). Setup is
+   the auto-tune consumer; Settings and Stats are the last static docks.
+4. **Vertical canvas + projector/multiview, filters/presets, Link/audio docks.**
 5. **Startup P0s still open.** S1 GPU preview default on DX12 (with fallback), S2 lazy blend
-   pipelines, S6 deferred plugin load. S7/S8/U1 are in the working tree.
+   pipelines, S6 deferred plugin load.
 6. **Validation / hardware matrix.** P0-3 async and B-frames on hardware; P1-2 10-minute static;
-   B2/B3/B4 at 4K plus parity; Qt DPR 1.25/floating docks; the pending rows in
-   `docs/CAPTURE-GPU-MATRIX.md`; then P2-4 as a CI `render_bench` mode.
+   B1 two-profile sharing; B2/B3/B4 at 4K plus parity; Qt DPR 1.25/floating docks; the pending
+   rows in `docs/CAPTURE-GPU-MATRIX.md`; then P2-4 as a CI `render_bench` mode.
 
 ## Decisions pending
 
