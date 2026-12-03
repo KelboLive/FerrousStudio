@@ -5,6 +5,26 @@
 //!
 //! `nvEncodeAPI64.dll` comes with the NVIDIA driver and is loaded at run time, so Ferrous starts
 //! normally on PCs without it and keeps using the FFmpeg path there.
+//!
+//! ## Target profiles (latency vs quality)
+//!
+//! [`Config`] carries the knobs, but the target decides how to set them. Build the config as usual
+//! and then apply exactly one profile:
+//!
+//! ```ignore
+//! let config = match &cfg.target {
+//!     Target::File { .. } => config.recording_defaults(),   // look-ahead + multipass, quality first
+//!     Target::Stream { .. } => config.live_defaults(),      // no look-ahead, no multipass
+//!     Target::Replay { segment_secs, .. } => config.replay_defaults_for_segment(*segment_secs),
+//! };
+//! ```
+//!
+//! For reference, `ferrous-engine::zero_copy_config` builds the same [`Config`] today but spells the
+//! choices out inline (`lookahead: !live && …`, `multipass: !live`, `b_ref: matches!(target, File)`)
+//! and clamps the replay GOP to the segment. Switching those three expressions to the helpers above
+//! keeps live/stream byte-for-byte identical, moves replay to the live-ish profile with a short GOP,
+//! and puts all three choices in one tested place. This crate logs [`Config::latency_settings`] once
+//! per session so the chosen trade-off is visible.
 
 #[cfg(windows)]
 pub mod encoder;
@@ -15,6 +35,7 @@ pub mod share;
 pub mod sys;
 
 use std::ffi::c_void;
+use std::fmt;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -90,7 +111,7 @@ pub enum Rate {
     Cqp(u8),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     pub codec: Codec,
     /// Canvas size (what the compositor draws).
@@ -126,6 +147,102 @@ impl Config {
     pub const DEFAULT_LOOKAHEAD: u32 = 8;
     /// NVENC's documented upper bound for `rcParams.lookaheadDepth`.
     pub const MAX_LOOKAHEAD: u32 = 32;
+
+    /// [`Config::recording_defaults`] turns look-ahead on.
+    pub const RECORDING_LOOKAHEAD: bool = true;
+    /// [`Config::live_defaults`] and [`Config::replay_defaults`] turn look-ahead off.
+    pub const LIVE_LOOKAHEAD: bool = false;
+    /// [`Config::recording_defaults`] asks for the quarter-resolution first pass.
+    pub const RECORDING_MULTIPASS: bool = true;
+    /// [`Config::live_defaults`] and [`Config::replay_defaults`] skip the first pass.
+    pub const LIVE_MULTIPASS: bool = false;
+    /// Default replay GOP, in seconds. A replay buffer cuts on keyframes, so its GOP must be short;
+    /// the live path's two-second cadence is already short, while a recording may use a longer one.
+    pub const REPLAY_GOP_SECS: u32 = 2;
+
+    /// The quality-first profile for a recording: look-ahead on (depth
+    /// [`Config::DEFAULT_LOOKAHEAD`] unless `FERROUS_NVENC_LOOKAHEAD` overrides it), multipass on,
+    /// and B-frames as references on. Everything else (codec, size, rate, preset, GOP, B-frame
+    /// count) is kept from `self`.
+    ///
+    /// This is the profile `ferrous-engine::zero_copy_config` should apply for `Target::File`.
+    /// Applying it cannot change live behaviour: a live output must use [`Config::live_defaults`].
+    ///
+    /// # Example
+    /// ```
+    /// # use ferrous_nvenc::{Codec, Config, Rate};
+    /// let config = Config {
+    ///     codec: Codec::Hevc,
+    ///     input: (1920, 1080),
+    ///     output: (1920, 1080),
+    ///     fps: 60,
+    ///     rate: Rate::Quality(20),
+    ///     preset: 5,
+    ///     keyframe_interval_frames: 120,
+    ///     lookahead: false,
+    ///     multipass: false,
+    ///     bframes: 2,
+    ///     b_ref: false,
+    /// }
+    /// .recording_defaults();
+    /// assert!(config.lookahead && config.multipass);
+    /// ```
+    #[must_use]
+    pub fn recording_defaults(mut self) -> Self {
+        self.lookahead = Self::RECORDING_LOOKAHEAD;
+        self.multipass = Self::RECORDING_MULTIPASS;
+        self.b_ref = true;
+        self
+    }
+
+    /// The latency-first profile for a live stream: no look-ahead, no multipass and no B-frames as
+    /// references. B-frame *count* is kept from `self` (some live targets ask for it), but every
+    /// knob that adds frames of delay is off.
+    ///
+    /// This is the profile `ferrous-engine::zero_copy_config` should apply for `Target::Stream`.
+    /// `FERROUS_NVENC_LOOKAHEAD` is intentionally ignored while look-ahead is off, so a recording
+    /// override cannot add latency to a live output.
+    #[must_use]
+    pub fn live_defaults(mut self) -> Self {
+        self.lookahead = Self::LIVE_LOOKAHEAD;
+        self.multipass = Self::LIVE_MULTIPASS;
+        self.b_ref = false;
+        self
+    }
+
+    /// The replay profile: the live choices (no look-ahead, no multipass, no B-frames as
+    /// references) plus a GOP shortened to at most [`Config::REPLAY_GOP_SECS`] seconds. A replay
+    /// buffer cuts on keyframes, so it needs a keyframe at every segment boundary.
+    ///
+    /// The GOP is only ever shortened, never lengthened: a caller that already asked for a shorter
+    /// interval keeps it. For a configured segment length use
+    /// [`Config::replay_defaults_for_segment`]; this is the profile for
+    /// `ferrous-engine::zero_copy_config`'s `Target::Replay` when no segment length is at hand.
+    #[must_use]
+    pub fn replay_defaults(self) -> Self {
+        let fps = self.fps.max(1);
+        self.replay_with_gop(fps.saturating_mul(Self::REPLAY_GOP_SECS))
+    }
+
+    /// [`Config::replay_defaults`] for a replay segment of `segment_secs` seconds: the GOP is also
+    /// capped at the segment length so the buffer can start each segment on a keyframe.
+    ///
+    /// This is the profile `ferrous-engine::zero_copy_config` should apply for `Target::Replay`,
+    /// passing its `segment_secs`.
+    #[must_use]
+    pub fn replay_defaults_for_segment(self, segment_secs: u32) -> Self {
+        let fps = self.fps.max(1);
+        let segment_frames = fps.saturating_mul(segment_secs.max(1));
+        self.replay_with_gop(segment_frames)
+    }
+
+    fn replay_with_gop(mut self, gop_frames: u32) -> Self {
+        self.lookahead = Self::LIVE_LOOKAHEAD;
+        self.multipass = Self::LIVE_MULTIPASS;
+        self.b_ref = false;
+        self.keyframe_interval_frames = self.keyframe_interval_frames.min(gop_frames).max(1);
+        self
+    }
 
     /// B-frames NVENC will actually use. AV1 ignores the setting.
     pub fn effective_bframes(&self) -> u32 {
@@ -167,6 +284,55 @@ impl Config {
     /// packet. See `input_pool_size_for` for the formula itself.
     pub fn input_pool_size(&self) -> usize {
         input_pool_size_for(self.lookahead_depth(), self.effective_bframes())
+    }
+
+    /// The latency knobs this configuration actually uses, including the `FERROUS_NVENC_LOOKAHEAD`
+    /// override and the pool size it implies. Log this once when a session opens; it is the same
+    /// set of values the encoder passes to NVENC.
+    pub fn latency_settings(&self) -> LatencySettings {
+        let env = std::env::var("FERROUS_NVENC_LOOKAHEAD").ok();
+        self.latency_settings_with(env.as_deref())
+    }
+
+    /// [`Config::latency_settings`] with the environment override supplied, for tests.
+    fn latency_settings_with(&self, env: Option<&str>) -> LatencySettings {
+        let lookahead = self.lookahead_depth_with(env);
+        let bframes = self.effective_bframes();
+        LatencySettings {
+            lookahead,
+            bframes,
+            multipass: self.multipass,
+            pool: input_pool_size_for(lookahead, bframes),
+        }
+    }
+}
+
+/// A snapshot of the latency/quality trade-off in effect for one [`Config`].
+///
+/// [`LatencySettings::Display`] is the once-per-session log line: look-ahead depth, B-frames,
+/// multipass and the NV12 input pool size, so a log shows why an output has the latency it has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LatencySettings {
+    /// Effective look-ahead depth in frames; 0 means off.
+    pub lookahead: u32,
+    /// Effective B-frames (AV1 always reports 0).
+    pub bframes: u32,
+    /// Whether the quarter-resolution first pass is on.
+    pub multipass: bool,
+    /// NV12 input (and bitstream) pool size this implies.
+    pub pool: usize,
+}
+
+impl fmt::Display for LatencySettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "look-ahead {} frame(s), B-frames {}, multipass {}, {}-texture NV12 pool",
+            self.lookahead,
+            self.bframes,
+            if self.multipass { "on" } else { "off" },
+            self.pool
+        )
     }
 }
 
@@ -438,5 +604,161 @@ mod tests {
         // 4K NV12 is 12_441_600 bytes; the pool drop is 14 textures.
         let saved = (27 - 13) * 12_441_600u64;
         assert_eq!(saved, 174_182_400);
+    }
+
+    /// Pool size derived from the profile, with the environment pinned so the test is repeatable.
+    fn pool_for(config: &Config) -> usize {
+        config.latency_settings_with(None).pool
+    }
+
+    #[test]
+    fn target_profiles_select_the_documented_latency_knobs() {
+        let base = config(Codec::Hevc, false, 3);
+
+        // Recording: the quality-first profile from today (look-ahead 8 + multipass).
+        let rec = base.clone().recording_defaults();
+        assert_eq!(rec.lookahead, Config::RECORDING_LOOKAHEAD);
+        assert!(rec.lookahead);
+        assert_eq!(rec.multipass, Config::RECORDING_MULTIPASS);
+        assert!(rec.multipass);
+        assert!(rec.b_ref);
+        assert_eq!(rec.lookahead_depth_with(None), Config::DEFAULT_LOOKAHEAD);
+        assert_eq!(rec.lookahead_depth_with(None), 8);
+        assert_eq!(pool_for(&rec), 13);
+
+        // Live: no look-ahead, no multipass, no B-frames as references.
+        let live = base.clone().live_defaults();
+        assert_eq!(live.lookahead, Config::LIVE_LOOKAHEAD);
+        assert!(!live.lookahead);
+        assert_eq!(live.multipass, Config::LIVE_MULTIPASS);
+        assert!(!live.multipass);
+        assert!(!live.b_ref);
+        assert_eq!(live.lookahead_depth_with(None), 0);
+        assert_eq!(pool_for(&live), 5);
+
+        // Replay: live-ish, plus a short GOP (two seconds by default).
+        let replay = base.clone().replay_defaults();
+        assert!(!replay.lookahead);
+        assert!(!replay.multipass);
+        assert!(!replay.b_ref);
+        assert_eq!(replay.lookahead_depth_with(None), 0);
+        assert_eq!(pool_for(&replay), 5);
+        assert_eq!(
+            replay.keyframe_interval_frames,
+            base.fps * Config::REPLAY_GOP_SECS
+        );
+    }
+
+    #[test]
+    fn replay_gop_is_short_and_follows_the_segment() {
+        let mut base = config(Codec::Hevc, false, 2);
+        base.keyframe_interval_frames = 600; // ten seconds at 60 fps
+
+        // Recording keeps the caller's GOP.
+        assert_eq!(
+            base.clone().recording_defaults().keyframe_interval_frames,
+            600
+        );
+        // Replay never lengthens it, and shortens it to two seconds by default.
+        assert_eq!(
+            base.clone().replay_defaults().keyframe_interval_frames,
+            2 * 60
+        );
+        // A segment shorter than that is the GOP.
+        assert_eq!(
+            base.clone()
+                .replay_defaults_for_segment(1)
+                .keyframe_interval_frames,
+            60
+        );
+        assert_eq!(
+            base.replay_defaults_for_segment(5).keyframe_interval_frames,
+            5 * 60
+        );
+
+        let mut already_short = config(Codec::Hevc, false, 2);
+        already_short.keyframe_interval_frames = 30;
+        assert_eq!(already_short.replay_defaults().keyframe_interval_frames, 30);
+    }
+
+    #[test]
+    fn env_override_precedence_follows_the_profile() {
+        let rec = config(Codec::Hevc, false, 3).recording_defaults();
+        // The explicit override wins over the recording default...
+        assert_eq!(rec.lookahead_depth_with(Some("0")), 0);
+        assert_eq!(rec.lookahead_depth_with(Some("4")), 4);
+        // ...and an unparseable value falls back to the recording default.
+        assert_eq!(
+            rec.lookahead_depth_with(Some(" nope ")),
+            Config::DEFAULT_LOOKAHEAD
+        );
+        // Clamped to 31 - B-frames (3).
+        assert_eq!(rec.lookahead_depth_with(Some("99")), 28);
+
+        // The override cannot enable look-ahead on live or replay: the bool is off, so depth is 0.
+        for profile in [
+            config(Codec::Hevc, false, 3).live_defaults(),
+            config(Codec::Hevc, false, 3).replay_defaults(),
+        ] {
+            assert_eq!(profile.lookahead_depth_with(Some("12")), 0);
+        }
+    }
+
+    #[test]
+    fn pool_sizes_are_derived_from_the_profile() {
+        let hevc = config(Codec::Hevc, false, 3);
+        assert_eq!(pool_for(&hevc.clone().recording_defaults()), 13);
+        assert_eq!(pool_for(&hevc.clone().live_defaults()), 5);
+        assert_eq!(pool_for(&hevc.replay_defaults()), 5);
+
+        // AV1 ignores B-frames, so the pool is only look-ahead + 2.
+        let av1 = config(Codec::Av1, false, 3);
+        assert_eq!(pool_for(&av1.clone().recording_defaults()), 10);
+        assert_eq!(pool_for(&av1.live_defaults()), 2);
+    }
+
+    #[test]
+    fn helpers_only_change_their_latency_knobs() {
+        let base = config(Codec::Hevc, false, 3);
+
+        // The existing single-encoder path (a literal Config with look-ahead off) is unchanged:
+        // no helper is applied implicitly.
+        assert_eq!(base.lookahead_depth_with(None), 0);
+        assert_eq!(pool_for(&base), 5);
+        let plain = base.latency_settings_with(None);
+        assert_eq!(plain.lookahead, 0);
+        assert_eq!(plain.bframes, 3);
+        assert!(plain.multipass);
+        assert_eq!(plain.pool, 5);
+
+        // Applying the recording helper sets exactly the three target knobs.
+        let mut expected = base.clone();
+        expected.lookahead = true;
+        expected.multipass = true;
+        expected.b_ref = true;
+        assert_eq!(base.clone().recording_defaults(), expected);
+
+        // Live defaults are idempotent.
+        let live = base.live_defaults();
+        assert_eq!(live.clone().live_defaults(), live);
+    }
+
+    #[test]
+    fn latency_settings_display_states_all_four_values() {
+        let rec = config(Codec::Hevc, false, 3)
+            .recording_defaults()
+            .latency_settings_with(None);
+        assert_eq!(
+            rec.to_string(),
+            "look-ahead 8 frame(s), B-frames 3, multipass on, 13-texture NV12 pool"
+        );
+
+        let live = config(Codec::Hevc, false, 3)
+            .live_defaults()
+            .latency_settings_with(None);
+        assert_eq!(
+            live.to_string(),
+            "look-ahead 0 frame(s), B-frames 3, multipass off, 5-texture NV12 pool"
+        );
     }
 }

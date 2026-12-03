@@ -526,6 +526,113 @@ mod tests {
         }
     }
 
+    /// Measures the first packet for the recording and live profiles on a real GPU, so the latency
+    /// cost of look-ahead is visible instead of assumed. Run with
+    /// `cargo test -p ferrous-nvenc hardware_probe_target_defaults -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs an NVIDIA GPU and a D3D12 device"]
+    fn hardware_probe_target_defaults_first_packet_latency() {
+        use crate::Sink;
+        use crossbeam_channel::unbounded;
+
+        let base = Config {
+            codec: Codec::H264,
+            input: (640, 360),
+            output: (640, 360),
+            fps: 60,
+            rate: Rate::Cbr(2000),
+            preset: 5,
+            keyframe_interval_frames: 120,
+            lookahead: false,
+            multipass: false,
+            bframes: 2,
+            b_ref: false,
+        };
+
+        // SAFETY: a D3D12 device is created below and outlives every encoder and feeder.
+        unsafe {
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device).expect("a D3D12 device");
+            let device = device.expect("a D3D12 device");
+
+            for (name, config) in [
+                ("recording", base.clone().recording_defaults()),
+                ("live", base.clone().live_defaults()),
+            ] {
+                let (tx, rx) = unbounded::<u64>();
+                let sink: Sink = Box::new(move |p| tx.send(p.pts).is_ok());
+                let mut encoder =
+                    GpuEncoder::new(&device, config.clone(), sink, false).expect("NVENC session");
+                let mut feeder = Feeder::with(
+                    &device,
+                    encoder.slot_resources().to_vec(),
+                    encoder.ready_fence().clone(),
+                )
+                .expect("D3D12 feeder");
+                let settings = config.latency_settings();
+                let started = Instant::now();
+                let deadline = started + Duration::from_secs(10);
+                let mut pts = 0u64;
+                let mut first = None;
+                let mut first_submitted = 0u64;
+                while first.is_none() {
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for the first {name} packet"
+                    );
+                    if let Some(pending) = encoder.begin() {
+                        feeder
+                            .clear(pending.slot, pending.value, pts)
+                            .expect("clear canvas slot");
+                        encoder.submitted(pending, pts);
+                        pts += 1;
+                    } else {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    if let Ok(first_pts) = rx.try_recv() {
+                        first = Some((first_pts, started.elapsed()));
+                        first_submitted = pts;
+                    }
+                }
+                let (first_pts, elapsed) = first.expect("a first packet");
+                // Let the B-frame/reorder ring fill normally before shutting down; a probe that
+                // stops after one packet can leave NVENC's EOS flush waiting for more input.
+                for _ in 0..30 {
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    let Some(pending) = encoder.begin() else {
+                        thread::sleep(Duration::from_millis(1));
+                        assert!(
+                            Instant::now() < deadline,
+                            "encoder stopped accepting frames"
+                        );
+                        continue;
+                    };
+                    feeder
+                        .clear(pending.slot, pending.value, pts)
+                        .expect("clear canvas slot");
+                    encoder.submitted(pending, pts);
+                    pts += 1;
+                }
+                println!(
+                    "probe: {name} profile [{settings}] first packet after {first_submitted} submitted frame(s), pts {first_pts}, {elapsed:?} ({pts} submitted in total)"
+                );
+
+                encoder.stop_async();
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while encoder.is_alive() && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                if encoder.is_alive() {
+                    // The probe has its numbers; do not let a driver-side flush hang the test run.
+                    println!("probe: {name} worker still flushing after 10 s; leaving it to process exit");
+                    std::mem::forget(encoder);
+                } else {
+                    encoder.shutdown();
+                }
+            }
+        }
+    }
+
     #[derive(Default)]
     struct StaticRecords {
         packets: u64,

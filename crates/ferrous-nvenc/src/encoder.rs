@@ -408,6 +408,12 @@ impl GpuEncoder {
             pool,
             (pool as u64 * u64::from(ow) * u64::from(oh) * 3 / 2) / (1024 * 1024)
         );
+        // One line per session, so the log states the latency trade-off that was actually chosen
+        // (including a FERROUS_NVENC_LOOKAHEAD override) without needing a PIX trace.
+        log::info!(
+            "GPU encoder latency settings: {}",
+            config.latency_settings()
+        );
         Ok(Self {
             slots: slots12,
             last_use: [0; SLOTS],
