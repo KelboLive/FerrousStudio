@@ -269,7 +269,12 @@ one-line Result.
 
 ### P0 — structural, do during the rebuild
 
-#### [ ] P0-1 — Share one encoder between stream and record when settings match
+#### [ ] P0-1 - Share one encoder between stream and record when settings match
+
+> **Structural sharing landed with P0-2 (a2eab59).** Identical configs now share one session and one
+> canvas copy. Stream+record with matching *user* settings still do not share because the engine's
+> target profiles differ (`multipass`/`b_ref` on for File, off for Stream); that is a P2-1 product
+> decision (align the profiles or expose the knobs), not a missing mechanism.
 
 - **Why:** O5. Two in-process NVENC outputs are two sessions, two canvas→slot copies, two encodes.
 - **Where:** `ferrous-engine/src/lib.rs` `zero_copy_config`, `start_zero_copy`, `EncoderRequest`;
@@ -284,7 +289,7 @@ one-line Result.
 - **Verify:** `FERROUS_PERF_LOG=1` encoder stats; GPUView/PIX copy count; record 10 min with both,
   check duration/AV sync; start/stop record while streaming repeatedly.
 
-#### [ ] P0-2 — Remove the per-output canvas copy (D1)
+#### [x] P0-2 - Remove the per-output canvas copy (D1)
 
 - **Why:** O4. `feed_encoders` copies the full canvas into every encoder's slot.
 - **Where:** `ferrous-render/src/gpu.rs` `feed_encoders`, `add_encoder`;
@@ -707,8 +712,8 @@ Environment:
 
 | Task | Status | PR | Result |
 |---|---|---|---|
-| P0-1 encoder sharing | open | | |
-| P0-2 remove canvas copy | open | | |
+| P0-1 encoder sharing | structural done | a2eab59 | Engine uses SessionGroup: identical configs share one session + one canvas copy; stream+record still split by target profiles (P2-1 decision). |
+| P0-2 remove canvas copy | done | a2eab59 | One canvas→slot copy and one fence signal per encoder group; 2 identical consumers = 1 session, 1 copy/frame (was 2/2), byte-identical packets, independent detach. D1-B flag (`FERROUS_ENCODER_SLOT_SHARED=1`) composes into the slot: 20/20 direct, 0 copies, 0.966 ms, slot parity; not default (single group, no preview/B3). |
 | P0-3 NVENC async/pool | done (sync half) | 30058a6 | Pool 27→13 at 4K (−174 MB, 320→154 MiB); first packet 209 ms vs 415 ms; live 2/5 slots; `begin` scans all slots; DTS monotonic; async protocol documented, not enabled. |
 | P0-4 GPU media frames | done | eaac23d | MF hardware decode publishes a shared BGRA ring slot + fence via the D3D11 video processor (no staging, no `Map`); ≤3 decoder samples held by event query, slot reuse by the ring guard. 4K60: ~3–8 % CPU, 0 readbacks, 60 fps vs ~19–31 % NV12 readback and ~218–330 % CPU-BGRA at 38–52 fps. FFmpeg-only formats stay CPU. |
 | P0-5 browser frames | done (interim) | f881719 | Opaque pages switch to JPEG q95 after 8 opaque frames; identical payloads skipped; buffers reused. 13.18 → 3.81 ms/frame animated (~3.5×), ~6.5× less CPU/s, static pages ~0 after first frame; PSNR 44.4 dB vs lossless; transparent pages stay lossless. D7 host still open. |
