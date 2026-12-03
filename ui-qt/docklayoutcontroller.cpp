@@ -32,7 +32,7 @@
 namespace {
 
 constexpr const char *kSchema = "ferrous.dock-layout";
-constexpr int kSchemaVersion = 2;
+constexpr int kSchemaVersion = 3;
 constexpr const char *kMainWindowName = "FerrousMain";
 
 QString kddwVersion()
@@ -58,6 +58,8 @@ QString dockTitle(const QString &name)
         return QStringLiteral("Stats");
     if (name == QStringLiteral("performance"))
         return QStringLiteral("Performance");
+    if (name == QStringLiteral("browser"))
+        return QStringLiteral("Browser");
     return name;
 }
 
@@ -87,7 +89,8 @@ QStringList DockLayoutController::panelNames()
     return { QStringLiteral("scenes"), QStringLiteral("sources"),
              QStringLiteral("preview"), QStringLiteral("controls"),
              QStringLiteral("properties"), QStringLiteral("mixer"),
-             QStringLiteral("stats"), QStringLiteral("performance") };
+             QStringLiteral("stats"), QStringLiteral("performance"),
+             QStringLiteral("browser") };
 }
 
 QString DockLayoutController::panelTitle(const QString &name)
@@ -150,7 +153,10 @@ QJsonObject DockLayoutController::buildEnvelope() const
         }
 
         panel["open"] = dock->isOpen();
-        panel["floating"] = dock->isFloating();
+        // A closed dock has no meaningful window placement; KDDW 2.5.1 can
+        // report isFloating()==true for a dock that was tabbed and then
+        // closed. Normalise it so the envelope stays stable.
+        panel["floating"] = dock->isOpen() && dock->isFloating();
         panel["tabbed"] = dock->isTabbed();
         panel["tabIndex"] = dock->tabIndex();
         panel["groupId"] = groupId;
@@ -306,7 +312,7 @@ bool DockLayoutController::validateEnvelope(const QJsonObject &envelope, QString
             return false;
     }
 
-    // The Ferrous manifest is canonical: all eight panels must be present and
+    // The Ferrous manifest is canonical: all nine panels must be present and
     // uniquely described.
     const QJsonArray panels = envelope.value("workspace").toObject().value("panels").toArray();
     if (panels.size() != manifest.size())
@@ -358,8 +364,9 @@ bool DockLayoutController::verifyManifestState(const QJsonObject &workspace, QSt
                             .arg(name)
                             .arg(dock->isOpen())
                             .arg(panel.value("open").toBool(true)));
-        const bool expectedFloat = panel.value("floating").toBool();
-        if (dock->isFloating() != expectedFloat)
+        const bool expectedFloat = panel.value("open").toBool(true)
+            && panel.value("floating").toBool();
+        if (dock->isOpen() && dock->isFloating() != expectedFloat)
             return fail(QStringLiteral("panel '%1' floating=%2, expected %3")
                             .arg(name)
                             .arg(dock->isFloating())
@@ -376,7 +383,7 @@ bool DockLayoutController::verifyManifestState(const QJsonObject &workspace, QSt
         auto *dock = registry->dockByName(name);
         if (dock && dock->isOpen())
             ++actualOpen;
-        if (dock && dock->isFloating())
+        if (dock && dock->isOpen() && dock->isFloating())
             ++actualFloating;
     }
     if (actualOpen != expectedOpen)
@@ -755,7 +762,7 @@ QString DockLayoutController::panelReport() const
             { "name", name },
             { "title", dock->title() },
             { "open", dock->isOpen() },
-            { "floating", dock->isFloating() },
+            { "floating", dock->isOpen() && dock->isFloating() },
             { "tabbed", dock->isTabbed() },
             { "tabIndex", dock->tabIndex() },
             { "tabGroup", groupDocks },

@@ -11,11 +11,22 @@ Rectangle {
     property string sceneName: "Main Scene"
     property real measuredFps: 0
     property bool nativeFallback: false
+    property bool browserOpen: false
 
     signal nativeFallbackToggled(bool value)
+    signal browserToggleRequested()
+    signal menuOpenChanged(bool open)
     signal saveLayoutRequested()
     signal restoreLayoutRequested()
     signal resetLayoutRequested()
+
+    function openViewMenu() {
+        viewMenu.open()
+    }
+
+    function closeViewMenu() {
+        viewMenu.close()
+    }
 
     implicitHeight: 54
     color: Theme.chrome
@@ -221,6 +232,58 @@ Rectangle {
                     selected: Theme.glassLevel === 2
                     onClicked: Theme.glassLevel = 2
                 }
+            }
+        }
+
+        RowLayout {
+            spacing: 2
+
+            Text {
+                text: "VIEW"
+                color: Theme.faint
+                font.family: Theme.uiFont
+                font.pixelSize: 9
+                font.letterSpacing: 1
+                Layout.rightMargin: 2
+            }
+
+            FerrousButton {
+                id: viewButton
+                text: "View"
+                compact: true
+                onClicked: viewMenu.open()
+            }
+
+            Menu {
+                id: viewMenu
+                parent: viewButton
+                x: 0
+                y: viewButton.height + 3
+                width: 190
+
+                background: Rectangle {
+                    color: Theme.surface
+                    radius: Theme.radiusSm
+                    border.width: 1
+                    border.color: Theme.border
+                }
+
+                MenuItem {
+                    text: "Browser dock"
+                    checkable: true
+                    checked: root.browserOpen
+                    onTriggered: root.browserToggleRequested()
+                }
+
+                MenuSeparator { }
+
+                MenuItem {
+                    text: "Open in external browser"
+                    enabled: false
+                }
+
+                onOpened: root.menuOpenChanged(true)
+                onClosed: root.menuOpenChanged(false)
             }
         }
 

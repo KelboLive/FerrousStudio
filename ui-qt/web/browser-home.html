@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ferrous Browser Dock</title>
+<style>
+  :root {
+    --bg: #0d0e11;
+    --panel: #14151a;
+    --surface: #1b1d23;
+    --line: #2a2d35;
+    --text: #e7e9ee;
+    --muted: #9aa1ad;
+    --faint: #6e7480;
+    --accent: #e08b63;
+    --ok: #6fbf94;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    height: 100%;
+    background:
+      radial-gradient(900px 420px at 82% -10%, rgba(224, 139, 99, 0.16), transparent 62%),
+      radial-gradient(700px 380px at 8% 110%, rgba(94, 140, 196, 0.14), transparent 58%),
+      var(--bg);
+    color: var(--text);
+    font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  }
+  main {
+    max-width: 840px;
+    margin: 0 auto;
+    padding: 42px 30px 36px;
+    display: flex;
+    flex-direction: column;
+    gap: 22px;
+  }
+  .badge {
+    align-self: flex-start;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 11px;
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    background: var(--surface);
+    color: var(--muted);
+    font-size: 10px;
+    letter-spacing: 1.2px;
+    text-transform: uppercase;
+  }
+  .dot {
+    width: 7px; height: 7px; border-radius: 50%;
+    background: var(--ok);
+    box-shadow: 0 0 0 4px rgba(111, 191, 148, 0.10);
+  }
+  h1 {
+    margin: 0;
+    font-size: 34px;
+    line-height: 1.08;
+    font-weight: 650;
+    letter-spacing: -0.9px;
+  }
+  h1 span { color: var(--accent); }
+  p.lead {
+    margin: 0;
+    max-width: 620px;
+    color: var(--muted);
+    font-size: 14px;
+    line-height: 1.65;
+  }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    gap: 10px;
+  }
+  .card {
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    background: linear-gradient(180deg, rgba(255,255,255,0.025), transparent), var(--panel);
+    padding: 14px 15px;
+  }
+  .card .label {
+    color: var(--faint);
+    font-size: 9px;
+    letter-spacing: 1.1px;
+    text-transform: uppercase;
+    margin-bottom: 6px;
+  }
+  .card .value {
+    color: var(--text);
+    font-family: "Cascadia Mono", Consolas, monospace;
+    font-size: 15px;
+  }
+  footer {
+    margin-top: 4px;
+    padding-top: 16px;
+    border-top: 1px solid var(--line);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px 22px;
+    color: var(--faint);
+    font-size: 10px;
+    font-family: "Cascadia Mono", Consolas, monospace;
+  }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+</style>
+</head>
+<body>
+<main>
+  <div class="badge"><span class="dot"></span> WebView2 · live page in dock</div>
+  <h1>Browser dock <span>online.</span></h1>
+  <p class="lead">
+    This page is rendered by the Microsoft Edge WebView2 runtime in a native
+    child window positioned over the Qt Quick placeholder. Use the address bar
+    above to navigate; Back, Fwd and Reload are wired to the WebView2 history.
+  </p>
+
+  <div class="grid">
+    <div class="card">
+      <div class="label">Local time</div>
+      <div class="value" id="clock">--:--:--</div>
+    </div>
+    <div class="card">
+      <div class="label">Device pixel ratio</div>
+      <div class="value" id="dpr">1</div>
+    </div>
+    <div class="card">
+      <div class="label">Viewport</div>
+      <div class="value" id="viewport">0 × 0</div>
+    </div>
+    <div class="card">
+      <div class="label">Runtime</div>
+      <div class="value" id="ua">Edge</div>
+    </div>
+  </div>
+
+  <footer>
+    <span>served from <a href="https://ferrous.local/browser-home.html">ferrous.local</a></span>
+    <span>airspace: native child above QML</span>
+    <span>JS bridge: navigation only</span>
+  </footer>
+</main>
+<script>
+  const clock = document.getElementById("clock");
+  const dpr = document.getElementById("dpr");
+  const viewport = document.getElementById("viewport");
+  const ua = document.getElementById("ua");
+
+  function tick() {
+    clock.textContent = new Date().toLocaleTimeString();
+    dpr.textContent = window.devicePixelRatio.toFixed(2);
+    viewport.textContent = window.innerWidth + " × " + window.innerHeight;
+    const match = navigator.userAgent.match(/Edg\/(\d+)/);
+    ua.textContent = match ? "Edge " + match[1] : "Chromium";
+  }
+  tick();
+  setInterval(tick, 500);
+  window.addEventListener("resize", tick);
+</script>
+</body>
+</html>

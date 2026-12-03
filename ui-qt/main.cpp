@@ -2,6 +2,7 @@
 #include "enginebridge.h"
 #include "previewcontroller.h"
 #include "sharedpreviewcontroller.h"
+#include "webviewhost.h"
 
 #include <kddockwidgets/Config.h>
 #include <kddockwidgets/KDDockWidgets.h>
@@ -23,6 +24,8 @@
 #include <QDebug>
 #include <QFileInfo>
 #include <QTimer>
+
+#include <objbase.h>
 
 namespace {
 
@@ -74,6 +77,11 @@ QString monoFamily()
 
 int main(int argc, char *argv[])
 {
+    // WebView2 needs an STA apartment. Do this before QGuiApplication, which
+    // also initialises OLE on Windows; the two calls compose.
+    const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const bool comReady = SUCCEEDED(comHr);
+
     // PassThrough keeps QML's manual sizes stable on 125/150/200% displays.
     QGuiApplication::setHighDpiScaleFactorRoundingPolicy(
         Qt::HighDpiScaleFactorRoundingPolicy::PassThrough);
@@ -190,6 +198,20 @@ int main(int argc, char *argv[])
     // pointer is attached after the engine exists.
     DockLayoutController dockLayout;
 
+    // The Custom/Browser dock is lazy: attach() only records the placeholder;
+    // WebView2 is created the first time the dock becomes visible. Evidence
+    // runs use a profile inside the verify directory, never the user profile.
+    WebViewHost browser;
+    const QString browserProfile =
+        (restoreMode || benchMode)
+            ? QDir(verifyDir).filePath(QStringLiteral("webview2-profile"))
+            : QDir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation))
+                  .filePath(QStringLiteral("webview2-profile"));
+    browser.setUserDataDir(browserProfile);
+    browser.setShotsDir(verifyDir);
+    qInfo().noquote() << "browser: WebView2 profile" << QDir::toNativeSeparators(browserProfile)
+                      << "| COM STA" << (comReady ? "ready" : "already initialised");
+
     QQmlApplicationEngine qml;
 
     // KDDockWidgets' shared QtQuick build ships the com/kdab/dockwidgets QML
@@ -216,6 +238,7 @@ int main(int argc, char *argv[])
     qml.rootContext()->setContextProperty(QStringLiteral("previewBridge"), &preview);
     qml.rootContext()->setContextProperty(QStringLiteral("sharedPreview"), &sharedPreview);
     qml.rootContext()->setContextProperty(QStringLiteral("dockLayout"), &dockLayout);
+    qml.rootContext()->setContextProperty(QStringLiteral("browserBridge"), &browser);
     qml.rootContext()->setContextProperty(QStringLiteral("verifyMode"), verifyMode);
     qml.rootContext()->setContextProperty(QStringLiteral("verifyRestoreMode"),
                                           verifyRestoreMode);
@@ -270,5 +293,11 @@ int main(int argc, char *argv[])
                          [&dockLayout] { dockLayout.save(); });
     }
 
-    return app.exec();
+    const int exitCode = app.exec();
+
+    // Close WebView2 while the Qt top-level still exists, then leave COM.
+    browser.shutdown();
+    if (comReady)
+        CoUninitialize();
+    return exitCode;
 }

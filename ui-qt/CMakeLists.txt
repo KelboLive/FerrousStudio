@@ -19,6 +19,25 @@ qt_policy(SET QTP0001 NEW)
 set(KDDW_QML_IMPORT_DIR "D:/build/kddw" CACHE PATH
     "Directory containing the com/kdab/dockwidgets QML module")
 
+# Microsoft.Web.WebView2 native SDK (headers + loader). The spike already
+# downloaded and extracted the matching package; the Evergreen runtime is
+# installed on the machine. Only the loader DLL is shipped next to the exe.
+set(WEBVIEW2_SDK_DIR
+    "${CMAKE_CURRENT_SOURCE_DIR}/../qt-webview-spike/sdk/build/native"
+    CACHE PATH "Extracted Microsoft.Web.WebView2 build/native directory")
+if(NOT EXISTS "${WEBVIEW2_SDK_DIR}/include/WebView2.h")
+    message(FATAL_ERROR
+        "WebView2 SDK not found at ${WEBVIEW2_SDK_DIR}. "
+        "Run qt-webview-spike/download-sdk.ps1 or set WEBVIEW2_SDK_DIR.")
+endif()
+
+add_library(WebView2Loader SHARED IMPORTED)
+set_target_properties(WebView2Loader PROPERTIES
+    IMPORTED_LOCATION "${WEBVIEW2_SDK_DIR}/x64/WebView2Loader.dll"
+    IMPORTED_IMPLIB "${WEBVIEW2_SDK_DIR}/x64/WebView2Loader.dll.lib"
+    INTERFACE_INCLUDE_DIRECTORIES "${WEBVIEW2_SDK_DIR}/include"
+)
+
 qt_add_executable(ferrous_qt
     main.cpp
     enginebridge.h
@@ -35,6 +54,8 @@ qt_add_executable(ferrous_qt
     enginepreviewsource.cpp
     videoproducer.h
     videoproducer.cpp
+    webviewhost.h
+    webviewhost.cpp
 )
 
 set_source_files_properties(Theme.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
@@ -59,6 +80,7 @@ qt_add_qml_module(ferrous_qt
         TransformRow.qml
         RenameDialog.qml
         PreviewPanel.qml
+        BrowserPanel.qml
         ControlsPanel.qml
         MixerPanel.qml
         StatsPanel.qml
@@ -79,12 +101,16 @@ target_link_libraries(ferrous_qt PRIVATE
     Qt6::QuickControls2
     Qt6::GuiPrivate
     KDAB::kddockwidgets
+    WebView2Loader
     d3d11
     dxgi
     d3dcompiler
     dwmapi
     user32
     gdi32
+    ole32
+    oleaut32
+    shlwapi
 )
 
 target_compile_definitions(ferrous_qt PRIVATE
@@ -95,10 +121,25 @@ target_compile_definitions(ferrous_qt PRIVATE
     KDDW_QML_IMPORT_DIR="${KDDW_QML_IMPORT_DIR}"
 )
 
-# Stage the KDDW runtime and QML module beside the exe. The install rules for a
-# shared QtQuick build omit com/kdab/dockwidgets, so a deployed shell that only
-# calls windeployqt would fail to load the import.
+# Stage the native/runtime payload beside the exe: the WebView2 loader, the
+# bundled browser home page, KDDW's runtime and its QML module. The install
+# rules for a shared QtQuick build omit com/kdab/dockwidgets, so a deployed
+# shell that only calls windeployqt would fail to load the import.
 if(WIN32)
+    add_custom_command(TARGET ferrous_qt POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${WEBVIEW2_SDK_DIR}/x64/WebView2Loader.dll"
+            "$<TARGET_FILE_DIR:ferrous_qt>"
+        COMMENT "Copying WebView2Loader.dll next to ferrous_qt.exe"
+        VERBATIM
+    )
+    add_custom_command(TARGET ferrous_qt POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+            "${CMAKE_CURRENT_SOURCE_DIR}/web"
+            "$<TARGET_FILE_DIR:ferrous_qt>/web"
+        COMMENT "Copying the bundled browser home page"
+        VERBATIM
+    )
     add_custom_command(TARGET ferrous_qt POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "$<TARGET_FILE:KDAB::kddockwidgets>"

@@ -12,11 +12,12 @@ toolbar toggle.
 The layout is now **KDDockWidgets 2.5.1 (QtQuick frontend)**: the declarative
 docks are Scenes (left), Sources (left, below Scenes), Preview (centre, hosting
 the shared-texture `TextureItem`), Controls (right, with Video/Audio/Output
-tabs), Properties (right, below Controls), Mixer (bottom), and Stats +
-Performance (tabbed placeholders in a nested bottom-right split). Panels can be
-tabbed together, floated into real native windows, split arbitrarily, and
-re-docked by dragging. A versioned `ferrous.dock-layout` envelope persists the
-workspace.
+tabs), Properties (right, below Controls), Mixer (bottom), Stats +
+Performance (tabbed placeholders in a nested bottom-right split), and the
+closed-by-default **Browser** dock (View → Browser) that hosts a live WebView2
+page. Panels can be tabbed together, floated into real native windows, split
+arbitrarily, and re-docked by dragging. A versioned `ferrous.dock-layout`
+envelope persists the workspace.
 
 Scenes, Sources and Properties are **engine-backed**: `EngineBridge` parses
 `ferrous_engine_collection_json()` into `scenes`/`sources`, and the panels call
@@ -45,6 +46,12 @@ every other control works.
   `VideoProducer` gradient; `TextureItem` samples the engine ring first and
   falls back per frame. `PreviewController` still owns the optional
   child-HWND/swap-chain last resort.
+- Browser: `WebViewHost` hosts a windowed Microsoft WebView2 controller as a
+  native child of the Qt top-level, over `BrowserPanel.browserItem`. It is
+  created lazily on first open, tracks the placeholder in physical pixels,
+  clips with `SetWindowRgn`, and bridges focus both ways. The shell keeps the
+  egui app's airspace policy: in-scene QML overlays hide the page, native
+  popup windows do not.
 
 ## Build
 
@@ -83,6 +90,24 @@ warning-clean. `-DKDDW_QML_IMPORT_DIR` defaults to `D:/build/kddw`; override it
 if KDDW is installed elsewhere. CMake fails the module copy with a warning when
 that directory does not contain `com/kdab/dockwidgets`.
 
+The Browser dock needs the Microsoft.Web.WebView2 native SDK (headers and
+`WebView2Loader.dll`). The spike's extracted package is used by default:
+
+```bat
+cmake -S ui-qt -B ui-qt\build -G Ninja -DCMAKE_BUILD_TYPE=Release ^
+      -DCMAKE_PREFIX_PATH="D:\Qt\6.8.3\msvc2022_64;D:\build\kddw-install" ^
+      -DKDDW_QML_IMPORT_DIR=D:/build/kddw ^
+      -DWEBVIEW2_SDK_DIR=D:/Kelbo AI Dashboard Projects/FerrousStudio/qt-webview-spike/sdk/build/native
+```
+
+`WEBVIEW2_SDK_DIR` defaults to
+`<repo>/qt-webview-spike/sdk/build/native`; that spike directory is untracked,
+so a fresh clone must extract the NuGet package
+(`qt-webview-spike/download-sdk.ps1`, or any 1.0.4370.x `build/native` tree)
+and set `WEBVIEW2_SDK_DIR`. CMake fails with a clear message before compiling
+if `include/WebView2.h` is absent. The post-build step copies
+`WebView2Loader.dll` and `ui-qt/web/` next to the executable.
+
 `textureitem.cpp` links `Qt6::GuiPrivate` for the semi-public QRhi headers, the
 same as `qt-texture-spike/`. The KDDW config unconditionally calls
 `find_dependency(Qt6Widgets)` even for a QtQuick-only build, so Qt Widgets must
@@ -115,7 +140,8 @@ ui-qt\build\ferrous_qt.exe
 
 `windeployqt` must deploy `Qt6QuickEffects.dll` as well now: `PreviewPanel.qml`
 imports `QtQuick.Effects` for the rounded-corner mask. It does **not** know
-about KDDW's QML module, so the build does the KDDW staging itself.
+about KDDW's QML module or WebView2, so the build does the KDDW staging and
+copies `WebView2Loader.dll` itself.
 
 ### KDDW QML import deployment
 
@@ -151,7 +177,7 @@ ui-qt\build\ferrous_qt.exe 2> ui-qt\build\stderr.log
 
 ## Docking (KDDockWidgets 2.5.1)
 
-`Main.qml` declares a `KDDW.DockingArea` with `uniqueName: "FerrousMain"` and eight
+`Main.qml` declares a `KDDW.DockingArea` with `uniqueName: "FerrousMain"` and nine
 `KDDW.DockWidget`s. The stable panel manifest is:
 
 | id | title | default position | content |
@@ -164,6 +190,7 @@ ui-qt\build\ferrous_qt.exe 2> ui-qt\build\stderr.log
 | `mixer` | Mixer | bottom split | `MixerPanel` |
 | `stats` | Stats | tabbed bottom-right | `StatsPanel` placeholder |
 | `performance` | Performance | tabbed bottom-right | `PerformancePanel` placeholder |
+| `browser` | Browser | **closed** tab in Controls; View → Browser | `BrowserPanel` + WebView2 child |
 
 The default layout is built in `Main.qml::buildDefaultLayout()` with
 `addDockWidget`/`addDockWidgetAsTab`:
@@ -176,6 +203,8 @@ preview centre
 │  └─ properties below (300 px)
 ├─ mixer bottom (195 px)
 │  └─ stats + performance tabbed right (300 px)
+
+browser: a closed tab in the Controls group, not visible until View → Browser
 ```
 
 KDDW 2.5.1 can collapse a nested `OnBottom` split to the guest's minimum width
@@ -198,7 +227,7 @@ versioned envelope; the raw `LayoutSaver` JSON is a *projection* inside it:
 ```json
 {
   "schema": "ferrous.dock-layout",
-  "schemaVersion": 2,
+  "schemaVersion": 3,
   "app": "FerrousStudio",
   "kddwVersion": "2.5.1",
   "qtVersion": "6.8.3",
@@ -225,9 +254,12 @@ versioned envelope; the raw `LayoutSaver` JSON is a *projection* inside it:
   `--verify-restore` use `<verify-dir>/ferrous-dock-layout.json`, so evidence
   runs never touch a user profile. `--layout-file <path>` overrides both.
 - **Schema v2**: the manifest grew from six to eight panels (Scenes, Sources,
-  Preview, Controls, Properties, Mixer, Stats, Performance). A v1 envelope is
-  refused before restore and the default layout is kept; it is not migrated
-  because the old projection has no Sources/Properties docks.
+  Preview, Controls, Properties, Mixer, Stats, Performance). Obsolete since v3.
+- **Schema v3**: the manifest grew to nine panels with the Custom/Browser dock.
+  A v2 (or v1) envelope is refused before restore and the default layout is
+  kept; the old projection has no Browser dock, so it is not migrated. The
+  floating flag of a closed dock is normalised to `false` (KDDW 2.5.1 can
+  report a stale `isFloating()` for a tabbed-then-closed dock).
 - **Atomic write**: `QSaveFile`; `layoutVersion` increments on every save.
 - **Save/load timing**: normal runs save on `aboutToQuit`; evidence runs save
   explicitly at the point they want captured. `--verify` does not auto-save on
@@ -236,7 +268,7 @@ versioned envelope; the raw `LayoutSaver` JSON is a *projection* inside it:
   (`2.5.1`), `serializationVersion == 3`, main window `FerrousMain`, the
   `allDockWidgets` set equals the panel manifest, no duplicate/unknown ids in
   frames or closed docks, valid `currentTabIndex`, and the workspace manifest
-  contains exactly the eight known panel ids. Unknown ids are refused before
+  contains exactly the nine known panel ids. Unknown ids are refused before
   `restoreLayout()` is called.
 - **Defensive restore / rollback**: `LayoutSaver::restoreLayout()` is not
   transactional in 2.5.1. The adapter snapshots the current layout first,
@@ -455,6 +487,177 @@ header shows a matching **ENGINE SHARED TEXTURE** / **LOCAL GRADIENT
 dropdown is part of the same window and scene graph rather than a separate
 top-level. Both are covered by `--verify` screenshots.
 
+## Custom/Browser dock (WebView2 child HWND)
+
+The egui app's **Custom Browser Docks** (`View → Docks → Custom Browser
+Docks…`) correspond to the single `browser` dock in this shell, titled
+**Browser**. It is declared in `Main.qml`, added as a closed tab in the
+Controls group during `buildDefaultLayout()`, and opened from **View →
+Browser** (the toolbar `View` menu). It is deliberately absent from the
+default layout; opening it the first time starts WebView2 lazily.
+
+`BrowserPanel.qml` owns the chrome (Back / Fwd / Reload, address bar, Go,
+status dot) and the `browserArea` placeholder. `WebViewHost` positions a
+windowed `ICoreWebView2Controller` over that item. This is a direct port of
+`qt-webview-spike/webviewhost.*`; all evidence/automation code was removed.
+
+### Host lifetime
+
+1. `Main.qml::Component.onCompleted` calls
+   `browserBridge.attach(root, browserPanel.browserItem)`. `attach()` only
+   stores the window/item; the 16 ms geometry watchdog runs while the dock is
+   visible.
+2. `ensureStarted()` runs when `browserArea` first becomes visible (or from an
+   explicit call). It resolves the Evergreen runtime, reads the profile path and
+   calls `CreateCoreWebView2EnvironmentWithOptions` /
+   `CreateCoreWebView2Controller(parentHwnd)`. The QML window stays responsive
+   during the ~0.2–0.5 s creation.
+3. Normal runs use
+   `%LOCALAPPDATA%\Ferrous\Ferrous Studio Qt Shell\webview2-profile` (via
+   `QStandardPaths::AppDataLocation`); `--verify`, `--verify-restore` and
+   `--bench` use `<verify-dir>/webview2-profile` so evidence never touches a
+   real profile.
+4. On main-window `Close` / `aboutToQuit`, `shutdown()` sets the controller
+   invisible, calls `ICoreWebView2Controller::Close()`, releases every COM
+   reference, removes the event filters and nulls the HWNDs **before** Qt
+   destroys the top-level. The process exits 0 with no leftover WebView2
+   process for that profile.
+5. The controller is not destroyed when the dock closes; the page, history and
+   sign-ins survive. It is only closed at app shutdown (or if the host is
+   explicitly shut down).
+6. A missing Evergreen runtime is non-fatal: the dock shows
+   `WebView2 Runtime not found (Evergreen)` and the rest of the shell works.
+   `WebView2Loader.dll` is a link-time/build payload and is staged next to the
+   exe.
+
+### Geometry, clip and DPI
+
+```cpp
+sceneRect = browserArea->mapRectToScene(QRectF(0, 0, w, h));
+dpr       = window->effectiveDevicePixelRatio();
+pixelRect = round(sceneRect * dpr);                    // physical, client-relative
+controller->put_Bounds({x, y, right + 1, bottom + 1});
+```
+
+- `effectiveDevicePixelRatio()` is the multiplier; QML scene units are logical,
+  the child HWND uses physical pixels. The 16 ms `QTimer` (active while the dock
+  is visible) plus `x/y/width/height/visible` signals, window
+  resize/screen/visibility signals and `QQuickItem::windowChanged` keep it in
+  sync with window resizes, KDDW splitters and layout animations.
+- `ICoreWebView2Controller3::put_RasterizationScale(dpr)` is updated when DPR
+  changes; `ShouldDetectMonitorScaleChanges(FALSE)` stops WebView2 from
+  independently scaling against Qt. The page sees `devicePixelRatio = 1.25`
+  under a forced 125% scale.
+- The WebView2 host child (`Chrome_WidgetWin_0`, found with
+  `EnumChildWindows`) is clipped with
+  `SetWindowRgn(CreateRoundRectRgn(...))` using
+  `browserArea.cornerRadius × dpr`. Nested renderer windows are inside that
+  host, so the region clips the whole page. Edges are hard/aliased; there is no
+  per-pixel alpha.
+- Target and applied rects are separate, so the first `put_Bounds` is forced
+  when the asynchronous controller appears (the spike's first integration bug).
+- `WS_CLIPCHILDREN` is added to each parent top-level so Qt does not paint over
+  the native child.
+
+### Focus bridge
+
+Qt focus and Win32 focus are independent. The host bridges both directions:
+
+- A QML `MouseButtonPress` on the window returns OS keyboard focus with
+  `SetFocus(Qt top-level)` if the WebView2 child currently owns it. Otherwise
+  clicking a QML field leaves keystrokes going to the page.
+- WebView2 `GotFocus` clears the stale QML `activeFocusItem` so a QML text
+  field does not keep its focus ring while the page receives keys.
+- `browserBridge.focusWeb()` calls `MoveFocus(PROGRAMMATIC)` for automation.
+- When the dock closes or an overlay hides the page, focus returns to the Qt
+  top-level before the child is hidden.
+
+IME, clipboard, drag/drop, accessibility and accelerator routing are not
+implemented in this pass.
+
+### White-flash avoidance
+
+The WebView2 host surface is white before the first paint; changing
+`DefaultBackgroundColor` did not fix it in the spike. The controller starts
+invisible (`put_IsVisible(FALSE)`) and is revealed **180 ms after
+`NavigationCompleted`**. The dark QML placeholder (page title/status) is what
+the user sees during startup. Reloads keep the already-painted page visible.
+
+### Floating and re-docking
+
+KDDW reparents the dock guest into a separate `QQuickWindow` when it floats.
+`QQuickItem::windowChanged` triggers `onDockWindowChanged()`:
+
+1. bind event filters/signals to the new window;
+2. call `ICoreWebView2Controller::put_ParentWindow(newHwnd)` (the page is hidden
+   first);
+3. reset the applied rect/radius, re-find `Chrome_WidgetWin_0`, re-apply
+   `SetWindowRgn`, update `RasterizationScale` and bounds.
+
+This was exercised by `--verify`: the page followed the Browser dock into its
+own 440×300 native window (`31-browser-floating.png`) and came back on redock
+(`32-browser-redocked.png`). If `put_ParentWindow` fails, the host logs it,
+sets `floatingBlocked`, hides the page and shows the placeholder message; the
+rest of the dock still works.
+
+### Airspace rule (hard Win32 limit)
+
+The native child composites **above every in-scene QML item**, regardless of
+`z`. Therefore:
+
+- Keep all QML chrome (toolbar, address bar, buttons, status) outside
+  `browserArea`.
+- Never place an in-scene `Popup.Item`, tooltip, toast or card over the page:
+  it will be hidden behind it.
+- The shell sets `browserBridge.covered` while root-level overlays (engine
+  toast, collection JSON card), the View menu, or the Preview panel's Item
+  popups are visible; this hides the controller and returns focus to Qt.
+  `33-browser-airspace-guard.png` shows the real View menu above the QML
+  chrome while the page is hidden; `34-browser-airspace-restored.png` shows it
+  back after the menu closes.
+- Native popup windows (`Menu`, `Dialog`, `ToolTip` on the default
+  `Popup.Window` path) are separate HWNDs and can overlap the page normally.
+  The View menu is additionally reported through `menuOpenChanged`, so the
+  conservative guard hides the page while it is open.
+- Clicks inside the page go to WebView2, never to QML underneath. There is no
+  way to draw QML over the page without a composited WebView2
+  (`CompositionController`) or Qt WebEngine.
+
+### JS bridge scope
+
+For this pass the page has **no page→host messaging**. The host only exposes
+load/navigate/reload/back/forward through the controller; the bundled page's
+JavaScript is display-only (clock, DPR, viewport). Do not add
+`window.chrome.webview.postMessage` handlers or `ExecuteScript` calls until the
+wry/FFI bridge defines the contract.
+
+### Production path: keep wry
+
+Per `docs/QT-DECISIONS.md`, production stays on **`wry` parented to the Qt
+top-level HWND**. This C++ host duplicates only the Win32 edge helpers that wry
+does not expose:
+
+- `SetWindowRgn` on the WebView2 host child (wry does not return the controller
+  HWND);
+- the explicit two-way focus bridge (`GotFocus` is not exposed by wry);
+- hide-until-`NavigationCompleted` + 180 ms;
+- reparent-on-float (`put_ParentWindow`).
+
+WebView2 lifecycle, user-data profile, new-window policy, downloads, context
+menus and the browser-dock policy remain wry's job. The planned follow-up is a
+small GUI-thread-only C ABI (`ferrous_webdock_create(parent_hwnd, url, …)`,
+`set_bounds`, `set_visible`, `focus`, `load_url`, `destroy`) implemented behind
+`ferrous-ffi` or a dedicated cdylib, with `HasWindowHandle` for the HWND and
+the same C++ helpers used as the Win32 reference. See
+`qt-webview-spike/README.md` § “Keeping the existing Rust `wry` WebView2”.
+
+Current browser limits: no IME/clipboard/drag-drop/accessibility, no new-window
+handling, no page-context menus (disabled), no per-pixel rounded corners, no
+mixed-DPI monitor-move test, and the airspace constraint above. The View menu
+path (`Toolbar.openViewMenu()` → native Menu → `menuOpenChanged`) is covered by
+the `--verify` airspace cases; the menu item itself calls the same
+`browserToggleRequested` handler used by the dock.
+
 ## Engine DLL lookup order
 
 `EngineBridge` checks, in order:
@@ -623,6 +826,9 @@ resulting document to `<verify-dir>/collection.json`.
 Built with MSVC 19.52 (VS 18) / Qt 6.8.3 / CMake 4.5.1 / Ninja at Release; the
 `/W4 /WX` build is warning-clean. `windeployqt --release --qmldir ui-qt`
 deployed the runtime into `ui-qt\build`, including `Qt6QuickEffects.dll`.
+CMake staged `WebView2Loader.dll`, `web/browser-home.html`, the KDDW runtime
+and `com/kdab/dockwidgets`; the FFI DLL was copied from `target\release`.
+WebView2 used the installed Evergreen runtime **158.0.4370.45**.
 
 Command used for the evidence runs (each process exits 0):
 
@@ -639,8 +845,10 @@ ui-qt\build\ferrous_qt.exe --verify-bad --verify-dir ui-qt\build\verify\rollback
 `--verify-dir <path>` selects the screenshot/log directory (the default is
 `<exe dir>\verify`). `--verify` captures the preview and docking sequence, then
 builds a three-scene/five-source collection through the FFI, captures the
-Scenes/Sources/Properties sequence, writes `<verify-dir>/collection.json`, and
-saves the envelope with the tab group + floating group present before exiting.
+Scenes/Sources/Properties sequence, writes `<verify-dir>/collection.json`,
+saves the envelope with the tab group + floating group present before exiting,
+and finally opens the Browser dock: page loaded + URL bar, a window resize,
+float the dock into its own native window, re-dock it, and the airspace guard.
 `--verify-restore` is a **fresh process** that loads that envelope and captures
 the restored workspace. `--verify-bad` loads a deliberately invalid envelope and
 captures the default-layout fallback; the second invocation uses a fixture that
@@ -807,6 +1015,17 @@ directories keep the same capture set for reference):
 | `26-transform-change.png` | **Transform**: X 120 px, Y 80 px, Scale 1.35, Opacity 0.55 on the sliders/chips, persisted through the partial transform patch |
 | `27-collection-json.png` | **Collection evidence**: the exact `collection.json` written to the verify dir, shown in a scrollable overlay over the live workspace |
 | `28-generation-change.png` | **Generation change**: after applying a 1280×720 settings document, the engine ring recreates (generation 2 → 3); the consumer opens the new handles and the preview keeps drawing |
+| `29-browser-page.png` | **Browser dock**: View → Browser opened; live WebView2 page in the right-hand tab group with Back/Fwd/Reload, address bar, URL and runtime status |
+| `29b-browser-window.png` | `WebViewHost` `PrintWindow` of the same main window (native child included) |
+| `30-browser-resize.png` | Shell resized to 1280 × 760 with the page following the dock's physical-pixel rect |
+| `30b-browser-resize-window.png` | Host capture after the resize; mapping logged as `300×303 px @ (979,163) · DPR 1.00 · r12` |
+| `31-browser-floating.png` | **Floating reparent**: Browser in its own 440×300 native KDDW window, page reparented with `put_ParentWindow` and still live |
+| `31b-browser-floating-desktop.png` | Desktop context for the floating Browser |
+| `32-browser-redocked.png` | Browser re-docked into the main window; page still loaded without a WebView2 restart |
+| `32b-browser-redocked-root.png` | Root-window capture of the re-docked state |
+| `33-browser-airspace-guard.png` | **Airspace evidence**: the real View menu is open; `browserBridge.covered` hid the native page instead of letting the page paint over QML |
+| `33b-browser-airspace-menu-desktop.png` | Desktop context while the guard is active; the page stays hidden until the menu closes |
+| `34-browser-airspace-restored.png` | Page restored after the menu closes (`covered:false`, `pageVisible:true`) |
 
 The 21–27 sequence is generated entirely through the FFI in `--verify` cases
 35–42; cases 43–45 apply a 1280×720 settings document to force a ring generation
@@ -848,6 +1067,45 @@ item 816 x 459     @ DPR 1.25  -> texture 1020 x 574   (window resize)
 item 814 x 457.875 @ DPR 1.25  -> texture 1018 x 572   (dock resize)
 ```
 
+Browser evidence is in `ui-qt\build\verify\run-browser.log`:
+
+```text
+[browser] Evergreen runtime: 158.0.4370.45
+[browser] environment ready (profile ui-qt/build/verify/webview2-profile)
+[browser] page ready: https://ferrous.local/browser-home.html
+[browser] geometry 338x365 px @ (1101,163) | DPR 1.00 | radius 12
+qml: [verify] browser page: page ready ... runtime: 158.0.4370.45
+[browser] geometry 300x303 px @ (979,163) | DPR 1.00 | radius 12   (resize)
+[browser] dock moved to another window; reparenting native page
+[browser] geometry 430x222 px @ (5,73) | DPR 1.00 | radius 12      (floating)
+qml: [verify] browser floating: true blocked: false
+[browser] dock moved to another window; reparenting native page
+[browser] geometry 300x303 px @ (979,163) | DPR 1.00 | radius 12   (redocked)
+qml: [verify] browser redocked: false
+qml: [verify] view menu open: true browser covered: true pageVisible: false (airspace)
+qml: [verify] browser restored after menu: covered: false pageVisible: true
+[browser] controller closed
+[browser] shutdown complete (COM references released)
+```
+
+DPR 1.25 (`QT_SCALE_FACTOR=1.25`, `verify/dpr125-browser/`) repeats the browser
+sequence and confirms physical-pixel mapping and page scaling:
+
+```text
+[browser] geometry 423x456 px @ (1376,204) | DPR 1.25 | radius 15   (loaded)
+[browser] geometry 375x379 px @ (1224,204) | DPR 1.25 | radius 15   (resize)
+[browser] geometry 538x278 px @ (6,91)     | DPR 1.25 | radius 15   (floating)
+[browser] geometry 375x379 px @ (1224,204) | DPR 1.25 | radius 15   (redocked)
+```
+
+`29-browser-page.png` in that directory shows the WebView2 page at
+`devicePixelRatio` 1.25 with the same logical layout.
+
+Restore was re-run against the v3 envelope (nine panels, Browser closed) in a
+fresh process: `[layout] restored ... version 25`, `open: 8 floating: 1 tabbed:
+2 windows: 1`, no error. The closed Browser is not part of the visible default
+layout.
+
 ### Measured frame cadence
 
 No-capture run, `ui-qt\build\verify\bench.log` (`--bench`, 8 s):
@@ -886,6 +1144,9 @@ stats tick catches up.
 Both `--verify` and `--bench` exit with code 0. The sequence is:
 
 ```text
+[browser] main window closing: shutting WebView2 down first
+[browser] controller closed
+[browser] shutdown complete (COM references released)
 [preview] window Close event: tearing down before Qt destroys the parent
 [preview-d3d] render thread stopped after N frames
 [preview] destroyed child HWND
@@ -901,10 +1162,13 @@ Both `--verify` and `--bench` exit with code 0. The sequence is:
 [engine] destroy/join returned in 53 ms
 ```
 
-Exit is 0 in both modes. The join took 53 ms with the engine idle in `--verify`
-and up to ~5 s in the `--rescan-after`/`--quit-after` stress runs where the
-handle was destroyed mid-start; `destroy` is the only call allowed after
-shutdown starts, and the handle pointer is nulled immediately afterwards.
+Exit is 0 in both modes. The WebView2 controller is closed and all COM
+references are released before Qt destroys the top-level; no
+`msedgewebview2.exe` process for the verify profile remains. The engine join
+took 53 ms with the engine idle in `--verify` and up to ~5 s in the
+`--rescan-after`/`--quit-after` stress runs where the handle was destroyed
+mid-start; `destroy` is the only call allowed after shutdown starts, and the
+handle pointer is nulled immediately afterwards.
 
 The `ReleaseSync(0)` happens in `afterFrameEnd` for every frame. At process
 exit Qt 6.8 deletes the item's QSG node before `releaseResources()` and before
@@ -934,9 +1198,12 @@ ui-qt/
                            per-window wrapper recreation when a dock floats
   previewcontroller.*      optional child-HWND lifecycle, DPI mapping, region
   d3drenderer.*            D3D11 flip-discard gradient render thread (fallback)
+  webviewhost.h/.cpp       WebView2 environment/controller, physical-pixel bounds,
+                           rounded region, focus bridge, hide-until-painted,
+                           float reparenting, clean shutdown
   Theme.qml                pragma Singleton, three palettes, glass levels, tokens
   GlassBackdrop.qml        cached Canvas bg + 3 static Glass blobs
-  Main.qml                 1440x860 window, KDDW DockingArea + eight docks, default layout,
+  Main.qml                 1440x860 window, KDDW DockingArea + nine docks, default layout,
                            save/restore/reset, preview-mode switch, verify runs
   Toolbar.qml              brand, scene, theme/glass, layout save/restore/reset, chips
   ScenesPanel.qml          engine scene list, add/remove/rename/drag-reorder
@@ -947,6 +1214,8 @@ ui-qt/
   TransformRow.qml         label + scrub chip (DragHandler) + slider
   RenameDialog.qml         shared modal rename dialog
   PreviewPanel.qml         previewArea + TextureItem + rounded mask + overlays
+  BrowserPanel.qml         Browser dock chrome + browserArea WebView2 placeholder
+  web/browser-home.html    bundled virtual-host page for the Browser dock
   ControlsPanel.qml        right dock, Video/Audio/Output tabs
   ParamRow.qml             label + value + slider row
   MixerPanel.qml           bottom mixer strip, six channels + master
@@ -1015,6 +1284,12 @@ ui-qt/
   inside it bypass QML. Rounded corners come from `SetWindowRgn` and are
   hard-aliased; there is no per-pixel alpha. The fallback is therefore a
   diagnostic/bring-up path, not the production preview.
+- **Browser airspace** (same Win32 limitation). The WebView2 page sits above all
+  in-scene QML. The address bar/buttons stay outside `browserArea`; root-level
+  overlays and Item popups set `browserBridge.covered` to hide the page. QML
+  cannot be drawn over the page, and clicks inside it bypass QML. The C++ host
+  is a temporary integration slice; production moves to wry + HWND (see the
+  Custom/Browser dock section).
 - **Fallback gradient differs.** `D3DRenderer` draws a smooth two-colour
   gradient without the shared path's orientation bars or sweep, so the two
   paths are not pixel-identical by design.

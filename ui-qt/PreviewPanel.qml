@@ -16,6 +16,11 @@ Rectangle {
     property alias previewItem: previewArea
 
     readonly property bool textureLive: !nativeFallback && sharedPreview.active
+    // True only for in-scene Item popups; native Popup.Window menus/dialogs can
+    // composite over the native WebView2 child and do not need the guard.
+    readonly property bool overlayItemOpen: overlayProof.opened
+                                             || (overlayCombo.popup !== null
+                                                 && overlayCombo.popup.opened)
 
     function openOverlayPopup() { overlayProof.open() }
     function closeOverlayPopup() { overlayProof.close() }

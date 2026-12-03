@@ -12,7 +12,14 @@ import com.kdab.dockwidgets 2.0 as KDDW
 // remains a diagnostic fallback.
 //
 // KDDW panel ids are the stable manifest used by docklayoutcontroller.*:
-//   scenes, preview, controls, mixer, stats, performance
+//   scenes, sources, preview, controls, properties, mixer, stats, performance,
+//   browser
+//
+// The Browser dock (Custom Browser Dock in the egui app) is a WebView2 child
+// HWND over browserArea. It is declared but closed in the default layout and
+// opened from View → Browser. The native page composites above QML, so the
+// airspace guard (`browserBridge.covered`) hides it while an in-scene overlay
+// covers the dock.
 ApplicationWindow {
     id: root
 
@@ -59,6 +66,22 @@ ApplicationWindow {
     property var verifyGenerationBefore: 0
     // false = shared texture + QSG item (default); true = child-HWND fallback.
     property bool nativeFallback: false
+    // View → Browser reflects the Browser dock's KDDW open state.
+    readonly property bool browserOpen: browserDw.isOpen
+    property bool viewMenuOpen: false
+
+    // Native WebView2 airspace guard: in-scene QML cannot draw over the child
+    // HWND, so hide the page while a root-level overlay, the View menu, or an
+    // Item popup overlaps the Browser dock. Native popup windows (Menu/Dialog)
+    // are separate HWNDs; the guard is conservative here.
+    Binding {
+        target: browserBridge
+        property: "covered"
+        value: root.collectionEvidenceVisible
+               || root.toastText !== ""
+               || root.viewMenuOpen
+               || previewPanel.overlayItemOpen
+    }
 
     onNativeFallbackChanged: {
         sharedPreview.enabled = !nativeFallback
@@ -78,6 +101,10 @@ ApplicationWindow {
                                Qt.size(340, 0));
         dockArea.addDockWidget(propertiesDw, KDDW.KDDockWidgets.Location_OnBottom, controlsDw,
                                Qt.size(340, 300));
+        // Browser lives as a closed tab in the Controls group: out of the
+        // default layout, but reopening from View restores it in place.
+        controlsDw.addDockWidgetAsTab(browserDw);
+        browserDw.close();
         dockArea.addDockWidget(mixerDw, KDDW.KDDockWidgets.Location_OnBottom, previewDw,
                                Qt.size(0, 195));
         dockArea.addDockWidget(statsDw, KDDW.KDDockWidgets.Location_OnRight, mixerDw,
@@ -322,12 +349,23 @@ ApplicationWindow {
         spacing: 0
 
         Toolbar {
+            id: toolbar
             Layout.fillWidth: true
             sceneName: root.sceneName
             measuredFps: root.measuredFps
             nativeFallback: root.nativeFallback
+            browserOpen: root.browserOpen
             onNativeFallbackToggled: function (value) {
                 root.nativeFallback = value
+            }
+            onMenuOpenChanged: function (open) {
+                root.viewMenuOpen = open
+            }
+            onBrowserToggleRequested: {
+                if (browserDw.isOpen)
+                    browserDw.close()
+                else
+                    browserDw.open()
             }
             onSaveLayoutRequested: dockLayout.save()
             onRestoreLayoutRequested: dockLayout.restore()
@@ -431,6 +469,17 @@ ApplicationWindow {
 
                 PerformancePanel { }
             }
+
+            KDDW.DockWidget {
+                id: browserDw
+                uniqueName: "browser"
+                title: "Browser"
+                objectName: "dw-browser"
+
+                BrowserPanel {
+                    id: browserPanel
+                }
+            }
         }
 
         StatusBar {
@@ -448,6 +497,9 @@ ApplicationWindow {
         previewBridge.enabled = root.nativeFallback
         previewBridge.attach(root, previewPanel.previewItem)
         sharedPreview.enabled = !root.nativeFallback
+        // Browser dock: attach the placeholder; WebView2 starts lazily the
+        // first time the dock becomes visible (View → Browser).
+        browserBridge.attach(root, browserPanel.browserItem)
 
         if (verifyMode || verifyRestoreMode)
             root.requestActivate()
@@ -783,6 +835,82 @@ ApplicationWindow {
                 previewBridge.capture("28-generation-change")
                 break
             case 45:
+                // Custom/Browser dock: opened from View, never part of the
+                // default layout. WebView2 starts lazily on first visibility.
+                root.verifyWaitTicks = 0
+                if (!browserDw.isOpen)
+                    browserDw.open()
+                browserBridge.ensureStarted()
+                break
+            case 46:
+                if ((!browserBridge.ready || !browserBridge.pageVisible)
+                        && root.verifyWaitTicks < 20) {
+                    root.verifyWaitTicks += 1
+                    root.verifyStep = 45 // re-enter case 46 on the next tick
+                    console.log("[verify] waiting for browser page:",
+                                browserBridge.status)
+                }
+                break
+            case 47:
+                console.log("[verify] browser page:", browserBridge.status,
+                            "| mapping:", browserBridge.mappingText,
+                            "| runtime:", browserBridge.runtimeVersion)
+                previewBridge.capture("29-browser-page")
+                browserBridge.capture("29b-browser-window")
+                break
+            case 48:
+                // Resize the shell; the native page follows the DockItem scene
+                // rect in physical pixels.
+                root.width = 1280
+                root.height = 760
+                break
+            case 49:
+                previewBridge.capture("30-browser-resize")
+                browserBridge.capture("30b-browser-resize-window")
+                console.log("[verify] browser resize:", browserBridge.mappingText)
+                break
+            case 50:
+                if (!dockLayout.floatPanel("browser"))
+                    console.warn("[verify] float browser failed:", dockLayout.lastError)
+                break
+            case 51:
+                console.log("[verify] browser floating:", browserBridge.floating,
+                            "blocked:", browserBridge.floatingBlocked,
+                            "mapping:", browserBridge.mappingText)
+                browserBridge.capture("31-browser-floating")
+                dockLayout.captureDesktop("31b-browser-floating-desktop.png")
+                break
+            case 52:
+                if (!dockLayout.dockPanel("browser"))
+                    console.warn("[verify] redock browser failed:", dockLayout.lastError)
+                break
+            case 53:
+                console.log("[verify] browser redocked:", browserBridge.floating,
+                            "mapping:", browserBridge.mappingText)
+                browserBridge.capture("32-browser-redocked")
+                previewBridge.capture("32b-browser-redocked-root")
+                break
+            case 54:
+                // Airspace guard evidence through the real View menu. The menu
+                // is a native popup, so it must sit above the page; the guard
+                // hides the child so no in-scene QML is ever covered by it.
+                toolbar.openViewMenu()
+                break
+            case 55:
+                console.log("[verify] view menu open:", root.viewMenuOpen,
+                            "browser covered:", browserBridge.covered,
+                            "pageVisible:", browserBridge.pageVisible)
+                previewBridge.capture("33-browser-airspace-guard")
+                dockLayout.captureDesktop("33b-browser-airspace-menu-desktop.png")
+                toolbar.closeViewMenu()
+                break
+            case 56:
+                previewBridge.capture("34-browser-airspace-restored")
+                console.log("[verify] browser restored after menu:",
+                            "covered:", browserBridge.covered,
+                            "pageVisible:", browserBridge.pageVisible)
+                break
+            case 57:
                 verifyTimer.stop()
                 Qt.quit()
                 break
