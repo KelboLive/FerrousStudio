@@ -59,6 +59,16 @@ impl Source for PluginSource {
 /// Receives a source's own audio as interleaved 48 kHz stereo f32.
 pub type AudioSink = Arc<dyn Fn(&[f32]) + Send + Sync>;
 
+/// Something a source wants the user to know (a helper process crashed and is restarting, …).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SourceNotice {
+    Info(String),
+    Error(String),
+}
+
+/// Where a source posts its [`SourceNotice`]s. The engine turns them into `EngineEvent`s.
+pub type NoticeSink = Arc<dyn Fn(SourceNotice) + Send + Sync>;
+
 /// What a source may need from the outside world.
 #[derive(Clone)]
 pub struct SourceContext {
@@ -68,6 +78,9 @@ pub struct SourceContext {
     pub item_id: u64,
     /// The canvas frame rate (0 if unknown): capture needn't run faster.
     pub fps: u32,
+    /// Where to report recoverable trouble (a restarted plugin host, for instance). Optional: a
+    /// source works the same without one.
+    pub notice: Option<NoticeSink>,
 }
 
 static GPU_CAPTURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -94,6 +107,17 @@ pub trait Source: Send {
     /// engine will try to recreate it.
     fn is_alive(&self) -> bool {
         true
+    }
+    /// A line about this source for the UI (shown like an error), or `None` when all is well. A source
+    /// that recovers by itself (a restarted plugin host) reports its attempt count here instead of
+    /// dying, so the engine keeps it and the user sees what is happening.
+    fn status(&self) -> Option<String> {
+        None
+    }
+    /// Retries a source that gave up on its own (e.g. a plugin host that failed five times) without
+    /// recreating it. Returns true if the source took the request.
+    fn retry(&mut self) -> bool {
+        false
     }
     /// Helper processes this source runs (for per-source CPU/GPU accounting).
     fn pids(&self) -> Vec<u32> {
@@ -170,6 +194,7 @@ pub fn create_source(
             settings,
             ctx.audio.clone(),
             ctx.item_id,
+            ctx.notice.clone(),
         )?),
         SourceConfig::Plugin { plugin, settings } => Box::new(PluginSource(
             ferrous_plugins::Instance::new(plugin, settings, ferrous_plugins::Kind::VideoSource)?,

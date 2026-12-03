@@ -16,7 +16,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -80,7 +80,14 @@ pub struct Host {
     replies: Mutex<std::sync::mpsc::Receiver<Reply>>,
     alive: Arc<AtomicBool>,
     pub latest: Arc<Mutex<Option<VideoFrame>>>,
+    /// Identifies this host process among every host Ferrous has started (see [`Reply::Created`]'s
+    /// `source_id`). Never reused, so a reply that carries an older epoch cannot be mistaken for this
+    /// host's.
+    epoch: u64,
 }
+
+/// Hands out a fresh [`Host::epoch`] per spawned host.
+static HOST_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 pub type AudioSink = Arc<dyn Fn(&[f32]) + Send + Sync>;
 
@@ -133,13 +140,25 @@ impl Host {
         let latest = Arc::new(Mutex::new(None));
         {
             let (latest, alive) = (latest.clone(), alive.clone());
-            listener.set_nonblocking(false)?;
+            // Non-blocking accept: a host that dies before connecting must not leave this thread
+            // blocked in `accept` for the rest of the process (five restarts would leak five).
+            listener.set_nonblocking(true)?;
             std::thread::Builder::new()
                 .name("obs-host-media".into())
                 .spawn(move || {
-                    let Ok((sock, _)) = listener.accept() else {
-                        return;
+                    let sock = loop {
+                        match listener.accept() {
+                            Ok((s, _)) => break s,
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                if !alive.load(Ordering::Relaxed) {
+                                    return;
+                                }
+                                std::thread::sleep(Duration::from_millis(10));
+                            }
+                            Err(_) => return,
+                        }
                     };
+                    let _ = sock.set_nonblocking(false);
                     media_loop(sock, latest, audio);
                     alive.store(false, Ordering::Relaxed);
                 })?;
@@ -150,6 +169,7 @@ impl Host {
             replies: Mutex::new(rx),
             alive,
             latest,
+            epoch: HOST_EPOCH.fetch_add(1, Ordering::Relaxed) + 1,
         });
         // The host says hello once libobs is up (loading plugins takes a moment).
         match host.wait_reply(Duration::from_secs(30))? {
@@ -166,6 +186,11 @@ impl Host {
 
     pub fn pid(&self) -> u32 {
         self.child.lock().id()
+    }
+
+    /// This host's start epoch (see [`Reply::Created`]'s `source_id`).
+    pub fn epoch(&self) -> u64 {
+        self.epoch
     }
 
     fn wait_reply(&self, timeout: Duration) -> anyhow::Result<Reply> {
@@ -222,6 +247,8 @@ impl Host {
 
 impl Drop for Host {
     fn drop(&mut self) {
+        // Stops the media thread's accept loop if it never connected; a connected one ends at EOF.
+        self.alive.store(false, Ordering::Relaxed);
         let _ = self.stdin.lock().write_all(b"{\"cmd\":\"quit\"}\n");
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut c = self.child.lock();
@@ -282,6 +309,8 @@ pub fn list_types() -> anyhow::Result<(Vec<TypeInfo>, Vec<TypeInfo>)> {
 /// An OBS plugin source running in its own host.
 pub struct ObsSource {
     pub host: Arc<Host>,
+    /// The start this source belongs to: the host's [`Host::epoch`], as echoed by `Reply::Created`.
+    source_id: u64,
 }
 
 impl ObsSource {
@@ -296,11 +325,34 @@ impl ObsSource {
         } else {
             serde_json::from_str(settings)?
         };
-        host.request(&Command_::Create {
+        let epoch = host.epoch();
+        let source_id = match host.request(&Command_::Create {
             id: type_id.into(),
             settings,
-        })?;
-        Ok(ObsSource { host })
+            epoch,
+        })? {
+            Reply::Created { source_id, .. } => source_id,
+            r => bail!("unexpected reply {r:?}"),
+        };
+        // A reply that carries a different epoch belongs to another start (an older host, or one that
+        // is no longer this source's); a late reply must not be taken for this host's creation.
+        if source_id != 0 && source_id != epoch {
+            bail!(
+                "the OBS plugin host answered for start {source_id}, not {epoch} (a late reply was ignored)"
+            );
+        }
+        // The host can answer and exit in the same breath (a plugin that crashes on load, or a host
+        // killed at that moment): that is not a start, and the caller must restart instead of
+        // publishing a dead host.
+        if !host.is_alive() {
+            bail!("the OBS plugin host stopped while creating the source");
+        }
+        Ok(ObsSource { host, source_id })
+    }
+
+    /// The start epoch this source was created under (0 for a host that doesn't report one).
+    pub fn source_id(&self) -> u64 {
+        self.source_id
     }
 
     pub fn latest_frame(&self) -> Option<VideoFrame> {

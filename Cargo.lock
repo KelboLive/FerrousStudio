@@ -1898,6 +1898,7 @@ dependencies = [
  "log",
  "parking_lot",
  "rayon",
+ "serde_json",
  "windows",
 ]
 

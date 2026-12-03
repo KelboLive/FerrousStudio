@@ -1,6 +1,13 @@
 //! OBS plugin sources: the plugin runs on libobs in `ferrous-obs-host`.
 //! Starting a host takes a few seconds (libobs loads every plugin), so it
 //! starts in the background; the source shows nothing until it's ready.
+//!
+//! The host is a separate process on purpose, and this source owns its recovery
+//! (`docs/PLUGIN-ISOLATION.md` M1): one worker thread starts the host, watches
+//! it and restarts it with a bounded exponential backoff. While it restarts,
+//! the last good picture is repeated for a few seconds and then replaced by an
+//! offline slate, so the canvas (and every output built from it) keeps its
+//! constant frame rate and never waits for a restart on the render thread.
 
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -10,24 +17,109 @@ use ferrous_core::{SourceConfig, VideoFrame};
 use ferrous_obs::{Host, ObsSource};
 use parking_lot::{Condvar, Mutex};
 
-use crate::{AudioSink, Source};
+use crate::{AudioSink, NoticeSink, Source, SourceNotice};
 
+/// Restarts allowed in a row before the source gives up and waits for a manual retry.
+const MAX_ATTEMPTS: u32 = 5;
+/// The backoff before restart attempt N (1-based): 0.5, 1, 2, 4, 8 s.
+const BACKOFF_MS: [u64; MAX_ATTEMPTS as usize] = [500, 1_000, 2_000, 4_000, 8_000];
+/// A host up this long forgives the restart budget, so a crash much later starts at 0.5 s again.
+const RESET_AFTER: Duration = Duration::from_secs(30);
+/// How long the last good picture is repeated while a host restarts (then the offline slate).
+const HOLD: Duration = Duration::from_secs(5);
+/// How often the worker wakes to look at the host, the settings and the retry request.
+const TICK: Duration = Duration::from_millis(250);
+
+/// The wait before restart attempt `attempt` (1-based); attempts past the last share its delay.
+fn backoff(attempt: u32) -> Duration {
+    let i = attempt.clamp(1, MAX_ATTEMPTS) as usize - 1;
+    Duration::from_millis(BACKOFF_MS[i])
+}
+
+/// The restart budget: attempts are numbered from 1, and are only forgiven after the host has been
+/// up for [`RESET_AFTER`] (a plugin that crashes twice in a minute keeps burning the same budget).
+#[derive(Default)]
+struct Restart {
+    attempt: u32,
+    healthy_since: Option<Instant>,
+}
+
+impl Restart {
+    /// A start succeeded; remember when it became healthy.
+    fn running(&mut self, now: Instant) {
+        self.healthy_since = Some(now);
+    }
+
+    /// The host died or a start failed: the number of the attempt to make next.
+    fn failed(&mut self) -> u32 {
+        self.attempt += 1;
+        self.healthy_since = None;
+        self.attempt
+    }
+
+    /// Forgets the budget once the host has been healthy long enough. True when it did.
+    fn expire(&mut self, now: Instant) -> bool {
+        let healthy = self
+            .healthy_since
+            .is_some_and(|t| now.saturating_duration_since(t) >= RESET_AFTER);
+        if self.attempt > 0 && healthy {
+            self.attempt = 0;
+            self.healthy_since = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The last attempt failed too: nothing more to try until `retry`.
+    fn gave_up(&self) -> bool {
+        self.attempt > MAX_ATTEMPTS
+    }
+
+    fn delay(&self) -> Duration {
+        backoff(self.attempt)
+    }
+
+    fn reset(&mut self) {
+        self.attempt = 0;
+        self.healthy_since = None;
+    }
+}
+
+/// What the worker is doing with the host. Only [`State::Running`] holds one.
 enum State {
     Starting,
     Running(ObsSource),
+    /// Waiting out a backoff; `attempt` is the attempt it precedes.
+    Backoff {
+        attempt: u32,
+        until: Instant,
+    },
+    /// Gave up after [`MAX_ATTEMPTS`]; only `retry` leaves this state.
     Failed,
+    /// The source was dropped; nothing is running.
+    Stopped,
 }
 
-/// The newest settings waiting to be applied, plus the stop signal. Only one
-/// entry is kept: a newer config replaces an older one that hasn't been picked
-/// up yet, which is all the host needs (it only ever renders the latest).
+/// The newest settings waiting to be applied, plus the stop and retry signals. Only one entry is
+/// kept: a newer config replaces an older one that hasn't been picked up yet, which is all the host
+/// needs (it only ever renders the latest).
 #[derive(Default)]
 struct Pending {
     latest: Option<serde_json::Value>,
+    retry: bool,
     stopped: bool,
 }
 
-/// Bounded "latest settings" mailbox shared by `update` and the worker.
+/// Why the worker woke up.
+enum Wake {
+    Settings(serde_json::Value),
+    Retry,
+    Timeout,
+    Stop,
+}
+
+/// Bounded "latest settings" mailbox shared by `update`, `retry`, `Drop` and the worker.
 #[derive(Default)]
 struct Mailbox {
     pending: Mutex<Pending>,
@@ -45,17 +137,36 @@ impl Mailbox {
         self.ready.notify_one();
     }
 
-    /// Blocks until there are settings to apply. `None` once the source is
-    /// dropped, which is what ends the worker.
-    fn next(&self) -> Option<serde_json::Value> {
+    /// Asks the worker to try again from scratch, even after it gave up.
+    fn retry(&self) {
         let mut p = self.pending.lock();
-        while p.latest.is_none() && !p.stopped {
-            self.ready.wait(&mut p);
-        }
         if p.stopped {
-            None
-        } else {
-            p.latest.take()
+            return;
+        }
+        p.retry = true;
+        self.ready.notify_all();
+    }
+
+    /// Waits until there is something to do, or `timeout` passes.
+    fn wait(&self, timeout: Duration) -> Wake {
+        let mut p = self.pending.lock();
+        let deadline = Instant::now() + timeout;
+        loop {
+            if p.stopped {
+                return Wake::Stop;
+            }
+            if p.retry {
+                p.retry = false;
+                return Wake::Retry;
+            }
+            if let Some(v) = p.latest.take() {
+                return Wake::Settings(v);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Wake::Timeout;
+            }
+            self.ready.wait_for(&mut p, left);
         }
     }
 
@@ -63,6 +174,7 @@ impl Mailbox {
         let mut p = self.pending.lock();
         p.stopped = true;
         p.latest = None;
+        p.retry = false;
         self.ready.notify_all();
     }
 
@@ -76,8 +188,90 @@ impl Mailbox {
     }
 }
 
+/// The state a render thread reads (`latest_frame`, `status`) and the worker writes.
+struct Inner {
+    state: State,
+    /// The newest picture from a live host, and when it arrived.
+    held: Option<(VideoFrame, Instant)>,
+    /// Built once per size: what the source shows when there is no live picture.
+    placeholder: Option<VideoFrame>,
+    /// What the UI shows (source_info) while the source isn't running.
+    status: Option<String>,
+}
+
+impl Inner {
+    fn new() -> Self {
+        Self {
+            state: State::Starting,
+            held: None,
+            placeholder: None,
+            status: None,
+        }
+    }
+
+    /// The last good picture while it is still fresh, otherwise the offline slate. Never blocks.
+    fn picture(&mut self) -> Option<VideoFrame> {
+        let now = Instant::now();
+        let (w, h) = {
+            let (frame, at) = self.held.as_ref()?;
+            if now.saturating_duration_since(*at) < HOLD {
+                return Some(frame.clone());
+            }
+            (frame.width, frame.height)
+        };
+        let cached = self
+            .placeholder
+            .as_ref()
+            .is_some_and(|p| p.width == w && p.height == h);
+        if !cached {
+            self.placeholder = Some(placeholder(w, h));
+        }
+        self.placeholder.clone()
+    }
+
+    /// The status line for the UI; during a backoff it also says when the next attempt is due.
+    fn status(&self) -> Option<String> {
+        match &self.state {
+            State::Backoff { attempt, until } => {
+                let left = until
+                    .saturating_duration_since(Instant::now())
+                    .as_secs_f32();
+                Some(match &self.status {
+                    Some(s) => format!("{s}, next in {left:.1} s"),
+                    None => format!(
+                        "OBS plugin host restarting (attempt {attempt}/{}), next in {left:.1} s",
+                        MAX_ATTEMPTS
+                    ),
+                })
+            }
+            _ => self.status.clone(),
+        }
+    }
+}
+
+/// The offline slate: a dark frame with a lighter border, so "the plugin is restarting" is visibly
+/// different from a plugin that renders black. Built once per size.
+fn placeholder(width: u32, height: u32) -> VideoFrame {
+    const BORDER: u32 = 2;
+    let (w, h) = (width as usize, height as usize);
+    let mut data = vec![0u8; w * h * 4];
+    for px in data.as_chunks_mut::<4>().0.iter_mut() {
+        *px = [0x1c, 0x1c, 0x1c, 0xff];
+    }
+    let b = BORDER as usize;
+    for y in 0..h {
+        for x in 0..w {
+            if x < b || y < b || x + b >= w || y + b >= h {
+                let i = (y * w + x) * 4;
+                data[i..i + 4].copy_from_slice(&[0x40, 0x40, 0x40, 0xff]);
+            }
+        }
+    }
+    VideoFrame::new(width, height, data)
+}
+
 pub struct ObsPluginSource {
-    state: Arc<Mutex<State>>,
+    inner: Arc<Mutex<Inner>>,
     pending: Arc<Mailbox>,
     worker: Option<JoinHandle<()>>,
     item_id: u64,
@@ -89,6 +283,7 @@ impl ObsPluginSource {
         settings: &str,
         audio: Option<AudioSink>,
         item_id: u64,
+        notice: Option<NoticeSink>,
     ) -> anyhow::Result<Self> {
         if ferrous_obs::obs_dir().is_none() {
             anyhow::bail!("OBS Studio isn't installed (OBS plugin sources run on its libobs)");
@@ -96,17 +291,33 @@ impl ObsPluginSource {
         if !ferrous_obs::host_path().exists() {
             anyhow::bail!("ferrous-obs-host is missing next to Ferrous Studio");
         }
-        let state = Arc::new(Mutex::new(State::Starting));
+        let settings = if settings.trim().is_empty() {
+            serde_json::json!({})
+        } else {
+            serde_json::from_str(settings)?
+        };
+        let inner = Arc::new(Mutex::new(Inner::new()));
         let pending = Arc::new(Mailbox::default());
-        let (st, mb) = (state.clone(), pending.clone());
-        let (type_id, settings) = (type_id.to_string(), settings.to_string());
-        // One long-lived worker starts the host and then applies settings
-        // updates for as long as the source lives.
-        let worker = std::thread::Builder::new()
-            .name("obs-plugin".into())
-            .spawn(move || run(type_id, settings, audio, item_id, st, mb))?;
+        let worker = {
+            let w = Worker {
+                type_id: type_id.to_string(),
+                settings,
+                audio,
+                item_id,
+                inner: inner.clone(),
+                pending: pending.clone(),
+                notice,
+                has_run: false,
+            };
+            // One long-lived worker starts the host and keeps it alive for as long as the source
+            // lives. Restarts happen inside it: the engine never sees a dead source, and no thread is
+            // spawned per crash.
+            std::thread::Builder::new()
+                .name("obs-plugin".into())
+                .spawn(move || w.run())?
+        };
         Ok(Self {
-            state,
+            inner,
             pending,
             worker: Some(worker),
             item_id,
@@ -115,61 +326,249 @@ impl ObsPluginSource {
 
     /// The running host, for the properties panel.
     pub fn host(&self) -> Option<Arc<Host>> {
-        match &*self.state.lock() {
+        match &self.inner.lock().state {
             State::Running(s) => Some(s.host.clone()),
             _ => None,
         }
     }
 }
 
-/// Starts the host, publishes it, then applies the newest settings until the
-/// source is dropped. Any updates posted while the host was starting are
-/// coalesced in the mailbox; earlier ones may be dropped, the newest won't be.
-fn run(
+/// Owns one source's host for its whole life: start, watch, restart, give up, retry.
+struct Worker {
     type_id: String,
-    settings: String,
+    settings: serde_json::Value,
     audio: Option<AudioSink>,
     item_id: u64,
-    state: Arc<Mutex<State>>,
+    inner: Arc<Mutex<Inner>>,
     pending: Arc<Mailbox>,
-) {
-    let sink: Option<ferrous_obs::AudioSink> = audio.map(|a| {
-        let f: ferrous_obs::AudioSink = Arc::new(move |s: &[f32]| a(s));
-        f
-    });
-    match ObsSource::start(&type_id, &settings, sink) {
-        Ok(s) => {
-            // Dropped while the host was starting: don't register (or keep)
-            // a host that nobody will ever use.
-            if pending.is_stopped() {
-                return;
+    notice: Option<NoticeSink>,
+    /// A host has been published at least once: a later start is a recovery, and says so.
+    has_run: bool,
+}
+
+impl Worker {
+    fn run(mut self) {
+        let mut restart = Restart::default();
+        let mut host: Option<Arc<Host>> = None;
+        'source: loop {
+            if self.pending.is_stopped() {
+                break;
             }
-            if item_id != 0 {
-                ferrous_obs::registry()
-                    .lock()
-                    .insert(item_id, Arc::downgrade(&s.host));
-            }
-            let host = s.host.clone();
-            let weak = Arc::downgrade(&host);
-            *state.lock() = State::Running(s);
-            while let Some(settings) = pending.next() {
-                if let Err(e) = host.update(&settings) {
-                    log::warn!("OBS plugin update: {e:#}");
+            self.begin_start(restart.attempt);
+            let started = match ObsSource::start(
+                &self.type_id,
+                &self.settings.to_string(),
+                self.audio_sink(),
+            ) {
+                // A host that answered the creation and then exited is not a start.
+                Ok(s) if s.host.is_alive() => Ok(s),
+                Ok(_) => Err(anyhow::anyhow!(
+                    "the OBS plugin host stopped while the source was being created"
+                )),
+                Err(e) => Err(e),
+            };
+            match started {
+                Ok(source) => {
+                    if self.pending.is_stopped() {
+                        break;
+                    }
+                    host = Some(source.host.clone());
+                    self.publish(source, restart.attempt);
+                    restart.running(Instant::now());
+                    // Serve until the host dies or the source is dropped. Settings are applied live;
+                    // a failed update means nothing more than a log line.
+                    loop {
+                        match self.pending.wait(TICK) {
+                            Wake::Stop => break 'source,
+                            Wake::Settings(v) => {
+                                self.settings = v;
+                                if let Some(h) = &host {
+                                    if let Err(e) = h.update(&self.settings) {
+                                        log::warn!("OBS plugin update: {e:#}");
+                                    }
+                                }
+                            }
+                            Wake::Retry | Wake::Timeout => {}
+                        }
+                        if restart.expire(Instant::now()) {
+                            self.set_status(None);
+                        }
+                        if host.as_ref().is_some_and(|h| !h.is_alive()) {
+                            break;
+                        }
+                    }
+                    // The host died: forget it so the properties panel can't reach a dead process.
+                    self.drop_host(&mut host);
+                    if self.pending.is_stopped() {
+                        break;
+                    }
+                    self.note_failure(&mut restart, "the host process stopped");
+                }
+                Err(e) => {
+                    if self.pending.is_stopped() {
+                        break;
+                    }
+                    log::warn!("OBS plugin source {}: {e:#}", self.type_id);
+                    let msg = format!("{e:#}");
+                    self.note_failure(&mut restart, &msg);
                 }
             }
-            // Stopped (possibly while `Drop` was already waiting): remove the
-            // entry only if it's still ours, so a replacement that reused the
-            // item id keeps its own host registered.
-            if item_id != 0 {
-                let mut registry = ferrous_obs::registry().lock();
-                if registry.get(&item_id).is_some_and(|w| weak.ptr_eq(w)) {
-                    registry.remove(&item_id);
+            if !self.pending.is_stopped() && restart.gave_up() {
+                // Out of attempts: stay offline, keep the newest settings, wait for a retry.
+                loop {
+                    match self.pending.wait(TICK) {
+                        Wake::Stop => break 'source,
+                        Wake::Retry => {
+                            restart.reset();
+                            break;
+                        }
+                        Wake::Settings(v) => self.settings = v,
+                        Wake::Timeout => {}
+                    }
+                }
+                continue;
+            }
+            // Backoff before the next attempt (a retry request skips the remaining wait).
+            let deadline = Instant::now() + restart.delay();
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                match self.pending.wait(left.min(TICK)) {
+                    Wake::Stop => break 'source,
+                    Wake::Retry => {
+                        restart.reset();
+                        break;
+                    }
+                    Wake::Settings(v) => self.settings = v,
+                    Wake::Timeout => {}
                 }
             }
         }
-        Err(e) => {
-            log::warn!("OBS plugin source {type_id}: {e:#}");
-            *state.lock() = State::Failed;
+        self.drop_host(&mut host);
+        let mut inner = self.inner.lock();
+        inner.state = State::Stopped;
+        inner.status = None;
+    }
+
+    fn audio_sink(&self) -> Option<ferrous_obs::AudioSink> {
+        self.audio.as_ref().map(|a| {
+            let a = a.clone();
+            let f: ferrous_obs::AudioSink = Arc::new(move |s: &[f32]| a(s));
+            f
+        })
+    }
+
+    /// Marks the state before a start, so the UI can show "starting (attempt N/5)".
+    fn begin_start(&self, attempt: u32) {
+        let status = if attempt > 0 {
+            Some(format!(
+                "OBS plugin host starting (attempt {attempt}/{})",
+                MAX_ATTEMPTS
+            ))
+        } else if self.has_run {
+            // A manual retry, or a restart after a settings change: the source is offline until the
+            // host is up, so say so (a source's very first start stays quiet, like any slow source).
+            Some("OBS plugin host starting".to_string())
+        } else {
+            None
+        };
+        let mut inner = self.inner.lock();
+        // Taking the state also drops any host that was left over (there shouldn't be one).
+        inner.state = State::Starting;
+        inner.status = status;
+    }
+
+    /// Publishes a successfully started host: the registry entry the properties panel uses, the state
+    /// the render thread reads, and an event when this was a restart.
+    fn publish(&mut self, source: ObsSource, attempt: u32) {
+        self.has_run = true;
+        let host = source.host.clone();
+        {
+            let mut inner = self.inner.lock();
+            inner.state = State::Running(source);
+            inner.status = None;
+        }
+        if self.item_id != 0 {
+            ferrous_obs::registry()
+                .lock()
+                .insert(self.item_id, Arc::downgrade(&host));
+        }
+        if attempt > 0 {
+            self.notice(SourceNotice::Info(format!(
+                "OBS plugin {}: host restarted (attempt {}/{})",
+                self.type_id, attempt, MAX_ATTEMPTS
+            )));
+        }
+    }
+
+    /// A start failed (or a host died): back off, or give up once the budget is spent.
+    fn note_failure(&self, restart: &mut Restart, error: &str) {
+        let attempt = restart.failed();
+        let message = if restart.gave_up() {
+            format!(
+                "OBS plugin {}: host failed {} times ({error})",
+                self.type_id, MAX_ATTEMPTS
+            )
+        } else {
+            format!(
+                "OBS plugin {}: host restarting (attempt {}/{})",
+                self.type_id, attempt, MAX_ATTEMPTS
+            )
+        };
+        let status = if restart.gave_up() {
+            format!("{message} — retry the source when the plugin is fixed")
+        } else {
+            message.clone()
+        };
+        {
+            let mut inner = self.inner.lock();
+            inner.state = if restart.gave_up() {
+                State::Failed
+            } else {
+                State::Backoff {
+                    attempt,
+                    until: Instant::now() + restart.delay(),
+                }
+            };
+            inner.status = Some(status);
+        }
+        log::warn!("{message}: {error}");
+        self.notice(if restart.gave_up() {
+            SourceNotice::Error(format!("{message}; waiting for a retry"))
+        } else {
+            SourceNotice::Error(format!("{message}: {error}"))
+        });
+    }
+
+    /// Drops the host (on this thread) and its registry entry, if the entry is still ours.
+    fn drop_host(&self, host: &mut Option<Arc<Host>>) {
+        let Some(h) = host.take() else { return };
+        if self.item_id != 0 {
+            let weak = Arc::downgrade(&h);
+            let mut registry = ferrous_obs::registry().lock();
+            if registry.get(&self.item_id).is_some_and(|w| w.ptr_eq(&weak)) {
+                registry.remove(&self.item_id);
+            }
+        }
+        {
+            let mut inner = self.inner.lock();
+            // Drop the ObsSource (and with it the only other strong handle) before the host itself.
+            if matches!(inner.state, State::Running(_)) {
+                inner.state = State::Starting;
+            }
+        }
+        drop(h);
+    }
+
+    fn set_status(&self, status: Option<String>) {
+        self.inner.lock().status = status;
+    }
+
+    fn notice(&self, n: SourceNotice) {
+        if let Some(sink) = &self.notice {
+            sink(n);
         }
     }
 }
@@ -184,7 +583,7 @@ impl Drop for ObsPluginSource {
             // for up to a few seconds and can't be interrupted. Wait briefly
             // rather than stalling the engine's source loop, then let it
             // finish on its own: it checks `stopped` before registering the
-            // host and returns, dropping whatever it started.
+            // host and drops whatever it started.
             let deadline = Instant::now() + Duration::from_millis(250);
             while !t.is_finished() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(2));
@@ -201,22 +600,39 @@ impl Drop for ObsPluginSource {
 
 impl Source for ObsPluginSource {
     fn latest_frame(&mut self) -> Option<VideoFrame> {
-        match &*self.state.lock() {
-            State::Running(s) => s.latest_frame(),
+        let mut inner = self.inner.lock();
+        let host = match &inner.state {
+            State::Running(s) => Some(s.host.clone()),
             _ => None,
+        };
+        if let Some(host) = host {
+            // Cloning a `VideoFrame` is an `Arc` bump, so holding it costs nothing.
+            if let Some(frame) = host.latest.lock().clone() {
+                inner.held = Some((frame.clone(), Instant::now()));
+                return Some(frame);
+            }
         }
+        inner.picture()
     }
 
+    /// Always true: a host crash is this source's own business now. Reporting the source dead would
+    /// make the engine recreate it on a 2 s timer, which is exactly the unbounded restart M1 removes
+    /// (and it would throw away the picture being held). `status` says what is happening instead.
     fn is_alive(&self) -> bool {
-        match &*self.state.lock() {
-            State::Starting => true,
-            State::Running(s) => s.host.is_alive(),
-            State::Failed => false,
-        }
+        true
+    }
+
+    fn status(&self) -> Option<String> {
+        self.inner.lock().status()
     }
 
     fn pids(&self) -> Vec<u32> {
         self.host().map(|h| vec![h.pid()]).unwrap_or_default()
+    }
+
+    fn retry(&mut self) -> bool {
+        self.pending.retry();
+        true
     }
 
     fn update(&mut self, config: &SourceConfig) -> bool {
@@ -230,79 +646,151 @@ impl Source for ObsPluginSource {
         }) else {
             return true;
         };
-        match &*self.state.lock() {
-            State::Running(_) => {
-                // Off the render thread: the worker picks this up (or a newer
-                // one if the config changes again first) and talks to the host.
-                self.pending.post(v);
-                true
-            }
-            // Still starting: it'll start with the old settings; restart to apply the new ones.
-            _ => false,
-        }
+        // Applied live while the host runs; kept for the next start otherwise, so a settings change
+        // during a restart isn't lost (and doesn't make the engine recreate the source).
+        self.pending.post(v);
+        true
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Mailbox;
-    use serde_json::json;
-    use std::sync::Arc;
-    use std::time::Duration;
+    use super::*;
+
+    #[test]
+    fn backoff_is_half_a_second_then_doubles_and_stays_at_eight() {
+        let ms: Vec<u64> = (1..=MAX_ATTEMPTS)
+            .map(|a| backoff(a).as_millis() as u64)
+            .collect();
+        assert_eq!(ms, vec![500, 1_000, 2_000, 4_000, 8_000]);
+        // Out-of-range attempts share the last step (they never happen; this keeps it total).
+        assert_eq!(backoff(0), Duration::from_millis(500));
+        assert_eq!(backoff(9), Duration::from_millis(8_000));
+    }
+
+    #[test]
+    fn five_failed_starts_exhaust_the_budget() {
+        let mut r = Restart::default();
+        for attempt in 1..=MAX_ATTEMPTS {
+            assert_eq!(r.failed(), attempt);
+            assert!(!r.gave_up(), "attempt {attempt} still has the next one");
+        }
+        assert_eq!(r.failed(), MAX_ATTEMPTS + 1);
+        assert!(r.gave_up());
+        // A retry starts the budget over.
+        r.reset();
+        assert!(!r.gave_up());
+        assert_eq!(r.failed(), 1);
+    }
+
+    #[test]
+    fn a_healthy_run_forgives_the_budget_after_thirty_seconds() {
+        let mut r = Restart::default();
+        r.failed();
+        r.failed();
+        assert_eq!(r.attempt, 2);
+        let now = Instant::now();
+        r.running(now);
+        assert!(!r.expire(now + Duration::from_secs(29)), "not yet healthy");
+        assert_eq!(r.attempt, 2, "the budget is kept during the grace");
+        assert!(r.expire(now + Duration::from_secs(31)));
+        assert_eq!(r.attempt, 0);
+        assert_eq!(r.delay(), Duration::from_millis(500));
+    }
+
+    #[test]
+    fn a_second_crash_after_recovery_continues_the_budget() {
+        let mut r = Restart::default();
+        assert_eq!(r.failed(), 1);
+        r.running(Instant::now());
+        // Up for a second, then dead again: the next attempt is 2, so the delay is 1 s.
+        assert_eq!(r.failed(), 2);
+        assert_eq!(r.delay(), Duration::from_secs(1));
+    }
+
+    fn inner_with_held(at: Instant) -> Inner {
+        let frame = VideoFrame::new(8, 6, vec![7u8; 8 * 6 * 4]);
+        Inner {
+            state: State::Starting,
+            held: Some((frame, at)),
+            placeholder: None,
+            status: None,
+        }
+    }
+
+    #[test]
+    fn the_last_picture_is_repeated_while_the_host_restarts() {
+        let now = Instant::now();
+        let mut inner = inner_with_held(now);
+        let f = inner.picture().expect("the held picture");
+        assert_eq!((f.width, f.height), (8, 6));
+        assert_eq!(f.data[0], 7);
+    }
+
+    #[test]
+    fn the_picture_becomes_the_offline_slate_after_five_seconds() {
+        let now = Instant::now();
+        let mut inner = inner_with_held(now - HOLD - Duration::from_millis(1));
+        let f = inner.picture().expect("the slate");
+        assert_eq!((f.width, f.height), (8, 6), "same size as the last picture");
+        assert_ne!(f.data[0], 7, "not the held picture");
+        // The corner pixel is the lighter border; the middle is the dark slate.
+        assert_eq!(&f.data[0..4], &[0x40, 0x40, 0x40, 0xff]);
+        let i = (3 * 8 + 4) * 4;
+        assert_eq!(&f.data[i..i + 4], &[0x1c, 0x1c, 0x1c, 0xff]);
+        // Built once: repeated reads reuse the same frame.
+        let again = inner.picture().unwrap();
+        assert!(Arc::ptr_eq(&f.data, &again.data));
+    }
+
+    #[test]
+    fn nothing_is_shown_before_the_first_picture() {
+        let mut inner = Inner::new();
+        assert!(inner.picture().is_none());
+    }
 
     #[test]
     fn newer_settings_replace_queued_ones() {
         let mb = Mailbox::default();
-        mb.post(json!({"v": 1}));
-        mb.post(json!({"v": 2}));
-        mb.post(json!({"v": 3}));
-        assert_eq!(mb.take(), Some(json!({"v": 3})));
+        mb.post(serde_json::json!({"v": 1}));
+        mb.post(serde_json::json!({"v": 2}));
+        mb.post(serde_json::json!({"v": 3}));
+        assert_eq!(mb.take(), Some(serde_json::json!({"v": 3})));
         assert_eq!(mb.take(), None);
     }
 
     #[test]
-    fn worker_wakes_for_the_latest_settings() {
+    fn the_worker_wakes_for_settings() {
         let mb = Arc::new(Mailbox::default());
-        // Two posts before the worker takes anything: the second replaces the first.
-        mb.post(json!({"v": 1}));
-        mb.post(json!({"v": 2}));
-        let (tx, rx) = std::sync::mpsc::channel();
-        let w = mb.clone();
-        let worker = std::thread::spawn(move || tx.send(w.next()).unwrap());
-        assert_eq!(
-            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
-            Some(json!({"v": 2}))
-        );
-        worker.join().unwrap();
+        mb.post(serde_json::json!({"v": 2}));
+        match mb.wait(Duration::from_secs(1)) {
+            Wake::Settings(v) => assert_eq!(v, serde_json::json!({"v": 2})),
+            _ => panic!("expected settings"),
+        }
+        assert!(matches!(mb.wait(Duration::from_millis(10)), Wake::Timeout));
     }
 
     #[test]
-    fn worker_wakes_for_a_post() {
-        let mb = Arc::new(Mailbox::default());
-        let (tx, rx) = std::sync::mpsc::channel();
-        let w = mb.clone();
-        let worker = std::thread::spawn(move || tx.send(w.next()).unwrap());
-        std::thread::sleep(Duration::from_millis(100));
-        mb.post(json!({"v": 1}));
-        assert_eq!(
-            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
-            Some(json!({"v": 1}))
-        );
-        worker.join().unwrap();
+    fn a_retry_wakes_the_worker_and_is_taken_once() {
+        let mb = Mailbox::default();
+        mb.retry();
+        assert!(matches!(mb.wait(Duration::from_secs(1)), Wake::Retry));
+        assert!(matches!(mb.wait(Duration::from_millis(10)), Wake::Timeout));
     }
 
     #[test]
     fn stop_wakes_a_waiting_worker() {
         let mb = Arc::new(Mailbox::default());
-        let (tx, rx) = std::sync::mpsc::channel();
         let w = mb.clone();
-        let worker = std::thread::spawn(move || tx.send(w.next()).unwrap());
+        let worker =
+            std::thread::spawn(move || matches!(w.wait(Duration::from_secs(30)), Wake::Stop));
         std::thread::sleep(Duration::from_millis(20));
         mb.stop();
-        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), None);
-        worker.join().unwrap();
-        // Settings posted after the stop are ignored.
-        mb.post(json!({"late": true}));
+        assert!(worker.join().unwrap());
+        // Settings and retries posted after the stop are ignored.
+        mb.post(serde_json::json!({"late": true}));
+        mb.retry();
         assert_eq!(mb.take(), None);
+        assert!(matches!(mb.wait(Duration::from_millis(10)), Wake::Stop));
     }
 }

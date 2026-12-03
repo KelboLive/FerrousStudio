@@ -8,9 +8,15 @@ use serde::{Deserialize, Serialize};
 pub enum Command_ {
     List,
     /// Creates the source this host runs (once).
+    ///
+    /// `epoch` identifies the start attempt on Ferrous's side; the host echoes it in
+    /// [`Reply::Created::source_id`] so a reply that belongs to an older (or already dead) host can be
+    /// told apart and ignored. Hosts that don't know the field simply ignore it.
     Create {
         id: String,
         settings: serde_json::Value,
+        #[serde(default)]
+        epoch: u64,
     },
     Properties,
     Update {
@@ -36,6 +42,10 @@ pub enum Reply {
     Created {
         width: u32,
         height: u32,
+        /// The [`Command_::Create::epoch`] this host was asked for, echoed back (0: a host that predates
+        /// epochs).
+        #[serde(default)]
+        source_id: u64,
     },
     Properties {
         properties: Vec<Property>,
@@ -163,7 +173,31 @@ mod tests {
             r,
             Reply::Created {
                 width: 10,
-                height: 20
+                height: 20,
+                source_id: 0
+            }
+        );
+        // A host that echoes the epoch round-trips it.
+        let r: Reply =
+            serde_json::from_str(r#"{"reply":"created","width":10,"height":20,"source_id":7}"#)
+                .unwrap();
+        assert_eq!(
+            r,
+            Reply::Created {
+                width: 10,
+                height: 20,
+                source_id: 7
+            }
+        );
+        // A Create without an epoch (an older Ferrous) still parses, as does one with it.
+        let c: Command_ =
+            serde_json::from_str(r#"{"cmd":"create","id":"x","settings":{}}"#).unwrap();
+        assert_eq!(
+            c,
+            Command_::Create {
+                id: "x".into(),
+                settings: serde_json::json!({}),
+                epoch: 0
             }
         );
         let p = Property {

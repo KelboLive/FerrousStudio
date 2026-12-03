@@ -76,7 +76,7 @@ still marked open); this page follows the commits and code comments.
 | Area | Scope | Uncommitted |
 |---|---|---|
 | Qt Controls + Mixer panels | Drive the new output and audio ABIs: queued-start pending state, 4 Hz output snapshot, one meter consumer at 30/10 Hz, dock schema v7. Agent working. | `ui-qt/**` only. |
-| Plugin recovery (B10/M1) | Backoff 0.5→8 s (max 5), registry republish on every start, 5 s last-frame hold, host epoch, no restart on intentional drop. Agent working. | `crates/ferrous-capture/src/obs.rs`, `crates/ferrous-obs/**`, engine event/state. |
+| Plugin recovery (B10/M1) | Implemented and measured (uncommitted): backoff 0.5→8 s (max 5), registry republish on every start, 5 s last-frame hold then slate, host epoch in `Created`, no restart on intentional drop, engine `retry_source`. See `PLUGIN-ISOLATION.md` "M1 result" for the kill ×3 numbers. | `crates/ferrous-capture/src/obs.rs`, `crates/ferrous-obs/**`, `crates/ferrous-engine/src/lib.rs`, `tools/obs-host/src/main.rs`, `crates/ferrous-engine/tests/obs_recovery_e2e.rs`. |
 | Pipeline budget baseline | Add the new `static`/`filters`/`encode` scenes to `pipeline-budget.ps1` and record a baseline now that B1 settled the counters. | `tools/pipeline-budget.ps1`, `docs/PIPELINE-BUDGET.md`. |
 | Qt remaining panels | Setup wizard (consumes auto-tune), Settings, Stats/Performance, filters/presets, Link/audio, projector/multiview, vertical canvas. | None yet. |
 | Encoder defaults (P2-1) | Recording/live/replay target profiles and a once-per-session latency log in `ferrous-nvenc`; `zero_copy_config` does not apply them yet. Stream+record cannot share a session while the profiles differ (multipass/b_ref). | `crates/ferrous-nvenc/src/lib.rs`, `encoder.rs`. |

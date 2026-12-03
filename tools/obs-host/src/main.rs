@@ -971,8 +971,17 @@ fn main() {
                     inputs: host.types(false),
                     filters: host.types(true),
                 },
-                Command_::Create { id, settings } => match host.create(&id, &settings) {
-                    Ok((width, height)) => Reply::Created { width, height },
+                Command_::Create {
+                    id,
+                    settings,
+                    epoch,
+                } => match host.create(&id, &settings) {
+                    // Echo the start epoch: Ferrous uses it to tell this reply from a late one.
+                    Ok((width, height)) => Reply::Created {
+                        width,
+                        height,
+                        source_id: epoch,
+                    },
                     Err(e) => Reply::Error {
                         message: format!("{e:#}"),
                     },

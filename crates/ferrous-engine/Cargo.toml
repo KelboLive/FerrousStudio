@@ -25,6 +25,14 @@ crossbeam-channel.workspace = true
 
 [dev-dependencies]
 ferrous-obs.workspace = true
+serde_json.workspace = true
+
+# M1 acceptance (docs/PLUGIN-ISOLATION.md) is its own runner: it doubles as the stand-in OBS host
+# process, which a libtest harness can't be.
+[[test]]
+name = "obs_recovery_e2e"
+path = "tests/obs_recovery_e2e.rs"
+harness = false
 
 [target.'cfg(windows)'.dependencies]
 # Render-thread priority (SetThreadPriority).

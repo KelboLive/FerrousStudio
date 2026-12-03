@@ -32,6 +32,39 @@ Files: `crates/ferrous-capture/src/obs.rs`, `crates/ferrous-obs/src/lib.rs`,
 - Acceptance: kill the host during stream+record; picture holds, a new host starts within 5 s,
   stream/record keep advancing, an event is drained, no orphan hosts, attempts bounded; repeat 3×.
 
+**M1 result (2026-12-03, uncommitted).** Implemented in `crates/ferrous-capture/src/obs.rs`
+(state machine, hold/slate), `crates/ferrous-obs/src/lib.rs` (host epoch, dead-on-arrival guard,
+bounded media accept), `crates/ferrous-engine/src/lib.rs` (`source_info` status, `retry_source`,
+source notices → `EngineEvent`), plus one line in `tools/obs-host` (echo the epoch in `Created`).
+`SourceContext.notice` and `Source::status`/`Source::retry` are the capture-crate glue.
+
+Measured by `cargo test -p ferrous-engine --test obs_recovery_e2e` (stand-in host process, CPU
+renderer, 320×240@30, MKV record + UDP stream; one run):
+
+| What | Measured |
+|---|---|
+| Kill the host ×3, mid stream+record | replacement host in 0.71 / 1.26 / 2.26 s (attempts 1/2/3: the observed latency is the 0.5/1/2 s backoff, not luck) |
+| Picture holds | 71 / 124 / 223 preview samples during the restarts, 0 missing, 0 slate (the last frame is repeated, not blanked) |
+| Stream + record advance | counters advanced across every restart (record 1→19→57→126, stream 1→18→56→125); steady 30.0 / 30.0 fps; recording 6.43 s for a 6.40 s run (CFR, no gap) |
+| Events | one `EngineEvent::Error` (crash, "attempt N/5") and one `Info` (restarted) per round, drained |
+| Retry budget | 5 restarts in 17.6 s (0.5+1+2+4+8 s), then `Failed`; no further spawns; slate after the 5 s hold; `retry_source` had the stand-in host in 0.29 s (a real libobs host takes seconds to load plugins) |
+| Late replies | a foreign-epoch `Created` is rejected; a host that answers and exits is retried, not kept |
+| No orphans | 14 hosts over the run, 0 left running after drop |
+
+No GPU measurement: M1 adds no pass, texture or readback (a held frame is an `Arc` bump, and the
+CPU frame path copies once per poll exactly as before).
+
+Manual check with the real host (needs OBS 30–32; the e2e in `obs_plugin_e2e.rs` skips otherwise):
+start stream+record on a scene with one OBS plugin source, then from a second terminal
+`Stop-Process -Id (Get-Process ferrous-obs-host).Id -Force`. Expect the last picture to freeze,
+`source_info` to read "OBS plugin host restarting (attempt 1/5)", a new host PID in Task Manager,
+and both outputs' frame counters to keep climbing (`ffprobe -count_frames` on the recording shows no
+gap). Repeat within 30 s to see 1/2/4/8 s; a crash after a healthy minute starts at 0.5 s again.
+
+Open follow-ups: `ferrous-ffi` needs `ferrous_source_retry(id)` for the UI's Retry button (the
+engine has `Engine::retry_source`); `Reply::Created.source_id` is 0 for hosts built before this
+change, so the epoch is only checked against hosts that echo it.
+
 ### M2 — device-loss detection and rebuild
 
 - Detect: `wgpu::Device::set_device_lost_callback` + uncaptured errors on every device (compositor,

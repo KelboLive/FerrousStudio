@@ -693,6 +693,8 @@ struct Shared {
     shared_preview: Mutex<Option<PublishedSharedPreview>>,
     /// Whether the current renderer reported support, and why not.
     shared_preview_support: Mutex<SharedPreviewSupport>,
+    /// Sources the UI asked to retry (a plugin host that gave up). Drained by `sync_sources`.
+    source_retry: Arc<Mutex<HashSet<u64>>>,
     /// Generations acquired by consumers but not released yet (keeps retired rings alive).
     shared_preview_leases: Mutex<HashMap<u64, SharedPreviewLease>>,
     /// The last few seconds of frame timings.
@@ -1069,6 +1071,7 @@ impl Engine {
             shared_preview_cfg: Mutex::new(None),
             shared_preview: Mutex::new(None),
             shared_preview_support: Mutex::new(SharedPreviewSupport::default()),
+            source_retry: Arc::new(Mutex::new(HashSet::new())),
             shared_preview_leases: Mutex::new(HashMap::new()),
             frame_times: Mutex::new(std::collections::VecDeque::with_capacity(FRAME_HISTORY)),
             frame_notify: Mutex::new(None),
@@ -1318,6 +1321,23 @@ impl Engine {
     /// Native size and last error of each source, by scene item id.
     pub fn source_info(&self, id: u64) -> Option<((u32, u32), Option<String>)> {
         self.shared.source_info.lock().get(&id).cloned()
+    }
+
+    /// Asks a source that gave up on its own (an OBS plugin host that failed five restarts) to try
+    /// again. The render thread picks the request up on its next source sync, so this never blocks.
+    /// Returns false when no such item is on any scene.
+    pub fn retry_source(&self, id: u64) -> bool {
+        let known = self
+            .shared
+            .scenes
+            .lock()
+            .scenes
+            .iter()
+            .any(|s| s.items.iter().any(|i| i.id == id));
+        if known {
+            self.shared.source_retry.lock().insert(id);
+        }
+        known
     }
 
     /// Running Ferrous Link outputs: name, port, live stats.
@@ -2365,6 +2385,8 @@ fn render_loop(
         fps,
         ffmpeg: ffmpeg_path,
         mixer: audio.mixer.clone(),
+        events: shared.events.clone(),
+        retry: shared.source_retry.clone(),
     };
     let mut next = Instant::now();
     let mut serial = 0u64;
@@ -2595,6 +2617,7 @@ fn render_loop(
                                 audio: None,
                                 item_id: 0,
                                 fps: video.fps,
+                                notice: None,
                             },
                         )
                         .map_err(|e| log::warn!("stinger: {e}"))
@@ -3493,9 +3516,18 @@ fn render_loop(
             let mut info = shared.source_info.lock();
             info.clear();
             for (id, c) in &cache {
+                // A source that is recovering (a restarted plugin host) reports through `status`, so
+                // the UI shows "attempt N/5" instead of a dead source.
+                let status = c.source.as_ref().and_then(|s| s.status());
                 info.insert(
                     *id,
-                    (c.size, c.error.clone().or_else(|| c.filter_error.clone())),
+                    (
+                        c.size,
+                        c.error
+                            .clone()
+                            .or_else(|| c.filter_error.clone())
+                            .or(status),
+                    ),
                 );
             }
         }
@@ -4150,10 +4182,26 @@ fn compose_vertical(
     out.frame
 }
 
+/// Turns a source's own notice into an engine event. The channel is bounded and `try_send` never
+/// waits, so a chatty source can't hold up the render thread.
+fn notice_sink(events: &Sender<EngineEvent>) -> ferrous_capture::NoticeSink {
+    let events = events.clone();
+    Arc::new(move |n: ferrous_capture::SourceNotice| {
+        let _ = events.try_send(match n {
+            ferrous_capture::SourceNotice::Info(m) => EngineEvent::Info(m),
+            ferrous_capture::SourceNotice::Error(m) => EngineEvent::Error(m),
+        });
+    })
+}
+
 struct SourceEnv {
     fps: u32,
     ffmpeg: PathBuf,
     mixer: Arc<Mixer>,
+    /// Where a source's own notices (a restarted plugin host) go, as engine events.
+    events: Sender<EngineEvent>,
+    /// Scene items the UI asked to retry; drained here, on the render thread.
+    retry: Arc<Mutex<HashSet<u64>>>,
 }
 
 /// Creates, recreates and drops sources so the cache matches every item in
@@ -4164,6 +4212,16 @@ fn sync_sources(
     env: &SourceEnv,
     shown: &HashSet<u64>,
 ) {
+    // A retry the UI asked for: the source restarts itself (a plugin host that gave up), so the
+    // engine neither drops nor recreates it and the held picture survives.
+    let retry: Vec<u64> = env.retry.lock().drain().collect();
+    for id in retry {
+        if let Some(s) = cache.get_mut(&id).and_then(|c| c.source.as_mut()) {
+            if s.retry() {
+                log::info!("source {id}: retry requested");
+            }
+        }
+    }
     let mut wanted: HashMap<u64, &ferrous_core::SceneItem> = HashMap::new();
     for scene in &scenes.scenes {
         for item in &scene.items {
@@ -4285,6 +4343,7 @@ fn sync_sources(
                 audio: sink,
                 item_id: id,
                 fps: env.fps,
+                notice: Some(notice_sink(&env.events)),
             };
             if starts_instantly(config) {
                 let res = ferrous_capture::create_source(config, &ctx);
@@ -4584,6 +4643,18 @@ mod idle_tests {
         }
     }
 
+    /// A `SourceEnv` for source syncing in tests: no event receiver, a private retry set.
+    fn test_env() -> SourceEnv {
+        let (events, _rx) = crossbeam_channel::bounded(16);
+        SourceEnv {
+            fps: 60,
+            ffmpeg: PathBuf::from("ffmpeg"),
+            mixer: Arc::new(Mixer::default()),
+            events,
+            retry: Arc::new(Mutex::new(HashSet::new())),
+        }
+    }
+
     /// A: item (visible), hidden item, nested scene B.  B: one item.  C: one item.
     fn collection() -> (SceneCollection, [u64; 5]) {
         let mut c = SceneCollection::default();
@@ -4757,11 +4828,7 @@ mod idle_tests {
                 }];
             }
         }
-        let env = SourceEnv {
-            fps: 60,
-            ffmpeg: PathBuf::from("ffmpeg"),
-            mixer: Arc::new(Mixer::default()),
-        };
+        let env = test_env();
         let mut cache = HashMap::new();
         sync_sources(&mut cache, &c, &env, &shown_items(&c, 0, None, None, &[]));
         for it in c.scenes[0].items.clone() {
@@ -4810,11 +4877,7 @@ mod idle_tests {
         let on_screen = shown_items(&c, 1, None, None, &[]);
         assert!(on_screen.contains(&orig));
 
-        let env = SourceEnv {
-            fps: 60,
-            ffmpeg: PathBuf::from("ffmpeg"),
-            mixer: Arc::new(Mixer::default()),
-        };
+        let env = test_env();
         let mut cache = HashMap::new();
         sync_sources(&mut cache, &c, &env, &on_screen);
         assert!(cache[&orig].source.is_some());
@@ -4860,11 +4923,7 @@ mod idle_tests {
                 path: "/no/such/picture.png".into(),
             },
         );
-        let env = SourceEnv {
-            fps: 60,
-            ffmpeg: PathBuf::from("ffmpeg"),
-            mixer: Arc::new(Mixer::default()),
-        };
+        let env = test_env();
         let mut cache = HashMap::new();
         let shown = shown_items(&c, 0, None, None, &[]);
         sync_sources(&mut cache, &c, &env, &shown);
@@ -4911,11 +4970,7 @@ mod idle_tests {
     #[test]
     fn unseen_sources_neither_start_nor_survive_the_grace_period() {
         let (c, [shown, hidden, ..]) = collection();
-        let env = SourceEnv {
-            fps: 60,
-            ffmpeg: PathBuf::from("ffmpeg"),
-            mixer: Arc::new(Mixer::default()),
-        };
+        let env = test_env();
         let mut cache = HashMap::new();
         let on_screen = shown_items(&c, 0, None, None, &[]);
         sync_sources(&mut cache, &c, &env, &on_screen);
