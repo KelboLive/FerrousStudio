@@ -26,3 +26,4 @@ install or build it. The documents here go deeper.
 | [QT-PACKAGING.md](QT-PACKAGING.md) | Packaging the Qt shell: `windeployqt`, the KDDW QML module, licences and the portable zip. |
 | [QT-CI.md](QT-CI.md) | The Windows CI job that builds, packages and validates the Qt shell without a GPU. |
 | [QT-INSTALLER.md](QT-INSTALLER.md) | The separate Qt preview installer: coexistence with the egui app, payload, uninstall and signing steps. |
+| [VALIDATION.md](VALIDATION.md) | Repeatable release validation: the 30-minute A/V soak and the WGC-vs-DXGI four-state capture matrix, with thresholds. |
