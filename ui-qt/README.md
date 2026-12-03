@@ -8,12 +8,19 @@ a **shared D3D11 texture imported into the Qt Quick scene graph** inside
 fallback behind the toolbar toggle.
 
 The layout is now **KDDockWidgets 2.5.1 (QtQuick frontend)**: the declarative
-docks are Scenes (left), Preview (centre, hosting the shared-texture
-`TextureItem`), Controls (right, with Video/Audio/Output tabs), Mixer (bottom),
-and Stats + Performance (tabbed placeholders in a nested bottom-right split).
-Panels can be tabbed together, floated into real native windows, split
-arbitrarily, and re-docked by dragging. A versioned `ferrous.dock-layout`
-envelope persists the workspace.
+docks are Scenes (left), Sources (left, below Scenes), Preview (centre, hosting
+the shared-texture `TextureItem`), Controls (right, with Video/Audio/Output
+tabs), Properties (right, below Controls), Mixer (bottom), and Stats +
+Performance (tabbed placeholders in a nested bottom-right split). Panels can be
+tabbed together, floated into real native windows, split arbitrarily, and
+re-docked by dragging. A versioned `ferrous.dock-layout` envelope persists the
+workspace.
+
+Scenes, Sources and Properties are **engine-backed**: `EngineBridge` parses
+`ferrous_engine_collection_json()` into `scenes`/`sources`, and the panels call
+the `ferrous_scene_*` / `ferrous_source_*` CRUD entry points. The collection is
+read back after every mutation and refreshed on engine events. The Mixer and
+Controls panels remain visual placeholders.
 
 The shell still starts and renders without the DLL: the engine chip reports
 `engine: not built`, the preview keeps rendering its local shared texture, and
@@ -83,8 +90,12 @@ Build the engine DLL first (or use an existing `target\release\ferrous_ffi.dll`)
 cargo build --release -p ferrous-ffi
 ```
 
-CMake copies `target\release\ferrous_ffi.dll` next to the exe after linking
-when it exists. Manual copy is equivalent:
+The connected panels need the scene/source CRUD exports
+(`ferrous_scene_*`, `ferrous_source_*`). A Phase 1 DLL that lacks them still
+loads and reports `unsupported (-6)` per mutation, but the lists stay read-only.
+Check with `dumpbin /exports ferrous_ffi.dll`. CMake copies
+`target\release\ferrous_ffi.dll` next to the exe after linking when it exists.
+Manual copy is equivalent:
 
 ```bat
 copy /Y target\release\ferrous_ffi.dll ui-qt\build\
@@ -136,14 +147,16 @@ ui-qt\build\ferrous_qt.exe 2> ui-qt\build\stderr.log
 
 ## Docking (KDDockWidgets 2.5.1)
 
-`Main.qml` declares a `KDDW.DockingArea` with `uniqueName: "FerrousMain"` and six
+`Main.qml` declares a `KDDW.DockingArea` with `uniqueName: "FerrousMain"` and eight
 `KDDW.DockWidget`s. The stable panel manifest is:
 
 | id | title | default position | content |
 |---|---|---|---|
-| `scenes` | Scenes | left split | `ScenesPanel` |
+| `scenes` | Scenes | left split (250 px) | `ScenesPanel` (engine scene list) |
+| `sources` | Sources | left, below Scenes (300 px) | `SourcesPanel` (active scene list) |
 | `preview` | Preview | centre | `PreviewPanel` (`TextureItem` + `previewArea`) |
-| `controls` | Controls | right split | `ControlsPanel` (Video/Audio/Output tabs) |
+| `controls` | Controls | right split (340 px) | `ControlsPanel` (Video/Audio/Output tabs) |
+| `properties` | Properties | right, below Controls (300 px) | `PropertiesPanel` (selected source) |
 | `mixer` | Mixer | bottom split | `MixerPanel` |
 | `stats` | Stats | tabbed bottom-right | `StatsPanel` placeholder |
 | `performance` | Performance | tabbed bottom-right | `PerformancePanel` placeholder |
@@ -154,10 +167,18 @@ The default layout is built in `Main.qml::buildDefaultLayout()` with
 ```text
 preview centre
 ├─ scenes left (250 px)
+│  └─ sources below (300 px)
 ├─ controls right (340 px)
+│  └─ properties below (300 px)
 ├─ mixer bottom (195 px)
 │  └─ stats + performance tabbed right (300 px)
 ```
+
+KDDW 2.5.1 can collapse a nested `OnBottom` split to the guest's minimum width
+on the first layout pass. `Main.qml::fitDefaultColumns()` measures
+`dockLayout.panelWidth()` after show and nudges the centre Preview with
+`dockLayout.resizePanel("preview", …)`, so the default columns keep the intended
+250/340 px widths before the default layout is captured.
 
 Tabs, floating native windows, arbitrary nested splits and drag re-docking are
 KDDW behaviour. The toolbar has **Save**, **Restore** and **Reset** actions;
@@ -173,7 +194,7 @@ versioned envelope; the raw `LayoutSaver` JSON is a *projection* inside it:
 ```json
 {
   "schema": "ferrous.dock-layout",
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "app": "FerrousStudio",
   "kddwVersion": "2.5.1",
   "qtVersion": "6.8.3",
@@ -199,6 +220,10 @@ versioned envelope; the raw `LayoutSaver` JSON is a *projection* inside it:
   `QStandardPaths::AppDataLocation/dock-layout.json`. `--verify` and
   `--verify-restore` use `<verify-dir>/ferrous-dock-layout.json`, so evidence
   runs never touch a user profile. `--layout-file <path>` overrides both.
+- **Schema v2**: the manifest grew from six to eight panels (Scenes, Sources,
+  Preview, Controls, Properties, Mixer, Stats, Performance). A v1 envelope is
+  refused before restore and the default layout is kept; it is not migrated
+  because the old projection has no Sources/Properties docks.
 - **Atomic write**: `QSaveFile`; `layoutVersion` increments on every save.
 - **Save/load timing**: normal runs save on `aboutToQuit`; evidence runs save
   explicitly at the point they want captured. `--verify` does not auto-save on
@@ -207,7 +232,7 @@ versioned envelope; the raw `LayoutSaver` JSON is a *projection* inside it:
   (`2.5.1`), `serializationVersion == 3`, main window `FerrousMain`, the
   `allDockWidgets` set equals the panel manifest, no duplicate/unknown ids in
   frames or closed docks, valid `currentTabIndex`, and the workspace manifest
-  contains exactly the six known panel ids. Unknown ids are refused before
+  contains exactly the eight known panel ids. Unknown ids are refused before
   `restoreLayout()` is called.
 - **Defensive restore / rollback**: `LayoutSaver::restoreLayout()` is not
   transactional in 2.5.1. The adapter snapshots the current layout first,
@@ -431,6 +456,69 @@ before it is queued.
 so a cleared error does not disappear from the engine; the UI simply shows the
 current message (empty in the normal run).
 
+## Scenes, Sources and Properties (engine-backed)
+
+`EngineBridge` keeps a structured copy of the engine's authoritative
+`SceneCollection`. `refreshCollection()` calls
+`ferrous_engine_collection_json()`, parses `scenes[].name/items` and
+`current`, and publishes:
+
+- `scenes`: `{id, index, name, active, sourceCount}`. Scenes have no stable id
+  in the model, so `id` is the list position;
+- `sources`: the **active scene's** items in engine order with
+  `{id, index, scene, name, kind, kindLabel, visible, locked, x, y, scaleX,
+  scaleY, opacity}`;
+- `activeScene`, `activeSceneName`, `collectionJson` and `collectionStatus`.
+
+The list is refreshed on `ENGINE_STARTED`, every event handled while the engine
+is ready (except overflow notices), after every successful mutation, and when a
+busy/again read is retried. Mutations that return `FERROUS_E_BUSY` or
+`FERROUS_E_AGAIN` are queued in submission order and retried on a 120 ms timer
+(up to 40 attempts) instead of failing the panel. The shell invents no ids: source ids
+are the model's stable `u64` `SceneItem::id` values; scene ids in the QML model
+are their current list positions because the collection has no stable scene id.
+
+| UI action | FFI call |
+|---|---|
+| Scene selection / go live | `ferrous_scene_set_current(handle, index)` |
+| Add scene | `ferrous_scene_add(handle, name, &index)` |
+| Remove scene | `ferrous_scene_remove(handle, index)` |
+| Rename scene (dialog, `✎`, F2) | `ferrous_scene_rename(handle, index, name)` |
+| Drag-reorder scenes | `ferrous_scene_move(handle, from, to)` |
+| Add source (menu: Color, Test Pattern, Display Capture, Application Audio) | `ferrous_source_add_json(handle, scene, item_json, &id)` |
+| Rename source (dialog, `✎`, F2) | `ferrous_source_update_json(handle, id, {"name":…})` |
+| Remove source | `ferrous_source_remove(handle, id)` |
+| Eye toggle | `ferrous_source_set_visible(handle, id, visible)` |
+| Drag-reorder sources | `ferrous_source_move(handle, id, scene, index)` |
+| Property sliders / DragHandlers | `ferrous_source_update_json(handle, id, {"transform":{…}})` |
+| Source size/error readout | `ferrous_source_info(handle, id, &w, &h, &error)` |
+| Whole collection read / save | `ferrous_engine_collection_json`, then `QSaveFile` in the shell (`ferrous_scene_save` is unsupported) |
+
+Panel behaviour:
+
+- **ScenesPanel** lists the real collection, marks the active scene `LIVE`, and
+  selects/goes live on click. `+` / `−` / `✎` and the bottom **Add Scene** button
+  are wired to the calls above. Double click (or F2) opens a modal rename
+  `Dialog`; Delete removes the selected scene (the last scene is protected).
+  The row grip is a `DragHandler`; releasing it over another row computes the
+  destination and calls `ferrous_scene_move`.
+- **SourcesPanel** shows the active scene only, with eye toggles, kind badges,
+  lock markers and a selection highlight. The **+ Add Source** menu offers
+  Color, Test Pattern, Display Capture and Application Audio; each builds the
+  minimal `item_json` and calls `ferrous_source_add_json` on the active scene.
+  Rename/remove work like Scenes; the grip reorders within the active scene.
+- **PropertiesPanel** reads the selected source from `sources` (name, kind,
+  visibility, id) and shows `ferrous_source_info`'s native size or last error.
+  X, Y, Scale and Opacity use `TransformRow`: a slider plus a value chip that is
+  itself a `DragHandler` (1 px = one step). Edits are debounced 140 ms and
+  committed through a partial `transform` patch, so unrelated transform fields
+  (crop, rotation, filters) are preserved. **Reset** restores
+  `x=0 y=0 scale=1 opacity=1`; **Apply** commits immediately.
+
+The panels never read or write `collections/*.json` or the user profile. A
+`--verify` run builds its fixture entirely through the FFI and saves the
+resulting document to `<verify-dir>/collection.json`.
+
 ## Verification (this run)
 
 Built with MSVC 19.52 (VS 18) / Qt 6.8.3 / CMake 4.5.1 / Ninja at Release; the
@@ -451,7 +539,9 @@ ui-qt\build\ferrous_qt.exe --verify-bad --verify-dir ui-qt\build\verify\rollback
 
 `--verify-dir <path>` selects the screenshot/log directory (the default is
 `<exe dir>\verify`). `--verify` captures the preview and docking sequence, then
-saves the envelope with the tab group + floating group present and exits.
+builds a three-scene/five-source collection through the FFI, captures the
+Scenes/Sources/Properties sequence, writes `<verify-dir>/collection.json`, and
+saves the envelope with the tab group + floating group present before exiting.
 `--verify-restore` is a **fresh process** that loads that envelope and captures
 the restored workspace. `--verify-bad` loads a deliberately invalid envelope and
 captures the default-layout fallback; the second invocation uses a fixture that
@@ -470,6 +560,9 @@ state: running · ready · events: 2
 event: settings_applied · settings applied
 ```
 
+(The chip grows to `3 scenes` once the verify fixture adds Interview and
+Gameplay; see `21-scenes-populated.png`.)
+
 Engine and event calls in `ui-qt\build\verify\run-dock.log` (none returned an error):
 
 ```text
@@ -484,6 +577,33 @@ Engine and event calls in `ui-qt\build\verify\run-dock.log` (none returned an er
 [engine] set_collection (defaults) -> OK
 [event] settings_applied · settings applied
 ```
+
+CRUD evidence in `collection-verify.log` (every call returned `OK`):
+
+```text
+qml: [verify] fixture scenes: 3 sources in Scene: 5 status: add source to scene 0 OK
+qml: [verify] selected source: 2 properties: native 1280 x 720
+qml: [verify] renamed source: 5 status: rename source 2 OK
+qml: [verify] visibility toggled: set source 2 visible=0 OK
+qml: [verify] transform: transform source 2 OK
+qml: [verify] reorder: move source 2 -> 1 OK scenes: 3 sources: 5
+[collection] saved ...\ui-qt\build\verify\collection.json 2043 bytes
+```
+
+The connected run used the CRUD-capable `ferrous_ffi.dll` built from this
+branch. If the deployed DLL is an older Phase 1 stub, the panels still render
+the collection JSON but every mutation reports
+`unsupported (-6) - <entry point> is not implemented in this Phase 1 ABI slice`;
+check the exports with `dumpbin /exports`.
+
+For this evidence run `cargo build --release -p ferrous-ffi` failed in the
+unrelated `ferrous-capture` crate (`ColorFormat` / `DrawBorderSettings` not
+found with the current Windows bindings), while the CRUD-capable debug DLL
+already existed at
+`target/debug/build/ferrous-ffi/1e9628a709c3156c/out/ferrous_ffi.dll`. That DLL
+was copied to `ui-qt\build\ferrous_ffi.dll` for the run. Rebuilding the shell
+would make CMake copy the older release DLL again, so re-copy the CRUD build
+after a shell rebuild until the release build is fixed.
 
 ### Startup timing (no ~1 s GUI stall)
 
@@ -545,7 +665,7 @@ directories keep the same capture set for reference):
 | `10-native-child-only.png` | Fallback child HWND only, rounded `SetWindowRgn` corners |
 | `11-engine-loaded.png` | Restored shared texture after switching back; engine status loaded |
 | `12-engine-ready-events.png` | **Async/event evidence**: toolbar engine chip, status bar `state: running · ready`, `events: 2`, `event: settings_applied · settings applied` (the toast shows the same text live) |
-| `13-docked-default.png` | **Default docked layout**: Scenes left, Preview centre with live texture, Controls right, Mixer bottom, Stats + Performance tabbed bottom-right |
+| `13-docked-default.png` | **Default docked layout**: Scenes + Sources left, Preview centre with live texture, Controls + Properties right, Mixer bottom, Stats + Performance tabbed bottom-right |
 | `14-two-panels-tabbed.png` | **Two panels tabbed**: Controls + Stats as one KDDW tab group on the right |
 | `15-floating-group.png` | **Floating group**: Mixer in its own native KDDW window, grabbed directly |
 | `15-floating-group-root.png` / `15b-floating-desktop.png` | Root-window and desktop context for the floating group |
@@ -556,14 +676,30 @@ directories keep the same capture set for reference):
 | `16-restored-after-relaunch.png` | **Persistence evidence**: fresh `--verify-restore` process, tab group + floating Mixer restored |
 | `16b-restored-floating.png` | The restored floating Mixer window |
 | `20-bad-restore-default.png` | Unknown dock id (`ghost-panel`) refused before restore; default layout remains |
+| `21-scenes-populated.png` | **Scene CRUD**: three real scenes (`Scene` LIVE, `Interview`, `Gameplay`) with source counts, plus the five-source active scene below |
+| `22-source-selected.png` | **Source selection**: `Hero Color` selected in Sources; Properties shows name, kind, visibility, id and native `1280 × 720` |
+| `23-rename-dialog.png` | **Rename**: modal dialog prefilled with `Hero Color`, name selected for typing |
+| `24-renamed.png` | Rename applied through `ferrous_source_update_json`; row and Properties both read `Hero Color Main` |
+| `25-visibility-off.png` | Eye toggle applied through `ferrous_source_set_visible`; row dimmed, eye hollow, Properties reads `Hidden` |
+| `26-transform-change.png` | **Transform**: X 120 px, Y 80 px, Scale 1.35, Opacity 0.55 on the sliders/chips, persisted through the partial transform patch |
+| `27-collection-json.png` | **Collection evidence**: the exact `collection.json` written to the verify dir, shown in a scrollable overlay over the live workspace |
+
+The 21–27 sequence is generated entirely through the FFI in `--verify` cases
+35–43. No profile, `collections/*.json`, or `active.json` is read or written;
+the resulting document is `<verify-dir>/collection.json` (2,043 bytes in this
+run). Its active scene contains the default `Display Capture` plus `Hero Color
+Main` (color, `visible:false`, `x:120`, `y:80`, `scale_x/scale_y:1.35`,
+`opacity:0.55`), `Bars` (test_pattern), `Screen` (display_capture) and
+`Game Audio` (application_audio), while `Interview` and `Gameplay` are empty.
 
 Restore/validation logs live beside the screenshots: `run-dock.log`,
-`restore-dock.log`, `bad-restore.log`, `rollback/rollback.log`. Key lines:
+`restore-dock.log`, `bad-restore.log`, `rollback/rollback.log`, and the
+collection run's `collection-verify.log` / `collection-restore.log`. Key lines:
 
 ```text
-[layout] restored ...\ferrous-dock-layout.json version 4
-qml: [verify-restore] status: restored layout v4
-qml: [verify-restore] open: 6 floating: 1 tabbed: 2 windows: 1
+[layout] restored ...\ferrous-dock-layout.json version 10
+qml: [verify-restore] status: restored layout v10
+qml: [verify-restore] open: 8 floating: 1 tabbed: 2 windows: 1
 
 [layout] refused ...\ferrous-dock-layout-bad.json - unknown dock id 'ghost-panel' in saved layout
 qml: [verify-bad] status: restore refused
@@ -656,11 +792,16 @@ ui-qt/
   d3drenderer.*            D3D11 flip-discard gradient render thread (fallback)
   Theme.qml                pragma Singleton, three palettes, glass levels, tokens
   GlassBackdrop.qml        cached Canvas bg + 3 static Glass blobs
-  Main.qml                 1440x860 window, KDDW DockingArea + six docks, default layout,
+  Main.qml                 1440x860 window, KDDW DockingArea + eight docks, default layout,
                            save/restore/reset, preview-mode switch, verify runs
   Toolbar.qml              brand, scene, theme/glass, layout save/restore/reset, chips
-  ScenesPanel.qml          left Scenes dock
-  SceneRow.qml             reusable scene row
+  ScenesPanel.qml          engine scene list, add/remove/rename/drag-reorder
+  SceneRow.qml             scene row with LIVE marker, rename and drag grip
+  SourcesPanel.qml         active-scene source list, add menu, visibility, rename, reorder
+  SourceRow.qml            source row with eye toggle, kind badge, lock, drag grip
+  PropertiesPanel.qml      selected source name/kind/visibility + transform, source_info
+  TransformRow.qml         label + scrub chip (DragHandler) + slider
+  RenameDialog.qml         shared modal rename dialog
   PreviewPanel.qml         previewArea + TextureItem + rounded mask + overlays
   ControlsPanel.qml        right dock, Video/Audio/Output tabs
   ParamRow.qml             label + value + slider row
@@ -731,8 +872,8 @@ ui-qt/
 - Settings are the engine defaults, recorded to `%TEMP%` and pushed back; the
   shell does not read `%APPDATA%\Ferrous Studio` yet. The egui and Qt shells
   must not share a live profile once real profile loading lands.
-- The Mixer, Controls and scene list are still visual placeholders; only the
-  engine lifecycle/status and the preview paths are wired.
+- The Mixer and Controls panels are still visual placeholders; Scenes, Sources,
+  Properties, the engine lifecycle/status and the preview paths are wired.
 - Screenshots are SDR `PrintWindow` captures at DPR 1.0 and forced DPR 1.25;
   mixed-DPI multi-monitor moves were not exercised in this slice.
 - The engine status renderer string is populated by the engine's render thread

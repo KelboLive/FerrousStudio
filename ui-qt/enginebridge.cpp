@@ -5,9 +5,11 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonParseError>
+#include <QSaveFile>
 #include <QStandardPaths>
 #include <QStringList>
 #include <QTime>
@@ -101,6 +103,14 @@ EngineBridge::EngineBridge(QObject *parent)
     m_collectionRetry.setInterval(150);
     connect(&m_collectionRetry, &QTimer::timeout, this, &EngineBridge::applyDefaultCollection);
 
+    m_collectionRefreshTimer.setSingleShot(true);
+    m_collectionRefreshTimer.setInterval(150);
+    connect(&m_collectionRefreshTimer, &QTimer::timeout, this, &EngineBridge::refreshCollection);
+
+    m_mutationTimer.setSingleShot(true);
+    m_mutationTimer.setInterval(120);
+    connect(&m_mutationTimer, &QTimer::timeout, this, &EngineBridge::processMutations);
+
     probe();
 }
 
@@ -136,6 +146,8 @@ void EngineBridge::reset()
     m_pollTimer.stop();
     m_settingsRetry.stop();
     m_collectionRetry.stop();
+    m_collectionRefreshTimer.stop();
+    m_mutationTimer.stop();
 
     if (m_engine != nullptr && m_destroy != nullptr) {
         QElapsedTimer joinClock;
@@ -165,6 +177,17 @@ void EngineBridge::reset()
     m_pollEvent = nullptr;
     m_stringFree = nullptr;
     m_threadLastError = nullptr;
+    m_sceneAdd = nullptr;
+    m_sceneRemove = nullptr;
+    m_sceneRename = nullptr;
+    m_sceneMove = nullptr;
+    m_sceneSetCurrent = nullptr;
+    m_sourceAdd = nullptr;
+    m_sourceUpdate = nullptr;
+    m_sourceRemove = nullptr;
+    m_sourceMove = nullptr;
+    m_sourceSetVisible = nullptr;
+    m_sourceInfoFn = nullptr;
 
     // PreventUnloadHint keeps the DLL mapped until process exit, so deleting
     // QLibrary never detaches a live engine or its callbacks.
@@ -192,6 +215,15 @@ void EngineBridge::reset()
     m_settingsPending = false;
     m_settingsRetryCount = 0;
     m_collectionRetryCount = 0;
+    m_collectionRefreshAttempts = 0;
+    m_mutationAttempts = 0;
+    m_pendingMutations.clear();
+    m_scenes.clear();
+    m_sources.clear();
+    m_activeScene = 0;
+    m_activeSceneName.clear();
+    m_collectionJsonText.clear();
+    m_collectionStatus.clear();
     m_eventLog.clear();
     m_lastEvent.clear();
     m_lastEventKind.clear();
@@ -344,6 +376,21 @@ void EngineBridge::probe()
         m_library->resolve("ferrous_string_free"));
     m_threadLastError = reinterpret_cast<ThreadLastErrorFn>(
         m_library->resolve("ferrous_last_error"));
+    m_sceneAdd = reinterpret_cast<SceneAddFn>(m_library->resolve("ferrous_scene_add"));
+    m_sceneRemove = reinterpret_cast<SceneRemoveFn>(m_library->resolve("ferrous_scene_remove"));
+    m_sceneRename = reinterpret_cast<SceneRenameFn>(m_library->resolve("ferrous_scene_rename"));
+    m_sceneMove = reinterpret_cast<SceneMoveFn>(m_library->resolve("ferrous_scene_move"));
+    m_sceneSetCurrent = reinterpret_cast<SceneSetCurrentFn>(
+        m_library->resolve("ferrous_scene_set_current"));
+    m_sourceAdd = reinterpret_cast<SourceAddFn>(m_library->resolve("ferrous_source_add_json"));
+    m_sourceUpdate = reinterpret_cast<SourceUpdateFn>(
+        m_library->resolve("ferrous_source_update_json"));
+    m_sourceRemove = reinterpret_cast<SourceRemoveFn>(
+        m_library->resolve("ferrous_source_remove"));
+    m_sourceMove = reinterpret_cast<SourceMoveFn>(m_library->resolve("ferrous_source_move"));
+    m_sourceSetVisible = reinterpret_cast<SourceSetVisibleFn>(
+        m_library->resolve("ferrous_source_set_visible"));
+    m_sourceInfoFn = reinterpret_cast<SourceInfoFn>(m_library->resolve("ferrous_source_info"));
 
     struct Symbol {
         const char *name;
@@ -368,6 +415,17 @@ void EngineBridge::probe()
         {"ferrous_engine_poll_event", m_pollEvent != nullptr, false},
         {"ferrous_string_free", m_stringFree != nullptr, true},
         {"ferrous_last_error", m_threadLastError != nullptr, true},
+        {"ferrous_scene_add", m_sceneAdd != nullptr, false},
+        {"ferrous_scene_remove", m_sceneRemove != nullptr, false},
+        {"ferrous_scene_rename", m_sceneRename != nullptr, false},
+        {"ferrous_scene_move", m_sceneMove != nullptr, false},
+        {"ferrous_scene_set_current", m_sceneSetCurrent != nullptr, false},
+        {"ferrous_source_add_json", m_sourceAdd != nullptr, false},
+        {"ferrous_source_update_json", m_sourceUpdate != nullptr, false},
+        {"ferrous_source_remove", m_sourceRemove != nullptr, false},
+        {"ferrous_source_move", m_sourceMove != nullptr, false},
+        {"ferrous_source_set_visible", m_sourceSetVisible != nullptr, false},
+        {"ferrous_source_info", m_sourceInfoFn != nullptr, false},
     };
 
     QStringList symbolNotes;
@@ -762,6 +820,511 @@ void EngineBridge::applyDefaultCollection()
 
     updateStatus();
     emit statusChanged();
+    refreshCollection();
+}
+
+// ---------------------------------------------------------------- collection
+
+QString EngineBridge::sourceKindLabel(const QString &kind)
+{
+    if (kind == QLatin1String("display_capture")) return QStringLiteral("Display Capture");
+    if (kind == QLatin1String("dxgi_display_capture"))
+        return QStringLiteral("Display Capture (DXGI)");
+    if (kind == QLatin1String("window_capture")) return QStringLiteral("Window Capture");
+    if (kind == QLatin1String("game_capture")) return QStringLiteral("Game Capture");
+    if (kind == QLatin1String("application_audio")) return QStringLiteral("Application Audio");
+    if (kind == QLatin1String("test_pattern")) return QStringLiteral("Test Pattern");
+    if (kind == QLatin1String("video_device")) return QStringLiteral("Video Capture Device");
+    if (kind == QLatin1String("link_receiver")) return QStringLiteral("Ferrous Link");
+    if (kind == QLatin1String("obs_plugin")) return QStringLiteral("OBS Plugin Source");
+    if (kind == QLatin1String("plugin")) return QStringLiteral("Plugin Source");
+    if (kind == QLatin1String("scene")) return QStringLiteral("Scene");
+    if (kind == QLatin1String("clone")) return QStringLiteral("Source Clone");
+    if (kind == QLatin1String("media")) return QStringLiteral("Media Source");
+
+    // Title-case a snake_case kind for the remaining variants (color, image,
+    // text, browser, …).
+    QString label;
+    const QStringList parts = kind.split(QLatin1Char('_'), Qt::SkipEmptyParts);
+    for (const QString &part : parts) {
+        if (!label.isEmpty())
+            label += QLatin1Char(' ');
+        label += part.left(1).toUpper() + part.mid(1);
+    }
+    return label.isEmpty() ? kind : label;
+}
+
+QString EngineBridge::itemJsonForKind(const QString &kind, const QString &name)
+{
+    QJsonObject source;
+    QString defaultName;
+    if (kind == QLatin1String("color")) {
+        defaultName = QStringLiteral("Color");
+        source = QJsonObject { { "kind", "color" },
+                               { "bgra", QJsonArray { 0, 0, 255, 255 } },
+                               { "width", 1280 },
+                               { "height", 720 } };
+    } else if (kind == QLatin1String("test_pattern")) {
+        defaultName = QStringLiteral("Test Pattern");
+        source = QJsonObject { { "kind", "test_pattern" },
+                               { "width", 1280 },
+                               { "height", 720 } };
+    } else if (kind == QLatin1String("display_capture")) {
+        defaultName = QStringLiteral("Display Capture");
+        source = QJsonObject { { "kind", "display_capture" },
+                               { "monitor_index", 0 },
+                               { "capture_cursor", true } };
+    } else if (kind == QLatin1String("application_audio")) {
+        defaultName = QStringLiteral("Application Audio");
+        source = QJsonObject { { "kind", "application_audio" }, { "process", "" } };
+    } else {
+        return {};
+    }
+
+    QJsonObject item {
+        { "name", name.trimmed().isEmpty() ? defaultName : name.trimmed() },
+        { "source", source },
+        { "visible", true },
+    };
+    return QString::fromUtf8(QJsonDocument(item).toJson(QJsonDocument::Compact));
+}
+
+bool EngineBridge::refreshCollection()
+{
+    m_collectionRefreshTimer.stop();
+    if (m_engine == nullptr || m_collectionJson == nullptr) {
+        m_collectionStatus = QStringLiteral("collection unavailable");
+        emit collectionChanged();
+        return false;
+    }
+
+    char *raw = nullptr;
+    const qint32 code = m_collectionJson(m_engine, &raw);
+    if (code != FERROUS_OK || raw == nullptr) {
+        if (raw != nullptr && m_stringFree != nullptr)
+            m_stringFree(raw);
+        if (code == FERROUS_E_BUSY || code == FERROUS_E_AGAIN) {
+            if (++m_collectionRefreshAttempts <= 40)
+                m_collectionRefreshTimer.start();
+            m_collectionStatus = QStringLiteral("collection_json %1").arg(codeText(code));
+        } else {
+            m_collectionStatus = QStringLiteral("collection_json failed: %1").arg(codeText(code));
+            qWarning().noquote() << "[collection] read failed:" << codeText(code)
+                                 << threadError();
+        }
+        emit collectionChanged();
+        return false;
+    }
+
+    const QString json = QString::fromUtf8(raw);
+    if (m_stringFree != nullptr)
+        m_stringFree(raw);
+
+    QJsonParseError parseError {};
+    const QJsonDocument document = QJsonDocument::fromJson(json.toUtf8(), &parseError);
+    if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
+        m_collectionStatus = QStringLiteral("collection JSON parse error: %1")
+                                 .arg(parseError.errorString());
+        qWarning().noquote() << "[collection]" << m_collectionStatus;
+        emit collectionChanged();
+        return false;
+    }
+
+    const QJsonObject collection = document.object();
+    const QJsonArray sceneArray = collection.value(QStringLiteral("scenes")).toArray();
+    int active = collection.value(QStringLiteral("current")).toInt(0);
+    if (sceneArray.isEmpty())
+        active = 0;
+    else
+        active = qBound(0, active, sceneArray.size() - 1);
+
+    QVariantList scenes;
+    QVariantList sources;
+    QString activeName;
+    for (int i = 0; i < sceneArray.size(); ++i) {
+        const QJsonObject scene = sceneArray.at(i).toObject();
+        const QJsonArray items = scene.value(QStringLiteral("items")).toArray();
+        const QString name = scene.value(QStringLiteral("name")).toString();
+        QVariantMap row;
+        row.insert(QStringLiteral("id"), i);
+        row.insert(QStringLiteral("index"), i);
+        row.insert(QStringLiteral("name"), name);
+        row.insert(QStringLiteral("active"), i == active);
+        row.insert(QStringLiteral("sourceCount"), items.size());
+        scenes.append(row);
+
+        if (i != active)
+            continue;
+        activeName = name;
+        for (int j = 0; j < items.size(); ++j) {
+            const QJsonObject item = items.at(j).toObject();
+            const QJsonObject source = item.value(QStringLiteral("source")).toObject();
+            const QJsonObject transform = item.value(QStringLiteral("transform")).toObject();
+            const QString kind = source.value(QStringLiteral("kind")).toString();
+            QVariantMap sourceRow;
+            sourceRow.insert(QStringLiteral("id"),
+                             QVariant::fromValue<qulonglong>(
+                                 item.value(QStringLiteral("id")).toVariant().toULongLong()));
+            sourceRow.insert(QStringLiteral("index"), j);
+            sourceRow.insert(QStringLiteral("scene"), active);
+            sourceRow.insert(QStringLiteral("name"),
+                             item.value(QStringLiteral("name")).toString());
+            sourceRow.insert(QStringLiteral("kind"), kind);
+            sourceRow.insert(QStringLiteral("kindLabel"), sourceKindLabel(kind));
+            sourceRow.insert(QStringLiteral("visible"),
+                             item.value(QStringLiteral("visible")).toBool(true));
+            sourceRow.insert(QStringLiteral("locked"),
+                             item.value(QStringLiteral("locked")).toBool(false));
+            sourceRow.insert(QStringLiteral("x"), transform.value(QStringLiteral("x")).toDouble(0));
+            sourceRow.insert(QStringLiteral("y"), transform.value(QStringLiteral("y")).toDouble(0));
+            sourceRow.insert(QStringLiteral("scaleX"),
+                             transform.value(QStringLiteral("scale_x")).toDouble(1));
+            sourceRow.insert(QStringLiteral("scaleY"),
+                             transform.value(QStringLiteral("scale_y")).toDouble(1));
+            sourceRow.insert(QStringLiteral("opacity"),
+                             transform.value(QStringLiteral("opacity")).toDouble(1));
+            sources.append(sourceRow);
+        }
+    }
+
+    m_scenes = scenes;
+    m_sources = sources;
+    m_activeScene = active;
+    m_activeSceneName = activeName;
+    m_collectionJsonText = json;
+    m_collectionRefreshAttempts = 0;
+    if (m_collectionStatus.isEmpty()
+        || m_collectionStatus.startsWith(QLatin1String("collection_json"))) {
+        m_collectionStatus = QStringLiteral("%1 scene(s) · %2 source(s) in active scene")
+                                 .arg(m_scenes.size())
+                                 .arg(m_sources.size());
+    }
+
+    emit collectionChanged();
+    return true;
+}
+
+bool EngineBridge::enqueueMutation(const QString &label,
+                                   const std::function<qint32()> &operation)
+{
+    if (m_engine == nullptr) {
+        recordMutationError(label, FERROUS_E_NOT_RUNNING);
+        return false;
+    }
+    // Keep submission order: if another command is already waiting, queue this
+    // one behind it rather than interleaving engine calls.
+    if (!m_pendingMutations.isEmpty()) {
+        m_pendingMutations.append(operation);
+        m_collectionStatus = label + QStringLiteral(" queued");
+        emit collectionChanged();
+        return true;
+    }
+
+    const qint32 code = operation();
+    if (code == FERROUS_OK) {
+        m_collectionStatus = label + QStringLiteral(" OK");
+        refreshCollection();
+        return true;
+    }
+    if (code == FERROUS_E_BUSY || code == FERROUS_E_AGAIN) {
+        m_pendingMutations.append(operation);
+        m_mutationAttempts = 0;
+        m_collectionStatus = label + QStringLiteral(" %1 (retrying)").arg(codeText(code));
+        m_mutationTimer.start();
+        emit collectionChanged();
+        return true;
+    }
+    recordMutationError(label, code);
+    return false;
+}
+
+void EngineBridge::processMutations()
+{
+    m_mutationTimer.stop();
+    if (m_engine == nullptr) {
+        m_pendingMutations.clear();
+        return;
+    }
+
+    while (!m_pendingMutations.isEmpty()) {
+        const qint32 code = m_pendingMutations.constFirst()();
+        if (code == FERROUS_OK) {
+            m_pendingMutations.removeFirst();
+            m_mutationAttempts = 0;
+            refreshCollection();
+            continue;
+        }
+        if (code == FERROUS_E_BUSY || code == FERROUS_E_AGAIN) {
+            if (++m_mutationAttempts <= 40) {
+                m_mutationTimer.start();
+                return;
+            }
+            m_pendingMutations.removeFirst();
+            m_mutationAttempts = 0;
+            recordMutationError(QStringLiteral("mutation"), code);
+            continue;
+        }
+        m_pendingMutations.removeFirst();
+        m_mutationAttempts = 0;
+        recordMutationError(QStringLiteral("mutation"), code);
+    }
+    emit collectionChanged();
+}
+
+void EngineBridge::recordMutationError(const QString &label, qint32 code)
+{
+    QString message = threadError();
+    if (message.isEmpty())
+        message = engineError();
+    m_collectionStatus = label + QStringLiteral(" failed: ") + codeText(code);
+    m_lastError = m_collectionStatus;
+    if (!message.isEmpty())
+        m_lastError += QStringLiteral(" — ") + message;
+    qWarning().noquote() << "[collection]" << m_lastError;
+    emit collectionChanged();
+    emit statusChanged();
+}
+
+bool EngineBridge::addScene(const QString &name)
+{
+    if (m_sceneAdd == nullptr) {
+        recordMutationError(QStringLiteral("add scene"), FERROUS_E_UNSUPPORTED);
+        return false;
+    }
+    const QString sceneName = name.trimmed().isEmpty()
+        ? QStringLiteral("Scene %1").arg(m_scenes.size() + 1)
+        : name.trimmed();
+    const QByteArray utf8 = sceneName.toUtf8();
+    return enqueueMutation(QStringLiteral("add scene '%1'").arg(sceneName), [this, utf8]() {
+        quint32 index = 0;
+        return m_sceneAdd(m_engine, utf8.constData(), &index);
+    });
+}
+
+bool EngineBridge::removeScene(int index)
+{
+    if (m_sceneRemove == nullptr) {
+        recordMutationError(QStringLiteral("remove scene"), FERROUS_E_UNSUPPORTED);
+        return false;
+    }
+    return enqueueMutation(QStringLiteral("remove scene %1").arg(index),
+                           [this, index]() { return m_sceneRemove(m_engine, quint32(index)); });
+}
+
+bool EngineBridge::renameScene(int index, const QString &name)
+{
+    if (m_sceneRename == nullptr) {
+        recordMutationError(QStringLiteral("rename scene"), FERROUS_E_UNSUPPORTED);
+        return false;
+    }
+    const QByteArray utf8 = name.toUtf8();
+    return enqueueMutation(QStringLiteral("rename scene %1").arg(index),
+                           [this, index, utf8]() {
+                               return m_sceneRename(m_engine, quint32(index), utf8.constData());
+                           });
+}
+
+bool EngineBridge::moveScene(int from, int to)
+{
+    if (m_sceneMove == nullptr) {
+        recordMutationError(QStringLiteral("move scene"), FERROUS_E_UNSUPPORTED);
+        return false;
+    }
+    return enqueueMutation(QStringLiteral("move scene %1 -> %2").arg(from).arg(to),
+                           [this, from, to]() {
+                               return m_sceneMove(m_engine, quint32(from), quint32(to));
+                           });
+}
+
+bool EngineBridge::setActiveScene(int index)
+{
+    if (m_sceneSetCurrent == nullptr) {
+        recordMutationError(QStringLiteral("set active scene"), FERROUS_E_UNSUPPORTED);
+        return false;
+    }
+    return enqueueMutation(QStringLiteral("set active scene %1").arg(index),
+                           [this, index]() {
+                               return m_sceneSetCurrent(m_engine, quint32(index));
+                           });
+}
+
+bool EngineBridge::addSource(const QString &kind, const QString &name)
+{
+    const QString item = itemJsonForKind(kind, name);
+    if (item.isEmpty()) {
+        recordMutationError(QStringLiteral("add source '%1'").arg(kind), FERROUS_E_INVALID);
+        return false;
+    }
+    return addSourceJson(m_activeScene, item);
+}
+
+bool EngineBridge::addSourceJson(int scene, const QString &itemJson)
+{
+    if (m_sourceAdd == nullptr) {
+        recordMutationError(QStringLiteral("add source"), FERROUS_E_UNSUPPORTED);
+        return false;
+    }
+    const QByteArray utf8 = itemJson.toUtf8();
+    return enqueueMutation(QStringLiteral("add source to scene %1").arg(scene),
+                           [this, scene, utf8]() {
+                               quint64 id = 0;
+                               return m_sourceAdd(m_engine, quint32(scene), utf8.constData(), &id);
+                           });
+}
+
+bool EngineBridge::removeSource(qulonglong id)
+{
+    if (m_sourceRemove == nullptr) {
+        recordMutationError(QStringLiteral("remove source"), FERROUS_E_UNSUPPORTED);
+        return false;
+    }
+    return enqueueMutation(QStringLiteral("remove source %1").arg(id),
+                           [this, id]() { return m_sourceRemove(m_engine, quint64(id)); });
+}
+
+bool EngineBridge::renameSource(qulonglong id, const QString &name)
+{
+    if (m_sourceUpdate == nullptr) {
+        recordMutationError(QStringLiteral("rename source"), FERROUS_E_UNSUPPORTED);
+        return false;
+    }
+    const QJsonObject patch { { "name", name } };
+    const QByteArray utf8 = QJsonDocument(patch).toJson(QJsonDocument::Compact);
+    return enqueueMutation(QStringLiteral("rename source %1").arg(id),
+                           [this, id, utf8]() {
+                               return m_sourceUpdate(m_engine, quint64(id), utf8.constData());
+                           });
+}
+
+bool EngineBridge::moveSource(qulonglong id, int index)
+{
+    if (m_sourceMove == nullptr) {
+        recordMutationError(QStringLiteral("move source"), FERROUS_E_UNSUPPORTED);
+        return false;
+    }
+    // Capture the active scene now: a queued retry must not follow a later
+    // scene switch.
+    const quint32 scene = quint32(m_activeScene);
+    return enqueueMutation(QStringLiteral("move source %1 -> %2").arg(id).arg(index),
+                           [this, id, index, scene]() {
+                               return m_sourceMove(m_engine, quint64(id), scene,
+                                                   quint32(index));
+                           });
+}
+
+bool EngineBridge::setSourceVisible(qulonglong id, bool visible)
+{
+    if (m_sourceSetVisible == nullptr) {
+        recordMutationError(QStringLiteral("set source visible"), FERROUS_E_UNSUPPORTED);
+        return false;
+    }
+    return enqueueMutation(QStringLiteral("set source %1 visible=%2").arg(id).arg(visible),
+                           [this, id, visible]() {
+                               return m_sourceSetVisible(m_engine, quint64(id),
+                                                         quint8(visible ? 1 : 0));
+                           });
+}
+
+bool EngineBridge::setSourceTransform(qulonglong id, double x, double y, double scale,
+                                      double opacity)
+{
+    if (m_sourceUpdate == nullptr) {
+        recordMutationError(QStringLiteral("set source transform"), FERROUS_E_UNSUPPORTED);
+        return false;
+    }
+    const QJsonObject transform {
+        { "x", x },
+        { "y", y },
+        { "scale_x", scale },
+        { "scale_y", scale },
+        { "opacity", qBound(0.0, opacity, 1.0) },
+    };
+    const QJsonObject patch { { "transform", transform } };
+    const QByteArray utf8 = QJsonDocument(patch).toJson(QJsonDocument::Compact);
+    return enqueueMutation(QStringLiteral("transform source %1").arg(id),
+                           [this, id, utf8]() {
+                               return m_sourceUpdate(m_engine, quint64(id), utf8.constData());
+                           });
+}
+
+bool EngineBridge::updateSourceJson(qulonglong id, const QString &itemJson)
+{
+    if (m_sourceUpdate == nullptr) {
+        recordMutationError(QStringLiteral("update source"), FERROUS_E_UNSUPPORTED);
+        return false;
+    }
+    const QByteArray utf8 = itemJson.toUtf8();
+    return enqueueMutation(QStringLiteral("update source %1").arg(id),
+                           [this, id, utf8]() {
+                               return m_sourceUpdate(m_engine, quint64(id), utf8.constData());
+                           });
+}
+
+QString EngineBridge::sourceInfo(qulonglong id)
+{
+    QJsonObject object {
+        { "id", static_cast<double>(id) },
+        { "ok", false },
+        { "code", FERROUS_E_UNSUPPORTED },
+        { "width", 0 },
+        { "height", 0 },
+    };
+    if (m_sourceInfoFn == nullptr)
+        return QString::fromUtf8(QJsonDocument(object).toJson(QJsonDocument::Compact));
+
+    quint32 width = 0;
+    quint32 height = 0;
+    char *raw = nullptr;
+    const qint32 code = m_sourceInfoFn(m_engine, quint64(id), &width, &height, &raw);
+    object.insert(QStringLiteral("ok"), code == FERROUS_OK);
+    object.insert(QStringLiteral("code"), code);
+    object.insert(QStringLiteral("width"), static_cast<int>(width));
+    object.insert(QStringLiteral("height"), static_cast<int>(height));
+    if (raw != nullptr) {
+        object.insert(QStringLiteral("error"), QString::fromUtf8(raw));
+        if (m_stringFree != nullptr)
+            m_stringFree(raw);
+    } else if (code != FERROUS_OK) {
+        object.insert(QStringLiteral("error"), threadError());
+    }
+    return QString::fromUtf8(QJsonDocument(object).toJson(QJsonDocument::Compact));
+}
+
+bool EngineBridge::saveCollectionTo(const QString &path)
+{
+    if (m_engine == nullptr) {
+        recordMutationError(QStringLiteral("save collection"), FERROUS_E_NOT_RUNNING);
+        return false;
+    }
+    // Read a fresh copy so the file matches the engine, not a stale cached one.
+    refreshCollection();
+    if (m_collectionJsonText.isEmpty()) {
+        recordMutationError(QStringLiteral("save collection"), FERROUS_E_INVALID);
+        return false;
+    }
+
+    const QFileInfo info(path);
+    if (!QDir().mkpath(info.absolutePath())) {
+        recordMutationError(QStringLiteral("save collection"), FERROUS_E_INVALID);
+        return false;
+    }
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly)) {
+        recordMutationError(QStringLiteral("save collection"), FERROUS_E_INVALID);
+        return false;
+    }
+    const QByteArray bytes = m_collectionJsonText.toUtf8();
+    if (file.write(bytes) != bytes.size() || !file.commit()) {
+        recordMutationError(QStringLiteral("save collection"), FERROUS_E_INVALID);
+        return false;
+    }
+    m_collectionStatus = QStringLiteral("saved %1 (%2 bytes)")
+                             .arg(info.fileName())
+                             .arg(bytes.size());
+    qInfo().noquote() << "[collection] saved" << QDir::toNativeSeparators(path)
+                      << bytes.size() << "bytes";
+    emit collectionChanged();
+    return true;
 }
 
 void EngineBridge::pollEvents()
@@ -906,6 +1469,12 @@ void EngineBridge::handleEvent(const FerrousEvent &event, const QString &payload
 
     if (message.isEmpty())
         message = kind;
+
+    // Keep the structured scene/source panels in step with engine-side
+    // changes. Dropped-event notices carry no collection change and can repeat.
+    if (m_ready && event.kind != FERROUS_EV_EVENTS_DROPPED)
+        refreshCollection();
+
     appendEventLog(kind, message, error);
 }
 

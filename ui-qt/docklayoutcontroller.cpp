@@ -32,7 +32,7 @@
 namespace {
 
 constexpr const char *kSchema = "ferrous.dock-layout";
-constexpr int kSchemaVersion = 1;
+constexpr int kSchemaVersion = 2;
 constexpr const char *kMainWindowName = "FerrousMain";
 
 QString kddwVersion()
@@ -44,10 +44,14 @@ QString dockTitle(const QString &name)
 {
     if (name == QStringLiteral("scenes"))
         return QStringLiteral("Scenes");
+    if (name == QStringLiteral("sources"))
+        return QStringLiteral("Sources");
     if (name == QStringLiteral("preview"))
         return QStringLiteral("Preview");
     if (name == QStringLiteral("controls"))
         return QStringLiteral("Controls");
+    if (name == QStringLiteral("properties"))
+        return QStringLiteral("Properties");
     if (name == QStringLiteral("mixer"))
         return QStringLiteral("Mixer");
     if (name == QStringLiteral("stats"))
@@ -80,8 +84,9 @@ void DockLayoutController::setStoragePath(const QString &path)
 
 QStringList DockLayoutController::panelNames()
 {
-    return { QStringLiteral("scenes"), QStringLiteral("preview"),
-             QStringLiteral("controls"), QStringLiteral("mixer"),
+    return { QStringLiteral("scenes"), QStringLiteral("sources"),
+             QStringLiteral("preview"), QStringLiteral("controls"),
+             QStringLiteral("properties"), QStringLiteral("mixer"),
              QStringLiteral("stats"), QStringLiteral("performance") };
 }
 
@@ -301,7 +306,7 @@ bool DockLayoutController::validateEnvelope(const QJsonObject &envelope, QString
             return false;
     }
 
-    // The Ferrous manifest is canonical: all six panels must be present and
+    // The Ferrous manifest is canonical: all eight panels must be present and
     // uniquely described.
     const QJsonArray panels = envelope.value("workspace").toObject().value("panels").toArray();
     if (panels.size() != manifest.size())
@@ -677,6 +682,33 @@ bool DockLayoutController::dockPanel(const QString &name)
     if (dock->isFloating() && !dock->setFloating(false))
         return false;
     return !dock->isFloating();
+}
+
+int DockLayoutController::panelWidth(const QString &name) const
+{
+    auto *dock = KDDockWidgets::DockRegistry::self()->dockByName(name);
+    if (!dock || dock->isFloating())
+        return 0;
+    return dock->sizeInLayout().width();
+}
+
+bool DockLayoutController::resizePanel(const QString &name, int left, int top, int right,
+                                       int bottom)
+{
+    auto *dock = KDDockWidgets::DockRegistry::self()->dockByName(name);
+    if (!dock || dock->isFloating()) {
+        setStatus(QStringLiteral("resize failed"),
+                  QStringLiteral("panel '%1' is not docked").arg(name));
+        return false;
+    }
+    const auto before = dock->sizeInLayout();
+    dock->resizeInLayout(left, top, right, bottom);
+    const auto after = dock->sizeInLayout();
+    qInfo().noquote() << "[layout] resize" << name
+                      << QStringLiteral("%1x%2 -> %3x%4")
+                             .arg(before.width()).arg(before.height())
+                             .arg(after.width()).arg(after.height());
+    return true;
 }
 
 QString DockLayoutController::layoutSummary() const

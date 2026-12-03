@@ -51,6 +51,11 @@ qt_add_qml_module(ferrous_qt
         Toolbar.qml
         ScenesPanel.qml
         SceneRow.qml
+        SourcesPanel.qml
+        SourceRow.qml
+        PropertiesPanel.qml
+        TransformRow.qml
+        RenameDialog.qml
         PreviewPanel.qml
         ControlsPanel.qml
         MixerPanel.qml

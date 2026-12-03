@@ -71,6 +71,11 @@ public:
     Q_INVOKABLE bool tabPanel(const QString &dock, const QString &into);
     Q_INVOKABLE bool floatPanel(const QString &name);
     Q_INVOKABLE bool dockPanel(const QString &name);
+    // Geometry helper: KDDW's nested OnBottom splits can inherit a collapsed
+    // width. The shell measures a panel after first layout and nudges the
+    // centre preview to restore the intended default column width.
+    Q_INVOKABLE int panelWidth(const QString &name) const;
+    Q_INVOKABLE bool resizePanel(const QString &name, int left, int top, int right, int bottom);
     Q_INVOKABLE QString panelReport() const;
     Q_INVOKABLE QString layoutSummary() const;
 

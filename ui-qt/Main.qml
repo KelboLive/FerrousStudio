@@ -46,6 +46,10 @@ ApplicationWindow {
     property int verifyWaitTicks: 0
     property string toastText: ""
     property bool toastError: false
+    // Source selected in SourcesPanel and edited by PropertiesPanel.
+    property real selectedSourceId: -1
+    // --verify evidence overlay: the collection JSON written to the verify dir.
+    property bool collectionEvidenceVisible: false
     // false = shared texture + QSG item (default); true = child-HWND fallback.
     property bool nativeFallback: false
 
@@ -61,13 +65,30 @@ ApplicationWindow {
         dockArea.addDockWidget(previewDw, KDDW.KDDockWidgets.Location_OnRight);
         dockArea.addDockWidget(scenesDw, KDDW.KDDockWidgets.Location_OnLeft, previewDw,
                                Qt.size(250, 0));
+        dockArea.addDockWidget(sourcesDw, KDDW.KDDockWidgets.Location_OnBottom, scenesDw,
+                               Qt.size(250, 300));
         dockArea.addDockWidget(controlsDw, KDDW.KDDockWidgets.Location_OnRight, previewDw,
                                Qt.size(340, 0));
+        dockArea.addDockWidget(propertiesDw, KDDW.KDDockWidgets.Location_OnBottom, controlsDw,
+                               Qt.size(340, 300));
         dockArea.addDockWidget(mixerDw, KDDW.KDDockWidgets.Location_OnBottom, previewDw,
                                Qt.size(0, 195));
         dockArea.addDockWidget(statsDw, KDDW.KDDockWidgets.Location_OnRight, mixerDw,
                                Qt.size(300, 0));
         statsDw.addDockWidgetAsTab(performanceDw);
+    }
+
+    // KDDW's nested bottom split can collapse the left/right column to the
+    // guest's minimum width. Measure after the first layout and nudge the
+    // centre preview so the default 250 px Scenes/Sources and 340 px
+    // Controls/Properties columns match the manifest.
+    function fitDefaultColumns() {
+        const left = dockLayout.panelWidth("scenes")
+        if (left > 0 && left < 250)
+            dockLayout.resizePanel("preview", left - 250, 0, 0, 0)
+        const right = dockLayout.panelWidth("controls")
+        if (right > 0 && right < 340)
+            dockLayout.resizePanel("preview", 0, 0, right - 340, 0)
     }
 
     background: Item {
@@ -138,6 +159,90 @@ ApplicationWindow {
                 font.pixelSize: 10
                 elide: Text.ElideRight
                 width: Math.min(implicitWidth, 520)
+            }
+        }
+    }
+
+    // --verify collection evidence: the exact JSON written to
+    // <verify-dir>/collection.json, shown over the live workspace so it appears
+    // in the same root-window screenshot as the populated panels.
+    Rectangle {
+        id: collectionEvidence
+
+        visible: root.collectionEvidenceVisible
+        z: 1500
+        anchors.centerIn: parent
+        width: Math.min(980, root.width - 120)
+        height: Math.min(680, root.height - 140)
+        radius: Theme.radius
+        color: Theme.surface
+        border.width: 1
+        border.color: Theme.accentDim
+
+        ColumnLayout {
+            anchors.fill: parent
+            anchors.margins: Theme.pad
+            spacing: Theme.gap
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
+                Text {
+                    Layout.fillWidth: true
+                    text: "COLLECTION JSON · " + verifyDir + "/collection.json"
+                    color: Theme.text
+                    font.family: Theme.monoFont
+                    font.pixelSize: 11
+                    elide: Text.ElideMiddle
+                }
+
+                FerrousButton {
+                    text: "Close"
+                    compact: true
+                    onClicked: root.collectionEvidenceVisible = false
+                }
+            }
+
+            Rectangle { Layout.fillWidth: true; height: 1; color: Theme.lineSoft }
+
+            ScrollView {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                clip: true
+
+                TextArea {
+                    readOnly: true
+                    selectByMouse: true
+                    wrapMode: TextEdit.NoWrap
+                    color: Theme.muted
+                    font.family: Theme.monoFont
+                    font.pixelSize: 10
+                    text: {
+                        if (!root.collectionEvidenceVisible)
+                            return ""
+                        try {
+                            return JSON.stringify(JSON.parse(engineBridge.collectionJson), null, 2)
+                        } catch (error) {
+                            return engineBridge.collectionJson
+                        }
+                    }
+                    background: Rectangle {
+                        color: Theme.panel
+                        radius: Theme.radiusSm
+                        border.width: 1
+                        border.color: Theme.border
+                    }
+                }
+            }
+
+            Text {
+                Layout.fillWidth: true
+                text: engineBridge.collectionStatus
+                color: Theme.faint
+                font.family: Theme.monoFont
+                font.pixelSize: 9
+                elide: Text.ElideRight
             }
         }
     }
@@ -218,7 +323,21 @@ ApplicationWindow {
                 objectName: "dw-scenes"
 
                 ScenesPanel {
+                    id: scenesPanel
                     onSceneActivated: function (name) { root.sceneName = name }
+                }
+            }
+
+            KDDW.DockWidget {
+                id: sourcesDw
+                uniqueName: "sources"
+                title: "Sources"
+                objectName: "dw-sources"
+
+                SourcesPanel {
+                    id: sourcesPanel
+                    selectedSourceId: root.selectedSourceId
+                    onSourceSelected: function (sourceId) { root.selectedSourceId = sourceId }
                 }
             }
 
@@ -245,6 +364,18 @@ ApplicationWindow {
                 ControlsPanel {
                     id: controlsPanel
                     sceneName: root.sceneName
+                }
+            }
+
+            KDDW.DockWidget {
+                id: propertiesDw
+                uniqueName: "properties"
+                title: "Properties"
+                objectName: "dw-properties"
+
+                PropertiesPanel {
+                    id: propertiesPanel
+                    selectedSourceId: root.selectedSourceId
                 }
             }
 
@@ -284,7 +415,6 @@ ApplicationWindow {
 
     Component.onCompleted: {
         buildDefaultLayout()
-        dockLayout.captureDefault()
 
         // Attach the optional native fallback once the QML tree (and
         // previewArea) exists. It starts disabled: the shared texture is the
@@ -293,14 +423,25 @@ ApplicationWindow {
         previewBridge.attach(root, previewPanel.previewItem)
         sharedPreview.enabled = !root.nativeFallback
 
-        // Normal and --verify-restore runs load the saved envelope. The
-        // --verify run deliberately starts from the default layout so it can
-        // capture the documented default state first.
-        if (!verifyMode && !benchMode)
-            dockLayout.restoreOnStartup()
-
         if (verifyMode || verifyRestoreMode)
             root.requestActivate()
+
+        startupLayoutTimer.start()
+    }
+
+    // First layout pass: fix the nested-split column widths, capture the
+    // canonical default, then (for normal and restore runs) load the saved
+    // envelope. --verify deliberately keeps the default layout.
+    Timer {
+        id: startupLayoutTimer
+        interval: 60
+        repeat: false
+        onTriggered: {
+            root.fitDefaultColumns()
+            dockLayout.captureDefault()
+            if (!verifyMode && !benchMode)
+                dockLayout.restoreOnStartup()
+        }
     }
 
     // Automated evidence run: wait for the engine and the first shared-texture
@@ -469,6 +610,90 @@ ApplicationWindow {
                 console.log("[verify] preview redocked:", dockLayout.panelReport())
                 break
             case 35:
+                // Engine-backed scene/source evidence. Build a small collection
+                // through the FFI only (no profile or collection file is read).
+                root.selectedSourceId = -1
+                engineBridge.addScene("Interview")
+                engineBridge.addScene("Gameplay")
+                if (scenesPanel)
+                    scenesPanel.selectScene(0)
+                engineBridge.addSource("color", "Hero Color")
+                engineBridge.addSource("test_pattern", "Bars")
+                engineBridge.addSource("display_capture", "Screen")
+                engineBridge.addSource("application_audio", "Game Audio")
+                console.log("[verify] fixture scenes:", engineBridge.scenes.length,
+                            "sources in", engineBridge.activeSceneName + ":",
+                            engineBridge.sources.length,
+                            "status:", engineBridge.collectionStatus)
+                break
+            case 36:
+                if (sourcesPanel)
+                    sourcesPanel.selectIndex(1)
+                previewBridge.capture("21-scenes-populated")
+                break
+            case 37:
+                previewBridge.capture("22-source-selected")
+                console.log("[verify] selected source:",
+                            root.selectedSourceId,
+                            "properties:", propertiesPanel
+                                          ? propertiesPanel.infoText : "")
+                break
+            case 38:
+                if (sourcesPanel)
+                    sourcesPanel.beginRenameSelected()
+                previewBridge.capture("23-rename-dialog")
+                break
+            case 39:
+                if (sourcesPanel)
+                    sourcesPanel.applyRename("Hero Color Main")
+                previewBridge.capture("24-renamed")
+                console.log("[verify] renamed source:", engineBridge.sources.length,
+                            "status:", engineBridge.collectionStatus)
+                break
+            case 40:
+                if (sourcesPanel)
+                    sourcesPanel.toggleSelectedVisibility()
+                previewBridge.capture("25-visibility-off")
+                console.log("[verify] visibility toggled:", engineBridge.collectionStatus)
+                break
+            case 41:
+                if (propertiesPanel)
+                    propertiesPanel.setTransform(120, 80, 1.35, 0.55)
+                previewBridge.capture("26-transform-change")
+                console.log("[verify] transform:", engineBridge.collectionStatus)
+                break
+            case 42:
+                // Exercise drag-reorder paths without changing the final order:
+                // move the selected source to the top and back, then a scene
+                // one position and back.
+                if (engineBridge.scenes.length >= 3) {
+                    engineBridge.moveScene(2, 1)
+                    engineBridge.moveScene(1, 2)
+                }
+                {
+                    let heroId = -1
+                    for (let i = 0; i < engineBridge.sources.length; ++i) {
+                        if (engineBridge.sources[i].name === "Hero Color Main")
+                            heroId = Number(engineBridge.sources[i].id)
+                    }
+                    if (heroId > 0 && engineBridge.sources.length > 1) {
+                        engineBridge.moveSource(heroId, 0)
+                        engineBridge.moveSource(heroId, 1)
+                    }
+                }
+                console.log("[verify] reorder:", engineBridge.collectionStatus,
+                            "scenes:", engineBridge.scenes.length,
+                            "sources:", engineBridge.sources.length)
+                if (!engineBridge.saveCollectionTo(verifyDir + "/collection.json"))
+                    console.warn("[verify] save collection failed:", engineBridge.lastError)
+                root.collectionEvidenceVisible = true
+                previewBridge.capture("27-collection-json")
+                console.log("[verify] collection saved:", verifyDir + "/collection.json",
+                            "scene count:", engineBridge.scenes.length,
+                            "source count:", engineBridge.sources.length)
+                break
+            case 43:
+                root.collectionEvidenceVisible = false
                 verifyTimer.stop()
                 Qt.quit()
                 break

@@ -6,8 +6,12 @@
 #include <QString>
 #include <QStringList>
 #include <QTimer>
+#include <QVariantList>
+#include <QVariantMap>
 
 #include <ferrous.h>
+
+#include <functional>
 
 // Runtime bridge to the Rust engine FFI (ferrous_ffi.dll).
 //
@@ -59,6 +63,17 @@ class EngineBridge final : public QObject
     Q_PROPERTY(bool lastEventError READ lastEventError NOTIFY eventsChanged)
     Q_PROPERTY(QStringList eventLog READ eventLog NOTIFY eventsChanged)
 
+    // Engine scene collection, parsed from ferrous_engine_collection_json().
+    // `scenes` is the whole list (each entry carries index/id/name/active/
+    // sourceCount); `sources` is the active scene's item list in engine order
+    // (bottom-most first) with id/name/kind/visible/locked and the transform.
+    Q_PROPERTY(QVariantList scenes READ scenes NOTIFY collectionChanged)
+    Q_PROPERTY(QVariantList sources READ sources NOTIFY collectionChanged)
+    Q_PROPERTY(int activeScene READ activeScene NOTIFY collectionChanged)
+    Q_PROPERTY(QString activeSceneName READ activeSceneName NOTIFY collectionChanged)
+    Q_PROPERTY(QString collectionJson READ collectionJson NOTIFY collectionChanged)
+    Q_PROPERTY(QString collectionStatus READ collectionStatus NOTIFY collectionChanged)
+
 public:
     explicit EngineBridge(QObject *parent = nullptr);
     ~EngineBridge() override;
@@ -92,6 +107,43 @@ public:
     bool lastEventError() const { return m_lastEventError; }
     QStringList eventLog() const { return m_eventLog; }
 
+    QVariantList scenes() const { return m_scenes; }
+    QVariantList sources() const { return m_sources; }
+    int activeScene() const { return m_activeScene; }
+    QString activeSceneName() const { return m_activeSceneName; }
+    QString collectionJson() const { return m_collectionJsonText; }
+    QString collectionStatus() const { return m_collectionStatus; }
+
+    // Re-read ferrous_engine_collection_json() and rebuild `scenes`/`sources`.
+    // Called on engine events and after every successful mutation; also exposed
+    // for the UI's explicit refresh.
+    Q_INVOKABLE bool refreshCollection();
+
+    // Scene CRUD (indices are positions in the current collection).
+    Q_INVOKABLE bool addScene(const QString &name = QString());
+    Q_INVOKABLE bool removeScene(int index);
+    Q_INVOKABLE bool renameScene(int index, const QString &name);
+    Q_INVOKABLE bool moveScene(int from, int to);
+    Q_INVOKABLE bool setActiveScene(int index);
+
+    // Source CRUD. `addSource` builds the small item JSON for one of the four
+    // menu kinds (color, test_pattern, display_capture, application_audio);
+    // `addSourceJson` accepts a full item object.
+    Q_INVOKABLE bool addSource(const QString &kind, const QString &name = QString());
+    Q_INVOKABLE bool addSourceJson(int scene, const QString &itemJson);
+    Q_INVOKABLE bool removeSource(qulonglong id);
+    Q_INVOKABLE bool renameSource(qulonglong id, const QString &name);
+    Q_INVOKABLE bool moveSource(qulonglong id, int index);
+    Q_INVOKABLE bool setSourceVisible(qulonglong id, bool visible);
+    Q_INVOKABLE bool setSourceTransform(qulonglong id, double x, double y, double scale,
+                                        double opacity);
+    Q_INVOKABLE bool updateSourceJson(qulonglong id, const QString &itemJson);
+
+    // ferrous_source_info() as JSON: {id, ok, code, width, height, error}.
+    Q_INVOKABLE QString sourceInfo(qulonglong id);
+    // Write collectionJson() to `path` atomically (the FFI cannot save: no path).
+    Q_INVOKABLE bool saveCollectionTo(const QString &path);
+
     // Re-run discovery: destroys the current engine, reloads the DLL, verifies
     // the ABI and creates a fresh engine. Exposed as the status-bar Re-scan.
     // destroy() joins an in-flight async start/apply before returning.
@@ -110,6 +162,7 @@ public:
 signals:
     void statusChanged();
     void eventsChanged();
+    void collectionChanged();
     void eventLogged(const QString &kind, const QString &message, bool error);
 
 private:
@@ -130,6 +183,17 @@ private:
     using PollEventFn = int (*)(FerrousEngine *, FerrousEvent *);
     using StringFreeFn = void (*)(char *);
     using ThreadLastErrorFn = qint32 (*)(char *, size_t);
+    using SceneAddFn = qint32 (*)(FerrousEngine *, const char *, quint32 *);
+    using SceneRemoveFn = qint32 (*)(FerrousEngine *, quint32);
+    using SceneRenameFn = qint32 (*)(FerrousEngine *, quint32, const char *);
+    using SceneMoveFn = qint32 (*)(FerrousEngine *, quint32, quint32);
+    using SceneSetCurrentFn = qint32 (*)(FerrousEngine *, quint32);
+    using SourceAddFn = qint32 (*)(FerrousEngine *, quint32, const char *, quint64 *);
+    using SourceUpdateFn = qint32 (*)(FerrousEngine *, quint64, const char *);
+    using SourceRemoveFn = qint32 (*)(FerrousEngine *, quint64);
+    using SourceMoveFn = qint32 (*)(FerrousEngine *, quint64, quint32, quint32);
+    using SourceSetVisibleFn = qint32 (*)(FerrousEngine *, quint64, quint8);
+    using SourceInfoFn = qint32 (*)(FerrousEngine *, quint64, quint32 *, quint32 *, char **);
 
     void reset();
     void fail(const QString &status, const QString &detail);
@@ -144,6 +208,16 @@ private:
     void appendEventLog(const QString &kind, const QString &message, bool error);
     QString engineError() const;
     QString threadError() const;
+
+    // Collection helpers. Mutations that hit FERROUS_E_BUSY/_AGAIN are queued
+    // and retried (short 120 ms timer) instead of failing the UI; commands stay
+    // in submission order.
+    bool enqueueMutation(const QString &label, const std::function<qint32()> &operation);
+    void processMutations();
+    void scheduleCollectionRefresh();
+    void recordMutationError(const QString &label, qint32 code);
+    static QString sourceKindLabel(const QString &kind);
+    static QString itemJsonForKind(const QString &kind, const QString &name);
 
     QLibrary *m_library = nullptr;
     VersionStringFn m_versionString = nullptr;
@@ -163,12 +237,25 @@ private:
     PollEventFn m_pollEvent = nullptr;
     StringFreeFn m_stringFree = nullptr;
     ThreadLastErrorFn m_threadLastError = nullptr;
+    SceneAddFn m_sceneAdd = nullptr;
+    SceneRemoveFn m_sceneRemove = nullptr;
+    SceneRenameFn m_sceneRename = nullptr;
+    SceneMoveFn m_sceneMove = nullptr;
+    SceneSetCurrentFn m_sceneSetCurrent = nullptr;
+    SourceAddFn m_sourceAdd = nullptr;
+    SourceUpdateFn m_sourceUpdate = nullptr;
+    SourceRemoveFn m_sourceRemove = nullptr;
+    SourceMoveFn m_sourceMove = nullptr;
+    SourceSetVisibleFn m_sourceSetVisible = nullptr;
+    SourceInfoFn m_sourceInfoFn = nullptr;
 
     FerrousEngine *m_engine = nullptr;
     QTimer m_statsTimer;
     QTimer m_pollTimer;
     QTimer m_settingsRetry;
     QTimer m_collectionRetry;
+    QTimer m_collectionRefreshTimer;
+    QTimer m_mutationTimer;
 
     QString m_status;
     QString m_detail;
@@ -191,6 +278,16 @@ private:
     bool m_settingsPending = false;
     int m_settingsRetryCount = 0;
     int m_collectionRetryCount = 0;
+    int m_collectionRefreshAttempts = 0;
+    int m_mutationAttempts = 0;
+
+    QVariantList m_scenes;
+    QVariantList m_sources;
+    int m_activeScene = 0;
+    QString m_activeSceneName;
+    QString m_collectionJsonText;
+    QString m_collectionStatus;
+    QList<std::function<qint32()>> m_pendingMutations;
 
     QStringList m_eventLog;
     QString m_lastEvent;
