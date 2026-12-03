@@ -398,6 +398,54 @@ unload the DLL while outputs may still be running.
   applies are refused while recording/streaming, and output jobs are serialised with applies;
   a future engine that allows pipeline restarts with live outputs would need a stop handle that
   outlives the `Engine` borrow.
+## Audio mixer
+
+The mixer is engine state, so it lives behind the same handle (`src/audio.rs`). Nothing is copied:
+volume, mute, tracks, monitor and delay are the engine's own atomics, and meters are its own
+`LevelTap`s. Calls never block (`FERROUS_E_AGAIN` while the engine starts, `FERROUS_E_BUSY` while
+settings apply) and are safe on the GUI thread, except `ferrous_audio_devices_json`, which asks the
+OS for its device lists: run it on a worker thread.
+
+| Need | Call |
+|---|---|
+| Per-frame poll (faders + meters + master) | `ferrous_audio_snapshot` |
+| Slow state, 1-4 Hz or on change (JSON) | `ferrous_audio_state_json` |
+| Device lists (JSON, worker thread) | `ferrous_audio_devices_json` |
+| One channel by index | `ferrous_audio_count`, `ferrous_audio_get` |
+| Controls | `ferrous_audio_set_volume`, `_set_muted`, `_set_tracks`, `_set_monitor`, `_set_delay_ms` |
+| Single-channel / master meters (tooling only) | `ferrous_audio_levels`, `ferrous_audio_master_levels` |
+
+Structs (`FerrousAudioChannel`, `FerrousAudioLevels`, `FerrousAudioStrip`) carry a `struct_size`;
+set it to `sizeof` before the call. A non-zero value smaller than ours is `FERROUS_E_INVALID`. The
+array stride passed to `ferrous_audio_snapshot` must equal `sizeof(FerrousAudioStrip)`.
+Channels have a `kind` (`FERROUS_AUDIO_KIND_DESKTOP/MIC/SOUNDBOARD/DEVICE/SOURCE`). Volume is
+linear 0..2 (1.0 = 0 dB), `monitor` is 0 off, 1 monitor only, 2 monitor and output, `tracks` is a
+6-bit mask. Unknown channel ids are `FERROUS_E_INVALID`.
+
+**Meters have exactly one consumer.** The engine's `LevelTap::take()` returns the peak/RMS since the
+previous call and resets it. In the Qt shell, call `ferrous_audio_snapshot` once per timer tick
+and nowhere else; a second reader (`ferrous_audio_levels`, `ferrous_audio_master_levels`) would
+split the signal between the two. `get`, `state_json` and the `held_*` peak-hold values are
+non-destructive.
+
+```cpp
+// MixerModel::poll(), driven by one QTimer on the GUI thread (30-60 Hz)
+std::vector<FerrousAudioStrip> strips(m_strips.capacity() ? m_strips.capacity() : 16);
+uint32_t count = 0;
+FerrousAudioLevels master{};
+master.struct_size = sizeof master;
+int32_t rc = ferrous_audio_snapshot(m_engine, strips.data(), sizeof(FerrousAudioStrip),
+                                    (uint32_t)strips.size(), &count, &master);
+if (rc == FERROUS_OK && count > strips.size()) {   // channels were added: grow and poll again
+    strips.resize(count);
+    rc = ferrous_audio_snapshot(m_engine, strips.data(), sizeof(FerrousAudioStrip),
+                                (uint32_t)strips.size(), &count, &master);
+}
+```
+
+There is **no solo**: the audio engine has no solo concept (the egui mixer's solo button is not
+wired to anything), so the ABI has none. Adding one means adding it to `ferrous-audio`'s mix loop
+first.
 
 ## Events
 
@@ -520,7 +568,8 @@ The shared preview is live: `ferrous_preview_shared_*` enables/disables the D3D1
 the current slot, and tracks generation leases. `ferrous_preview_set_config` applies the engine's
 normal preview sizing/rate settings.
 
-No audio, callback or log bridge entry points are exposed yet.
+The audio mixer (`ferrous_audio_*`, above) is live. No callback or log bridge entry points are
+exposed yet.
 
 ## Tests
 
@@ -528,6 +577,7 @@ No audio, callback or log bridge entry points are exposed yet.
 cargo test -p ferrous-ffi
 cargo clippy -p ferrous-ffi --all-targets -- -D warnings
 cargo fmt -p ferrous-ffi --check
+crates\ferrous-ffi\tests\header\check.bat   # MSVC: ferrous.h as C11 and C++17 (compile-only)
 ```
 
 Unit tests cover event mapping, queue ordering and overflow accounting, outputs event payloads,

@@ -10,6 +10,56 @@
 #include <stdlib.h>
 
 /**
+ * Channel kinds, in `FerrousAudioChannel::kind`.
+ */
+#define FERROUS_AUDIO_KIND_DESKTOP 0
+
+/**
+ * The Mic/Aux input.
+ */
+#define FERROUS_AUDIO_KIND_MIC 1
+
+/**
+ * The Soundboard channel.
+ */
+#define FERROUS_AUDIO_KIND_SOUNDBOARD 2
+
+/**
+ * An extra device channel from the audio settings (for example a GoXLR channel).
+ */
+#define FERROUS_AUDIO_KIND_DEVICE 3
+
+/**
+ * A channel fed by a source (media file, capture card); it disappears with its source.
+ */
+#define FERROUS_AUDIO_KIND_SOURCE 4
+
+/**
+ * Monitoring modes accepted by [`ferrous_audio_set_monitor`].
+ */
+#define FERROUS_AUDIO_MONITOR_OFF 0
+
+/**
+ * Play through the monitor device only (not into the outputs).
+ */
+#define FERROUS_AUDIO_MONITOR_ONLY 1
+
+/**
+ * Play through the monitor device and into the outputs.
+ */
+#define FERROUS_AUDIO_MONITOR_AND_OUTPUT 2
+
+/**
+ * Capacity of `FerrousAudioChannel::id`, including the NUL.
+ */
+#define FERROUS_AUDIO_ID_LEN 64
+
+/**
+ * Capacity of `FerrousAudioChannel::name`, including the NUL.
+ */
+#define FERROUS_AUDIO_NAME_LEN 128
+
+/**
  * ABI generation. Bumped on incompatible layout or signature changes.
  *
  * Encoding: `major << 16 | minor`. The shell refuses to load a handle whose
@@ -62,6 +112,85 @@ typedef struct FerrousEngine FerrousEngine;
  * An FFI result code. Negative values are errors, `FERROUS_OK` is success.
  */
 typedef int32_t FerrousCode;
+
+/**
+ * One mixer channel's state (non-destructive). Set `struct_size` to `sizeof` before the call.
+ */
+typedef struct FerrousAudioChannel {
+    uint32_t struct_size;
+    /**
+     * Bitmask of the tracks (bit 0 = track 1) the channel is mixed into.
+     */
+    uint32_t tracks;
+    /**
+     * Sync offset in milliseconds.
+     */
+    uint32_t delay_ms;
+    /**
+     * Fader, linear, 0.0..=2.0 (1.0 = 0 dB).
+     */
+    float volume;
+    /**
+     * Peak-hold of the last chunk after filters and gain (decays; non-destructive).
+     */
+    float peak;
+    /**
+     * `FERROUS_AUDIO_KIND_*`.
+     */
+    uint8_t kind;
+    uint8_t muted;
+    /**
+     * Something is actually feeding the channel.
+     */
+    uint8_t active;
+    /**
+     * `FERROUS_AUDIO_MONITOR_*`.
+     */
+    uint8_t monitor;
+    /**
+     * Stable id, NUL-terminated UTF-8.
+     */
+    char id[FERROUS_AUDIO_ID_LEN];
+    /**
+     * Display name, NUL-terminated UTF-8.
+     */
+    char name[FERROUS_AUDIO_NAME_LEN];
+} FerrousAudioChannel;
+
+/**
+ * Peak/RMS since the previous read (destructive), plus the non-destructive peak-hold.
+ * Set `struct_size` to `sizeof` before the call.
+ */
+typedef struct FerrousAudioLevels {
+    uint32_t struct_size;
+    /**
+     * 1 if audio arrived since the previous read; otherwise the peak/RMS fields are 0.
+     */
+    uint32_t valid;
+    /**
+     * Linear peak since the previous read, left and right.
+     */
+    float peak_l;
+    float peak_r;
+    /**
+     * Linear RMS since the previous read, left and right.
+     */
+    float rms_l;
+    float rms_r;
+    /**
+     * Decaying peak-hold for the meter's falling bar (non-destructive).
+     */
+    float held_l;
+    float held_r;
+} FerrousAudioLevels;
+
+/**
+ * A channel and its levels, as filled by [`ferrous_audio_snapshot`].
+ */
+typedef struct FerrousAudioStrip {
+    struct FerrousAudioChannel channel;
+    struct FerrousAudioLevels levels;
+} FerrousAudioStrip;
 
 /**
  * Event severity/kind. Stable across ABI additions; new values are appended.
@@ -340,6 +469,120 @@ const char *ferrous_version_string(void);
  * ABI generation, `0x00010000` for this header. Compare it at startup and refuse a mismatch.
  */
 uint32_t ferrous_abi_version(void);
+
+/**
+ * Number of mixer channels right now. 0 if the engine is not running. The list can change
+ * (sources come and go), so re-read it each timer tick or use [`ferrous_audio_snapshot`].
+ *
+ * # Safety
+ * `handle` must be live.
+ */
+uint32_t ferrous_audio_count(struct FerrousEngine *handle);
+
+/**
+ * Fills `out` with channel `index` (display order). Non-destructive.
+ *
+ * Returns `FERROUS_E_INVALID` for a null pointer, a too-small `struct_size` or an index out of
+ * range.
+ *
+ * # Safety
+ * `handle` must be live; `out` writable for one `FerrousAudioChannel`.
+ */
+FerrousCode ferrous_audio_get(struct FerrousEngine *handle, uint32_t index, struct FerrousAudioChannel *out);
+
+/**
+ * **Destructive** peak/RMS of one channel since the previous read. Prefer
+ * [`ferrous_audio_snapshot`]; see the module notes on the single meter consumer.
+ *
+ * # Safety
+ * `handle` must be live; `id` NUL-terminated UTF-8; `out` writable.
+ */
+FerrousCode ferrous_audio_levels(struct FerrousEngine *handle, const char *id, struct FerrousAudioLevels *out);
+
+/**
+ * **Destructive** master (track 1) peak/RMS since the previous read, plus the master peak-hold.
+ *
+ * # Safety
+ * `handle` must be live; `out` writable.
+ */
+FerrousCode ferrous_audio_master_levels(struct FerrousEngine *handle, struct FerrousAudioLevels *out);
+
+/**
+ * One-call mixer poll for the Qt timer: fills up to `capacity` strips (channel state plus
+ * levels) and the master levels. **This is the sole meter reader**; it takes each channel's
+ * levels (destructively) exactly once.
+ *
+ * `strip_size` must equal `sizeof(FerrousAudioStrip)` (the array stride), else
+ * `FERROUS_E_INVALID`. `*out_count` receives the number of channels; if it exceeds `capacity`,
+ * only the first `capacity` strips were written and read (the rest keep their meters), so grow
+ * the buffer and poll again. `master` may be null.
+ *
+ * # Safety
+ * `handle` must be live; `strips` writable for `capacity` elements (may be null when `capacity`
+ * is 0); `out_count` writable; `master` null or writable.
+ */
+FerrousCode ferrous_audio_snapshot(struct FerrousEngine *handle, struct FerrousAudioStrip *strips, uint32_t strip_size, uint32_t capacity, uint32_t *out_count, struct FerrousAudioLevels *master);
+
+/**
+ * Sets a channel's fader (linear; clamped to 0.0..=2.0, 1.0 = 0 dB). NaN is rejected.
+ *
+ * # Safety
+ * `handle` must be live; `id` NUL-terminated UTF-8.
+ */
+FerrousCode ferrous_audio_set_volume(struct FerrousEngine *handle, const char *id, float volume);
+
+/**
+ * Mutes (non-zero) or unmutes (0) a channel.
+ *
+ * # Safety
+ * `handle` must be live; `id` NUL-terminated UTF-8.
+ */
+FerrousCode ferrous_audio_set_muted(struct FerrousEngine *handle, const char *id, uint8_t muted);
+
+/**
+ * Sets the tracks (bit 0 = track 1) a channel is mixed into. Bits above track 6 are dropped.
+ *
+ * # Safety
+ * `handle` must be live; `id` NUL-terminated UTF-8.
+ */
+FerrousCode ferrous_audio_set_tracks(struct FerrousEngine *handle, const char *id, uint32_t mask);
+
+/**
+ * Sets the monitoring mode: `FERROUS_AUDIO_MONITOR_OFF`, `_ONLY` or `_AND_OUTPUT`. Anything else
+ * is `FERROUS_E_INVALID`.
+ *
+ * # Safety
+ * `handle` must be live; `id` NUL-terminated UTF-8.
+ */
+FerrousCode ferrous_audio_set_monitor(struct FerrousEngine *handle, const char *id, uint8_t mode);
+
+/**
+ * Sets a channel's sync offset in milliseconds (clamped to the engine's maximum, 5000).
+ *
+ * # Safety
+ * `handle` must be live; `id` NUL-terminated UTF-8.
+ */
+FerrousCode ferrous_audio_set_delay_ms(struct FerrousEngine *handle, const char *id, uint32_t delay_ms);
+
+/**
+ * The slow mixer state as JSON, non-destructive and untruncated: channels (id, name, kind,
+ * volume, muted, active, monitor, tracks, delay_ms, buffered_ms), the track count and the
+ * selected device names. Poll at 1-4 Hz or on change; use [`ferrous_audio_snapshot`] for the
+ * per-frame fader/meter data.
+ *
+ * # Safety
+ * `handle` must be live; `out` writable for one `char*` (free with `ferrous_string_free`).
+ */
+FerrousCode ferrous_audio_state_json(struct FerrousEngine *handle, char **out);
+
+/**
+ * The audio devices the OS reports, as `{"outputs":[...],"inputs":[...]}`. Needs no engine, but
+ * enumerating devices can take a moment: call it from a worker thread, not the GUI thread.
+ *
+ * # Safety
+ * `out` writable for one `char*` (free with `ferrous_string_free`).
+ */
+FerrousCode ferrous_audio_devices_json(char **out);
 
 /**
  * Creates the engine with default settings and a default one-scene collection.

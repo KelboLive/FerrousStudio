@@ -32,6 +32,7 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+mod audio;
 mod engine;
 mod error;
 mod events;
@@ -40,6 +41,16 @@ mod preview;
 mod scenes;
 mod strings;
 
+pub use audio::{
+    ferrous_audio_count, ferrous_audio_devices_json, ferrous_audio_get, ferrous_audio_levels,
+    ferrous_audio_master_levels, ferrous_audio_set_delay_ms, ferrous_audio_set_monitor,
+    ferrous_audio_set_muted, ferrous_audio_set_tracks, ferrous_audio_set_volume,
+    ferrous_audio_snapshot, ferrous_audio_state_json, FerrousAudioChannel, FerrousAudioLevels,
+    FerrousAudioStrip, FERROUS_AUDIO_ID_LEN, FERROUS_AUDIO_KIND_DESKTOP, FERROUS_AUDIO_KIND_DEVICE,
+    FERROUS_AUDIO_KIND_MIC, FERROUS_AUDIO_KIND_SOUNDBOARD, FERROUS_AUDIO_KIND_SOURCE,
+    FERROUS_AUDIO_MONITOR_AND_OUTPUT, FERROUS_AUDIO_MONITOR_OFF, FERROUS_AUDIO_MONITOR_ONLY,
+    FERROUS_AUDIO_NAME_LEN,
+};
 pub use engine::{
     ferrous_engine_apply_settings, ferrous_engine_apply_settings_async,
     ferrous_engine_collection_json, ferrous_engine_create, ferrous_engine_destroy,

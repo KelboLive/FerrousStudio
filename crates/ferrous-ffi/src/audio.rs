@@ -1,0 +1,857 @@
+//! Audio mixer: channel list, controls, meters and devices.
+//!
+//! The mixer belongs to the engine behind the handle, so this module only reads and writes
+//! `ferrous_audio::Mixer` state. Nothing is copied or cached: volume/mute/tracks/monitor/delay
+//! are the engine's own atomics, and meters are the engine's own `LevelTap`s.
+//!
+//! ## Threading
+//! Everything here is non-blocking and may be called from the GUI thread. The calls take the
+//! engine lock only long enough to clone an `Arc<Mixer>` (`FERROUS_E_AGAIN` while the engine is
+//! starting, `FERROUS_E_BUSY` while settings apply or a synchronous command holds it). The one
+//! exception is [`ferrous_audio_devices_json`], which asks the OS for its device lists: call it
+//! from a worker thread.
+//!
+//! ## Meters have exactly one consumer
+//! `LevelTap::take()` is destructive: it returns the peak/RMS accumulated since the previous call
+//! and resets it. **The Qt shell must read meters from one place, once per timer tick**, through
+//! [`ferrous_audio_snapshot`]. Do not also call [`ferrous_audio_levels`] or
+//! [`ferrous_audio_master_levels`] for the same channels, or each reader sees only part of the
+//! signal. Everything else (`get`, `state_json`) is non-destructive. The decaying peak-hold value
+//! (`held_*`) is non-destructive and safe to read anywhere.
+//!
+//! ## Strings and ids
+//! Fixed `char` arrays are NUL-terminated UTF-8, truncated on a character boundary. Channel ids
+//! are at most 63 bytes in practice; a longer id would not round-trip through the struct, so use
+//! [`ferrous_audio_state_json`] (untruncated) when in doubt.
+//!
+//! ## Solo
+//! The audio engine has no solo concept (the egui mixer's solo button is not wired to anything),
+//! so this ABI has none either. Adding one means adding it to `ferrous-audio`'s mix loop first.
+
+use std::ffi::c_char;
+use std::sync::Arc;
+
+use ferrous_audio::{AudioChannel, Levels, Mixer, MonitorMode, MAX_DELAY_MS, MAX_TRACKS};
+use serde::Serialize;
+
+use crate::engine::{as_ref, FerrousEngine};
+use crate::error::{begin, guard, set_last_error, FerrousCode, FERROUS_E_INVALID, FERROUS_OK};
+use crate::strings::{input_str, write_string};
+
+/// Channel kinds, in `FerrousAudioChannel::kind`.
+pub const FERROUS_AUDIO_KIND_DESKTOP: u8 = 0;
+/// The Mic/Aux input.
+pub const FERROUS_AUDIO_KIND_MIC: u8 = 1;
+/// The Soundboard channel.
+pub const FERROUS_AUDIO_KIND_SOUNDBOARD: u8 = 2;
+/// An extra device channel from the audio settings (for example a GoXLR channel).
+pub const FERROUS_AUDIO_KIND_DEVICE: u8 = 3;
+/// A channel fed by a source (media file, capture card); it disappears with its source.
+pub const FERROUS_AUDIO_KIND_SOURCE: u8 = 4;
+
+/// Monitoring modes accepted by [`ferrous_audio_set_monitor`].
+pub const FERROUS_AUDIO_MONITOR_OFF: u8 = 0;
+/// Play through the monitor device only (not into the outputs).
+pub const FERROUS_AUDIO_MONITOR_ONLY: u8 = 1;
+/// Play through the monitor device and into the outputs.
+pub const FERROUS_AUDIO_MONITOR_AND_OUTPUT: u8 = 2;
+
+/// Capacity of `FerrousAudioChannel::id`, including the NUL.
+pub const FERROUS_AUDIO_ID_LEN: usize = 64;
+/// Capacity of `FerrousAudioChannel::name`, including the NUL.
+pub const FERROUS_AUDIO_NAME_LEN: usize = 128;
+
+/// One mixer channel's state (non-destructive). Set `struct_size` to `sizeof` before the call.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FerrousAudioChannel {
+    pub struct_size: u32,
+    /// Bitmask of the tracks (bit 0 = track 1) the channel is mixed into.
+    pub tracks: u32,
+    /// Sync offset in milliseconds.
+    pub delay_ms: u32,
+    /// Fader, linear, 0.0..=2.0 (1.0 = 0 dB).
+    pub volume: f32,
+    /// Peak-hold of the last chunk after filters and gain (decays; non-destructive).
+    pub peak: f32,
+    /// `FERROUS_AUDIO_KIND_*`.
+    pub kind: u8,
+    pub muted: u8,
+    /// Something is actually feeding the channel.
+    pub active: u8,
+    /// `FERROUS_AUDIO_MONITOR_*`.
+    pub monitor: u8,
+    /// Stable id, NUL-terminated UTF-8.
+    pub id: [c_char; FERROUS_AUDIO_ID_LEN],
+    /// Display name, NUL-terminated UTF-8.
+    pub name: [c_char; FERROUS_AUDIO_NAME_LEN],
+}
+
+/// Peak/RMS since the previous read (destructive), plus the non-destructive peak-hold.
+/// Set `struct_size` to `sizeof` before the call.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct FerrousAudioLevels {
+    pub struct_size: u32,
+    /// 1 if audio arrived since the previous read; otherwise the peak/RMS fields are 0.
+    pub valid: u32,
+    /// Linear peak since the previous read, left and right.
+    pub peak_l: f32,
+    pub peak_r: f32,
+    /// Linear RMS since the previous read, left and right.
+    pub rms_l: f32,
+    pub rms_r: f32,
+    /// Decaying peak-hold for the meter's falling bar (non-destructive).
+    pub held_l: f32,
+    pub held_r: f32,
+}
+
+/// A channel and its levels, as filled by [`ferrous_audio_snapshot`].
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FerrousAudioStrip {
+    pub channel: FerrousAudioChannel,
+    pub levels: FerrousAudioLevels,
+}
+
+fn levels_size() -> u32 {
+    std::mem::size_of::<FerrousAudioLevels>() as u32
+}
+
+fn channel_size() -> u32 {
+    std::mem::size_of::<FerrousAudioChannel>() as u32
+}
+
+/// Copies `s` into a NUL-terminated array, cutting on a character boundary.
+fn copy_cstr<const N: usize>(dst: &mut [c_char; N], s: &str) {
+    dst.fill(0);
+    let mut end = s.len().min(N - 1);
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    for (d, b) in dst.iter_mut().zip(s.as_bytes()[..end].iter()) {
+        *d = *b as c_char;
+    }
+}
+
+fn kind_of(id: &str, device_ids: &[String]) -> u8 {
+    match id {
+        "desktop" => FERROUS_AUDIO_KIND_DESKTOP,
+        "mic" => FERROUS_AUDIO_KIND_MIC,
+        "soundboard" => FERROUS_AUDIO_KIND_SOUNDBOARD,
+        _ if device_ids.iter().any(|d| d == id) => FERROUS_AUDIO_KIND_DEVICE,
+        _ => FERROUS_AUDIO_KIND_SOURCE,
+    }
+}
+
+fn kind_name(kind: u8) -> &'static str {
+    match kind {
+        FERROUS_AUDIO_KIND_DESKTOP => "desktop",
+        FERROUS_AUDIO_KIND_MIC => "mic",
+        FERROUS_AUDIO_KIND_SOUNDBOARD => "soundboard",
+        FERROUS_AUDIO_KIND_DEVICE => "device",
+        _ => "source",
+    }
+}
+
+fn fill_channel(out: &mut FerrousAudioChannel, ch: &AudioChannel, kind: u8) {
+    out.struct_size = channel_size();
+    out.tracks = ch.tracks();
+    out.delay_ms = ch.delay_ms();
+    out.volume = ch.volume();
+    out.peak = ch.peak();
+    out.kind = kind;
+    out.muted = u8::from(ch.muted());
+    out.active = u8::from(ch.active());
+    out.monitor = ch.monitor() as u8;
+    copy_cstr(&mut out.id, &ch.id);
+    copy_cstr(&mut out.name, &ch.name.lock());
+}
+
+fn fill_levels(out: &mut FerrousAudioLevels, taken: Option<Levels>, held: [f32; 2]) {
+    *out = FerrousAudioLevels {
+        struct_size: levels_size(),
+        held_l: held[0],
+        held_r: held[1],
+        ..Default::default()
+    };
+    if let Some(l) = taken {
+        out.valid = 1;
+        out.peak_l = l.peak[0];
+        out.peak_r = l.peak[1];
+        out.rms_l = l.rms[0];
+        out.rms_r = l.rms[1];
+    }
+}
+
+fn blank_channel() -> FerrousAudioChannel {
+    FerrousAudioChannel {
+        struct_size: channel_size(),
+        tracks: 0,
+        delay_ms: 0,
+        volume: 0.0,
+        peak: 0.0,
+        kind: 0,
+        muted: 0,
+        active: 0,
+        monitor: 0,
+        id: [0; FERROUS_AUDIO_ID_LEN],
+        name: [0; FERROUS_AUDIO_NAME_LEN],
+    }
+}
+
+/// Accepts `struct_size == 0` (legacy "unset") or at least our size; rejects older, smaller ones.
+fn size_ok(struct_size: u32, ours: u32) -> bool {
+    struct_size == 0 || struct_size >= ours
+}
+
+/// The live mixer and the ids of the settings-defined device channels.
+fn mixer_of(handle: *mut FerrousEngine) -> Result<(Arc<Mixer>, Vec<String>), FerrousCode> {
+    // SAFETY: the caller passes the handle it received; null is handled in `as_ref`.
+    let handle = unsafe { as_ref(handle) }?;
+    handle.inner.try_with_running(|engine| {
+        let devices = engine
+            .settings()
+            .audio
+            .extra_inputs
+            .iter()
+            .map(|e| e.id.clone())
+            .collect();
+        (engine.mixer(), devices)
+    })
+}
+
+fn channel_of(
+    handle: *mut FerrousEngine,
+    id: *const c_char,
+) -> Result<Arc<AudioChannel>, FerrousCode> {
+    // SAFETY: `id` is NUL-terminated UTF-8 per the contract; null/invalid is reported.
+    let id = unsafe { input_str(id) }?;
+    let (mixer, _) = mixer_of(handle)?;
+    mixer.channel(id).ok_or_else(|| {
+        set_last_error(format!("no audio channel \"{id}\""));
+        FERROUS_E_INVALID
+    })
+}
+
+// ---------------------------------------------------------------- reads
+
+/// Number of mixer channels right now. 0 if the engine is not running. The list can change
+/// (sources come and go), so re-read it each timer tick or use [`ferrous_audio_snapshot`].
+///
+/// # Safety
+/// `handle` must be live.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_audio_count(handle: *mut FerrousEngine) -> u32 {
+    begin();
+    let mut count = 0;
+    let _ = guard(|| {
+        if let Ok((mixer, _)) = mixer_of(handle) {
+            count = mixer.channels().len() as u32;
+        }
+        FERROUS_OK
+    });
+    count
+}
+
+/// Fills `out` with channel `index` (display order). Non-destructive.
+///
+/// Returns `FERROUS_E_INVALID` for a null pointer, a too-small `struct_size` or an index out of
+/// range.
+///
+/// # Safety
+/// `handle` must be live; `out` writable for one `FerrousAudioChannel`.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_audio_get(
+    handle: *mut FerrousEngine,
+    index: u32,
+    out: *mut FerrousAudioChannel,
+) -> FerrousCode {
+    begin();
+    guard(|| {
+        if out.is_null() {
+            set_last_error("null output pointer");
+            return FERROUS_E_INVALID;
+        }
+        // SAFETY: writable per the contract.
+        let out = unsafe { &mut *out };
+        if !size_ok(out.struct_size, channel_size()) {
+            set_last_error("struct_size is smaller than FerrousAudioChannel");
+            return FERROUS_E_INVALID;
+        }
+        *out = blank_channel();
+        let (mixer, devices) = match mixer_of(handle) {
+            Ok(m) => m,
+            Err(code) => return code,
+        };
+        let channels = mixer.channels();
+        let Some(ch) = channels.get(index as usize) else {
+            set_last_error(format!("no audio channel at index {index}"));
+            return FERROUS_E_INVALID;
+        };
+        fill_channel(out, ch, kind_of(&ch.id, &devices));
+        FERROUS_OK
+    })
+}
+
+/// **Destructive** peak/RMS of one channel since the previous read. Prefer
+/// [`ferrous_audio_snapshot`]; see the module notes on the single meter consumer.
+///
+/// # Safety
+/// `handle` must be live; `id` NUL-terminated UTF-8; `out` writable.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_audio_levels(
+    handle: *mut FerrousEngine,
+    id: *const c_char,
+    out: *mut FerrousAudioLevels,
+) -> FerrousCode {
+    begin();
+    guard(|| {
+        if out.is_null() {
+            set_last_error("null output pointer");
+            return FERROUS_E_INVALID;
+        }
+        // SAFETY: writable per the contract.
+        let out = unsafe { &mut *out };
+        if !size_ok(out.struct_size, levels_size()) {
+            set_last_error("struct_size is smaller than FerrousAudioLevels");
+            return FERROUS_E_INVALID;
+        }
+        let ch = match channel_of(handle, id) {
+            Ok(c) => c,
+            Err(code) => return code,
+        };
+        let held = ch.peak();
+        fill_levels(out, ch.levels.take(), [held, held]);
+        FERROUS_OK
+    })
+}
+
+/// **Destructive** master (track 1) peak/RMS since the previous read, plus the master peak-hold.
+///
+/// # Safety
+/// `handle` must be live; `out` writable.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_audio_master_levels(
+    handle: *mut FerrousEngine,
+    out: *mut FerrousAudioLevels,
+) -> FerrousCode {
+    begin();
+    guard(|| {
+        if out.is_null() {
+            set_last_error("null output pointer");
+            return FERROUS_E_INVALID;
+        }
+        // SAFETY: writable per the contract.
+        let out = unsafe { &mut *out };
+        if !size_ok(out.struct_size, levels_size()) {
+            set_last_error("struct_size is smaller than FerrousAudioLevels");
+            return FERROUS_E_INVALID;
+        }
+        let (mixer, _) = match mixer_of(handle) {
+            Ok(m) => m,
+            Err(code) => return code,
+        };
+        fill_levels(
+            out,
+            mixer.master_levels.take(),
+            [mixer.master_peak[0].get(), mixer.master_peak[1].get()],
+        );
+        FERROUS_OK
+    })
+}
+
+/// One-call mixer poll for the Qt timer: fills up to `capacity` strips (channel state plus
+/// levels) and the master levels. **This is the sole meter reader**; it takes each channel's
+/// levels (destructively) exactly once.
+///
+/// `strip_size` must equal `sizeof(FerrousAudioStrip)` (the array stride), else
+/// `FERROUS_E_INVALID`. `*out_count` receives the number of channels; if it exceeds `capacity`,
+/// only the first `capacity` strips were written and read (the rest keep their meters), so grow
+/// the buffer and poll again. `master` may be null.
+///
+/// # Safety
+/// `handle` must be live; `strips` writable for `capacity` elements (may be null when `capacity`
+/// is 0); `out_count` writable; `master` null or writable.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_audio_snapshot(
+    handle: *mut FerrousEngine,
+    strips: *mut FerrousAudioStrip,
+    strip_size: u32,
+    capacity: u32,
+    out_count: *mut u32,
+    master: *mut FerrousAudioLevels,
+) -> FerrousCode {
+    begin();
+    guard(|| {
+        if out_count.is_null() || (strips.is_null() && capacity > 0) {
+            set_last_error("null output pointer");
+            return FERROUS_E_INVALID;
+        }
+        if strip_size as usize != std::mem::size_of::<FerrousAudioStrip>() {
+            set_last_error("strip_size does not match sizeof(FerrousAudioStrip)");
+            return FERROUS_E_INVALID;
+        }
+        // SAFETY: writable per the contract.
+        unsafe { *out_count = 0 };
+        if !master.is_null() {
+            // SAFETY: writable per the contract.
+            let master = unsafe { &mut *master };
+            if !size_ok(master.struct_size, levels_size()) {
+                set_last_error("struct_size is smaller than FerrousAudioLevels");
+                return FERROUS_E_INVALID;
+            }
+        }
+        let (mixer, devices) = match mixer_of(handle) {
+            Ok(m) => m,
+            Err(code) => return code,
+        };
+        let channels = mixer.channels();
+        // SAFETY: writable per the contract.
+        unsafe { *out_count = channels.len() as u32 };
+        for (i, ch) in channels.iter().take(capacity as usize).enumerate() {
+            // SAFETY: `i < capacity`, and the array is writable for `capacity` elements.
+            let strip = unsafe { &mut *strips.add(i) };
+            strip.channel = blank_channel();
+            fill_channel(&mut strip.channel, ch, kind_of(&ch.id, &devices));
+            let held = ch.peak();
+            fill_levels(&mut strip.levels, ch.levels.take(), [held, held]);
+        }
+        if !master.is_null() {
+            // SAFETY: writable per the contract.
+            let master = unsafe { &mut *master };
+            fill_levels(
+                master,
+                mixer.master_levels.take(),
+                [mixer.master_peak[0].get(), mixer.master_peak[1].get()],
+            );
+        }
+        FERROUS_OK
+    })
+}
+
+// ---------------------------------------------------------------- controls
+
+/// Sets a channel's fader (linear; clamped to 0.0..=2.0, 1.0 = 0 dB). NaN is rejected.
+///
+/// # Safety
+/// `handle` must be live; `id` NUL-terminated UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_audio_set_volume(
+    handle: *mut FerrousEngine,
+    id: *const c_char,
+    volume: f32,
+) -> FerrousCode {
+    begin();
+    guard(|| {
+        if volume.is_nan() {
+            set_last_error("volume must be a number");
+            return FERROUS_E_INVALID;
+        }
+        match channel_of(handle, id) {
+            Ok(ch) => {
+                ch.set_volume(volume);
+                FERROUS_OK
+            }
+            Err(code) => code,
+        }
+    })
+}
+
+/// Mutes (non-zero) or unmutes (0) a channel.
+///
+/// # Safety
+/// `handle` must be live; `id` NUL-terminated UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_audio_set_muted(
+    handle: *mut FerrousEngine,
+    id: *const c_char,
+    muted: u8,
+) -> FerrousCode {
+    begin();
+    guard(|| match channel_of(handle, id) {
+        Ok(ch) => {
+            ch.set_muted(muted != 0);
+            FERROUS_OK
+        }
+        Err(code) => code,
+    })
+}
+
+/// Sets the tracks (bit 0 = track 1) a channel is mixed into. Bits above track 6 are dropped.
+///
+/// # Safety
+/// `handle` must be live; `id` NUL-terminated UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_audio_set_tracks(
+    handle: *mut FerrousEngine,
+    id: *const c_char,
+    mask: u32,
+) -> FerrousCode {
+    begin();
+    guard(|| match channel_of(handle, id) {
+        Ok(ch) => {
+            ch.set_tracks(mask);
+            FERROUS_OK
+        }
+        Err(code) => code,
+    })
+}
+
+/// Sets the monitoring mode: `FERROUS_AUDIO_MONITOR_OFF`, `_ONLY` or `_AND_OUTPUT`. Anything else
+/// is `FERROUS_E_INVALID`.
+///
+/// # Safety
+/// `handle` must be live; `id` NUL-terminated UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_audio_set_monitor(
+    handle: *mut FerrousEngine,
+    id: *const c_char,
+    mode: u8,
+) -> FerrousCode {
+    begin();
+    guard(|| {
+        let mode = match mode {
+            FERROUS_AUDIO_MONITOR_OFF => MonitorMode::Off,
+            FERROUS_AUDIO_MONITOR_ONLY => MonitorMode::MonitorOnly,
+            FERROUS_AUDIO_MONITOR_AND_OUTPUT => MonitorMode::MonitorAndOutput,
+            other => {
+                set_last_error(format!("monitor mode {other} is not 0, 1 or 2"));
+                return FERROUS_E_INVALID;
+            }
+        };
+        match channel_of(handle, id) {
+            Ok(ch) => {
+                ch.set_monitor(mode);
+                FERROUS_OK
+            }
+            Err(code) => code,
+        }
+    })
+}
+
+/// Sets a channel's sync offset in milliseconds (clamped to the engine's maximum, 5000).
+///
+/// # Safety
+/// `handle` must be live; `id` NUL-terminated UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_audio_set_delay_ms(
+    handle: *mut FerrousEngine,
+    id: *const c_char,
+    delay_ms: u32,
+) -> FerrousCode {
+    begin();
+    guard(|| match channel_of(handle, id) {
+        Ok(ch) => {
+            ch.set_delay_ms(delay_ms.min(MAX_DELAY_MS));
+            FERROUS_OK
+        }
+        Err(code) => code,
+    })
+}
+
+// ---------------------------------------------------------------- JSON
+
+#[derive(Serialize)]
+struct ChannelJson {
+    id: String,
+    name: String,
+    kind: &'static str,
+    volume: f32,
+    muted: bool,
+    active: bool,
+    /// 0 off, 1 monitor only, 2 monitor and output.
+    monitor: u8,
+    tracks: u32,
+    delay_ms: u32,
+    /// Audio queued for the mixer; a health readout.
+    buffered_ms: f32,
+}
+
+#[derive(Serialize)]
+struct SelectedDevices {
+    desktop: Option<String>,
+    mic: Option<String>,
+    monitor: Option<String>,
+}
+
+#[derive(Serialize)]
+struct StateJson {
+    channels: Vec<ChannelJson>,
+    max_tracks: usize,
+    selected_devices: SelectedDevices,
+}
+
+/// The slow mixer state as JSON, non-destructive and untruncated: channels (id, name, kind,
+/// volume, muted, active, monitor, tracks, delay_ms, buffered_ms), the track count and the
+/// selected device names. Poll at 1-4 Hz or on change; use [`ferrous_audio_snapshot`] for the
+/// per-frame fader/meter data.
+///
+/// # Safety
+/// `handle` must be live; `out` writable for one `char*` (free with `ferrous_string_free`).
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_audio_state_json(
+    handle: *mut FerrousEngine,
+    out: *mut *mut c_char,
+) -> FerrousCode {
+    begin();
+    guard(|| {
+        // SAFETY: the caller passes the handle it received.
+        let handle = match unsafe { as_ref(handle) } {
+            Ok(h) => h,
+            Err(code) => return code,
+        };
+        let state = handle.inner.try_with_running(|engine| {
+            let audio = &engine.settings().audio;
+            let devices: Vec<String> = audio.extra_inputs.iter().map(|e| e.id.clone()).collect();
+            let channels = engine
+                .mixer()
+                .channels()
+                .iter()
+                .map(|ch| ChannelJson {
+                    id: ch.id.clone(),
+                    name: ch.name.lock().clone(),
+                    kind: kind_name(kind_of(&ch.id, &devices)),
+                    volume: ch.volume(),
+                    muted: ch.muted(),
+                    active: ch.active(),
+                    monitor: ch.monitor() as u8,
+                    tracks: ch.tracks(),
+                    delay_ms: ch.delay_ms(),
+                    buffered_ms: ch.buffered_ms(),
+                })
+                .collect();
+            StateJson {
+                channels,
+                max_tracks: MAX_TRACKS,
+                selected_devices: SelectedDevices {
+                    desktop: audio.desktop_device.clone(),
+                    mic: audio.mic_device.clone(),
+                    monitor: audio.monitor_device.clone(),
+                },
+            }
+        });
+        let state = match state {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        match serde_json::to_string(&state) {
+            // SAFETY: `out` is writable per the contract.
+            Ok(json) => unsafe { write_string(out, &json) },
+            Err(e) => {
+                set_last_error(format!("could not serialise the audio state: {e}"));
+                crate::error::FERROUS_E_ENGINE
+            }
+        }
+    })
+}
+
+#[derive(Serialize)]
+struct DevicesJson {
+    /// Output devices (desktop audio is captured from these by loopback; also the monitor list).
+    outputs: Vec<String>,
+    /// Input (recording) devices, for the mic and extra channels.
+    inputs: Vec<String>,
+}
+
+/// The audio devices the OS reports, as `{"outputs":[...],"inputs":[...]}`. Needs no engine, but
+/// enumerating devices can take a moment: call it from a worker thread, not the GUI thread.
+///
+/// # Safety
+/// `out` writable for one `char*` (free with `ferrous_string_free`).
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_audio_devices_json(out: *mut *mut c_char) -> FerrousCode {
+    begin();
+    guard(|| {
+        let devices = DevicesJson {
+            outputs: ferrous_audio::list_output_devices(),
+            inputs: ferrous_audio::list_input_devices(),
+        };
+        match serde_json::to_string(&devices) {
+            // SAFETY: `out` is writable per the contract.
+            Ok(json) => unsafe { write_string(out, &json) },
+            Err(e) => {
+                set_last_error(format!("could not serialise the device list: {e}"));
+                crate::error::FERROUS_E_ENGINE
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::FERROUS_OK;
+
+    fn text<const N: usize>(a: &[c_char; N]) -> String {
+        let bytes: Vec<u8> = a
+            .iter()
+            .take_while(|c| **c != 0)
+            .map(|c| *c as u8)
+            .collect();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn copy_cstr_terminates_and_cuts_on_a_char_boundary() {
+        let mut a = [1 as c_char; 8];
+        copy_cstr(&mut a, "mic");
+        assert_eq!(text(&a), "mic");
+        assert_eq!(a[3], 0);
+        // 7 bytes fit: "aaaaaa" + a 2-byte char would need 8, so it is dropped whole.
+        copy_cstr(&mut a, "aaaaaaé");
+        assert_eq!(text(&a), "aaaaaa");
+        copy_cstr(&mut a, "é");
+        assert_eq!(text(&a), "é");
+    }
+
+    #[test]
+    fn struct_layout_is_pinned() {
+        // tests/header/audio_smoke.c asserts the same numbers from the C side.
+        assert_eq!(std::mem::size_of::<FerrousAudioChannel>(), 216);
+        assert_eq!(std::mem::size_of::<FerrousAudioLevels>(), 32);
+        assert_eq!(std::mem::size_of::<FerrousAudioStrip>(), 248);
+        assert_eq!(std::mem::align_of::<FerrousAudioStrip>(), 4);
+    }
+
+    #[test]
+    fn kinds_follow_the_id() {
+        let devices = vec!["goxlr-chat".to_string()];
+        assert_eq!(kind_of("desktop", &devices), FERROUS_AUDIO_KIND_DESKTOP);
+        assert_eq!(kind_of("mic", &devices), FERROUS_AUDIO_KIND_MIC);
+        assert_eq!(
+            kind_of("soundboard", &devices),
+            FERROUS_AUDIO_KIND_SOUNDBOARD
+        );
+        assert_eq!(kind_of("goxlr-chat", &devices), FERROUS_AUDIO_KIND_DEVICE);
+        assert_eq!(kind_of("src-1", &devices), FERROUS_AUDIO_KIND_SOURCE);
+        assert_eq!(kind_name(FERROUS_AUDIO_KIND_DEVICE), "device");
+    }
+
+    #[test]
+    fn size_guard_accepts_unset_and_newer_but_not_older() {
+        assert!(size_ok(0, 32));
+        assert!(size_ok(32, 32));
+        assert!(size_ok(40, 32));
+        assert!(!size_ok(16, 32));
+    }
+
+    #[test]
+    fn levels_fill_zeroes_without_audio_and_copies_with_it() {
+        let mut l = FerrousAudioLevels::default();
+        fill_levels(&mut l, None, [0.5, 0.25]);
+        assert_eq!((l.valid, l.peak_l, l.held_l, l.held_r), (0, 0.0, 0.5, 0.25));
+        assert_eq!(l.struct_size, levels_size());
+        fill_levels(
+            &mut l,
+            Some(Levels {
+                peak: [0.9, 0.8],
+                rms: [0.3, 0.2],
+            }),
+            [0.0, 0.0],
+        );
+        assert_eq!(
+            (l.valid, l.peak_l, l.peak_r, l.rms_l, l.rms_r),
+            (1, 0.9, 0.8, 0.3, 0.2)
+        );
+    }
+
+    // ---- engine-backed: a source channel's meters through the single snapshot consumer.
+
+    fn engine_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+        LOCK.get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    #[test]
+    fn snapshot_reads_a_source_channels_meters_exactly_once() {
+        let _g = engine_lock();
+        let handle = crate::ferrous_engine_create();
+        assert!(!handle.is_null());
+        // A source channel the way a media source creates one; keep the Arc so it survives.
+        // SAFETY: the handle is live until destroyed below.
+        let mixer = mixer_of(handle).map(|(m, _)| m).expect("mixer");
+        let ch = mixer.source_channel("test-source", "Test Source");
+        let stride = std::mem::size_of::<FerrousAudioStrip>() as u32;
+        let find = |strips: &[FerrousAudioStrip]| {
+            strips
+                .iter()
+                .position(|s| text(&s.channel.id) == "test-source")
+                .expect("source channel in snapshot")
+        };
+        let mut seen = None;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline && seen.is_none() {
+            // Half-scale square wave, 10 ms of stereo.
+            ch.push(&vec![0.5f32; 960]);
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            let mut count = 0u32;
+            let mut strips: Vec<FerrousAudioStrip> = (0..16)
+                .map(|_| FerrousAudioStrip {
+                    channel: blank_channel(),
+                    levels: FerrousAudioLevels::default(),
+                })
+                .collect();
+            // SAFETY: strips is writable for 16 elements; count is writable.
+            let code = unsafe {
+                ferrous_audio_snapshot(
+                    handle,
+                    strips.as_mut_ptr(),
+                    stride,
+                    16,
+                    &mut count,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_eq!(code, FERROUS_OK);
+            let i = find(&strips[..count as usize]);
+            assert_eq!(strips[i].channel.kind, FERROUS_AUDIO_KIND_SOURCE);
+            assert_eq!(strips[i].channel.active, 1);
+            if strips[i].levels.valid == 1 {
+                seen = Some(strips[i].levels);
+            }
+        }
+        let l = seen.expect("the mixer never reported levels for the pushed audio");
+        assert!(l.peak_l > 0.0 && l.peak_l <= 1.0, "{}", l.peak_l);
+        assert!(l.rms_l > 0.0 && l.rms_l <= l.peak_l + 1e-6);
+        // Nothing is feeding the channel any more: the next read finds nothing new, because the
+        // snapshot already took what had accumulated.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let mut one: Vec<FerrousAudioStrip> = (0..16)
+            .map(|_| FerrousAudioStrip {
+                channel: blank_channel(),
+                levels: FerrousAudioLevels::default(),
+            })
+            .collect();
+        let mut count = 0u32;
+        // SAFETY: as above.
+        unsafe {
+            ferrous_audio_snapshot(
+                handle,
+                one.as_mut_ptr(),
+                stride,
+                16,
+                &mut count,
+                std::ptr::null_mut(),
+            )
+        };
+        let _ = unsafe {
+            ferrous_audio_snapshot(
+                handle,
+                one.as_mut_ptr(),
+                stride,
+                16,
+                &mut count,
+                std::ptr::null_mut(),
+            )
+        };
+        let i = find(&one[..count as usize]);
+        assert_eq!(one[i].levels.valid, 0, "meters were read twice");
+        drop(ch);
+        drop(mixer);
+        // SAFETY: created above, destroyed once.
+        unsafe { crate::ferrous_engine_destroy(handle) };
+    }
+}
