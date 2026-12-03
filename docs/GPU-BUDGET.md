@@ -1,0 +1,142 @@
+# GPU budget: a hard non-regression rule
+
+**Status:** binding constraint on the rebuild.
+**Written:** 2026-12-03.
+
+**Rule: no optimisation may increase the app's GPU usage.** If a change moves work from the CPU to
+the GPU, or adds a per-frame GPU pass, it is out of scope — even if it improves frame time, CPU
+load or code elegance. The only exception is a change that removes *more* GPU work than it adds,
+proven with a before/after measurement on the same scene.
+
+This applies to every task in:
+
+- [`PIPELINE-REBUILD-BRIEF.md`](PIPELINE-REBUILD-BRIEF.md) (P0–P3)
+- [`BEYOND-OBS.md`](BEYOND-OBS.md) (B1–B12)
+- [`STARTUP-UI-BUDGET.md`](STARTUP-UI-BUDGET.md) (S1–S12, U1–U14)
+
+---
+
+## 1. What "GPU usage" means here
+
+Measure per engine, on the same adapter, not a single aggregate:
+
+- `GPU Engine(*)\Utilization Percentage` split by `engtype_3D`, `engtype_Copy`,
+  `engtype_VideoDecode`, `engtype_VideoEncode`, `engtype_VideoProcessing`.
+- Dedicated VRAM and total process GPU memory.
+- Board power / GPU clock only as supporting evidence.
+- Frame time and missed frames, so a "cheaper" change is not just slower elsewhere.
+
+Windows' per-process aggregate can read too high; use the card's own counters (the Performance
+Monitor in Ferrous does this) and GPUView/PIX for per-pass attribution.
+
+Record four states:
+
+1. **Idle**, preview off, empty scene, 60 s.
+2. **Idle**, preview on, empty scene, 60 s.
+3. **Active**, typical scene (capture + overlay + filters), 60 s.
+4. **Encoding**, the state the user cares about (stream/record).
+
+Warm and cold launch separately for startup tasks.
+
+---
+
+## 2. Classification of the current tasks
+
+### Allowed — GPU-lowering or GPU-neutral
+
+These either remove GPU work or touch only CPU/disk/lifetime:
+
+| Task | Why it is safe |
+|---|---|
+| S1 GPU preview default on DX12 | Removes the preview readback and the egui texture upload; the preview pass itself already exists. Verify per-engine before/after. |
+| S2 lazy blend pipelines | Compiles fewer PSOs at startup; runtime draws unchanged. |
+| S3 pipeline cache | Removes repeated shader/PSO compilation; runtime unchanged. |
+| S4 lazy readback buffers | Removes unused VRAM allocation; no extra passes. |
+| S5 defer NVENC probe | Removes driver/encoder init on launches that never encode. |
+| S6 defer plugin DLL load | CPU/disk only. |
+| S7 defer monitor/GoXLR enumeration | CPU only. |
+| S8 move `ffmpeg::locate` into the probe thread | CPU only. |
+| S9 defer Link discovery / sysmon | Removes socket and GPU-counter sampling at launch. |
+| S10 fonts / S11 JSON | CPU/disk and one-time atlas; no new passes. |
+| S12 Qt start ordering | CPU ordering; the engine start does not gain GPU work. |
+| U1 conditional idle tick | Fewer full-window repaints → lower 3D usage. |
+| U2–U4 cache stats/mixer/status | Fewer allocations and usually fewer draw calls; no new pass. |
+| U5 bake the glass backdrop | One textured quad instead of several full-window translucent meshes → lower fill/overdraw. |
+| U8 round font sizes | Fewer atlas entries/uploads. |
+| U9–U12 preview/projector/studio/visibility | Remove readbacks, conversions and hidden draws. |
+| U13 performance style | Removes shadows/glass overdraw. |
+| U14 Qt preview mask removal | Removes a full-preview shader pass. |
+| P0-1 encoder sharing | Removes an encoder session and its copies. |
+| P0-2 one canvas copy | Removes copies. |
+| P0-4 GPU media frames | Keeps the decoder texture; removes a GPU→CPU readback and a re-upload. |
+| P0-5 browser JPEG/dirty rects | Removes CPU decode/upload work; no new GPU pass. |
+| P0-6 compose at output resolution | Fewer pixels/fragment work. |
+| P1-1 scale+convert fusion | Removes an intermediate RGBA pass. |
+| P1-2 repeat without copy | Removes NV12 copies. |
+| P1-3 filter overhead | Removes redundant clears/allocations; fewer or same passes. |
+| P1-4 timestamp gate | Removes GPU query resolve/copy/map when unused. |
+| P1-8 Lanczos LUT / separable | Fewer ALU/taps; same or fewer passes (separable adds one pass — measure; prefer the LUT). |
+| B1 encoder fabric | One conversion instead of N. |
+| B2 held-frame capture | Removes capture copies. |
+| B3 damage compositing | Fewer pixels drawn. |
+| B4 static-layer atlas | Fewer draws; one cached texture (lower fill). |
+| B5 filter fusion | Fewer passes and intermediates. |
+| B10 plugin isolation | CPU/process only. |
+| B11 latency budget | Instrumentation/queue policy; no new pass. |
+
+### Needs proof — allowed only if every engine and VRAM stay flat or fall
+
+| Task | Risk |
+|---|---|
+| S1 GPU preview (again) | Device sharing can change queue behaviour; measure 3D/Copy/VideoProcessing and VRAM. |
+| U6 9-slice card chrome | Adds a texture; reduces shape draws. Measure fill and texture binds; keep the vector path if GPU rises. |
+| U7 icon mesh cache | CPU-only if it caches meshes. **Do not** switch to a texture atlas under this rule; that adds uploads. |
+| P0-3 async NVENC | May raise `VideoEncode` utilisation at the same fps. Keep synchronous if it does; prefer pool/lookahead sizing, which is neutral. |
+| P1-8 separable Lanczos | Adds an intermediate pass. Use the LUT version; skip separable if GPU rises. |
+| B6 browser shared texture | CEF/WebView2 GPU compositing may add GPU work even as it removes CPU work. Measure; the JPEG/dirty-rect interim is safe. |
+| B7 GPU media | If hardware decode is already on, removing the readback is a win. If it switches software decode to hardware, it raises `VideoDecode`; gate per source and keep software as an option. |
+| B12 auto-tune | Runs a short encode benchmark. User-triggered only; never on idle launch. |
+| P2-3 10-bit/HDR output | More bandwidth and encoder work. Out of scope until the user chooses it explicitly. |
+
+### Rejected under this constraint — do not implement as written
+
+| Task | Why |
+|---|---|
+| P1-5 nested scenes on the GPU | Moves CPU composition to the GPU, adding 3D work. Keep the CPU path unless a GPU version removes more work than it adds (unlikely for small nested scenes). |
+| P1-7 GPU transitions | Moves CPU blending to the GPU, adding a full-canvas pass. Keep CPU transitions; optimise their allocations instead. |
+| B8 content-aware encoder control | Adds a per-frame GPU complexity probe. Off by default / out of scope. |
+| B9 multi-adapter orchestration | Uses a second GPU; total app GPU usage rises. Out of scope. |
+| U7 icon texture atlas | Adds a texture upload and state changes; CPU mesh caching only. |
+| Any always-on shader effect, blur, particle layer or per-frame full-window pass | Directly raises GPU usage. |
+
+If a rejected item is still wanted as a *user-selectable* mode, it must default off, explain the
+cost, and never turn on automatically.
+
+---
+
+## 3. How to prove a change
+
+1. Pick the four states in §1.
+2. Run the same scene and settings on the current build and the change.
+3. Capture 60 s after a 10 s settle; record per-engine %, VRAM, frame time, missed frames.
+4. Compare warm and cold launch for S-tasks.
+5. If any engine or VRAM rises at the same fps and scene, revert or redesign.
+6. Put the before/after table in the PR and in the task's Result line.
+
+For startup tasks, also record:
+
+- window visible, first frame, engine started, first preview;
+- PSO count and compile time (S2/S3);
+- second-device existence (S1);
+- readback count per preview frame (S1/U9).
+
+For UI tasks, use `log_ui_rate`, `FERROUS_PERF_LOG`, and a 60 s idle capture with the window
+focused and unfocused.
+
+---
+
+## 4. Default posture
+
+When in doubt, choose the CPU-side, allocation-removal or copy-removal change. Those improve the
+app without spending GPU. A change that makes the GPU busier is not an optimisation under this
+budget, even if it makes a number smaller somewhere else.
