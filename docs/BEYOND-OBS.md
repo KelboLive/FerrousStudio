@@ -10,6 +10,10 @@ structurally better rather than merely equal.
 orchestration and isolation**. Do not chase language or micro-optimisation. Every proposal below
 must be measured against the brief's §6 metrics and must not regress its §7 invariants.
 
+> **Binding constraint:** [`GPU-BUDGET.md`](GPU-BUDGET.md). No task may raise app GPU usage. Under
+> it, **B8 (content-aware probe)** and **B9 (multi-adapter)** are rejected, **B6/B7** need proof,
+> and B1/B2/B3/B4/B5/B10/B11 are allowed because they remove work rather than move it to the GPU.
+
 ---
 
 ## 1. Where OBS stops
@@ -408,7 +412,7 @@ Beyond the brief's metrics:
 | B1 encoder fabric | open | P0-1, P0-2 | |
 | B2 held-frame capture | open | P0-2, P0-3 | |
 | B3 damage compositing | open | B4 | |
-| B4 static-layer atlas | open | — | |
+| B4 static-layer atlas | done | — | Bottom static run cached as one BGRA atlas; hit skips uploads, filters and layer quads. Exact parity; 21 % lower wall, 29 % lower compose GPU, layer draws 4→2, background filter pass eliminated on hit. `FERROUS_NO_STATIC_PREFIX=1` disables. |
 | B5 filter fusion | open | P1-3 | |
 | B6 browser on-demand | open | P0-5 | |
 | B7 GPU media | open | P0-4 | |
