@@ -54,6 +54,10 @@ data.
   still redrew at 60 Hz. All three now ask the same clock, and meters run at 30 fps focused and
   10 fps backgrounded. On the test PC the same jiggle fell from 9.9 % to **4.9 % 3D** at the 30 fps
   cap, with the window back at 1.6 % when the pointer stopped.
+- **High-polling-rate mice.** Raw mouse motion from a 1000 Hz gaming mouse used to repaint the
+  window for every packet: 199–224 redraws/s and ~40 % GPU while moving, even on a 30 fps cap.
+  Raw motion is now accumulated and drawn on the app clock, so hover and drag stay at the cap
+  (measured ~30 redraws/s and 4.5 % during a drag).
 
 ## TikTok LIVE
 

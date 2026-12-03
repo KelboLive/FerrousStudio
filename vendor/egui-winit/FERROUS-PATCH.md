@@ -26,8 +26,12 @@ also carries a viewport-independent request, so the fallback timer is the only p
 `request_repaint_after_for`.
 
 The changes are marked with `Ferrous patch` comments and covered by
-`ferrous_tests::pointer_moves_coalesce_but_drags_do_not`. The companion `egui` patch (skipping the
-extra settle pass for pointer-only input) is in [`../egui/FERROUS-PATCH.md`](../egui/FERROUS-PATCH.md).
+`ferrous_tests::pointer_moves_coalesce_but_drags_do_not`. Raw mouse motion
+(`DeviceEvent::MouseMotion`) is accumulated in `pending_mouse_motion` and delivered as one
+`MouseMoved` per frame on the app clock; previously each ~1000 Hz packet asked for a repaint, which
+cost ~40 % GPU while a gaming mouse moved. The companion `egui` patch (skipping the extra settle
+pass for pointer-only input, including `MouseMoved`) is in
+[`../egui/FERROUS-PATCH.md`](../egui/FERROUS-PATCH.md).
 
 Everything else is upstream. Re-vendoring a newer egui-winit means re-applying those edits; the
 `cargo test -p egui-winit` suite checks the gate.

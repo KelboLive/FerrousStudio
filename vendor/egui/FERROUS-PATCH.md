@@ -7,7 +7,8 @@ Ferrous can carry one small patch. The tree was taken from the published crate; 
 ## Patch
 
 `src/input_state/mod.rs`, `InputState::wants_repaint_after`: when the only input left in a pass is
-`Event::PointerMoved`, egui no longer asks for its extra "settle" pass.
+pointer motion (`PointerMoved` or raw `MouseMoved`), egui no longer asks for its extra "settle"
+pass.
 
 egui schedules a second pass whenever a pass begins with unconsumed input, because the widgets
 that consume it may have changed the layout. Pointer motion cannot change layout, and the
@@ -19,6 +20,10 @@ full-window passes/s with only the `egui-winit` gate; with this change it settle
 The same vendored tree also carries a one-token fix in `src/containers/scene.rs`
 (`<f32>::EPSILON` instead of the deprecated `f32::EPSILON`) so `cargo clippy -D warnings` passes
 against the patched crate.
+
+`src/containers/tooltip.rs` asks for the next frame in 16 ms instead of immediately while the
+pointer is moving over a widget with a tooltip; the immediate request redrew the window on every
+pass. Tooltips still appear after the configured still delay.
 
 The change is marked with a `Ferrous patch` comment. Re-vendoring a newer egui means re-applying
 that edit and re-checking the pointer-cost measurement in `docs/RUN-HANDOFF.md`.

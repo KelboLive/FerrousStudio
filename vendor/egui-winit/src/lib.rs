@@ -188,6 +188,12 @@ pub struct State {
     /// Only the newest position matters for hover; it is injected in [`Self::take_egui_input`]
     /// when the gate's deadline arrives, which keeps the event from waking egui early.
     pending_pointer_pos: Option<egui::Pos2>,
+
+    /// Raw motion (thousands of events per second) accumulated for the next frame.
+    ///
+    /// Ferrous patch: `on_mouse_motion` used to push one event per raw packet and ask for a
+    /// repaint, which a 1000 Hz mouse turned into ~220 full-window draws a second.
+    pending_mouse_motion: Vec2,
     current_cursor_icon: Option<egui::CursorIcon>,
 
     /// Cached `CustomCursor` for the last RGBA bitmap pushed through
@@ -271,6 +277,7 @@ impl State {
             any_pointer_button_down: false,
             pointer_buttons_down: 0,
             pending_pointer_pos: None,
+            pending_mouse_motion: Vec2::ZERO,
             current_cursor_icon: None,
             current_custom_cursor: None,
 
@@ -439,6 +446,12 @@ impl State {
             self.egui_input
                 .events
                 .push(egui::Event::PointerMoved(pos));
+        }
+
+        // Ferrous patch: deliver the raw motion accumulated since the last frame as one event.
+        if self.pending_mouse_motion != Vec2::ZERO {
+            let delta = core::mem::take(&mut self.pending_mouse_motion);
+            self.egui_input.events.push(egui::Event::MouseMoved(delta));
         }
 
         self.egui_input.take()
@@ -955,17 +968,29 @@ impl State {
     /// The motion is ignored unless the pointer is inside the window or a pointer button is held down,
     /// so that mouse motion elsewhere on the screen doesn't cause repaints.
     ///
-    /// Returns `true` if the event was sent to egui.
+    /// Returns `true` if the event should repaint now.
     pub fn on_mouse_motion(&mut self, delta: (f64, f64)) -> bool {
         if !self.is_pointer_in_window() && !self.any_pointer_button_down {
             return false;
         }
 
-        self.egui_input.events.push(egui::Event::MouseMoved(Vec2 {
-            x: delta.0 as f32,
-            y: delta.1 as f32,
-        }));
-        true
+        // Ferrous patch: a gaming mouse emits raw motion at ~1000 Hz. Repainting per packet made a
+        // hover or drag cost ~40 % GPU (the renderer caps out around 220 passes/s). Accumulate the
+        // delta and let the app clock decide when to draw; the next frame consumes it.
+        if let Some(wake) = pointer_wake() {
+            self.pending_mouse_motion += Vec2 {
+                x: delta.0 as f32,
+                y: delta.1 as f32,
+            };
+            wake();
+            false
+        } else {
+            self.egui_input.events.push(egui::Event::MouseMoved(Vec2 {
+                x: delta.0 as f32,
+                y: delta.1 as f32,
+            }));
+            true
+        }
     }
 
     /// Returns `true` when the pointer is currently inside the window.
@@ -993,10 +1018,24 @@ impl State {
         state: winit::event::ElementState,
         button: winit::event::MouseButton,
     ) {
+        let pressed = state == winit::event::ElementState::Pressed;
+
+        // Ferrous patch: keep the held-button mask truthful even when a release arrives without a
+        // pointer position (released outside the window). The pointer gate uses it to decide
+        // whether raw motion still belongs to the app.
+        if let Some(button) = translate_mouse_button(button) {
+            let bit = button_bit(button);
+            if pressed {
+                self.pointer_buttons_down |= bit;
+            } else {
+                self.pointer_buttons_down &= !bit;
+            }
+            self.any_pointer_button_down = self.pointer_buttons_down != 0;
+        }
+
         if let Some(pos) = self.pointer_pos_in_points
             && let Some(button) = translate_mouse_button(button)
         {
-            let pressed = state == winit::event::ElementState::Pressed;
 
             // Ferrous patch: a held move waiting for the next frame must not be delivered after
             // this button event; the button carries its own (newer) position.
@@ -1008,16 +1047,6 @@ impl State {
                 pressed,
                 modifiers: self.modifiers,
             });
-
-            // Ferrous patch: track held buttons for the pointer-repaint gate. Upstream only
-            // maintained this for simulated touch, so a real drag was being throttled.
-            let bit = button_bit(button);
-            if pressed {
-                self.pointer_buttons_down |= bit;
-            } else {
-                self.pointer_buttons_down &= !bit;
-            }
-            self.any_pointer_button_down = self.pointer_buttons_down != 0;
 
             // Middle-click pastes the PRIMARY selection on X11 and Wayland:
             if pressed

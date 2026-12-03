@@ -421,7 +421,11 @@ impl Tooltip<'_> {
                     .input(|i| i.pointer.is_still() && !i.is_scrolling())
                 {
                     // wait for mouse to stop
-                    response.ctx.request_repaint();
+                    //
+                    // Ferrous patch: an immediate repaint here redrew the whole window on every
+                    // pass while the pointer moved over any widget with a tooltip. Re-check on the
+                    // next normal frame instead; 60 Hz is enough to notice the pointer stopping.
+                    response.ctx.request_repaint_after_secs(1.0 / 60.0);
                     return false;
                 }
             }

@@ -676,12 +676,16 @@ impl InputState {
     pub(crate) fn wants_repaint_after(&self) -> Option<Duration> {
         // Ferrous patch: a pass that begins with nothing but pointer motion has already consumed
         // that motion, so egui's extra "settle" pass would just repaint the whole window at the
-        // pointer rate. egui-winit coalesces moves and schedules the next frame itself.
+        // pointer rate. Raw `MouseMoved` deltas (thousands per second from a gaming mouse) are
+        // pointer motion too; treating them as other input repainted at ~220 Hz. egui-winit
+        // coalesces both and schedules the next frame itself.
         let only_pointer_motion = !self.events.is_empty()
-            && self
-                .events
-                .iter()
-                .all(|e| matches!(e, crate::Event::PointerMoved(_)));
+            && self.events.iter().all(|e| {
+                matches!(
+                    e,
+                    crate::Event::PointerMoved(_) | crate::Event::MouseMoved(_)
+                )
+            });
 
         if (self.pointer.wants_repaint() && !only_pointer_motion)
             || self.wheel.unprocessed_wheel_delta.abs().max_elem() > 0.2

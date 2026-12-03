@@ -159,6 +159,16 @@ Local artifacts:
   button redrew the window per event — **17.0 % 3D at ~60 redraws/s** for a click-and-drag in the
   same test. With the wake hook, drags go through the same clock (the position is delivered on the
   next frame); the fallback without a hook still repaints drags immediately.
+- **Raw mouse motion was a separate uncapped path.** A real gaming mouse sends
+  `DeviceEvent::MouseMotion` at ~1000 Hz. eframe turned each packet into `Event::MouseMoved` and
+  asked for an immediate repaint, and the settle-pass patch only recognised `PointerMoved`, so
+  every raw packet re-armed an immediate pass. `SetCursorPos` produces no raw motion, which is why
+  synthetic tests missed it. A user session captured with `tools/gpu-probe.ps1` showed
+  **0.5 % → 40 % 3D** with **199–224 redraws/s** (DWM stayed at 1 %) as soon as the real mouse
+  moved over the window. Raw deltas are now accumulated and delivered once per frame on the app
+  clock, `MouseMoved` counts as pointer motion for the settle check, and the held-button mask is
+  cleared even when a release arrives without a position. Real relative injection then held
+  ~30 redraws/s and **4.5 %** during a drag; hover stays at the cap.
 - The edits are marked with `Ferrous patch` comments in `vendor/egui-winit/src/lib.rs` and
   `vendor/egui/src/input_state/mod.rs`, and described in each vendor folder's `FERROUS-PATCH.md`.
   `cargo test -p egui-winit` (`ferrous_tests::pointer_moves_coalesce_but_drags_do_not`) covers the

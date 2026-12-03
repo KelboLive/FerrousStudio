@@ -52,6 +52,13 @@ one-off measurements so they do not slow CI.
   cap still redrew at 60 Hz whenever any meter or pointer moved. All three now ask `FramePace` for
   the next frame, anchored to the start of the current one. Meters run at 30 fps focused and 10 fps
   when the window is not focused.
+- **High-polling-rate mice no longer repaint per event.** A gaming mouse sends raw motion
+  (`DeviceEvent::MouseMotion`, ~1000 Hz). eframe repainted for every packet and egui treated the
+  raw event as non-pointer input, so moving over the window ran at 199–224 redraws/s and ~40 % 3D
+  on a 30 fps cap (measured with `tools/gpu-probe.ps1`; DWM stayed at 1 %). `SetCursorPos` does not
+  produce raw motion, which is why synthetic tests missed it. Raw deltas are now accumulated per
+  frame and delivered on the app clock, and `MouseMoved` counts as pointer motion for the settle
+  check; real relative input measured ~30 redraws/s and 4.5 % during a drag.
 - Measured on the real profile (30 fps cap, DXGI capture, Studio Glass): idle **1.6 % 3D** at
   10 redraws/s, pointer jiggle **4.9 %** at ~30 redraws/s, and 1.6 % again after it stops. A
   click-and-drag measured **17.0 %** at ~60 redraws/s because drags bypassed the gate; they now
