@@ -15,6 +15,11 @@ profile before they are treated as targets.
 back-pressure — not in the language. Do not rewrite a hot path in Rust and expect a speedup; Rust
 is already the language here. Change what the pipeline does, then measure.
 
+> **Going further:** [`BEYOND-OBS.md`](BEYOND-OBS.md) takes the same areas and proposes designs that
+> surpass OBS rather than match it — one conversion feeding many encoders, damage/tile compositing,
+> static-layer atlases, filter-chain fusion, held-frame capture, GPU-resident media, on-demand
+> browser frames, plugin isolation and auto-tune. Read it after the P0/P1 catch-up work.
+
 ---
 
 ## 1. How to use this document
@@ -115,7 +120,7 @@ readback choice (NV12/JPEG-YUV/BGRA/none), GPU preview, memoised static scenes, 
 | O3 base-res compose | **Applies** | Canvas is always composed at `base_width×base_height`; NVENC's video processor then scales. 4K canvas → 1080p still pays 4× fragment work. |
 | O4 encoder input copy | **Partial** | One `copy_texture_to_texture` per GPU encoder in `GpuCompositor::feed_encoders` (canvas → encoder slot). With stream + record, that is two copies. |
 | O5 duplicate encodes | **Applies** | `start_zero_copy` creates one encoder per output; no dedup. Stream + record both on in-process NVENC = two sessions, two copies. |
-| O6 HW media download | **Applies** | Media Foundation decodes to NV12 on the GPU, then `mfmedia.rs` copies to a staging texture and `Map`s it (full readback). FFmpeg source pipes BGRA from a child process. |
+| O6 HW media download | **Fixed (P0-4)** | MF now publishes the decoder's NV12 surface as a shared BGRA ring slot via the D3D11 video processor (no staging, no `Map`); 4K60 probe: 0 readbacks/s, ~3–8 % CPU, 60 fps. FFmpeg-only formats remain a documented CPU pipe. |
 | O10 filter chain RTs | **Partial** | `gpufx.rs` runs one full-screen pass per filter with pooled intermediates; no fusion. Per-filter uniform buffer + bind group per frame (see `PERFORMANCE-AUDIT.md`). |
 | O11 NVENC sync/buffers | **Applies** | `init.enableEncodeAsync = 0`; `lookahead = 20` for recordings; pool = `4 + lookahead + bframes` (27 NV12 textures at 4K ≈ 335 MB). |
 | O1 async API for media/browser | **Partial** | Capture has GPU frames; `VideoFrame` also has a `gpu` variant. Media and browser still produce CPU planes and upload. |
@@ -301,7 +306,7 @@ one-line Result.
 - **Verify:** encode a 10-minute 4K clip; check PTS/DTS monotonicity, keyframes, playback; measure
   first packet and VRAM before/after; two sessions at once.
 
-#### [ ] P0-4 — GPU frames for media (no decode readback)
+#### [x] P0-4 — GPU frames for media (no decode readback)
 
 - **Why:** O6. MF decodes NV12 on the GPU, then `mfmedia.rs` copies to staging and `Map`s it; the
   compositor uploads it again.
@@ -693,7 +698,7 @@ Environment:
 | P0-1 encoder sharing | open | | |
 | P0-2 remove canvas copy | open | | |
 | P0-3 NVENC async/pool | done (sync half) | 30058a6 | Pool 27→13 at 4K (−174 MB, 320→154 MiB); first packet 209 ms vs 415 ms; live 2/5 slots; `begin` scans all slots; DTS monotonic; async protocol documented, not enabled. |
-| P0-4 GPU media frames | open | | |
+| P0-4 GPU media frames | done | eaac23d | MF hardware decode publishes a shared BGRA ring slot + fence via the D3D11 video processor (no staging, no `Map`); ≤3 decoder samples held by event query, slot reuse by the ring guard. 4K60: ~3–8 % CPU, 0 readbacks, 60 fps vs ~19–31 % NV12 readback and ~218–330 % CPU-BGRA at 38–52 fps. FFmpeg-only formats stay CPU. |
 | P0-5 browser frames | done (interim) | f881719 | Opaque pages switch to JPEG q95 after 8 opaque frames; identical payloads skipped; buffers reused. 13.18 → 3.81 ms/frame animated (~3.5×), ~6.5× less CPU/s, static pages ~0 after first frame; PSNR 44.4 dB vs lossless; transparent pages stay lossless. D7 host still open. |
 | P0-6 compose at output res | open | | |
 | P1-1 scale+convert | open | | |
