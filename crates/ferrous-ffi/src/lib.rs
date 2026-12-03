@@ -56,7 +56,7 @@ pub use engine::{
     ferrous_engine_collection_json, ferrous_engine_create, ferrous_engine_destroy,
     ferrous_engine_last_error, ferrous_engine_renderer, ferrous_engine_scene_count,
     ferrous_engine_set_collection, ferrous_engine_settings_json, ferrous_engine_start_async,
-    ferrous_engine_status_json, FerrousEngine,
+    ferrous_engine_stats_json, ferrous_engine_status_json, FerrousEngine,
 };
 pub use error::{
     FerrousCode, FERROUS_ABI_VERSION, FERROUS_E_AGAIN, FERROUS_E_BUSY, FERROUS_E_ENGINE,

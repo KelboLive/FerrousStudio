@@ -1192,6 +1192,63 @@ fn assert_output_schema(output: &serde_json::Value) {
 }
 
 #[test]
+fn stats_json_reports_pipeline_counters_and_rejects_null_arguments() {
+    let _serial = engine_lock();
+    // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
+    unsafe {
+        let mut out: *mut c_char = ptr::null_mut();
+        assert_eq!(
+            ferrous_engine_stats_json(ptr::null_mut(), &mut out),
+            FERROUS_E_INVALID
+        );
+        assert!(out.is_null(), "a rejected call must not write a string");
+
+        let engine = EngineHandle::create();
+        let handle = engine.ptr();
+        assert!(!handle.is_null(), "engine failed to start");
+
+        assert_eq!(
+            ferrous_engine_stats_json(handle, ptr::null_mut()),
+            FERROUS_E_INVALID
+        );
+
+        let mut stats: *mut c_char = ptr::null_mut();
+        assert_eq!(ferrous_engine_stats_json(handle, &mut stats), FERROUS_OK);
+        let text = take_string(stats);
+        let json: serde_json::Value = serde_json::from_str(&text).expect("stats JSON parses");
+        assert_eq!(json["state"], "running");
+        assert_eq!(json["ready"], true);
+        assert!(json["renderer"].is_string(), "renderer must be a string");
+        assert!(json["fps"].is_number(), "fps must be a number");
+        assert!(json["frames"].is_number(), "frames must be a number");
+        assert!(
+            json["destinations"].is_array(),
+            "destinations must be a list"
+        );
+        let pipeline = &json["pipeline"];
+        for key in [
+            "compose_passes",
+            "canvas_copies",
+            "readbacks",
+            "video_processor_blits",
+            "encoder_sessions",
+            "encoder_groups",
+            "encoder_conversions",
+            "vram_bytes",
+            "damage_tile_frames",
+            "compose_width",
+            "compose_height",
+        ] {
+            assert!(
+                pipeline[key].is_number(),
+                "pipeline.{key} must be a number, got {}",
+                pipeline[key]
+            );
+        }
+    }
+}
+
+#[test]
 fn outputs_snapshot_reports_every_output_and_rejects_null_arguments() {
     let _serial = engine_lock();
     // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.

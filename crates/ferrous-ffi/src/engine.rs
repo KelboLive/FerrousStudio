@@ -835,6 +835,130 @@ pub unsafe extern "C" fn ferrous_engine_status_json(
     })
 }
 
+/// A JSON statistics snapshot for the Stats and Performance docks: everything the status line
+/// does not carry (GPU time, GPU wait/stalls, lagged frames, worst frame time), the full pipeline
+/// counters with the frame count they cover, and per-destination stream state.
+///
+/// Work counters accumulate since the engine started; divide a counter by `frames` for a
+/// per-frame figure. Gauges (`vram_bytes`, `encoder_sessions`, `compose_width`, ...) describe the
+/// moment of the call. Polling is cheap and never blocks the render thread: a `try_lock` miss
+/// reports `"state":"busy"` with zeroed counters, and an async start/apply reports
+/// `"state":"starting"`/`"applying"`.
+///
+/// # Safety
+/// `handle` must be live; `out` must be writable for one `char*`.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_engine_stats_json(
+    handle: *mut FerrousEngine,
+    out: *mut *mut c_char,
+) -> FerrousCode {
+    begin();
+    guard(|| {
+        // SAFETY: the caller guarantees the pointer contracts.
+        let handle = match unsafe { as_ref(handle) } {
+            Ok(handle) => handle,
+            Err(code) => return code,
+        };
+        // One lock acquisition for the whole sample; never hold it across the JSON build.
+        let (state, status, destinations) = match handle.inner.engine.try_lock() {
+            Some(slot) => match &*slot {
+                EngineSlot::Running(engine) => {
+                    ("running", engine.status(), engine.destination_status())
+                }
+                EngineSlot::Starting => ("starting", EngineStatus::default(), Vec::new()),
+                EngineSlot::Applying => ("applying", EngineStatus::default(), Vec::new()),
+                EngineSlot::Failed(_) => ("failed", EngineStatus::default(), Vec::new()),
+            },
+            None => ("busy", EngineStatus::default(), Vec::new()),
+        };
+        let (scene_count, current_scene) = {
+            let collection = handle.inner.collection.lock();
+            (collection.scenes.len(), collection.current)
+        };
+        let p = status.pipeline;
+        let destinations: Vec<serde_json::Value> = destinations
+            .into_iter()
+            .map(|(name, live, reconnecting, kbps, skipped)| {
+                serde_json::json!({
+                    "name": name,
+                    "live": live,
+                    "reconnecting": reconnecting,
+                    "kbps": kbps,
+                    "skipped": skipped,
+                })
+            })
+            .collect();
+        // Built as a map rather than one large `json!` block: the macro expands recursively and
+        // this many keys would need a raised recursion limit for no benefit.
+        let mut pipeline = serde_json::Map::new();
+        let counters: [(&str, u64); 34] = [
+            ("compose_passes", p.compose_passes),
+            ("filter_passes", p.filter_passes),
+            ("nv12_passes", p.nv12_passes),
+            ("source_nv12_passes", p.source_nv12_passes),
+            ("canvas_copies", p.canvas_copies),
+            ("repeat_copies", p.repeat_copies),
+            ("readbacks", p.readbacks),
+            ("video_processor_blits", p.video_processor_blits),
+            ("encode_submits", p.encode_submits),
+            ("frame_repeats", p.frame_repeats),
+            ("idle_holds", p.idle_holds),
+            ("skipped_frames", p.skipped_frames),
+            ("prefix_hits", p.prefix_hits),
+            ("prefix_misses", p.prefix_misses),
+            ("prefix_builds", p.prefix_builds),
+            ("layer_draws", p.layer_draws),
+            ("damage_tile_frames", p.damage_tile_frames),
+            ("damage_tiles_drawn", p.damage_tiles_drawn),
+            ("damage_fallback_tiles", p.damage_fallback_tiles),
+            ("damage_full_fallbacks", p.damage_full_fallbacks),
+            ("damage_canvas_tiles_sum", p.damage_canvas_tiles_sum),
+            ("damage_canvas_tiles", p.damage_canvas_tiles),
+            ("prefix_layers", p.prefix_layers),
+            ("encoder_sessions", p.encoder_sessions),
+            ("encoder_slot_copies", p.encoder_slot_copies),
+            ("encoder_groups", p.encoder_groups),
+            ("encoder_consumers", p.encoder_consumers),
+            ("encoder_conversions", p.encoder_conversions),
+            ("encoder_dropped_frames", p.encoder_dropped_frames),
+            ("encoder_direct_composes", p.encoder_direct_composes),
+            ("vram_encoder_bytes", p.vram_encoder_bytes),
+            ("vram_nv12_bytes", p.vram_nv12_bytes),
+            ("vram_spare_bytes", p.vram_spare_bytes),
+            ("vram_bytes", p.vram_bytes),
+        ];
+        for (key, value) in counters {
+            pipeline.insert(key.to_string(), serde_json::Value::from(value));
+        }
+        pipeline.insert("compose_width".into(), p.compose_width.into());
+        pipeline.insert("compose_height".into(), p.compose_height.into());
+        let json = serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "abi_version": FERROUS_ABI_VERSION,
+            "state": state,
+            "ready": state == "running",
+            "renderer": status.renderer,
+            "fps": status.fps,
+            "render_ms": status.render_ms,
+            "max_frame_ms": status.max_frame_ms,
+            "gpu_ms": status.gpu_ms,
+            "gpu_wait_ms": status.gpu_wait_ms,
+            "gpu_stalls": status.gpu_stalls,
+            "lagged_frames": status.lagged_frames,
+            "frames": status.pipeline_frames,
+            "recording": status.recording.active,
+            "streaming": status.streaming.active,
+            "recording_path": status.recording_path.map(|p| p.to_string_lossy().into_owned()),
+            "scene_count": scene_count,
+            "current_scene": current_scene,
+            "destinations": destinations,
+            "pipeline": serde_json::Value::Object(pipeline),
+        });
+        // SAFETY: `out` is writable per the contract.
+        unsafe { write_string(out, &json.to_string()) }
+    })
+}
+
 /// Returns the most recent error recorded on this handle as a Rust-owned UTF-8 string.
 ///
 /// Returns 1 and sets `*out` when an error has been recorded (since the handle was created),

@@ -550,7 +550,10 @@ Implemented against the real `ferrous_engine::Engine`:
   synchronous `set_scenes` publication;
 - `ferrous_engine_settings_json`, `ferrous_engine_collection_json`,
   `ferrous_engine_scene_count`, `ferrous_engine_status_json` (includes `state`/`ready`),
-  `ferrous_engine_renderer`;
+  `ferrous_engine_stats_json` (the Stats/Performance dock: GPU time/wait/stalls, lagged frames,
+  worst frame time, the frame count, per-destination stream state and the full pipeline counters —
+  divide a work counter by `frames` for a per-frame figure; a `try_lock` miss reports
+  `"state":"busy"` with zeroed counters instead of waiting), `ferrous_engine_renderer`;
 - `ferrous_engine_poll_event` with the real bounded event queue and stable event codes;
 - outputs: recording, streaming, replay, virtual camera and the `ferrous_outputs_get_json`
   snapshot, with the async state machine, completion events and runtime reconciliation described

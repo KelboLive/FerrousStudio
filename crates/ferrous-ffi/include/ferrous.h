@@ -711,6 +711,22 @@ uint32_t ferrous_engine_scene_count(struct FerrousEngine *handle);
 FerrousCode ferrous_engine_status_json(struct FerrousEngine *handle, char **out);
 
 /**
+ * A JSON statistics snapshot for the Stats and Performance docks: everything the status line
+ * does not carry (GPU time, GPU wait/stalls, lagged frames, worst frame time), the full pipeline
+ * counters with the frame count they cover, and per-destination stream state.
+ *
+ * Work counters accumulate since the engine started; divide a counter by `frames` for a
+ * per-frame figure. Gauges (`vram_bytes`, `encoder_sessions`, `compose_width`, ...) describe the
+ * moment of the call. Polling is cheap and never blocks the render thread: a `try_lock` miss
+ * reports `"state":"busy"` with zeroed counters, and an async start/apply reports
+ * `"state":"starting"`/`"applying"`.
+ *
+ * # Safety
+ * `handle` must be live; `out` must be writable for one `char*`.
+ */
+FerrousCode ferrous_engine_stats_json(struct FerrousEngine *handle, char **out);
+
+/**
  * Returns the most recent error recorded on this handle as a Rust-owned UTF-8 string.
  *
  * Returns 1 and sets `*out` when an error has been recorded (since the handle was created),
