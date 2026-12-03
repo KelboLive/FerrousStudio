@@ -719,7 +719,7 @@ Environment:
 | P0-5 browser frames | done (interim) | f881719 | Opaque pages switch to JPEG q95 after 8 opaque frames; identical payloads skipped; buffers reused. 13.18 → 3.81 ms/frame animated (~3.5×), ~6.5× less CPU/s, static pages ~0 after first frame; PSNR 44.4 dB vs lossless; transparent pages stay lossless. D7 host still open. |
 | P0-6 compose at output res | done | e015379 | 4K canvas → 1080p compose when encoder-only: tile work 8160→2040 (−75 %), compose GPU ~20 % lower, no lagged frames; 640×360→320×180 e2e composes 320×180 with 60 tiles. Parity Auto/Area mean 0.003/max 1, Bilinear 0.078/2, SSIM 1.00000. Base fallback for shared ring/studio/transitions/vcam/Link/nested/in-process encoders/cross-aspect. |
 | P1-1 scale+convert | open | | |
-| P1-2 repeat/no-copy | open | | |
+| P1-2 repeat/no-copy | done | af35c85 | Static frames re-submit the same immutable NV12 input with a separate bitstream ring; 10-minute static run: 0 NV12 copies, 0 skipped ticks, one packet per tick. Hardware test is `#[ignore]`. |
 | P1-3 filter overhead | open | | |
 | P1-4 timestamps/env/stale | open | | |
 | P1-5 nested scenes GPU | open | | |
@@ -740,3 +740,7 @@ Environment:
 | P3-8 encoded packets | open | | |
 | P3-9 O(n²) bookkeeping | open | | |
 | P3-10 engine snapshot | open | | |
+| B3 damage tiles | done | e7e8356 | Persistent canvas + 32 px damage tiles; 320x240 webcam over static 1440p: 2.7 % of tiles, compose GPU 0.006 ms, byte-identical parity. `FERROUS_NO_DAMAGE=1`, `FERROUS_DAMAGE_DEBUG=1`. |
+| B4 static prefix | done | be9df4c | Bottom static run cached as one BGRA atlas, exact parity; 21 % lower wall, 29 % lower compose GPU; layer draws 4 to 2. `FERROUS_NO_STATIC_PREFIX=1`. |
+| B2 held surfaces | done (opt-in) | a41ed25 | WGC and DXGI publish the API surface, no `CopyResource` in steady state; `MAX_HELD = 3`; DXGI held frames are not poolable (opt-in `FERROUS_CAPTURE_HOLD_DXGI=1` + watchdog). |
+| B1 shared conversion ring | done | 5be7f4d | One BGRA to NV12 video-processor blit per encoder group feeds a 3-fence NV12 ring shared by every session, each on its own D3D11 device via NT handles (one device for two sessions returns NV_ENC_ERR_INVALID_DEVICE). Stream+record 640x360: 2 conversions / 2 copies / 6 BGRA / 12 NV12 to 1 / 1 / 3 / 10, 0 drops; at 1080p ~106 to ~68 MB encoder VRAM and one full-frame NV12 write removed per frame. Bounded 100 ms slot wait, then drop + repeat; render thread never waits. A different output size, colour space, adapter or non-NVENC encoder still needs its own ring. |
