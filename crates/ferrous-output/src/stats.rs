@@ -1,9 +1,56 @@
+use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::time::Duration;
 
 use parking_lot::Mutex;
 
+/// Packet→mux latency samples kept for p50/p95. A power of two: the ring index is a mask.
+const MUX_WAIT_SAMPLES: usize = 512;
+
+/// Why an output stopped, so the engine can decide whether a retry is plausible.
+///
+/// This is deliberately a classification only: retry counts, backoff and "stop vs restart"
+/// policy belong to the engine (see `docs/PLUGIN-ISOLATION.md` M3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailureClass {
+    /// The encoder/GPU device is gone, busy or unavailable.
+    Device,
+    /// The ingest endpoint, socket or connection failed.
+    Network,
+    /// The recording/replay path cannot be written (space, permissions, missing directory).
+    Disk,
+    /// The encoder or muxer rejected the stream/settings (codec, parameters, initialisation).
+    Encoder,
+    /// No usable clue in the message.
+    Unknown,
+}
+
+impl FailureClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Device => "device",
+            Self::Network => "network",
+            Self::Disk => "disk",
+            Self::Encoder => "encoder",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+impl fmt::Display for FailureClass {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The first failure an output recorded, with its class.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutputFailure {
+    pub class: FailureClass,
+    pub message: String,
+}
+
 /// Live numbers for the status bar, updated from FFmpeg's progress output.
-#[derive(Default)]
 pub struct OutputStats {
     pub running: AtomicBool,
     pub frames_written: AtomicU64,
@@ -14,10 +61,46 @@ pub struct OutputStats {
     bitrate_kbps_bits: AtomicU32,
     speed_bits: AtomicU32,
     error: Mutex<Option<String>>,
+    /// Classified only when the first error is recorded, so a later FFmpeg line cannot change it.
+    failure_class: Mutex<Option<FailureClass>>,
     /// Last non-progress line FFmpeg printed.
     last_line: Mutex<String>,
     /// Stream keys to hide from FFmpeg's own messages (it often prints the full URL when a connection fails).
     secrets: Mutex<Vec<String>>,
+    /// Packet ready (handed to the output) → mux write (FFmpeg pipe accepted it). Fixed-size ring,
+    /// written with plain atomics so the per-packet path does not allocate.
+    mux_wait_us: [AtomicU64; MUX_WAIT_SAMPLES],
+    mux_wait_head: AtomicU64,
+    mux_wait_count: AtomicU64,
+    mux_wait_total_us: AtomicU64,
+    mux_wait_max_us: AtomicU64,
+    /// Keyframe control calls and how many reached an external (NVENC) encoder.
+    pub(crate) keyframe_requests: AtomicU64,
+    pub(crate) keyframes_forwarded: AtomicU64,
+}
+
+impl Default for OutputStats {
+    fn default() -> Self {
+        Self {
+            running: AtomicBool::new(false),
+            frames_written: AtomicU64::new(0),
+            frames_skipped: AtomicU64::new(0),
+            bytes_piped: AtomicU64::new(0),
+            bitrate_kbps_bits: AtomicU32::new(0),
+            speed_bits: AtomicU32::new(0),
+            error: Mutex::new(None),
+            failure_class: Mutex::new(None),
+            last_line: Mutex::new(String::new()),
+            secrets: Mutex::new(Vec::new()),
+            mux_wait_us: std::array::from_fn(|_| AtomicU64::new(0)),
+            mux_wait_head: AtomicU64::new(0),
+            mux_wait_count: AtomicU64::new(0),
+            mux_wait_total_us: AtomicU64::new(0),
+            mux_wait_max_us: AtomicU64::new(0),
+            keyframe_requests: AtomicU64::new(0),
+            keyframes_forwarded: AtomicU64::new(0),
+        }
+    }
 }
 
 impl OutputStats {
@@ -50,15 +133,45 @@ impl OutputStats {
         self.error.lock().clone()
     }
 
+    /// The first failure, including its class.
+    pub fn failure(&self) -> Option<OutputFailure> {
+        let error = self.error.lock();
+        error.as_ref().map(|message| OutputFailure {
+            class: self.failure_class.lock().unwrap_or(FailureClass::Unknown),
+            message: message.clone(),
+        })
+    }
+
+    /// The class of the first failure, or `None` while the output is healthy.
+    pub fn failure_class(&self) -> Option<FailureClass> {
+        let error = self.error.lock();
+        error
+            .as_ref()
+            .map(|_| self.failure_class.lock().unwrap_or(FailureClass::Unknown))
+    }
+
+    /// Records the first failure without a hint; the message is classified heuristically.
     pub fn fail(&self, why: &str) {
-        let mut e = self.error.lock();
-        if e.is_none() {
+        self.fail_classified(FailureClass::Unknown, why);
+    }
+
+    /// Records the first failure. A non-`Unknown` `class` wins over the message heuristic.
+    pub fn fail_classified(&self, class: FailureClass, why: &str) {
+        let mut error = self.error.lock();
+        if error.is_none() {
             let detail = self.last_error();
-            *e = Some(if detail.is_empty() {
+            let message = if detail.is_empty() {
                 why.to_string()
             } else {
                 format!("{why}: {detail}")
-            });
+            };
+            let class = if class == FailureClass::Unknown {
+                classify_failure(&message)
+            } else {
+                class
+            };
+            *self.failure_class.lock() = Some(class);
+            *error = Some(message);
         }
         self.running.store(false, Ordering::Relaxed);
     }
@@ -66,6 +179,90 @@ impl OutputStats {
     /// Last non-progress line FFmpeg printed.
     pub fn last_error(&self) -> String {
         self.last_line.lock().clone()
+    }
+
+    /// One packet's journey from "ready to mux" to "written to FFmpeg's stdin", in microseconds.
+    ///
+    /// Called once per compressed packet from the output's video thread. Allocation-free. Only
+    /// zero-copy outputs can record this: when FFmpeg owns the encoder, the packet-ready instant
+    /// happens inside FFmpeg and cannot be observed from here.
+    pub fn record_mux_wait(&self, wait: Duration) {
+        let us = wait.as_micros().min(u64::MAX as u128) as u64;
+        let head = self.mux_wait_head.fetch_add(1, Ordering::Relaxed) as usize;
+        self.mux_wait_us[head & (MUX_WAIT_SAMPLES - 1)].store(us, Ordering::Relaxed);
+        self.mux_wait_total_us.fetch_add(us, Ordering::Relaxed);
+        self.mux_wait_max_us.fetch_max(us, Ordering::Relaxed);
+        // Publish the count last: a reader that sees it also sees this packet's sample, total and
+        // max. The count is the guard for the percentile snapshot.
+        self.mux_wait_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// `(p50, p95)` packet→mux latency in microseconds over the rolling sample window.
+    ///
+    /// `None` until the first packet is written. The returned values are sorted copies, so the
+    /// caller may format them without touching the live counters.
+    pub fn mux_wait_percentiles(&self) -> Option<(u64, u64)> {
+        let count = self.mux_wait_count.load(Ordering::Relaxed);
+        if count == 0 {
+            return None;
+        }
+        let n = count.min(MUX_WAIT_SAMPLES as u64) as usize;
+        let mut samples = [0u64; MUX_WAIT_SAMPLES];
+        for (i, sample) in samples.iter_mut().take(n).enumerate() {
+            *sample = self.mux_wait_us[i].load(Ordering::Relaxed);
+        }
+        let samples = &mut samples[..n];
+        samples.sort_unstable();
+        let at = |q: f64| samples[((n as f64 * q) as usize).min(n - 1)];
+        Some((at(0.50), at(0.95)))
+    }
+
+    /// Mean packet→mux wait in microseconds, or `None` before the first packet.
+    pub fn mux_wait_avg_us(&self) -> Option<u64> {
+        let count = self.mux_wait_count.load(Ordering::Relaxed);
+        (count > 0).then(|| self.mux_wait_total_us.load(Ordering::Relaxed) / count)
+    }
+
+    /// Worst packet→mux wait in microseconds.
+    pub fn mux_wait_max_us(&self) -> u64 {
+        self.mux_wait_max_us.load(Ordering::Relaxed)
+    }
+
+    /// Total packet→mux wait in microseconds (monotonic).
+    pub fn mux_wait_total_us(&self) -> u64 {
+        self.mux_wait_total_us.load(Ordering::Relaxed)
+    }
+
+    /// Compressed packets timed since the output started (monotonic).
+    pub fn muxed_packets(&self) -> u64 {
+        self.mux_wait_count.load(Ordering::Relaxed)
+    }
+
+    /// Keyframe requests made through [`crate::Output::request_keyframe`] (monotonic).
+    pub fn keyframe_requests(&self) -> u64 {
+        self.keyframe_requests.load(Ordering::Relaxed)
+    }
+
+    /// Keyframe requests delegated to an external encoder (monotonic).
+    pub fn keyframes_forwarded(&self) -> u64 {
+        self.keyframes_forwarded.load(Ordering::Relaxed)
+    }
+
+    /// Writes one `FERROUS_PERF_LOG` line for this output, if any packet was timed.
+    pub(crate) fn log_mux_wait(&self, label: &str) {
+        let Some((p50, p95)) = self.mux_wait_percentiles() else {
+            return;
+        };
+        let avg = self.mux_wait_avg_us().unwrap_or(0);
+        let max = self.mux_wait_max_us();
+        log::info!(
+            "perf: output {label}: packet->mux p50 {:.2} ms / p95 {:.2} ms, avg {:.2} ms, max {:.2} ms, {} packets",
+            p50 as f64 / 1000.0,
+            p95 as f64 / 1000.0,
+            avg as f64 / 1000.0,
+            max as f64 / 1000.0,
+            self.muxed_packets(),
+        );
     }
 
     pub(crate) fn ingest_line(&self, line: &str) {
@@ -90,6 +287,142 @@ impl OutputStats {
         let line = self.scrub(line);
         log::warn!("ffmpeg: {line}");
         *self.last_line.lock() = line;
+    }
+}
+
+/// Classifies an FFmpeg or output error message into the four retry-relevant buckets.
+///
+/// The order matters: device/GPU errors mention "encoder" too, and an output *URL* can contain a
+/// disk-looking path, so the most specific family is checked first.
+pub fn classify_failure(message: &str) -> FailureClass {
+    const DEVICE: &[&str] = &[
+        "device not found",
+        "device_not_found",
+        "device not exist",
+        "device_not_exist",
+        "device_removed",
+        "device removed",
+        "device lost",
+        "device_is_lost",
+        "dxgi_error_device",
+        "no capable devices",
+        "no capable device",
+        "cannot load nvcuda",
+        "nvcuda.dll",
+        "cuda driver",
+        "driver version",
+        "failed to open device",
+        "invalid device",
+        "unsupported device",
+        "no device",
+        "d3d11",
+        "d3d12",
+        "dxva",
+        "vulkan",
+        "vaapi",
+        "videotoolbox",
+        "out of memory",
+        "insufficient resources",
+        "gpu memory",
+        "hardware device",
+        "hwaccel",
+    ];
+    const NETWORK: &[&str] = &[
+        "connection refused",
+        "actively refused",
+        "connection reset",
+        "connection timed out",
+        "timed out",
+        "no route to host",
+        "network is unreachable",
+        "network unreachable",
+        "failed to resolve",
+        "name resolution",
+        "getaddrinfo",
+        "broken pipe",
+        "server error",
+        "http error",
+        "http/1.1 4",
+        "404 not found",
+        "403 forbidden",
+        "401 unauthorized",
+        "unable to open url",
+        "failed to open url",
+        "error opening url",
+        "could not open url",
+        "rtmp://",
+        "rtmps://",
+        "srt://",
+        "udp://",
+        "tcp://",
+        "socket",
+        "stream ends",
+        "already publishing",
+        "connection closed",
+        "host not found",
+        "eof",
+        "network",
+        "dns",
+        "unreachable",
+    ];
+    const DISK: &[&str] = &[
+        "no space left",
+        "not enough space",
+        "disk full",
+        "disk quota",
+        "quota exceeded",
+        "permission denied",
+        "access is denied",
+        "read-only file system",
+        "read only file system",
+        "input/output error",
+        "no such file or directory",
+        "system cannot find the path",
+        "system cannot find the file",
+        "filename too long",
+        "could not open file",
+        "error opening output file",
+        "failed to open output",
+        "cannot open output",
+        "error opening output",
+        "invalid output file",
+        "not a directory",
+        "is a directory",
+    ];
+    const ENCODER: &[&str] = &[
+        "unknown encoder",
+        "encoder not found",
+        "could not find encoder",
+        "error while opening encoder",
+        "error initializing output stream",
+        "initializeencoder",
+        "failed to initialize encoder",
+        "invalid encoder",
+        "unsupported encoder",
+        "encoder not supported",
+        "conversion failed",
+        "codec not supported",
+        "unsupported codec",
+        "error while opening codec",
+        "incorrect parameters",
+        "invalid argument",
+        "error submitting",
+        "error encoding",
+        "encode failed",
+        "encoder error",
+    ];
+    let m = message.to_ascii_lowercase();
+    let has = |needles: &[&str]| needles.iter().any(|n| m.contains(*n));
+    if has(DEVICE) {
+        FailureClass::Device
+    } else if has(NETWORK) {
+        FailureClass::Network
+    } else if has(DISK) {
+        FailureClass::Disk
+    } else if has(ENCODER) {
+        FailureClass::Encoder
+    } else {
+        FailureClass::Unknown
     }
 }
 
@@ -119,5 +452,97 @@ mod tests {
         let s = OutputStats::default();
         s.ingest_line("frame=1 fps=0.0 q=0.0 size=0KiB time=00:00:00.00 bitrate=N/A speed=   1x");
         assert!((s.speed() - 1.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn timing_counters_are_monotonic() {
+        let s = OutputStats::default();
+        assert_eq!(s.muxed_packets(), 0);
+        assert_eq!(s.mux_wait_percentiles(), None);
+        for us in 1..=10 {
+            s.record_mux_wait(Duration::from_micros(us));
+        }
+        assert!(s.muxed_packets() >= 10);
+        assert!(s.mux_wait_total_us() >= 55);
+        assert_eq!(s.mux_wait_max_us(), 10);
+        assert_eq!(s.mux_wait_avg_us(), Some(5));
+        let (p50, p95) = s.mux_wait_percentiles().unwrap();
+        assert!(p50 <= p95, "{p50} > {p95}");
+        assert!((5..=6).contains(&p50), "p50 {p50}");
+        assert!(p95 >= 9, "p95 {p95}");
+        let before = s.mux_wait_total_us();
+        s.record_mux_wait(Duration::from_micros(100));
+        assert!(s.mux_wait_total_us() > before);
+        assert_eq!(s.mux_wait_max_us(), 100);
+    }
+
+    #[test]
+    fn latency_window_wraps_without_panicking() {
+        let s = OutputStats::default();
+        for i in 0..(MUX_WAIT_SAMPLES as u64 * 2 + 7) {
+            s.record_mux_wait(Duration::from_micros(i));
+        }
+        assert_eq!(s.muxed_packets(), MUX_WAIT_SAMPLES as u64 * 2 + 7);
+        assert!(s.mux_wait_percentiles().is_some());
+        assert_eq!(s.mux_wait_max_us(), MUX_WAIT_SAMPLES as u64 * 2 + 6);
+    }
+
+    #[test]
+    fn classifies_representative_failures() {
+        assert_eq!(
+            classify_failure("No space left on device"),
+            FailureClass::Disk
+        );
+        assert_eq!(
+            classify_failure("Error opening output file C:\\rec\\a.mkv: Permission denied"),
+            FailureClass::Disk
+        );
+        assert_eq!(
+            classify_failure("Connection reset by peer while writing to rtmp://host/app"),
+            FailureClass::Network
+        );
+        assert_eq!(
+            classify_failure("[rtmp @ 0x1] Server error: Already publishing"),
+            FailureClass::Network
+        );
+        assert_eq!(
+            classify_failure("NVENC: DEVICE_NOT_EXIST"),
+            FailureClass::Device
+        );
+        assert_eq!(
+            classify_failure("Cannot load nvcuda.dll"),
+            FailureClass::Device
+        );
+        assert_eq!(
+            classify_failure("Unknown encoder 'h264_nvenc'"),
+            FailureClass::Encoder
+        );
+        assert_eq!(
+            classify_failure("Error initializing output stream 0:0 -- Conversion failed!"),
+            FailureClass::Encoder
+        );
+        assert_eq!(classify_failure("something odd"), FailureClass::Unknown);
+    }
+
+    #[test]
+    fn first_failure_keeps_its_class_and_detail() {
+        let s = OutputStats::default();
+        s.ingest_line("No space left on device");
+        s.fail_classified(FailureClass::Disk, "FFmpeg exited with status 1");
+        assert_eq!(s.failure_class(), Some(FailureClass::Disk));
+        let failure = s.failure().unwrap();
+        assert_eq!(failure.class, FailureClass::Disk);
+        assert!(failure.message.contains("No space left"), "{failure:?}");
+        // A later, different failure must not rewrite the first one.
+        s.fail_classified(FailureClass::Network, "connection refused");
+        assert_eq!(s.failure_class(), Some(FailureClass::Disk));
+        assert!(!s.failure().unwrap().message.contains("connection refused"));
+    }
+
+    #[test]
+    fn failure_without_detail_uses_the_message() {
+        let s = OutputStats::default();
+        s.fail("NVENC: DEVICE_NOT_EXIST");
+        assert_eq!(s.failure_class(), Some(FailureClass::Device));
     }
 }

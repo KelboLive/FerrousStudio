@@ -6,6 +6,7 @@
 
 pub mod convert;
 pub mod es_mux;
+mod keyframe;
 mod stats;
 
 use std::io::{BufRead, BufReader, Write};
@@ -24,7 +25,8 @@ use ferrous_core::{
 use ferrous_encode::{args, ffmpeg};
 use parking_lot::Mutex;
 
-pub use stats::OutputStats;
+pub use keyframe::{KeyframeControl, KeyframeOutcome};
+pub use stats::{classify_failure, FailureClass, OutputFailure, OutputStats};
 
 pub type AudioChunk = Arc<Vec<f32>>;
 
@@ -459,8 +461,8 @@ const STOP_GRACE: Duration = Duration::from_millis(1500);
 /// What the output's video thread writes to FFmpeg.
 enum VideoIn {
     Frame(VideoFrame),
-    /// Compressed video from Ferrous's own encoder.
-    Packet(EncodedFrame),
+    /// Compressed video from Ferrous's own encoder, with the time it became ready for the muxer.
+    Packet(QueuedPacket),
 }
 
 /// One compressed frame from Ferrous's own encoder, in decode order (see [`es_mux::EsMux::frame`]).
@@ -469,6 +471,12 @@ pub struct EncodedFrame {
     pub pts: u64,
     pub dts: i64,
     pub keyframe: bool,
+}
+
+/// A packet waiting in the output queue plus its B11 "packet ready" timestamp.
+struct QueuedPacket {
+    packet: EncodedFrame,
+    ready: Instant,
 }
 
 /// Hands compressed video to an output started with [`Output::start_encoded`]. Cheap to clone.
@@ -481,19 +489,29 @@ pub struct PacketSink {
     closed: Arc<AtomicBool>,
     /// How long the encoder may block on a full queue before the output is treated as stalled.
     timeout: Duration,
+    /// Which failure class a full queue means for this target (network for streams, disk for files).
+    stalled: FailureClass,
 }
 
 impl PacketSink {
     /// Queues one compressed frame. Blocks briefly if FFmpeg is behind (the encoder must not lose
     /// packets: every later frame depends on the earlier ones). False once the output has stopped.
+    ///
+    /// The packet's ready timestamp is taken here, before the bounded send, so a blocked queue is
+    /// included in the packet→mux latency.
     pub fn send(&self, packet: EncodedFrame) -> bool {
         if self.closed.load(Ordering::Relaxed) {
             return false;
         }
-        match self.tx.send_timeout(VideoIn::Packet(packet), self.timeout) {
+        let ready = Instant::now();
+        match self.tx.send_timeout(
+            VideoIn::Packet(QueuedPacket { packet, ready }),
+            self.timeout,
+        ) {
             Ok(()) => true,
             Err(crossbeam_channel::SendTimeoutError::Timeout(_)) => {
-                self.stats.fail("FFmpeg stopped accepting video");
+                self.stats
+                    .fail_classified(self.stalled, "FFmpeg stopped accepting video");
                 false
             }
             Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => false,
@@ -512,6 +530,8 @@ pub struct Output {
     nv12_input: bool,
     owed_frames: Arc<AtomicU64>,
     pub stats: Arc<OutputStats>,
+    /// Delegates keyframe requests to an external encoder (zero-copy NVENC).
+    keyframes: Arc<keyframe::KeyframeSlot>,
     child: Arc<Mutex<Child>>,
     audio_stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
@@ -532,8 +552,34 @@ impl Output {
         audio: Vec<Receiver<AudioChunk>>,
         format: &str,
     ) -> anyhow::Result<(Self, PacketSink)> {
+        Self::start_encoded_with_keyframe(cfg, audio, format, None)
+    }
+
+    /// [`start_encoded`](Self::start_encoded) with a handle to the external encoder's existing
+    /// force-keyframe control.
+    ///
+    /// For a zero-copy NVENC output this is normally a closure over
+    /// `ferrous_nvenc::Session::force_keyframe` or `ConsumerHub::request_keyframe`; it makes the
+    /// next picture an IDR. Pass `None` when no handle is available (then
+    /// [`request_keyframe`](Self::request_keyframe) reports
+    /// [`KeyframeOutcome::RestartRequired`]). Install one later with
+    /// [`set_keyframe_control`](Self::set_keyframe_control).
+    pub fn start_encoded_with_keyframe(
+        cfg: OutputConfig,
+        audio: Vec<Receiver<AudioChunk>>,
+        format: &str,
+        keyframe: Option<Arc<dyn KeyframeControl>>,
+    ) -> anyhow::Result<(Self, PacketSink)> {
         let live = matches!(cfg.target, Target::Stream { .. });
+        let stalled = if live {
+            FailureClass::Network
+        } else {
+            FailureClass::Disk
+        };
         let out = Self::start_with(cfg, audio, Some(format))?;
+        if let Some(keyframe) = keyframe {
+            out.set_keyframe_control(keyframe);
+        }
         let tx = out
             .video_tx
             .clone()
@@ -547,6 +593,7 @@ impl Output {
             } else {
                 Duration::from_secs(2)
             },
+            stalled,
         };
         Ok((out, sink))
     }
@@ -581,6 +628,10 @@ impl Output {
         let stats = Arc::new(OutputStats::default());
         stats.set_secrets(secrets_in(&argv));
         stats.running.store(true, Ordering::Relaxed);
+        let keyframes = Arc::new(keyframe::KeyframeSlot::new(
+            stats.clone(),
+            encoded.is_some(),
+        ));
         let owed = Arc::new(AtomicU64::new(0));
         let audio_stop = Arc::new(AtomicBool::new(false));
         let frame_bytes = cfg.video.base_width as usize * cfg.video.base_height as usize * 4;
@@ -596,6 +647,16 @@ impl Output {
         // Compressed live streams get a small queue: a multi-second backlog makes the stream
         // permanently late after any muxer/network hiccup. Files and replay segments can buffer more.
         let live = matches!(cfg.target, Target::Stream { .. });
+        // A full pipe means the network for a stream, but the disk for a recording/replay.
+        let stalled = if live {
+            FailureClass::Network
+        } else {
+            FailureClass::Disk
+        };
+        // Per-output B11 logging is opt-in and does not allocate on the packet path.
+        let perf_log =
+            std::env::var_os("FERROUS_PERF_LOG").is_some_and(|v| !v.is_empty() && v != "0");
+        let label = output_label(&cfg.target);
         let (video_tx, video_rx) = crossbeam_channel::bounded::<VideoIn>(if encoded.is_some() {
             if live {
                 16
@@ -617,6 +678,7 @@ impl Output {
             thread::Builder::new().name("output-video".into()).spawn(move || {
                 let mut yuv = Vec::new();
                 let mut converted: Option<Arc<Vec<u8>>> = None;
+                let mut last_perf = Instant::now();
                 loop {
                     // Ends when every sender is gone, or when the output is stopping and nothing is
                     // queued (a GPU encoder's sink may still hold a sender at that point).
@@ -631,18 +693,27 @@ impl Output {
                         Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
                     };
                     let frame = match input {
-                        VideoIn::Packet(p) => {
+                        VideoIn::Packet(q) => {
+                            let QueuedPacket { packet: p, ready } = q;
                             es_buf.clear();
                             match es.as_mut() {
                                 Some(m) => m.frame(&p.data, p.pts, p.dts, p.keyframe, &mut es_buf),
                                 None => es_buf.extend_from_slice(&p.data),
                             }
                             if stdin.write_all(&es_buf).is_err() {
-                                stats.fail("FFmpeg stopped accepting video");
+                                stats.fail_classified(
+                                    stalled,
+                                    "FFmpeg stopped accepting video",
+                                );
                                 break;
                             }
+                            stats.record_mux_wait(ready.elapsed());
                             stats.frames_written.fetch_add(1, Ordering::Relaxed);
                             stats.bytes_piped.fetch_add(p.data.len() as u64, Ordering::Relaxed);
+                            if perf_log && last_perf.elapsed() >= Duration::from_secs(5) {
+                                last_perf = Instant::now();
+                                stats.log_mux_wait(&label);
+                            }
                             continue;
                         }
                         VideoIn::Frame(f) => f,
@@ -674,7 +745,7 @@ impl Output {
                         (None, None) => &frame.data,
                     };
                     if stdin.write_all(bytes).is_err() {
-                        stats.fail("FFmpeg stopped accepting video");
+                        stats.fail_classified(stalled, "FFmpeg stopped accepting video");
                         break;
                     }
                     stats.frames_written.fetch_add(1, Ordering::Relaxed);
@@ -790,6 +861,7 @@ impl Output {
             video_closed,
             owed_frames: owed,
             stats,
+            keyframes,
             child,
             audio_stop,
             threads: {
@@ -840,6 +912,40 @@ impl Output {
     /// True when the video arrives already compressed (Ferrous's own GPU encoder).
     pub fn encoded(&self) -> bool {
         self.encoded
+    }
+
+    /// Installs/replaces the callback that forces the next picture of an external encoder to be a
+    /// keyframe. No effect on an output that encodes through FFmpeg (see
+    /// [`request_keyframe`](Self::request_keyframe)).
+    pub fn set_keyframe_control(&self, control: Arc<dyn KeyframeControl>) {
+        if self.encoded {
+            self.keyframes.set(control);
+        }
+    }
+
+    /// Asks a running output for a keyframe.
+    ///
+    /// * Zero-copy/NVENC outputs forward this to the encoder handle installed with
+    ///   [`set_keyframe_control`](Self::set_keyframe_control): the next picture is an IDR.
+    /// * FFmpeg-process outputs have no reliable in-place control (see [`crate::KeyframeOutcome`])
+    ///   and return [`KeyframeOutcome::RestartRequired`]; the engine should restart the process or
+    ///   cut a segment. This is reported, never faked.
+    /// * A stopped/failed output returns [`KeyframeOutcome::NotRunning`] and calls nothing.
+    pub fn request_keyframe(&self) -> KeyframeOutcome {
+        if !self.is_running() {
+            return KeyframeOutcome::NotRunning;
+        }
+        self.keyframes.request()
+    }
+
+    /// The first failure, if the output stopped because of one.
+    pub fn failure(&self) -> Option<OutputFailure> {
+        self.stats.failure()
+    }
+
+    /// The class of the first failure, if any (see [`FailureClass`]).
+    pub fn failure_class(&self) -> Option<FailureClass> {
+        self.stats.failure_class()
     }
 
     /// Whether frames must carry BGRA pixels: not for a GPU-encoded output, nor for one that takes
@@ -1038,6 +1144,15 @@ fn redact(argv: &[String]) -> Vec<String> {
             }
         })
         .collect()
+}
+
+/// Short, secret-free target label for per-output perf lines.
+fn output_label(target: &Target) -> String {
+    match target {
+        Target::File { path, .. } => format!("file {}", path.display()),
+        Target::Stream { .. } => "stream".to_string(),
+        Target::Replay { dir, .. } => format!("replay {}", dir.display()),
+    }
 }
 
 #[cfg(test)]
