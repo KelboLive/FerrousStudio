@@ -291,8 +291,11 @@ clear logs.
 
 ### B10 — Out-of-process plugins and device-loss recovery
 
-**Today.** The OBS plugin host runs in-process; a plugin crash can take Ferrous down. A D3D12 device
-loss is not a recovery path.
+**Today.** The OBS host is already a **per-source child process** (`ferrous-obs` spawns
+`ferrous-obs-host.exe`), so a plugin crash does not take Ferrous down. What is missing is recovery
+and quality: restart is immediate and unbounded, the source goes black while restarting, the plugin
+registry is not republished, frames are CPU BGRA over loopback TCP (no GPU path), and a D3D12 device
+loss is still fatal. Design review: `docs/PLUGIN-ISOLATION.md`.
 
 **Beyond.**
 
@@ -418,6 +421,6 @@ Beyond the brief's metrics:
 | B7 GPU media | open | P0-4 | |
 | B8 content-aware control | open — deferred by GPU-BUDGET (needs proof) | D8, P2-4 | |
 | B9 multi-adapter | open — rejected by GPU-BUDGET | B1 | |
-| B10 plugin isolation/recovery | open | — | |
+| B10 plugin isolation/recovery | design done — M1 crash recovery next | — | Host is already per-source out-of-process. Plan: bounded backoff + registry republish + last-frame hold (M1), device-loss rebuild (M2), zero-copy output restart with keyframe (M3), shared-texture IPC (M4). See `docs/PLUGIN-ISOLATION.md`. |
 | B11 latency budget | open | D8 | |
 | B12 auto-tune | open | P2-4 | |
