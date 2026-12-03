@@ -320,10 +320,10 @@ Key details:
   `beforeRendering` (after `updatePaintNode` acquired the slot, before Qt
   records its draws). `Signal(free_value)` + `Flush()` run from
   `afterFrameEnd`, after submission; doing it in `afterRendering` would let the
-  producer overwrite a texture Qt is about to read. Because `f49f2c9` publishes
-  `free_value == signal_value`, the fence has already reached that value after
-  `Wait`; the consumer then skips the redundant signal (D3D11 rejects an equal
-  value with `E_INVALIDARG`) but still releases the lease. See Known limits.
+  producer overwrite a texture Qt is about to read. Each slot publishes
+  `free_value = signal_value + 1`, so the signal is always a strict advance;
+  the consumer always signals once per lease and the producer waits for `free`
+  before reusing a slot.
 - **Release once per acquire.** The CPU lease is released in `afterFrameEnd`
   together with the fence signal. A skipped `afterFrameEnd` is repaired at the
   next acquire and in the node destructor, so the engine is never left holding a
@@ -341,16 +341,13 @@ Key details:
   switches back automatically. The local producer therefore also provides the
   first paint (no black startup) and survives engine restarts.
 
-> **Known engine defect / workaround.** In `f49f2c9` the shared D3D12 texture
-> advertises `RENDER_ATTACHMENT | TEXTURE_BINDING | COPY_SRC` but the
-> damage-tile path copies the private canvas *into* the ring, which requires
-> `COPY_DST`. wgpu rejects that command buffer and panics the render thread, so
-> the ring never publishes. `main.cpp` sets `FERROUS_NO_DAMAGE=1` before
-> creating the engine (unless the caller already set it) so the compositor
-> renders directly into the ring. The correct one-line fix is to add
-> `wgpu::TextureUsages::COPY_DST` to the shared-canvas usage in
-> `ferrous-render/src/shared.rs`; remove the environment workaround once that
-> lands. Without it the shell stays on the local gradient, never black.
+> **Fixed in `6280c58`.** The shared ring now advertises `COPY_DST`, so the
+> damage-tile hand-off and a direct texel copy are both legal, and the fence
+> publishes `free_value = signal_value + 1`. The `FERROUS_NO_DAMAGE=1`
+> workaround was removed; `--verify` runs with damage enabled and the preview
+> holds ~60 fps through a generation change. Remaining limit: a consumer that
+> acquires a slot and dies without signalling `free_value` can stall the ring
+> once all three slots are held (there is no reclaim timeout yet).
 
 ### Local fallback: synthetic D3D11 gradient
 
