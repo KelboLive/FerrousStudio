@@ -12,6 +12,7 @@ members = [
     "crates/ferrous-ffi",
     "crates/ferrous-webdock",
     "crates/ferrous-vst3-ffi",
+    "crates/ferrous-autotune-ffi",
     "crates/ferrous-remote",
     "crates/ferrous-link",
     "crates/ferrous-matte",

@@ -1810,6 +1810,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrous-autotune-ffi"
+version = "1.1.6"
+dependencies = [
+ "ferrous-bench",
+ "log",
+ "parking_lot",
+ "serde_json",
+]
+
+[[package]]
 name = "ferrous-bench"
 version = "1.1.6"
 dependencies = [

@@ -134,7 +134,8 @@ impl Default for AutotuneConfig {
 }
 
 impl AutotuneConfig {
-    fn validate(&self) -> anyhow::Result<()> {
+    /// Checks the values [`run`] would reject, without running anything.
+    pub fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.width >= 320 && self.height >= 180,
             "clip must be at least 320×180"
@@ -642,8 +643,73 @@ fn rate_control_label(rc: RateControl) -> &'static str {
     }
 }
 
+/// A phase of a running auto-tune, reported to an [`Observer`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Progress {
+    /// Locating FFmpeg and probing which encoders work on this PC.
+    Probing,
+    /// Preparing the lossless reference clip.
+    Preparing,
+    /// Timing candidate `done` (0-based) of `total`.
+    Encoding {
+        done: u32,
+        total: u32,
+        label: String,
+    },
+    /// Measuring picture quality for candidate `done` (0-based) of `total`.
+    Measuring { done: u32, total: u32 },
+    /// Real-time verification of the finalists.
+    Verifying,
+}
+
+/// Receives progress from [`run_observed`] and can ask it to stop.
+///
+/// Both methods are called on the thread running the auto-tune. Cancellation is checked between
+/// steps, so a stop request takes effect after the encode or measurement in flight (bounded by
+/// `per_trial_timeout_secs`); the temporary files are always removed.
+pub trait Observer {
+    fn progress(&self, progress: Progress);
+    /// Return `true` to stop; [`run_observed`] then fails with [`Cancelled`].
+    fn cancelled(&self) -> bool {
+        false
+    }
+}
+
+/// The observer [`run`] uses: ignores progress and never cancels.
+struct NoObserver;
+
+impl Observer for NoObserver {
+    fn progress(&self, _progress: Progress) {}
+}
+
+/// The error [`run_observed`] returns when [`Observer::cancelled`] asked it to stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cancelled;
+
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("auto-tune was cancelled")
+    }
+}
+
+impl std::error::Error for Cancelled {}
+
+fn check_cancelled(obs: &dyn Observer) -> anyhow::Result<()> {
+    if obs.cancelled() {
+        Err(Cancelled.into())
+    } else {
+        Ok(())
+    }
+}
+
 /// Runs the auto-tune. Returns an advisory result; it never applies settings.
 pub fn run(config: &AutotuneConfig) -> anyhow::Result<AutotuneResult> {
+    run_observed(config, &NoObserver)
+}
+
+/// Like [`run`], reporting progress and honouring cancellation through `obs`. A cancelled run
+/// returns an error that downcasts to [`Cancelled`].
+pub fn run_observed(config: &AutotuneConfig, obs: &dyn Observer) -> anyhow::Result<AutotuneResult> {
     let started = Instant::now();
     let mut result = AutotuneResult::empty(config);
 
@@ -667,7 +733,7 @@ pub fn run(config: &AutotuneConfig) -> anyhow::Result<AutotuneResult> {
     let ffmpeg_path = ffmpeg::locate(&config.ffmpeg.to_string_lossy());
     let dir = std::env::temp_dir().join(format!("ferrous-autotune-{}", std::process::id()));
     std::fs::create_dir_all(&dir)?;
-    let outcome = run_inner(config, &ffmpeg_path, &dir, &mut result, started);
+    let outcome = run_inner(config, &ffmpeg_path, &dir, &mut result, started, obs);
     let _ = std::fs::remove_dir_all(&dir);
     outcome?;
     result.runtime_secs = started.elapsed().as_secs_f32();
@@ -687,9 +753,13 @@ fn run_inner(
     dir: &Path,
     result: &mut AutotuneResult,
     started: Instant,
+    obs: &dyn Observer,
 ) -> anyhow::Result<()> {
+    obs.progress(Progress::Probing);
+    check_cancelled(obs)?;
     result.host.ffmpeg_version = ffmpeg::version(ffmpeg_path)?;
     let probed = ferrous_encode::probe::probe(ffmpeg_path)?;
+    check_cancelled(obs)?;
 
     // Every catalog encoder that cannot take part gets a reason in the JSON.
     for info in catalog::ENCODERS {
@@ -742,7 +812,10 @@ fn run_inner(
         secs: cfg.clip_secs,
         source: cfg.source.to_compare(),
     };
+    obs.progress(Progress::Preparing);
+    check_cancelled(obs)?;
     let reference = compare::prepare_reference(ffmpeg_path, &spec, dir)?;
+    check_cancelled(obs)?;
     result.notes.push(format!(
         "Reference prepared from {} before timing so it cannot skew the encoders.",
         cfg.source.describe()
@@ -751,7 +824,14 @@ fn run_inner(
 
     // Phase 1: one timed encode per candidate. The files stay on disk for quality.
     let mut files: Vec<Option<PathBuf>> = vec![None; matrix.candidates.len()];
+    let total = matrix.candidates.len() as u32;
     for (i, cand) in matrix.candidates.iter_mut().enumerate() {
+        check_cancelled(obs)?;
+        obs.progress(Progress::Encoding {
+            done: i as u32,
+            total,
+            label: cand.label.clone(),
+        });
         let left = budget_left(started, cfg);
         if left < Duration::from_millis(400) {
             cand.reason = Some("time budget exhausted before the encode started".into());
@@ -808,6 +888,11 @@ fn run_inner(
         if cand.status != Status::Ok {
             continue;
         }
+        check_cancelled(obs)?;
+        obs.progress(Progress::Measuring {
+            done: i as u32,
+            total,
+        });
         if cand.speed_x < 1.0 {
             cand.quality_note = Some("not measured: the encode is below real time".into());
             continue;
@@ -881,6 +966,8 @@ fn run_inner(
         if cfg.verify_realtime
             && budget_left(started, cfg) > Duration::from_secs_f32(cfg.verify_secs + 2.0)
         {
+            check_cancelled(obs)?;
+            obs.progress(Progress::Verifying);
             verify_candidate(
                 cfg,
                 ffmpeg_path,
@@ -890,6 +977,7 @@ fn run_inner(
                 &mut result.candidates[i],
             );
             if let Some(j) = runner_up(i, &result.candidates) {
+                check_cancelled(obs)?;
                 verify_candidate(
                     cfg,
                     ffmpeg_path,
@@ -1519,6 +1607,46 @@ mod tests {
             ..AutotuneConfig::default()
         };
         assert!(run(&cfg).is_err());
+    }
+
+    struct Recorder {
+        seen: std::cell::RefCell<Vec<Progress>>,
+        cancel: bool,
+    }
+
+    impl Observer for Recorder {
+        fn progress(&self, progress: Progress) {
+            self.seen.borrow_mut().push(progress);
+        }
+        fn cancelled(&self) -> bool {
+            self.cancel
+        }
+    }
+
+    #[test]
+    fn disabled_run_reports_no_progress() {
+        let obs = Recorder {
+            seen: Default::default(),
+            cancel: false,
+        };
+        let cfg = AutotuneConfig {
+            enabled: false,
+            ..AutotuneConfig::default()
+        };
+        let r = run_observed(&cfg, &obs).unwrap();
+        assert!(!r.enabled);
+        assert!(obs.seen.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_cancelled_run_stops_at_the_first_checkpoint_and_says_so() {
+        let obs = Recorder {
+            seen: Default::default(),
+            cancel: true,
+        };
+        let err = run_observed(&AutotuneConfig::default(), &obs).unwrap_err();
+        assert!(err.downcast_ref::<Cancelled>().is_some(), "{err:#}");
+        assert_eq!(*obs.seen.borrow(), vec![Progress::Probing]);
     }
 
     /// Optional end-to-end check on a real FFmpeg. Tiny clip, no VMAF, no

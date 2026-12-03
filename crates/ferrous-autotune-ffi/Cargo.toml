@@ -1,0 +1,18 @@
+[package]
+name = "ferrous-autotune-ffi"
+description = "C ABI for the Ferrous auto-tune (best encoder settings for this PC), used by the Qt setup wizard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "ferrous_autotune_ffi"
+# cdylib: the Qt shell loads ferrous_autotune_ffi.dll. staticlib/rlib keep the crate linkable
+# from Rust tests and from a future fully static shell.
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+ferrous-bench.workspace = true
+log.workspace = true
+parking_lot.workspace = true
+serde_json.workspace = true
