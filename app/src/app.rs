@@ -51,8 +51,14 @@ impl FramePace {
         self.max_fps.store(max_fps, Ordering::Relaxed);
     }
 
-    fn now_nanos(&self) -> u64 {
-        self.base.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
+    /// One frame at the current cap (1 ms when uncapped).
+    fn frame_interval(&self) -> Duration {
+        let max_fps = self.max_fps.load(Ordering::Relaxed);
+        if max_fps == 0 {
+            Duration::from_millis(1)
+        } else {
+            Duration::from_secs_f64(1.0 / f64::from(max_fps))
+        }
     }
 
     /// Records the frame that is starting.
@@ -60,24 +66,36 @@ impl FramePace {
         self.last.store(self.now_nanos(), Ordering::Relaxed);
     }
 
-    /// How long the next frame must still wait to stay within the cap.
-    fn remaining(&self) -> Duration {
-        let max_fps = self.max_fps.load(Ordering::Relaxed);
-        let last = self.last.load(Ordering::Relaxed);
-        if max_fps == 0 || last == 0 {
-            return Duration::ZERO;
-        }
-        let frame = Duration::from_secs_f64(1.0 / f64::from(max_fps));
-        let elapsed = Duration::from_nanos(self.now_nanos().saturating_sub(last));
-        frame.saturating_sub(elapsed)
+    /// Nanoseconds since this pace was created.
+    fn now_nanos(&self) -> u64 {
+        self.base.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
     }
 
-    /// Wakes the UI as soon as the cap allows (immediately if it has already elapsed).
-    fn wake(&self, ctx: &egui::Context) {
-        // A zero-delay repaint makes egui run two passes ("settle"); a 1 ms floor keeps it to one
-        // and is imperceptible. Preview frames arrive at the frame rate, so this is the hot path.
-        let wait = self.remaining().max(Duration::from_millis(1));
+    /// Asks for the next frame no sooner than `interval` after this frame started.
+    ///
+    /// Every source (preview frames, meters, pointer motion) asks through here, so their deadlines
+    /// land on the same grid. Two 30 Hz sources half a frame apart would otherwise repaint at
+    /// 60 Hz, which is what made a focused window cost double its cap.
+    fn wake_in(&self, ctx: &egui::Context, interval: Duration) {
+        let last = self.last.load(Ordering::Relaxed);
+        let wait = if last == 0 {
+            Duration::from_millis(1)
+        } else {
+            let nanos = interval.as_nanos().min(u128::from(u64::MAX)) as u64;
+            let due = last.saturating_add(nanos);
+            Duration::from_nanos(due.saturating_sub(self.now_nanos())).max(Duration::from_millis(1))
+        };
         ctx.request_repaint_after(wait);
+    }
+
+    /// Wakes the UI as soon as the cap allows (preview frames arrive through this).
+    fn wake(&self, ctx: &egui::Context) {
+        self.wake_in(ctx, self.frame_interval());
+    }
+
+    /// Wakes for pointer motion: at most the cap, and at most 60 Hz when uncapped.
+    fn pointer_wake(&self, ctx: &egui::Context) {
+        self.wake_in(ctx, self.frame_interval().max(Duration::from_millis(16)));
     }
 }
 
@@ -406,6 +424,13 @@ impl FerrousApp {
             let ctx = cc.egui_ctx.clone();
             let pace = pace.clone();
             engine.set_frame_notify(Arc::new(move || pace.wake(&ctx)));
+        }
+        {
+            // Pointer motion asks the same clock for its next frame. The gate used to run its own
+            // timer, which drifted against the cap and made the window repaint twice per frame.
+            let ctx = cc.egui_ctx.clone();
+            let pace = pace.clone();
+            egui_winit::set_pointer_wake(Some(Arc::new(move || pace.pointer_wake(&ctx))));
         }
         let layout = crate::layout::Layout::load_migrated(&mut settings.ui);
         let mut app = Self {
@@ -4029,19 +4054,20 @@ impl FerrousApp {
             500
         } else if inactive {
             if animating {
-                50
+                100
             } else {
                 250
             }
         } else if animating {
-            // ~60 fps while meters or faders move; an unthrottled repaint
-            // spins as fast as the GPU allows when vsync is off.
-            16
+            // 30 fps while meters or faders move. A full-window repaint costs about 1.5 ms of GPU
+            // here, so 60 fps made a meeting/desktop-audio meter the most expensive thing on
+            // screen; 30 fps is still smooth and halves that.
+            33
         } else {
             100
         };
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(every));
+        self.pace
+            .wake_in(ui.ctx(), std::time::Duration::from_millis(every));
         let vertical = self.settings.ui.mixer_vertical;
         let mut set_volume: Vec<(String, f32)> = Vec::new();
         let mut open_props = None;
@@ -7100,18 +7126,11 @@ impl eframe::App for FerrousApp {
         self.fix_tiny_window(ui.ctx());
         // The window redraws at most `max_fps` times a second, however many things ask for a
         // repaint (preview frames, meters, input): on a 240 Hz display it otherwise drew ~190
-        // frames a second. Pace it with a deadline rather than sleeping here: a sleep held up
-        // input, window resizes and shutdown by up to a frame. A frame that starts too soon is
-        // drawn anyway (eframe has no way to skip a pass), but asks egui not to wake it again
-        // before the cap has elapsed; preview frames ask through the same cap (`FramePace`).
+        // frames a second. Every source asks through `FramePace`, which anchors the next deadline
+        // to the start of this frame; a frame that starts too soon is still drawn (eframe cannot
+        // skip a pass), but its requests land on the same deadline instead of drifting into a
+        // second, off-phase frame.
         self.pace.set_max_fps(self.settings.ui.max_fps);
-        let early = self.pace.remaining();
-        // Below ~2 ms the frame is effectively on time; asking for a catch-up pass then just
-        // produces a second near-identical frame (and egui would run it as two passes). Preview
-        // frames and input wake the UI anyway, so skip the sub-millisecond chase.
-        if early > Duration::from_millis(2) {
-            ui.ctx().request_repaint_after(early);
-        }
         self.pace.present();
         // The system monitor samples 1 Hz only while a dock shows its data.
         let sysmon = self.layout.is_open(crate::layout::Dock::Stats)

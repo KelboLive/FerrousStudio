@@ -44,13 +44,21 @@ one-off measurements so they do not slow CI.
 - **Pointer moves no longer repaint at the pointer rate.** eframe 0.37's `egui-winit` returned
   `repaint: true` for every `WindowEvent::CursorMoved`, so a 240 Hz pointer forced ~240 full-window
   passes/s regardless of the `FramePace`/`max_fps` cap. `egui-winit` 0.37.0 is now vendored at
-  `vendor/egui-winit/` and selected with `[patch.crates-io]`; pointer-move repaints coalesce to one
-  per 16 ms and a held button still repaints immediately. `egui` 0.37.0 is vendored too so a
-  pointer-only pass skips egui's extra settle pass, and the preview wake uses a 1 ms floor instead
-  of a zero-delay repaint. Measured: a continuous jiggle now runs at the UI cap (60.8 redraws/s)
-  instead of ~200/s; 3D fell 16.3 % → 5.4 % in the same isolated scene. The patches are marked
-  `Ferrous patch`, documented in each vendor folder's `FERROUS-PATCH.md`, and the gate is tested by
-  `cargo test -p egui-winit`; re-vendoring either crate means re-applying its patch.
+  `vendor/egui-winit/` and selected with `[patch.crates-io]`; pointer moves coalesce onto the app's
+  frame clock and a held button still repaints immediately. `egui` 0.37.0 is vendored too so a
+  pointer-only pass skips egui's extra settle pass.
+- **One repaint clock.** Preview frames, pointer motion and the mixer meters used to schedule
+  independent timers. Half a frame apart, they interleaved into two passes per frame, so a 30 fps
+  cap still redrew at 60 Hz whenever any meter or pointer moved. All three now ask `FramePace` for
+  the next frame, anchored to the start of the current one. Meters run at 30 fps focused and 10 fps
+  when the window is not focused.
+- Measured on the real profile (30 fps cap, DXGI capture, Studio Glass): idle **1.6 % 3D** at
+  10 redraws/s, pointer jiggle **4.9 %** at ~30 redraws/s, and 1.6 % again after it stops. Before
+  the single clock, the same jiggle ran at ~60 redraws/s and 9.9 %. A full-window repaint costs
+  about 1.6 ms of GPU; Graphite measured the same, so the glass backdrop is not the cost.
+  The patches are marked `Ferrous patch`, documented in each vendor folder's `FERROUS-PATCH.md`,
+  and the gate is tested by `cargo test -p egui-winit`; re-vendoring either crate means re-applying
+  its patch.
 - **DXGI capture holds the display awake while it runs.** A DXGI Desktop Duplication source requests
   `ES_DISPLAY_REQUIRED`, so it cannot enter the sleep state where DXGI stops delivering frames while
   WGC keeps composing off-screen. This prevents a new sleep; it does not wake an already-off panel,
@@ -197,8 +205,13 @@ An empty scene with the preview on, measured on the 2560×1440 240 Hz display, w
 with the pointer still and **20.1 %** while it moved over the Ferrous window. Forcing the window
 to redraw at 240 Hz with no mouse at all measured **18.6 % 3D**, so the pointer event stream was
 the cause, not capture. eframe 0.37's `egui-winit` asked for a full-window repaint on every
-`CursorMoved`; the vendored `egui-winit` patch caps pointer-move repaints at 60 Hz, leaves drags
-immediate, and the vendored `egui` patch skips the extra settle pass for pointer-only input.
+`CursorMoved`; the vendored `egui-winit` patch now hands pointer motion to the app's frame clock
+(drags still repaint immediately), and the vendored `egui` patch skips the extra settle pass for
+pointer-only input.
+
+A second doubling hid behind that: preview frames, pointer motion and the mixer meters each ran
+their own timer. Even at a 30 fps cap the window repainted at 60 Hz because two 33 ms timers were
+half a frame apart. `FramePace` is now the only clock and every source asks it for the next frame.
 
 To reproduce pure UI cost, run a config-isolated instance so no collection or capture source is
 loaded:
@@ -210,12 +223,12 @@ pwsh -File tools/gpu-watch.ps1 -ProcessId <pid> -Seconds 60 -Interval 1 -Csv out
 ```
 
 Sample once with the pointer still and once moving it over the window. `gpu-watch.ps1` keeps the
-per-engine 3D/Copy/Encode/Decode series; compare the `3D` average. Before the fix, the window
-`max_fps` setting could not bound an input-forced repaint; after it, continuous motion measured
-**60.8 redraws/s** (the UI cap) instead of ~200/s and 3D went **16.3 % → 5.4 %** in the same
-isolated scene. The patch details and the re-vendor caveat are in
-[`vendor/egui-winit/FERROUS-PATCH.md`](../vendor/egui-winit/FERROUS-PATCH.md) and
-[`vendor/egui/FERROUS-PATCH.md`](../vendor/egui/FERROUS-PATCH.md); the sampled diagnosis is in
+per-engine 3D/Copy/Encode/Decode series; compare the `3D` average. On the real profile (30 fps
+cap, DXGI capture, Studio Glass) the jiggle measured **4.9 % 3D** at ~30 redraws/s, against
+**9.9 %** at ~60 before the single clock; idle was 1.6 % either way. A full-window repaint costs
+about 1.6 ms of GPU, so the remaining figure is the cap itself. The patch details and the
+re-vendor caveat are in [`vendor/egui-winit/FERROUS-PATCH.md`](../vendor/egui-winit/FERROUS-PATCH.md)
+and [`vendor/egui/FERROUS-PATCH.md`](../vendor/egui/FERROUS-PATCH.md); the sampled diagnosis is in
 [`RUN-HANDOFF.md`](RUN-HANDOFF.md#pointer-move-repaint-cost-2026-12-02).
 
 ## How to measure

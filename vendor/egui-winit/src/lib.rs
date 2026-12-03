@@ -11,6 +11,7 @@
 
 #[cfg(target_os = "windows")]
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(feature = "accesskit")]
 pub use accesskit_winit;
@@ -83,15 +84,46 @@ pub struct EventResponse {
 
 // ----------------------------------------------------------------------------
 
-/// Handles the integration between egui and a winit Window.
-///
-/// The shortest gap between pointer-move-driven repaints.
+/// The shortest gap between pointer-move-driven repaints, in milliseconds.
 ///
 /// Ferrous patch: eframe repaints the whole window for every `CursorMoved`, which on a 240 Hz
 /// desktop turns a still scene into a ~20 % GPU redraw while the mouse is over the window. One
 /// repaint per 16 ms keeps hover feedback at 60 Hz and lets a drag (button down) through
-/// immediately.
-const POINTER_REPAINT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
+/// immediately. This is only the fallback when no app wake hook is installed; Ferrous installs
+/// one with [`set_pointer_wake`] so pointer frames follow its own cap.
+static POINTER_REPAINT_INTERVAL: AtomicU64 = AtomicU64::new(16);
+
+/// Sets the minimum gap between pointer-move-driven repaints.
+///
+/// Ferrous patch: only used by the fallback timer (no [`set_pointer_wake`] hook). Values below
+/// 1 ms would let a pointer stream repaint every frame again, so they are clamped.
+pub fn set_pointer_repaint_interval(interval: std::time::Duration) {
+    let ms = (interval.as_millis() as u64).clamp(1, 1000);
+    POINTER_REPAINT_INTERVAL.store(ms, Ordering::Relaxed);
+}
+
+fn pointer_repaint_interval() -> std::time::Duration {
+    std::time::Duration::from_millis(POINTER_REPAINT_INTERVAL.load(Ordering::Relaxed))
+}
+
+/// Optional app hook that schedules the next frame for pointer motion.
+///
+/// Ferrous patch: when set, the gate buffers moves and calls this instead of running its own
+/// timer. The app then anchors pointer frames to its own cap; two independent 30 Hz timers half a
+/// frame apart would repaint the window at 60 Hz.
+static POINTER_WAKE: std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>> =
+    std::sync::Mutex::new(None);
+
+/// Installs (or clears) the pointer-motion wake hook. See [`POINTER_WAKE`].
+pub fn set_pointer_wake(hook: Option<std::sync::Arc<dyn Fn() + Send + Sync>>) {
+    if let Ok(mut slot) = POINTER_WAKE.lock() {
+        *slot = hook;
+    }
+}
+
+fn pointer_wake() -> Option<std::sync::Arc<dyn Fn() + Send + Sync>> {
+    POINTER_WAKE.lock().ok().and_then(|slot| slot.clone())
+}
 
 /// One bit per [`egui::PointerButton`], for tracking held buttons.
 fn button_bit(button: egui::PointerButton) -> u8 {
@@ -117,8 +149,9 @@ fn pointer_repaint_delay(
     if any_button_down {
         return None;
     }
+    let interval = pointer_repaint_interval();
     let elapsed = now.duration_since(last_repaint);
-    (elapsed < POINTER_REPAINT_INTERVAL).then(|| POINTER_REPAINT_INTERVAL - elapsed)
+    (elapsed < interval).then(|| interval - elapsed)
 }
 
 /// Instantiate one of these per viewport/window.
@@ -134,7 +167,7 @@ pub struct State {
     ///
     /// Pointer motion arrives at the mouse rate (hundreds of events a second on a 240 Hz desktop);
     /// repainting the whole window per event costs far more GPU than the motion is worth. See
-    /// [`POINTER_REPAINT_INTERVAL`].
+    /// [`pointer_repaint_interval`].
     last_pointer_repaint: web_time::Instant,
 
     /// The current modifier state.
@@ -398,12 +431,10 @@ impl State {
             .or_default()
             .native_pixels_per_point = Some(window.scale_factor() as f32);
 
-        // Ferrous patch: hand egui the latest coalesced pointer position when its frame is due.
-        if let Some(pos) = self.pending_pointer_pos
-            && web_time::Instant::now().duration_since(self.last_pointer_repaint)
-                >= POINTER_REPAINT_INTERVAL
-        {
-            self.pending_pointer_pos = None;
+        // Ferrous patch: hand egui the latest coalesced pointer position on any frame. With the
+        // app's wake hook the frame clock is already the only timer; without one the gate only
+        // let a frame through once its interval had elapsed, so the position is still fresh.
+        if let Some(pos) = self.pending_pointer_pos.take() {
             self.last_pointer_repaint = web_time::Instant::now();
             self.egui_input
                 .events
@@ -476,22 +507,28 @@ impl State {
             WindowEvent::CursorMoved { position, .. } => {
                 // Ferrous patch: coalesce pointer-move repaints (a drag always repaints).
                 let now = web_time::Instant::now();
-                let wait = pointer_repaint_delay(
-                    self.any_pointer_button_down,
-                    self.last_pointer_repaint,
-                    now,
-                );
-                self.on_cursor_moved(window, *position, wait.is_none());
-                if let Some(wait) = wait {
-                    // The newest position is injected at the next allowed frame
-                    // (`take_egui_input`), so the event does not wake egui early.
+                let dragging = self.any_pointer_button_down;
+                let repaint = if dragging {
+                    // A drag draws now; the pointer has to track the button.
+                    self.last_pointer_repaint = now;
+                    true
+                } else if let Some(wake) = pointer_wake() {
+                    // The app's frame clock decides when to draw. The move is buffered and
+                    // delivered by `take_egui_input` on that frame.
+                    wake();
+                    false
+                } else if let Some(wait) = pointer_repaint_delay(dragging, self.last_pointer_repaint, now) {
+                    // No app hook: keep the gate's own timer.
                     self.egui_ctx
                         .request_repaint_after_for(wait, self.viewport_id);
+                    false
                 } else {
                     self.last_pointer_repaint = now;
-                }
+                    true
+                };
+                self.on_cursor_moved(window, *position, repaint);
                 EventResponse {
-                    repaint: wait.is_none(),
+                    repaint,
                     consumed: self.egui_ctx.egui_is_using_pointer(),
                 }
             }
@@ -959,6 +996,10 @@ impl State {
             && let Some(button) = translate_mouse_button(button)
         {
             let pressed = state == winit::event::ElementState::Pressed;
+
+            // Ferrous patch: a held move waiting for the next frame must not be delivered after
+            // this button event; the button carries its own (newer) position.
+            self.pending_pointer_pos = None;
 
             self.egui_input.events.push(egui::Event::PointerButton {
                 pos,
@@ -2777,17 +2818,16 @@ mod ferrous_tests {
 
     #[test]
     fn pointer_moves_coalesce_but_drags_do_not() {
+        set_pointer_repaint_interval(Duration::from_millis(16));
+        let interval = pointer_repaint_interval();
         let t0 = web_time::Instant::now();
-        assert_eq!(
-            pointer_repaint_delay(false, t0, t0),
-            Some(POINTER_REPAINT_INTERVAL)
-        );
+        assert_eq!(pointer_repaint_delay(false, t0, t0), Some(interval));
         assert_eq!(
             pointer_repaint_delay(false, t0, t0 + Duration::from_millis(4)),
-            Some(Duration::from_millis(12))
+            Some(interval - Duration::from_millis(4))
         );
         assert_eq!(
-            pointer_repaint_delay(false, t0, t0 + POINTER_REPAINT_INTERVAL),
+            pointer_repaint_delay(false, t0, t0 + interval),
             None
         );
         assert_eq!(

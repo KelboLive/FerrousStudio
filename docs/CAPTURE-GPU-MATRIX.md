@@ -10,9 +10,13 @@ a diagnosis: a row is only a result once it has been sampled with the procedure 
 An empty scene with the preview on and no capture source measured **1.0 % 3D** with the pointer
 still and **20.1 %** while it moved over the Ferrous window. Forcing a 240 Hz window redraw with
 no mouse measured **18.6 %**, so the difference was egui repainting once per pointer event, not
-capture. eframe 0.37's `egui-winit` did that; the vendored `egui-winit` and `egui` patches now cap
-pointer-move repaints at 60 Hz and skip the extra settle pass. The same isolated scene then ran a
-continuous jiggle at **60.8 UI redraws/s** with **5.4 % 3D**, and a still window at **0.4 %**.
+capture. eframe 0.37's `egui-winit` did that; pointer motion now joins the app's single frame clock
+and a pointer-only pass skips egui's extra settle pass. On the real profile (30 fps cap, DXGI
+capture) a continuous jiggle measured **4.9 % 3D** at ~30 redraws/s, down from 9.9 %, and the
+window returned to **1.6 %** when it stopped.
+
+The same applies to the mixer: before the single clock, any moving meter repainted the whole window
+at 60 Hz (about 10 % GPU). Meters now run at 30 fps focused and 10 fps backgrounded.
 
 This matters for the rows below: the empty-scene floor assumes the pointer is still, and a row
 sampled while the pointer moved over the window is not a capture-only number. Keep the pointer

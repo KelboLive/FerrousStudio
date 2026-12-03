@@ -1759,6 +1759,7 @@ dependencies = [
  "anyhow",
  "crossbeam-channel",
  "eframe",
+ "egui-winit",
  "egui_stack",
  "embed-resource",
  "env_logger",

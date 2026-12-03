@@ -24,6 +24,7 @@ anyhow.workspace = true
 log.workspace = true
 env_logger.workspace = true
 eframe.workspace = true
+egui-winit = { version = "0.37", default-features = false }
 rfd.workspace = true
 parking_lot.workspace = true
 ferrous-vst3.workspace = true

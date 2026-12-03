@@ -72,8 +72,12 @@ Local artifacts:
   Pointer moves now coalesce to one repaint per 16 ms (60 Hz), a held button still repaints
   immediately, and the latest pointer positions are batched rather than dropped.
 - `egui` 0.37.0 is vendored too (`vendor/egui/`) so a pass that only carries pointer motion skips
-  egui's extra settle pass; the preview wake and the end-of-pass catch-up no longer use zero-delay
-  repaints. Measured motion fell from ~200 to 60 redraws/s.
+  egui's extra settle pass.
+- `FramePace` is now the only repaint clock: preview frames, pointer motion and the mixer meters
+  all ask through it, with their deadline anchored to the current frame. Before that, the three
+  timers drifted half a frame apart and a 30 fps cap still repainted at 60 Hz. Meters now run at
+  30 fps focused / 10 fps background.
+- On the real profile: motion fell from 9.9 % to **4.9 % 3D** at ~30 redraws/s, idle 1.6 %.
 - Measurements, the reproduction recipe and the re-vendor caveat are in
   **Pointer-move repaint cost** below.
 
@@ -132,17 +136,25 @@ Local artifacts:
   `egui_ctx.request_repaint_after(wait)`, while a held button (a drag) still repaints immediately.
   The latest pointer positions are batched, not dropped.
 - Residual: a pass that begins with unconsumed input makes egui schedule one extra "settle" pass
-  (`InputState::wants_repaint_after`), so motion can cost up to ~2 passes per 16 ms window, not 1.
-  That is still far below 240/s.
-- Second fix: `egui` 0.37.0 is now vendored at `vendor/egui/` as well (same `[patch.crates-io]`
-  section), with one narrow change: a pass whose only input is `PointerMoved` no longer schedules
-  that extra settle pass. Button, key, wheel and file events still get it.
-- Third fix: `FramePace::wake` used a zero-delay repaint, which egui turns into two passes. It now
-  has a 1 ms floor, and the end-of-pass catch-up request is skipped when it is under 2 ms away
-  (the frame is effectively on time, and preview/input wakes it anyway).
-- Measured with all three, same config-isolated empty scene: a 14 s pointer jiggle ran at
-  **60.8 UI redraws/s** (the UI cap) instead of ~200/s, and 3D fell from **16.3 %** to **5.4 %**.
-  The pointer now adds no passes beyond the app's own cap.
+  (`InputState::wants_repaint_after`). `egui` 0.37.0 is now vendored at `vendor/egui/` too, with a
+  narrow change: a pass whose only input is `PointerMoved` no longer schedules it. Button, key,
+  wheel and file events still get one.
+- Those two fixes still left the window at **60 redraws/s on a 30 fps cap**. The cause was three
+  independent timers (the end-of-pass pace request, the pointer gate and the mixer meters) each
+  asking for the next frame 33 ms after *their own* last call; half a frame apart, they interleave
+  into two passes per frame. `FramePace` is now the single clock: every source calls `wake_in`,
+  which anchors its deadline to the start of the current frame, so all requests for the same
+  interval land on the same deadline. Preview frames, pointer motion (through a new
+  `egui_winit::set_pointer_wake` hook) and the meters all go through it.
+- Meters: the mixer asked for a full-window repaint every 16 ms whenever any meter moved, so
+  60 fps during desktop audio, a call or a game. It now runs at 30 fps focused and 10 fps
+  backgrounded (500 ms minimised).
+- Measured on the real profile (30 fps cap, DXGI capture, mixer visible, focus verified with
+  `WindowFromPoint`), 2560×1440 240 Hz: idle **1.6 % 3D** at 10 redraws/s; pointer jiggle
+  **4.9 %** at ~30 redraws/s (was 9.9 % at ~60); 1.6 % again after the pointer stops. The same
+  test with Graphite measured 6.2 % (one 24 % spike), so the Studio Glass backdrop is not a
+  meaningful part of the per-frame cost; a full-window repaint costs about 1.6 ms of GPU either
+  way.
 - The edits are marked with `Ferrous patch` comments in `vendor/egui-winit/src/lib.rs` and
   `vendor/egui/src/input_state/mod.rs`, and described in each vendor folder's `FERROUS-PATCH.md`.
   `cargo test -p egui-winit` (`ferrous_tests::pointer_moves_coalesce_but_drags_do_not`) covers the
