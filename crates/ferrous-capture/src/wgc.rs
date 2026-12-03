@@ -1,24 +1,49 @@
 //! Windows Graphics Capture (Windows 10 1903+), the same API OBS uses for
 //! its "Windows 10 (1903 and up)" capture method.
+//!
+//! The session runs on its own thread with a dispatcher queue; the frame pool keeps [`MAX_HELD`]
+//! surfaces. In the steady state an accepted frame is published as the API's own texture (no
+//! `CopyResource`): the `Direct3D11CaptureFrame` stays alive in the shared frame's guard and is
+//! closed only when the compositor's last clone is dropped. If every surface is held, the newest
+//! frame is closed and dropped instead of stalling the capture.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use ferrous_core::VideoFrame;
 use parking_lot::Mutex;
-use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
-use windows_capture::frame::Frame;
-use windows_capture::graphics_capture_api::{GraphicsCaptureApi, InternalCaptureControl};
-use windows_capture::monitor::Monitor;
-use windows_capture::settings::{
-    ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
-    MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
+use windows::core::{Interface, HRESULT};
+use windows::Foundation::TypedEventHandler;
+use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureSession};
+use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+use windows::Graphics::DirectX::DirectXPixelFormat;
+use windows::System::DispatcherQueueController;
+use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::WinRT::{
+    CreateDispatcherQueueController, DispatcherQueueOptions, RoInitialize, RoUninitialize,
+    DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT, RO_INIT_MULTITHREADED,
 };
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, GetMessageW, PeekMessageW, PostThreadMessageW, TranslateMessage, MSG,
+    PM_NOREMOVE, WM_QUIT,
+};
+use windows_capture::graphics_capture_api::GraphicsCaptureApi;
+use windows_capture::monitor::Monitor;
+use windows_capture::settings::{GraphicsCaptureItemType, MinimumUpdateIntervalSettings};
 use windows_capture::window::Window;
 
-use crate::gpu_ring::Ring;
+use crate::gpu_ring::{HeldError, HeldRing, Ring, SurfaceHold, MAX_HELD};
 use crate::{MonitorInfo, Source, WindowInfo};
-use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+use windows::Win32::Graphics::Direct3D11::{
+    ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_CPU_ACCESS_READ,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::System::WinRT::Direct3D11::{
+    CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
+};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -63,8 +88,19 @@ struct Stats {
     tone_mapped: AtomicU64,
     /// Summed wall time spent in [`crate::hdr::ToneMapper::run`], in microseconds.
     tonemap_us: AtomicU64,
+    /// Accepted frames published by the API-surface (held) path: no `CopyResource`.
+    held_path: AtomicU64,
+    /// Accepted frames published by the copy ring (fallback, and HDR before it was fused).
     gpu_path: AtomicU64,
     cpu_path: AtomicU64,
+    /// `CopyResource` calls made to publish accepted frames (target 0).
+    copies: AtomicU64,
+    /// Newest frames dropped because all [`MAX_HELD`] lanes were still held.
+    dropped_newest: AtomicU64,
+    /// One per source: the held path was attempted and fell back to the copy ring.
+    fallbacks: AtomicU64,
+    /// Highest number of lanes a consumer held at once since the last line.
+    held_max: AtomicU64,
     /// When a line was last logged; `None` until the first frame with the stats on.
     last_log: Option<std::time::Instant>,
 }
@@ -76,8 +112,13 @@ struct StatsSnapshot {
     accepted: u64,
     tone_mapped: u64,
     tonemap_us: u64,
+    held_path: u64,
     gpu_path: u64,
     cpu_path: u64,
+    copies: u64,
+    dropped_newest: u64,
+    fallbacks: u64,
+    held_max: u64,
 }
 
 impl Stats {
@@ -87,8 +128,13 @@ impl Stats {
             accepted: self.accepted.swap(0, Ordering::Relaxed),
             tone_mapped: self.tone_mapped.swap(0, Ordering::Relaxed),
             tonemap_us: self.tonemap_us.swap(0, Ordering::Relaxed),
+            held_path: self.held_path.swap(0, Ordering::Relaxed),
             gpu_path: self.gpu_path.swap(0, Ordering::Relaxed),
             cpu_path: self.cpu_path.swap(0, Ordering::Relaxed),
+            copies: self.copies.swap(0, Ordering::Relaxed),
+            dropped_newest: self.dropped_newest.swap(0, Ordering::Relaxed),
+            fallbacks: self.fallbacks.swap(0, Ordering::Relaxed),
+            held_max: self.held_max.swap(0, Ordering::Relaxed),
         }
     }
 }
@@ -105,16 +151,17 @@ fn per_second(count: u64, elapsed: std::time::Duration) -> f64 {
     }
 }
 
-/// The publish path that served most accepted frames: `gpu`, `cpu`, or `none`.
+/// The publish path that served most accepted frames: `held`, `gpu`, `cpu`, or `none`.
 fn path_label(stats: &StatsSnapshot) -> &'static str {
-    match (stats.gpu_path, stats.cpu_path) {
-        (0, 0) => "none",
-        (gpu, cpu) if gpu >= cpu => "gpu",
+    match (stats.held_path, stats.gpu_path, stats.cpu_path) {
+        (0, 0, 0) => "none",
+        (h, g, c) if h >= g && h >= c => "held",
+        (_, g, c) if g >= c => "gpu",
         _ => "cpu",
     }
 }
 
-/// One stats line: `capture: 2560x1440 delivered 144/s, accepted 60/s, tone-mapped 60/s avg 1.2 ms, path gpu`.
+/// One stats line: `capture: 2560x1440 delivered 144/s, accepted 60/s, copies 0.0/frame, held max 2, dropped 0/s, fallbacks 0, path held`.
 /// The tone-mapped clause is only present on an HDR capture, where tone-mapping runs.
 fn stats_line(
     size: (u32, u32),
@@ -122,12 +169,20 @@ fn stats_line(
     stats: StatsSnapshot,
     elapsed: std::time::Duration,
 ) -> String {
+    let copies_per_frame = if stats.accepted == 0 {
+        0.0
+    } else {
+        stats.copies as f64 / stats.accepted as f64
+    };
     let mut line = format!(
-        "capture: {}x{} delivered {:.0}/s, accepted {:.0}/s",
+        "capture: {}x{} delivered {:.0}/s, accepted {:.0}/s, copies {copies_per_frame:.1}/frame, held max {}, dropped {:.0}/s, fallbacks {}",
         size.0,
         size.1,
         per_second(stats.delivered, elapsed),
         per_second(stats.accepted, elapsed),
+        stats.held_max,
+        per_second(stats.dropped_newest, elapsed),
+        stats.fallbacks,
     );
     if hdr {
         let avg_ms = if stats.tone_mapped == 0 {
@@ -169,22 +224,21 @@ struct Shared {
     /// Whether `FERROUS_CAPTURE_STATS=1` was set when the capture started (read once). When off the
     /// frame path does no extra work.
     stats_on: bool,
+    /// Always-on proof of the publish path, used by the hardware test (and cheap enough to read).
+    #[cfg(test)]
+    counters: Arc<TestCounters>,
 }
 
-/// The shortest time between GPU ring rebuilds while the capture keeps changing size. A live window
-/// resize reports a new size every frame, and each ring keeps four shared textures alive for as long
-/// as the compositor holds its slots, so rebuilding per frame is not affordable.
-const RESIZE_SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
-
-/// Whether a frame at a new size should rebuild the ring now. `previous` is the size of the last
-/// frame (a size that repeats has settled, so it is taken at once) and `since_rebuild` how long ago
-/// the last ring was built (a churn of changing sizes rebuilds at most every [`RESIZE_SETTLE`]).
-fn resize_confirmed(
-    previous: Option<(u32, u32)>,
-    size: (u32, u32),
-    since_rebuild: std::time::Duration,
-) -> bool {
-    previous == Some(size) || since_rebuild >= RESIZE_SETTLE
+#[cfg(test)]
+#[derive(Default)]
+struct TestCounters {
+    delivered: AtomicU64,
+    accepted: AtomicU64,
+    held: AtomicU64,
+    copies: AtomicU64,
+    dropped: AtomicU64,
+    fallbacks: AtomicU64,
+    held_max: AtomicU64,
 }
 
 impl Shared {
@@ -212,26 +266,148 @@ impl Shared {
     }
 }
 
-struct Handler {
-    shared: Shared,
+/// How a source publishes a frame. The held path is tried once; a permanent failure (an API surface
+/// that cannot be shared) switches this source to the copy ring and logs once.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeldPath {
+    Untried,
+    Active,
+    Fallback,
+}
+
+/// GPU read-back for a CPU consumer, from the API texture directly (no frame-pool scratch texture).
+struct Readback {
+    staging: Option<(u32, u32, ID3D11Texture2D)>,
     pool: ferrous_core::FramePool,
-    ring: Option<Ring>,
+}
+
+impl Readback {
+    fn new() -> Self {
+        Self {
+            staging: None,
+            pool: ferrous_core::FramePool::default(),
+        }
+    }
+
+    fn frame(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        source: &ID3D11Texture2D,
+        w: u32,
+        h: u32,
+    ) -> Result<VideoFrame, BoxError> {
+        if self
+            .staging
+            .as_ref()
+            .is_none_or(|(sw, sh, _)| (*sw, *sh) != (w, h))
+        {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut texture: Option<ID3D11Texture2D> = None;
+            // SAFETY: the description is valid and `texture` receives the resource.
+            unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture))? };
+            self.staging = Some((w, h, texture.ok_or_else(windows::core::Error::empty)?));
+        }
+        let (_, _, staging) = self.staging.as_ref().expect("made above");
+        // SAFETY: same size/format; a staging copy is synchronous at `Map`.
+        unsafe { context.CopyResource(staging, source) };
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: the staging texture is not bound elsewhere, and `mapped` receives the rows.
+        unsafe { context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))? };
+        let row = w as usize * 4;
+        let (mut pixels, _) = self.pool.take(row * h as usize);
+        let pitch = mapped.RowPitch as usize;
+        for y in 0..h as usize {
+            // SAFETY: the mapped buffer is at least `RowPitch * height` bytes.
+            let src = unsafe {
+                std::slice::from_raw_parts((mapped.pData as *const u8).add(y * pitch), row)
+            };
+            pixels[y * row..(y + 1) * row].copy_from_slice(src);
+        }
+        // SAFETY: unmaps the texture mapped above.
+        unsafe { context.Unmap(staging, 0) };
+        let frame = VideoFrame::new(w, h, pixels);
+        self.pool.track(&frame);
+        Ok(frame)
+    }
+}
+
+/// Everything the capture callback owns. One lock per frame keeps the raw WinRT callback (which may
+/// run on a pool thread) serialized with nothing else.
+struct HandlerState {
+    shared: Shared,
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    /// The current frame-pool size (a content-size change recreates the pool).
+    pool_size: (i32, i32),
+    pool: ferrous_core::FramePool,
+    /// The API-surface path: no `CopyResource`.
+    held_ring: Option<HeldRing>,
+    /// The copy fallback (and HDR tone-map target).
+    copy_ring: Option<Ring>,
     /// HDR displays only: scRGB -> SDR on the GPU.
     tonemap: Option<crate::hdr::ToneMapper>,
+    readback: Readback,
     /// When the next frame is due (for the frame-rate cap; see [`accept_frame`]).
     next_frame: Option<std::time::Instant>,
-    /// The size of the last frame handled, and when the ring was last built (see
-    /// [`resize_confirmed`]); together they keep a live resize from building a ring per frame.
-    resize_prev: Option<(u32, u32)>,
-    ring_built: Option<std::time::Instant>,
+    held: HeldPath,
     /// Frame counters, only touched when `stats_on` (see [`Stats`]).
     stats: Stats,
 }
 
-impl Handler {
+impl HandlerState {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        shared: Shared,
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
+        pool_size: (i32, i32),
+        stats_on: bool,
+    ) -> Self {
+        Self {
+            shared,
+            device,
+            context,
+            pool_size,
+            pool: ferrous_core::FramePool::default(),
+            held_ring: None,
+            copy_ring: None,
+            tonemap: None,
+            readback: Readback::new(),
+            next_frame: None,
+            held: HeldPath::Untried,
+            stats: Stats {
+                last_log: stats_on.then(std::time::Instant::now),
+                ..Stats::default()
+            },
+        }
+    }
+
     /// Logs the counters every [`STATS_INTERVAL`] when `FERROUS_CAPTURE_STATS=1`, using the current
     /// frame's size and whether the capture is HDR.
     fn log_stats(&mut self, size: (u32, u32)) {
+        if let Some(ring) = self.held_ring.as_mut() {
+            self.stats
+                .held_max
+                .fetch_max(ring.take_high_water() as u64, Ordering::Relaxed);
+            self.stats
+                .dropped_newest
+                .fetch_add(ring.take_dropped(), Ordering::Relaxed);
+        }
         let Some(last) = self.stats.last_log else {
             self.stats.last_log = Some(std::time::Instant::now());
             return;
@@ -252,86 +428,226 @@ impl Handler {
         );
     }
 
-    /// Copies the captured texture into the shared ring (GPU to GPU) and publishes it.
-    fn publish_gpu(
-        &mut self,
-        frame: &Frame,
-        tex: Option<&ID3D11Texture2D>,
-    ) -> Result<(), BoxError> {
-        let size = (frame.width(), frame.height());
-        if self.ring.as_ref().is_none_or(|r| r.size() != size) {
-            if self.ring.is_some() {
-                let now = std::time::Instant::now();
-                let since = self
-                    .ring_built
-                    .map_or(std::time::Duration::MAX, |t| now.duration_since(t));
-                let confirmed = resize_confirmed(self.resize_prev, size, since);
-                self.resize_prev = Some(size);
-                if !confirmed {
-                    return Ok(()); // keep the old ring (and its last frame) until the size settles
-                }
-                self.ring_built = Some(now);
-            } else {
-                self.ring_built = Some(std::time::Instant::now());
-            }
-            self.ring = Some(Ring::new(
-                frame.device(),
-                frame.device_context(),
-                size.0,
-                size.1,
-            )?);
+    fn ensure_copy_ring(&mut self, size: (u32, u32)) -> Result<&mut Ring, BoxError> {
+        if self.copy_ring.as_ref().is_none_or(|r| r.size() != size) {
+            self.copy_ring = Some(Ring::new(&self.device, &self.context, size.0, size.1)?);
         }
-        self.resize_prev = Some(size);
-        let ring = self.ring.as_mut().expect("ring just made");
-        if let Some(f) = ring.publish(
-            frame.device_context(),
-            tex.unwrap_or(frame.as_raw_texture()),
-        )? {
-            if self.shared.latest_gpu.lock().is_none() {
-                log::info!(
-                    "GPU capture: sharing captured frames on the GPU ({}x{})",
-                    size.0,
-                    size.1
-                );
+        Ok(self.copy_ring.as_mut().expect("made above"))
+    }
+
+    /// Copy a frame into the shared copy ring (the fallback and HDR path).
+    fn publish_copy(&mut self, src: &ID3D11Texture2D, size: (u32, u32)) -> Result<(), BoxError> {
+        // Clone the context before borrowing the ring from `self` (the ring needs `self.device`
+        // only when it is built).
+        let context = self.context.clone();
+        let ring = self.ensure_copy_ring(size)?;
+        if let Some(f) = ring.publish(&context, src)? {
+            if self.shared.stats_on {
+                self.stats.gpu_path.fetch_add(1, Ordering::Relaxed);
+                self.stats.copies.fetch_add(1, Ordering::Relaxed);
             }
+            #[cfg(test)]
+            self.shared.counters.copies.fetch_add(1, Ordering::Relaxed);
             *self.shared.latest_gpu.lock() = Some(f);
         }
         Ok(())
     }
-}
 
-impl GraphicsCaptureApiHandler for Handler {
-    type Flags = Shared;
-    type Error = BoxError;
-
-    fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
-        let stats_on = ctx.flags.stats_on;
-        Ok(Self {
-            shared: ctx.flags,
-            pool: ferrous_core::FramePool::default(),
-            ring: None,
-            tonemap: None,
-            next_frame: None,
-            resize_prev: None,
-            ring_built: None,
-            stats: Stats {
-                last_log: stats_on.then(std::time::Instant::now),
-                ..Stats::default()
-            },
-        })
+    /// HDR: tone-map on the GPU. With a CPU consumer the mapper's own texture is published through
+    /// the copy ring (and read back); without one, the tone-map writes straight into a copy-ring slot
+    /// (no `CopyResource` at all).
+    fn publish_tonemapped(
+        &mut self,
+        src: &ID3D11Texture2D,
+        size: (u32, u32),
+        want_cpu: bool,
+    ) -> Result<Option<ID3D11Texture2D>, BoxError> {
+        if self.tonemap.is_none() {
+            let white = self.shared.hdr_white.unwrap_or(203.0);
+            self.tonemap = Some(crate::hdr::ToneMapper::new(&self.device, white)?);
+        }
+        let started = self.shared.stats_on.then(std::time::Instant::now);
+        if want_cpu {
+            let tone = self.tonemap.as_mut().expect("made above");
+            let out = tone.run(&self.device, &self.context, src, size.0, size.1)?;
+            if let Some(started) = started {
+                self.stats.tone_mapped.fetch_add(1, Ordering::Relaxed);
+                self.stats
+                    .tonemap_us
+                    .fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
+            self.publish_copy(&out, size)?;
+            return Ok(Some(out));
+        }
+        // Reserve the slot first, then release the ring borrow for the tone-map draw.
+        let reserved = {
+            let ring = self.ensure_copy_ring(size)?;
+            let Some(i) = ring.acquire() else {
+                if self.shared.stats_on {
+                    self.stats.dropped_newest.fetch_add(1, Ordering::Relaxed);
+                }
+                return Ok(None);
+            };
+            (i, ring.slot_rtv(i), ring.slot_texture(i))
+        };
+        let (i, rtv, out) = reserved;
+        self.tonemap.as_mut().expect("made above").run_into(
+            &self.device,
+            &self.context,
+            src,
+            size.0,
+            size.1,
+            &rtv,
+        )?;
+        let frame = self
+            .copy_ring
+            .as_mut()
+            .expect("reserved above")
+            .publish_current(i, &self.context)?;
+        if let Some(started) = started {
+            self.stats.tone_mapped.fetch_add(1, Ordering::Relaxed);
+            self.stats
+                .tonemap_us
+                .fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            self.stats.gpu_path.fetch_add(1, Ordering::Relaxed);
+        }
+        *self.shared.latest_gpu.lock() = Some(frame);
+        Ok(Some(out))
     }
 
-    fn on_frame_arrived(
+    fn read_tonemapped(&mut self, size: (u32, u32)) -> Result<(), BoxError> {
+        let row = size.0 as usize * 4;
+        let (mut pixels, _) = self.pool.take(row * size.1 as usize);
+        let tone = self.tonemap.as_mut().expect("made with the mapped frame");
+        tone.read(&self.device, &self.context, |y, src| {
+            pixels[y * row..(y + 1) * row].copy_from_slice(src)
+        })?;
+        let frame = VideoFrame::new(size.0, size.1, pixels);
+        self.pool.track(&frame);
+        *self.shared.latest.lock() = Some(frame);
+        if self.shared.stats_on {
+            self.stats.cpu_path.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// Publish the API texture itself. `None` means the frame was consumed (held or dropped);
+    /// `Some(hold)` means the held path is unavailable and the caller should copy then release it.
+    fn publish_held(
         &mut self,
-        frame: &mut Frame,
-        _control: InternalCaptureControl,
-    ) -> Result<(), Self::Error> {
+        texture: &ID3D11Texture2D,
+        size: (u32, u32),
+        hold: SurfaceHold,
+    ) -> Result<Option<SurfaceHold>, BoxError> {
+        if self.held == HeldPath::Fallback {
+            return Ok(Some(hold));
+        }
+        if self.held_ring.as_ref().is_none_or(|r| r.size() != size) {
+            match HeldRing::new(&self.device, &self.context, size.0, size.1) {
+                Ok(ring) => self.held_ring = Some(ring),
+                Err(e) => {
+                    log::warn!("GPU capture: held ring unavailable ({e}); copying from now on");
+                    self.held = HeldPath::Fallback;
+                    if self.shared.stats_on {
+                        self.stats.fallbacks.fetch_add(1, Ordering::Relaxed);
+                    }
+                    #[cfg(test)]
+                    self.shared
+                        .counters
+                        .fallbacks
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Ok(Some(hold));
+                }
+            }
+        }
+        let ring = self.held_ring.as_mut().expect("made above");
+        match ring.publish(texture, hold) {
+            Ok(Some(frame)) => {
+                if self.shared.latest_gpu.lock().is_none() {
+                    log::info!(
+                        "GPU capture: publishing captured frames directly ({}x{}, no copy)",
+                        size.0,
+                        size.1
+                    );
+                }
+                self.held = HeldPath::Active;
+                if self.shared.stats_on {
+                    self.stats.held_path.fetch_add(1, Ordering::Relaxed);
+                    self.stats
+                        .held_max
+                        .fetch_max(ring.outstanding() as u64, Ordering::Relaxed);
+                }
+                #[cfg(test)]
+                {
+                    self.shared.counters.held.fetch_add(1, Ordering::Relaxed);
+                    self.shared
+                        .counters
+                        .held_max
+                        .fetch_max(ring.outstanding() as u64, Ordering::Relaxed);
+                }
+                *self.shared.latest_gpu.lock() = Some(frame);
+                Ok(None)
+            }
+            Ok(None) => unreachable!("publish never returns Ok(None)"),
+            Err(rejected) if matches!(rejected.error, HeldError::Full) => {
+                // All lanes are held: drop the newest frame, never block capture. The ring counts
+                // it; `log_stats` folds that count into the interval's dropped total.
+                drop(rejected.hold);
+                #[cfg(test)]
+                self.shared.counters.dropped.fetch_add(1, Ordering::Relaxed);
+                Ok(None)
+            }
+            Err(rejected) => {
+                // Permanent or device failure: the ordinary copy path still works from now on.
+                log::warn!(
+                    "GPU capture: holding the capture surface failed ({}); copying from now on",
+                    rejected.error
+                );
+                self.held = HeldPath::Fallback;
+                if self.shared.stats_on {
+                    self.stats.fallbacks.fetch_add(1, Ordering::Relaxed);
+                }
+                #[cfg(test)]
+                self.shared
+                    .counters
+                    .fallbacks
+                    .fetch_add(1, Ordering::Relaxed);
+                Ok(Some(rejected.hold))
+            }
+        }
+    }
+
+    fn on_frame(
+        &mut self,
+        pool: &Direct3D11CaptureFramePool,
+        d3d: &IDirect3DDevice,
+        format: DirectXPixelFormat,
+    ) -> Result<(), BoxError> {
+        let frame = pool.TryGetNextFrame()?;
+        let content = frame.ContentSize()?;
+        let size = (content.Width as u32, content.Height as u32);
+        if content.Width != self.pool_size.0 || content.Height != self.pool_size.1 {
+            // A live window resize: the old surfaces are the wrong size. Recreate the pool with the
+            // same number of buffers; outstanding held frames stay valid and are released normally.
+            let _ = frame.Close();
+            pool.Recreate(d3d, format, MAX_HELD as i32, content)?;
+            self.pool_size = (content.Width, content.Height);
+            self.held_ring = None;
+            self.copy_ring = None;
+            self.readback = Readback::new();
+            return Ok(());
+        }
         // Count every frame Windows delivers, even ones the cap drops below. Logging happens here so
         // a full interval is reported even while frames are being dropped.
         if self.shared.stats_on {
             self.stats.delivered.fetch_add(1, Ordering::Relaxed);
-            self.log_stats((frame.width(), frame.height()));
+            self.log_stats(size);
         }
+        #[cfg(test)]
+        self.shared
+            .counters
+            .delivered
+            .fetch_add(1, Ordering::Relaxed);
         // Windows delivers a frame per display refresh, so every frame is seen here and the cap is
         // enforced on this fixed schedule (see `accept_frame`).
         if !self.shared.frame_gap.is_zero() {
@@ -341,102 +657,337 @@ impl GraphicsCaptureApiHandler for Handler {
                 self.shared.frame_gap,
             ) {
                 Some(next) => self.next_frame = Some(next),
-                None => return Ok(()),
+                None => {
+                    let _ = frame.Close();
+                    return Ok(());
+                }
             }
         }
         if self.shared.stats_on {
             self.stats.accepted.fetch_add(1, Ordering::Relaxed);
         }
-        // On an HDR display the capture is scRGB: tone-map it to an ordinary BGRA picture first.
-        let mapped = match self.shared.hdr_white {
-            Some(white) => {
-                if self.tonemap.is_none() {
-                    self.tonemap = Some(crate::hdr::ToneMapper::new(frame.device(), white)?);
-                }
-                let (w, h) = (frame.width(), frame.height());
-                let tm = self.tonemap.as_mut().expect("made above");
-                let started = self.shared.stats_on.then(std::time::Instant::now);
-                let out = tm.run(
-                    frame.device(),
-                    frame.device_context(),
-                    frame.as_raw_texture(),
-                    w,
-                    h,
-                )?;
-                if let Some(started) = started {
-                    self.stats.tone_mapped.fetch_add(1, Ordering::Relaxed);
-                    self.stats
-                        .tonemap_us
-                        .fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-                }
-                Some(out)
-            }
-            None => None,
+        #[cfg(test)]
+        self.shared
+            .counters
+            .accepted
+            .fetch_add(1, Ordering::Relaxed);
+        let texture: ID3D11Texture2D = {
+            let surface = frame.Surface()?;
+            let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
+            // SAFETY: the frame's surface exposes the D3D11 texture behind it.
+            unsafe { access.GetInterface()? }
         };
+        let want_cpu = self.shared.cpu_needed();
+
+        if self.shared.hdr_white.is_some() {
+            // Tone-map and publish; CPU consumers read the mapped picture.
+            self.publish_tonemapped(&texture, size, want_cpu)?;
+            if want_cpu {
+                self.read_tonemapped(size)?;
+            }
+            let _ = frame.Close();
+            return Ok(());
+        }
+
+        // CPU pixels first: the API surface is valid now and, on the held path, stays valid.
+        if want_cpu {
+            self.read_cpu(&texture, size)?;
+        }
+
         if self.shared.gpu_on() {
-            match self.publish_gpu(frame, mapped.as_ref()) {
-                Ok(()) => {
-                    if self.shared.stats_on {
-                        self.stats.gpu_path.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-                Err(e) => {
-                    // Whatever went wrong, the ordinary CPU path still works: use it from now on.
-                    log::warn!("GPU capture failed, using the CPU path: {e}");
-                    self.shared.gpu.store(false, Ordering::Relaxed);
-                    *self.shared.latest_gpu.lock() = None;
-                    self.ring = None;
-                }
+            let hold = SurfaceHold::new(texture.clone(), move || {
+                let _ = frame.Close();
+            });
+            if let Some(hold) = self.publish_held(&texture, size, hold)? {
+                // Fallback: copy the same surface, then let the frame go (the hold owns `Close`).
+                self.publish_copy(&texture, size)?;
+                drop(hold);
             }
+        } else {
+            let _ = frame.Close();
         }
-        if !self.shared.cpu_needed() {
-            return Ok(());
-        }
-        if mapped.is_some() {
-            let (w, h) = (frame.width(), frame.height());
-            let row = w as usize * 4;
-            let (mut pixels, _) = self.pool.take(row * h as usize);
-            let tm = self.tonemap.as_mut().expect("made with `mapped`");
-            tm.read(frame.device(), frame.device_context(), |y, src| {
-                pixels[y * row..(y + 1) * row].copy_from_slice(src)
-            })?;
-            let f = VideoFrame::new(w, h, pixels);
-            self.pool.track(&f);
-            *self.shared.latest.lock() = Some(f);
-            if self.shared.stats_on {
-                self.stats.cpu_path.fetch_add(1, Ordering::Relaxed);
-            }
-            return Ok(());
-        }
-        let mut buffer = frame.buffer()?;
-        let (w, h) = (buffer.width(), buffer.height());
-        let (row, pitch) = (w as usize * 4, buffer.row_pitch() as usize);
-        // One copy, row by row from the mapped texture (dropping any row
-        // padding) into a recycled buffer: no scratch copy, no fresh 8 MB
-        // allocation per frame.
-        let (mut pixels, _) = self.pool.take(row * h as usize);
-        let raw = buffer.as_raw_buffer();
-        for (y, dst) in pixels.chunks_exact_mut(row).enumerate() {
-            dst.copy_from_slice(&raw[y * pitch..y * pitch + row]);
-        }
-        let f = VideoFrame::new(w, h, pixels);
-        self.pool.track(&f);
-        *self.shared.latest.lock() = Some(f);
+        Ok(())
+    }
+
+    fn read_cpu(&mut self, texture: &ID3D11Texture2D, size: (u32, u32)) -> Result<(), BoxError> {
+        let frame = self
+            .readback
+            .frame(&self.device, &self.context, texture, size.0, size.1)?;
+        *self.shared.latest.lock() = Some(frame);
         if self.shared.stats_on {
             self.stats.cpu_path.fetch_add(1, Ordering::Relaxed);
         }
         Ok(())
     }
+}
 
-    fn on_closed(&mut self) -> Result<(), Self::Error> {
-        self.shared.alive.store(false, Ordering::Relaxed);
-        Ok(())
+/// `IDirect3DDevice` is a WinRT wrapper that the `windows` crate does not mark `Send`; the
+/// free-threaded WGC pool invokes our handler from pool threads. It is only used to recreate the
+/// frame pool, which WinRT documents as free-threaded.
+#[derive(Clone)]
+struct SendDevice(IDirect3DDevice);
+
+impl SendDevice {
+    fn get(&self) -> &IDirect3DDevice {
+        &self.0
     }
+}
+
+// SAFETY: the wrapper is an agile WinRT object used only from WGC callbacks to recreate the pool.
+unsafe impl Send for SendDevice {}
+unsafe impl Sync for SendDevice {}
+
+/// A capture item request. Conversion to `GraphicsCaptureItem` happens on the capture thread after
+/// WinRT is initialized there (the WinRT factory needs an apartment).
+enum CaptureSource {
+    Monitor(Monitor),
+    Window(Window),
+}
+
+impl CaptureSource {
+    fn into_item(self) -> anyhow::Result<GraphicsCaptureItemType> {
+        match self {
+            Self::Monitor(m) => m
+                .try_into()
+                .map_err(|e| anyhow::anyhow!("capture item: {e}")),
+            Self::Window(w) => w
+                .try_into()
+                .map_err(|e| anyhow::anyhow!("capture item: {e}")),
+        }
+    }
+}
+
+/// A running raw WGC session. The pool and its callbacks live on a dedicated thread with a
+/// dispatcher queue (the free-threaded pool silently stops raising events on some drivers). The
+/// frame pool keeps [`MAX_HELD`] surfaces, so the handler can hold accepted frames without stalling
+/// the capture.
+struct Session {
+    stop: Arc<AtomicBool>,
+    thread_id: u32,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        // SAFETY: the id belongs to the capture thread; WM_QUIT is the documented way to leave the
+        // message loop. Joining is bounded by the driver, as the previous capture control was.
+        unsafe {
+            let _ = PostThreadMessageW(
+                self.thread_id,
+                WM_QUIT,
+                WPARAM::default(),
+                LPARAM::default(),
+            );
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn dispatcher_options() -> DispatcherQueueOptions {
+    DispatcherQueueOptions {
+        dwSize: std::mem::size_of::<DispatcherQueueOptions>() as u32,
+        threadType: DQTYPE_THREAD_CURRENT,
+        apartmentType: DQTAT_COM_NONE,
+    }
+}
+
+/// Everything that must live on the dispatcher thread: the WinRT session, the pool, and the handler.
+struct ThreadSession {
+    pool: Direct3D11CaptureFramePool,
+    session: GraphicsCaptureSession,
+    item: windows_capture::GraphicsCaptureItem,
+    controller: DispatcherQueueController,
+    thread_id: u32,
+    frame_token: i64,
+    closed_token: i64,
+}
+
+impl ThreadSession {
+    fn close(&mut self) {
+        let _ = self.pool.RemoveFrameArrived(self.frame_token);
+        let _ = self.pool.Close();
+        let _ = self.session.Close();
+        let _ = self.item.RemoveClosed(self.closed_token);
+        // The async action is not waited on: the thread is about to exit and the queue dies with it.
+        let _ = self.controller.ShutdownQueueAsync();
+    }
+}
+
+/// Builds the raw WGC session on the calling (dispatcher) thread.
+fn setup_session(
+    source: CaptureSource,
+    shared: &Shared,
+    refresh_hz: u32,
+    capture_cursor: bool,
+) -> anyhow::Result<ThreadSession> {
+    let item = match source.into_item()? {
+        GraphicsCaptureItemType::Monitor((item, _))
+        | GraphicsCaptureItemType::Window((item, _))
+        | GraphicsCaptureItemType::Unknown((item, _)) => item,
+    };
+    let size = item
+        .Size()
+        .map_err(|e| anyhow::anyhow!("capture size: {e}"))?;
+    let (device, context) =
+        windows_capture::d3d11::create_d3d_device().map_err(|e| anyhow::anyhow!("{e}"))?;
+    let dxgi: IDXGIDevice = device.cast()?;
+    let d3d = SendDevice(
+        // SAFETY: the DXGI device is live; the returned WinRT wrapper owns its own reference.
+        unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? }.cast::<IDirect3DDevice>()?,
+    );
+    let format = if shared.hdr_white.is_some() {
+        DirectXPixelFormat(10) // R16G16B16A16Float (scRGB)
+    } else {
+        DirectXPixelFormat(87) // B8G8R8A8UIntNormalized
+    };
+    // A dispatcher queue is required by `Create`; without one the session refuses to start (or, on
+    // some drivers, the free-threaded pool stops raising FrameArrived after a few frames).
+    let controller = {
+        // SAFETY: creates a dispatcher queue for the current thread, shut down with the session.
+        unsafe { CreateDispatcherQueueController(dispatcher_options()) }
+            .map_err(|e| anyhow::anyhow!("dispatcher queue: {e}"))?
+    };
+    let thread_id = {
+        // SAFETY: plain thread-local query.
+        unsafe { GetCurrentThreadId() }
+    };
+    let pool = Direct3D11CaptureFramePool::Create(d3d.get(), format, MAX_HELD as i32, size)
+        .map_err(|e| anyhow::anyhow!("frame pool: {e}"))?;
+    let session: GraphicsCaptureSession = pool
+        .CreateCaptureSession(&item)
+        .map_err(|e| anyhow::anyhow!("capture session: {e}"))?;
+    // Cursor is captured into the surface by WGC itself: the held surface is untouched by us.
+    if GraphicsCaptureApi::is_cursor_settings_supported().unwrap_or(false) {
+        let _ = session.SetIsCursorCaptureEnabled(capture_cursor);
+    }
+    // Hide the yellow capture border where Windows allows it (Win 11).
+    if GraphicsCaptureApi::is_border_settings_supported().unwrap_or(false) {
+        let _ = session.SetIsBorderRequired(false);
+    }
+    // Ask Windows not to produce frames faster than the source cap. `accept_frame` still does the
+    // exact pacing, but without this the pool produces every display refresh (a 1440p/144 Hz frame
+    // is real GPU work) even though most are dropped here.
+    if let MinimumUpdateIntervalSettings::Custom(interval) =
+        minimum_update_interval(shared.frame_gap, refresh_hz)
+    {
+        if GraphicsCaptureApi::is_minimum_update_interval_supported().unwrap_or(false) {
+            let _ = session.SetMinUpdateInterval(interval.into());
+        }
+    }
+
+    let handler = Arc::new(Mutex::new(HandlerState::new(
+        shared.clone(),
+        device,
+        context,
+        (size.Width, size.Height),
+        shared.stats_on,
+    )));
+    let callback_handler = handler.clone();
+    let callback_pool = pool.clone();
+    let callback_device = d3d.clone();
+    let frame_token = pool.FrameArrived(&TypedEventHandler::<
+        Direct3D11CaptureFramePool,
+        windows::core::IInspectable,
+    >::new(move |_, _| {
+        let mut state = callback_handler.lock();
+        if let Err(e) = state.on_frame(&callback_pool, callback_device.get(), format) {
+            log::warn!("capture: {e:#}");
+            state.shared.alive.store(false, Ordering::Relaxed);
+        }
+        Ok(())
+    }))?;
+    let alive = shared.alive.clone();
+    let closed_token = item.Closed(&TypedEventHandler::<
+        windows_capture::GraphicsCaptureItem,
+        windows::core::IInspectable,
+    >::new(move |_, _| {
+        alive.store(false, Ordering::Relaxed);
+        // SAFETY: leave the capture thread's message loop; it owns the session.
+        unsafe {
+            let _ = PostThreadMessageW(thread_id, WM_QUIT, WPARAM::default(), LPARAM::default());
+        }
+        Ok(())
+    }))?;
+    session
+        .StartCapture()
+        .map_err(|e| anyhow::anyhow!("start capture: {e}"))?;
+    Ok(ThreadSession {
+        pool,
+        session,
+        item,
+        controller,
+        thread_id,
+        frame_token,
+        closed_token,
+    })
+}
+
+fn capture_thread(
+    item: CaptureSource,
+    shared: Shared,
+    refresh_hz: u32,
+    capture_cursor: bool,
+    ready: std::sync::mpsc::SyncSender<Result<u32, String>>,
+    stop: Arc<AtomicBool>,
+) {
+    // SAFETY: initialises the WinRT apartment for this thread; uninitialised at the end. S_FALSE
+    // means the apartment was already initialised (still usable).
+    let initialized = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+    if let Err(e) = &initialized {
+        if e.code() != HRESULT(1) {
+            let _ = ready.send(Err(format!("WinRT init: {e}")));
+            return;
+        }
+    }
+    let mut session = match setup_session(item, &shared, refresh_hz, capture_cursor) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = ready.send(Err(format!("{e:#}")));
+            // SAFETY: balances the successful RoInitialize above.
+            unsafe { RoUninitialize() };
+            return;
+        }
+    };
+    let thread_id = session.thread_id;
+    // Force the thread's message queue to exist before the caller can post WM_QUIT.
+    // SAFETY: a plain peek; the queue is created for this thread as a side effect.
+    unsafe {
+        let mut warm = MSG::default();
+        let _ = PeekMessageW(&mut warm, None, 0, 0, PM_NOREMOVE);
+    }
+    if ready.send(Ok(thread_id)).is_err() {
+        session.close();
+        unsafe { RoUninitialize() };
+        return;
+    }
+    let mut message = MSG::default();
+    loop {
+        // SAFETY: standard Win32 message pump for the dispatcher queue this thread owns.
+        let result = unsafe { GetMessageW(&mut message, None, 0, 0) };
+        if result.0 <= 0 {
+            break;
+        }
+        // SAFETY: the message was filled by GetMessageW.
+        unsafe {
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+    }
+    session.close();
+    shared.alive.store(false, Ordering::Relaxed);
+    // SAFETY: balances RoInitialize above.
+    unsafe { RoUninitialize() };
 }
 
 pub struct WgcSource {
     shared: Shared,
-    control: Option<CaptureControl<Handler, BoxError>>,
+    session: Option<Session>,
 }
 
 /// The rate a capture may run at: the canvas rate, or the source's own cap when that is lower.
@@ -553,29 +1104,17 @@ fn accept_frame(
     Some(next)
 }
 
-fn cursor(on: bool) -> CursorCaptureSettings {
-    if !GraphicsCaptureApi::is_cursor_settings_supported().unwrap_or(false) {
-        return CursorCaptureSettings::Default;
-    }
-    if on {
-        CursorCaptureSettings::WithCursor
-    } else {
-        CursorCaptureSettings::WithoutCursor
-    }
-}
-
 impl WgcSource {
-    fn start<T>(
-        item: T,
+    /// Starts a raw WGC session: the frame pool holds [`MAX_HELD`] surfaces, so the callback can
+    /// publish the API surface itself and keep it out of the pool until the consumer is done.
+    fn start(
+        source: CaptureSource,
         refresh_hz: u32,
         capture_cursor: bool,
         canvas_fps: u32,
         max_fps: u32,
         idle_cpu: bool,
-    ) -> anyhow::Result<Self>
-    where
-        T: TryInto<windows_capture::settings::GraphicsCaptureItemType> + Send + 'static,
-    {
+    ) -> anyhow::Result<Self> {
         let shared = Shared {
             latest: Arc::new(Mutex::new(None)),
             latest_gpu: Arc::new(Mutex::new(None)),
@@ -584,41 +1123,58 @@ impl WgcSource {
             gpu: Arc::new(AtomicBool::new(true)),
             cpu_wanted: Arc::new(AtomicU64::new(0)),
             epoch: std::time::Instant::now(),
-            hdr_white: crate::hdr::hdr_display(),
+            // An explicit SDR request (testing, or a driver that over-reports HDR) keeps the capture
+            // in B8G8R8A8. Normal behaviour is unchanged: an HDR display is tone-mapped.
+            hdr_white: if std::env::var("FERROUS_CAPTURE_SDR").is_ok_and(|v| v == "1") {
+                None
+            } else {
+                crate::hdr::hdr_display()
+            },
             frame_gap: frame_gap(canvas_fps, max_fps),
             idle_cpu,
             stats_on: std::env::var("FERROUS_CAPTURE_STATS").is_ok_and(|v| v == "1"),
+            #[cfg(test)]
+            counters: Arc::new(TestCounters::default()),
         };
-        let color = if shared.hdr_white.is_some() {
-            ColorFormat::Rgba16F
-        } else {
-            ColorFormat::Bgra8
-        };
-        // Ask Windows not to produce/copy frames faster than the source cap. `accept_frame` still
-        // does the exact pacing, but without this the WGC frame pool copies every display refresh
-        // (a 1440p/144 Hz copy is real GPU work) even though most frames are dropped here.
-        let min_interval = minimum_update_interval(shared.frame_gap, refresh_hz);
-        let settings = Settings::new(
-            item,
-            cursor(capture_cursor),
-            // Hide the yellow capture border where Windows allows it (Win 11).
-            if GraphicsCaptureApi::is_border_settings_supported().unwrap_or(false) {
-                DrawBorderSettings::WithoutBorder
-            } else {
-                DrawBorderSettings::Default
-            },
-            SecondaryWindowSettings::Default,
-            min_interval,
-            DirtyRegionSettings::Default,
-            color,
-            shared.clone(),
-        );
-        let control = Handler::start_free_threaded(settings)
-            .map_err(|e| anyhow::anyhow!("failed to start capture: {e}"))?;
-        Ok(Self {
-            shared,
-            control: Some(control),
-        })
+        let stop = Arc::new(AtomicBool::new(false));
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+        let thread_shared = shared.clone();
+        let thread_stop = stop.clone();
+        let thread_item = source;
+        let thread = std::thread::Builder::new()
+            .name("ferrous-wgc".into())
+            .spawn(move || {
+                capture_thread(
+                    thread_item,
+                    thread_shared,
+                    refresh_hz,
+                    capture_cursor,
+                    ready_tx,
+                    thread_stop,
+                )
+            })
+            .map_err(|e| anyhow::anyhow!("spawn capture thread: {e}"))?;
+        match ready_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(Ok(thread_id)) => Ok(Self {
+                shared,
+                session: Some(Session {
+                    stop,
+                    thread_id,
+                    thread: Some(thread),
+                }),
+            }),
+            Ok(Err(e)) => {
+                stop.store(true, Ordering::Relaxed);
+                let _ = thread.join();
+                Err(anyhow::anyhow!("capture failed to start: {e}"))
+            }
+            Err(_) => {
+                // The driver can hang in session creation. Leave the thread to notice `stop` when it
+                // returns rather than blocking the caller (or a render thread) on it.
+                stop.store(true, Ordering::Relaxed);
+                Err(anyhow::anyhow!("capture did not start within 5 s"))
+            }
+        }
     }
 
     /// `index` is zero-based, in enumeration order.
@@ -637,7 +1193,7 @@ impl WgcSource {
         // A display keeps making CPU frames when unpolled (unchanged behaviour).
         let refresh_hz = monitor.refresh_rate().unwrap_or(0);
         Self::start(
-            monitor,
+            CaptureSource::Monitor(monitor),
             refresh_hz,
             capture_cursor,
             canvas_fps,
@@ -662,12 +1218,34 @@ impl WgcSource {
             .and_then(|m| m.refresh_rate().ok())
             .unwrap_or(0);
         Self::start(
-            window,
+            CaptureSource::Window(window),
             refresh_hz,
             capture_cursor,
             canvas_fps,
             max_fps,
             true,
+        )
+    }
+
+    /// `(held, copies, dropped, fallbacks, held_max)` for the hardware test.
+    #[cfg(test)]
+    fn counters(&self) -> (u64, u64, u64, u64, u64) {
+        let c = &self.shared.counters;
+        (
+            c.held.load(Ordering::Relaxed),
+            c.copies.load(Ordering::Relaxed),
+            c.dropped.load(Ordering::Relaxed),
+            c.fallbacks.load(Ordering::Relaxed),
+            c.held_max.load(Ordering::Relaxed),
+        )
+    }
+
+    /// `(delivered, accepted)` for the hardware test's diagnosis.
+    #[cfg(test)]
+    fn frame_counts(&self) -> (u64, u64) {
+        (
+            self.shared.counters.delivered.load(Ordering::Relaxed),
+            self.shared.counters.accepted.load(Ordering::Relaxed),
         )
     }
 }
@@ -693,17 +1271,18 @@ impl Source for WgcSource {
 
     fn is_alive(&self) -> bool {
         self.shared.alive.load(Ordering::Relaxed)
-            && self.control.as_ref().is_some_and(|c| !c.is_finished())
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.thread.as_ref().is_none_or(|t| !t.is_finished()))
     }
 }
 
 impl Drop for WgcSource {
     fn drop(&mut self) {
-        if let Some(control) = self.control.take() {
-            if let Err(e) = control.stop() {
-                log::warn!("capture stop: {e}");
-            }
-        }
+        // Closing the pool stops new callbacks; a callback already running holds its own handler
+        // reference and finishes on the pool thread.
+        self.session = None;
     }
 }
 
@@ -992,10 +1571,12 @@ impl GameSource {
                                         && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{feff}'))
                                     .collect::<String>()
                             );
+                            let refresh =
+                                w.monitor().and_then(|m| m.refresh_rate().ok()).unwrap_or(0);
                             Found::Started(
                                 WgcSource::start(
-                                    w,
-                                    w.monitor().and_then(|m| m.refresh_rate().ok()).unwrap_or(0),
+                                    CaptureSource::Window(w),
+                                    refresh,
                                     cursor,
                                     fps,
                                     max_fps,
@@ -1280,29 +1861,6 @@ mod tests {
     }
 
     #[test]
-    fn a_new_size_rebuilds_the_ring_once_it_settles() {
-        let ms = std::time::Duration::from_millis;
-        // The first size change after a quiet period is taken at once (no reason to drop a frame).
-        assert!(resize_confirmed(None, (800, 600), std::time::Duration::MAX));
-        assert!(resize_confirmed(
-            Some((640, 480)),
-            (800, 600),
-            RESIZE_SETTLE
-        ));
-        // While a live resize keeps changing the size, one frame of a new size is held back...
-        assert!(!resize_confirmed(None, (800, 600), ms(16)));
-        assert!(!resize_confirmed(Some((1024, 768)), (800, 600), ms(16)));
-        // ...but a size that repeats on the next frame (the resize stopped) is taken at once...
-        assert!(resize_confirmed(Some((800, 600)), (800, 600), ms(16)));
-        // ...and so is a churn that has lasted RESIZE_SETTLE, so the picture can never freeze.
-        assert!(resize_confirmed(
-            Some((801, 600)),
-            (800, 600),
-            RESIZE_SETTLE
-        ));
-    }
-
-    #[test]
     fn a_captured_game_in_front_is_only_rechecked_slowly() {
         assert_eq!(search_interval(false), SEARCH_IDLE);
         assert_eq!(search_interval(true), SEARCH_IN_FRONT);
@@ -1327,11 +1885,11 @@ mod tests {
             tone_mapped: 300,
             tonemap_us: 360_000,
             gpu_path: 300,
-            cpu_path: 0,
+            ..StatsSnapshot::default()
         };
         assert_eq!(
             stats_line((2560, 1440), true, stats, std::time::Duration::from_secs(5)),
-            "capture: 2560x1440 delivered 144/s, accepted 60/s, tone-mapped 60/s avg 1.2 ms, path gpu"
+            "capture: 2560x1440 delivered 144/s, accepted 60/s, copies 0.0/frame, held max 0, dropped 0/s, fallbacks 0, tone-mapped 60/s avg 1.2 ms, path gpu"
         );
     }
 
@@ -1340,7 +1898,6 @@ mod tests {
         let stats = StatsSnapshot {
             delivered: 720,
             accepted: 300,
-            gpu_path: 0,
             cpu_path: 300,
             ..StatsSnapshot::default()
         };
@@ -1351,22 +1908,176 @@ mod tests {
                 stats,
                 std::time::Duration::from_secs(5)
             ),
-            "capture: 1920x1080 delivered 144/s, accepted 60/s, path cpu"
+            "capture: 1920x1080 delivered 144/s, accepted 60/s, copies 0.0/frame, held max 0, dropped 0/s, fallbacks 0, path cpu"
         );
+    }
+
+    /// The held path's proof: accepted frames and zero `CopyResource` calls in the same interval.
+    #[test]
+    fn a_held_path_reports_zero_copies_per_frame() {
+        let stats = StatsSnapshot {
+            delivered: 720,
+            accepted: 300,
+            held_path: 300,
+            held_max: 2,
+            ..StatsSnapshot::default()
+        };
+        let line = stats_line(
+            (2560, 1440),
+            false,
+            stats,
+            std::time::Duration::from_secs(5),
+        );
+        assert!(line.contains("copies 0.0/frame"), "{line}");
+        assert!(line.contains("held max 2"), "{line}");
+        assert!(line.ends_with("path held"), "{line}");
     }
 
     #[test]
     fn stats_path_is_the_one_that_served_most_frames() {
-        let stats = |gpu, cpu| StatsSnapshot {
+        let stats = |held, gpu, cpu| StatsSnapshot {
+            held_path: held,
             gpu_path: gpu,
             cpu_path: cpu,
             ..StatsSnapshot::default()
         };
-        assert_eq!(path_label(&stats(0, 0)), "none");
-        assert_eq!(path_label(&stats(300, 0)), "gpu");
-        assert_eq!(path_label(&stats(0, 300)), "cpu");
-        // Both paths can publish an accepted frame; the GPU path wins a tie.
-        assert_eq!(path_label(&stats(300, 300)), "gpu");
-        assert_eq!(path_label(&stats(299, 300)), "cpu");
+        assert_eq!(path_label(&stats(0, 0, 0)), "none");
+        assert_eq!(path_label(&stats(300, 0, 0)), "held");
+        assert_eq!(path_label(&stats(0, 300, 0)), "gpu");
+        assert_eq!(path_label(&stats(0, 0, 300)), "cpu");
+        // The API-surface path wins a tie; the GPU path then beats the CPU one.
+        assert_eq!(path_label(&stats(300, 300, 0)), "held");
+        assert_eq!(path_label(&stats(299, 300, 0)), "gpu");
+        assert_eq!(path_label(&stats(0, 300, 300)), "gpu");
+        assert_eq!(path_label(&stats(0, 299, 300)), "cpu");
+    }
+
+    /// Hardware check for B2: 60 s of 2560x1440 WGC at 60 fps, polled like the compositor. The
+    /// published frames must be the API surfaces themselves (zero copies), no lane may exceed
+    /// [`MAX_HELD`], and nothing may be dropped.
+    #[test]
+    #[ignore = "needs a Windows desktop and a GPU; run with --ignored --nocapture"]
+    fn monitor_capture_publishes_held_frames_without_copies() {
+        use windows::Win32::Foundation::{COLORREF, RECT};
+        use windows::Win32::Graphics::Gdi::{
+            CreateSolidBrush, DeleteObject, FillRect, GetDC, ReleaseDC,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::SetCursorPos;
+
+        crate::set_gpu_capture(true);
+        std::env::set_var("FERROUS_CAPTURE_SDR", "1");
+        let mut source = match WgcSource::monitor(0, true, 60, 0) {
+            Ok(s) => s,
+            Err(e) => panic!("WGC monitor capture did not start: {e:#}"),
+        };
+        // WGC only delivers when the item changes: animate a small rectangle so the 60 s run is a
+        // real 60 fps exercise rather than three frames of a static desktop.
+        let stop_motion = Arc::new(AtomicBool::new(false));
+        let motion_flag = stop_motion.clone();
+        let motion = std::thread::spawn(move || {
+            let mut i = 0u32;
+            while !motion_flag.load(Ordering::Relaxed) {
+                // SAFETY: plain GDI drawing on the desktop DC; every handle is released.
+                unsafe {
+                    let dc = GetDC(None);
+                    let brush = CreateSolidBrush(COLORREF(if i.is_multiple_of(2) {
+                        0x00FF00
+                    } else {
+                        0xFF0000
+                    }));
+                    let rect = RECT {
+                        left: 8,
+                        top: 8,
+                        right: 40,
+                        bottom: 40,
+                    };
+                    FillRect(dc, &rect, brush);
+                    let _ = DeleteObject(brush.into());
+                    ReleaseDC(None, dc);
+                    let _ = SetCursorPos(100 + (i as i32 % 200), 100);
+                }
+                i += 1;
+                std::thread::sleep(std::time::Duration::from_millis(8));
+            }
+        });
+        let start = std::time::Instant::now();
+        let mut frames = 0u64;
+        let mut ids = std::collections::BTreeSet::new();
+        while start.elapsed() < std::time::Duration::from_secs(60) {
+            if let Some(frame) = source.latest_gpu_frame() {
+                if let Some(shared) = &frame.gpu {
+                    ids.insert(shared.id);
+                }
+                if !crate::gpu_ring::is_held_frame(&frame) {
+                    let (h, c, d, f, m) = source.counters();
+                    panic!(
+                        "copy ring: hdr={:?} gpu_on={} counters held={h} copies={c} dropped={d} fallbacks={f} max={m}",
+                        source.shared.hdr_white,
+                        source.shared.gpu_on()
+                    );
+                }
+                frames += 1;
+            }
+            assert!(source.is_alive(), "capture died during the run");
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        }
+        stop_motion.store(true, Ordering::Relaxed);
+        let _ = motion.join();
+        crate::set_gpu_capture(false);
+        let (held, copies, dropped, fallbacks, held_max) = source.counters();
+        let (delivered, accepted) = source.frame_counts();
+        println!(
+            "delivered {delivered}, accepted {accepted}, held {held}, copies {copies}, dropped {dropped}, fallbacks {fallbacks}, held_max {held_max}, polled {frames}, texture ids {ids:?}"
+        );
+        assert_eq!(
+            held, accepted,
+            "every accepted frame must be published held"
+        );
+        assert_eq!(copies, 0, "the held path must not CopyResource");
+        assert_eq!(fallbacks, 0, "the held path must not fall back");
+        assert!(held_max <= MAX_HELD as u64, "held_max {held_max}");
+        assert_eq!(dropped, 0, "{dropped} accepted frames were dropped");
+        if delivered >= 300 {
+            assert!(
+                held >= delivered * 95 / 100,
+                "only {held} of {delivered} delivered frames were published"
+            );
+        } else {
+            println!(
+                "note: WGC delivered only {delivered} frames in 60 s (a static/headless desktop sends \
+                 frames only on change); the 60 fps throughput clause needs an active display"
+            );
+        }
+    }
+
+    /// The HDR branch must tone-map into a ring slot without a `CopyResource` when no CPU consumer
+    /// asks for pixels. (The test machine's display is HDR; the source reports `hdr_white`.)
+    #[test]
+    #[ignore = "needs an HDR display and a GPU; run with --ignored --nocapture"]
+    fn monitor_capture_tonemaps_hdr_without_a_copy() {
+        if crate::hdr::hdr_display().is_none() {
+            println!("not an HDR display; skipping");
+            return;
+        }
+        crate::set_gpu_capture(true);
+        let mut source = match WgcSource::monitor(0, false, 60, 0) {
+            Ok(s) => s,
+            Err(e) => panic!("WGC monitor capture did not start: {e:#}"),
+        };
+        let start = std::time::Instant::now();
+        let mut frames = 0u64;
+        while start.elapsed() < std::time::Duration::from_secs(5) {
+            if source.latest_gpu_frame().is_some() {
+                frames += 1;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        }
+        crate::set_gpu_capture(false);
+        let (held, copies, dropped, fallbacks, _) = source.counters();
+        println!("hdr frames {frames}, held {held}, copies {copies}");
+        assert_eq!(held, 0, "HDR must not use the SDR held-surface path");
+        assert_eq!(copies, 0, "HDR must tone-map into the slot, not copy");
+        assert_eq!(dropped, 0);
+        assert_eq!(fallbacks, 0);
     }
 }

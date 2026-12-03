@@ -2,14 +2,17 @@
 //!
 //! Unlike WGC, Desktop Duplication does not ask the compositor to build a private copy of the
 //! monitor: it hands over the already-composed desktop image. The catch is that the surface is only
-//! valid until `ReleaseFrame`, so this module copies/draws from it immediately and releases it in the
-//! same tick. Holding it for a frame interval (as the `windows-capture` wrapper does) starves the
-//! duplication when a full-screen presenter uses the DirectFlip path.
+//! valid until `ReleaseFrame`, and `AcquireNextFrame` is exclusive: exactly one frame can be out.
 //!
-//! The frame is processed straight into the shared ring slot:
+//! The default path processes the frame straight into the shared ring slot:
 //!   * HDR: tone-map the FP16 duplication texture into the slot's render target;
 //!   * SDR: `CopyResource` into the slot;
 //!   * then draw the cursor, publish (fence + flush), and optionally read back for CPU consumers.
+//!
+//! `FERROUS_CAPTURE_HOLD_DXGI=1` opts into publishing the acquired surface itself (no copy). It is
+//! off by default because the duplication frame must be held until the compositor has taken it and
+//! let go, and holding a duplication frame can starve DirectFlip; the watchdog bounds it, but WGC is
+//! the path that can hold 2–3 surfaces without stalling the source.
 //!
 //! Acquisition is a short bounded wait (`AcquireNextFrame(3 ms)`) on a 60 Hz schedule: the wait
 //! catches a present that lands just after the tick, but is far below the frame slot, so a late frame
@@ -55,7 +58,7 @@ use windows::Win32::System::Threading::{
 use windows_capture::monitor::Monitor;
 
 use crate::cursor::CursorCapture;
-use crate::gpu_ring::Ring;
+use crate::gpu_ring::{HeldError, HeldRing, Rejected, Ring, SurfaceHold, DXGI_HOLD_LIMIT};
 use crate::hdr::ToneMapper;
 
 /// The acquisition rate. 60 is the capture standard; a higher canvas keeps 60 unique desktop images
@@ -81,6 +84,9 @@ struct Shared {
     alive: Arc<AtomicBool>,
     gpu: Arc<AtomicBool>,
     cpu_wanted: Arc<AtomicU64>,
+    /// Set when a consumer has taken the latest held frame. Its own clone keeps the surface alive;
+    /// only then may the source drop its reference and release the duplication frame.
+    gpu_polled: Arc<AtomicBool>,
     epoch: Instant,
     stats_on: bool,
 }
@@ -93,6 +99,7 @@ impl Shared {
             alive: Arc::new(AtomicBool::new(true)),
             gpu: Arc::new(AtomicBool::new(true)),
             cpu_wanted: Arc::new(AtomicU64::new(0)),
+            gpu_polled: Arc::new(AtomicBool::new(false)),
             epoch: Instant::now(),
             stats_on,
         }
@@ -125,7 +132,17 @@ struct Stats {
     timeouts: u64,
     lost: u64,
     gpu_path: u64,
+    held_path: u64,
     cpu_path: u64,
+    /// `CopyResource` calls made to publish accepted frames (target 0; DXGI cannot hold safely).
+    copies: u64,
+    /// Ticks that could not acquire because a held frame was still out.
+    held_stalls: u64,
+    /// Held frames released by the watchdog before the consumer let go.
+    held_forced: u64,
+    /// One per source if the held experiment gave up and returned to the copy path.
+    fallbacks: u64,
+    held_max: u64,
     tone_mapped: u64,
     tonemap_us: u64,
     last_publish: Option<Instant>,
@@ -135,24 +152,30 @@ struct Stats {
 
 fn stats_line(size: (u32, u32), s: &Stats, elapsed: Duration, hdr: bool) -> String {
     let per = |n: u64| n as f64 / elapsed.as_secs_f64().max(0.001);
-    let path = if s.gpu_path > 0 && s.cpu_path == 0 {
-        "gpu"
-    } else if s.gpu_path == 0 && s.cpu_path > 0 {
-        "cpu"
-    } else if s.gpu_path > 0 {
-        "gpu+cpu"
+    let copies_per_frame = if s.published == 0 {
+        0.0
     } else {
-        "none"
+        s.copies as f64 / s.published as f64
+    };
+    let path = match (s.held_path, s.gpu_path, s.cpu_path) {
+        (0, 0, 0) => "none",
+        (h, g, c) if h >= g && h >= c => "held",
+        (_, g, c) if g >= c => "gpu",
+        _ => "cpu",
     };
     let mut line = format!(
-        "dxgi capture: {}x{} acquired {:.0}/s, published {:.0}/s, dropped {:.0}/s, timeouts {:.0}/s, lost {:.0}/s",
+        "dxgi capture: {}x{} acquired {:.0}/s, published {:.0}/s, dropped {:.0}/s, timeouts {:.0}/s, lost {:.0}/s, copies {copies_per_frame:.1}/frame, held max {}, stalls {:.0}/s, forced {}, fallbacks {}",
         size.0,
         size.1,
         per(s.acquired),
         per(s.published),
         per(s.dropped),
         per(s.timeouts),
-        per(s.lost)
+        per(s.lost),
+        s.held_max,
+        per(s.held_stalls),
+        s.held_forced,
+        s.fallbacks
     );
     if s.tone_mapped > 0 {
         line.push_str(&format!(
@@ -323,6 +346,8 @@ struct Session {
     /// False for a 90/180/270° output: the image and cursor would need rotating, which is not done.
     rotation_ok: bool,
     holding: bool,
+    /// The surface acquired by `AcquireNextFrame`, when a frame is held.
+    acquired: Option<ID3D11Texture2D>,
 }
 
 struct Info {
@@ -443,6 +468,7 @@ impl Session {
             hdr_white,
             rotation_ok: desc.Rotation.0 == 1,
             holding: false,
+            acquired: None,
         })
     }
 
@@ -474,6 +500,7 @@ impl Session {
                 let resource = resource.ok_or_else(|| anyhow!("no DXGI frame resource"))?;
                 // SAFETY: the resource is the desktop image for this frame.
                 let texture: ID3D11Texture2D = resource.cast()?;
+                self.acquired = Some(texture.clone());
                 Ok(Some(texture))
             }
             Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => Ok(None),
@@ -487,6 +514,7 @@ impl Session {
             return Ok(());
         }
         self.holding = false;
+        self.acquired = None;
         let Some(duplication) = self.duplication.as_ref() else {
             return Ok(());
         };
@@ -498,12 +526,28 @@ impl Session {
         }
     }
 
+    /// Hands the acquired surface to the held-frame path: the returned `SurfaceHold` owns
+    /// `ReleaseFrame`, so it runs only when the consumer drops the frame (or the watchdog fires).
+    fn take_held(&mut self) -> Option<(ID3D11Texture2D, SurfaceHold)> {
+        let texture = self.acquired.take()?;
+        let duplication = self.duplication.clone()?;
+        // The session no longer owns the release: the hold does.
+        self.holding = false;
+        let hold = SurfaceHold::new(texture.clone(), move || {
+            // SAFETY: this releases the frame acquired for this surface, exactly once (the hold is
+            // one-shot); the duplication is kept alive by this clone.
+            let _ = unsafe { duplication.ReleaseFrame() };
+        });
+        Some((texture, hold))
+    }
+
     /// Rebuild the duplication on the same device/output. The old duplication must be released
     /// first: DXGI allows one per output per process, and opening a second one while the old is
     /// alive makes the new one fail with `ACCESS_LOST` immediately.
     fn reopen(&mut self) -> anyhow::Result<()> {
         self.duplication = None;
         self.holding = false;
+        self.acquired = None;
         let mut formats: Vec<DXGI_FORMAT> = Vec::with_capacity(2);
         if self.hdr_white.is_some() {
             formats.push(DXGI_FORMAT_R16G16B16A16_FLOAT);
@@ -544,6 +588,7 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        self.acquired = None;
         if self.holding {
             self.holding = false;
             if let Some(duplication) = &self.duplication {
@@ -696,6 +741,31 @@ fn prepare(
     (ring, tonemap, cursor)
 }
 
+/// Copy an already-acquired surface straight into the copy ring (the DXGI fallback).
+fn copy_to_ring(
+    ring: &mut Ring,
+    context: &ID3D11DeviceContext,
+    src: &ID3D11Texture2D,
+) -> anyhow::Result<Option<VideoFrame>> {
+    let Some(i) = ring.acquire() else {
+        return Ok(None);
+    };
+    // SAFETY: both BGRA8 textures are the same size on the same device.
+    unsafe { context.CopyResource(&ring.slot_texture(i), src) };
+    Ok(Some(ring.publish_current(i, context)?))
+}
+
+/// Record the publish time and the largest gap between publishes (a diagnostic).
+fn record_publish(stats: &mut Stats) {
+    let at = Instant::now();
+    if let Some(last) = stats.last_publish {
+        stats.max_gap_us = stats
+            .max_gap_us
+            .max(at.saturating_duration_since(last).as_micros() as u64);
+    }
+    stats.last_publish = Some(at);
+}
+
 fn run(
     monitor_index: usize,
     canvas_fps: u32,
@@ -722,6 +792,40 @@ fn run(
     // four shared textures on the first captured frame would show up as a stutter at source start.
     let (mut ring, mut tonemap, mut cursor) =
         prepare(&session, capture_cursor && session.rotation_ok);
+    // Held DXGI is opt-in and bounded to one frame: AcquireNextFrame is exclusive, so unlike WGC
+    // there is no pool of 2–3 surfaces. Cursor overlays and HDR stay on the copy ring (the cursor is
+    // drawn into that ring; tone-mapping already targets a ring slot).
+    let hold_env = std::env::var("FERROUS_CAPTURE_HOLD_DXGI").is_ok_and(|v| v == "1");
+    let mut held_mode = hold_env
+        && crate::gpu_capture()
+        && !session.hdr()
+        && !capture_cursor
+        && session.rotation_ok;
+    let mut held = if held_mode {
+        match HeldRing::new(
+            &session.device,
+            &session.context,
+            session.width,
+            session.height,
+        ) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                log::warn!("DXGI held capture unavailable ({e}); copying frames");
+                held_mode = false;
+                None
+            }
+        }
+    } else {
+        None
+    };
+    if !hold_env {
+        log::info!(
+            "DXGI capture: copying frames into the ring (AcquireNextFrame is exclusive; set \
+             FERROUS_CAPTURE_HOLD_DXGI=1 to try holding the surface)"
+        );
+    } else if capture_cursor && !session.hdr() {
+        log::info!("DXGI capture: capturing the cursor, so frames are copied into the ring");
+    }
     let mut next_ring_try = Instant::now();
     let mut next_tonemap_try = Instant::now();
     let mut next_cursor_try = Instant::now();
@@ -771,6 +875,16 @@ fn run(
                 }
             }
         }
+        if held_mode && held.as_ref().is_none_or(|r| r.size() != (w, h)) {
+            match HeldRing::new(&session.device, &session.context, w, h) {
+                Ok(r) => held = Some(r),
+                Err(e) => {
+                    log::warn!("DXGI held ring: {e:#}; copying frames");
+                    held_mode = false;
+                    held = None;
+                }
+            }
+        }
         if session.hdr() && tonemap.is_none() && now >= next_tonemap_try {
             match ToneMapper::new(&session.device, session.hdr_white.unwrap_or(203.0)) {
                 Ok(t) => tonemap = Some(t),
@@ -790,148 +904,277 @@ fn run(
             }
         }
 
-        match session.acquire(ACQUIRE_WAIT_MS) {
-            Ok(Some(texture)) => {
-                failures = 0;
-                stats.acquired += 1;
-                // Take the ring so the borrow ends before any recovery path replaces it.
-                let mut ring_now = ring.take();
-                let slot = ring_now.as_mut().and_then(Ring::acquire);
-                let mut keep_ring = ring_now.is_some();
-                if let (Some(i), Some(ring_ref)) = (slot, ring_now.as_mut()) {
-                    let rtv = ring_ref.slot_rtv(i);
-                    let mut ok = true;
-                    if let Some(tm) = tonemap.as_mut() {
-                        let started = shared.stats_on.then(Instant::now);
-                        match tm.run_into(&session.device, &session.context, &texture, w, h, &rtv) {
-                            Ok(()) => {
-                                if let Some(started) = started {
-                                    stats.tone_mapped += 1;
-                                    stats.tonemap_us += started.elapsed().as_micros() as u64;
-                                }
-                            }
-                            Err(e) => {
-                                warn_rate!("DXGI tone-map failed: {e:#}");
-                                ok = false;
-                            }
-                        }
-                    } else if session.hdr() {
-                        // HDR but the tone mapper is not ready yet: copying FP16 into a BGRA ring
-                        // would be invalid, so drop this frame and retry the mapper next tick.
-                        ok = false;
+        // DXGI allows one acquired frame at a time. Before acquiring, let go of a held frame whose
+        // consumer has already taken its own clone, and skip ticks while a consumer still holds it:
+        // `AcquireNextFrame` would fail otherwise.
+        let mut skip_acquire = false;
+        if held_mode && shared.gpu_on() {
+            if let Some(held_ring) = held.as_mut() {
+                if shared.gpu_polled.load(Ordering::Relaxed) {
+                    // The consumer has its own clone; the source's reference is no longer needed.
+                    let pending = shared.latest_gpu.lock().take();
+                    if held_ring.consumer_outstanding() == 0 {
+                        // Nobody but us: let go and release the duplication frame.
+                        drop(pending);
+                        held_ring.release_unheld();
                     } else {
-                        // SAFETY: both BGRA8 textures are the same size on the same device.
-                        unsafe {
-                            session
-                                .context
-                                .CopyResource(&ring_ref.slot_texture(i), &texture);
+                        // Still out: put the frame back so polls keep seeing it while we wait.
+                        if pending.is_some() {
+                            *shared.latest_gpu.lock() = pending;
                         }
-                    }
-                    if ok {
-                        let origin = session.origin;
-                        if let Some(c) = cursor.as_mut() {
-                            if c.update(&session.device) {
-                                c.draw(&session.context, &rtv, w, h, origin);
-                            }
+                        let limit = DXGI_HOLD_LIMIT.max(interval * 2);
+                        if held_ring.oldest_age().is_some_and(|age| age >= limit) {
+                            stats.held_forced += held_ring.force_release_older_than(limit) as u64;
+                            stats.fallbacks += 1;
+                            held_mode = false;
+                            log::warn!(
+                                "DXGI capture: held frame outlived the watchdog; copying from now on"
+                            );
+                        } else {
+                            stats.held_stalls += 1;
+                            skip_acquire = true;
                         }
-                        // Publish (fence signal + flush) first, then release: the flush submits the
-                        // tone-map/copy that samples the duplication surface, so DWM cannot recycle
-                        // it under a draw that is only recorded, not submitted.
-                        let published = ring_ref.publish_current(i, &session.context);
-                        if let Err(e) = session.release() {
-                            log::info!("DXGI capture: {e:#}; recreating");
-                            stats.lost += 1;
-                            keep_ring = false;
-                        }
-                        match published {
-                            Ok(frame) => {
-                                *shared.latest_gpu.lock() = Some(frame);
-                                stats.published += 1;
-                                stats.gpu_path += 1;
-                                let published_at = Instant::now();
-                                if let Some(last) = stats.last_publish {
-                                    stats.max_gap_us = stats.max_gap_us.max(
-                                        published_at.saturating_duration_since(last).as_micros()
-                                            as u64,
-                                    );
-                                }
-                                stats.last_publish = Some(published_at);
-                                if shared.cpu_needed() {
-                                    match readback.frame(
-                                        &session.device,
-                                        &session.context,
-                                        &ring_ref.slot_texture(i),
-                                        w,
-                                        h,
-                                        DXGI_FORMAT_B8G8R8A8_UNORM,
-                                    ) {
-                                        Ok(frame) => {
-                                            *shared.latest.lock() = Some(frame);
-                                            stats.cpu_path += 1;
-                                        }
-                                        Err(e) => warn_rate!("DXGI CPU read-back failed: {e:#}"),
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                warn_rate!("DXGI publish failed: {e:#}");
-                                shared.gpu.store(false, Ordering::Relaxed);
-                                *shared.latest_gpu.lock() = None;
-                                keep_ring = false;
-                            }
-                        }
-                        // A failed release still leaves a usable published frame, and the next
-                        // acquire reports ACCESS_LOST; recovery is handled by the loop above.
-                    } else {
-                        let _ = session.release();
                     }
                 } else {
-                    // No free slot: drop the frame without any GPU work.
-                    let _ = session.release();
-                    stats.dropped += 1;
+                    // Published but not polled yet: keep it available for the next poll.
+                    stats.held_stalls += 1;
+                    skip_acquire = true;
                 }
-                ring = if keep_ring { ring_now } else { None };
-                if !keep_ring {
+            }
+        }
+
+        if skip_acquire {
+            next = next_after_timeout(scheduled, Instant::now(), interval);
+        } else {
+            match session.acquire(ACQUIRE_WAIT_MS) {
+                Ok(Some(texture)) => {
+                    failures = 0;
+                    stats.acquired += 1;
+                    if held_mode && shared.gpu_on() {
+                        if let Some(held_ring) = held.as_mut() {
+                            // CPU consumers read the held surface before it is handed off.
+                            if shared.cpu_needed() {
+                                match readback.frame(
+                                    &session.device,
+                                    &session.context,
+                                    &texture,
+                                    w,
+                                    h,
+                                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                                ) {
+                                    Ok(frame) => {
+                                        *shared.latest.lock() = Some(frame);
+                                        stats.cpu_path += 1;
+                                    }
+                                    Err(e) => warn_rate!("DXGI CPU read-back failed: {e:#}"),
+                                }
+                            }
+                            let Some((texture, hold)) = session.take_held() else {
+                                stats.dropped += 1;
+                                next = next_after_timeout(scheduled, Instant::now(), interval);
+                                continue;
+                            };
+                            match held_ring.publish(&texture, hold) {
+                                Ok(Some(frame)) => {
+                                    *shared.latest_gpu.lock() = Some(frame);
+                                    shared.gpu_polled.store(false, Ordering::Relaxed);
+                                    stats.published += 1;
+                                    stats.held_path += 1;
+                                    stats.held_max = stats.held_max.max(1);
+                                    record_publish(&mut stats);
+                                }
+                                Ok(None) => {
+                                    stats.dropped += 1;
+                                }
+                                Err(Rejected {
+                                    error: HeldError::Full,
+                                    hold,
+                                }) => {
+                                    drop(hold);
+                                    stats.dropped += 1;
+                                }
+                                Err(Rejected { error, hold }) => {
+                                    log::warn!(
+                                        "DXGI capture: holding the desktop surface failed ({error}); copying from now on"
+                                    );
+                                    held_mode = false;
+                                    stats.fallbacks += 1;
+                                    if let Some(ring_ref) = ring.as_mut() {
+                                        match copy_to_ring(ring_ref, &session.context, &texture) {
+                                            Ok(Some(frame)) => {
+                                                *shared.latest_gpu.lock() = Some(frame);
+                                                shared.gpu_polled.store(false, Ordering::Relaxed);
+                                                stats.published += 1;
+                                                stats.gpu_path += 1;
+                                                stats.copies += 1;
+                                                record_publish(&mut stats);
+                                            }
+                                            Ok(None) => stats.dropped += 1,
+                                            Err(e) => warn_rate!("DXGI copy failed: {e:#}"),
+                                        }
+                                    }
+                                    // ReleaseFrame after the copy is submitted.
+                                    drop(hold);
+                                }
+                            }
+                            next = next_after_success(scheduled, Instant::now(), interval);
+                        } else {
+                            next = next_after_timeout(scheduled, Instant::now(), interval);
+                        }
+                    } else {
+                        // Take the ring so the borrow ends before any recovery path replaces it.
+                        let mut ring_now = ring.take();
+                        let slot = ring_now.as_mut().and_then(Ring::acquire);
+                        let mut keep_ring = ring_now.is_some();
+                        let mut copied = false;
+                        if let (Some(i), Some(ring_ref)) = (slot, ring_now.as_mut()) {
+                            let rtv = ring_ref.slot_rtv(i);
+                            let mut ok = true;
+                            if let Some(tm) = tonemap.as_mut() {
+                                let started = shared.stats_on.then(Instant::now);
+                                match tm.run_into(
+                                    &session.device,
+                                    &session.context,
+                                    &texture,
+                                    w,
+                                    h,
+                                    &rtv,
+                                ) {
+                                    Ok(()) => {
+                                        if let Some(started) = started {
+                                            stats.tone_mapped += 1;
+                                            stats.tonemap_us +=
+                                                started.elapsed().as_micros() as u64;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        warn_rate!("DXGI tone-map failed: {e:#}");
+                                        ok = false;
+                                    }
+                                }
+                            } else if session.hdr() {
+                                // HDR but the tone mapper is not ready yet: copying FP16 into a BGRA
+                                // ring would be invalid, so drop this frame and retry next tick.
+                                ok = false;
+                            } else {
+                                // SAFETY: both BGRA8 textures are the same size on the same device.
+                                unsafe {
+                                    session
+                                        .context
+                                        .CopyResource(&ring_ref.slot_texture(i), &texture);
+                                }
+                                copied = true;
+                            }
+                            if ok {
+                                let origin = session.origin;
+                                if let Some(c) = cursor.as_mut() {
+                                    if c.update(&session.device) {
+                                        c.draw(&session.context, &rtv, w, h, origin);
+                                    }
+                                }
+                                // Publish (fence signal + flush) first, then release: the flush
+                                // submits the tone-map/copy that samples the duplication surface,
+                                // so DWM cannot recycle it under a draw that is only recorded, not
+                                // submitted.
+                                let published = ring_ref.publish_current(i, &session.context);
+                                if let Err(e) = session.release() {
+                                    log::info!("DXGI capture: {e:#}; recreating");
+                                    stats.lost += 1;
+                                    keep_ring = false;
+                                }
+                                match published {
+                                    Ok(frame) => {
+                                        *shared.latest_gpu.lock() = Some(frame);
+                                        shared.gpu_polled.store(false, Ordering::Relaxed);
+                                        stats.published += 1;
+                                        stats.gpu_path += 1;
+                                        if copied {
+                                            stats.copies += 1;
+                                        }
+                                        record_publish(&mut stats);
+                                        if shared.cpu_needed() {
+                                            match readback.frame(
+                                                &session.device,
+                                                &session.context,
+                                                &ring_ref.slot_texture(i),
+                                                w,
+                                                h,
+                                                DXGI_FORMAT_B8G8R8A8_UNORM,
+                                            ) {
+                                                Ok(frame) => {
+                                                    *shared.latest.lock() = Some(frame);
+                                                    stats.cpu_path += 1;
+                                                }
+                                                Err(e) => {
+                                                    warn_rate!("DXGI CPU read-back failed: {e:#}")
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        warn_rate!("DXGI publish failed: {e:#}");
+                                        shared.gpu.store(false, Ordering::Relaxed);
+                                        *shared.latest_gpu.lock() = None;
+                                        keep_ring = false;
+                                    }
+                                }
+                                // A failed release still leaves a usable published frame, and the
+                                // next acquire reports ACCESS_LOST; the loop above recovers.
+                            } else {
+                                let _ = session.release();
+                            }
+                        } else {
+                            // No free slot: drop the frame without any GPU work.
+                            let _ = session.release();
+                            stats.dropped += 1;
+                        }
+                        ring = if keep_ring { ring_now } else { None };
+                        if !keep_ring {
+                            tonemap = None;
+                            cursor = None;
+                            // Do not rebuild four shared textures every tick while publish fails.
+                            next_ring_try = Instant::now() + Duration::from_secs(1);
+                        }
+                        next = next_after_success(scheduled, Instant::now(), interval);
+                    }
+                }
+                Ok(None) => {
+                    stats.timeouts += 1;
+                    next = next_after_timeout(scheduled, Instant::now(), interval);
+                }
+                Err(e) => {
+                    stats.lost += 1;
+                    failures += 1;
+                    log::info!("DXGI capture: {e:#}; recreating ({failures})");
+                    ring = None;
                     tonemap = None;
                     cursor = None;
-                    // Do not rebuild four shared textures every tick while a publish keeps failing.
-                    next_ring_try = Instant::now() + Duration::from_secs(1);
+                    held = None;
+                    held_mode = false;
+                    *shared.latest_gpu.lock() = None;
+                    shared.gpu_polled.store(false, Ordering::Relaxed);
+                    let backoff = match failures {
+                        1 => Duration::from_millis(100),
+                        2 => Duration::from_millis(250),
+                        3 => Duration::from_millis(500),
+                        4..=6 => Duration::from_secs(1),
+                        _ => Duration::from_secs(3),
+                    };
+                    std::thread::sleep(backoff);
+                    // The new duplication is created on the same device/output. If that fails (a
+                    // lost device), let the engine retire and recreate the source instead of
+                    // retrying a dead device forever.
+                    readback = Readback::new();
+                    next_ring_try = Instant::now();
+                    next_tonemap_try = Instant::now();
+                    next_cursor_try = Instant::now();
+                    if let Err(e) = session.reopen() {
+                        log::warn!("DXGI capture: reopen failed: {e:#}; restarting the source");
+                        shared.alive.store(false, Ordering::Relaxed);
+                        break;
+                    }
+                    next = Instant::now();
                 }
-                next = next_after_success(scheduled, Instant::now(), interval);
-            }
-            Ok(None) => {
-                stats.timeouts += 1;
-                next = next_after_timeout(scheduled, Instant::now(), interval);
-            }
-            Err(e) => {
-                stats.lost += 1;
-                failures += 1;
-                log::info!("DXGI capture: {e:#}; recreating ({failures})");
-                ring = None;
-                tonemap = None;
-                cursor = None;
-                *shared.latest_gpu.lock() = None;
-                let backoff = match failures {
-                    1 => Duration::from_millis(100),
-                    2 => Duration::from_millis(250),
-                    3 => Duration::from_millis(500),
-                    4..=6 => Duration::from_secs(1),
-                    _ => Duration::from_secs(3),
-                };
-                std::thread::sleep(backoff);
-                // The new duplication is created on the same device/output. If that fails (a lost
-                // device), let the engine retire and recreate the source instead of retrying a dead
-                // device forever.
-                readback = Readback::new();
-                next_ring_try = Instant::now();
-                next_tonemap_try = Instant::now();
-                next_cursor_try = Instant::now();
-                if let Err(e) = session.reopen() {
-                    log::warn!("DXGI capture: reopen failed: {e:#}; restarting the source");
-                    shared.alive.store(false, Ordering::Relaxed);
-                    break;
-                }
-                next = Instant::now();
             }
         }
 
@@ -946,7 +1189,13 @@ fn run(
                 stats.timeouts = 0;
                 stats.lost = 0;
                 stats.gpu_path = 0;
+                stats.held_path = 0;
                 stats.cpu_path = 0;
+                stats.copies = 0;
+                stats.held_stalls = 0;
+                stats.held_forced = 0;
+                stats.fallbacks = 0;
+                stats.held_max = 0;
                 stats.tone_mapped = 0;
                 stats.tonemap_us = 0;
                 stats.max_gap_us = 0;
@@ -1035,7 +1284,11 @@ impl crate::Source for DxgiDisplaySource {
     }
 
     fn latest_gpu_frame(&mut self) -> Option<VideoFrame> {
-        self.shared.latest_gpu.lock().clone()
+        let frame = self.shared.latest_gpu.lock().clone();
+        if frame.is_some() {
+            self.shared.gpu_polled.store(true, Ordering::Relaxed);
+        }
+        frame
     }
 
     fn is_alive(&self) -> bool {
@@ -1102,5 +1355,31 @@ mod tests {
             next_after_timeout(t, t + Duration::from_millis(20), gap),
             t + Duration::from_millis(32)
         );
+    }
+
+    #[test]
+    fn stats_report_copies_per_published_frame_and_the_held_path() {
+        let copied = Stats {
+            acquired: 60,
+            published: 60,
+            copies: 60,
+            gpu_path: 60,
+            ..Stats::default()
+        };
+        let line = stats_line((3840, 2160), &copied, Duration::from_secs(1), false);
+        assert!(line.contains("copies 1.0/frame"), "{line}");
+        assert!(line.ends_with("path gpu"), "{line}");
+
+        let held = Stats {
+            acquired: 60,
+            published: 60,
+            held_path: 60,
+            held_max: 1,
+            ..Stats::default()
+        };
+        let line = stats_line((3840, 2160), &held, Duration::from_secs(1), false);
+        assert!(line.contains("copies 0.0/frame"), "{line}");
+        assert!(line.contains("held max 1"), "{line}");
+        assert!(line.ends_with("path held"), "{line}");
     }
 }

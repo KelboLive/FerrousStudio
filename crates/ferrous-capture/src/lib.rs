@@ -7,16 +7,16 @@
 mod appaudio;
 mod basic;
 pub mod browser;
-pub mod ffsource;
-pub mod obs;
-pub mod text;
-#[cfg(windows)]
-pub(crate) use ferrous_link::gpu_ring;
 #[cfg(windows)]
 mod cursor;
 mod dxgi;
+pub mod ffsource;
+#[cfg(windows)]
+mod gpu_ring;
 #[cfg(windows)]
 mod hdr;
+pub mod obs;
+pub mod text;
 #[cfg(windows)]
 mod wgc;
 
