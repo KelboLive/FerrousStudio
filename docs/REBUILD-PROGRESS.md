@@ -62,6 +62,11 @@ still marked open); this page follows the commits and code comments.
 | Output controls ABI | `01aa5e0` | Record, stream, replay and vcam as queued jobs on the handle worker: start returns "accepted", completion arrives as `OUTPUT_STARTED/_STOPPED/_FAILED`; `ferrous_outputs_get_json` snapshot. 13/13 ABI tests. Fixed a real crash: shared-preview enable touched the render thread before support was reported. |
 | Audio mixer ABI | `1cb64a7` | Channels, volume/mute/tracks/monitor/delay, devices (worker thread), destructive one-consumer meters and non-destructive peak hold. 5/5 tests. No solo: the audio engine has no solo concept yet. |
 | Auto-tune ABI | `65980b3` | `ferrous-autotune-ffi` over `ferrous_bench::autotune`: worker thread, bounded event queue (`PROBING`…`DONE/{FAILED/CANCELLED}`), cancel/free with a bounded join, `ferrous.autotune/1` result. 36 tests (the real encode stays an ignored hardware probe). |
+| Stats ABI | `07ea8b7` | `ferrous_engine_stats_json`: GPU time/wait/stalls, lagged frames, worst frame time, frame count, per-destination stream state and the full pipeline counters. `try_lock`, so a busy engine reports `state:"busy"` instead of stalling a UI timer. |
+| Applications | `73b229f`, `34c0ad4` | Controls and Mixer panels are real over the output/audio ABIs (pending-state contract, one meter consumer at 30/10 Hz, schema v7), and Setup & Benchmark drives auto-tune end to end (one 30 Hz poll, bounded cancel, apply through `apply_settings_async`). |
+| Config ABI | `42cb817` | `ferrous-config-ffi`: `ferrous.config.schema/1` for the 8-tab Settings window with bidirectional `Settings::default()` parity, validation with field paths, presets (atomic, bounded, traversal-safe), secret redaction, and an uninstall cleanup manifest that keeps recordings protected. 71 tests. |
+| Remote ABI | `11f6bda` | `ferrous-remote-ffi` over the obs-websocket v5 server: worker start/stop, bounded call queue with `call_id`, reply with a 5 s budget so clients never hang, event emit, status without the password. 34 tests including a real handshake. |
+| M1 plugin recovery | `159ff4a`, `b2af103` | Per-source worker with `Starting → Running → Backoff → Failed`, 0.5/1/2/4/8 s, max 5, 30 s forgiveness; last frame held 5 s then slate; host epoch rejects late replies; measured restarts 0.71/1.26/2.26 s, stream+record kept advancing, 0 orphan hosts. `ferrous_source_retry` is the manual retry. |
 
 ### egui shell (still shipping)
 
@@ -75,24 +80,27 @@ still marked open); this page follows the commits and code comments.
 
 | Area | Scope | Uncommitted |
 |---|---|---|
-| Qt Controls + Mixer panels | Drive the new output and audio ABIs: queued-start pending state, 4 Hz output snapshot, one meter consumer at 30/10 Hz, dock schema v7. Agent working. | `ui-qt/**` only. |
-| Plugin recovery (B10/M1) | Implemented and measured (uncommitted): backoff 0.5→8 s (max 5), registry republish on every start, 5 s last-frame hold then slate, host epoch in `Created`, no restart on intentional drop, engine `retry_source`. See `PLUGIN-ISOLATION.md` "M1 result" for the kill ×3 numbers. | `crates/ferrous-capture/src/obs.rs`, `crates/ferrous-obs/**`, `crates/ferrous-engine/src/lib.rs`, `tools/obs-host/src/main.rs`, `crates/ferrous-engine/tests/obs_recovery_e2e.rs`. |
-| Pipeline budget baseline | Add the new `static`/`filters`/`encode` scenes to `pipeline-budget.ps1` and record a baseline now that B1 settled the counters. | `tools/pipeline-budget.ps1`, `docs/PIPELINE-BUDGET.md`. |
-| Qt remaining panels | Setup wizard (consumes auto-tune), Settings, Stats/Performance, filters/presets, Link/audio, projector/multiview, vertical canvas. | None yet. |
-| Encoder defaults (P2-1) | Recording/live/replay target profiles and a once-per-session latency log in `ferrous-nvenc`; `zero_copy_config` does not apply them yet. Stream+record cannot share a session while the profiles differ (multipass/b_ref). | `crates/ferrous-nvenc/src/lib.rs`, `encoder.rs`. |
+| Qt Settings window | 8 tabs generated from `ferrous.config.schema/1`, search, validation on the full document, presets, masked secrets, `apply_settings_async`. Agent working. | `ui-qt/**`, `tools/package-qt.ps1`. |
+| P1-4 timestamp gating | Resolve/copy/map only while a stats consumer is active, cache the env flag, drop stale pending frames after idle. Must reduce GPU work. Agent working. | `crates/ferrous-render/src/gpu.rs`, small engine wiring. |
+| P2-1 encoder profiles | Apply record/live/replay target profiles at construction, keep B1 grouping honest, once-per-session latency log. Agent working. | `crates/ferrous-nvenc/**`, small engine wiring. |
+| OBS import ABI | New `ferrous-obsimport-ffi` over `ferrous_core::import_obs` (detect/scan/import/profile) for the Qt wizard. Claude working in its own worktree. | None in this tree yet. |
+| Pipeline budget baseline | Add the new `static`/`filters`/`encode` scenes to `pipeline-budget.ps1` and record a baseline now that B1 settled the counters. Runs once the machine is quiet. | `tools/pipeline-budget.ps1`, `docs/PIPELINE-BUDGET.md`. |
+| Qt remaining panels | Stats/Performance (ABI ready), filters/presets, Link/audio, projector/multiview, vertical canvas, the rest of Setup (benchmark, pre-flight, wizard). | None yet. |
 
 ## Next queue (dependency order)
-
-1. **P1 filter/scale/timestamp path.** The next real pipeline win after P0; measure each stage
-   against the pipeline budget gate.
-2. **M1 plugin recovery.** Backoff, registry republish, last-frame hold, bounded retries (in
-   flight). M2 (device loss) after the window-device ownership question.
-3. **Qt Controls, Mixer, Setup, Settings and Stats panels** (Controls/Mixer in flight). Setup is
-   the auto-tune consumer; Settings and Stats are the last static docks.
-4. **Vertical canvas + projector/multiview, filters/presets, Link/audio docks.**
-5. **Startup P0s still open.** S1 GPU preview default on DX12 (with fallback), S2 lazy blend
+1. **Finish P1.** P1-4 (timestamp gating) is in flight; then P1-1 scale+convert and P1-3 filter
+   overhead, each measured against the pipeline budget gate. P1-5/P1-7 stay deferred by the GPU
+   budget.
+2. **P2-1 encoder profiles** (in flight) closes the last structural item: once applied at
+   construction, the stream+record split is honest and the B1 group sharing is exercised by the
+   hardware tests.
+3. **Qt Settings and Stats/Performance** (Settings in flight; the stats ABI is ready). Then the
+   rest of Setup (benchmark, pre-flight, wizard), filters/presets and Link/audio.
+4. **Vertical canvas + projector/multiview.** Needs `ferrous-engine` and `ui-qt` free.
+5. **M2 device loss.** After the window-device ownership question; M1 is done.
+6. **Startup P0s still open.** S1 GPU preview default on DX12 (with fallback), S2 lazy blend
    pipelines, S6 deferred plugin load.
-6. **Validation / hardware matrix.** P0-3 async and B-frames on hardware; P1-2 10-minute static;
+7. **Validation / hardware matrix.** P0-3 async and B-frames on hardware; P1-2 10-minute static;
    B1 two-profile sharing; B2/B3/B4 at 4K plus parity; Qt DPR 1.25/floating docks; the pending
    rows in `docs/CAPTURE-GPU-MATRIX.md`; then P2-4 as a CI `render_bench` mode.
 
