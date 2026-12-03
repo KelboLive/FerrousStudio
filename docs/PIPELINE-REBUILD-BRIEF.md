@@ -335,7 +335,7 @@ one-line Result.
   transparency and overlays still composite correctly.
 - **Verify:** static and animated page at 1080p60; CPU% and frame time; visual diff.
 
-#### [ ] P0-6 — Compose encoder-only canvases at output resolution
+#### [x] P0-6 — Compose encoder-only canvases at output resolution
 
 - **Why:** O3. 4K canvas → 1080p output pays 4× fragment work.
 - **Where:** `ferrous-render/src/gpu.rs` `GpuCompositor::new`/`ensure_nv12`, `ferrous-engine/src/lib.rs`
@@ -712,7 +712,7 @@ Environment:
 | P0-3 NVENC async/pool | done (sync half) | 30058a6 | Pool 27→13 at 4K (−174 MB, 320→154 MiB); first packet 209 ms vs 415 ms; live 2/5 slots; `begin` scans all slots; DTS monotonic; async protocol documented, not enabled. |
 | P0-4 GPU media frames | done | eaac23d | MF hardware decode publishes a shared BGRA ring slot + fence via the D3D11 video processor (no staging, no `Map`); ≤3 decoder samples held by event query, slot reuse by the ring guard. 4K60: ~3–8 % CPU, 0 readbacks, 60 fps vs ~19–31 % NV12 readback and ~218–330 % CPU-BGRA at 38–52 fps. FFmpeg-only formats stay CPU. |
 | P0-5 browser frames | done (interim) | f881719 | Opaque pages switch to JPEG q95 after 8 opaque frames; identical payloads skipped; buffers reused. 13.18 → 3.81 ms/frame animated (~3.5×), ~6.5× less CPU/s, static pages ~0 after first frame; PSNR 44.4 dB vs lossless; transparent pages stay lossless. D7 host still open. |
-| P0-6 compose at output res | open | | |
+| P0-6 compose at output res | done | e015379 | 4K canvas → 1080p compose when encoder-only: tile work 8160→2040 (−75 %), compose GPU ~20 % lower, no lagged frames; 640×360→320×180 e2e composes 320×180 with 60 tiles. Parity Auto/Area mean 0.003/max 1, Bilinear 0.078/2, SSIM 1.00000. Base fallback for shared ring/studio/transitions/vcam/Link/nested/in-process encoders/cross-aspect. |
 | P1-1 scale+convert | open | | |
 | P1-2 repeat/no-copy | open | | |
 | P1-3 filter overhead | open | | |
