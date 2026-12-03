@@ -10,6 +10,9 @@ Rectangle {
 
     property string sceneName: "Main Scene"
     property real measuredFps: 0
+    property bool nativeFallback: false
+
+    signal nativeFallbackToggled(bool value)
 
     implicitHeight: 54
     color: Theme.chrome
@@ -244,11 +247,11 @@ Rectangle {
         }
 
         FerrousButton {
-            text: "Native preview"
+            text: "Child HWND fallback"
             compact: true
             checkable: true
-            checked: previewBridge.enabled
-            onClicked: previewBridge.enabled = checked
+            checked: root.nativeFallback
+            onClicked: root.nativeFallbackToggled(checked)
         }
 
         FerrousButton {

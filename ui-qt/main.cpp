@@ -1,5 +1,6 @@
 #include "enginebridge.h"
 #include "previewcontroller.h"
+#include "sharedpreviewcontroller.h"
 
 #include <QDir>
 #include <QFont>
@@ -91,8 +92,13 @@ int main(int argc, char *argv[])
     qInfo() << "RHI: Direct3D11";
 
     const bool verifyMode = QCoreApplication::arguments().contains(QStringLiteral("--verify"));
-    const QString verifyDir = QDir(QCoreApplication::applicationDirPath())
-                                  .filePath(QStringLiteral("verify"));
+    const bool benchMode = QCoreApplication::arguments().contains(QStringLiteral("--bench"));
+    QString verifyDir = QDir(QCoreApplication::applicationDirPath())
+                            .filePath(QStringLiteral("verify"));
+    const int verifyDirIndex = QCoreApplication::arguments().indexOf(QStringLiteral("--verify-dir"));
+    if (verifyDirIndex >= 0 && verifyDirIndex + 1 < QCoreApplication::arguments().size()) {
+        verifyDir = QCoreApplication::arguments().at(verifyDirIndex + 1);
+    }
 
     // Probe/start before the QML engine loads so the first binding already has
     // the status. A missing DLL or a failed engine start is non-fatal.
@@ -105,11 +111,18 @@ int main(int argc, char *argv[])
 
     PreviewController preview;
     preview.setShotsDir(verifyDir);
+    // The shared-texture QSG path is the production default. The native child
+    // HWND remains available as a diagnostic fallback and starts hidden.
+    preview.setEnabled(false);
+
+    SharedPreviewController sharedPreview;
 
     QQmlApplicationEngine qml;
     qml.rootContext()->setContextProperty(QStringLiteral("engineBridge"), &bridge);
     qml.rootContext()->setContextProperty(QStringLiteral("previewBridge"), &preview);
+    qml.rootContext()->setContextProperty(QStringLiteral("sharedPreview"), &sharedPreview);
     qml.rootContext()->setContextProperty(QStringLiteral("verifyMode"), verifyMode);
+    qml.rootContext()->setContextProperty(QStringLiteral("benchMode"), benchMode);
     qml.rootContext()->setContextProperty(QStringLiteral("verifyDir"), verifyDir);
 
     qml.loadFromModule(QStringLiteral("FerrousShell"), QStringLiteral("Main"));

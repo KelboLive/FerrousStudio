@@ -8,6 +8,8 @@ import QtQuick.Window
 Rectangle {
     id: root
 
+    property bool nativeFallback: false
+
     implicitHeight: 26
     color: Theme.chrome
 
@@ -103,9 +105,13 @@ Rectangle {
         Item { Layout.fillWidth: true }
 
         Text {
-            text: previewBridge.active ? "preview: native child"
-                                       : "preview: " + previewBridge.statusText
-            color: previewBridge.active ? Theme.ok : Theme.faint
+            text: root.nativeFallback
+                  ? (previewBridge.active ? "preview: native child"
+                                          : "preview: " + previewBridge.statusText)
+                  : (sharedPreview.active ? "preview: shared texture"
+                                          : "preview: " + sharedPreview.statusText)
+            color: (root.nativeFallback ? previewBridge.active : sharedPreview.active)
+                   ? Theme.ok : Theme.faint
             font.family: Theme.uiFont
             font.pixelSize: 10
         }

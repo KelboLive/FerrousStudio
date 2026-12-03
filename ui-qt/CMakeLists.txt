@@ -6,7 +6,7 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-find_package(Qt6 6.5 REQUIRED COMPONENTS Quick QuickControls2)
+find_package(Qt6 6.5 REQUIRED COMPONENTS Quick QuickControls2 Gui)
 
 qt_standard_project_setup()
 
@@ -18,6 +18,10 @@ qt_add_executable(ferrous_qt
     previewcontroller.cpp
     d3drenderer.h
     d3drenderer.cpp
+    sharedpreviewcontroller.h
+    sharedpreviewcontroller.cpp
+    videoproducer.h
+    videoproducer.cpp
 )
 
 set_source_files_properties(Theme.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
@@ -25,6 +29,9 @@ set_source_files_properties(Theme.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
 qt_add_qml_module(ferrous_qt
     URI FerrousShell
     VERSION 1.0
+    SOURCES
+        textureitem.h
+        textureitem.cpp
     QML_FILES
         Main.qml
         Theme.qml
@@ -49,6 +56,7 @@ target_include_directories(ferrous_qt PRIVATE
 target_link_libraries(ferrous_qt PRIVATE
     Qt6::Quick
     Qt6::QuickControls2
+    Qt6::GuiPrivate
     d3d11
     dxgi
     d3dcompiler
