@@ -1,0 +1,225 @@
+# Validation: A/V soak and capture matrix
+
+Two repeatable checks for the hardware validation queue:
+
+| Tool | Answers |
+|---|---|
+| `tools/soak-av.ps1` | Does a long recording keep video and audio for the whole run, with no A/V drift and no missing frames? |
+| `tools/capture-matrix.ps1` | What does the Ferrous process's GPU cost look like for WGC window capture vs DXGI display capture, and how much of it is the UI pointer/drag path? |
+
+They reuse the existing diagnostics: `tools/gpu-watch.ps1`, `tools/gpu-probe.ps1`, `FERROUS_PERF_LOG`, and `FERROUS_CAPTURE_STATS`. They are not a replacement for in-game PresentMon frame-time runs or a human visual check.
+
+## Safety and isolation
+
+Both scripts:
+
+- copy `-ConfigDir` (default `%APPDATA%\Ferrous Studio`) into a fresh directory under `%TEMP%`; the source profile is never written to;
+- replace the copied scene, recording folder, UI flags and hotkeys, so the test cannot stream, link, update or touch the user's real profile;
+- refuse to run while another Ferrous is open, unless `-AllowOtherFerrous` is passed. Even then, they stop **only the pid they started**;
+- stop their own app in a `finally` path. `-Keep` on the soak keeps the temp config/artifacts; it does not leave the app running.
+
+Use a release build for evidence (`target\release\ferrous.exe`, or `dist\Ferrous Studio.exe`). A debug build logs to stderr, not `ferrous-studio.log`; the matrix supports `-RedirectStderr` for that case, but a release build is the normal path.
+
+Prerequisites:
+
+- Windows with a real GPU and an interactive desktop (not a service/headless session). Both tools need an interactive desktop: the soak starts/stops through a global hotkey, and the matrix injects a real pointer;
+- `ffprobe` and `ffmpeg` in `PATH` or in `dist\`;
+- for the matrix: the primary display awake. DXGI Desktop Duplication delivers no frames while the panel is asleep; WGC does. `tools\dxgi-capture-check.ps1` wakes the display for the same reason;
+- for the 2560x1440 @ 240 Hz baseline: close games and other GPU-heavy apps, leave preview on, and do not connect Link, record or stream during the matrix.
+
+## A/V soak
+
+```powershell
+# 30 minutes, 1280x72030, software x264, output in %TEMP%
+pwsh -File tools/soak-av.ps1
+
+# Explicit build and output
+pwsh -File tools/soak-av.ps1 -Exe .\target\release\ferrous.exe -Minutes 30 `
+  -Output "$env:TEMP\ferrous-soak-1440p.mkv"
+
+# 1440p60 with NVENC
+pwsh -File tools/soak-av.ps1 -Exe .\target\release\ferrous.exe -Minutes 30 `
+  -Width 2560 -Height 1440 -Fps 60 -Encoder hevc_nvenc -Preset p5
+
+# Keep the temp config and logs for a failure report
+pwsh -File tools/soak-av.ps1 -Minutes 30 -Keep
+
+# Prepare the isolated config only
+pwsh -File tools/soak-av.ps1 -DryRun -Minutes 1
+```
+
+What it does:
+
+1. Copies the config and writes a deterministic scene: a generated 10 s `testsrc2` + 440 Hz source looped as a Media source (or a Test Pattern and the mixer's silent audio track if `ffmpeg` is unavailable).
+2. Sets the recording folder/format/encoder in the copy and installs one global hotkey (`-Hotkey`, default `Ctrl+Alt+Shift+F12`) with every other hotkey removed.
+3. Launches the build, waits for its window, and starts recording through the same `ToggleRecording` action a user's global hotkey uses. It does not click a UI button.
+4. Records for `-Minutes`, stops with the same hotkey, and closes the app if finalisation did not happen.
+5. Probes the file with `ffprobe` and writes `<output>.report.txt`.
+
+`-Output`'s extension chooses the container: `.mkv` (default), `.mp4`, `.mov`, `.ts`, `.flv`. Existing files are refused unless `-Force` is passed. `-Minimize` starts the test window minimised (recording continues) for a shared desktop. The soak records by default at 1280x72030 with `libx264 veryfast crf 28` so a half-hour run does not need a separate disk; raise `-Width/-Height/-Fps/-Encoder` for a full-quality soak. The point of this test is timing and muxing, not encoder quality.
+
+### Thresholds and exit codes
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `-AvDeltaSec` | 0.5 s | Fails when `abs(video duration - audio duration)` is above this. |
+| `-DurationToleranceSec` | 2.0 s | The file may be this much shorter than the measured start-to-stop window. |
+| `-MaxMissingPct` | 0.1 % | Fails when expected frames (`duration x fps`) minus packet count is above this. `0` disables the gate. |
+| `-FailOnGaps` | off | Also fail on any PTS gap larger than 1.5 frame intervals. Off because some hardware encoders legitimately use VFR. |
+| `-AllowVideoOnly` | off | Accept a file with no audio stream. |
+
+The report shows:
+
+- container duration, video duration/fps/frame count, audio duration;
+- video and audio start/end PTS, A/V duration delta, and start offset;
+- file size, expected frames, missing frames, PTS gap count and largest gap;
+- the measured wall-clock recording window and the verdict.
+
+Exit codes:
+
+| Code | Meaning |
+|---|---|
+| 0 | Pass |
+| 1 | Setup/launch error (bad exe/config/output, another Ferrous, no window) |
+| 2 | Recording shorter than the measured window beyond tolerance |
+| 3 | A/V duration delta above `-AvDeltaSec` |
+| 4 | Missing frames above `-MaxMissingPct`, or a gated PTS gap |
+| 5 | Recording never appeared, no audio stream (without `-AllowVideoOnly`), or the file is missing after stop |
+| 6 | `ffprobe` could not read the recording |
+
+A/V duration delta is not the same as lip-sync offset: it compares the two stream lengths. The report also gives the start offset, which should be near zero. A file may have a small duration delta from AAC frame padding and still be in sync; 0.5 s is deliberately generous for a 30-minute soak, so a larger figure is a real muxing/timestamp problem.
+
+## Capture matrix
+
+```powershell
+# Both sources, 20 s per phase (use -Seconds 60 for the published baseline)
+pwsh -File tools/capture-matrix.ps1 -Seconds 60 `
+  -Output "$env:TEMP\ferrous-capture-matrix.csv"
+
+# One source
+pwsh -File tools/capture-matrix.ps1 -Source wgc -Seconds 60
+pwsh -File tools/capture-matrix.ps1 -Source dxgi -Seconds 60
+
+# Existing scene file(s): the base name becomes the source label
+pwsh -File tools/capture-matrix.ps1 -Scene .\scene-wgc.json, .\scene-dxgi.json -Seconds 60
+
+# Debug build: stderr is the app log
+pwsh -File tools/capture-matrix.ps1 -Exe .\target\debug\ferrous.exe -RedirectStderr -Seconds 20
+
+# Prepare configs only, or print the human procedure
+pwsh -File tools/capture-matrix.ps1 -DryRun
+pwsh -File tools/capture-matrix.ps1 -Manual
+```
+
+### What it measures
+
+For each source it launches one isolated app, resizes the client to 1280x760, verifies the source is actually delivering frames, then runs four phases:
+
+| Phase | Pointer |
+|---|---|
+| `outside_still` | parked outside the Ferrous window, no motion; the app stays foreground |
+| `inside_still` | over the middle of the window, no motion |
+| `inside_moving` | over the window, moved with real relative injection |
+| `inside_drag` | left button held, moved the same way |
+
+The generated sources are:
+
+- **WGC window capture** of a borderless full-screen `testsrc2` stand-in. `tools\standin-1440p.ps1` is tried first; if its WinForms `Add-Type` is unavailable on the current PowerShell/.NET build, the matrix falls back to `ffplay` with the same title and 60 fps content.
+- **DXGI display capture** of monitor 0 showing that stand-in.
+
+The app is launched with `FERROUS_PERF_LOG=1` and `FERROUS_CAPTURE_STATS=1`. GPU figures come from `tools\gpu-watch.ps1`, which reads the per-pid `GPU Engine` counters (3D, Copy, Video Encode, Video Decode). Redraw rates come from the app's `UI redraws: N/s` line. Capture health comes from `capture:` / `dxgi capture:` and the `perf:` line's `pipe/frame` counters.
+
+Pointer motion is **relative `SendInput`** (`MOUSEEVENTF_MOVE | MOUSEEVENTF_MOVE_NOCOALESCE`), the path that reproduced the real-mouse cost in the pointer-repaint investigation. `SetCursorPos` is used nowhere; it produces no relative/raw motion and under-reports the problem. Absolute injection is used only to place the pointer at the start of a phase.
+
+### CSV columns
+
+| Column | Meaning |
+|---|---|
+| `source`, `scene`, `phase` | Which scene and pointer state |
+| `seconds`, `samples` | Wall-clock phase length and GPU counter samples |
+| `gpu3d_avg/min/max` | Ferrous 3D engine, per-pid, percent |
+| `gpu_copy_avg`, `gpu_encode_avg`, `gpu_decode_avg` | Other per-pid engines; expect 0 on the capture path |
+| `redraws_avg/min/max`, `redraw_samples` | App `UI redraws: N/s` lines inside the phase |
+| `capture_path`, `capture_delivered`, `capture_accepted` | Delivery path and rates from `FERROUS_CAPTURE_STATS` |
+| `capture_copies_per_frame` | WGC copies/frame; target **0** |
+| `capture_dropped`, `capture_timeouts`, `capture_lost` | Capture health |
+| `pipe_readbacks_per_frame` | `pipe/frame` readbacks; target **0** for GPU media |
+| `pipe_canvas_copies_frame` | Canvas copies per frame |
+| `damage_tiles_per_frame`, `damage_tiles_pct` | Damage tile planner: tiles per frame and % of canvas on damage-composed frames |
+| `fallbacks_per_frame` | Frames that fell back to a full compose |
+| `missed_frames_max` | Largest `missed` value in a 5 s perf window |
+
+The script writes one CSV plus `<csv>.summary.txt`. If a source cannot be verified, it writes no rows for it, reports it as skipped and exits 2; if nothing at all could be measured it also writes `<csv>.manual.txt` with the human procedure. If the desktop is not interactive or pointer injection is blocked, it exits 3 with that manual file instead of inventing data. `-KeepRaw` keeps the per-phase `gpu-watch` CSVs; the isolated configs and logs are kept either way.
+
+| Code | Meaning |
+|---|---|
+| 0 | All requested sources measured |
+| 1 | Setup/launch error |
+| 2 | One or more sources could not be measured; the measured rows are still written |
+| 3 | Manual intervention required; no rows are invented |
+
+### Reading the result
+
+- Compare **within the same source**: `inside_moving - outside_still` is the pointer cost; `inside_drag - inside_moving` is the held-button extra.
+- `outside_still` is not the UI idle floor when a capture source is loaded. It includes the capture path and the preview; an empty scene is needed to reproduce the ~1 % UI-only floor.
+- WGC `capture_copies_per_frame` must be **0**. A nonzero value means the held/GPU publish path fell back to a copy.
+- `pipe_readbacks_per_frame` must be **0** on the GPU media/preview path. A nonzero value means a frame is being read back to the CPU.
+- `damage_tiles_pct` is only meaningful when `fallbacks_per_frame` is near zero. On a build or source that falls back to a full compose, the line shows 0 damage tiles and a high fallback count; do not read that as a 97 % damage cost.
+- The counter is noisy at 20 s. Use 60 s per phase for a release figure, and treat differences under roughly one percentage point as unresolved.
+
+## Expected values from the recent fixes
+
+These are the reference points for the fixed build, on 2560x1440 @ 240 Hz, 60 fps canvas, preview on, no Link/record/stream, pointer still unless stated:
+
+| Measurement | Expected | Notes |
+|---|---|---|
+| UI idle, empty scene | ~1 % 3D | ~1.0 % with the pointer still; ~1.6 % on the real 30 fps profile. |
+| Pointer hover / jiggle | ~2–5 % 3D | 4.9 % at ~30 redraws/s in the handoff; the old behaviour was 9.9 % at ~60. |
+| Click-drag | ~2–5 % 3D | 4.5 % at ~30 redraws/s after the relative-motion fix; 17 % before. |
+| Damage tiles | ~2–3 % of the canvas | Only when the damage planner is engaged (`fallbacks` near 0). |
+| WGC copies | **0** copies/frame | `held`/`gpu` publish path; `cpu` or a copy count is a regression. |
+| GPU media readbacks | **0** readbacks/frame | `pipe/frame: ... readbacks 0.00`. |
+| UI redraws, idle | app cap (30 fps) or less | A 60 fps idle redraw rate on a 30 fps cap means an extra timer or input-driven pass returned. |
+| A/V soak | no missing frames, A/V delta ≤ 0.5 s | 30 minutes; video/audio start offset near zero. |
+
+A capture source adds its own 3D cost (the matrix's `outside_still`), which is why the matrix compares phases and does not use the empty-scene 1 % figure as its pass line.
+
+## Manual fallback
+
+The pointer phases need a person at the PC when automation cannot run (headless/remote session, UIPI/elevation mismatch, a locked desktop, or no app log). `-Manual` and the script's failure path print the full procedure, including:
+
+1. start the stand-in (`tools\standin-1440p.ps1`, or ffplay with the same title);
+2. launch Ferrous with the prepared `FERROUS_CONFIG_DIR`, `FERROUS_PERF_LOG=1`, `FERROUS_CAPTURE_STATS=1`;
+3. resize the client to 1280x760;
+4. use `tools\gpu-probe.ps1 -ProcessId <pid> -ConfigDir <config> -MaxSeconds 600` and press `I` (idle), `H` (hover), `D` (drag), `O` (outside), `Q`;
+5. use a **real mouse** for moving/drag; do not use `SetCursorPos`;
+6. check `copies X/frame` (expect 0) and `readbacks` (expect 0) in the log, and keep the CSV/log.
+
+## Attaching the results to a release
+
+Do not commit generated media or temp configs. Keep the evidence beside the release:
+
+1. Run the soak and matrix on the release candidate and copy the files out of `%TEMP%`:
+
+   ```text
+   ferrous-soak-<version>-<host>-<date>.mkv
+   ferrous-soak-<version>-<host>-<date>.mkv.report.txt
+   ferrous-capture-matrix-<version>-<host>-<date>.csv
+   ferrous-capture-matrix-<version>-<host>-<date>.csv.summary.txt
+   ```
+
+2. In the release notes or the draft release, record: commit, exe SHA-256, Windows build, CPU/GPU/driver, display mode, the exact commands, and the pass/fail lines. The report and summary already contain the exe hash, config paths and thresholds.
+3. Attach the CSV, summary, report and (if small enough) the soak file to the draft release as artifacts. Keep the full soak media on the test PC or upload it separately; do not commit it.
+4. For a GitHub release, use `gh release upload <tag> <files>` after the tag exists, or attach them to the draft. Nothing is published or tagged without the owner's approval.
+
+A skip is not a pass. If the matrix reports a source unavailable, the release note must say which source was not measured and why (no display, wrong scene, no log, pointer blocked).
+
+## Limitations
+
+- **Per-pid GPU counters vary run to run.** `gpu-watch` reads the same `GPU Engine` counters as Task Manager. A release comparison needs 60 s phases and the same scene; a single 5 s smoke run is only a wiring check.
+- **WGC needs a target window.** Without one, the WGC source is skipped. The stand-in fallback uses `ffplay`, which is a video window, not a game; absolute capture costs are content-dependent.
+- **DXGI stops while the panel sleeps.** Wake the display first. The script does not change the display mode.
+- **The app's own window is part of a DXGI display capture.** It is small and identical across phases, but it is not a perfect third-party reference.
+- **Pointer injection is synthetic.** It uses relative `SendInput`, not a physical mouse; some protected/elevated apps ignore it. If the cursor does not move, the script stops and prints the manual steps.
+- **A debug build does not write `ferrous-studio.log`.** Use a release build, or `-RedirectStderr` with the matrix. Never redirect stderr over a release build's own log.
+- **A/V delta is a duration check, not a lip-sync check.** For perceptual sync, play the file at a known marker and confirm the tone/visual alignment; the soak's generated 440 Hz tone is there for that follow-up.
