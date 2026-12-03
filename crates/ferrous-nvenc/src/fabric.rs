@@ -106,6 +106,9 @@ use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 /// Shared BGRA canvas slots. Three: one being written, one being converted, one spare. Same depth
 /// as the pre-B1 per-session ring, because it serves the same D3D12→D3D11 handshake.
 pub const BGRA_SLOTS: usize = 3;
+/// Ids for the process's conversion groups, so a session's log line can name the ring it reads.
+/// One per [`Conversions`], assigned in creation order; never reused.
+static NEXT_GROUP_ID: AtomicU64 = AtomicU64::new(1);
 /// How long the conversion thread waits for a session to release an NV12 slot before dropping the
 /// frame. Bounded on purpose: a session blocked waiting for this conversion cannot release, and an
 /// unbounded wait would deadlock the group.
@@ -356,6 +359,8 @@ enum Job {
 /// the fences and the reader bookkeeping. Cheap to clone (`Arc`).
 pub struct Conversions {
     key: ConversionKey,
+    /// Process-unique id of this conversion group, for the session logs.
+    group: u64,
     luid: LUID,
     device: ID3D11Device,
     /// D3D12→D3D11: the BGRA slot for `value` holds the canvas once this reaches `value`.
@@ -492,6 +497,7 @@ impl Conversions {
         let (tx, rx) = unbounded::<Job>();
         let ring = Arc::new(Self {
             key,
+            group: NEXT_GROUP_ID.fetch_add(1, Ordering::Relaxed),
             luid,
             device: device.clone(),
             ready,
@@ -542,6 +548,12 @@ impl Conversions {
 
     pub fn key(&self) -> ConversionKey {
         self.key
+    }
+
+    /// Process-unique id of this conversion group. Every session built on the ring logs it, so a
+    /// `2 sessions / 1 group` line can be matched to the group's one conversion.
+    pub fn group_id(&self) -> u64 {
+        self.group
     }
 
     /// The adapter the ring and its sessions must live on.

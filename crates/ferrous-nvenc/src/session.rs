@@ -465,12 +465,36 @@ mod tests {
         pts
     }
 
+    /// Installs a tiny stdout logger for the hardware probes, so the once-per-session profile line
+    /// and the first-packet latency are visible with `--nocapture`. Process-wide, installed once.
+    fn install_logging() {
+        struct Stdout;
+        impl log::Log for Stdout {
+            fn enabled(&self, meta: &log::Metadata<'_>) -> bool {
+                meta.level() <= log::Level::Info
+            }
+
+            fn log(&self, record: &log::Record<'_>) {
+                println!("[{}] {}", record.level(), record.args());
+            }
+
+            fn flush(&self) {}
+        }
+        static LOGGER: Stdout = Stdout;
+        let _ = log::set_logger(&LOGGER);
+        log::set_max_level(log::LevelFilter::Info);
+    }
+
     /// One real NVENC session, two consumers, identical packets, then one detaches. Ignored by
     /// default because it needs an NVIDIA GPU; run with
     /// `cargo test -p ferrous-nvenc hardware_probe -- --ignored --nocapture`.
+    ///
+    /// The config is built with the live profile (P2-1); two outputs with the *same* profile are one
+    /// session and one conversion, which is the "identical profiles" half of P2-1.
     #[test]
     #[ignore = "needs an NVIDIA GPU and a D3D12 device"]
     fn hardware_probe_shared_session_two_consumers() {
+        install_logging();
         let config = Config {
             codec: Codec::H264,
             input: (320, 240),
@@ -483,7 +507,8 @@ mod tests {
             multipass: false,
             bframes: 0,
             b_ref: false,
-        };
+        }
+        .live_defaults();
         // SAFETY: a D3D12 device is created below and outlives the group.
         unsafe {
             let mut device: Option<ID3D12Device> = None;
@@ -491,6 +516,8 @@ mod tests {
             let device = device.expect("a D3D12 device");
             let group = SessionGroup::new(&device, config.clone(), false, GroupOptions::default())
                 .expect("NVENC session");
+            assert_eq!(group.config_hash(), ConfigHash::of(&config));
+            assert_eq!(group.config().profile_label(), "live");
             let a = group
                 .attach_consumer(
                     &config,
@@ -574,6 +601,7 @@ mod tests {
         use crate::Sink;
         use crossbeam_channel::unbounded;
 
+        install_logging();
         let base = Config {
             codec: Codec::H264,
             input: (640, 360),
@@ -669,6 +697,173 @@ mod tests {
                     encoder.shutdown();
                 }
             }
+        }
+    }
+
+    /// P2-1 on hardware: the stream and record profiles differ, so they open **two sessions on one
+    /// conversion group** — the group still runs exactly one BGRA→NV12 blit per frame (B1). The
+    /// "identical profiles → one session" half is
+    /// `hardware_probe_shared_session_two_consumers`. Run with
+    /// `cargo test -p ferrous-nvenc hardware_probe_profiles_share_one_conversion -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs an NVIDIA GPU and a D3D12 device"]
+    fn hardware_probe_profiles_share_one_conversion_two_sessions() {
+        use crate::fabric::{ConversionKey, Conversions};
+
+        install_logging();
+        let base = Config {
+            codec: Codec::H264,
+            input: (640, 360),
+            output: (640, 360),
+            fps: 30,
+            rate: Rate::Cbr(2000),
+            preset: 5,
+            keyframe_interval_frames: 60,
+            lookahead: false,
+            multipass: false,
+            bframes: 2,
+            b_ref: false,
+        };
+        // The product split: a live stream does not look ahead or multipass, a recording does.
+        let live = base.clone().live_defaults();
+        let record = base.clone().recording_defaults();
+        let frames = 20u64;
+
+        // SAFETY: a D3D12 device is created below and outlives the ring and both sessions.
+        unsafe {
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device).expect("a D3D12 device");
+            let device = device.expect("a D3D12 device");
+
+            // One conversion group for this picture size; both sessions read its NV12 ring.
+            let ring = Conversions::new(
+                &device,
+                ConversionKey::nv12(record.input, record.output),
+                record.fps,
+                record.input_pool_size(),
+            )
+            .expect("conversion ring");
+            let stream = SessionGroup::new_on_ring(
+                Arc::clone(&ring),
+                live.clone(),
+                false,
+                GroupOptions::default(),
+            )
+            .expect("stream session");
+            let recording = SessionGroup::new_on_ring(
+                Arc::clone(&ring),
+                record.clone(),
+                false,
+                GroupOptions::default(),
+            )
+            .expect("record session");
+
+            assert_ne!(
+                stream.config_hash(),
+                recording.config_hash(),
+                "different target profiles must open different sessions"
+            );
+            assert!(
+                Arc::ptr_eq(stream.ring(), &ring) && Arc::ptr_eq(recording.ring(), &ring),
+                "both sessions must read the same conversion ring"
+            );
+            assert_eq!(stream.config().profile_label(), "live");
+            assert_eq!(recording.config().profile_label(), "record");
+
+            let stream_consumer = stream
+                .attach(
+                    AttachOptions::new()
+                        .with_queue_capacity(64)
+                        .with_overflow(OverflowPolicy::DropOldest),
+                )
+                .expect("stream consumer");
+            let record_consumer = recording
+                .attach(
+                    AttachOptions::new()
+                        .with_queue_capacity(64)
+                        .with_overflow(OverflowPolicy::DropOldest),
+                )
+                .expect("record consumer");
+
+            let mut feeder = Feeder::new(&device, &stream).expect("D3D12 feeder");
+            let mut ps = BTreeMap::new();
+            let mut pr = BTreeMap::new();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut pts = 0u64;
+            while pts < frames {
+                assert!(Instant::now() < deadline, "timed out feeding two sessions");
+                let Some(pending) = stream.begin() else {
+                    thread::sleep(Duration::from_millis(2));
+                    continue;
+                };
+                // One canvas copy, which queues the group's one conversion; the record session
+                // joins that frame instead of converting it again.
+                feeder
+                    .clear(pending.slot, pending.value, pts)
+                    .expect("clear canvas slot");
+                stream.submitted(pending, pts);
+                recording.feed(pending.value, pts);
+                pts += 1;
+                drain(&stream_consumer, &mut ps);
+                drain(&record_consumer, &mut pr);
+                thread::sleep(Duration::from_millis(2));
+            }
+
+            // The conversion of the last frame may still be in the converter's queue: wait for the
+            // group to resolve every value it was handed before reading its counters.
+            let settled = Instant::now() + Duration::from_secs(5);
+            while ring.conversions() + ring.dropped() < frames && Instant::now() < settled {
+                thread::sleep(Duration::from_millis(2));
+            }
+            let conversions = ring.conversions();
+            let dropped = ring.dropped();
+            let depth = ring.depth();
+            assert_eq!(
+                conversions + dropped,
+                frames,
+                "each frame is converted once for the whole group"
+            );
+            assert_eq!(dropped, 0, "no frame should be dropped at this pace");
+            assert_eq!(
+                depth,
+                record.input_pool_size().max(live.input_pool_size()),
+                "the ring is as deep as the deepest session's pool"
+            );
+
+            // Both sessions read every frame; each produces its own packet per frame, but the
+            // reorder/look-ahead tails are still in NVENC at this point (a group's `shutdown`
+            // closes the consumer queues before the worker flushes, so it cannot be used to collect
+            // them). Assert on the packets both sessions did emit: they must cover a common run of
+            // display positions.
+            stream.shutdown();
+            recording.shutdown();
+            drain(&stream_consumer, &mut ps);
+            drain(&record_consumer, &mut pr);
+            let common: Vec<u64> = ps.keys().copied().filter(|p| pr.contains_key(p)).collect();
+            assert!(
+                common.len() >= frames as usize - record.input_pool_size(),
+                "both sessions must encode the same frames: {} common of {} in {} stream / {} record",
+                common.len(),
+                frames,
+                ps.len(),
+                pr.len()
+            );
+            println!(
+                "probe: 2 sessions (hashes {} / {}) on one group: {} conversions for {} frames, \
+                 {} drops, ring depth {} (stream pool {}, record pool {}), {} / {} packet(s), {} \
+                 common pts",
+                stream.config_hash(),
+                recording.config_hash(),
+                conversions,
+                frames,
+                dropped,
+                depth,
+                live.input_pool_size(),
+                record.input_pool_size(),
+                ps.len(),
+                pr.len(),
+                common.len()
+            );
         }
     }
 

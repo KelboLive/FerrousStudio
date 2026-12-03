@@ -103,6 +103,7 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Fence, ID3D12Resource};
 
 use crate::fabric::{ConversionKey, Conversions, Cursor};
+use crate::share::ConfigHash;
 use crate::sys::*;
 use crate::{check, struct_ver, Api, Codec, Config, Rate, Sink, Stats};
 
@@ -138,6 +139,41 @@ fn catch_up(next: Option<u64>, pts: u64) -> Option<std::ops::Range<u64>> {
 // handles in `Worker` are not `Send`. The worker is moved to its own thread whole and never shared.
 struct SendBox<T>(T);
 unsafe impl<T> Send for SendBox<T> {}
+
+/// What the once-per-session log line reports, and when it is fired.
+///
+/// Built at session open (so the clock includes the NVENC session, its bitstream buffers and the
+/// worker thread) and logged by the encoder thread when the first real packet is collected. Only
+/// the worker owns it, so a session logs exactly once; nothing is logged per frame.
+struct SessionReport {
+    /// Encoding identity (see [`crate::share::ConfigHash`]): the same settings are the same session.
+    hash: ConfigHash,
+    /// Id of the conversion group (ring) the session reads, shared by every session of the group.
+    group: u64,
+    /// `record` / `live` / `custom`, derived from the knobs that were applied.
+    profile: &'static str,
+    /// Rate control, preset, GOP cadence and the latency knobs, in one line.
+    settings: String,
+    opened: Instant,
+    logged: bool,
+}
+
+impl SessionReport {
+    fn first_packet(&mut self) {
+        if self.logged {
+            return;
+        }
+        self.logged = true;
+        log::info!(
+            "GPU encoder session {} (group {:#x}, profile {}): first packet after {:.1} ms; {}",
+            self.hash,
+            self.group,
+            self.profile,
+            self.opened.elapsed().as_secs_f64() * 1000.0,
+            self.settings
+        );
+    }
+}
 
 /// The render thread's half: owns this session's place in the shared ring and decides when to feed
 /// it. The NV12 conversion itself belongs to the group ([`Conversions`]).
@@ -185,6 +221,9 @@ impl GpuEncoder {
         sink: Sink,
         hold_static: bool,
     ) -> anyhow::Result<Self> {
+        // Starts before the NVENC session is opened: the reported first-packet latency is the whole
+        // cold path (session, pool, bitstream buffers, worker thread), not just the first encode.
+        let opened = Instant::now();
         anyhow::ensure!(
             ring.key() == ConversionKey::nv12(config.input, config.output),
             "the conversion ring is for another size or colour space"
@@ -223,6 +262,14 @@ impl GpuEncoder {
         let stats = Arc::new(Stats::default());
         let force_key = Arc::new(AtomicBool::new(false));
         let cursor = ring.join_cursor();
+        let report = SessionReport {
+            hash: ConfigHash::of(&config),
+            group: ring.group_id(),
+            profile: config.profile_label(),
+            settings: config.session_settings(),
+            opened,
+            logged: false,
+        };
         let (tx, rx) = crossbeam_channel::bounded::<Job>(JOB_QUEUE);
         let worker = Worker {
             enc,
@@ -240,6 +287,7 @@ impl GpuEncoder {
             ended: false,
             stats: stats.clone(),
             sink,
+            report,
             output: config.output,
             _api: api,
             _device: device,
@@ -255,7 +303,7 @@ impl GpuEncoder {
                 w.run(rx);
             })?;
         log::info!(
-            "GPU encoder: {:?} {}x{} -> {}x{} at {} fps, {:?}, p{}, look-ahead {}, B-frames {}, {} NV12 inputs ({} MiB), {} ring slot(s) shared",
+            "GPU encoder: {:?} {}x{} -> {}x{} at {} fps, {:?}, p{}, look-ahead {}, B-frames {}, {} NV12 inputs ({} MiB), {} ring slot(s) shared (group {:#x})",
             config.codec,
             config.input.0,
             config.input.1,
@@ -269,14 +317,11 @@ impl GpuEncoder {
             pool,
             (pool as u64 * u64::from(config.output.0) * u64::from(config.output.1) * 3 / 2)
                 / (1024 * 1024),
-            ring.depth()
+            ring.depth(),
+            ring.group_id()
         );
-        // One line per session, so the log states the latency trade-off that was actually chosen
-        // (including a FERROUS_NVENC_LOOKAHEAD override) without needing a PIX trace.
-        log::info!(
-            "GPU encoder latency settings: {}",
-            config.latency_settings()
-        );
+        // The latency line itself is logged by the worker when the first packet arrives: it carries
+        // the measured first-packet time as well as the chosen settings. See `SessionReport`.
         Ok(Self {
             ring,
             cursor,
@@ -864,6 +909,8 @@ struct Worker {
     /// The sink refused a packet: the output has stopped (a normal end, not an error).
     ended: bool,
     stats: Arc<Stats>,
+    /// The once-per-session profile/latency line, logged when the first packet is collected.
+    report: SessionReport,
     sink: Sink,
     output: (u32, u32),
     _api: Arc<Api>,
@@ -1127,6 +1174,10 @@ impl Worker {
                 .fetch_add(data.len() as u64, Ordering::Relaxed);
             let base = *self.first_pts.get_or_insert(l.outputTimeStamp);
             let pts = l.outputTimeStamp.saturating_sub(base);
+            if !data.is_empty() {
+                // Once per session: the first real packet, with the measured cold-path time.
+                self.report.first_packet();
+            }
             // Decode order count, held back by the real reorder depth so dts never passes pts.
             let dts = self.submissions.collected as i64 - self.output_delay;
             let keyframe = l.pictureType == _NV_ENC_PIC_TYPE_NV_ENC_PIC_TYPE_IDR

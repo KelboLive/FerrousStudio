@@ -11,7 +11,7 @@
 //! [`Config`] carries the knobs, but the target decides how to set them. Build the config as usual
 //! and then apply exactly one profile:
 //!
-//! ```ignore
+//! ```text
 //! let config = match &cfg.target {
 //!     Target::File { .. } => config.recording_defaults(),   // look-ahead + multipass, quality first
 //!     Target::Stream { .. } => config.live_defaults(),      // no look-ahead, no multipass
@@ -19,12 +19,22 @@
 //! };
 //! ```
 //!
-//! For reference, `ferrous-engine::zero_copy_config` builds the same [`Config`] today but spells the
-//! choices out inline (`lookahead: !live && …`, `multipass: !live`, `b_ref: matches!(target, File)`)
-//! and clamps the replay GOP to the segment. Switching those three expressions to the helpers above
-//! keeps live/stream byte-for-byte identical, moves replay to the live-ish profile with a short GOP,
-//! and puts all three choices in one tested place. This crate logs [`Config::latency_settings`] once
-//! per session so the chosen trade-off is visible.
+//! The same three choices behind one type, so a caller cannot forget one:
+//!
+//! ```text
+//! let config = config.with_profile(profile, segment_secs);
+//! ```
+//!
+//! [`TargetProfile`] is that one place: the engine builds the stream parameters, then calls
+//! [`Config::with_profile`] for the output's target. This replaces the inline
+//! (`lookahead: !live && …`, `multipass: !live`, `b_ref: matches!(target, File)`) expressions
+//! `ferrous-engine::zero_copy_config` used to spell out, and clamps the replay GOP to the segment.
+//! Live and recording stay byte-for-byte what they were; replay moves to the live-ish profile with
+//! a short GOP, as the brief asks.
+//!
+//! The encoder logs the chosen identity **once per session** when its first packet is collected:
+//! profile, settings, first-packet latency, session hash and conversion-group id
+//! ([`Config::session_settings`], [`Config::profile_label`]). Nothing is logged per frame.
 
 #[cfg(windows)]
 pub mod encoder;
@@ -289,8 +299,9 @@ impl Config {
     }
 
     /// The latency knobs this configuration actually uses, including the `FERROUS_NVENC_LOOKAHEAD`
-    /// override and the pool size it implies. Log this once when a session opens; it is the same
-    /// set of values the encoder passes to NVENC.
+    /// override and the pool size it implies. This is the same set of values the encoder passes to
+    /// NVENC; it is part of the once-per-session line the encoder logs when its first packet
+    /// arrives (see [`Config::session_settings`]).
     pub fn latency_settings(&self) -> LatencySettings {
         let env = std::env::var("FERROUS_NVENC_LOOKAHEAD").ok();
         self.latency_settings_with(env.as_deref())
@@ -307,12 +318,125 @@ impl Config {
             pool: input_pool_size_for(lookahead, bframes),
         }
     }
+
+    /// Apply exactly one target profile to a config built from the stream parameters.
+    ///
+    /// The profile sets look-ahead, multipass and B-frame references (and, for
+    /// [`TargetProfile::Replay`], caps the GOP at `segment_secs`); every stream parameter is kept.
+    /// This is the method `ferrous-engine::zero_copy_config` calls at the one place encoders are
+    /// constructed.
+    #[must_use]
+    pub fn with_profile(self, profile: TargetProfile, segment_secs: u32) -> Self {
+        match profile {
+            TargetProfile::Record => self.recording_defaults(),
+            TargetProfile::Live => self.live_defaults(),
+            TargetProfile::Replay => self.replay_defaults_for_segment(segment_secs.max(1)),
+        }
+    }
+
+    /// The profile this configuration implements, for the once-per-session log line: `record` when
+    /// every quality-first knob is on, `live` when every latency-first knob is off, `custom`
+    /// otherwise.
+    ///
+    /// [Replay](TargetProfile::Replay) applies the live knobs with a shorter GOP, so it reports
+    /// `live` here; the GOP is part of [`Config::session_settings`] and makes the replay cadence
+    /// visible. A hand-built config that mixes the knobs is honestly reported as `custom`.
+    pub fn profile_label(&self) -> &'static str {
+        if self.lookahead && self.multipass && self.b_ref {
+            TargetProfile::Record.name()
+        } else if !self.lookahead && !self.multipass && !self.b_ref {
+            TargetProfile::Live.name()
+        } else {
+            "custom"
+        }
+    }
+
+    /// The whole chosen identity in one line: rate control, preset, keyframe cadence and the
+    /// latency knobs (look-ahead, B-frames, multipass, NV12 pool). Used with
+    /// [`Config::profile_label`] by the encoder's once-per-session log line, so a log shows what the
+    /// session actually encodes at instead of what the caller asked for.
+    ///
+    /// Includes the `FERROUS_NVENC_LOOKAHEAD` override, exactly like [`Config::latency_settings`].
+    pub fn session_settings(&self) -> String {
+        let env = std::env::var("FERROUS_NVENC_LOOKAHEAD").ok();
+        self.session_settings_with(env.as_deref())
+    }
+
+    /// [`Config::session_settings`] with the environment override supplied, for tests.
+    fn session_settings_with(&self, env: Option<&str>) -> String {
+        format!(
+            "{:?}, p{}, gop {} frame(s), {}",
+            self.rate,
+            self.preset,
+            self.keyframe_interval_frames.max(1),
+            self.latency_settings_with(env)
+        )
+    }
+}
+
+/// The target an encoder [`Config`] is built for: what chooses its latency/quality knobs.
+///
+/// Build the stream parameters as usual (codec, input/output size, frame rate, rate control,
+/// preset, quality, B-frame count, GOP) and then apply exactly one profile:
+///
+/// * [`TargetProfile::Record`] — quality first: look-ahead, multipass and B-frames as references.
+/// * [`TargetProfile::Live`] — latency first: no look-ahead, no multipass, no B-frames as
+///   references.
+/// * [`TargetProfile::Replay`] — the live profile with the GOP capped at the replay segment, so the
+///   rolling buffer can start every segment on a keyframe.
+///
+/// The profile only sets those knobs; every stream parameter is kept. Two configs with the same
+/// stream parameters but different profiles therefore remain different sessions
+/// ([`ConfigHash`](crate::share::ConfigHash) hashes the knobs), which is what lets a stream and a
+/// recording encode at their documented settings while sharing one NV12 conversion ring (B1).
+///
+/// [`ferrous-engine`]'s `zero_copy_config` is the one place encoders are constructed, and applies
+/// exactly one of these per output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TargetProfile {
+    /// A file/replay-quality recording: look-ahead, multipass, B-frames as references.
+    Record,
+    /// A live stream: no knob that adds frames of delay.
+    Live,
+    /// A replay buffer: the live knobs plus a GOP capped at the segment length.
+    Replay,
+}
+
+impl TargetProfile {
+    /// The profile an unrecognised name gets.
+    ///
+    /// The fallback is [`TargetProfile::Live`] on purpose: a name this build does not understand
+    /// must never add frames of latency or a bigger input pool, so a typo or a setting written by a
+    /// newer version stays latency-first rather than silently becoming a quality-first recording.
+    pub const FALLBACK: Self = Self::Live;
+
+    /// The name used in settings, logs and [`TargetProfile::from_name`].
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Record => "record",
+            Self::Live => "live",
+            Self::Replay => "replay",
+        }
+    }
+
+    /// A profile from a settings/CLI name (`record`/`recording`/`file`, `live`/`stream`,
+    /// `replay`/`buffer`, case-insensitive). An unknown or empty name is
+    /// [`TargetProfile::FALLBACK`], never an error: an output must still encode.
+    pub fn from_name(name: &str) -> Self {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "record" | "recording" | "file" => Self::Record,
+            "live" | "stream" | "streaming" => Self::Live,
+            "replay" | "buffer" => Self::Replay,
+            _ => Self::FALLBACK,
+        }
+    }
 }
 
 /// A snapshot of the latency/quality trade-off in effect for one [`Config`].
 ///
-/// [`LatencySettings::Display`] is the once-per-session log line: look-ahead depth, B-frames,
-/// multipass and the NV12 input pool size, so a log shows why an output has the latency it has.
+/// [`LatencySettings::Display`] is the latency part of the encoder's once-per-session line:
+/// look-ahead depth, B-frames, multipass and the NV12 input pool size, so a log shows why an output
+/// has the latency it has. [`Config::session_settings`] adds the rate control, preset and GOP.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LatencySettings {
     /// Effective look-ahead depth in frames; 0 means off.
@@ -762,5 +886,170 @@ mod tests {
             live.to_string(),
             "look-ahead 0 frame(s), B-frames 3, multipass off, 5-texture NV12 pool"
         );
+    }
+
+    #[test]
+    fn each_target_profile_applies_its_documented_knobs() {
+        use crate::share::ConfigHash;
+
+        // The stream parameters the engine builds before applying a profile (HEVC, 60 fps, CQ 20,
+        // p6, 2 s GOP, 3 B-frames).
+        let base = config(Codec::Hevc, false, 3);
+
+        let record = base.clone().with_profile(TargetProfile::Record, 0);
+        assert!(record.lookahead, "a recording looks ahead");
+        assert!(record.multipass, "a recording runs the first pass");
+        assert!(record.b_ref, "a recording uses B-frames as references");
+        assert_eq!(pool_for(&record), 13);
+        assert_eq!(
+            record.keyframe_interval_frames, base.keyframe_interval_frames,
+            "a recording keeps the caller's GOP"
+        );
+
+        let live = base.clone().with_profile(TargetProfile::Live, 99);
+        assert!(!live.lookahead);
+        assert!(!live.multipass);
+        assert!(!live.b_ref);
+        assert_eq!(pool_for(&live), 5);
+        assert_eq!(
+            live.keyframe_interval_frames, base.keyframe_interval_frames,
+            "a live stream ignores the replay segment length"
+        );
+
+        // Replay is the live profile with the GOP capped at the segment: a 10 s GOP becomes 2 s.
+        let mut long = base.clone();
+        long.keyframe_interval_frames = 600;
+        let replay = long.clone().with_profile(TargetProfile::Replay, 2);
+        assert!(!replay.lookahead && !replay.multipass && !replay.b_ref);
+        assert_eq!(pool_for(&replay), 5);
+        assert_eq!(replay.keyframe_interval_frames, 120);
+        // The profile only sets its own knobs: every stream parameter is untouched.
+        assert_eq!(
+            (
+                record.codec,
+                record.input,
+                record.output,
+                record.fps,
+                record.rate,
+                record.preset,
+                record.bframes
+            ),
+            (
+                base.codec,
+                base.input,
+                base.output,
+                base.fps,
+                base.rate,
+                base.preset,
+                base.bframes
+            )
+        );
+        // Identical stream parameters at the same size still hash together when the profile is the
+        // same, so two consumers of one stream share a session.
+        assert_eq!(
+            ConfigHash::of(&record),
+            ConfigHash::of(&base.clone().with_profile(TargetProfile::Record, 0))
+        );
+    }
+
+    #[test]
+    fn unknown_profile_names_fall_back_to_the_latency_first_profile() {
+        assert_eq!(TargetProfile::from_name("record"), TargetProfile::Record);
+        assert_eq!(
+            TargetProfile::from_name(" Recording "),
+            TargetProfile::Record
+        );
+        assert_eq!(TargetProfile::from_name("file"), TargetProfile::Record);
+        assert_eq!(TargetProfile::from_name("stream"), TargetProfile::Live);
+        assert_eq!(TargetProfile::from_name("replay"), TargetProfile::Replay);
+        assert_eq!(TargetProfile::from_name("BUFFER"), TargetProfile::Replay);
+
+        // A name this build does not know must not quietly turn into a quality-first recording:
+        // it stays latency-first (documented in `TargetProfile::FALLBACK`).
+        assert_eq!(TargetProfile::FALLBACK, TargetProfile::Live);
+        for unknown in ["", "ultra", "thunderhead"] {
+            let profile = TargetProfile::from_name(unknown);
+            assert_eq!(
+                profile,
+                TargetProfile::FALLBACK,
+                "{unknown:?} must fall back to the documented profile"
+            );
+            let applied = config(Codec::Hevc, false, 3).with_profile(profile, 2);
+            assert!(!applied.lookahead && !applied.multipass && !applied.b_ref);
+            assert_eq!(pool_for(&applied), 5);
+        }
+    }
+
+    #[test]
+    fn profiles_group_identical_configs_and_split_different_ones() {
+        use crate::share::ConfigHash;
+
+        let base = config(Codec::Hevc, false, 3);
+        let record = base.clone().with_profile(TargetProfile::Record, 0);
+        let live = base.clone().with_profile(TargetProfile::Live, 0);
+        let replay = base.clone().with_profile(TargetProfile::Replay, 2);
+        let h_record = ConfigHash::of(&record);
+        let h_live = ConfigHash::of(&live);
+
+        // Identical profile, identical hash: one session, one NV12 ring for both consumers.
+        assert_eq!(
+            h_record,
+            ConfigHash::of(&base.clone().with_profile(TargetProfile::Record, 0))
+        );
+        assert_eq!(
+            h_live,
+            ConfigHash::of(&base.clone().with_profile(TargetProfile::Live, 0))
+        );
+
+        // Different profiles stay different sessions even at the same size (the B1 stream + record
+        // case): the split is the product decision, not an accident of the hash.
+        assert_ne!(h_record, h_live);
+        assert_ne!(h_record, ConfigHash::of(&replay));
+
+        // Replay shares the live encoding identity (the hash deliberately excludes the GOP, see
+        // `share`); only the keyframe cadence differs, so the registry keeps it a second session.
+        assert_eq!(h_live, ConfigHash::of(&replay));
+        let mut long = base.clone();
+        long.keyframe_interval_frames = 600;
+        let short_replay = long.with_profile(TargetProfile::Replay, 1);
+        assert_eq!(h_live, ConfigHash::of(&short_replay));
+        assert_ne!(
+            short_replay.keyframe_interval_frames, live.keyframe_interval_frames,
+            "the replay cadence is what the registry splits on"
+        );
+    }
+
+    #[test]
+    fn the_once_per_session_line_names_the_profile_and_the_chosen_settings() {
+        let base = config(Codec::Hevc, false, 3);
+
+        let record = base.clone().with_profile(TargetProfile::Record, 0);
+        assert_eq!(record.profile_label(), "record");
+        assert_eq!(
+            record.session_settings_with(None),
+            "Vbr(6000), p6, gop 120 frame(s), look-ahead 8 frame(s), \
+             B-frames 3, multipass on, 13-texture NV12 pool"
+        );
+
+        let live = base.clone().with_profile(TargetProfile::Live, 0);
+        assert_eq!(live.profile_label(), "live");
+        assert_eq!(
+            live.session_settings_with(None),
+            "Vbr(6000), p6, gop 120 frame(s), look-ahead 0 frame(s), \
+             B-frames 3, multipass off, 5-texture NV12 pool"
+        );
+
+        // Replay reports the live profile it applies; the line's GOP is what makes a replay
+        // buffer's short cadence visible.
+        let mut long = base.clone();
+        long.keyframe_interval_frames = 600;
+        let replay = long.with_profile(TargetProfile::Replay, 2);
+        assert_eq!(replay.profile_label(), "live");
+        assert!(replay
+            .session_settings_with(None)
+            .contains("gop 120 frame(s)"));
+
+        // A hand-built config that mixes the knobs must not claim to be a target profile.
+        assert_eq!(base.profile_label(), "custom");
     }
 }
