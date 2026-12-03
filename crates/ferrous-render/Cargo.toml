@@ -20,4 +20,4 @@ ferrous-nvenc = { path = "../ferrous-nvenc" }
 image.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows.workspace = true
+windows = { workspace = true, features = ["Win32_Graphics_Direct3D"] }

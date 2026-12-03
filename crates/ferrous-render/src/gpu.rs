@@ -6,12 +6,15 @@
 //! static sources (images, colors) are uploaded once, not every frame.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use ferrous_core::{Transform, VideoFrame};
 
 use crate::gpufx::Fx;
+#[cfg(windows)]
+use crate::shared::SharedCanvasRing;
+use crate::shared::{SharedPreview, SharedPreviewFormat};
 use crate::Layer;
 
 /// What the pipeline was asked to do, counted per composition (D8's counts).
@@ -486,6 +489,138 @@ impl GpuCompositor {
         let ph =
             ((u64::from(self.height) * u64::from(pw)) / u64::from(self.width.max(1))).max(1) as u32;
         Some((pw, ph))
+    }
+
+    /// Whether this compositor can host the shareable preview: a Direct3D 12 wgpu device.
+    pub fn shared_preview_supported(&self) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            if unsafe { self.device.as_hal::<wgpu::hal::api::Dx12>() }.is_some() {
+                return Ok(());
+            }
+            Err("the compositor is not on Direct3D 12".into())
+        }
+        #[cfg(not(windows))]
+        {
+            Err("shared preview requires Direct3D 12 on Windows".into())
+        }
+    }
+
+    /// Creates the 3-slot shared ring at the compositor's canvas size. Existing rings are retired
+    /// until their consumer releases the generation. Off until this (or the engine env flag) runs.
+    pub fn enable_shared_preview(&mut self, format: SharedPreviewFormat) -> anyhow::Result<()> {
+        #[cfg(windows)]
+        {
+            self.shared_preview_supported()
+                .map_err(anyhow::Error::msg)?;
+            let generation = SHARED_PREVIEW_GENERATION.fetch_add(1, Ordering::Relaxed);
+            let ring =
+                SharedCanvasRing::new(&self.device, (self.width, self.height), format, generation)?;
+            if let Some(old) = self.shared_ring.take() {
+                self.shared_retired.push(old);
+            }
+            self.shared_retired.retain(|r| r.in_use());
+            prune_retired_rings();
+            self.shared_ring = Some(ring);
+            self.shared_last = None;
+            self.shared_live = false;
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = format;
+            anyhow::bail!("shared preview requires Direct3D 12 on Windows")
+        }
+    }
+
+    /// Stops composing into the shared ring. A ring a consumer still holds stays alive.
+    pub fn disable_shared_preview(&mut self) {
+        #[cfg(windows)]
+        {
+            if let Some(ring) = self.shared_ring.take() {
+                self.shared_retired.push(ring);
+            }
+            self.shared_retired.retain(|r| r.in_use());
+        }
+        self.shared_last = None;
+        self.shared_live = false;
+    }
+
+    /// Whether the next composition is the program picture destined for the shared ring.
+    pub fn set_shared_preview_live(&mut self, on: bool) {
+        #[cfg(windows)]
+        {
+            self.shared_live = on && self.shared_ring.is_some();
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = on;
+            self.shared_live = false;
+        }
+    }
+
+    pub fn shared_preview_live(&self) -> bool {
+        self.shared_live
+    }
+
+    /// Metadata of the last slot submitted to the shared ring.
+    pub fn shared_preview(&self) -> Option<SharedPreview> {
+        self.shared_last.clone()
+    }
+
+    /// VRAM held by the current shared ring, if enabled (three BGRA canvases).
+    pub fn shared_preview_vram(&self) -> Option<u64> {
+        #[cfg(windows)]
+        {
+            self.shared_ring.as_ref().map(SharedCanvasRing::vram_bytes)
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
+    /// Picks and stages the next shared slot before a submit. Disables shared mode if the ring
+    /// cannot stage its fence operations (for example a non-DX12 queue), so the private canvas is
+    /// used again instead of failing the frame.
+    #[cfg(windows)]
+    fn begin_shared_frame(&mut self) -> Option<usize> {
+        let Some(ring) = self.shared_ring.as_mut() else {
+            self.shared_live = false;
+            return None;
+        };
+        match ring.prepare(&self.queue) {
+            Ok(slot) => Some(slot),
+            Err(error) => {
+                log::error!("shared preview: {error:#}; falling back to the private canvas");
+                self.shared_live = false;
+                self.shared_last = None;
+                None
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn begin_shared_frame(&mut self) -> Option<usize> {
+        self.shared_live = false;
+        None
+    }
+
+    /// The view the next composite draws into, and the shared texture if it is a ring slot.
+    #[cfg(windows)]
+    fn shared_frame_targets(&self, slot: usize) -> (wgpu::TextureView, Option<wgpu::Texture>) {
+        let Some(ring) = self.shared_ring.as_ref() else {
+            return (self.target_view.clone(), None);
+        };
+        (
+            ring.slot_view(slot).clone(),
+            Some(ring.slot_texture(slot).clone()),
+        )
+    }
+
+    #[cfg(not(windows))]
+    fn shared_frame_targets(&self, _slot: usize) -> (wgpu::TextureView, Option<wgpu::Texture>) {
+        (self.target_view.clone(), None)
     }
 
     /// Whether compositions copy the picture back as BGRA (see the field). Default on.
@@ -1140,6 +1275,35 @@ impl PrefixPass {
     }
 }
 
+/// Process-wide source of shared-preview generation ids. A per-compositor counter would repeat
+/// `generation == 1` after a settings change recreated the compositor, making the engine mistake a
+/// new ring for the one a consumer still holds.
+static SHARED_PREVIEW_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// Rings whose compositor is gone but whose generation a consumer may still hold. A settings
+/// change recreates the compositor and therefore the wgpu device; keeping these rings here (and
+/// hence their wgpu textures, which keep the device alive) makes an in-flight Qt frame safe.
+#[cfg(windows)]
+static RETIRED_SHARED_RINGS: std::sync::Mutex<Vec<SharedCanvasRing>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(windows)]
+fn prune_retired_rings() {
+    let mut rings = RETIRED_SHARED_RINGS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    rings.retain(SharedCanvasRing::in_use);
+}
+
+#[cfg(windows)]
+fn keep_retired_rings(rings: impl IntoIterator<Item = SharedCanvasRing>) {
+    let mut keeper = RETIRED_SHARED_RINGS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    keeper.extend(rings);
+    keeper.retain(SharedCanvasRing::in_use);
+}
+
 pub struct GpuCompositor {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -1232,6 +1396,16 @@ pub struct GpuCompositor {
     preview_generation: u64,
     /// The last composition drew the preview texture.
     preview_drawn: bool,
+    /// The shareable preview ring (Windows/DX12). Off unless the engine enables it.
+    #[cfg(windows)]
+    shared_ring: Option<SharedCanvasRing>,
+    /// Rings retired by a resize/disable, kept alive while a consumer still holds that generation.
+    #[cfg(windows)]
+    shared_retired: Vec<SharedCanvasRing>,
+    /// Metadata of the most recently submitted shared slot (published to the Qt shell).
+    shared_last: Option<SharedPreview>,
+    /// Compose the program picture into the shared ring. Only true around the program composition.
+    shared_live: bool,
     /// NV12 buffers handed out recently, reused once their frames are dropped (a 1440p frame is
     /// 5.5 MB: a fresh one every frame meant hundreds of MB/s of new memory for the OS to zero).
     nv12_pool: Vec<Arc<Vec<u8>>>,
@@ -1245,6 +1419,21 @@ pub struct GpuCompositor {
     pipe_total: PipelineCounters,
     /// `FERROUS_GPU_STATS` read once at startup: the hot path must not look up environment variables.
     gpu_stats_log: bool,
+}
+
+#[cfg(windows)]
+impl Drop for GpuCompositor {
+    fn drop(&mut self) {
+        // The render thread can be restarted (a settings apply). Hand the shared rings to the
+        // process-wide keeper so a Qt frame that still holds a generation can finish sampling.
+        let mut rings = std::mem::take(&mut self.shared_retired);
+        if let Some(ring) = self.shared_ring.take() {
+            rings.push(ring);
+        }
+        if !rings.is_empty() {
+            keep_retired_rings(rings);
+        }
+    }
 }
 
 impl GpuCompositor {
@@ -1324,6 +1513,8 @@ impl GpuCompositor {
         height: u32,
         on_window: bool,
     ) -> anyhow::Result<Self> {
+        #[cfg(windows)]
+        prune_retired_rings();
         let software = adapter.get_info().device_type == wgpu::DeviceType::Cpu;
         let adapter_is_dx12 = adapter.get_info().backend == wgpu::Backend::Dx12;
         let adapter_name = format!(
@@ -1413,6 +1604,7 @@ impl GpuCompositor {
             format: wgpu::TextureFormat::Bgra8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST
                 | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
@@ -1499,6 +1691,12 @@ impl GpuCompositor {
             on_window,
             preview_generation: 0,
             preview_drawn: false,
+            #[cfg(windows)]
+            shared_ring: None,
+            #[cfg(windows)]
+            shared_retired: Vec::new(),
+            shared_last: None,
+            shared_live: false,
             nv12_pool: Vec::new(),
             target_view,
             pipe: PipelineCounters::default(),
@@ -2659,7 +2857,26 @@ impl GpuCompositor {
     ) {
         let nv12 = want_nv12 && self.ensure_nv12();
         self.pipe.compose_passes += 1;
-        let view = self.target_view.clone();
+        #[cfg(windows)]
+        self.shared_retired.retain(|ring| ring.in_use());
+        #[cfg(windows)]
+        if self.frames % 120 == 1 {
+            prune_retired_rings();
+        }
+        let preview = self.preview_size();
+        // The private canvas is only needed when something downstream reads it. With the shared
+        // preview on, the composite draws straight into a ring slot, and this is the copy-out.
+        let target_needed =
+            self.want_bgra || nv12 || preview.is_some() || self.encode_pts.is_some();
+        let shared_slot = if self.shared_live {
+            self.begin_shared_frame()
+        } else {
+            None
+        };
+        let (view, shared_texture) = match shared_slot {
+            Some(slot) => self.shared_frame_targets(slot),
+            None => (self.target_view.clone(), None),
+        };
         let mut enc = self.device.create_command_encoder(&Default::default());
         let mut drawn = 0u64;
         {
@@ -2704,6 +2921,45 @@ impl GpuCompositor {
         }
         self.pipe.layer_draws += drawn;
         let (w, h) = (self.width, self.height);
+        if let (Some(shared), true) = (&shared_texture, target_needed) {
+            let extent = wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            };
+            enc.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: shared,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.target,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                extent,
+            );
+            // The copy leaves wgpu's tracker at COPY_SOURCE, but a simultaneous-access resource
+            // decays to COMMON when the GPU finishes. Put the tracker back to RENDER_TARGET with an
+            // empty load pass so the next frame uses the proven implicit-promotion path and never
+            // declares a stale `COPY_SOURCE` as the barrier's state-before.
+            let _restore = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("shared canvas restore"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+        }
         let bgra = self.want_bgra;
         let s = &self.slots[slot];
         if bgra {
@@ -2736,7 +2992,6 @@ impl GpuCompositor {
                 self.pipe.nv12_passes += 2;
             }
         }
-        let preview = self.preview_size();
         self.preview_drawn = false;
         if let (true, Some((pw, ph))) = (self.on_window, preview) {
             // Drawn where the window reads it: the queue orders this against the window's own drawing.
@@ -2800,6 +3055,11 @@ impl GpuCompositor {
         #[cfg(windows)]
         for (k, p, pts) in fed {
             self.encoders[k].enc.submitted(p, pts);
+        }
+        if let Some(slot) = shared_slot {
+            if let Some(ring) = self.shared_ring.as_mut() {
+                self.shared_last = Some(ring.publish(slot));
+            }
         }
 
         let s = &mut self.slots[slot];
@@ -4530,5 +4790,346 @@ mod tests {
         // Baseline first, so a warm clock doesn't flatter the prefix.
         run(&mut off, "off");
         run(&mut on, "on");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared preview GPU test: compose a known pattern, read it back on a second
+// D3D11 device, and assert byte-for-byte parity (the spike's verifier shape).
+// ---------------------------------------------------------------------------
+#[cfg(all(test, windows))]
+mod shared_preview_tests {
+    use super::*;
+    use crate::shared::SharedPreviewFormat;
+    use windows::core::Interface;
+    use windows::Win32::Foundation::{HANDLE, LUID};
+    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
+    use windows::Win32::Graphics::Direct3D11::*;
+    use windows::Win32::Graphics::Direct3D12::{
+        ID3D12InfoQueue, D3D12_MESSAGE_SEVERITY_CORRUPTION, D3D12_MESSAGE_SEVERITY_ERROR,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+
+    const W: u32 = 128;
+    const H: u32 = 64;
+
+    fn luid_from_i64(value: i64) -> LUID {
+        LUID {
+            LowPart: value as u32,
+            HighPart: (value >> 32) as i32,
+        }
+    }
+
+    struct D3d11Readback {
+        _device: ID3D11Device,
+        context: ID3D11DeviceContext,
+        context4: ID3D11DeviceContext4,
+        shared: ID3D11Texture2D,
+        staging: ID3D11Texture2D,
+        fence: ID3D11Fence,
+        height: u32,
+    }
+
+    impl D3d11Readback {
+        fn new(luid: LUID, handle: HANDLE, fence_handle: HANDLE) -> anyhow::Result<Self> {
+            let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory1() }?;
+            let adapter: IDXGIAdapter = unsafe { factory.EnumAdapterByLuid(luid) }
+                .map_err(|error| anyhow::anyhow!("EnumAdapterByLuid: {error}"))?;
+            let mut device: Option<ID3D11Device> = None;
+            let mut context: Option<ID3D11DeviceContext> = None;
+            unsafe {
+                D3D11CreateDevice(
+                    &adapter,
+                    D3D_DRIVER_TYPE_UNKNOWN,
+                    Default::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    Some(&mut context),
+                )
+            }?;
+            let device = device.ok_or_else(|| anyhow::anyhow!("no D3D11 device"))?;
+            let context = context.ok_or_else(|| anyhow::anyhow!("no D3D11 context"))?;
+            let device1: ID3D11Device1 = device.cast()?;
+            let shared: ID3D11Texture2D = unsafe { device1.OpenSharedResource1(handle) }
+                .map_err(|error| anyhow::anyhow!("OpenSharedResource1: {error}"))?;
+            let device5: ID3D11Device5 = device.cast()?;
+            let context4: ID3D11DeviceContext4 = context.cast()?;
+            let mut fence: Option<ID3D11Fence> = None;
+            unsafe { device5.OpenSharedFence(fence_handle, &mut fence) }?;
+            let fence = fence.ok_or_else(|| anyhow::anyhow!("no D3D11 fence"))?;
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { shared.GetDesc(&mut desc) };
+            let staging_desc = D3D11_TEXTURE2D_DESC {
+                Width: desc.Width,
+                Height: desc.Height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: desc.Format,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut staging: Option<ID3D11Texture2D> = None;
+            unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut staging)) }?;
+            let staging = staging.ok_or_else(|| anyhow::anyhow!("no staging texture"))?;
+            Ok(Self {
+                _device: device,
+                context,
+                context4,
+                shared,
+                staging,
+                fence,
+                height: desc.Height,
+            })
+        }
+
+        /// Wait for the producer, copy to staging, and map. Returns (row pitch, bytes).
+        fn read(&self, value: u64) -> anyhow::Result<(u32, Vec<u8>)> {
+            unsafe {
+                self.context4.Wait(&self.fence, value)?;
+                self.context.CopyResource(&self.staging, &self.shared);
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                self.context
+                    .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+                let pitch = mapped.RowPitch;
+                let len = pitch as usize * self.height as usize;
+                let mut data = vec![0u8; len];
+                std::ptr::copy_nonoverlapping(mapped.pData as *const u8, data.as_mut_ptr(), len);
+                self.context.Unmap(&self.staging, 0);
+                Ok((pitch, data))
+            }
+        }
+
+        fn release(&self, value: u64) -> anyhow::Result<()> {
+            unsafe {
+                self.context4.Signal(&self.fence, value)?;
+                self.context.Flush();
+            }
+            Ok(())
+        }
+
+        fn pixel(data: &[u8], pitch: u32, x: u32, y: u32) -> &[u8] {
+            let offset = y as usize * pitch as usize + x as usize * 4;
+            &data[offset..offset + 4]
+        }
+    }
+
+    fn pattern_frame(bar_x: u32) -> VideoFrame {
+        let mut data = vec![0u8; (W * H * 4) as usize];
+        for y in 0..H {
+            for x in 0..W {
+                let color: [u8; 4] = if (bar_x..bar_x + 8).contains(&x) {
+                    // Yellow.
+                    [0, 255, 255, 255]
+                } else if x < W / 2 && y < H / 2 {
+                    // Red.
+                    [0, 0, 255, 255]
+                } else if x >= W / 2 && y < H / 2 {
+                    // Green.
+                    [0, 255, 0, 255]
+                } else if x < W / 2 {
+                    // Blue.
+                    [255, 0, 0, 255]
+                } else {
+                    // White.
+                    [255, 255, 255, 255]
+                };
+                let i = ((y * W + x) * 4) as usize;
+                data[i..i + 4].copy_from_slice(&color);
+            }
+        }
+        VideoFrame::new(W, H, data)
+    }
+
+    #[test]
+    fn shared_canvas_matches_the_compositor_readback_and_the_known_pattern() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::DX12,
+            flags: wgpu::InstanceFlags::debugging(),
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let adapter =
+            match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                force_fallback_adapter: false,
+                compatible_surface: None,
+                ..Default::default()
+            })) {
+                Ok(adapter) => adapter,
+                Err(error) => {
+                    eprintln!("skip shared preview test: no DX12 adapter ({error})");
+                    return;
+                }
+            };
+        let (device, queue) =
+            match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("ferrous-shared-preview-test"),
+                ..Default::default()
+            })) {
+                Ok(pair) => pair,
+                Err(error) => {
+                    eprintln!("skip shared preview test: no DX12 device ({error})");
+                    return;
+                }
+            };
+        let mut compositor = match GpuCompositor::from_device(&adapter, device, queue, W, H, false)
+        {
+            Ok(compositor) => compositor,
+            Err(error) => {
+                eprintln!("skip shared preview test: {error:#}");
+                return;
+            }
+        };
+        if let Err(reason) = compositor.shared_preview_supported() {
+            eprintln!("skip shared preview test: {reason}");
+            return;
+        }
+        compositor
+            .enable_shared_preview(SharedPreviewFormat::Bgra8)
+            .expect("shared ring");
+        let vram = compositor.shared_preview_vram().expect("ring vram");
+        assert_eq!(vram, u64::from(W) * u64::from(H) * 4 * 3);
+
+        // Optional D3D12 validation: the debug instance requests the debug layer; if the runtime
+        // exposes ID3D12InfoQueue, count new error/corruption messages during the run.
+        let info_queue: Option<ID3D12InfoQueue> = unsafe {
+            compositor
+                .device
+                .as_hal::<wgpu::hal::api::Dx12>()
+                .and_then(|hal| hal.raw_device().cast::<ID3D12InfoQueue>().ok())
+        };
+        if let Some(queue) = &info_queue {
+            unsafe { queue.ClearStoredMessages() };
+        }
+
+        compositor.set_shared_preview_live(true);
+        let mut readers: HashMap<(u64, u32), D3d11Readback> = HashMap::new();
+        for frame_no in 0..6u32 {
+            let frame = pattern_frame(frame_no * 8);
+            let layer = Layer {
+                frame: &frame,
+                transform: Transform::default(),
+                filters: &[],
+            };
+            let out = compositor.compose_into(&[layer], Vec::new(), false);
+            let meta = compositor.shared_preview().expect("published slot");
+            assert_eq!((meta.width, meta.height), (W, H));
+            assert_eq!(meta.ring_size, 3);
+            assert_eq!(meta.slot, frame_no % 3);
+            assert_eq!(meta.generation, 1);
+            assert!(meta.signal_value >= 1);
+            assert_eq!(meta.free_value, meta.signal_value);
+
+            let luid = luid_from_i64(meta.luid);
+            let reader = readers
+                .entry((meta.generation, meta.slot))
+                .or_insert_with(|| {
+                    D3d11Readback::new(
+                        luid,
+                        HANDLE(meta.handle as *mut _),
+                        HANDLE(meta.fence_handle as *mut _),
+                    )
+                    .expect("open the shared texture and fence on D3D11")
+                });
+            let (pitch, pixels) = reader
+                .read(meta.signal_value)
+                .expect("wait, copy and map the shared frame");
+
+            // Every byte of every pixel must match the compositor's own BGRA read-back.
+            let mut mismatched = 0usize;
+            for y in 0..H {
+                for x in 0..W {
+                    let expected = &out.data[((y * W + x) * 4) as usize..][..4];
+                    let actual = D3d11Readback::pixel(&pixels, pitch, x, y);
+                    if expected != actual {
+                        mismatched += 1;
+                    }
+                }
+            }
+            assert_eq!(
+                mismatched, 0,
+                "frame {frame_no}: {mismatched} pixels differ between the shared canvas and the compositor"
+            );
+
+            // Analytic check: the quadrants and the moving yellow bar are exactly as composed.
+            // `W/2 - 8` stays clear of the bar's 0..48 sweep.
+            assert_eq!(
+                D3d11Readback::pixel(&pixels, pitch, W / 2 - 8, H / 4),
+                &[0, 0, 255, 255]
+            );
+            assert_eq!(
+                D3d11Readback::pixel(&pixels, pitch, 3 * W / 4, H / 4),
+                &[0, 255, 0, 255]
+            );
+            assert_eq!(
+                D3d11Readback::pixel(&pixels, pitch, W / 2 - 8, 3 * H / 4),
+                &[255, 0, 0, 255]
+            );
+            assert_eq!(
+                D3d11Readback::pixel(&pixels, pitch, 3 * W / 4, 3 * H / 4),
+                &[255, 255, 255, 255]
+            );
+            assert_eq!(
+                D3d11Readback::pixel(&pixels, pitch, frame_no * 8 + 4, 10),
+                &[0, 255, 255, 255]
+            );
+
+            reader.release(meta.free_value).expect("release the slot");
+        }
+
+        // Let the queue drain so the debug layer has seen every command list.
+        let _ = compositor.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(std::time::Duration::from_secs(2)),
+        });
+        if let Some(queue) = info_queue {
+            let count = unsafe { queue.GetNumStoredMessages() };
+            let mut errors = Vec::new();
+            for index in 0..count {
+                let mut len = 0usize;
+                unsafe { queue.GetMessage(index, None, &mut len) }.expect("message size");
+                let mut bytes = vec![0u8; len];
+                let message =
+                    bytes.as_mut_ptr() as *mut windows::Win32::Graphics::Direct3D12::D3D12_MESSAGE;
+                unsafe { queue.GetMessage(index, Some(message), &mut len) }.expect("message");
+                let message = unsafe { &*message };
+                if message.Severity == D3D12_MESSAGE_SEVERITY_ERROR
+                    || message.Severity == D3D12_MESSAGE_SEVERITY_CORRUPTION
+                {
+                    let text = unsafe {
+                        std::slice::from_raw_parts(
+                            message.pDescription,
+                            message.DescriptionByteLength,
+                        )
+                    };
+                    errors.push(
+                        String::from_utf8_lossy(text)
+                            .trim_end_matches('\0')
+                            .to_owned(),
+                    );
+                }
+            }
+            assert!(
+                errors.is_empty(),
+                "D3D12 validation errors during the shared preview run: {errors:?}"
+            );
+        } else {
+            eprintln!(
+                "note: ID3D12InfoQueue is unavailable; parity checked without the debug layer"
+            );
+        }
+
+        // Drop the consumer handles before the producer ring goes away.
+        drop(readers);
+        compositor.disable_shared_preview();
     }
 }

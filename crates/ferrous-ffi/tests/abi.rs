@@ -952,3 +952,171 @@ fn concurrent_poll_and_status_during_mutations() {
         assert_eq!(ferrous_engine_scene_count(handle), 1);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Shared preview
+// ---------------------------------------------------------------------------
+
+fn empty_shared_preview() -> FerrousSharedPreview {
+    FerrousSharedPreview {
+        struct_size: std::mem::size_of::<FerrousSharedPreview>() as u32,
+        width: 0,
+        height: 0,
+        format: 0,
+        ring_size: 0,
+        slot: 0,
+        generation: 0,
+        texture_handle: ptr::null_mut(),
+        fence_handle: ptr::null_mut(),
+        adapter_luid: 0,
+        signal_value: 0,
+        free_value: 0,
+        serial: 0,
+    }
+}
+
+fn shared_config(format: u32) -> FerrousSharedPreviewConfig {
+    FerrousSharedPreviewConfig {
+        struct_size: std::mem::size_of::<FerrousSharedPreviewConfig>() as u32,
+        width: 0,
+        height: 0,
+        format,
+    }
+}
+
+#[test]
+fn shared_preview_null_and_malformed_arguments_are_rejected() {
+    unsafe {
+        let config = shared_config(FERROUS_PREVIEW_FORMAT_BGRA8);
+        let mut preview = empty_shared_preview();
+        assert_eq!(
+            ferrous_preview_shared_enable(ptr::null_mut(), &config),
+            FERROUS_E_INVALID
+        );
+        assert_eq!(
+            ferrous_preview_shared_enable(ptr::null_mut(), ptr::null()),
+            FERROUS_E_INVALID
+        );
+        assert_eq!(
+            ferrous_preview_shared_acquire(ptr::null_mut(), &mut preview),
+            FERROUS_E_INVALID
+        );
+        assert_eq!(
+            ferrous_preview_shared_release(ptr::null_mut(), 1),
+            FERROUS_E_INVALID
+        );
+        assert_eq!(
+            ferrous_preview_shared_supported(ptr::null_mut()),
+            FERROUS_E_INVALID
+        );
+        assert_eq!(
+            ferrous_preview_shared_disable(ptr::null_mut()),
+            FERROUS_E_INVALID
+        );
+
+        // A too-small struct_size is refused instead of reading past the caller's storage.
+        let mut small = shared_config(FERROUS_PREVIEW_FORMAT_BGRA8);
+        small.struct_size = 1;
+        assert_eq!(
+            ferrous_preview_shared_enable(ptr::null_mut(), &small),
+            FERROUS_E_INVALID
+        );
+    }
+}
+
+#[test]
+fn shared_preview_enable_acquire_release_and_disable() {
+    let _lock = engine_lock();
+    let handle = EngineHandle::create();
+    let ptr = handle.ptr();
+    assert!(!ptr.is_null(), "engine create returned null");
+
+    unsafe {
+        // The support query is 1 or 0 on a live handle (never negative).
+        let supported = ferrous_preview_shared_supported(ptr);
+        assert!(
+            supported == 0 || supported == 1,
+            "unexpected support code {supported}"
+        );
+
+        // Unsupported format and malformed size fail before any work is queued.
+        let mut preview = empty_shared_preview();
+        preview.struct_size = 1;
+        assert_eq!(
+            ferrous_preview_shared_acquire(ptr, &mut preview),
+            FERROUS_E_INVALID
+        );
+        assert_eq!(
+            ferrous_preview_shared_enable(ptr, &shared_config(FERROUS_PREVIEW_FORMAT_RGBA16F)),
+            FERROUS_E_UNSUPPORTED
+        );
+        assert_eq!(
+            ferrous_preview_shared_enable(ptr, &shared_config(99)),
+            FERROUS_E_INVALID
+        );
+
+        let enabled =
+            ferrous_preview_shared_enable(ptr, &shared_config(FERROUS_PREVIEW_FORMAT_BGRA8));
+        assert!(
+            enabled == FERROUS_OK || enabled == FERROUS_E_UNSUPPORTED,
+            "unexpected enable code {enabled}"
+        );
+
+        if enabled == FERROUS_OK {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut acquired = None;
+            loop {
+                let mut out = empty_shared_preview();
+                match ferrous_preview_shared_acquire(ptr, &mut out) {
+                    FERROUS_OK => {
+                        acquired = Some(out);
+                        break;
+                    }
+                    FERROUS_E_UNSUPPORTED => break,
+                    FERROUS_E_AGAIN | FERROUS_E_BUSY => {}
+                    code => panic!("unexpected acquire code {code}"),
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for the shared preview ring"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+
+            if let Some(out) = acquired {
+                assert_eq!(
+                    out.struct_size as usize,
+                    std::mem::size_of::<FerrousSharedPreview>()
+                );
+                assert_eq!(out.format, FERROUS_PREVIEW_FORMAT_BGRA8);
+                assert_eq!(out.ring_size, 3);
+                assert!(out.slot < out.ring_size);
+                assert!(out.width > 0 && out.height > 0);
+                assert!(out.generation >= 1);
+                assert!(out.signal_value >= 1);
+                assert_eq!(out.free_value, out.signal_value);
+                assert!(!out.texture_handle.is_null());
+                assert!(!out.fence_handle.is_null());
+                assert_eq!(
+                    ferrous_preview_shared_release(ptr, out.generation),
+                    FERROUS_OK
+                );
+                // Releasing the same generation twice is an error, not a double decrement.
+                assert_eq!(
+                    ferrous_preview_shared_release(ptr, out.generation),
+                    FERROUS_E_INVALID
+                );
+            }
+        }
+
+        assert_eq!(
+            ferrous_preview_shared_release(ptr, u64::MAX),
+            FERROUS_E_INVALID
+        );
+        let disabled = ferrous_preview_shared_disable(ptr);
+        assert!(
+            disabled == FERROUS_OK || disabled == FERROUS_E_BUSY,
+            "unexpected disable code {disabled}"
+        );
+    }
+}

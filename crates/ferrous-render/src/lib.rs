@@ -9,6 +9,7 @@ pub mod filters;
 mod gpu;
 mod gpufx;
 pub mod matte;
+mod shared;
 pub mod transitions;
 
 use ferrous_core::{Transform, VideoFrame};
@@ -17,6 +18,7 @@ use rayon::prelude::*;
 pub use ferrous_core::frame::FramePool;
 pub use ferrous_nvenc;
 pub use gpu::{share_window_device, GpuCompositor, PipelineCounters};
+pub use shared::{SharedPreview, SharedPreviewFormat, SharedPreviewLifetime};
 pub use wgpu;
 
 pub struct Composed {
@@ -292,6 +294,57 @@ impl Renderer {
         }
     }
 
+    /// Whether the GPU compositor can export a shareable D3D12 canvas.
+    pub fn shared_preview_supported(&self) -> Result<(), String> {
+        match &self.backend {
+            Backend::Gpu(g) => g.shared_preview_supported(),
+            Backend::Cpu(_) => Err("the CPU compositor cannot share a GPU texture".into()),
+        }
+    }
+
+    /// Enables the 3-slot shared preview ring on the GPU compositor. No effect path on the CPU
+    /// compositor; the error says why.
+    pub fn enable_shared_preview(&mut self, format: SharedPreviewFormat) -> anyhow::Result<()> {
+        match &mut self.backend {
+            Backend::Gpu(g) => g.enable_shared_preview(format),
+            Backend::Cpu(_) => anyhow::bail!("the CPU compositor cannot share a GPU texture"),
+        }
+    }
+
+    /// Stops publishing the shared preview; the private canvas path is unchanged.
+    pub fn disable_shared_preview(&mut self) {
+        if let Backend::Gpu(g) = &mut self.backend {
+            g.disable_shared_preview();
+        }
+    }
+
+    /// Whether the next composition is the program picture for the shared ring.
+    pub fn set_shared_preview_live(&mut self, on: bool) {
+        if let Backend::Gpu(g) = &mut self.backend {
+            g.set_shared_preview_live(on);
+        }
+    }
+
+    pub fn shared_preview_live(&self) -> bool {
+        matches!(&self.backend, Backend::Gpu(g) if g.shared_preview_live())
+    }
+
+    /// Metadata of the last slot submitted to the shared ring.
+    pub fn shared_preview(&self) -> Option<SharedPreview> {
+        match &self.backend {
+            Backend::Gpu(g) => g.shared_preview(),
+            Backend::Cpu(_) => None,
+        }
+    }
+
+    /// VRAM held by the shared ring, if enabled.
+    pub fn shared_preview_vram(&self) -> Option<u64> {
+        match &self.backend {
+            Backend::Gpu(g) => g.shared_preview_vram(),
+            Backend::Cpu(_) => None,
+        }
+    }
+
     /// Whether the compositor draws on the window's own device.
     pub fn on_window_device(&self) -> bool {
         matches!(&self.backend, Backend::Gpu(g) if g.on_window_device())
@@ -341,7 +394,10 @@ impl Renderer {
                 .as_ref()
                 .is_some_and(|p| same_inputs(p, layers));
         let forced = std::mem::take(&mut self.force_draw);
-        if !forced {
+        // A live shared preview must draw every composition: a memo hit would skip the queue submit
+        // the Qt consumer waits on (and the first frame would never reach the ring).
+        let shared_live = matches!(&self.backend, Backend::Gpu(g) if g.shared_preview_live());
+        if !forced && !shared_live {
             if let Some(frame) = self
                 .memo
                 .get(false, layers)

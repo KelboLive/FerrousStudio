@@ -65,9 +65,10 @@ pub use outputs::{
     ferrous_vcam_start, ferrous_vcam_stop,
 };
 pub use preview::{
-    ferrous_preview_attach_hwnd, ferrous_preview_copy_rgba, ferrous_preview_detach,
-    ferrous_preview_resize, ferrous_preview_set_config, ferrous_preview_set_visible,
-    FerrousPreviewConfig,
+    ferrous_preview_copy_rgba, ferrous_preview_set_config, ferrous_preview_shared_acquire,
+    ferrous_preview_shared_disable, ferrous_preview_shared_enable, ferrous_preview_shared_release,
+    ferrous_preview_shared_supported, FerrousPreviewConfig, FerrousSharedPreview,
+    FerrousSharedPreviewConfig, FERROUS_PREVIEW_FORMAT_BGRA8, FERROUS_PREVIEW_FORMAT_RGBA16F,
 };
 pub use scenes::{
     ferrous_scene_add, ferrous_scene_move, ferrous_scene_remove, ferrous_scene_rename,

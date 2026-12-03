@@ -18,6 +18,16 @@
 #define FERROUS_ABI_VERSION 65536
 
 /**
+ * BGRA8 (`DXGI_FORMAT_B8G8R8A8_UNORM`), the engine's compositor canvas format.
+ */
+#define FERROUS_PREVIEW_FORMAT_BGRA8 1
+
+/**
+ * RGBA16F (`DXGI_FORMAT_R16G16B16A16_FLOAT`), reserved for a future HDR canvas.
+ */
+#define FERROUS_PREVIEW_FORMAT_RGBA16F 2
+
+/**
  * Opaque C handle. Created by [`ferrous_engine_create`] or [`ferrous_engine_start_async`],
  * freed only by [`ferrous_engine_destroy`].
  *
@@ -99,6 +109,88 @@ typedef struct FerrousPreviewConfig {
      */
     uint32_t vertical_width_px;
 } FerrousPreviewConfig;
+
+/**
+ * Request for the shared preview ring. Set `struct_size` to
+ * `sizeof(FerrousSharedPreviewConfig)` and `format` to 0 or
+ * [`FERROUS_PREVIEW_FORMAT_BGRA8`].
+ *
+ * `width`/`height` are hints; the ring is allocated at the compositor canvas size
+ * (`video.base_width` x `video.base_height`) and the real size is reported by
+ * [`ferrous_preview_shared_acquire`]. Enabling a different format or size creates a new
+ * generation once the compositor can render it.
+ */
+typedef struct FerrousSharedPreviewConfig {
+    uint32_t struct_size;
+    uint32_t width;
+    uint32_t height;
+    /**
+     * `0`/`FERROUS_PREVIEW_FORMAT_BGRA8`; `FERROUS_PREVIEW_FORMAT_RGBA16F` is reserved and
+     * currently returns `FERROUS_E_UNSUPPORTED`.
+     */
+    uint32_t format;
+} FerrousSharedPreviewConfig;
+
+/**
+ * One submitted slot of the shared preview ring.
+ *
+ * All handles are borrowed from the engine and stay valid while the generation is acquired; the
+ * caller must duplicate an NT handle with `DuplicateHandle` before keeping it past
+ * [`ferrous_preview_shared_release`], and must never `CloseHandle` the values returned here. The
+ * pointers are `HANDLE` values (`void*`), not owned allocations.
+ */
+typedef struct FerrousSharedPreview {
+    /**
+     * Set by the ABI to `sizeof(FerrousSharedPreview)`.
+     */
+    uint32_t struct_size;
+    uint32_t width;
+    uint32_t height;
+    /**
+     * [`FERROUS_PREVIEW_FORMAT_BGRA8`] or [`FERROUS_PREVIEW_FORMAT_RGBA16F`] (the DXGI format
+     * is `B8G8R8A8_UNORM` / `R16G16B16A16_FLOAT`; the raw `DXGI_FORMAT` value is not exported).
+     */
+    uint32_t format;
+    /**
+     * Ring depth (3).
+     */
+    uint32_t ring_size;
+    /**
+     * Ring slot index in `0..ring_size`.
+     */
+    uint32_t slot;
+    /**
+     * Changes when the ring is recreated (resize, format switch, re-enable).
+     */
+    uint64_t generation;
+    /**
+     * NT texture handle (`ID3D12Device::CreateSharedHandle`); open with
+     * `ID3D11Device1::OpenSharedResource1` on the adapter whose LUID is `adapter_luid`.
+     */
+    void *texture_handle;
+    /**
+     * NT fence handle for this slot; open with `ID3D11Device5::OpenSharedFence`.
+     */
+    void *fence_handle;
+    /**
+     * The producing adapter's LUID. If the Qt device's LUID differs, opening the handles fails;
+     * fall back to the CPU preview instead of guessing.
+     */
+    int64_t adapter_luid;
+    /**
+     * Wait for the shared fence to reach this value before sampling the texture.
+     */
+    uint64_t signal_value;
+    /**
+     * Signal the shared fence with this value after the sampling commands have been submitted
+     * (from `afterFrameEnd`, not `afterRendering`).
+     */
+    uint64_t free_value;
+    /**
+     * Producer frame counter, for diagnostics only.
+     */
+    uint64_t serial;
+} FerrousSharedPreview;
 
 /**
  * Returned when a call succeeded.
@@ -505,12 +597,12 @@ FerrousCode ferrous_outputs_get_json(struct FerrousEngine *handle, char **out_js
 FerrousCode ferrous_preview_set_config(struct FerrousEngine *handle, const struct FerrousPreviewConfig *config);
 
 /**
- * Copies the newest RGBA8 preview frame into `dst`.
+ * Copies the newest RGBA8 preview frame into `dst` (the A0 CPU fallback).
  *
- * On success `*width`/`*height` describe the frame and `*serial` is its increasing serial.
  * Phase 1 validates the pointers, zeroes the outputs and always returns
- * `FERROUS_E_AGAIN` (no frame is produced yet); `dst`/`capacity` are not written. Returning
- * "again" rather than "unsupported" keeps the per-frame caller quiet.
+ * `FERROUS_E_AGAIN` (the engine's CPU `PreviewFrame` is not wired into the FFI yet);
+ * `dst`/`capacity` are not written. Returning "again" rather than "unsupported" keeps the
+ * per-frame caller quiet. The shared path does not use this call.
  *
  * # Safety
  * `dst` must be writable for `capacity` bytes; `width`/`height`/`serial` must be writable.
@@ -518,36 +610,63 @@ FerrousCode ferrous_preview_set_config(struct FerrousEngine *handle, const struc
 FerrousCode ferrous_preview_copy_rgba(struct FerrousEngine *handle, uint8_t *dst, size_t capacity, uint32_t *width, uint32_t *height, uint64_t *serial);
 
 /**
- * Creates/attaches a native child HWND for the GPU preview (plan A).
+ * Enables (or reconfigures) the shareable D3D12 preview ring.
+ *
+ * Returns `FERROUS_OK` when the request was queued, `FERROUS_E_UNSUPPORTED` when the renderer is
+ * known not to be Direct3D 12 (or the format is not implemented), and `FERROUS_E_INVALID` for
+ * bad pointers/struct sizes. The render thread creates the ring on its next frame; poll
+ * [`ferrous_preview_shared_acquire`] until it returns `FERROUS_OK`.
+ *
+ * Enabling/reconfiguring while previous generations are acquired is safe: the engine keeps the
+ * old ring alive until those generations are released.
  *
  * # Safety
- * `handle` must be live; `child_hwnd` must be a valid HWND owned by the caller.
+ * `handle` must be live; `config` must point to a valid `FerrousSharedPreviewConfig`.
  */
-FerrousCode ferrous_preview_attach_hwnd(struct FerrousEngine *handle, void *child_hwnd, uint32_t width, uint32_t height, uint8_t vsync);
+FerrousCode ferrous_preview_shared_enable(struct FerrousEngine *handle, const struct FerrousSharedPreviewConfig *config);
 
 /**
- * Resizes the attached preview surface (physical pixels).
+ * Turns the shared preview off. The private window/CPU preview paths are unchanged.
  *
  * # Safety
  * `handle` must be live.
  */
-FerrousCode ferrous_preview_resize(struct FerrousEngine *handle, uint32_t width, uint32_t height);
+FerrousCode ferrous_preview_shared_disable(struct FerrousEngine *handle);
 
 /**
- * Shows or hides the attached preview.
+ * Acquires the newest shared slot.
+ *
+ * On success `out` is filled and one reference is added to `generation`; pair it with
+ * [`ferrous_preview_shared_release`]. Returns `FERROUS_E_AGAIN` before the first frame is ready,
+ * `FERROUS_E_UNSUPPORTED` when the renderer cannot share a texture, and `FERROUS_E_INVALID` for
+ * bad pointers/struct sizes. The handles are borrowed; do not close them.
+ *
+ * # Safety
+ * `handle` must be live; `out` must be writable for one `FerrousSharedPreview`.
+ */
+FerrousCode ferrous_preview_shared_acquire(struct FerrousEngine *handle, struct FerrousSharedPreview *out);
+
+/**
+ * Releases one acquire of `generation` (see [`ferrous_preview_shared_acquire`]).
+ *
+ * Returns `FERROUS_E_INVALID` when that generation was never acquired or has already been fully
+ * released. This is a CPU-side lease only: the consumer must also signal `free_value` on the
+ * shared fence after its sampling commands have been submitted.
  *
  * # Safety
  * `handle` must be live.
  */
-FerrousCode ferrous_preview_set_visible(struct FerrousEngine *handle, uint8_t visible);
+FerrousCode ferrous_preview_shared_release(struct FerrousEngine *handle, uint64_t generation);
 
 /**
- * Detaches and destroys the preview surface. Never touches the caller's HWND.
+ * Returns 1 when the active renderer can host the shared preview, 0 when it cannot, and a
+ * negative `FERROUS_E_*` code for a null/busy/failed handle. Call it once at startup to decide
+ * whether to use the shared path or the CPU fallback.
  *
  * # Safety
  * `handle` must be live.
  */
-void ferrous_preview_detach(struct FerrousEngine *handle);
+FerrousCode ferrous_preview_shared_supported(struct FerrousEngine *handle);
 
 /**
  * Adds a scene at the end. `*out_index` receives its index on success.

@@ -184,10 +184,88 @@ the shell, where `collections/*.json` and `active.json` already live.
 | `const char*` arguments | caller | Borrowed for the call only; Rust never keeps the pointer. Must be NUL-terminated UTF-8. The async settings call copies the parsed value before returning. |
 | `FerrousEvent` | caller (by value) | Its `payload_json` (when non-null) is a separate Rust-owned string; free it with `ferrous_string_free` before the next poll overwrites it. |
 | `uint8_t* dst` (preview) | caller | Rust only writes into the caller's buffer; no allocation crosses the boundary. |
+| `FerrousSharedPreview.texture_handle` / `.fence_handle` | engine | Borrowed NT handles, valid while the generation is acquired. Never `CloseHandle` them; `DuplicateHandle` if keeping one past `ferrous_preview_shared_release`. |
 
 `ferrous_engine_destroy` joins the worker and render threads and finalises recordings. Never call
 `FreeLibrary` while an engine (or its threads) may still be alive: destroy first. The engine also
 must not be destroyed concurrently with another call on the same handle.
+
+## Shared preview (production path)
+
+The engine compositor can render into an app-owned, NT-shareable D3D12 texture ring. Qt opens the
+handles on its own D3D11 device and samples the texture in a `QSGSimpleTextureNode`; this is the
+path proven by `qt-wgpu-share-spike/` and `qt-texture-spike/`.
+
+```c
+typedef struct { uint32_t struct_size, width, height, format; } FerrousSharedPreviewConfig;
+typedef struct {
+    uint32_t struct_size, width, height, format, ring_size, slot;
+    uint64_t generation;
+    void *texture_handle;      /* NT texture handle, borrowed */
+    void *fence_handle;        /* NT fence handle, borrowed */
+    int64_t adapter_luid;
+    uint64_t signal_value;     /* wait for the fence to reach this */
+    uint64_t free_value;       /* signal this after sampling is submitted */
+    uint64_t serial;
+} FerrousSharedPreview;
+
+int32_t ferrous_preview_shared_supported(FerrousEngine*);             /* 1/0/<0 */
+int32_t ferrous_preview_shared_enable(FerrousEngine*, const FerrousSharedPreviewConfig*);
+int32_t ferrous_preview_shared_disable(FerrousEngine*);
+int32_t ferrous_preview_shared_acquire(FerrousEngine*, FerrousSharedPreview*);
+int32_t ferrous_preview_shared_release(FerrousEngine*, uint64_t generation);
+```
+
+**Flags and layout.** The resource is created on wgpu's own `ID3D12Device` with heap
+`D3D12_HEAP_FLAG_SHARED` and resource
+`D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS`,
+initially `D3D12_RESOURCE_STATE_COMMON`, then exported with `CreateSharedHandle`. wgpu adopts the
+same resource with `create_texture_from_hal` (initial `TextureUses::UNINITIALIZED`, so the first
+frame emits one `COMMON -> RENDER_TARGET` barrier). BGRA8 is the supported format
+(`DXGI_FORMAT_B8G8R8A8_UNORM`); `FERROUS_PREVIEW_FORMAT_RGBA16F` is reserved for an HDR canvas and
+currently returns `FERROUS_E_UNSUPPORTED`.
+
+**Ring and VRAM.** Three textures, each the compositor canvas size
+(`video.base_width` x `video.base_height`), plus one shared fence per slot. VRAM is
+`3 x width x height x 4` bytes: 2.8 MB at 640x360, 11.1 MB at 1280x720, 24.9 MB at 1920x1080.
+`width`/`height` in the config are hints; the real size comes back in `FerrousSharedPreview`.
+Normal compositing is unaffected until shared mode is enabled; the engine env var
+`FERROUS_SHARED_CANVAS=1` enables BGRA8 at startup for bring-up.
+
+**Protocol (per frame).**
+
+1. Qt calls `ferrous_preview_shared_acquire`; on `FERROUS_OK` it gets the newest slot and one
+   lease on `generation`.
+2. Qt must verify `adapter_luid` matches its D3D11 device's LUID (use
+   `IDXGIAdapter::GetDesc`/`EnumAdapterByLuid`). Opening the handles on a different GPU fails.
+3. On first sight of `(generation, slot)`, call
+   `ID3D11Device1::OpenSharedResource1(texture_handle)` and
+   `ID3D11Device5::OpenSharedFence(fence_handle)`; wrap the texture with
+   `QRhiTexture::createFrom({resource, 0})` / `QSGSimpleTextureNode`.
+4. Before sampling: `ID3D11DeviceContext4::Wait(fence, signal_value)`.
+5. After the frame's sampling commands have been submitted, signal `free_value` on the same fence
+   and `Flush()` so the producer's next wait can proceed. Do this from **`afterFrameEnd`**, not
+   `afterRendering`: the latter runs before submission and would let the producer overwrite a
+   texture Qt is about to read.
+6. Call `ferrous_preview_shared_release(handle, generation)` once per successful acquire. It is a
+   CPU-side generation lease, separate from the fence signal.
+
+Do not `Map` the texture in production: Qt samples it as an SRV. The engine copies the finished
+slot into its private canvas only when the normal CPU/window preview, NV12 conversion or in-process
+encoder needs it, then restores the shared texture's tracker state to `RENDER_TARGET` so the next
+frame uses the same implicit-promotion path as the spike.
+
+**Resize/format switch.** The engine allocates the ring at the canvas size; applying a new video
+size recreates the compositor, and enabling shared mode again publishes a new `generation`. Qt
+must drop/rebuild its per-generation D3D11 resources when `generation` changes, and must not
+release the old generation until it has finished sampling it: an acquire keeps the old ring alive
+after a switch. If `ferrous_preview_shared_supported` is 0 or enable/acquire returns
+`FERROUS_E_UNSUPPORTED`, fall back to `ferrous_preview_copy_rgba` (A0) or the window preview.
+
+**Threading.** Enabling/disabling and acquiring/releasing are cheap, short-lock calls and may run
+on the Qt GUI thread. Never call them per-frame from more than one thread; acquisition is
+reference-counted, so a single consumer per frame is expected. The textures are produced on the
+engine render thread; the only cross-thread handoff is the fence and the published metadata.
 
 ## Events
 
@@ -266,6 +344,8 @@ Messages are available two ways:
 - `ferrous_engine_poll_event` drains and pops one event; call it from one timer/thread. It never
   blocks on engine work, including while the worker applies settings.
 - `ferrous_preview_copy_rgba` may be polled on the render/GUI thread; it never blocks.
+- `ferrous_preview_shared_enable` / `_disable` / `_acquire` / `_release` only take short metadata
+  locks and may run on the Qt GUI thread; the render thread owns the GPU ring.
 
 ## What is live in this slice
 
@@ -293,11 +373,14 @@ Clearly marked TODO stubs (declared with their final signatures):
   write `ferrous_engine_collection_json` in the shell instead;
 - outputs (`ferrous_record_*`, `ferrous_stream_*`, `ferrous_replay_*`, `ferrous_vcam_*`,
   `ferrous_outputs_get_json`) return `FERROUS_E_UNSUPPORTED`;
-- preview (`ferrous_preview_set_config` and the attach/resize/visible controls) return
-  `FERROUS_E_UNSUPPORTED`; `ferrous_preview_copy_rgba` returns `FERROUS_E_AGAIN` because the
-  shell polls it every frame.
+- `ferrous_preview_copy_rgba` returns `FERROUS_E_AGAIN` because the engine's CPU `PreviewFrame` is
+  not wired into the FFI yet; use the shared preview (above) or keep polling.
 
-No audio, callback, shared-texture or log bridge entry points are exposed yet.
+The shared preview is live: `ferrous_preview_shared_*` enables/disables the D3D12 ring, publishes
+the current slot, and tracks generation leases. `ferrous_preview_set_config` applies the engine's
+normal preview sizing/rate settings.
+
+No audio, callback or log bridge entry points are exposed yet.
 
 ## Tests
 
@@ -307,10 +390,13 @@ cargo clippy -p ferrous-ffi --all-targets -- -D warnings
 cargo fmt -p ferrous-ffi --check
 ```
 
-Unit tests cover event mapping, queue ordering and overflow accounting. Integration tests cover
-null/error paths, the sync lifecycle, async start + settings completion events, scene CRUD and
-active-scene preservation, source config/id round-trips (colour, test pattern, display capture,
-application audio), collection JSON round-trip/validation, and concurrent polling during
-mutations. Tests that start a real engine (render, audio and Link threads) are serialised so they
-do not stack; expect them to take a few seconds each. They use in-memory defaults and do not read
-or write `%APPDATA%\Ferrous Studio`.
+Unit tests cover event mapping, queue ordering and overflow accounting, and shared-preview struct
+layout/format constants. Integration tests cover null/error paths, the sync lifecycle, async start
++ settings completion events, scene CRUD and active-scene preservation, source config/id
+round-trips (colour, test pattern, display capture, application audio), collection JSON
+round-trip/validation, concurrent polling during mutations, and shared-preview enable/acquire/
+release including null and unsupported paths. `ferrous-render` adds ring/fence unit tests and a GPU
+test that composes a known pattern into the shared canvas and reads it back on a second D3D11
+device. Tests that start a real engine (render, audio and Link threads) are serialised so they do
+not stack; expect them to take a few seconds each. They use in-memory defaults and do not read or
+write `%APPDATA%\Ferrous Studio`.
