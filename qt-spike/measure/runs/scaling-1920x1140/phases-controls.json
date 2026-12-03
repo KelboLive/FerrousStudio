@@ -1,0 +1,82 @@
+{
+  "pid": 26296,
+  "anchor": "controls",
+  "hoverMotion": "sweep",
+  "clientWidth": 1920,
+  "clientHeight": 1140,
+  "clientOrigin": {
+    "x": 320,
+    "y": 126
+  },
+  "checks": {
+    "fgAtEnd": true,
+    "pointAtEnd": true,
+    "anchorClient": {
+      "x": 1735,
+      "y": 456
+    },
+    "anchorScreen": {
+      "x": 2055,
+      "y": 582
+    }
+  },
+  "cpuCores": 16,
+  "phases": [
+    {
+      "name": "idle",
+      "mode": "parked",
+      "startEpochMs": 1796302356439,
+      "endEpochMs": 1796302364596,
+      "durationS": 8.16,
+      "events": 0,
+      "recentres": 0,
+      "repairs": 0,
+      "hitFailures": 0,
+      "foreground": true,
+      "cpuPct": 0.0,
+      "cpuSeconds": 0.0
+    },
+    {
+      "name": "hover",
+      "mode": "sweep",
+      "startEpochMs": 1796302364727,
+      "endEpochMs": 1796302374879,
+      "durationS": 10.15,
+      "events": 6464,
+      "recentres": 10,
+      "repairs": 0,
+      "hitFailures": 0,
+      "foreground": true,
+      "cpuPct": 3.607,
+      "cpuSeconds": 5.859
+    },
+    {
+      "name": "drag",
+      "mode": "drag",
+      "startEpochMs": 1796302375015,
+      "endEpochMs": 1796302383197,
+      "durationS": 8.18,
+      "events": 5187,
+      "recentres": 8,
+      "repairs": 0,
+      "hitFailures": 0,
+      "foreground": true,
+      "cpuPct": 0.418,
+      "cpuSeconds": 0.547
+    },
+    {
+      "name": "after",
+      "mode": "parked",
+      "startEpochMs": 1796302383198,
+      "endEpochMs": 1796302389351,
+      "durationS": 6.15,
+      "events": 0,
+      "recentres": 0,
+      "repairs": 0,
+      "hitFailures": 0,
+      "foreground": true,
+      "cpuPct": 0.0,
+      "cpuSeconds": 0.0
+    }
+  ]
+}
