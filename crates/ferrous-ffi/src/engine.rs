@@ -34,6 +34,7 @@ use std::ptr;
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use ferrous_core::{SceneCollection, Settings};
 use ferrous_engine::{Engine, EngineStatus};
@@ -138,6 +139,88 @@ impl EngineInner {
         Err(code)
     }
 
+    /// Clones the authoritative collection. The caller may serialise or inspect it without
+    /// holding the collection lock.
+    pub(crate) fn collection_snapshot(&self) -> SceneCollection {
+        self.collection.lock().clone()
+    }
+
+    /// Replaces the authoritative collection and publishes it to the engine.
+    ///
+    /// This is synchronous: `Engine::set_scenes` has swapped the engine's collection before the
+    /// call returns. Rendering itself stays asynchronous; the render thread observes the new
+    /// collection on its next frame. If publishing fails, the authoritative copy and the engine
+    /// both keep the previous collection.
+    pub(crate) fn replace_collection(
+        &self,
+        collection: SceneCollection,
+    ) -> Result<(), FerrousCode> {
+        // Lock order is collection -> engine. No other path holds the engine lock while waiting
+        // for the collection lock (status_json drops the engine guard first), so this is safe.
+        let mut authoritative = self.collection.lock();
+        self.publish_collection(&collection)?;
+        *authoritative = collection;
+        Ok(())
+    }
+
+    /// Runs a mutation against a copy of the authoritative collection and publishes the result.
+    ///
+    /// `change` must validate indices/ids itself and set an error message before returning
+    /// `Err`. Nothing becomes visible to readers or to the engine unless `change` succeeds *and*
+    /// publishing succeeds, so a rejected edit is always a no-op.
+    pub(crate) fn mutate_collection<T>(
+        &self,
+        change: impl FnOnce(&mut SceneCollection) -> Result<T, FerrousCode>,
+    ) -> Result<T, FerrousCode> {
+        let mut authoritative = self.collection.lock();
+        let mut candidate = authoritative.clone();
+        let result = change(&mut candidate)?;
+        self.publish_collection(&candidate)?;
+        *authoritative = candidate;
+        Ok(result)
+    }
+
+    /// Hands a collection to the live engine, mapping a non-running slot to the same codes as
+    /// [`Self::with_running`] without blocking a synchronous command.
+    fn publish_collection(&self, collection: &SceneCollection) -> Result<(), FerrousCode> {
+        // Polling (`pump_events`, status) takes the engine lock for microseconds; waiting a short
+        // while avoids spurious `FERROUS_E_BUSY` on a GUI timer. A synchronous settings apply can
+        // hold it for seconds, so the wait is bounded and then reported as busy.
+        let mut slot = match self.engine.try_lock_for(PUBLISH_LOCK_TIMEOUT) {
+            Some(slot) => slot,
+            None => {
+                set_last_error("the engine is busy with a synchronous command; retry");
+                return Err(FERROUS_E_BUSY);
+            }
+        };
+        match &mut *slot {
+            EngineSlot::Running(engine) => {
+                engine.set_scenes(collection);
+                Ok(())
+            }
+            EngineSlot::Starting => {
+                drop(slot);
+                set_last_error(
+                    "the engine is still starting; retry after FERROUS_EV_ENGINE_STARTED",
+                );
+                Err(FERROUS_E_AGAIN)
+            }
+            EngineSlot::Applying => {
+                drop(slot);
+                set_last_error(
+                    "the engine is applying settings; retry after FERROUS_EV_SETTINGS_APPLIED",
+                );
+                Err(FERROUS_E_BUSY)
+            }
+            EngineSlot::Failed(message) => {
+                let message = message.clone();
+                drop(slot);
+                self.remember_error(format!("the engine is not running: {message}"));
+                Err(FERROUS_E_NOT_RUNNING)
+            }
+        }
+    }
+
     /// Drains the engine queue into the FFI queue. Never holds the engine lock while pushing
     /// into the FFI queue, and uses `try_lock` so a synchronous command that is holding the
     /// engine cannot block the GUI's event timer. If the lock is busy, events stay in the
@@ -196,6 +279,11 @@ enum Job {
 /// returns `FERROUS_E_BUSY`. The queue is intentionally small: apply jobs each restart the
 /// pipeline, so a deep backlog would only delay the user's latest request.
 const JOB_QUEUE_CAPACITY: usize = 16;
+
+/// How long a collection mutation waits for a short engine-lock holder before reporting
+/// `FERROUS_E_BUSY`. Pollers hold it for microseconds; a synchronous settings apply holds it for
+/// seconds and should make the mutation fail fast instead.
+const PUBLISH_LOCK_TIMEOUT: Duration = Duration::from_millis(50);
 
 /// The handle's worker thread, if it is still alive.
 struct Worker {
@@ -490,11 +578,14 @@ pub unsafe extern "C" fn ferrous_engine_apply_settings_async(
 /// Replaces the scene collection from whole-collection UTF-8 JSON (the same format as
 /// `collections/*.json`).
 ///
-/// The collection must contain at least one scene; `current` is clamped instead of rejected.
-/// This is cheap and does not block on the render thread. It returns `FERROUS_E_AGAIN` while an
-/// async start is still running and `FERROUS_E_BUSY` while the worker applies settings (or
-/// another synchronous command holds the engine); retry after the corresponding event. For
-/// per-scene edits use the `ferrous_scene_*` entry points (Phase 2).
+/// The collection must contain at least one scene and every source id must be non-zero and
+/// unique; `current` is clamped instead of rejected. This is cheap and does not block on the
+/// render thread: the FFI swaps its authoritative copy and `Engine::set_scenes` swaps the
+/// engine's `Arc` synchronously, while rendering picks the new collection up on its next frame.
+/// It returns `FERROUS_E_AGAIN` while an async start is still running and `FERROUS_E_BUSY` while
+/// the worker applies settings (or another synchronous command holds the engine); retry after the
+/// corresponding event. For per-scene edits use the `ferrous_scene_*` and `ferrous_source_*`
+/// entry points.
 ///
 /// # Safety
 /// `handle` must be live; `json` must be a NUL-terminated UTF-8 string valid for the call.
@@ -522,51 +613,46 @@ pub unsafe extern "C" fn ferrous_engine_set_collection(
                 return FERROUS_E_INVALID;
             }
         };
-        if collection.scenes.is_empty() {
-            remember_error(
-                handle,
-                "a collection must contain at least one scene".to_string(),
-            );
+        if let Err(message) = validate_collection(&collection) {
+            remember_error(handle, message);
             return FERROUS_E_INVALID;
         }
         if collection.current >= collection.scenes.len() {
             collection.current = collection.scenes.len() - 1;
         }
-        {
-            let mut slot = match handle.inner.engine.try_lock() {
-                Some(slot) => slot,
-                None => {
-                    set_last_error("the engine is busy with a synchronous command; retry");
-                    return FERROUS_E_BUSY;
-                }
-            };
-            match &mut *slot {
-                EngineSlot::Running(engine) => engine.set_scenes(&collection),
-                EngineSlot::Starting => {
-                    drop(slot);
-                    set_last_error(
-                        "the engine is still starting; retry after FERROUS_EV_ENGINE_STARTED",
-                    );
-                    return FERROUS_E_AGAIN;
-                }
-                EngineSlot::Applying => {
-                    drop(slot);
-                    set_last_error(
-                        "the engine is applying settings; retry after FERROUS_EV_SETTINGS_APPLIED",
-                    );
-                    return FERROUS_E_BUSY;
-                }
-                EngineSlot::Failed(message) => {
-                    let message = message.clone();
-                    drop(slot);
-                    remember_error(handle, format!("the engine is not running: {message}"));
-                    return FERROUS_E_NOT_RUNNING;
-                }
+        match handle.inner.replace_collection(collection) {
+            Ok(()) => FERROUS_OK,
+            Err(code) => code,
+        }
+    })
+}
+
+/// Checks the invariants every collection must satisfy before it becomes authoritative.
+///
+/// `SceneCollection` is deserialised from shell-owned files, so a hand-edited or foreign file can
+/// contain duplicate ids (which would make id-based CRUD ambiguous). Source id 0 is reserved as
+/// "no item" by the ABI.
+pub(crate) fn validate_collection(collection: &SceneCollection) -> Result<(), String> {
+    if collection.scenes.is_empty() {
+        return Err("a collection must contain at least one scene".to_string());
+    }
+    let mut seen = std::collections::HashSet::new();
+    for (scene_index, scene) in collection.scenes.iter().enumerate() {
+        for item in &scene.items {
+            if item.id == 0 {
+                return Err(format!(
+                    "scene {scene_index} contains a source with the reserved id 0"
+                ));
+            }
+            if !seen.insert(item.id) {
+                return Err(format!(
+                    "duplicate source id {} (scene {scene_index})",
+                    item.id
+                ));
             }
         }
-        *handle.inner.collection.lock() = collection;
-        FERROUS_OK
-    })
+    }
+    Ok(())
 }
 
 /// Copies the engine's current settings to `*out` as UTF-8 JSON.
@@ -622,7 +708,8 @@ pub unsafe extern "C" fn ferrous_engine_collection_json(
             Ok(handle) => handle,
             Err(code) => return code,
         };
-        let json = serde_json::to_string(&*handle.inner.collection.lock());
+        let snapshot = handle.inner.collection_snapshot();
+        let json = serde_json::to_string(&snapshot);
         match json {
             // SAFETY: `out` is writable per the contract.
             Ok(json) => unsafe { write_string(out, &json) },
@@ -795,8 +882,9 @@ pub(crate) fn remember_error(handle: &FerrousEngine, message: String) {
     handle.inner.remember_error(message);
 }
 
-/// Shared body for the Phase 2 stubs: validates the handle, records why, returns
-/// `FERROUS_E_UNSUPPORTED`. The caller must have wrapped it in [`guard`] and [`begin`].
+/// Shared body for the remaining Phase 2 stubs (outputs and preview): validates the handle,
+/// records why, returns `FERROUS_E_UNSUPPORTED`. The caller must have wrapped it in [`guard`] and
+/// [`begin`].
 pub(crate) fn stub(handle: *mut FerrousEngine, entry_point: &str) -> FerrousCode {
     // SAFETY: the caller passes the handle it received; null is handled here.
     let handle = match unsafe { as_ref(handle) } {
@@ -805,7 +893,7 @@ pub(crate) fn stub(handle: *mut FerrousEngine, entry_point: &str) -> FerrousCode
     };
     remember_error(
         handle,
-        format!("{entry_point} is not implemented in this Phase 1 ABI slice"),
+        format!("{entry_point} is not implemented in this ABI slice"),
     );
     crate::error::FERROUS_E_UNSUPPORTED
 }

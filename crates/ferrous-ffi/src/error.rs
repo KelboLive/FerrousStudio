@@ -21,7 +21,7 @@ pub const FERROUS_E_BUSY: FerrousCode = -3;
 pub const FERROUS_E_ENGINE: FerrousCode = -4;
 /// A Rust panic was caught at the FFI boundary. The call had no effect.
 pub const FERROUS_E_PANIC: FerrousCode = -5;
-/// Not implemented in this Phase 1 slice; see the crate README.
+/// Not implemented in this ABI slice; see the crate README.
 pub const FERROUS_E_UNSUPPORTED: FerrousCode = -6;
 /// An operation timed out.
 pub const FERROUS_E_TIMEOUT: FerrousCode = -7;

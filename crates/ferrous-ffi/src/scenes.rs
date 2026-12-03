@@ -1,19 +1,204 @@
 //! Scene and source editing.
 //!
-//! The whole-collection JSON escape hatch is live in [`crate::ferrous_engine_set_collection`].
-//! Per-scene/per-source edits are declared here with their final signatures but return
-//! `FERROUS_E_UNSUPPORTED` in this slice: `SceneCollection::add_scene`, `Scene::add_item` and the
-//! `SceneItem` builder in `ferrous-core` are ready for them, and Phase 2 only fills in these
-//! bodies (validate index, mutate the FFI's `collection`, then `Engine::set_scenes`).
+//! The handle keeps the authoritative [`SceneCollection`] (loaded through
+//! [`crate::ferrous_engine_set_collection`]). Every mutation here:
+//!
+//! 1. validates the index/id and the caller's JSON;
+//! 2. applies the change to a *copy* of the collection;
+//! 3. publishes the copy through `Engine::set_scenes` (the same path as
+//!    `ferrous_engine_set_collection`);
+//! 4. only then replaces the authoritative copy.
+//!
+//! Steps 3 and 4 are synchronous: when the call returns `FERROUS_OK` the FFI and the engine both
+//! hold the new collection. The render thread observes it on its next frame, so pixels are still
+//! produced asynchronously. A rejected edit never changes either copy.
+//!
+//! All calls are cheap: they clone the collection once and take the engine lock only for the
+//! short `Arc` swap. They return `FERROUS_E_AGAIN` while an async start is in flight,
+//! `FERROUS_E_BUSY` while a synchronous settings apply owns the engine, and
+//! `FERROUS_E_NOT_RUNNING` after a failed start.
+//!
+//! Source ids are the stable `u64` [`ferrous_core::SceneItem::id`] values from the model. Adding
+//! a source allocates a fresh id; renaming, reconfiguring, moving and hiding keep it. The same id
+//! may be used by a `Clone` source in another scene.
+//!
+//! `ferrous_scene_save` remains unsupported: the FFI owns no collection file. The shell already
+//! has the active path and can write the JSON returned by
+//! [`crate::ferrous_engine_collection_json`].
 
 use std::ffi::c_char;
-use std::ptr;
 
-use crate::engine::{stub, FerrousEngine};
-use crate::error::{begin, guard, FerrousCode};
-use crate::strings::input_str;
+use ferrous_core::{BlendMode, ScaleFilter, SceneCollection, SceneItem, SourceConfig, Transform};
+use serde::Deserialize;
+
+use crate::engine::{as_ref, remember_error, FerrousEngine};
+use crate::error::{begin, guard, FerrousCode, FERROUS_E_INVALID, FERROUS_OK};
+use crate::strings::{input_str, write_optional_string};
+
+/// The fields of a `SceneItem` the Qt shell may change through `item_json`.
+///
+/// Every field is optional: `ferrous_source_add_json` fills missing values with model defaults
+/// (the source kind's label as the name, `visible: true`, an identity transform), while
+/// `ferrous_source_update_json` leaves missing fields unchanged. `transform` is itself a patch,
+/// so a caller can change one of `crop`/`opacity`/`x`/… without resending the whole transform.
+/// Unknown keys are ignored, so a full `SceneItem` JSON object also works.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct ItemPatch {
+    name: Option<String>,
+    source: Option<SourceConfig>,
+    visible: Option<bool>,
+    locked: Option<bool>,
+    keep_running: Option<bool>,
+    transform: Option<TransformPatch>,
+}
+
+/// Optional transform fields. JSON numbers are validated (finite, opacity in `0.0..=1.0`).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct TransformPatch {
+    x: Option<f32>,
+    y: Option<f32>,
+    scale_x: Option<f32>,
+    scale_y: Option<f32>,
+    crop: Option<[u32; 4]>,
+    opacity: Option<f32>,
+    rotation: Option<f32>,
+    scale_filter: Option<ScaleFilter>,
+    blend: Option<BlendMode>,
+}
+
+impl TransformPatch {
+    /// Applies the provided fields on top of `base`.
+    fn apply(self, base: Transform) -> Result<Transform, String> {
+        let mut transform = base;
+        if let Some(value) = self.x {
+            require_finite(value, "x")?;
+            transform.x = value;
+        }
+        if let Some(value) = self.y {
+            require_finite(value, "y")?;
+            transform.y = value;
+        }
+        if let Some(value) = self.scale_x {
+            require_finite(value, "scale_x")?;
+            transform.scale_x = value;
+        }
+        if let Some(value) = self.scale_y {
+            require_finite(value, "scale_y")?;
+            transform.scale_y = value;
+        }
+        if let Some(value) = self.rotation {
+            require_finite(value, "rotation")?;
+            transform.rotation = value;
+        }
+        if let Some(value) = self.opacity {
+            require_finite(value, "opacity")?;
+            if !(0.0..=1.0).contains(&value) {
+                return Err("transform.opacity must be between 0.0 and 1.0".to_string());
+            }
+            transform.opacity = value;
+        }
+        if let Some(value) = self.crop {
+            transform.crop = value;
+        }
+        if let Some(value) = self.scale_filter {
+            transform.scale_filter = value;
+        }
+        if let Some(value) = self.blend {
+            transform.blend = value;
+        }
+        Ok(transform)
+    }
+}
+
+fn require_finite(value: f32, field: &str) -> Result<(), String> {
+    if value.is_finite() {
+        Ok(())
+    } else {
+        Err(format!("transform.{field} must be a finite number"))
+    }
+}
+
+/// Parses `item_json`, recording a precise message on failure.
+fn parse_item_patch(handle: &FerrousEngine, text: &str) -> Result<ItemPatch, FerrousCode> {
+    serde_json::from_str(text).map_err(|err| {
+        remember_error(handle, format!("invalid source item JSON: {err}"));
+        FERROUS_E_INVALID
+    })
+}
+
+/// Where `id` lives in the collection: (scene index, item index).
+fn locate(collection: &SceneCollection, id: u64) -> Option<(usize, usize)> {
+    collection
+        .scenes
+        .iter()
+        .enumerate()
+        .find_map(|(scene, items)| {
+            items
+                .items
+                .iter()
+                .position(|item| item.id == id)
+                .map(|item| (scene, item))
+        })
+}
+
+/// Allocates an id the collection does not use yet.
+///
+/// `SceneCollection::alloc_id` is the model's own counter, but a collection deserialised from
+/// shell JSON may carry a missing/low `next_id` (the field is private and defaults to 0 when the
+/// shell omits it). Skipping used ids here keeps ids stable and unique without touching the
+/// model. The loop is bounded by the number of existing items plus two (the `0` skip and the
+/// first free id).
+fn alloc_unique_id(collection: &mut SceneCollection) -> Result<u64, ()> {
+    let existing: usize = collection
+        .scenes
+        .iter()
+        .map(|scene| scene.items.len())
+        .sum();
+    for _ in 0..existing.saturating_add(2) {
+        let id = collection.alloc_id();
+        if id != 0 && locate(collection, id).is_none() {
+            return Ok(id);
+        }
+    }
+    Err(())
+}
+
+/// Builds a fresh item. Missing `item_json` fields take the model defaults.
+fn build_item(id: u64, patch: ItemPatch, source: SourceConfig) -> Result<SceneItem, String> {
+    let transform = patch
+        .transform
+        .unwrap_or_default()
+        .apply(Transform::default())?;
+    Ok(SceneItem {
+        id,
+        name: patch
+            .name
+            .unwrap_or_else(|| source.kind_label().to_string()),
+        source,
+        visible: patch.visible.unwrap_or(true),
+        locked: patch.locked.unwrap_or(false),
+        keep_running: patch.keep_running.unwrap_or(false),
+        transform,
+        video_filters: Default::default(),
+        audio_filters: Default::default(),
+        audio_tracks: 1,
+        audio_monitor: 0,
+        audio_volume: 1.0,
+        audio_muted: false,
+        audio_sync_ms: 0,
+        pending_layout: None,
+        color: None,
+        show_transition: None,
+        hide_transition: None,
+    })
+}
 
 /// Adds a scene at the end. `*out_index` receives its index on success.
+///
+/// The new scene becomes the last scene; the active scene is unchanged. `name` may be empty
+/// (the model allows it). On failure `*out_index` is set to 0.
 ///
 /// # Safety
 /// `handle` must be live; `name` must be NUL-terminated UTF-8; `out_index` writable or null.
@@ -25,19 +210,43 @@ pub unsafe extern "C" fn ferrous_scene_add(
 ) -> FerrousCode {
     begin();
     guard(|| {
-        // SAFETY: the pointer contracts are the caller's.
-        if unsafe { input_str(name) }.is_err() {
-            return crate::error::FERROUS_E_INVALID;
-        }
         if !out_index.is_null() {
             // SAFETY: writable per the contract.
             unsafe { *out_index = 0 };
         }
-        stub(handle, "ferrous_scene_add")
+        // SAFETY: the pointer contracts are the caller's.
+        let handle = match unsafe { as_ref(handle) } {
+            Ok(handle) => handle,
+            Err(code) => return code,
+        };
+        // SAFETY: see above.
+        let name = match unsafe { input_str(name) } {
+            Ok(name) => name,
+            Err(code) => return code,
+        };
+        let name = name.to_owned();
+        match handle
+            .inner
+            .mutate_collection(|collection| Ok(collection.add_scene(name)))
+        {
+            Ok(index) => {
+                if !out_index.is_null() {
+                    // SAFETY: writable per the contract.
+                    unsafe { *out_index = index.min(u32::MAX as usize) as u32 };
+                }
+                FERROUS_OK
+            }
+            Err(code) => code,
+        }
     })
 }
 
 /// Removes the scene at `index`.
+///
+/// A collection always keeps at least one scene, so removing the only scene returns
+/// `FERROUS_E_INVALID` and changes nothing. The active scene is preserved by identity: removing
+/// a scene before it decrements `current`, and removing the active scene activates the scene that
+/// slides into its place (or the new last scene).
 ///
 /// # Safety
 /// `handle` must be live.
@@ -48,8 +257,37 @@ pub unsafe extern "C" fn ferrous_scene_remove(
 ) -> FerrousCode {
     begin();
     guard(|| {
-        let _ = index;
-        stub(handle, "ferrous_scene_remove")
+        // SAFETY: the caller guarantees the pointer contracts.
+        let handle = match unsafe { as_ref(handle) } {
+            Ok(handle) => handle,
+            Err(code) => return code,
+        };
+        let index = index as usize;
+        match handle.inner.mutate_collection(|collection| {
+            let count = collection.scenes.len();
+            if index >= count {
+                return Err(remember_invalid(
+                    handle,
+                    format!("scene index {index} is out of range ({count} scenes)"),
+                ));
+            }
+            if count <= 1 {
+                return Err(remember_invalid(
+                    handle,
+                    "cannot remove the last scene; a collection needs at least one",
+                ));
+            }
+            collection.scenes.remove(index);
+            if index < collection.current {
+                collection.current -= 1;
+            } else if collection.current >= collection.scenes.len() {
+                collection.current = collection.scenes.len() - 1;
+            }
+            Ok(())
+        }) {
+            Ok(()) => FERROUS_OK,
+            Err(code) => code,
+        }
     })
 }
 
@@ -65,16 +303,40 @@ pub unsafe extern "C" fn ferrous_scene_rename(
 ) -> FerrousCode {
     begin();
     guard(|| {
-        // SAFETY: the pointer contracts are the caller's.
-        if unsafe { input_str(name) }.is_err() {
-            return crate::error::FERROUS_E_INVALID;
+        // SAFETY: the caller guarantees the pointer contracts.
+        let handle = match unsafe { as_ref(handle) } {
+            Ok(handle) => handle,
+            Err(code) => return code,
+        };
+        // SAFETY: see above.
+        let name = match unsafe { input_str(name) } {
+            Ok(name) => name,
+            Err(code) => return code,
+        };
+        let name = name.to_owned();
+        let index = index as usize;
+        match handle.inner.mutate_collection(|collection| {
+            let count = collection.scenes.len();
+            let scene = collection.scenes.get_mut(index).ok_or_else(|| {
+                remember_invalid(
+                    handle,
+                    format!("scene index {index} is out of range ({count} scenes)"),
+                )
+            })?;
+            scene.name = name;
+            Ok(())
+        }) {
+            Ok(()) => FERROUS_OK,
+            Err(code) => code,
         }
-        let _ = index;
-        stub(handle, "ferrous_scene_rename")
     })
 }
 
-/// Moves a scene within the list.
+/// Moves the scene at `from` so it ends up at `to` (both are indices in the current list).
+///
+/// The active scene follows its scene: moving the active scene changes `current` to `to`, and
+/// moving another scene across it adjusts `current` so the same scene stays live. `from == to`
+/// is a successful no-op. Out-of-range indices return `FERROUS_E_INVALID` and change nothing.
 ///
 /// # Safety
 /// `handle` must be live.
@@ -86,12 +348,47 @@ pub unsafe extern "C" fn ferrous_scene_move(
 ) -> FerrousCode {
     begin();
     guard(|| {
-        let _ = (from, to);
-        stub(handle, "ferrous_scene_move")
+        // SAFETY: the caller guarantees the pointer contracts.
+        let handle = match unsafe { as_ref(handle) } {
+            Ok(handle) => handle,
+            Err(code) => return code,
+        };
+        let from = from as usize;
+        let to = to as usize;
+        match handle.inner.mutate_collection(|collection| {
+            let count = collection.scenes.len();
+            if from >= count || to >= count {
+                return Err(remember_invalid(
+                    handle,
+                    format!("scene move {from} -> {to} is out of range ({count} scenes)"),
+                ));
+            }
+            if from == to {
+                return Ok(());
+            }
+            let current = collection.current;
+            let scene = collection.scenes.remove(from);
+            collection.scenes.insert(to, scene);
+            collection.current = if from == current {
+                to
+            } else if from < current && to >= current {
+                current - 1
+            } else if from > current && to <= current {
+                current + 1
+            } else {
+                current
+            };
+            Ok(())
+        }) {
+            Ok(()) => FERROUS_OK,
+            Err(code) => code,
+        }
     })
 }
 
 /// Makes `index` the program (live) scene.
+///
+/// The engine reads `SceneCollection::current` on its next render frame.
 ///
 /// # Safety
 /// `handle` must be live.
@@ -102,22 +399,67 @@ pub unsafe extern "C" fn ferrous_scene_set_current(
 ) -> FerrousCode {
     begin();
     guard(|| {
-        let _ = index;
-        stub(handle, "ferrous_scene_set_current")
+        // SAFETY: the caller guarantees the pointer contracts.
+        let handle = match unsafe { as_ref(handle) } {
+            Ok(handle) => handle,
+            Err(code) => return code,
+        };
+        let index = index as usize;
+        match handle.inner.mutate_collection(|collection| {
+            if index >= collection.scenes.len() {
+                return Err(remember_invalid(
+                    handle,
+                    format!(
+                        "scene index {index} is out of range ({} scenes)",
+                        collection.scenes.len()
+                    ),
+                ));
+            }
+            collection.current = index;
+            Ok(())
+        }) {
+            Ok(()) => FERROUS_OK,
+            Err(code) => code,
+        }
     })
 }
 
 /// Saves the collection to the active collection file.
+///
+/// **Not implemented in the FFI.** The handle does not know the shell's active collection path
+/// (the shell owns `collections/*.json` and `active.json`), so writing here would either touch a
+/// path the shell did not choose or duplicate the library layer. The shell should write the
+/// string returned by [`crate::ferrous_engine_collection_json`] atomically and keep its backup,
+/// exactly as `ferrous_core::SceneCollection::save` does. Returns `FERROUS_E_UNSUPPORTED`.
 ///
 /// # Safety
 /// `handle` must be live.
 #[no_mangle]
 pub unsafe extern "C" fn ferrous_scene_save(handle: *mut FerrousEngine) -> FerrousCode {
     begin();
-    guard(|| stub(handle, "ferrous_scene_save"))
+    guard(|| {
+        // SAFETY: the caller guarantees the pointer contracts.
+        let handle = match unsafe { as_ref(handle) } {
+            Ok(handle) => handle,
+            Err(code) => return code,
+        };
+        remember_error(
+            handle,
+            "ferrous_scene_save needs the shell's active collection path; write \
+             ferrous_engine_collection_json instead"
+                .to_string(),
+        );
+        crate::error::FERROUS_E_UNSUPPORTED
+    })
 }
 
-/// Adds a source from `item_json` to a scene; `*out_id` receives its stable item id.
+/// Adds a source from `item_json` to the end of scene `scene`; `*out_id` receives its stable id.
+///
+/// `item_json` is an object such as
+/// `{"name":"Camera","source":{"kind":"color","bgra":[0,0,255,255],"width":640,"height":360},
+/// "visible":true,"transform":{"x":100,"y":50,"opacity":0.8}}`. `source` is required; every
+/// other field is optional (name defaults to the source kind's label, `visible` to true, the
+/// transform to the identity). Unknown fields are ignored. On failure `*out_id` is set to 0.
 ///
 /// # Safety
 /// `handle` must be live; `item_json` must be NUL-terminated UTF-8; `out_id` writable or null.
@@ -130,20 +472,74 @@ pub unsafe extern "C" fn ferrous_source_add_json(
 ) -> FerrousCode {
     begin();
     guard(|| {
-        // SAFETY: the pointer contracts are the caller's.
-        if unsafe { input_str(item_json) }.is_err() {
-            return crate::error::FERROUS_E_INVALID;
-        }
         if !out_id.is_null() {
             // SAFETY: writable per the contract.
             unsafe { *out_id = 0 };
         }
-        let _ = scene;
-        stub(handle, "ferrous_source_add_json")
+        // SAFETY: the caller guarantees the pointer contracts.
+        let handle = match unsafe { as_ref(handle) } {
+            Ok(handle) => handle,
+            Err(code) => return code,
+        };
+        // SAFETY: see above.
+        let text = match unsafe { input_str(item_json) } {
+            Ok(text) => text,
+            Err(code) => return code,
+        };
+        let patch = match parse_item_patch(handle, text) {
+            Ok(patch) => patch,
+            Err(code) => return code,
+        };
+        let Some(source) = patch.source.clone() else {
+            return remember_invalid(handle, "item_json must contain a \"source\" object");
+        };
+        // Validate the transform before taking any lock; build_item also handles defaults.
+        if let Some(transform) = patch.transform.as_ref() {
+            if let Err(message) = transform.clone().apply(Transform::default()) {
+                return remember_invalid(handle, message);
+            }
+        }
+        let scene_index = scene as usize;
+        match handle.inner.mutate_collection(|collection| {
+            if scene_index >= collection.scenes.len() {
+                return Err(remember_invalid(
+                    handle,
+                    format!(
+                        "scene index {scene_index} is out of range ({} scenes)",
+                        collection.scenes.len()
+                    ),
+                ));
+            }
+            let id = alloc_unique_id(collection)
+                .map_err(|()| remember_invalid(handle, "could not allocate a unique source id"))?;
+            let item = match build_item(id, patch, source) {
+                Ok(item) => item,
+                Err(message) => return Err(remember_invalid(handle, message)),
+            };
+            collection.scenes[scene_index].items.push(item);
+            Ok(id)
+        }) {
+            Ok(id) => {
+                if !out_id.is_null() {
+                    // SAFETY: writable per the contract.
+                    unsafe { *out_id = id };
+                }
+                FERROUS_OK
+            }
+            Err(code) => code,
+        }
     })
 }
 
-/// Replaces a source's item description.
+/// Updates a source's item description.
+///
+/// The id comes from the `id` argument, not from `item_json`; the item keeps its id, position
+/// and scene. Only the fields present in `item_json` change:
+/// `name`, `source` (a whole `SourceConfig`, e.g. a new display/colour/audio variant), `visible`,
+/// `locked`, `keep_running`, and `transform`. `transform` is itself partial, so
+/// `{"transform":{"crop":[10,20,30,40]}}` or `{"transform":{"opacity":0.5}}` changes only those
+/// fields. Unknown fields are ignored. An unknown id returns `FERROUS_E_INVALID` and changes
+/// nothing.
 ///
 /// # Safety
 /// `handle` must be live; `item_json` must be NUL-terminated UTF-8.
@@ -155,16 +551,57 @@ pub unsafe extern "C" fn ferrous_source_update_json(
 ) -> FerrousCode {
     begin();
     guard(|| {
-        // SAFETY: the pointer contracts are the caller's.
-        if unsafe { input_str(item_json) }.is_err() {
-            return crate::error::FERROUS_E_INVALID;
+        // SAFETY: the caller guarantees the pointer contracts.
+        let handle = match unsafe { as_ref(handle) } {
+            Ok(handle) => handle,
+            Err(code) => return code,
+        };
+        // SAFETY: see above.
+        let text = match unsafe { input_str(item_json) } {
+            Ok(text) => text,
+            Err(code) => return code,
+        };
+        let patch = match parse_item_patch(handle, text) {
+            Ok(patch) => patch,
+            Err(code) => return code,
+        };
+        match handle.inner.mutate_collection(|collection| {
+            let (scene, item) = locate(collection, id)
+                .ok_or_else(|| remember_invalid(handle, format!("source id {id} was not found")))?;
+            let item = &mut collection.scenes[scene].items[item];
+            if let Some(name) = patch.name {
+                item.name = name;
+            }
+            if let Some(source) = patch.source {
+                item.source = source;
+            }
+            if let Some(visible) = patch.visible {
+                item.visible = visible;
+            }
+            if let Some(locked) = patch.locked {
+                item.locked = locked;
+            }
+            if let Some(keep_running) = patch.keep_running {
+                item.keep_running = keep_running;
+            }
+            if let Some(transform) = patch.transform {
+                item.transform = transform
+                    .apply(item.transform)
+                    .map_err(|message| remember_invalid(handle, message))?;
+            }
+            Ok(())
+        }) {
+            Ok(()) => FERROUS_OK,
+            Err(code) => code,
         }
-        let _ = id;
-        stub(handle, "ferrous_source_update_json")
     })
 }
 
 /// Removes a source by its stable item id.
+///
+/// Its vertical-canvas placement is removed with it. Other sources are untouched (a `Clone` that
+/// pointed at the removed id will report a source error instead of silently retargeting). An
+/// unknown id returns `FERROUS_E_INVALID` and changes nothing.
 ///
 /// # Safety
 /// `handle` must be live.
@@ -172,12 +609,33 @@ pub unsafe extern "C" fn ferrous_source_update_json(
 pub unsafe extern "C" fn ferrous_source_remove(handle: *mut FerrousEngine, id: u64) -> FerrousCode {
     begin();
     guard(|| {
-        let _ = id;
-        stub(handle, "ferrous_source_remove")
+        // SAFETY: the caller guarantees the pointer contracts.
+        let handle = match unsafe { as_ref(handle) } {
+            Ok(handle) => handle,
+            Err(code) => return code,
+        };
+        match handle.inner.mutate_collection(|collection| {
+            let (scene, item) = locate(collection, id)
+                .ok_or_else(|| remember_invalid(handle, format!("source id {id} was not found")))?;
+            collection.scenes[scene].items.remove(item);
+            collection.scenes[scene]
+                .vertical
+                .retain(|placement| placement.item_id != id);
+            Ok(())
+        }) {
+            Ok(()) => FERROUS_OK,
+            Err(code) => code,
+        }
     })
 }
 
 /// Moves a source to `scene`/`index`.
+///
+/// `index` is the destination in the final list: 0..=length, where `length` appends. Moving
+/// within a scene therefore removes first and inserts second. The id and the active scene do not
+/// change. Moving to another scene drops the source's vertical placement (the new scene uses its
+/// automatic layout). An unknown id, unknown scene or out-of-range index returns
+/// `FERROUS_E_INVALID` and changes nothing.
 ///
 /// # Safety
 /// `handle` must be live.
@@ -190,12 +648,48 @@ pub unsafe extern "C" fn ferrous_source_move(
 ) -> FerrousCode {
     begin();
     guard(|| {
-        let _ = (id, scene, index);
-        stub(handle, "ferrous_source_move")
+        // SAFETY: the caller guarantees the pointer contracts.
+        let handle = match unsafe { as_ref(handle) } {
+            Ok(handle) => handle,
+            Err(code) => return code,
+        };
+        let target = scene as usize;
+        let target_index = index as usize;
+        match handle.inner.mutate_collection(|collection| {
+            let (from_scene, from_item) = locate(collection, id)
+                .ok_or_else(|| remember_invalid(handle, format!("source id {id} was not found")))?;
+            if target >= collection.scenes.len() {
+                return Err(remember_invalid(
+                    handle,
+                    format!(
+                        "scene index {target} is out of range ({} scenes)",
+                        collection.scenes.len()
+                    ),
+                ));
+            }
+            let item = collection.scenes[from_scene].items.remove(from_item);
+            if from_scene != target {
+                collection.scenes[from_scene]
+                    .vertical
+                    .retain(|placement| placement.item_id != id);
+            }
+            let length = collection.scenes[target].items.len();
+            if target_index > length {
+                return Err(remember_invalid(
+                    handle,
+                    format!("source index {target_index} is out of range (0..={length})"),
+                ));
+            }
+            collection.scenes[target].items.insert(target_index, item);
+            Ok(())
+        }) {
+            Ok(()) => FERROUS_OK,
+            Err(code) => code,
+        }
     })
 }
 
-/// Shows or hides a source.
+/// Shows or hides a source. Any non-zero `visible` value means visible.
 ///
 /// # Safety
 /// `handle` must be live.
@@ -207,12 +701,34 @@ pub unsafe extern "C" fn ferrous_source_set_visible(
 ) -> FerrousCode {
     begin();
     guard(|| {
-        let _ = (id, visible);
-        stub(handle, "ferrous_source_set_visible")
+        // SAFETY: the caller guarantees the pointer contracts.
+        let handle = match unsafe { as_ref(handle) } {
+            Ok(handle) => handle,
+            Err(code) => return code,
+        };
+        let visible = visible != 0;
+        match handle.inner.mutate_collection(|collection| {
+            let (scene, item) = locate(collection, id)
+                .ok_or_else(|| remember_invalid(handle, format!("source id {id} was not found")))?;
+            collection.scenes[scene].items[item].visible = visible;
+            Ok(())
+        }) {
+            Ok(()) => FERROUS_OK,
+            Err(code) => code,
+        }
     })
 }
 
 /// Reads a source's current size and last error.
+///
+/// `width`/`height` receive the source's native size as last reported by the render thread, or
+/// 0/0 when it has not produced a frame yet. `out_error` receives a Rust-owned UTF-8 string when
+/// the engine reported a source error, otherwise null; free it with `ferrous_string_free`.
+///
+/// The id is validated against the collection first (`FERROUS_E_INVALID` for an unknown source).
+/// The size/error read then follows engine availability: `FERROUS_E_AGAIN` while an async start
+/// is still in flight, `FERROUS_E_BUSY` during a synchronous settings apply, and
+/// `FERROUS_E_NOT_RUNNING` after a failed start. All outputs are zeroed on failure.
 ///
 /// # Safety
 /// `handle` must be live; `width`/`height` must be writable or null; `out_error` must be
@@ -238,9 +754,51 @@ pub unsafe extern "C" fn ferrous_source_info(
         }
         if !out_error.is_null() {
             // SAFETY: writable per the contract.
-            unsafe { *out_error = ptr::null_mut() };
+            unsafe { *out_error = std::ptr::null_mut() };
         }
-        let _ = id;
-        stub(handle, "ferrous_source_info")
+        // SAFETY: the caller guarantees the pointer contracts.
+        let handle = match unsafe { as_ref(handle) } {
+            Ok(handle) => handle,
+            Err(code) => return code,
+        };
+        // Validate the id against the authoritative collection before asking the engine.
+        let known = {
+            let collection = handle.inner.collection.lock();
+            locate(&collection, id).is_some()
+        };
+        if !known {
+            return remember_invalid(handle, format!("source id {id} was not found"));
+        }
+        let info = match handle
+            .inner
+            .try_with_running(|engine| engine.source_info(id))
+        {
+            Ok(info) => info,
+            Err(code) => return code,
+        };
+        let Some(((source_width, source_height), error)) = info else {
+            return FERROUS_OK;
+        };
+        if !width.is_null() {
+            // SAFETY: writable per the contract.
+            unsafe { *width = source_width };
+        }
+        if !height.is_null() {
+            // SAFETY: writable per the contract.
+            unsafe { *height = source_height };
+        }
+        // SAFETY: out_error is null or writable per the contract.
+        let written = unsafe { write_optional_string(out_error, error.as_deref()) };
+        if written < 0 {
+            written
+        } else {
+            FERROUS_OK
+        }
     })
+}
+
+/// Records an invalid-argument error on both channels and returns `FERROUS_E_INVALID`.
+fn remember_invalid(handle: &FerrousEngine, message: impl Into<String>) -> FerrousCode {
+    remember_error(handle, message.into());
+    FERROUS_E_INVALID
 }

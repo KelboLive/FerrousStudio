@@ -131,7 +131,7 @@ typedef struct FerrousPreviewConfig {
 #define FERROUS_E_PANIC -5
 
 /**
- * Not implemented in this Phase 1 slice; see the crate README.
+ * Not implemented in this ABI slice; see the crate README.
  */
 #define FERROUS_E_UNSUPPORTED -6
 
@@ -295,11 +295,14 @@ FerrousCode ferrous_engine_apply_settings_async(struct FerrousEngine *handle, co
  * Replaces the scene collection from whole-collection UTF-8 JSON (the same format as
  * `collections/*.json`).
  *
- * The collection must contain at least one scene; `current` is clamped instead of rejected.
- * This is cheap and does not block on the render thread. It returns `FERROUS_E_AGAIN` while an
- * async start is still running and `FERROUS_E_BUSY` while the worker applies settings (or
- * another synchronous command holds the engine); retry after the corresponding event. For
- * per-scene edits use the `ferrous_scene_*` entry points (Phase 2).
+ * The collection must contain at least one scene and every source id must be non-zero and
+ * unique; `current` is clamped instead of rejected. This is cheap and does not block on the
+ * render thread: the FFI swaps its authoritative copy and `Engine::set_scenes` swaps the
+ * engine's `Arc` synchronously, while rendering picks the new collection up on its next frame.
+ * It returns `FERROUS_E_AGAIN` while an async start is still running and `FERROUS_E_BUSY` while
+ * the worker applies settings (or another synchronous command holds the engine); retry after the
+ * corresponding event. For per-scene edits use the `ferrous_scene_*` and `ferrous_source_*`
+ * entry points.
  *
  * # Safety
  * `handle` must be live; `json` must be a NUL-terminated UTF-8 string valid for the call.
@@ -549,6 +552,9 @@ void ferrous_preview_detach(struct FerrousEngine *handle);
 /**
  * Adds a scene at the end. `*out_index` receives its index on success.
  *
+ * The new scene becomes the last scene; the active scene is unchanged. `name` may be empty
+ * (the model allows it). On failure `*out_index` is set to 0.
+ *
  * # Safety
  * `handle` must be live; `name` must be NUL-terminated UTF-8; `out_index` writable or null.
  */
@@ -556,6 +562,11 @@ FerrousCode ferrous_scene_add(struct FerrousEngine *handle, const char *name, ui
 
 /**
  * Removes the scene at `index`.
+ *
+ * A collection always keeps at least one scene, so removing the only scene returns
+ * `FERROUS_E_INVALID` and changes nothing. The active scene is preserved by identity: removing
+ * a scene before it decrements `current`, and removing the active scene activates the scene that
+ * slides into its place (or the new last scene).
  *
  * # Safety
  * `handle` must be live.
@@ -571,7 +582,11 @@ FerrousCode ferrous_scene_remove(struct FerrousEngine *handle, uint32_t index);
 FerrousCode ferrous_scene_rename(struct FerrousEngine *handle, uint32_t index, const char *name);
 
 /**
- * Moves a scene within the list.
+ * Moves the scene at `from` so it ends up at `to` (both are indices in the current list).
+ *
+ * The active scene follows its scene: moving the active scene changes `current` to `to`, and
+ * moving another scene across it adjusts `current` so the same scene stays live. `from == to`
+ * is a successful no-op. Out-of-range indices return `FERROUS_E_INVALID` and change nothing.
  *
  * # Safety
  * `handle` must be live.
@@ -581,6 +596,8 @@ FerrousCode ferrous_scene_move(struct FerrousEngine *handle, uint32_t from, uint
 /**
  * Makes `index` the program (live) scene.
  *
+ * The engine reads `SceneCollection::current` on its next render frame.
+ *
  * # Safety
  * `handle` must be live.
  */
@@ -589,13 +606,25 @@ FerrousCode ferrous_scene_set_current(struct FerrousEngine *handle, uint32_t ind
 /**
  * Saves the collection to the active collection file.
  *
+ * **Not implemented in the FFI.** The handle does not know the shell's active collection path
+ * (the shell owns `collections/*.json` and `active.json`), so writing here would either touch a
+ * path the shell did not choose or duplicate the library layer. The shell should write the
+ * string returned by [`crate::ferrous_engine_collection_json`] atomically and keep its backup,
+ * exactly as `ferrous_core::SceneCollection::save` does. Returns `FERROUS_E_UNSUPPORTED`.
+ *
  * # Safety
  * `handle` must be live.
  */
 FerrousCode ferrous_scene_save(struct FerrousEngine *handle);
 
 /**
- * Adds a source from `item_json` to a scene; `*out_id` receives its stable item id.
+ * Adds a source from `item_json` to the end of scene `scene`; `*out_id` receives its stable id.
+ *
+ * `item_json` is an object such as
+ * `{"name":"Camera","source":{"kind":"color","bgra":[0,0,255,255],"width":640,"height":360},
+ * "visible":true,"transform":{"x":100,"y":50,"opacity":0.8}}`. `source` is required; every
+ * other field is optional (name defaults to the source kind's label, `visible` to true, the
+ * transform to the identity). Unknown fields are ignored. On failure `*out_id` is set to 0.
  *
  * # Safety
  * `handle` must be live; `item_json` must be NUL-terminated UTF-8; `out_id` writable or null.
@@ -603,7 +632,15 @@ FerrousCode ferrous_scene_save(struct FerrousEngine *handle);
 FerrousCode ferrous_source_add_json(struct FerrousEngine *handle, uint32_t scene, const char *item_json, uint64_t *out_id);
 
 /**
- * Replaces a source's item description.
+ * Updates a source's item description.
+ *
+ * The id comes from the `id` argument, not from `item_json`; the item keeps its id, position
+ * and scene. Only the fields present in `item_json` change:
+ * `name`, `source` (a whole `SourceConfig`, e.g. a new display/colour/audio variant), `visible`,
+ * `locked`, `keep_running`, and `transform`. `transform` is itself partial, so
+ * `{"transform":{"crop":[10,20,30,40]}}` or `{"transform":{"opacity":0.5}}` changes only those
+ * fields. Unknown fields are ignored. An unknown id returns `FERROUS_E_INVALID` and changes
+ * nothing.
  *
  * # Safety
  * `handle` must be live; `item_json` must be NUL-terminated UTF-8.
@@ -613,6 +650,10 @@ FerrousCode ferrous_source_update_json(struct FerrousEngine *handle, uint64_t id
 /**
  * Removes a source by its stable item id.
  *
+ * Its vertical-canvas placement is removed with it. Other sources are untouched (a `Clone` that
+ * pointed at the removed id will report a source error instead of silently retargeting). An
+ * unknown id returns `FERROUS_E_INVALID` and changes nothing.
+ *
  * # Safety
  * `handle` must be live.
  */
@@ -621,13 +662,19 @@ FerrousCode ferrous_source_remove(struct FerrousEngine *handle, uint64_t id);
 /**
  * Moves a source to `scene`/`index`.
  *
+ * `index` is the destination in the final list: 0..=length, where `length` appends. Moving
+ * within a scene therefore removes first and inserts second. The id and the active scene do not
+ * change. Moving to another scene drops the source's vertical placement (the new scene uses its
+ * automatic layout). An unknown id, unknown scene or out-of-range index returns
+ * `FERROUS_E_INVALID` and changes nothing.
+ *
  * # Safety
  * `handle` must be live.
  */
 FerrousCode ferrous_source_move(struct FerrousEngine *handle, uint64_t id, uint32_t scene, uint32_t index);
 
 /**
- * Shows or hides a source.
+ * Shows or hides a source. Any non-zero `visible` value means visible.
  *
  * # Safety
  * `handle` must be live.
@@ -636,6 +683,15 @@ FerrousCode ferrous_source_set_visible(struct FerrousEngine *handle, uint64_t id
 
 /**
  * Reads a source's current size and last error.
+ *
+ * `width`/`height` receive the source's native size as last reported by the render thread, or
+ * 0/0 when it has not produced a frame yet. `out_error` receives a Rust-owned UTF-8 string when
+ * the engine reported a source error, otherwise null; free it with `ferrous_string_free`.
+ *
+ * The id is validated against the collection first (`FERROUS_E_INVALID` for an unknown source).
+ * The size/error read then follows engine availability: `FERROUS_E_AGAIN` while an async start
+ * is still in flight, `FERROUS_E_BUSY` during a synchronous settings apply, and
+ * `FERROUS_E_NOT_RUNNING` after a failed start. All outputs are zeroed on failure.
  *
  * # Safety
  * `handle` must be live; `width`/`height` must be writable or null; `out_error` must be

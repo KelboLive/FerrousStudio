@@ -7,7 +7,8 @@
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 use std::ptr;
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use ferrous_ffi::*;
@@ -151,6 +152,50 @@ fn null_handles_and_pointers_are_rejected_without_crashing() {
         assert_eq!(ferrous_engine_scene_count(ptr::null_mut()), 0);
         assert_eq!(
             ferrous_engine_renderer(ptr::null_mut(), ptr::null_mut()),
+            FERROUS_E_INVALID
+        );
+
+        // Scene/source entry points reject a null handle without dereferencing anything.
+        assert_eq!(
+            ferrous_scene_add(ptr::null_mut(), ptr::null(), ptr::null_mut()),
+            FERROUS_E_INVALID
+        );
+        assert_eq!(ferrous_scene_remove(ptr::null_mut(), 0), FERROUS_E_INVALID);
+        assert_eq!(
+            ferrous_scene_rename(ptr::null_mut(), 0, ptr::null()),
+            FERROUS_E_INVALID
+        );
+        assert_eq!(ferrous_scene_move(ptr::null_mut(), 0, 1), FERROUS_E_INVALID);
+        assert_eq!(
+            ferrous_scene_set_current(ptr::null_mut(), 0),
+            FERROUS_E_INVALID
+        );
+        assert_eq!(ferrous_scene_save(ptr::null_mut()), FERROUS_E_INVALID);
+        assert_eq!(
+            ferrous_source_add_json(ptr::null_mut(), 0, ptr::null(), ptr::null_mut()),
+            FERROUS_E_INVALID
+        );
+        assert_eq!(
+            ferrous_source_update_json(ptr::null_mut(), 1, ptr::null()),
+            FERROUS_E_INVALID
+        );
+        assert_eq!(ferrous_source_remove(ptr::null_mut(), 1), FERROUS_E_INVALID);
+        assert_eq!(
+            ferrous_source_move(ptr::null_mut(), 1, 0, 0),
+            FERROUS_E_INVALID
+        );
+        assert_eq!(
+            ferrous_source_set_visible(ptr::null_mut(), 1, 1),
+            FERROUS_E_INVALID
+        );
+        assert_eq!(
+            ferrous_source_info(
+                ptr::null_mut(),
+                1,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut()
+            ),
             FERROUS_E_INVALID
         );
 
@@ -383,13 +428,16 @@ fn invalid_json_and_unsupported_calls_return_codes_not_panics() {
         // A null output is refused even for a live handle.
         assert_eq!(ferrous_engine_poll_event(handle, ptr::null_mut()), -1);
 
-        // Phase 2 entry points fail cleanly with a code.
+        // Scene CRUD is live; outputs/preview and the path-less scene save remain stubs.
         let name = CString::new("Second scene").unwrap();
         let mut index = 7u32;
         assert_eq!(
             ferrous_scene_add(handle, name.as_ptr(), &mut index),
-            FERROUS_E_UNSUPPORTED
+            FERROUS_OK
         );
+        assert_eq!(index, 1);
+        assert_eq!(ferrous_engine_scene_count(handle), 2);
+        assert_eq!(ferrous_scene_save(handle), FERROUS_E_UNSUPPORTED);
         assert_eq!(
             ferrous_record_start(handle, ptr::null_mut()),
             FERROUS_E_UNSUPPORTED
@@ -407,5 +455,500 @@ fn invalid_json_and_unsupported_calls_return_codes_not_panics() {
             ),
             FERROUS_E_AGAIN
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scene / source CRUD
+// ---------------------------------------------------------------------------
+
+/// Reads the FFI's authoritative collection as JSON.
+unsafe fn collection_value(handle: *mut FerrousEngine) -> serde_json::Value {
+    let mut out: *mut c_char = ptr::null_mut();
+    // SAFETY: the handle is live and `out` is writable.
+    assert_eq!(
+        unsafe { ferrous_engine_collection_json(handle, &mut out) },
+        FERROUS_OK
+    );
+    // SAFETY: `take_string` frees the Rust-owned string.
+    serde_json::from_str(&unsafe { take_string(out) }).expect("collection JSON")
+}
+
+fn find_item(collection: &serde_json::Value, id: u64) -> Option<&serde_json::Value> {
+    collection["scenes"]
+        .as_array()?
+        .iter()
+        .flat_map(|scene| scene["items"].as_array())
+        .flat_map(|items| items.iter())
+        .find(|item| item["id"].as_u64() == Some(id))
+}
+
+fn scene_names(collection: &serde_json::Value) -> Vec<String> {
+    collection["scenes"]
+        .as_array()
+        .expect("scenes array")
+        .iter()
+        .map(|scene| scene["name"].as_str().expect("scene name").to_owned())
+        .collect()
+}
+
+fn item_ids(collection: &serde_json::Value, scene: usize) -> Vec<u64> {
+    collection["scenes"].as_array().expect("scenes array")[scene]["items"]
+        .as_array()
+        .expect("items array")
+        .iter()
+        .map(|item| item["id"].as_u64().expect("item id"))
+        .collect()
+}
+
+#[test]
+fn scene_crud_validates_and_preserves_the_active_scene() {
+    let _serial = engine_lock();
+    // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
+    unsafe {
+        let engine = EngineHandle::create();
+        let handle = engine.ptr();
+        assert!(!handle.is_null(), "engine failed to start");
+        assert_eq!(ferrous_engine_scene_count(handle), 1);
+
+        let gaming = CString::new("Gaming").unwrap();
+        let brb = CString::new("BRB").unwrap();
+        let renamed = CString::new("Gaming 2").unwrap();
+        let mut index = 99u32;
+
+        assert_eq!(
+            ferrous_scene_add(handle, gaming.as_ptr(), &mut index),
+            FERROUS_OK
+        );
+        assert_eq!(index, 1);
+        assert_eq!(
+            ferrous_scene_add(handle, brb.as_ptr(), &mut index),
+            FERROUS_OK
+        );
+        assert_eq!(index, 2);
+        assert_eq!(ferrous_engine_scene_count(handle), 3);
+        assert_eq!(
+            ferrous_scene_rename(handle, 1, renamed.as_ptr()),
+            FERROUS_OK
+        );
+
+        // Rejected edits are no-ops.
+        let before = collection_value(handle);
+        assert_eq!(
+            ferrous_scene_add(handle, ptr::null(), &mut index),
+            FERROUS_E_INVALID
+        );
+        assert_eq!(
+            ferrous_scene_rename(handle, 99, renamed.as_ptr()),
+            FERROUS_E_INVALID
+        );
+        assert_eq!(ferrous_scene_remove(handle, 99), FERROUS_E_INVALID);
+        assert_eq!(ferrous_scene_move(handle, 0, 99), FERROUS_E_INVALID);
+        assert_eq!(ferrous_scene_move(handle, 99, 0), FERROUS_E_INVALID);
+        assert_eq!(ferrous_scene_set_current(handle, 99), FERROUS_E_INVALID);
+        assert_eq!(collection_value(handle), before);
+
+        // The active scene follows its scene through a reorder.
+        assert_eq!(ferrous_scene_set_current(handle, 2), FERROUS_OK);
+        assert_eq!(ferrous_scene_move(handle, 0, 2), FERROUS_OK);
+        let after_move = collection_value(handle);
+        assert_eq!(scene_names(&after_move), vec!["Gaming 2", "BRB", "Scene"]);
+        assert_eq!(after_move["current"], 1, "BRB stays the active scene");
+
+        assert_eq!(ferrous_scene_move(handle, 1, 1), FERROUS_OK);
+        assert_eq!(ferrous_scene_remove(handle, 0), FERROUS_OK);
+        let after_remove = collection_value(handle);
+        assert_eq!(scene_names(&after_remove), vec!["BRB", "Scene"]);
+        assert_eq!(after_remove["current"], 0, "BRB is still the active scene");
+
+        assert_eq!(ferrous_scene_remove(handle, 1), FERROUS_OK);
+        assert_eq!(ferrous_engine_scene_count(handle), 1);
+        // The collection may never lose its last scene.
+        assert_eq!(ferrous_scene_remove(handle, 0), FERROUS_E_INVALID);
+        assert_eq!(ferrous_engine_scene_count(handle), 1);
+        assert_eq!(ferrous_scene_set_current(handle, 0), FERROUS_OK);
+    }
+}
+
+#[test]
+fn source_crud_round_trips_configs_ids_and_collection_json() {
+    let _serial = engine_lock();
+    // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
+    unsafe {
+        let engine = EngineHandle::create();
+        let handle = engine.ptr();
+        assert!(!handle.is_null(), "engine failed to start");
+
+        let initial = collection_value(handle);
+        let default_id = initial["scenes"][0]["items"][0]["id"]
+            .as_u64()
+            .expect("the default source id");
+
+        let second_scene = CString::new("Second").unwrap();
+        let mut second_index = 0u32;
+        assert_eq!(
+            ferrous_scene_add(handle, second_scene.as_ptr(), &mut second_index),
+            FERROUS_OK
+        );
+        assert_eq!(second_index, 1);
+
+        // Colour source: name, source config, visibility and a full transform.
+        let color = CString::new(
+            r#"{"name":"Red","source":{"kind":"color","bgra":[0,0,255,255],"width":10,"height":20},"visible":false,"transform":{"x":10.0,"y":20.0,"scale_x":2.0,"scale_y":3.0,"crop":[1,2,3,4],"opacity":0.5}}"#,
+        )
+        .unwrap();
+        let mut color_id = 0u64;
+        assert_eq!(
+            ferrous_source_add_json(handle, 0, color.as_ptr(), &mut color_id),
+            FERROUS_OK
+        );
+        assert_ne!(color_id, 0);
+        let collection = collection_value(handle);
+        let item = find_item(&collection, color_id).expect("the added source");
+        assert_eq!(item["name"], "Red");
+        assert_eq!(item["visible"], false);
+        assert_eq!(item["source"]["kind"], "color");
+        assert_eq!(item["source"]["bgra"], serde_json::json!([0, 0, 255, 255]));
+        assert_eq!(item["transform"]["crop"], serde_json::json!([1, 2, 3, 4]));
+        assert_eq!(item["transform"]["opacity"], 0.5);
+
+        // Partial update: replace the config, keep the transform fields we did not send.
+        let update = CString::new(
+            r#"{"name":"Bars","source":{"kind":"test_pattern","width":32,"height":18},"visible":true,"transform":{"opacity":1.0,"crop":[0,0,0,0]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            ferrous_source_update_json(handle, color_id, update.as_ptr()),
+            FERROUS_OK
+        );
+        let collection = collection_value(handle);
+        let item = find_item(&collection, color_id).expect("the updated source");
+        assert_eq!(item["name"], "Bars");
+        assert_eq!(item["visible"], true);
+        assert_eq!(item["source"]["kind"], "test_pattern");
+        assert_eq!(item["source"]["width"], 32);
+        assert_eq!(item["transform"]["opacity"], 1.0);
+        assert_eq!(item["transform"]["crop"], serde_json::json!([0, 0, 0, 0]));
+        assert_eq!(item["transform"]["x"], 10.0, "untouched fields are kept");
+        assert_eq!(item["transform"]["scale_x"], 2.0);
+
+        // Representative DisplayCapture and audio variants round-trip too.
+        let display = CString::new(
+            r#"{"name":"Screen","source":{"kind":"display_capture","monitor_index":0,"capture_cursor":true}}"#,
+        )
+        .unwrap();
+        let mut display_id = 0u64;
+        assert_eq!(
+            ferrous_source_add_json(handle, 0, display.as_ptr(), &mut display_id),
+            FERROUS_OK
+        );
+        let audio = CString::new(
+            r#"{"name":"Game audio","source":{"kind":"application_audio","process":"ferrous-test-not-running.exe"}}"#,
+        )
+        .unwrap();
+        let mut audio_id = 0u64;
+        assert_eq!(
+            ferrous_source_add_json(handle, 0, audio.as_ptr(), &mut audio_id),
+            FERROUS_OK
+        );
+        let collection = collection_value(handle);
+        assert_eq!(
+            find_item(&collection, display_id).expect("display")["source"]["kind"],
+            "display_capture"
+        );
+        assert_eq!(
+            find_item(&collection, audio_id).expect("audio")["source"]["kind"],
+            "application_audio"
+        );
+
+        // Reorder within a scene: remove first, then insert at the destination.
+        assert_eq!(ferrous_source_move(handle, color_id, 0, 2), FERROUS_OK);
+        assert_eq!(
+            item_ids(&collection_value(handle), 0),
+            vec![default_id, display_id, color_id, audio_id]
+        );
+
+        // Move across scenes; the id is stable and the target index may append.
+        assert_eq!(ferrous_source_move(handle, display_id, 1, 0), FERROUS_OK);
+        let collection = collection_value(handle);
+        assert_eq!(
+            item_ids(&collection, 0),
+            vec![default_id, color_id, audio_id]
+        );
+        assert_eq!(item_ids(&collection, 1), vec![display_id]);
+        assert_eq!(ferrous_source_move(handle, audio_id, 1, 1), FERROUS_OK);
+        assert_eq!(
+            item_ids(&collection_value(handle), 1),
+            vec![display_id, audio_id]
+        );
+
+        // Visibility is a plain toggle.
+        assert_eq!(ferrous_source_set_visible(handle, color_id, 0), FERROUS_OK);
+        assert_eq!(
+            find_item(&collection_value(handle), color_id).unwrap()["visible"],
+            false
+        );
+        assert_eq!(ferrous_source_set_visible(handle, color_id, 1), FERROUS_OK);
+        assert_eq!(
+            find_item(&collection_value(handle), color_id).unwrap()["visible"],
+            true
+        );
+
+        // Unknown ids/indices, malformed JSON and invalid transforms change nothing.
+        let before = collection_value(handle);
+        let bad_id = 9_999_999u64;
+        let mut rejected_id = 77u64;
+        let missing_source = CString::new(r#"{"name":"No source"}"#).unwrap();
+        assert_eq!(
+            ferrous_source_add_json(handle, 0, missing_source.as_ptr(), &mut rejected_id),
+            FERROUS_E_INVALID
+        );
+        assert_eq!(rejected_id, 0);
+        let broken = CString::new("{ this is not json").unwrap();
+        assert_eq!(
+            ferrous_source_add_json(handle, 0, broken.as_ptr(), &mut rejected_id),
+            FERROUS_E_INVALID
+        );
+        assert_eq!(rejected_id, 0);
+        assert_eq!(
+            ferrous_source_add_json(handle, 99, color.as_ptr(), &mut rejected_id),
+            FERROUS_E_INVALID
+        );
+        assert_eq!(rejected_id, 0);
+        assert_eq!(
+            ferrous_source_update_json(handle, bad_id, update.as_ptr()),
+            FERROUS_E_INVALID
+        );
+        assert_eq!(ferrous_source_remove(handle, bad_id), FERROUS_E_INVALID);
+        assert_eq!(ferrous_source_move(handle, bad_id, 0, 0), FERROUS_E_INVALID);
+        assert_eq!(
+            ferrous_source_set_visible(handle, bad_id, 1),
+            FERROUS_E_INVALID
+        );
+        assert_eq!(
+            ferrous_source_move(handle, color_id, 0, 99),
+            FERROUS_E_INVALID
+        );
+        assert_eq!(
+            ferrous_source_move(handle, color_id, 99, 0),
+            FERROUS_E_INVALID
+        );
+        let bad_opacity = CString::new(r#"{"transform":{"opacity":2.0}}"#).unwrap();
+        assert_eq!(
+            ferrous_source_update_json(handle, color_id, bad_opacity.as_ptr()),
+            FERROUS_E_INVALID
+        );
+        assert_eq!(
+            collection_value(handle),
+            before,
+            "rejected edits are no-ops"
+        );
+
+        // source_info answers for a known id and zeroes its outputs for an unknown one.
+        let (mut width, mut height) = (123u32, 456u32);
+        let mut error: *mut c_char = ptr::null_mut();
+        assert_eq!(
+            ferrous_source_info(handle, color_id, &mut width, &mut height, &mut error),
+            FERROUS_OK
+        );
+        if !error.is_null() {
+            // SAFETY: the ABI returned a Rust-owned string.
+            let _ = take_string(error);
+        }
+        let (mut width, mut height) = (1u32, 2u32);
+        let mut error: *mut c_char = ptr::null_mut();
+        assert_eq!(
+            ferrous_source_info(handle, bad_id, &mut width, &mut height, &mut error),
+            FERROUS_E_INVALID
+        );
+        assert_eq!((width, height), (0, 0));
+        assert!(error.is_null());
+
+        // Collection JSON round-trips through the model and back through set_collection.
+        let mut json_out: *mut c_char = ptr::null_mut();
+        assert_eq!(
+            ferrous_engine_collection_json(handle, &mut json_out),
+            FERROUS_OK
+        );
+        // SAFETY: Rust-owned string.
+        let text = take_string(json_out);
+        let parsed: ferrous_core::SceneCollection =
+            serde_json::from_str(&text).expect("collection JSON decodes as the model");
+        assert_eq!(parsed.scenes.len(), 2);
+        assert_eq!(parsed.current, 0);
+        let round_tripped = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(round_tripped, collection_value(handle));
+        let text = CString::new(text).unwrap();
+        assert_eq!(
+            ferrous_engine_set_collection(handle, text.as_ptr()),
+            FERROUS_OK
+        );
+        assert_eq!(collection_value(handle), round_tripped);
+
+        // Duplicate ids are rejected before they can make id-based CRUD ambiguous.
+        let duplicate_ids = CString::new(
+            r#"{"scenes":[
+                {"name":"A","items":[{"id":5,"name":"one","source":{"kind":"color","bgra":[0,0,0,255],"width":1,"height":1},"visible":true,"transform":{"x":0,"y":0,"scale_x":1,"scale_y":1}}]},
+                {"name":"B","items":[{"id":5,"name":"two","source":{"kind":"color","bgra":[0,0,0,255],"width":1,"height":1},"visible":true,"transform":{"x":0,"y":0,"scale_x":1,"scale_y":1}}]}
+            ],"current":0}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            ferrous_engine_set_collection(handle, duplicate_ids.as_ptr()),
+            FERROUS_E_INVALID
+        );
+        assert_eq!(collection_value(handle), round_tripped);
+
+        // Removing a known source, then the same id is unknown.
+        assert_eq!(ferrous_source_remove(handle, color_id), FERROUS_OK);
+        assert!(find_item(&collection_value(handle), color_id).is_none());
+        assert_eq!(ferrous_source_remove(handle, color_id), FERROUS_E_INVALID);
+
+        // A hand-written collection without the private next_id counter still gets fresh,
+        // non-conflicting ids from the FFI instead of reusing id 41 (or the reserved id 0).
+        let low_counter = CString::new(
+            r#"{"scenes":[{"name":"Manual","items":[{"id":41,"name":"one","source":{"kind":"color","bgra":[1,2,3,255],"width":1,"height":1},"visible":true,"transform":{"x":0,"y":0,"scale_x":1,"scale_y":1}}]}],"current":0}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            ferrous_engine_set_collection(handle, low_counter.as_ptr()),
+            FERROUS_OK
+        );
+        let mut fresh_id = 0u64;
+        assert_eq!(
+            ferrous_source_add_json(handle, 0, color.as_ptr(), &mut fresh_id),
+            FERROUS_OK
+        );
+        assert_ne!(fresh_id, 0);
+        assert_ne!(fresh_id, 41);
+        assert_eq!(item_ids(&collection_value(handle), 0), vec![41, fresh_id]);
+    }
+}
+
+/// A raw handle sent to the polling thread. `FerrousEngine` is documented `Send + Sync`; the
+/// pointer is only used while the main test thread keeps the handle alive.
+struct SendHandle(*mut FerrousEngine);
+// SAFETY: the ABI handle is Send + Sync (asserted in the crate) and the join below orders the
+// poller before `EngineHandle::drop`.
+unsafe impl Send for SendHandle {}
+
+impl SendHandle {
+    /// Reads the pointer inside the closure's captured wrapper, keeping the whole `SendHandle`
+    /// in the closure (a raw-pointer field alone is not `Send` under Rust 2021 capture rules).
+    fn get(&self) -> *mut FerrousEngine {
+        self.0
+    }
+}
+
+/// A polling thread that is stopped and joined on drop, including when an assertion unwinds.
+/// That ordering matters: the engine handle is destroyed only after every user of it is gone.
+struct Poller {
+    stop: Arc<AtomicBool>,
+    polls: Arc<AtomicUsize>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Poller {
+    fn start(handle: *mut FerrousEngine) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let thread_stop = Arc::clone(&stop);
+        let thread_polls = Arc::clone(&polls);
+        let handle = SendHandle(handle);
+        let join = std::thread::spawn(move || {
+            let handle = handle.get();
+            while !thread_stop.load(Ordering::Relaxed) {
+                let mut event = empty_event();
+                // SAFETY: the handle is alive until this thread is joined (see `Drop`).
+                let code = unsafe { ferrous_engine_poll_event(handle, &mut event) };
+                assert!(code >= 0, "poll_event returned {code}");
+                if code == 1 && !event.payload_json.is_null() {
+                    // SAFETY: the event payload is Rust-owned.
+                    unsafe { ferrous_string_free(event.payload_json) };
+                }
+                let mut status: *mut c_char = ptr::null_mut();
+                // SAFETY: the handle is alive until this thread is joined.
+                let code = unsafe { ferrous_engine_status_json(handle, &mut status) };
+                assert_eq!(code, FERROUS_OK);
+                if !status.is_null() {
+                    // SAFETY: Rust-owned string.
+                    unsafe { ferrous_string_free(status) };
+                }
+                thread_polls.fetch_add(1, Ordering::Relaxed);
+                std::thread::yield_now();
+            }
+        });
+        Self {
+            stop,
+            polls,
+            join: Some(join),
+        }
+    }
+
+    /// Stops the thread, joins it, and returns how many poll iterations it completed.
+    fn finish(mut self) -> usize {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(join) = self.join.take() {
+            join.join().expect("poller thread");
+        }
+        self.polls.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for Poller {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+#[test]
+fn concurrent_poll_and_status_during_mutations() {
+    let _serial = engine_lock();
+    // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
+    unsafe {
+        let engine = EngineHandle::create();
+        let handle = engine.ptr();
+        assert!(!handle.is_null(), "engine failed to start");
+
+        let poller = Poller::start(handle);
+
+        let name = CString::new("Concurrent").unwrap();
+        let source = CString::new(
+            r#"{"name":"Concurrent color","source":{"kind":"color","bgra":[0,255,0,255],"width":8,"height":8}}"#,
+        )
+        .unwrap();
+        let update = CString::new(r#"{"transform":{"opacity":0.25}}"#).unwrap();
+        for round in 0..32u32 {
+            let mut scene = 0u32;
+            assert_eq!(
+                ferrous_scene_add(handle, name.as_ptr(), &mut scene),
+                FERROUS_OK
+            );
+            let mut id = 0u64;
+            assert_eq!(
+                ferrous_source_add_json(handle, 0, source.as_ptr(), &mut id),
+                FERROUS_OK
+            );
+            assert_eq!(
+                ferrous_source_set_visible(handle, id, (round % 2) as u8),
+                FERROUS_OK
+            );
+            assert_eq!(
+                ferrous_source_update_json(handle, id, update.as_ptr()),
+                FERROUS_OK
+            );
+            assert_eq!(ferrous_source_move(handle, id, scene, 0), FERROUS_OK);
+            assert_eq!(ferrous_scene_set_current(handle, scene), FERROUS_OK);
+            assert_eq!(ferrous_scene_move(handle, scene, 0), FERROUS_OK);
+            assert_eq!(ferrous_source_remove(handle, id), FERROUS_OK);
+            assert_eq!(ferrous_scene_remove(handle, 0), FERROUS_OK);
+        }
+
+        let polls = poller.finish();
+        assert!(polls > 0, "the poller made progress");
+        assert_eq!(ferrous_engine_scene_count(handle), 1);
     }
 }

@@ -1,16 +1,18 @@
 //! C ABI for the Ferrous engine.
 //!
-//! This crate is the Phase 1 vertical slice of the Qt shell boundary described in
-//! `docs/QT-ENGINE-ABI.md`: an opaque `FerrousEngine` handle, JSON-in/JSON-out for rich values,
-//! flat `#[repr(C)]` structs only, and no Rust panic ever crossing into C or C++.
+//! This crate is the Qt shell boundary described in `docs/QT-ENGINE-ABI.md`: an opaque
+//! `FerrousEngine` handle, JSON-in/JSON-out for rich values, flat `#[repr(C)]` structs only, and
+//! no Rust panic ever crossing into C or C++.
 //!
 //! # Threading
-//! The handle is `Send + Sync`. Cheap calls (JSON getters, scene count, preview pull) may come
-//! from any thread; blocking calls (`ferrous_engine_create`, `ferrous_engine_apply_settings`,
-//! and in Phase 2 output starts) belong on a worker thread. Only one command runs at a time.
-//! `ferrous_engine_start_async` and `ferrous_engine_apply_settings_async` run the blocking part
-//! on a handle-owned worker and signal completion with an event, so the Qt GUI thread never
-//! waits for the ~1 s pipeline change.
+//! The handle is `Send + Sync`. Cheap calls (JSON getters, scene/source queries and mutations,
+//! preview pull) may come from any thread; blocking calls (`ferrous_engine_create`,
+//! `ferrous_engine_apply_settings`, and in Phase 2 output starts) belong on a worker thread.
+//! Only one command runs at a time. `ferrous_engine_start_async` and
+//! `ferrous_engine_apply_settings_async` run the blocking part on a handle-owned worker and
+//! signal completion with an event, so the Qt GUI thread never waits for the ~1 s pipeline
+//! change. Scene/source mutations publish the new collection synchronously; rendering picks it
+//! up on the next frame.
 //!
 //! # Ownership
 //! - `FerrousEngine*` is created by [`ferrous_engine_create`] or

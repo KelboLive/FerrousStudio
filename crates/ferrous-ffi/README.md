@@ -1,6 +1,6 @@
 # ferrous-ffi
 
-The C ABI between the Qt shell and the Rust engine (Phase 1 of `docs/QT-ENGINE-ABI.md`).
+The C ABI between the Qt shell and the Rust engine (`docs/QT-ENGINE-ABI.md`).
 The header is [`include/ferrous.h`](include/ferrous.h); the DLL is `ferrous_ffi.dll`.
 
 This crate owns no UI and no configuration files. It wraps `ferrous_engine::Engine` in an opaque
@@ -113,15 +113,66 @@ for the ~1 s engine start or a video/audio pipeline restart.
   without blocking; retry after the next completion event.
 - While the worker applies settings it moves the engine to an internal `applying` state, so
   `ferrous_engine_poll_event` and `ferrous_engine_status_json` stay non-blocking. Calls that
-  need the engine itself (`settings_json`, `renderer`, `set_collection`) return
-  `FERROUS_E_BUSY` until the settings event arrives (and also while a synchronous command holds
-  the engine).
+  need the engine itself (`settings_json`, `renderer`, `set_collection`, and the
+  scene/source mutations) return `FERROUS_E_BUSY` until the settings event arrives (and also
+  while a synchronous command holds the engine).
 - `ferrous_engine_destroy` stops the worker's queue and joins the worker before freeing the
   handle, so it waits for an in-flight start/apply (about a second). Do not destroy the handle
   concurrently with another call.
 
 Synchronous `ferrous_engine_create` / `ferrous_engine_apply_settings` keep their Phase 1
 behaviour and are still available for callers that already use a worker thread.
+
+## Scenes and sources
+
+The handle keeps the authoritative `ferrous_core::SceneCollection` loaded by
+`ferrous_engine_set_collection`. The per-scene and per-source calls edit that copy and publish
+the result through the same `Engine::set_scenes` path; there is no second, partial update path
+inside the engine.
+
+| Call | Purpose |
+|---|---|
+| `ferrous_scene_add(handle, name, &index)` | Append a scene, returning its index. |
+| `ferrous_scene_remove(handle, index)` | Remove a scene, keeping at least one. |
+| `ferrous_scene_rename(handle, index, name)` | Rename a scene. |
+| `ferrous_scene_move(handle, from, to)` | Move a scene to a final index. |
+| `ferrous_scene_set_current(handle, index)` | Make a scene the program/live scene. |
+| `ferrous_engine_scene_count(handle)` | Read the scene count. |
+| `ferrous_engine_collection_json(handle, &json)` | Read the whole collection as JSON. |
+| `ferrous_source_add_json(handle, scene, item_json, &id)` | Add a source, returning its stable id. |
+| `ferrous_source_update_json(handle, id, item_json)` | Update name/config/visibility/transform. |
+| `ferrous_source_remove(handle, id)` | Remove a source and its vertical placement. |
+| `ferrous_source_move(handle, id, scene, index)` | Move/reorder by stable id. |
+| `ferrous_source_set_visible(handle, id, visible)` | Show or hide a source. |
+| `ferrous_source_info(handle, id, &w, &h, &error)` | Read native size and last source error. |
+
+**Ids and indices.** Scene indices are positions in `SceneCollection::scenes` and change when a
+scene is moved or removed. Source ids are the model's stable `u64` `SceneItem::id` values: adding
+allocates a fresh id, and rename/config/visibility/transform/move/remove-by-id never change it.
+Indices and ids are validated before any mutation. Out-of-range indices, unknown ids, malformed
+JSON, a missing `source` object, an invalid opacity (outside `0.0..=1.0`) or a non-finite
+transform number return `FERROUS_E_INVALID` with a precise message, and change nothing.
+
+**`item_json`.** `ferrous_source_add_json` requires `source`; `name`, `visible`, `locked`,
+`keep_running` and `transform` are optional (name defaults to the source kind's label, visible to
+true, transform to identity). `ferrous_source_update_json` only changes the fields present, and
+its `transform` is itself a patch, so `{"transform":{"crop":[1,2,3,4]}}` or
+`{"transform":{"opacity":0.5}}` updates one field without resending the rest. `source` is a whole
+`SourceConfig`, covering every serde variant (display, window, game, image, colour, text, scene,
+clone, browser, link, plugin, media, application audio, …).
+
+**Synchronous publication.** Every mutation is synchronous: on `FERROUS_OK` the FFI's
+authoritative collection *and* the engine's `Arc<SceneCollection>` already hold the new value.
+Pixels are still produced asynchronously; the render thread sees the new collection on its next
+frame. Calls return `FERROUS_E_AGAIN` while an async start is still in flight,
+`FERROUS_E_BUSY` while a synchronous settings apply (or another long synchronous command) owns
+the engine, and `FERROUS_E_NOT_RUNNING` after a failed start. A mutation waits briefly (50 ms)
+for short lock holders such as `ferrous_engine_poll_event`/status polling, so a 60 Hz GUI timer
+does not cause spurious busy errors.
+
+`ferrous_scene_save` remains unsupported: the FFI does not know the shell's active collection
+path. Write the string from `ferrous_engine_collection_json` atomically (and keep a backup) in
+the shell, where `collections/*.json` and `active.json` already live.
 
 ## Ownership
 
@@ -184,12 +235,12 @@ Every fallible call returns a `FerrousCode`. `FERROUS_OK` is 0; errors are negat
 
 | Code | Meaning |
 |---|---|
-| `FERROUS_E_INVALID` (-1) | Null pointer, malformed UTF-8, bad JSON, value out of range. Nothing changed. |
+| `FERROUS_E_INVALID` (-1) | Null pointer, malformed UTF-8, bad JSON, unknown scene index/source id, value out of range. Nothing changed. |
 | `FERROUS_E_NOT_RUNNING` (-2) | The engine failed to start, or has been destroyed. |
-| `FERROUS_E_BUSY` (-3) | The worker is applying settings, or the async job queue is full. Retry after the next event. |
+| `FERROUS_E_BUSY` (-3) | The worker is applying settings, a synchronous command holds the engine, or the async job queue is full. Retry after the next event. |
 | `FERROUS_E_ENGINE` (-4) | The engine failed; see the message. |
 | `FERROUS_E_PANIC` (-5) | A Rust panic was caught; the call had no effect. |
-| `FERROUS_E_UNSUPPORTED` (-6) | Not implemented in this Phase 1 slice. |
+| `FERROUS_E_UNSUPPORTED` (-6) | Not implemented in this ABI slice (outputs, preview, `ferrous_scene_save`). |
 | `FERROUS_E_TIMEOUT` (-7) | Reserved. |
 | `FERROUS_E_AGAIN` (-8) | No data ready yet, or the async start is still in progress. Retry after the start event. |
 
@@ -204,8 +255,12 @@ Messages are available two ways:
 ## Threading
 
 - The handle is thread-safe; commands are serialised internally.
-- Cheap calls (JSON getters, `ferrous_engine_scene_count`, status, event poll, preview pull) may
-  run on the Qt GUI thread.
+- Cheap calls (JSON getters, scene/source queries and mutations, `ferrous_engine_scene_count`,
+  status, event poll, preview pull) may run on the Qt GUI thread.
+- Scene/source mutations are synchronous but cheap: they clone the collection once and publish
+  it to the engine before returning. They may be called while a poller runs on another thread;
+  short lock contention is absorbed, and a long synchronous settings apply returns
+  `FERROUS_E_BUSY` instead of blocking the GUI.
 - Blocking calls (`ferrous_engine_create`, synchronous `ferrous_engine_apply_settings`, and in
   Phase 2 output starts) belong on a worker thread. The `*_async` forms do that work internally.
 - `ferrous_engine_poll_event` drains and pops one event; call it from one timer/thread. It never
@@ -219,22 +274,28 @@ Implemented against the real `ferrous_engine::Engine`:
 - ABI/version strings (`ferrous_abi_version`, `ferrous_version_string`);
 - `ferrous_engine_create` / `ferrous_engine_start_async` / `ferrous_engine_destroy`;
 - `ferrous_engine_apply_settings` and `ferrous_engine_apply_settings_async`;
-- `ferrous_engine_set_collection` (validates, clamps `current`, pushes `Engine::set_scenes`);
+- `ferrous_engine_set_collection` (validates scenes and source ids, clamps `current`, pushes
+  `Engine::set_scenes`);
+- scene CRUD (`ferrous_scene_add`, `_remove`, `_rename`, `_move`, `_set_current`) with the
+  current scene preserved by identity;
+- source CRUD (`ferrous_source_add_json`, `_update_json`, `_remove`, `_move`, `_set_visible`,
+  `_info`) with model-stable `u64` ids, partial transform/crop/opacity updates, and the same
+  synchronous `set_scenes` publication;
 - `ferrous_engine_settings_json`, `ferrous_engine_collection_json`,
   `ferrous_engine_scene_count`, `ferrous_engine_status_json` (includes `state`/`ready`),
   `ferrous_engine_renderer`;
 - `ferrous_engine_poll_event` with the real bounded event queue and stable event codes;
 - error plumbing (`ferrous_engine_last_error`, `ferrous_last_error`, `ferrous_string_free`).
 
-Clearly marked TODO stubs (declared with their final signatures, returning
-`FERROUS_E_UNSUPPORTED`; `ferrous_preview_copy_rgba` returns `FERROUS_E_AGAIN` because the shell
-polls it every frame):
+Clearly marked TODO stubs (declared with their final signatures):
 
-- scene and source CRUD (`ferrous_scene_*`, `ferrous_source_*`);
+- `ferrous_scene_save` returns `FERROUS_E_UNSUPPORTED`: the FFI has no active collection path;
+  write `ferrous_engine_collection_json` in the shell instead;
 - outputs (`ferrous_record_*`, `ferrous_stream_*`, `ferrous_replay_*`, `ferrous_vcam_*`,
-  `ferrous_outputs_get_json`);
-- preview (`ferrous_preview_set_config`, `_copy_rgba`, `_attach_hwnd`, `_resize`,
-  `_set_visible`, `_detach`).
+  `ferrous_outputs_get_json`) return `FERROUS_E_UNSUPPORTED`;
+- preview (`ferrous_preview_set_config` and the attach/resize/visible controls) return
+  `FERROUS_E_UNSUPPORTED`; `ferrous_preview_copy_rgba` returns `FERROUS_E_AGAIN` because the
+  shell polls it every frame.
 
 No audio, callback, shared-texture or log bridge entry points are exposed yet.
 
@@ -247,7 +308,9 @@ cargo fmt -p ferrous-ffi --check
 ```
 
 Unit tests cover event mapping, queue ordering and overflow accounting. Integration tests cover
-null/error paths, the sync lifecycle, and async start + settings completion events. Tests that
-start a real engine (render, audio and Link threads) are serialised so they do not stack; expect
-them to take a few seconds. They use in-memory defaults and do not read or write
-`%APPDATA%\Ferrous Studio`.
+null/error paths, the sync lifecycle, async start + settings completion events, scene CRUD and
+active-scene preservation, source config/id round-trips (colour, test pattern, display capture,
+application audio), collection JSON round-trip/validation, and concurrent polling during
+mutations. Tests that start a real engine (render, audio and Link threads) are serialised so they
+do not stack; expect them to take a few seconds each. They use in-memory defaults and do not read
+or write `%APPDATA%\Ferrous Studio`.
