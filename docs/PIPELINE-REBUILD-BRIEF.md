@@ -692,7 +692,7 @@ Environment:
 |---|---|---|---|
 | P0-1 encoder sharing | open | | |
 | P0-2 remove canvas copy | open | | |
-| P0-3 NVENC async/pool | open | | |
+| P0-3 NVENC async/pool | done (sync half) | 30058a6 | Pool 27→13 at 4K (−174 MB, 320→154 MiB); first packet 209 ms vs 415 ms; live 2/5 slots; `begin` scans all slots; DTS monotonic; async protocol documented, not enabled. |
 | P0-4 GPU media frames | open | | |
 | P0-5 browser frames | open | | |
 | P0-6 compose at output res | open | | |
