@@ -34,10 +34,9 @@ source tree (for example its vendored dependencies). Only OBS's own GPL-2.0-or-l
 - Copyright: (c) 2018-2021 Emil Ernerfeldt and the egui contributors.
 
 `vendor/egui-winit/` is a vendored copy of the `egui-winit` 0.37.0 crate, locally modified so
-pointer-move repaints are coalesced to at most one per 16 ms (drags still repaint immediately) and
-the newest pointer position is delivered on the next due frame. The change is marked with
-`Ferrous patch` comments and described in `vendor/egui-winit/FERROUS-PATCH.md`; everything else is
-upstream.
+pointer motion no longer forces a repaint per event: the newest position is delivered on the next
+frame the app schedules (drags still repaint immediately). The change is marked with `Ferrous
+patch` comments and described in `vendor/egui-winit/FERROUS-PATCH.md`; everything else is upstream.
 
 The license texts are at `vendor/egui-winit/LICENSE-MIT` and `vendor/egui-winit/LICENSE-APACHE`.
 Both MIT and Apache-2.0 are compatible with Ferrous Studio's GPL-3.0 distribution.
