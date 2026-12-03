@@ -19,6 +19,10 @@ is already the language here. Change what the pipeline does, then measure.
 > surpass OBS rather than match it — one conversion feeding many encoders, damage/tile compositing,
 > static-layer atlases, filter-chain fusion, held-frame capture, GPU-resident media, on-demand
 > browser frames, plugin isolation and auto-tune. Read it after the P0/P1 catch-up work.
+>
+> **Binding constraint:** [`GPU-BUDGET.md`](GPU-BUDGET.md). No task may raise app GPU usage. It
+> classifies every P/B/S/U task and rejects the CPU→GPU offloads (nested scenes on the GPU, GPU
+> transitions, content-aware probing, multi-adapter) under this budget.
 
 ---
 
@@ -122,7 +126,7 @@ readback choice (NV12/JPEG-YUV/BGRA/none), GPU preview, memoised static scenes, 
 | O5 duplicate encodes | **Applies** | `start_zero_copy` creates one encoder per output; no dedup. Stream + record both on in-process NVENC = two sessions, two copies. |
 | O6 HW media download | **Fixed (P0-4)** | MF now publishes the decoder's NV12 surface as a shared BGRA ring slot via the D3D11 video processor (no staging, no `Map`); 4K60 probe: 0 readbacks/s, ~3–8 % CPU, 60 fps. FFmpeg-only formats remain a documented CPU pipe. |
 | O10 filter chain RTs | **Partial** | `gpufx.rs` runs one full-screen pass per filter with pooled intermediates; no fusion. Per-filter uniform buffer + bind group per frame (see `PERFORMANCE-AUDIT.md`). |
-| O11 NVENC sync/buffers | **Applies** | `init.enableEncodeAsync = 0`; `lookahead = 20` for recordings; pool = `4 + lookahead + bframes` (27 NV12 textures at 4K ≈ 335 MB). |
+| O11 NVENC sync/buffers | **Partially fixed (P0-3)** | Async is still off (`enableEncodeAsync = 0`), but the pool is now `bframes + lookahead + 2` (13 NV12 textures at 4K ≈ 154 MiB, was 27/320 MiB), look-ahead defaults to 8 for recordings and 0 for live, and `begin` scans all slots. First packet ~209 ms vs ~415 ms. Async remains needs-proof. |
 | O1 async API for media/browser | **Partial** | Capture has GPU frames; `VideoFrame` also has a `gpu` variant. Media and browser still produce CPU planes and upload. |
 | Browser cost | **Applies, different shape** | Browser source uses CDP `Page.startScreencast` lossless WebP (PNG fallback), decoded on the CPU every frame (`browser.rs`). P0-5 now switches opaque pages to JPEG q95 after 8 opaque frames, dedups identical payloads and reuses buffers. OBS's CEF shared-texture path is still not used (D7). |
 | O13 WGC | **Solved/acceptable** | Accept-then-copy; no 2× delivery; no copy for dropped frames. |
@@ -243,6 +247,8 @@ Current: CDP screencast PNG → CPU decode → BGRA upload, per frame. Options:
 critical path.
 
 ### D8. Measurement harness
+
+**Landed (6f518c6):** `PipelineCounters` (passes, copies, readbacks, blits, submits, sessions, VRAM), the `FERROUS_PERF_LOG` `pipe/frame` line, `Engine::pipeline_counters()` and `render_bench` reporting. The remaining D8 work is the CI budget mode in P2-4 and per-engine %/p50–p95 latency, which need the external sampler or PIX.
 
 Add a repeatable "pipeline budget" mode that reports, per frame:
 
@@ -389,6 +395,8 @@ one-line Result.
 
 #### [ ] P1-5 — Nested scenes on the GPU
 
+> **Deferred by `GPU-BUDGET.md`:** a GPU nested-scene pass is classified as needs-proof/rejected because it can raise 3D work and VRAM. Do not start it without a measured product decision; the CPU path stays the correctness reference.
+
 - **Why:** `compose_nested` CPU-composes at full canvas size and uploads every frame; largest
   structural cost for PiP/scene-in-scene.
 - **Where:** `ferrous-engine/src/lib.rs` `compose_nested`; `ferrous-render/src/lib.rs`
@@ -410,6 +418,8 @@ one-line Result.
 - **Verify:** frames-in-flight/pipeline stats; GPU time with multiview open; render bench.
 
 #### [ ] P1-7 — GPU transitions
+
+> **Deferred by `GPU-BUDGET.md`:** a GPU transition pass is classified as needs-proof/rejected (extra 3D work/VRAM for a few hundred ms). Keep the CPU path until a measurement and product decision justify it.
 
 - **Why:** transitions blend on the CPU, allocate a full frame per frame, rebuild maps, disable
   pipelining.
@@ -446,6 +456,8 @@ Ferrous tone-maps HDR capture to SDR at ingest. If 10-bit output is on the roadm
 end-to-end and do not tone-map to 8-bit early. **Decision needed;** do not start without a spec.
 
 #### [ ] P2-4 — Pipeline budget bench in CI
+
+> **Partially landed:** the counters and `render_bench` reporting shipped in D8 (6f518c6); the CI mode, per-engine % and p50/p95 latency are still open.
 
 Make D8 a `render_bench` mode with pass/copy counters and a VRAM report; run it on the standard
 scene set (light, heavy, vertical, nested, filters, 4K→1080p) so regressions are visible.

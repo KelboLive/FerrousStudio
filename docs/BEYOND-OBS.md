@@ -64,10 +64,10 @@ The proposals below assume those stay.
 | B1 | Encoder input | copy per encoder | copy per encoder + one VP blit each | **one BGRA→NV12 conversion per output group, N sessions read the same texture** | H | M |
 | B2 | Capture | copy on callback | ring copy | **held-frame capture: publish the capture surface directly, fence + release** | H | H |
 | B3 | Composition | full canvas every frame | full canvas unless whole scene memoised | **damage/tile compositing: redraw only changed screen regions** | H | H |
-| B4 | Static layers | none | whole-scene memo only | **static-layer atlas: precompose unchanging layers once, draw dynamic layers on top** | H | M |
+| B4 | Static layers | none | **static-prefix atlas shipped (B4)** | **static-layer atlas: precompose unchanging layers once, draw dynamic layers on top** | H | M |
 | B5 | Filters | one pass per filter | one pass per filter | **fuse built-in filter chains into one shader pass; blend in the last pass** | M–H | M |
-| B6 | Browser | CEF OSR, continuous | CDP PNG screencast | **on-demand, frame-paced capture (JPEG/dirty rects, then shared texture)** | H | M–H |
-| B7 | Media decode | downloads to CPU | MF NV12 → staging readback | **decoder texture published as a GPU frame; zero readback** | H | M |
+| B6 | Browser | CEF OSR, continuous | **CDP lossless WebP/PNG; JPEG+dedup shipped (P0-5)** | **on-demand, frame-paced capture (JPEG/dirty rects, then shared texture)** | H | M–H |
+| B7 | Media decode | downloads to CPU | **MF shared BGRA GPU frame shipped (P0-4); FFmpeg still CPU** | **decoder texture published as a GPU frame; zero readback** | H | M |
 | B8 | Encoder control | static settings | static per target | **content-aware quality controller (complexity → QP/bitrate within a budget)** | M | M–H |
 | B9 | Multi-adapter | adapter 0 bug | same-LUID only | **per-output adapter: NVENC + QSV concurrently, copy only when needed** | M | H |
 | B10 | Plugin/runtime | in-process | in-process libobs host | **out-of-process plugin host + device-loss recovery** | H (reliability) | H |
@@ -411,13 +411,13 @@ Beyond the brief's metrics:
 |---|---|---|---|
 | B1 encoder fabric | open | P0-1, P0-2 | |
 | B2 held-frame capture | open | P0-2, P0-3 | |
-| B3 damage compositing | open | B4 | |
+| B3 damage compositing | open — B4 shipped, ready to start | B4 (done) | |
 | B4 static-layer atlas | done | — | Bottom static run cached as one BGRA atlas; hit skips uploads, filters and layer quads. Exact parity; 21 % lower wall, 29 % lower compose GPU, layer draws 4→2, background filter pass eliminated on hit. `FERROUS_NO_STATIC_PREFIX=1` disables. |
 | B5 filter fusion | open | P1-3 | |
 | B6 browser on-demand | open | P0-5 | |
 | B7 GPU media | open | P0-4 | |
-| B8 content-aware control | open | D8, P2-4 | |
-| B9 multi-adapter | open | B1 | |
+| B8 content-aware control | open — deferred by GPU-BUDGET (needs proof) | D8, P2-4 | |
+| B9 multi-adapter | open — rejected by GPU-BUDGET | B1 | |
 | B10 plugin isolation/recovery | open | — | |
 | B11 latency budget | open | D8 | |
 | B12 auto-tune | open | P2-4 | |

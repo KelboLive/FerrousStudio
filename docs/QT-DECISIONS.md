@@ -56,13 +56,17 @@ checks pass. The glass backdrop is a cached Canvas (one RGBA layer), no blur.
 
 ## Open items
 
-- Integrate the shared-texture item into `ui-qt` (currently a child-HWND
-  gradient) and then feed engine frames.
-- Prove wgpu rendering into an app-allocated D3D12 shared texture (the missing
-  link between the engine and the Qt texture item).
-- FFI event draining, scene/source CRUD, outputs, preview publish.
-- Move `create`/`apply_settings` off the GUI thread.
-- KDDW integration, layout envelope, tab-order repair.
-- Panel port order: Scenes/Sources, Preview, Controls, Mixer, then the rest.
-- Packaging: `windeployqt`, Qt/KDDW notices and source offer, Inno Setup
-  (`docs/QT-LICENSING.md`).
+- **Shared texture in the shell:** the QSG path is integrated (default), and
+  wgpu rendering into a shared D3D12 texture is proven. The remaining step is
+  `SharedCanvas` in `ferrous-render` + preview publication through the FFI, then
+  replacing the shell's local producer with engine frames.
+- **FFI:** events, async lifecycle, scene/source CRUD are done; outputs and the
+  shared-preview publish remain.
+- **KDDW:** integrated with the versioned envelope and rollback. Open: tab-order
+  repair (QML `moveTabTo` is a no-op), side bars (2.5.1 crash), and staging the
+  QML module in packaging.
+- **Panels:** Scenes/Sources in progress; then Controls, Mixer, and the rest.
+- **Packaging:** Qt/KDDW licenses, `windeployqt` + staged `com/kdab/dockwidgets`,
+  Inno Setup (`docs/QT-LICENSING.md`).
+- **Startup budget:** start-up marks and the idle repaint rule are not measured
+  yet (`docs/STARTUP-UI-BUDGET.md`).
