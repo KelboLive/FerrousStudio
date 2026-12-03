@@ -9,6 +9,12 @@ desktop build with optimized codegen, not a release installer.
 
 Status tags: **fixed** = on this branch; **open** = still to do, grouped by priority at the end.
 
+> **See also:** [`PIPELINE-REBUILD-BRIEF.md`](PIPELINE-REBUILD-BRIEF.md) turns the OBS pipeline
+> audit into a rebuild backlog (encoder sharing, the canvas→encoder copy, GPU media frames, browser
+> frames, compose-at-output-resolution, and the render-side overhead items listed here). When a task
+> spans both documents, the brief is the source of truth for the plan and this page is the measured
+> baseline.
+
 ---
 
 ## 1. Measured before/after
