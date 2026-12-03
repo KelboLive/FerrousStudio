@@ -1,5 +1,10 @@
 //! The mouse cursor for DXGI Desktop Duplication capture.
 //!
+//! Derived from OBS Studio's `plugins/win-capture/cursor-capture.c`
+//! (<https://github.com/obsproject/obs-studio>), Copyright (C) the OBS authors,
+//! licensed GPL-2.0-or-later. Ferrous Studio is GPL-3.0; the "or later" clause makes the two
+//! compatible. See `THIRD-PARTY-NOTICES.md`.
+//!
 //! Desktop Duplication hands over the composed desktop *without* the pointer (the pointer is a
 //! separate, hardware-composited plane), so a display capture has to draw it itself. This is a
 //! port of OBS' `cursor-capture.c`:
