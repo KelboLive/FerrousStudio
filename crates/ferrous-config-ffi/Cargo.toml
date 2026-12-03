@@ -1,0 +1,21 @@
+[package]
+name = "ferrous-config-ffi"
+description = "C ABI config service for the Qt Settings window and the uninstaller: schema, validation, presets, redaction, cleanup manifest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "ferrous_config_ffi"
+# cdylib: the Qt shell loads ferrous_config_ffi.dll. staticlib/rlib keep the crate linkable from
+# Rust tests and from a future fully static shell.
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+# Pure data and file I/O: no engine, renderer, GPU or Windows API, so it builds and tests on Linux.
+[dependencies]
+ferrous-core.workspace = true
+anyhow.workspace = true
+dirs.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
