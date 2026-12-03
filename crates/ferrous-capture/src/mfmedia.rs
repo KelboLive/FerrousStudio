@@ -5,10 +5,29 @@
 //! software unless "hardware decoding" is on). Here the GPU's decoder (DXVA) is used when the source asks for
 //! hardware decoding, the picture stays NV12, and nothing is piped.
 //!
+//! ## Where the picture goes
+//!
+//! With hardware decoding the decoder hands over an `ID3D11Texture2D` (NV12) through `IMFDXGIBuffer`. That
+//! texture cannot be shared with the compositor as-is: Media Foundation's decoder surfaces do not carry an NT
+//! handle, and the compositor opens shared frames as `Bgra8Unorm`. So the picture is converted **once on the
+//! GPU** by the D3D11 video processor into the next free slot of a shared BGRA ring (the same ring contract
+//! [`crate::gpu_ring`] uses for display capture), and published as [`VideoFrame::from_gpu`] with the ring's
+//! shared fence. There is no `Map`, no staging texture and no CPU plane copy in the steady state; the decoder's
+//! sample is held until an event query says the video processor has finished reading it. CPU planes are only
+//! built when a consumer asks for them (a filter or plugin, or the CPU compositor), and that readback keeps
+//! working exactly as before.
+//!
+//! Hardware decoding off, or a GPU frame path that fails (no video processor, no shared textures, a different
+//! adapter), falls back to the original CPU path: copy to a staging texture, `Map`, publish NV12 planes. The
+//! reason is logged once.
+//!
 //! Windows' own demuxers cover MP4/MOV/M4V, WMV/ASF, AVI, MPEG-TS and common audio; anything else (MKV, WebM,
-//! codecs without a Windows decoder) fails to open here and the caller uses FFmpeg instead.
+//! codecs without a Windows decoder) fails to open here and the caller uses FFmpeg instead. Those FFmpeg-only
+//! formats stay a **CPU fallback**: the helper process pipes BGRA to this process, so there is no GPU frame to
+//! share (see `ffsource.rs`).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -16,18 +35,103 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context};
 use ferrous_core::VideoFrame;
 use parking_lot::{Condvar, Mutex};
-use windows::core::{Interface, GUID, HSTRING};
-use windows::Win32::Foundation::HMODULE;
+use windows::core::{Interface, BOOL, GUID, HSTRING};
+use windows::Win32::Foundation::{HMODULE, RECT};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Media::MediaFoundation::*;
 
+use crate::gpu_ring::Ring;
 use crate::mfcam::FramePacer;
 use crate::{AudioSink, Source};
 
-pub struct MfMediaSource {
+/// How long a CPU picture stays wanted after [`Source::latest_frame`] is called. A consumer polled once a
+/// second still keeps the readback warm; a purely GPU consumer never asks, so nothing is read back.
+const CPU_GRACE: Duration = Duration::from_secs(2);
+
+/// Published pictures the decoder may not reuse yet: the decoder's sample, the video-processor input view
+/// made from it, and the event query that says the GPU has finished reading it. Three is enough to keep the
+/// decoder one or two frames ahead of the compositor without growing an unbounded pool.
+const MAX_HELD: usize = 3;
+
+/// How often [`Player`] logs its counters with `FERROUS_CAPTURE_STATS=1`.
+const STATS_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Which publication paths a decoded video frame takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Paths {
+    /// Publish a shared GPU frame (one NV12→BGRA conversion on the video processor).
+    gpu: bool,
+    /// Publish CPU NV12 planes through the staging copy and `Map`.
+    cpu: bool,
+}
+
+/// The GPU path runs whenever it is available, so the newest GPU frame never goes stale. CPU planes
+/// are produced too only when a consumer asked for them recently (or when there is no GPU path).
+fn paths_for(gpu_available: bool, cpu_wanted: bool) -> Paths {
+    Paths {
+        gpu: gpu_available,
+        cpu: cpu_wanted || !gpu_available,
+    }
+}
+
+/// The newest pictures and whether a CPU one is wanted, shared between the source handle and the playback
+/// thread.
+#[derive(Clone)]
+struct Publish {
     latest: Arc<Mutex<Option<VideoFrame>>>,
+    latest_gpu: Arc<Mutex<Option<VideoFrame>>>,
+    /// Milliseconds since `epoch` when `latest_frame` was last asked for (sticky for [`CPU_GRACE`]).
+    cpu_wanted: Arc<AtomicU64>,
+    /// A shared GPU frame has been published at least once. Before that, a `latest_frame` poll is
+    /// just the engine asking before the first picture is ready, not a request for CPU pixels.
+    gpu_live: Arc<AtomicBool>,
+    epoch: Instant,
+}
+
+impl Publish {
+    fn new() -> Self {
+        Self {
+            latest: Arc::default(),
+            latest_gpu: Arc::default(),
+            cpu_wanted: Arc::new(AtomicU64::new(0)),
+            gpu_live: Arc::new(AtomicBool::new(false)),
+            epoch: Instant::now(),
+        }
+    }
+
+    fn want_cpu(&self) {
+        self.cpu_wanted.store(
+            (self.epoch.elapsed().as_millis() as u64).max(1),
+            Ordering::Relaxed,
+        );
+    }
+
+    fn cpu_wanted(&self) -> bool {
+        let last = self.cpu_wanted.load(Ordering::Relaxed);
+        last != 0
+            && self
+                .epoch
+                .elapsed()
+                .as_millis()
+                .saturating_sub(u128::from(last))
+                < CPU_GRACE.as_millis()
+    }
+}
+
+/// Whether a [`Source::latest_frame`] poll means "I want CPU pixels" (and should keep the readback
+/// warm). With GPU publication live, a poll is a real CPU request; before the first shared frame it
+/// is just the engine looking too early, and warming the readback would cost two seconds of CPU work
+/// at every source start.
+fn stamps_cpu_wanted(gpu_capture: bool, gpu_frame_published: bool) -> bool {
+    !gpu_capture || gpu_frame_published
+}
+
+pub struct MfMediaSource {
+    publish: Publish,
     alive: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     /// Wakes the playback thread when `stop` is set (it waits on this once a file has ended).
@@ -45,14 +149,14 @@ impl MfMediaSource {
         audio: Option<AudioSink>,
         fps: u32,
     ) -> anyhow::Result<Self> {
-        let latest: Arc<Mutex<Option<VideoFrame>>> = Arc::default();
+        let publish = Publish::new();
         let alive = Arc::new(AtomicBool::new(true));
         let stop = Arc::new(AtomicBool::new(false));
         let wake: Arc<(Mutex<()>, Condvar)> = Arc::default();
         let (ready_tx, ready_rx) = crossbeam_channel::bounded::<anyhow::Result<()>>(1);
         let thread = {
-            let (latest, alive, stop, wake) =
-                (latest.clone(), alive.clone(), stop.clone(), wake.clone());
+            let (publish, alive, stop, wake) =
+                (publish.clone(), alive.clone(), stop.clone(), wake.clone());
             let input = input.to_string();
             thread::Builder::new().name("media".into()).spawn(move || {
                 let _mf = match crate::mfcam::MfSession::start() {
@@ -63,7 +167,8 @@ impl MfMediaSource {
                         return;
                     }
                 };
-                let player = match Player::open(&input, hw_decode, audio.is_some(), fps) {
+                let stats_on = std::env::var("FERROUS_CAPTURE_STATS").is_ok_and(|v| v == "1");
+                let player = match Player::open(&input, hw_decode, audio.is_some(), fps, stats_on) {
                     Ok(p) => p,
                     Err(e) => {
                         let _ = ready_tx.send(Err(e));
@@ -72,7 +177,7 @@ impl MfMediaSource {
                     }
                 };
                 let _ = ready_tx.send(Ok(()));
-                if let Err(e) = player.run(looping, &latest, audio.as_ref(), &stop, &wake) {
+                if let Err(e) = player.run(looping, &publish, audio.as_ref(), &stop, &wake) {
                     log::warn!("media '{input}': playback stopped: {e:#}");
                     alive.store(false, Ordering::Relaxed);
                 }
@@ -90,7 +195,7 @@ impl MfMediaSource {
             }
         }
         Ok(Self {
-            latest,
+            publish,
             alive,
             stop,
             wake,
@@ -102,7 +207,14 @@ impl MfMediaSource {
 
 impl Source for MfMediaSource {
     fn latest_frame(&mut self) -> Option<VideoFrame> {
-        let f = self.latest.lock().clone()?;
+        // A consumer the GPU path can't serve wants pixels: keep CPU pictures coming.
+        if stamps_cpu_wanted(
+            crate::gpu_capture(),
+            self.publish.gpu_live.load(Ordering::Relaxed),
+        ) {
+            self.publish.want_cpu();
+        }
+        let f = self.publish.latest.lock().clone()?;
         let Some(nv12) = f.src_nv12.clone() else {
             return Some(f);
         };
@@ -117,7 +229,23 @@ impl Source for MfMediaSource {
     }
 
     fn latest_gpu_frame(&mut self) -> Option<VideoFrame> {
-        self.latest.lock().clone()
+        // The shared GPU frame when the publication path is live.
+        if crate::gpu_capture() {
+            if let Some(f) = self.publish.latest_gpu.lock().clone() {
+                return Some(f);
+            }
+        } else {
+            // Publication is off: forget the last shared frame so it can never be drawn stale if it
+            // is turned back on before the playback thread publishes a new one.
+            *self.publish.latest_gpu.lock() = None;
+        }
+        // No shared frame (GPU publication unavailable): the NV12 planes, as before, for the GPU
+        // compositor's own upload + shader conversion. This keeps the CPU fallback unchanged.
+        self.publish
+            .latest
+            .lock()
+            .clone()
+            .filter(|f| f.src_nv12.is_some())
     }
 
     fn is_alive(&self) -> bool {
@@ -143,6 +271,248 @@ const VIDEO: u32 = 0xFFFF_FFFC; // MF_SOURCE_READER_FIRST_VIDEO_STREAM
 const AUDIO: u32 = 0xFFFF_FFFD; // MF_SOURCE_READER_FIRST_AUDIO_STREAM
 const ANY: u32 = 0xFFFF_FFFE; // MF_SOURCE_READER_ANY_STREAM
 
+/// Counters for `FERROUS_CAPTURE_STATS=1` (read once when the source opens; off does no per-frame work).
+#[derive(Default)]
+struct Stats {
+    /// Frames published as shared GPU frames (no readback).
+    gpu_frames: u64,
+    /// NV12 planes read back through `Map` (the CPU path).
+    readbacks: u64,
+    /// CPU planes produced while the GPU path was available because a consumer asked for pixels.
+    fallbacks: u64,
+    /// Frames dropped because every ring slot was still held by a consumer.
+    dropped: u64,
+    last_log: Option<Instant>,
+}
+
+/// One picture the decoder may not reuse yet: its sample (which owns the decoder surface), the video
+/// processor input view made from that surface, and an event query that completes once the GPU has
+/// finished reading it. The sample is released only after the query completes, so the decoder cannot
+/// write a new frame into a surface that is still being converted.
+struct Held {
+    _sample: IMFSample,
+    _input: ID3D11VideoProcessorInputView,
+    query: ID3D11Query,
+}
+
+/// The GPU publication path: the decoder's NV12 picture is converted once into the next free shared
+/// BGRA ring slot by the D3D11 video processor, then published with the ring's shared fence. The
+/// compositor opens the slot directly; no plane is mapped or copied on the CPU.
+struct GpuOut {
+    ring: Ring,
+    video: ID3D11VideoDevice,
+    vctx: ID3D11VideoContext,
+    enumerator: ID3D11VideoProcessorEnumerator,
+    processor: ID3D11VideoProcessor,
+    size: (u32, u32),
+    /// The output view for each ring slot, made once and reused (a ring rebuild makes a new `GpuOut`).
+    out_views: Vec<Option<ID3D11VideoProcessorOutputView>>,
+}
+
+impl GpuOut {
+    fn new(
+        device: &ID3D11Device,
+        ctx: &ID3D11DeviceContext,
+        w: u32,
+        h: u32,
+        fps: u32,
+    ) -> anyhow::Result<Self> {
+        let video: ID3D11VideoDevice = device
+            .cast()
+            .context("the D3D11 device has no video processing")?;
+        let vctx: ID3D11VideoContext = ctx
+            .cast()
+            .context("the D3D11 context has no video processing")?;
+        let rate = DXGI_RATIONAL {
+            // The content rate only describes the stream; 0 (unknown canvas) becomes 30 rather than
+            // claiming a 1 fps video.
+            Numerator: if fps == 0 { 30 } else { fps },
+            Denominator: 1,
+        };
+        let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+            InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            InputFrameRate: rate,
+            InputWidth: w,
+            InputHeight: h,
+            OutputFrameRate: rate,
+            OutputWidth: w,
+            OutputHeight: h,
+            Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+        };
+        // SAFETY: every object is on this device, and the descriptions are locals that outlive the calls.
+        unsafe {
+            let enumerator = video
+                .CreateVideoProcessorEnumerator(&desc)
+                .context("the GPU has no video processor for NV12")?;
+            let input = enumerator.CheckVideoProcessorFormat(DXGI_FORMAT_NV12)?;
+            let output = enumerator.CheckVideoProcessorFormat(DXGI_FORMAT_B8G8R8A8_UNORM)?;
+            if input & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT.0 as u32 == 0
+                || output & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT.0 as u32 == 0
+            {
+                bail!("the GPU video processor can't convert NV12 to BGRA");
+            }
+            let processor = video
+                .CreateVideoProcessor(&enumerator, 0)
+                .context("no GPU video processor")?;
+            // BT.709 limited-range NV12 in, full-range opaque BGRA out: the same conversion the CPU
+            // path makes (`VideoFrame::to_bgra`) and the compositor's NV12 shader approximates.
+            let stream_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0x14 };
+            let output_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0x22 };
+            vctx.VideoProcessorSetStreamColorSpace(&processor, 0, &stream_cs);
+            vctx.VideoProcessorSetOutputColorSpace(&processor, &output_cs);
+            vctx.VideoProcessorSetOutputAlphaFillMode(
+                &processor,
+                D3D11_VIDEO_PROCESSOR_ALPHA_FILL_MODE_OPAQUE,
+                0,
+            );
+            vctx.VideoProcessorSetStreamFrameFormat(
+                &processor,
+                0,
+                D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            );
+            vctx.VideoProcessorSetStreamOutputRate(
+                &processor,
+                0,
+                D3D11_VIDEO_PROCESSOR_OUTPUT_RATE_NORMAL,
+                false,
+                None,
+            );
+            let rect = RECT {
+                left: 0,
+                top: 0,
+                right: w as i32,
+                bottom: h as i32,
+            };
+            vctx.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&rect));
+            let ring = Ring::new(device, ctx, w, h).context("no shared GPU ring")?;
+            Ok(Self {
+                ring,
+                video,
+                vctx,
+                enumerator,
+                processor,
+                size: (w, h),
+                out_views: Vec::new(),
+            })
+        }
+    }
+
+    /// The output view for ring slot `i`, made on first use. The ring only hands out a slot when its
+    /// previous frame is released, so a cached view never aliases a picture a consumer still holds.
+    fn output_view(&mut self, i: usize) -> anyhow::Result<ID3D11VideoProcessorOutputView> {
+        while self.out_views.len() <= i {
+            self.out_views.push(None);
+        }
+        if let Some(view) = &self.out_views[i] {
+            return Ok(view.clone());
+        }
+        let texture = self.ring.slot_texture(i);
+        let desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+            },
+        };
+        let mut view = None;
+        // SAFETY: the slot is a BGRA8 render target on this device, in a format checked above.
+        unsafe {
+            self.video.CreateVideoProcessorOutputView(
+                &texture,
+                &self.enumerator,
+                &desc,
+                Some(&mut view),
+            )?;
+        }
+        let view = view.ok_or_else(|| anyhow!("no video processor output view"))?;
+        self.out_views[i] = Some(view.clone());
+        Ok(view)
+    }
+
+    /// Converts `texture`'s `subresource` NV12 surface into the next free shared slot and publishes it.
+    /// `None` when every slot is still held by a consumer: the frame is dropped without any GPU work.
+    fn publish(
+        &mut self,
+        device: &ID3D11Device,
+        ctx: &ID3D11DeviceContext,
+        sample: &IMFSample,
+        texture: &ID3D11Texture2D,
+        subresource: u32,
+    ) -> anyhow::Result<Option<(VideoFrame, Held)>> {
+        let Some(slot) = self.ring.acquire() else {
+            return Ok(None);
+        };
+        let desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+            FourCC: 0,
+            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPIV {
+                    MipSlice: 0,
+                    ArraySlice: subresource,
+                },
+            },
+        };
+        let mut input = None;
+        // SAFETY: `texture` is the decoder surface for this sample on this device; the decoder format
+        // was checked to be NV12 before this call.
+        unsafe {
+            self.video.CreateVideoProcessorInputView(
+                texture,
+                &self.enumerator,
+                &desc,
+                Some(&mut input),
+            )?;
+        }
+        let input = input.ok_or_else(|| anyhow!("no video processor input view"))?;
+        let output = self.output_view(slot)?;
+        let mut query = None;
+        // SAFETY: a plain event query for this device; `query` receives it.
+        unsafe {
+            device.CreateQuery(
+                &D3D11_QUERY_DESC {
+                    Query: D3D11_QUERY_EVENT,
+                    MiscFlags: 0,
+                },
+                Some(&mut query),
+            )?;
+        }
+        let query = query.ok_or_else(|| anyhow!("no GPU query"))?;
+        let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
+            Enable: BOOL(1),
+            OutputIndex: 0,
+            InputFrameOrField: 0,
+            PastFrames: 0,
+            FutureFrames: 0,
+            ppPastSurfaces: std::ptr::null_mut(),
+            pInputSurface: std::mem::ManuallyDrop::new(Some(input)),
+            ppFutureSurfaces: std::ptr::null_mut(),
+            ppPastSurfacesRight: std::ptr::null_mut(),
+            pInputSurfaceRight: std::mem::ManuallyDrop::new(None),
+            ppFutureSurfacesRight: std::ptr::null_mut(),
+        };
+        // SAFETY: one enabled stream, one output view on the same device. The blit and the event query
+        // are both submitted on this context; `publish_current` then signals the shared fence and
+        // flushes, which orders all three for the consumer's GPU.
+        let blt = unsafe {
+            self.vctx
+                .VideoProcessorBlt(&self.processor, &output, 0, std::slice::from_ref(&stream))
+        };
+        let input = unsafe { std::mem::ManuallyDrop::take(&mut stream.pInputSurface) };
+        // SAFETY: a query on this context; it completes once the blit (if any) is done.
+        unsafe { ctx.End(&query) };
+        blt?;
+        let input = input.ok_or_else(|| anyhow!("the video processor input view went missing"))?;
+        let frame = self.ring.publish_current(slot, ctx)?;
+        Ok(Some((
+            frame,
+            Held {
+                _sample: sample.clone(),
+                _input: input,
+                query,
+            },
+        )))
+    }
+}
+
 struct Player {
     reader: IMFSourceReader,
     ctx: Option<ID3D11DeviceContext>,
@@ -155,6 +525,14 @@ struct Player {
     audio_index: Option<u32>,
     size: (u32, u32),
     staging: Option<(ID3D11Texture2D, u32, u32)>,
+    /// The shared BGRA ring and the video processor, built on the first GPU frame.
+    gpu: Option<GpuOut>,
+    /// Set when the GPU path failed once: CPU planes from then on (the reason is logged once).
+    gpu_failed: bool,
+    /// Decoder samples the GPU may still be reading (see [`Held`]).
+    held: VecDeque<Held>,
+    stats: Stats,
+    stats_on: bool,
 }
 
 fn ratio(attr: u64) -> (u32, u32) {
@@ -162,7 +540,13 @@ fn ratio(attr: u64) -> (u32, u32) {
 }
 
 impl Player {
-    fn open(input: &str, hw_decode: bool, want_audio: bool, fps: u32) -> anyhow::Result<Self> {
+    fn open(
+        input: &str,
+        hw_decode: bool,
+        want_audio: bool,
+        fps: u32,
+        stats_on: bool,
+    ) -> anyhow::Result<Self> {
         unsafe {
             let mut attrs = None;
             MFCreateAttributes(&mut attrs, 4)?;
@@ -280,6 +664,14 @@ impl Player {
                 audio_index,
                 size: (w & !1, h & !1),
                 staging: None,
+                gpu: None,
+                gpu_failed: false,
+                held: VecDeque::new(),
+                stats: Stats {
+                    last_log: stats_on.then(Instant::now),
+                    ..Stats::default()
+                },
+                stats_on,
             })
         }
     }
@@ -288,7 +680,7 @@ impl Player {
     fn run(
         mut self,
         looping: bool,
-        latest: &Mutex<Option<VideoFrame>>,
+        publish: &Publish,
         audio: Option<&AudioSink>,
         stop: &AtomicBool,
         wake: &(Mutex<()>, Condvar),
@@ -391,23 +783,208 @@ impl Player {
                 if !pacer.due(Instant::now()) {
                     continue;
                 }
-                let spare = latest
-                    .lock()
-                    .take()
-                    .and_then(|f| f.src_nv12)
-                    .and_then(|a| Arc::try_unwrap(a).ok())
-                    .unwrap_or_default();
-                match unsafe { self.picture(&sample, spare) } {
-                    Ok(Some(buf)) => {
-                        let (w, h) = self.size;
-                        *latest.lock() = Some(VideoFrame::from_nv12(w, h, Arc::new(buf)));
+                // The GPU path is used while the compositor takes shared frames; CPU planes are added
+                // only while a consumer asks for them. A failed GPU path leaves the readback in place.
+                let gpu_available =
+                    self.device.is_some() && crate::gpu_capture() && !self.gpu_failed;
+                let paths = paths_for(gpu_available, publish.cpu_wanted());
+                let mut cpu_done = false;
+                if paths.gpu {
+                    match self.publish_gpu(&sample, publish) {
+                        Ok(()) => {}
+                        Err(e) => {
+                            self.gpu_failed = true;
+                            self.gpu = None;
+                            *publish.latest_gpu.lock() = None;
+                            log::warn!(
+                                "media: GPU frames unavailable ({e:#}); using the CPU readback instead"
+                            );
+                            self.publish_cpu(&sample, publish)?;
+                            cpu_done = true;
+                        }
                     }
-                    Ok(None) => {}
-                    Err(e) => bail!("a picture couldn't be read: {e:#}"),
                 }
+                if paths.cpu && !cpu_done {
+                    if gpu_available && self.stats_on {
+                        self.stats.fallbacks += 1;
+                    }
+                    self.publish_cpu(&sample, publish)?;
+                }
+                self.reap();
+                self.log_stats();
             }
         }
         Ok(())
+    }
+
+    /// Reads the sample's planes back to the CPU and publishes them as NV12 (the original path).
+    fn publish_cpu(&mut self, sample: &IMFSample, publish: &Publish) -> anyhow::Result<()> {
+        let spare = publish
+            .latest
+            .lock()
+            .take()
+            .and_then(|f| f.src_nv12)
+            .and_then(|a| Arc::try_unwrap(a).ok())
+            .unwrap_or_default();
+        match unsafe { self.picture(sample, spare) } {
+            Ok(Some(buf)) => {
+                let (w, h) = self.size;
+                *publish.latest.lock() = Some(VideoFrame::from_nv12(w, h, Arc::new(buf)));
+                Ok(())
+            }
+            Ok(None) => Ok(()),
+            Err(e) => Err(e.context("a picture couldn't be read")),
+        }
+    }
+
+    /// Converts the sample's decoder surface on the GPU and publishes it as a shared frame. This is the
+    /// steady-state path: no staging texture, no `Map`, no CPU plane copy.
+    fn publish_gpu(&mut self, sample: &IMFSample, publish: &Publish) -> anyhow::Result<()> {
+        let (Some(device), Some(ctx)) = (self.device.clone(), self.ctx.clone()) else {
+            bail!("a GPU picture without a GPU device");
+        };
+        let buffer = unsafe { sample.GetBufferByIndex(0)? };
+        // Not an `IMFDXGIBuffer`: the decoder kept the picture in memory (a software codec). The CPU
+        // path handles it unchanged; this is the documented fallback.
+        let dxgi = buffer
+            .cast::<IMFDXGIBuffer>()
+            .context("the decoder did not produce a GPU surface")?;
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: the buffer owns the resource; the returned reference is released with `tex`.
+        unsafe { dxgi.GetResource(&ID3D11Texture2D::IID, &mut raw)? };
+        // SAFETY: `GetResource` returned an owned reference to an `ID3D11Texture2D`.
+        let texture = unsafe { ID3D11Texture2D::from_raw(raw) };
+        let subresource = unsafe { dxgi.GetSubresourceIndex()? };
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: `texture` is live for this call.
+        unsafe { texture.GetDesc(&mut desc) };
+        let (w, h) = self.size;
+        if desc.Format != DXGI_FORMAT_NV12
+            || (desc.Width as usize) < w as usize
+            || (desc.Height as usize) < h as usize
+        {
+            bail!(
+                "the decoded picture ({}x{}, {:?}) can't be shared as {w}x{h} NV12",
+                desc.Width,
+                desc.Height,
+                desc.Format
+            );
+        }
+        if self.gpu.as_ref().is_none_or(|g| g.size != (w, h)) {
+            self.gpu = Some(GpuOut::new(&device, &ctx, w, h, self.fps)?);
+            log::info!(
+                "media: publishing decoded pictures as shared GPU frames ({w}x{h}), no CPU readback"
+            );
+        }
+        self.reap();
+        let Some((frame, held)) = self.gpu.as_mut().expect("made above").publish(
+            &device,
+            &ctx,
+            sample,
+            &texture,
+            subresource,
+        )?
+        else {
+            // Every slot is still held downstream: drop this frame without doing any GPU work.
+            if self.stats_on {
+                self.stats.dropped += 1;
+            }
+            return Ok(());
+        };
+        if self.held.len() >= MAX_HELD {
+            self.wait_for_held(&ctx)?;
+        }
+        self.held.push_back(held);
+        *publish.latest_gpu.lock() = Some(frame);
+        publish.gpu_live.store(true, Ordering::Relaxed);
+        if self.stats_on {
+            self.stats.gpu_frames += 1;
+        }
+        Ok(())
+    }
+
+    /// Drops held decoder samples whose GPU read has finished (a non-blocking query).
+    fn reap(&mut self) {
+        let Some(ctx) = self.ctx.clone() else {
+            self.held.clear();
+            return;
+        };
+        while let Some(held) = self.held.front() {
+            let mut done = BOOL(0);
+            // SAFETY: the query belongs to this context; `done` is a correctly sized out-parameter.
+            let got = unsafe {
+                ctx.GetData(
+                    &held.query,
+                    Some(&mut done as *mut BOOL as *mut _),
+                    std::mem::size_of::<BOOL>() as u32,
+                    0,
+                )
+            };
+            if got.is_ok() && done.as_bool() {
+                self.held.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Waits (briefly) for the oldest held sample, so the decoder can't run more than [`MAX_HELD`]
+    /// frames ahead of the compositor. A GPU that never finishes is a broken device: fail over.
+    fn wait_for_held(&mut self, ctx: &ID3D11DeviceContext) -> anyhow::Result<()> {
+        let deadline = Instant::now() + Duration::from_millis(50);
+        loop {
+            self.reap();
+            if self.held.len() < MAX_HELD {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                bail!("the GPU has not finished reading a decoded picture");
+            }
+            // SAFETY: plain flush on this device's immediate context.
+            unsafe { ctx.Flush() };
+            thread::sleep(Duration::from_micros(200));
+        }
+    }
+
+    /// Logs the counters every [`STATS_INTERVAL`] with `FERROUS_CAPTURE_STATS=1`.
+    fn log_stats(&mut self) {
+        if !self.stats_on {
+            return;
+        }
+        let now = Instant::now();
+        let Some(last) = self.stats.last_log else {
+            self.stats.last_log = Some(now);
+            return;
+        };
+        let elapsed = now.duration_since(last);
+        if elapsed < STATS_INTERVAL {
+            return;
+        }
+        self.stats.last_log = Some(now);
+        let per = |n: u64| n as f64 / elapsed.as_secs_f64().max(0.001);
+        let path = if self.stats.gpu_frames > 0 && self.stats.readbacks == 0 {
+            "gpu"
+        } else if self.stats.gpu_frames == 0 && self.stats.readbacks > 0 {
+            "cpu"
+        } else if self.stats.gpu_frames > 0 {
+            "gpu+cpu"
+        } else {
+            "none"
+        };
+        log::info!(
+            "media: {}x{} gpu_frames {:.0}/s, readbacks {:.0}/s, fallbacks {}, dropped {}, slots_in_use {}, path {path}",
+            self.size.0,
+            self.size.1,
+            per(self.stats.gpu_frames),
+            per(self.stats.readbacks),
+            self.stats.fallbacks,
+            self.stats.dropped,
+            self.held.len(),
+        );
+        self.stats.gpu_frames = 0;
+        self.stats.readbacks = 0;
+        self.stats.fallbacks = 0;
+        self.stats.dropped = 0;
     }
 
     /// The sample's NV12 planes, packed without row padding.
@@ -471,6 +1048,9 @@ impl Player {
             ctx.CopySubresourceRegion(&staging, 0, 0, 0, 0, &tex, sub, None);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            if self.stats_on {
+                self.stats.readbacks += 1;
+            }
             let pitch = mapped.RowPitch as usize;
             let base = mapped.pData as *const u8;
             for y in 0..h {
@@ -569,4 +1149,196 @@ unsafe fn read_floats(sample: &IMFSample, out: &mut Vec<f32>) {
             .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
     );
     let _ = buffer.Unlock();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_gpu_path_is_the_steady_state_and_cpu_planes_are_added_on_request() {
+        // GPU available, nobody wants pixels: exactly one GPU publish, no readback.
+        assert_eq!(
+            paths_for(true, false),
+            Paths {
+                gpu: true,
+                cpu: false
+            }
+        );
+        // A consumer the GPU path can't serve asked for pixels: keep the GPU frame fresh and add
+        // the CPU planes (the fallback), rather than letting the shared frame go stale.
+        assert_eq!(
+            paths_for(true, true),
+            Paths {
+                gpu: true,
+                cpu: true
+            }
+        );
+        // No GPU path (hardware decoding off, no video processor, a failed share): CPU only.
+        for wanted in [false, true] {
+            assert_eq!(
+                paths_for(false, wanted),
+                Paths {
+                    gpu: false,
+                    cpu: true
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn asking_for_a_cpu_frame_keeps_the_readback_warm() {
+        let publish = Publish::new();
+        assert!(!publish.cpu_wanted(), "nothing asked yet");
+        publish.want_cpu();
+        assert!(publish.cpu_wanted(), "the poll that just happened counts");
+    }
+
+    #[test]
+    fn an_early_cpu_poll_does_not_warm_the_readback() {
+        // The engine asks for a CPU frame before the first GPU frame is ready: not a real request.
+        assert!(!stamps_cpu_wanted(true, false));
+        // Once shared frames flow, a CPU poll is a real request (a filter, or a rejection).
+        assert!(stamps_cpu_wanted(true, true));
+        // With no GPU capture at all, every poll is the CPU path by definition.
+        assert!(stamps_cpu_wanted(false, false));
+        assert!(stamps_cpu_wanted(false, true));
+    }
+
+    /// Real-hardware probe: opens a clip through Media Foundation with hardware decoding and checks
+    /// that a shared GPU frame with a fence is published and that no CPU planes are read back until a
+    /// consumer asks for them. Ignored because it needs a GPU with a decoder and a real clip:
+    ///
+    /// ```text
+    /// set FERROUS_TEST_MEDIA=C:\clips\4k60.mp4
+    /// cargo test -p ferrous-capture hardware_media -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "needs a Windows GPU and FERROUS_TEST_MEDIA=/path/to/a/hardware-decodable/clip"]
+    fn hardware_media_publishes_a_shared_gpu_frame_without_a_readback() {
+        use std::time::{Duration, Instant};
+
+        let path = std::env::var("FERROUS_TEST_MEDIA")
+            .expect("set FERROUS_TEST_MEDIA to a hardware-decodable clip");
+        crate::set_gpu_capture(true);
+        let mut source =
+            MfMediaSource::start(&path, true, true, None, 60).expect("the clip opens in process");
+
+        let wait = |get: &mut dyn FnMut() -> Option<VideoFrame>| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                if let Some(frame) = get() {
+                    return Some(frame);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            None
+        };
+
+        let gpu = wait(&mut || source.latest_gpu_frame()).expect("a shared GPU frame is published");
+        assert!(gpu.is_gpu_only(), "the frame lives on the GPU");
+        assert!(gpu.data.is_empty(), "no CPU pixels in the GPU path");
+        assert!(gpu.gpu.is_some());
+        assert!(
+            gpu.gpu.as_ref().is_some_and(|s| s.fence.is_some()),
+            "published with a fence"
+        );
+
+        // The GPU path must not read planes back for nobody.
+        assert!(
+            source.latest_frame().is_none(),
+            "an unpolled source must not produce CPU pictures"
+        );
+
+        // A CPU consumer still works: asking makes the readback start.
+        let cpu =
+            wait(&mut || source.latest_frame()).expect("the CPU fallback publishes a picture");
+        assert!(!cpu.is_gpu_only());
+        assert_eq!(cpu.data.len(), (cpu.width * cpu.height * 4) as usize);
+
+        crate::set_gpu_capture(false);
+    }
+
+    /// Process CPU time (kernel + user, 100 ns units) for the measurement probe below.
+    fn process_cpu() -> Duration {
+        use windows::Win32::Foundation::FILETIME;
+        use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        // SAFETY: the pseudo-handle is always valid and all four out-parameters are writable.
+        let ok = unsafe {
+            GetProcessTimes(
+                GetCurrentProcess(),
+                &mut creation,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )
+        }
+        .is_ok();
+        let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+        if !ok {
+            return Duration::ZERO;
+        }
+        Duration::from_nanos((ticks(kernel) + ticks(user)) * 100)
+    }
+
+    /// Measures process CPU for the GPU publication path against the CPU readback path on the same
+    /// clip. Ignored: needs the same clip as the probe above and a few seconds of wall time.
+    ///
+    /// ```text
+    /// set FERROUS_TEST_MEDIA=C:\clips\4k60.mp4
+    /// cargo test -p ferrous-capture measure_media_cpu -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "needs FERROUS_TEST_MEDIA and runs for several seconds"]
+    fn measure_media_cpu_paths() {
+        use std::time::{Duration, Instant};
+
+        let path = std::env::var("FERROUS_TEST_MEDIA")
+            .expect("set FERROUS_TEST_MEDIA to a hardware-decodable clip");
+        // gpu: shared frames, no readback. nv12-readback: the old GPU-compositor fallback (staging
+        // Map, NV12 planes uploaded by the compositor). cpu-bgra: staging Map plus the CPU
+        // NV12→BGRA conversion a CPU compositor or CPU filter asks for.
+        for (label, gpu_capture, poll_gpu) in [
+            ("gpu", true, true),
+            ("nv12-readback", false, true),
+            ("cpu-bgra", false, false),
+        ] {
+            crate::set_gpu_capture(gpu_capture);
+            let mut source =
+                MfMediaSource::start(&path, true, true, None, 60).expect("the clip opens");
+            // Let the source settle and the decoder fill its pool.
+            std::thread::sleep(Duration::from_secs(1));
+            let cpu = process_cpu();
+            let started = Instant::now();
+            let mut frames = 0u64;
+            let mut last = None;
+            while started.elapsed() < Duration::from_secs(4) {
+                let frame = if poll_gpu {
+                    source.latest_gpu_frame()
+                } else {
+                    source.latest_frame()
+                };
+                let id = frame.as_ref().map(|f| match &f.gpu {
+                    Some(s) => (s.id, s.seq),
+                    None => (std::sync::Arc::as_ptr(f.identity()) as u64, 0),
+                });
+                if id.is_some() && id != last {
+                    frames += 1;
+                    last = id;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let used = process_cpu().saturating_sub(cpu);
+            let elapsed = started.elapsed().as_secs_f64();
+            let pct = used.as_secs_f64() / elapsed * 100.0;
+            println!(
+                "media probe {label}: {frames} frames in {elapsed:.1}s, process CPU {pct:.1}% ({used:?})"
+            );
+        }
+        crate::set_gpu_capture(false);
+    }
 }

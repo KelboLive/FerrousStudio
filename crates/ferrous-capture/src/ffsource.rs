@@ -3,6 +3,13 @@
 //!
 //! FFmpeg writes BGRA frames to stdout and, when the input has audio,
 //! 48 kHz stereo f32 to a loopback TCP socket we listen on.
+//!
+//! This is the **CPU fallback** for media: every frame is decoded (hardware or software) and
+//! downloaded/converted to BGRA, copied through a pipe and uploaded by the compositor. It stays the
+//! path for formats Windows' Media Foundation cannot open (MKV, WebM, codecs without a Windows
+//! decoder) and for `FERROUS_FFMPEG_MEDIA`/`FERROUS_FFMPEG_CAMERA`. Hardware-decoded media that can
+//! stay on the GPU is published by `mfmedia.rs` (Media Foundation); there is no shared GPU frame on
+//! this path because the picture crosses a process boundary as BGRA.
 
 use std::io::{BufRead, BufReader, Read};
 use std::net::TcpListener;
@@ -138,6 +145,8 @@ pub fn input_args(input: &Input<'_>) -> Vec<String> {
                 a.extend(["-stream_loop".into(), "-1".into()]);
             }
             if *hw_decode {
+                // Decode on the GPU where possible, but the rawvideo pipe forces an implicit
+                // download + BGRA conversion: this route is a CPU picture by construction.
                 a.extend(["-hwaccel".into(), "auto".into()]);
             }
             match list {

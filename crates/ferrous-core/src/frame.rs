@@ -211,3 +211,70 @@ impl FramePool {
         self.handed_out.push(buf.clone());
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct DropCount(Arc<AtomicUsize>);
+
+    impl Drop for DropCount {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// A shared GPU frame has no CPU pixels, and its guard (the producer's texture/handle lifetime)
+    /// is released only when the last clone of the frame is dropped. That is the contract a producer
+    /// such as a media decoder relies on before reusing the surface.
+    #[test]
+    fn a_gpu_frames_guard_outlives_every_clone() {
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let frame = VideoFrame::from_gpu(
+            4,
+            4,
+            SharedFrame {
+                id: 7,
+                seq: 1,
+                handle: 0x1234,
+                luid: 42,
+                guard: Arc::new(DropCount(dropped.clone())),
+                fence: Some(SharedFence {
+                    id: 9,
+                    handle: 0x5678,
+                    value: 3,
+                }),
+            },
+        );
+
+        assert!(frame.is_gpu_only());
+        assert!(frame.data.is_empty(), "a GPU frame has no CPU pixels");
+        assert_eq!(frame.byte_len(), 0);
+        assert_eq!(frame.identity().len(), 0);
+        // `to_bgra` can't invent pixels for a shared texture: the frame comes back GPU-only.
+        let converted = frame.to_bgra();
+        assert!(converted.gpu.is_some());
+        assert!(converted.data.is_empty());
+        drop(converted);
+
+        let shared = frame.gpu.as_ref().expect("a GPU frame").clone();
+        assert_eq!(shared.fence.expect("the fence is carried").value, 3);
+
+        let clone = frame.clone();
+        drop(frame);
+        assert_eq!(
+            dropped.load(Ordering::Relaxed),
+            0,
+            "a clone still holds the producer's guard"
+        );
+        drop(shared);
+        assert_eq!(dropped.load(Ordering::Relaxed), 0);
+        drop(clone);
+        assert_eq!(
+            dropped.load(Ordering::Relaxed),
+            1,
+            "the guard is released with the last frame clone"
+        );
+    }
+}
