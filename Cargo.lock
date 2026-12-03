@@ -2007,6 +2007,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrous-obsimport-ffi"
+version = "1.1.6"
+dependencies = [
+ "anyhow",
+ "ferrous-core",
+ "log",
+ "serde_json",
+]
+
+[[package]]
 name = "ferrous-output"
 version = "1.1.6"
 dependencies = [

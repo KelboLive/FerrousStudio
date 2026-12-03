@@ -1,0 +1,1 @@
+{"type":"rtmp_common","settings":{"service":"Twitch","server":"rtmp://live.example.invalid/app","key":"live_SECRETKEY_0123456789"}}
