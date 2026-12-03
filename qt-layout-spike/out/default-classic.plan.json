@@ -1,0 +1,237 @@
+{
+  "schema": "ferrous.layout-plan",
+  "schemaVersion": 1,
+  "generatedBy": {
+    "tool": "convert_layout.py",
+    "version": "0.1.0"
+  },
+  "target": {
+    "kddwVersion": "2.5.1",
+    "serializationVersion": 3,
+    "mainWindow": "FerrousMain"
+  },
+  "canvas": {
+    "width": 1440,
+    "height": 820
+  },
+  "main": {
+    "type": "split",
+    "orientation": "vertical",
+    "rect": {
+      "x": 0,
+      "y": 0,
+      "width": 1440,
+      "height": 820
+    },
+    "children": [
+      {
+        "share": 0.66,
+        "node": {
+          "type": "tabs",
+          "docks": [
+            "preview"
+          ],
+          "titles": [
+            "Preview"
+          ],
+          "active": 0,
+          "rect": {
+            "x": 0,
+            "y": 0,
+            "width": 1440,
+            "height": 538
+          },
+          "sourceNode": 1
+        }
+      },
+      {
+        "share": 0.34,
+        "node": {
+          "type": "split",
+          "orientation": "horizontal",
+          "rect": {
+            "x": 0,
+            "y": 543,
+            "width": 1440,
+            "height": 277
+          },
+          "children": [
+            {
+              "share": 0.18,
+              "node": {
+                "type": "tabs",
+                "docks": [
+                  "scenes"
+                ],
+                "titles": [
+                  "Scenes"
+                ],
+                "active": 0,
+                "rect": {
+                  "x": 0,
+                  "y": 543,
+                  "width": 256,
+                  "height": 277
+                },
+                "sourceNode": 3
+              }
+            },
+            {
+              "share": 0.246,
+              "node": {
+                "type": "tabs",
+                "docks": [
+                  "sources"
+                ],
+                "titles": [
+                  "Sources"
+                ],
+                "active": 0,
+                "rect": {
+                  "x": 262,
+                  "y": 543,
+                  "width": 351,
+                  "height": 277
+                },
+                "sourceNode": 4
+              }
+            },
+            {
+              "share": 0.35588,
+              "node": {
+                "type": "tabs",
+                "docks": [
+                  "mixer"
+                ],
+                "titles": [
+                  "Audio Mixer"
+                ],
+                "active": 0,
+                "rect": {
+                  "x": 617,
+                  "y": 543,
+                  "width": 507,
+                  "height": 277
+                },
+                "sourceNode": 5
+              }
+            },
+            {
+              "share": 0.21812,
+              "node": {
+                "type": "tabs",
+                "docks": [
+                  "controls"
+                ],
+                "titles": [
+                  "Controls"
+                ],
+                "active": 0,
+                "rect": {
+                  "x": 1129,
+                  "y": 543,
+                  "width": 311,
+                  "height": 277
+                },
+                "sourceNode": 6
+              }
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "floating": [],
+  "docks": [
+    {
+      "uniqueName": "preview",
+      "title": "Preview",
+      "open": true,
+      "floating": false
+    },
+    {
+      "uniqueName": "scenes",
+      "title": "Scenes",
+      "open": true,
+      "floating": false
+    },
+    {
+      "uniqueName": "sources",
+      "title": "Sources",
+      "open": true,
+      "floating": false
+    },
+    {
+      "uniqueName": "mixer",
+      "title": "Audio Mixer",
+      "open": true,
+      "floating": false
+    },
+    {
+      "uniqueName": "controls",
+      "title": "Controls",
+      "open": true,
+      "floating": false
+    },
+    {
+      "uniqueName": "vertical",
+      "title": "Vertical Canvas",
+      "open": false,
+      "floating": false
+    },
+    {
+      "uniqueName": "properties",
+      "title": "Properties",
+      "open": false,
+      "floating": false
+    },
+    {
+      "uniqueName": "stats",
+      "title": "Stats",
+      "open": false,
+      "floating": false
+    },
+    {
+      "uniqueName": "performance",
+      "title": "Performance Monitor",
+      "open": false,
+      "floating": false
+    },
+    {
+      "uniqueName": "tiktok",
+      "title": "TikTok LIVE",
+      "open": false,
+      "floating": false
+    },
+    {
+      "uniqueName": "tiktok-chat",
+      "title": "TikTok LIVE Chat",
+      "open": false,
+      "floating": false
+    },
+    {
+      "uniqueName": "soundboard",
+      "title": "Soundboard",
+      "open": false,
+      "floating": false
+    }
+  ],
+  "closed": [
+    "vertical",
+    "properties",
+    "stats",
+    "performance",
+    "tiktok",
+    "tiktok-chat",
+    "soundboard"
+  ],
+  "notes": {
+    "counts": {
+      "viewport_insets": 5
+    },
+    "examples": {
+      "viewport_insets": "leaf 1"
+    },
+    "shareRewrites": 0
+  }
+}

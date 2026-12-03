@@ -1,0 +1,138 @@
+{
+  "video": {
+    "base_width": 2560,
+    "base_height": 1440,
+    "output_width": 1920,
+    "output_height": 1080,
+    "fps": 60,
+    "renderer": "Auto",
+    "vertical": null,
+    "gpu_priority": true,
+    "zero_copy_encoding": true,
+    "gpu_preview": false,
+    "gpu_link_frames": false
+  },
+  "stream": {
+    "service": "Twitch",
+    "server": "rtmp://live.twitch.tv/app",
+    "key": "",
+    "encoder": {
+      "encoder": "h264_nvenc",
+      "rate_control": "Cbr",
+      "bitrate_kbps": 6000,
+      "quality": 23,
+      "preset": "p5",
+      "keyframe_interval_secs": 2,
+      "b_frames": 2,
+      "custom_args": ""
+    },
+    "audio_bitrate_kbps": 160,
+    "audio_track": 0
+  },
+  "record": {
+    "folder": "C:\\Users\\Administrator\\Videos",
+    "format": "Mkv",
+    "same_as_stream": false,
+    "encoder": {
+      "encoder": "hevc_nvenc",
+      "rate_control": "Quality",
+      "bitrate_kbps": 40000,
+      "quality": 22,
+      "preset": "p5",
+      "keyframe_interval_secs": 2,
+      "b_frames": 2,
+      "custom_args": ""
+    },
+    "audio_codec": "Aac",
+    "audio_bitrate_kbps": 192,
+    "filename_format": "%Y-%m-%d %H-%M-%S",
+    "audio_tracks": 1,
+    "output_size": [
+      2560,
+      1440
+    ]
+  },
+  "audio": {
+    "desktop_device": null,
+    "desktop_enabled": true,
+    "mic_device": null,
+    "mic_enabled": true,
+    "desktop_volume": 1.0,
+    "mic_volume": 1.0,
+    "desktop_name": "",
+    "mic_name": "",
+    "desktop_muted": false,
+    "mic_muted": false,
+    "desktop_filters": [],
+    "mic_filters": [],
+    "desktop_tracks": 1,
+    "mic_tracks": 1,
+    "desktop_monitor": 0,
+    "mic_monitor": 0,
+    "desktop_delay_ms": 0,
+    "mic_delay_ms": 0,
+    "monitor_device": null,
+    "extra_inputs": []
+  },
+  "ffmpeg_path": "",
+  "replay": {
+    "seconds": 30,
+    "format": "Mp4",
+    "vertical_too": false
+  },
+  "hotkeys": [],
+  "remote": {
+    "enabled": false,
+    "port": 4455,
+    "password": "",
+    "allow_network": false
+  },
+  "destinations": [],
+  "links": [],
+  "cpu_mode": "auto",
+  "ui": {
+    "docks": {},
+    "hidden_stats": [],
+    "recent_sources": [
+      "Display Capture (DXGI)",
+      "Display Capture",
+      "Window Capture",
+      "Text",
+      "Game Capture"
+    ],
+    "perf_current_scene_only": false,
+    "setup_done": true,
+    "layout": "(surfaces:[Main((nodes:[Linear((rect:(min:(x:4.0,y:50.0),max:(x:1274.0,y:1326.0)),dir:Horizontal,children:[(3),(2),(6)],shares:[0.19,0.5994,0.21059999],fully_collapsed:false,collapsed_leaf_count:0)),Leaf((rect:(min:(x:4.0,y:50.0),max:(x:244.0,y:584.0)),viewport:(min:(x:4.0,y:84.0),max:(x:244.0,y:584.0)),tabs:[Scenes],active:(0),scroll:0.0,collapsed:false,tab_bar_hidden:false)),Leaf((rect:(min:(x:247.0,y:50.0),max:(x:1005.0,y:1326.0)),viewport:(min:(x:247.0,y:84.0),max:(x:1005.0,y:1326.0)),tabs:[Preview],active:(0),scroll:0.0,collapsed:false,tab_bar_hidden:false)),Linear((rect:(min:(x:4.0,y:50.0),max:(x:244.0,y:1326.0)),dir:Vertical,children:[(1),(4)],shares:[0.42,0.58000004],fully_collapsed:false,collapsed_leaf_count:0)),Leaf((rect:(min:(x:4.0,y:587.0),max:(x:244.0,y:1326.0)),viewport:(min:(x:4.0,y:621.0),max:(x:244.0,y:1326.0)),tabs:[Sources],active:(0),scroll:0.0,collapsed:false,tab_bar_hidden:false)),Leaf((rect:(min:(x:1008.0,y:50.0),max:(x:1274.0,y:559.0)),viewport:(min:(x:1008.0,y:84.0),max:(x:1274.0,y:559.0)),tabs:[Controls],active:(0),scroll:0.0,collapsed:false,tab_bar_hidden:false)),Linear((rect:(min:(x:1008.0,y:50.0),max:(x:1274.0,y:1326.0)),dir:Vertical,children:[(5),(7)],shares:[0.4,0.6],fully_collapsed:false,collapsed_leaf_count:0)),Leaf((rect:(min:(x:1008.0,y:562.0),max:(x:1274.0,y:1326.0)),viewport:(min:(x:1008.0,y:596.0),max:(x:1274.0,y:1326.0)),tabs:[Mixer],active:(0),scroll:0.0,collapsed:false,tab_bar_hidden:false))],focused_node:Some((1)),collapsed:false,collapsed_leaf_count:0))],focused_surface:Some((0)))",
+    "saved_layouts": {},
+    "lock_layout": false,
+    "mixer_vertical": true,
+    "custom_docks": [],
+    "preview_enabled": true,
+    "preview_max_fps": 30,
+    "vertical_preview_detail": 0,
+    "preview_slow_when_inactive": true,
+    "layout_rev": 2,
+    "theme": "graphite",
+    "glass": 2,
+    "motion": 0,
+    "simple_mode": true,
+    "advanced_layout": null,
+    "ui_scale": 1.0,
+    "high_contrast": false,
+    "meter_patterns": false,
+    "tour_done": true,
+    "preflight": true,
+    "max_fps": 30,
+    "mixer_collapsed_groups": [],
+    "check_updates": true
+  },
+  "recording_presets": [],
+  "soundboard": {
+    "pads": [],
+    "duck_db": 0.0,
+    "duck_channels": [
+      "mic"
+    ],
+    "starters_added": false
+  }
+}

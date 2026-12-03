@@ -1,0 +1,7 @@
+/build
+/sdk
+*.nupkg
+/nuget-index.json
+/shots/webview2-profile
+sdk/
+

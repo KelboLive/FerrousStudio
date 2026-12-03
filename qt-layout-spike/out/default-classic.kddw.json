@@ -1,0 +1,523 @@
+{
+  "allDockWidgets": [
+    {
+      "lastCloseReason": 0,
+      "lastPosition": {
+        "lastFloatingGeometry": {
+          "height": 0,
+          "width": 0,
+          "x": 0,
+          "y": 0
+        },
+        "lastOverlayedGeometries": [],
+        "placeholders": [
+          {
+            "isFloatingWindow": false,
+            "itemIndex": 0,
+            "mainWindowUniqueName": "FerrousMain"
+          }
+        ],
+        "tabIndex": -1,
+        "wasFloating": false
+      },
+      "uniqueName": "preview"
+    },
+    {
+      "lastCloseReason": 0,
+      "lastPosition": {
+        "lastFloatingGeometry": {
+          "height": 0,
+          "width": 0,
+          "x": 0,
+          "y": 0
+        },
+        "lastOverlayedGeometries": [],
+        "placeholders": [],
+        "tabIndex": -1,
+        "wasFloating": false
+      },
+      "uniqueName": "vertical"
+    },
+    {
+      "lastCloseReason": 0,
+      "lastPosition": {
+        "lastFloatingGeometry": {
+          "height": 0,
+          "width": 0,
+          "x": 0,
+          "y": 0
+        },
+        "lastOverlayedGeometries": [],
+        "placeholders": [
+          {
+            "isFloatingWindow": false,
+            "itemIndex": 1,
+            "mainWindowUniqueName": "FerrousMain"
+          }
+        ],
+        "tabIndex": -1,
+        "wasFloating": false
+      },
+      "uniqueName": "scenes"
+    },
+    {
+      "lastCloseReason": 0,
+      "lastPosition": {
+        "lastFloatingGeometry": {
+          "height": 0,
+          "width": 0,
+          "x": 0,
+          "y": 0
+        },
+        "lastOverlayedGeometries": [],
+        "placeholders": [
+          {
+            "isFloatingWindow": false,
+            "itemIndex": 2,
+            "mainWindowUniqueName": "FerrousMain"
+          }
+        ],
+        "tabIndex": -1,
+        "wasFloating": false
+      },
+      "uniqueName": "sources"
+    },
+    {
+      "lastCloseReason": 0,
+      "lastPosition": {
+        "lastFloatingGeometry": {
+          "height": 0,
+          "width": 0,
+          "x": 0,
+          "y": 0
+        },
+        "lastOverlayedGeometries": [],
+        "placeholders": [
+          {
+            "isFloatingWindow": false,
+            "itemIndex": 4,
+            "mainWindowUniqueName": "FerrousMain"
+          }
+        ],
+        "tabIndex": -1,
+        "wasFloating": false
+      },
+      "uniqueName": "controls"
+    },
+    {
+      "lastCloseReason": 0,
+      "lastPosition": {
+        "lastFloatingGeometry": {
+          "height": 0,
+          "width": 0,
+          "x": 0,
+          "y": 0
+        },
+        "lastOverlayedGeometries": [],
+        "placeholders": [
+          {
+            "isFloatingWindow": false,
+            "itemIndex": 3,
+            "mainWindowUniqueName": "FerrousMain"
+          }
+        ],
+        "tabIndex": -1,
+        "wasFloating": false
+      },
+      "uniqueName": "mixer"
+    },
+    {
+      "lastCloseReason": 0,
+      "lastPosition": {
+        "lastFloatingGeometry": {
+          "height": 0,
+          "width": 0,
+          "x": 0,
+          "y": 0
+        },
+        "lastOverlayedGeometries": [],
+        "placeholders": [],
+        "tabIndex": -1,
+        "wasFloating": false
+      },
+      "uniqueName": "properties"
+    },
+    {
+      "lastCloseReason": 0,
+      "lastPosition": {
+        "lastFloatingGeometry": {
+          "height": 0,
+          "width": 0,
+          "x": 0,
+          "y": 0
+        },
+        "lastOverlayedGeometries": [],
+        "placeholders": [],
+        "tabIndex": -1,
+        "wasFloating": false
+      },
+      "uniqueName": "stats"
+    },
+    {
+      "lastCloseReason": 0,
+      "lastPosition": {
+        "lastFloatingGeometry": {
+          "height": 0,
+          "width": 0,
+          "x": 0,
+          "y": 0
+        },
+        "lastOverlayedGeometries": [],
+        "placeholders": [],
+        "tabIndex": -1,
+        "wasFloating": false
+      },
+      "uniqueName": "performance"
+    },
+    {
+      "lastCloseReason": 0,
+      "lastPosition": {
+        "lastFloatingGeometry": {
+          "height": 0,
+          "width": 0,
+          "x": 0,
+          "y": 0
+        },
+        "lastOverlayedGeometries": [],
+        "placeholders": [],
+        "tabIndex": -1,
+        "wasFloating": false
+      },
+      "uniqueName": "tiktok"
+    },
+    {
+      "lastCloseReason": 0,
+      "lastPosition": {
+        "lastFloatingGeometry": {
+          "height": 0,
+          "width": 0,
+          "x": 0,
+          "y": 0
+        },
+        "lastOverlayedGeometries": [],
+        "placeholders": [],
+        "tabIndex": -1,
+        "wasFloating": false
+      },
+      "uniqueName": "tiktok-chat"
+    },
+    {
+      "lastCloseReason": 0,
+      "lastPosition": {
+        "lastFloatingGeometry": {
+          "height": 0,
+          "width": 0,
+          "x": 0,
+          "y": 0
+        },
+        "lastOverlayedGeometries": [],
+        "placeholders": [],
+        "tabIndex": -1,
+        "wasFloating": false
+      },
+      "uniqueName": "soundboard"
+    }
+  ],
+  "closedDockWidgets": [
+    "vertical",
+    "properties",
+    "stats",
+    "performance",
+    "tiktok",
+    "tiktok-chat",
+    "soundboard"
+  ],
+  "floatingWindows": [],
+  "mainWindows": [
+    {
+      "affinities": null,
+      "geometry": {
+        "height": 900,
+        "width": 1440,
+        "x": 20,
+        "y": 20
+      },
+      "isVisible": true,
+      "multiSplitterLayout": {
+        "frames": {
+          "g0": {
+            "currentTabIndex": 0,
+            "dockWidgets": [
+              "preview"
+            ],
+            "geometry": {
+              "x": 0,
+              "y": 0,
+              "width": 1440,
+              "height": 538
+            },
+            "id": "g0",
+            "isNull": false,
+            "mainWindowUniqueName": "FerrousMain",
+            "objectName": "preview",
+            "options": 0
+          },
+          "g1": {
+            "currentTabIndex": 0,
+            "dockWidgets": [
+              "scenes"
+            ],
+            "geometry": {
+              "x": 0,
+              "y": 543,
+              "width": 256,
+              "height": 277
+            },
+            "id": "g1",
+            "isNull": false,
+            "mainWindowUniqueName": "FerrousMain",
+            "objectName": "scenes",
+            "options": 0
+          },
+          "g2": {
+            "currentTabIndex": 0,
+            "dockWidgets": [
+              "sources"
+            ],
+            "geometry": {
+              "x": 262,
+              "y": 543,
+              "width": 351,
+              "height": 277
+            },
+            "id": "g2",
+            "isNull": false,
+            "mainWindowUniqueName": "FerrousMain",
+            "objectName": "sources",
+            "options": 0
+          },
+          "g3": {
+            "currentTabIndex": 0,
+            "dockWidgets": [
+              "mixer"
+            ],
+            "geometry": {
+              "x": 617,
+              "y": 543,
+              "width": 507,
+              "height": 277
+            },
+            "id": "g3",
+            "isNull": false,
+            "mainWindowUniqueName": "FerrousMain",
+            "objectName": "mixer",
+            "options": 0
+          },
+          "g4": {
+            "currentTabIndex": 0,
+            "dockWidgets": [
+              "controls"
+            ],
+            "geometry": {
+              "x": 1129,
+              "y": 543,
+              "width": 311,
+              "height": 277
+            },
+            "id": "g4",
+            "isNull": false,
+            "mainWindowUniqueName": "FerrousMain",
+            "objectName": "controls",
+            "options": 0
+          }
+        },
+        "layout": {
+          "children": [
+            {
+              "guestId": "g0",
+              "isContainer": false,
+              "isVisible": true,
+              "sizingInfo": {
+                "geometry": {
+                  "x": 0,
+                  "y": 0,
+                  "width": 1440,
+                  "height": 538
+                },
+                "maxSizeHint": {
+                  "width": 16777215,
+                  "height": 16777215
+                },
+                "minSize": {
+                  "width": 80,
+                  "height": 90
+                },
+                "percentageWithinParent": 0.66
+              }
+            },
+            {
+              "children": [
+                {
+                  "guestId": "g1",
+                  "isContainer": false,
+                  "isVisible": true,
+                  "sizingInfo": {
+                    "geometry": {
+                      "x": 0,
+                      "y": 0,
+                      "width": 256,
+                      "height": 277
+                    },
+                    "maxSizeHint": {
+                      "width": 16777215,
+                      "height": 16777215
+                    },
+                    "minSize": {
+                      "width": 80,
+                      "height": 90
+                    },
+                    "percentageWithinParent": 0.18
+                  }
+                },
+                {
+                  "guestId": "g2",
+                  "isContainer": false,
+                  "isVisible": true,
+                  "sizingInfo": {
+                    "geometry": {
+                      "x": 262,
+                      "y": 0,
+                      "width": 351,
+                      "height": 277
+                    },
+                    "maxSizeHint": {
+                      "width": 16777215,
+                      "height": 16777215
+                    },
+                    "minSize": {
+                      "width": 80,
+                      "height": 90
+                    },
+                    "percentageWithinParent": 0.246
+                  }
+                },
+                {
+                  "guestId": "g3",
+                  "isContainer": false,
+                  "isVisible": true,
+                  "sizingInfo": {
+                    "geometry": {
+                      "x": 617,
+                      "y": 0,
+                      "width": 507,
+                      "height": 277
+                    },
+                    "maxSizeHint": {
+                      "width": 16777215,
+                      "height": 16777215
+                    },
+                    "minSize": {
+                      "width": 80,
+                      "height": 90
+                    },
+                    "percentageWithinParent": 0.35588
+                  }
+                },
+                {
+                  "guestId": "g4",
+                  "isContainer": false,
+                  "isVisible": true,
+                  "sizingInfo": {
+                    "geometry": {
+                      "x": 1129,
+                      "y": 0,
+                      "width": 311,
+                      "height": 277
+                    },
+                    "maxSizeHint": {
+                      "width": 16777215,
+                      "height": 16777215
+                    },
+                    "minSize": {
+                      "width": 80,
+                      "height": 90
+                    },
+                    "percentageWithinParent": 0.21812
+                  }
+                }
+              ],
+              "isContainer": true,
+              "isVisible": false,
+              "orientation": 1,
+              "sizingInfo": {
+                "geometry": {
+                  "x": 0,
+                  "y": 543,
+                  "width": 1440,
+                  "height": 277
+                },
+                "maxSizeHint": {
+                  "width": 16777215,
+                  "height": 16777215
+                },
+                "minSize": {
+                  "width": 80,
+                  "height": 90
+                },
+                "percentageWithinParent": 0.34
+              }
+            }
+          ],
+          "isContainer": true,
+          "isVisible": false,
+          "orientation": 2,
+          "sizingInfo": {
+            "geometry": {
+              "x": 0,
+              "y": 0,
+              "width": 1440,
+              "height": 820
+            },
+            "maxSizeHint": {
+              "width": 16777215,
+              "height": 16777215
+            },
+            "minSize": {
+              "width": 80,
+              "height": 90
+            },
+            "percentageWithinParent": 0.0
+          }
+        }
+      },
+      "normalGeometry": {
+        "height": 900,
+        "width": 1440,
+        "x": 20,
+        "y": 20
+      },
+      "options": 0,
+      "screenIndex": 0,
+      "screenSize": {
+        "height": 1440,
+        "width": 2560
+      },
+      "uniqueName": "FerrousMain",
+      "windowState": 0
+    }
+  ],
+  "screenInfo": [
+    {
+      "devicePixelRatio": 1,
+      "geometry": {
+        "height": 1440,
+        "width": 2560,
+        "x": 0,
+        "y": 0
+      },
+      "index": 0,
+      "name": "converted"
+    }
+  ],
+  "serializationVersion": 3
+}
