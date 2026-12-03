@@ -158,27 +158,24 @@ fn null_and_empty_arguments() {
 // ---- discovery ----
 
 #[test]
-fn detect_without_obs_is_found_false_not_an_error() {
-    // No OBS data folder under a config dir that has none.
-    let empty = tempdir("detect-none");
-    let old = std::env::var_os("APPDATA");
-    let oldx = std::env::var_os("XDG_CONFIG_HOME");
-    let oldh = std::env::var_os("HOME");
-    // SAFETY: tests in this file that touch the environment run in this one test.
-    unsafe {
-        std::env::set_var("APPDATA", &empty);
-        std::env::set_var("XDG_CONFIG_HOME", &empty);
-        std::env::set_var("HOME", &empty);
-    }
+fn detect_reports_a_well_formed_result() {
+    // An installed OBS is a normal outcome too: assert the contract, not this machine.
     let v = ok_json(call(|o| unsafe { ferrous_obs_detect_json(o) }));
-    unsafe {
-        for (k, o) in [("APPDATA", old), ("XDG_CONFIG_HOME", oldx), ("HOME", oldh)] {
-            match o {
-                Some(x) => std::env::set_var(k, x),
-                None => std::env::remove_var(k),
-            }
-        }
+    assert!(v["found"].is_boolean(), "found must be a boolean");
+    if v["found"] == false {
+        assert!(v["install"].is_null());
+    } else {
+        assert!(v["install"].is_object(), "a found install is an object");
+        assert!(v["install"]["root"].is_string(), "an install has a root");
     }
+}
+
+#[test]
+fn scan_of_an_empty_directory_is_found_false() {
+    // `scan` takes an explicit root, so the negative case does not depend on the machine.
+    let empty = tempdir("scan-none");
+    let p = cs(empty.to_str().unwrap());
+    let v = ok_json(call(|o| unsafe { ferrous_obs_scan_json(p.as_ptr(), o) }));
     assert_eq!(v["found"], false);
     assert!(v["install"].is_null());
 }
