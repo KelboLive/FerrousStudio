@@ -86,6 +86,10 @@ Local artifacts:
 - `cargo test -p ferrous-core` — 38/38 (incl. X3D detection and `CpuMode` serde tests)
 - `cargo test -p ferrous-engine --lib` — 12/12
 - `cargo test -p ferrous-link` — 30 unit + 14 e2e
+- Pointer-repaint pass: `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D
+  warnings` and `cargo fmt --all -- --check` all pass; `cargo test -p egui-winit` runs the gate
+  test, `cargo test -p egui --test drop_zone` runs upstream's drop-zone tests against the patched
+  tree. `dist/` now carries `THIRD-PARTY-NOTICES.md` and `licenses/` for both vendored crates.
 - Installer script compiled with Inno Setup 6.7.4 using dummy `dist` files.
 - Dependency audit: `cargo machete` found no unused dependencies; CI now runs it. `parking_lot` was
   deduped from 0.13/0.12 to **0.12.5**, removing `lock_api 0.5` and `parking_lot_core 0.10`

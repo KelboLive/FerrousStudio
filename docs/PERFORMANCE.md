@@ -197,7 +197,8 @@ An empty scene with the preview on, measured on the 2560×1440 240 Hz display, w
 with the pointer still and **20.1 %** while it moved over the Ferrous window. Forcing the window
 to redraw at 240 Hz with no mouse at all measured **18.6 % 3D**, so the pointer event stream was
 the cause, not capture. eframe 0.37's `egui-winit` asked for a full-window repaint on every
-`CursorMoved`; the vendored patch caps pointer-move repaints at 60 Hz and leaves drags immediate.
+`CursorMoved`; the vendored `egui-winit` patch caps pointer-move repaints at 60 Hz, leaves drags
+immediate, and the vendored `egui` patch skips the extra settle pass for pointer-only input.
 
 To reproduce pure UI cost, run a config-isolated instance so no collection or capture source is
 loaded:
