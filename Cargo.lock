@@ -2083,6 +2083,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrous-tiktok-ffi"
+version = "1.1.6"
+dependencies = [
+ "ferrous-tiktok",
+ "log",
+ "serde",
+ "serde_json",
+ "tokio",
+ "wiremock",
+]
+
+[[package]]
 name = "ferrous-vcam"
 version = "1.1.6"
 dependencies = [

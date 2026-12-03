@@ -20,6 +20,7 @@ members = [
     "crates/ferrous-vcam-source",
     "crates/ferrous-obs",
     "crates/ferrous-tiktok",
+    "crates/ferrous-tiktok-ffi",
     "tools/obs-host",
     "plugins/vst3-test-gain",
     "crates/ferrous-plugin-api",
