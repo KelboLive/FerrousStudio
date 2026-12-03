@@ -32,7 +32,7 @@
 namespace {
 
 constexpr const char *kSchema = "ferrous.dock-layout";
-constexpr int kSchemaVersion = 4;
+constexpr int kSchemaVersion = 5;
 constexpr const char *kMainWindowName = "FerrousMain";
 
 QString kddwVersion()
@@ -62,6 +62,10 @@ QString dockTitle(const QString &name)
         return QStringLiteral("Browser");
     if (name == QStringLiteral("soundboard"))
         return QStringLiteral("Soundboard");
+    if (name == QStringLiteral("tiktok"))
+        return QStringLiteral("TikTok LIVE");
+    if (name == QStringLiteral("tiktok-chat"))
+        return QStringLiteral("TikTok LIVE Chat");
     return name;
 }
 
@@ -92,7 +96,8 @@ QStringList DockLayoutController::panelNames()
              QStringLiteral("preview"), QStringLiteral("controls"),
              QStringLiteral("properties"), QStringLiteral("mixer"),
              QStringLiteral("stats"), QStringLiteral("performance"),
-             QStringLiteral("browser"), QStringLiteral("soundboard") };
+             QStringLiteral("browser"), QStringLiteral("soundboard"),
+             QStringLiteral("tiktok"), QStringLiteral("tiktok-chat") };
 }
 
 QString DockLayoutController::panelTitle(const QString &name)
@@ -314,9 +319,10 @@ bool DockLayoutController::validateEnvelope(const QJsonObject &envelope, QString
             return false;
     }
 
-    // The Ferrous manifest is canonical: all ten panels must be present and
-    // uniquely described. Closed-by-default docks (Browser, Soundboard) still
-    // appear with `open: false`; that is the closed-dock entry for this schema.
+    // The Ferrous manifest is canonical: all twelve panels must be present and
+    // uniquely described. Closed-by-default docks (Browser, Soundboard, TikTok
+    // LIVE, TikTok LIVE Chat) still appear with `open: false`; that is the
+    // closed-dock entry for this schema.
     const QJsonArray panels = envelope.value("workspace").toObject().value("panels").toArray();
     if (panels.size() != manifest.size())
         return fail(QStringLiteral("workspace manifest has %1 panels, expected %2")

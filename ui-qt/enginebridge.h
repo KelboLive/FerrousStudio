@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QByteArray>
 #include <QElapsedTimer>
 #include <QLibrary>
 #include <QMutex>
@@ -169,6 +170,20 @@ public:
     // destroy() joins an in-flight async start/apply before returning.
     Q_INVOKABLE void probe();
 
+    // ---- Stream output hand-off (TikTok LIVE) -----------------------------
+    // True when the loaded ferrous_ffi.dll exports both stream entry points.
+    // A shell built before the output slice reports false and the TikTok dock
+    // shows "output FFI not wired" instead of dropping the credentials.
+    bool streamOutputAvailable() const;
+
+    // Queue a stream start with a per-session server/key. The key is copied
+    // into the FFI's session JSON and wiped from this thread's buffer; it is
+    // never logged or exposed as a property. Returns false (with `error`) when
+    // the engine is not running or the entry point is missing.
+    bool startStreamWithCredentials(const QString &server, const QByteArray &key,
+                                    QString *error);
+    void stopStream();
+
     // Queue a whole settings document through the async path (or apply it
     // synchronously on an old DLL). Malformed JSON is rejected immediately and
     // reported in lastError.
@@ -184,6 +199,8 @@ signals:
     void eventsChanged();
     void collectionChanged();
     void eventLogged(const QString &kind, const QString &message, bool error);
+    // FERROUS_EV_OUTPUT_STOPPED / _FAILED with subject_id == FERROUS_OUTPUT_STREAM.
+    void streamOutputStopped();
 
 private:
     using VersionStringFn = const char *(*)();
@@ -220,6 +237,8 @@ private:
     using PreviewSharedDisableFn = qint32 (*)(FerrousEngine *);
     using PreviewSharedAcquireFn = qint32 (*)(FerrousEngine *, FerrousSharedPreview *);
     using PreviewSharedReleaseFn = qint32 (*)(FerrousEngine *, quint64);
+    using StreamStartFn = qint32 (*)(FerrousEngine *, const char *);
+    using StreamStopFn = void (*)(FerrousEngine *);
 
     void reset();
     void fail(const QString &status, const QString &detail);
@@ -279,6 +298,8 @@ private:
     PreviewSharedDisableFn m_previewDisable = nullptr;
     PreviewSharedAcquireFn m_previewAcquire = nullptr;
     PreviewSharedReleaseFn m_previewRelease = nullptr;
+    StreamStartFn m_streamStart = nullptr;
+    StreamStopFn m_streamStop = nullptr;
 
     // Serialises engine-handle use against destroy()/probe() on the GUI thread.
     mutable QMutex m_engineMutex;

@@ -3,6 +3,7 @@
 #include "previewcontroller.h"
 #include "sharedpreviewcontroller.h"
 #include "soundboardstore.h"
+#include "tiktokbridge.h"
 #include "webviewhost.h"
 
 #include <kddockwidgets/Config.h>
@@ -199,6 +200,14 @@ int main(int argc, char *argv[])
     }
     QDir().mkpath(QFileInfo(layoutFile).absolutePath());
 
+    // Evidence/test override for the TikTok settings document. Given, the
+    // bridge also uses an in-memory token store, so a packaged smoke test never
+    // reads the user profile or the keyring.
+    QString tiktokSettingsArg;
+    const int tiktokSettingsIndex = arguments.indexOf(QStringLiteral("--tiktok-settings"));
+    if (tiktokSettingsIndex >= 0 && tiktokSettingsIndex + 1 < arguments.size())
+        tiktokSettingsArg = arguments.at(tiktokSettingsIndex + 1);
+
     // Declared before the QML engine so it outlives QML teardown; the gateway
     // pointer is attached after the engine exists.
     DockLayoutController dockLayout;
@@ -226,6 +235,51 @@ int main(int argc, char *argv[])
             : QDir(QStandardPaths::writableLocation(QStandardPaths::TempLocation))
                   .filePath(QStringLiteral("ferrous-qt-soundboard.json"));
     soundboard.setStoragePath(soundboardFile);
+
+    // TikTok LIVE service (ferrous_tiktok_ffi.dll). The bridge owns the handle,
+    // the 30 Hz event poll and the chat model; the dock is closed by default.
+    // Evidence runs keep tiktok.json beside the layout fixture and use an
+    // in-memory token store, so they never read or write the user's keyring.
+    TikTokBridge tiktok;
+    const bool tiktokTestSettings = !tiktokSettingsArg.isEmpty();
+    const QString tiktokSettings =
+        tiktokTestSettings
+            ? QDir::cleanPath(QFileInfo(tiktokSettingsArg).absoluteFilePath())
+            : (restoreMode || benchMode)
+                  ? QDir(verifyDir).filePath(QStringLiteral("tiktok.json"))
+                  : QDir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation))
+                        .filePath(QStringLiteral("tiktok.json"));
+    tiktok.setEphemeralStore(restoreMode || benchMode || tiktokTestSettings);
+    tiktok.setVerifyMode(verifyMode);
+    tiktok.setSettingsPath(tiktokSettings);
+    tiktok.start();
+
+    // go_live -> take_start_result -> the engine's stream output. The bridge
+    // wipes the key; EngineBridge only builds the session JSON and logs that
+    // credentials were queued. Without both ferrous_stream_start/stop in the
+    // loaded DLL the hooks stay unset, so the dock reports "output FFI not
+    // wired" and discards the credentials instead of leaking them.
+    TikTokBridge::OutputHooks tiktokOutput;
+    if (bridge.streamOutputAvailable()) {
+        tiktokOutput.start = [&bridge](const QString &server, const QByteArray &key,
+                                       QString *error) {
+            return bridge.startStreamWithCredentials(server, key, error);
+        };
+        tiktokOutput.stop = [&bridge]() { bridge.stopStream(); };
+    }
+    tiktok.setOutputHooks(tiktokOutput);
+    QObject::connect(&bridge, &EngineBridge::streamOutputStopped, &tiktok,
+                     &TikTokBridge::streamOutputStopped);
+
+    qInfo().noquote() << "tiktok status:" << (tiktok.available() ? "available" : "unavailable")
+                      << "| path:" << tiktok.libraryPath()
+                      << "| ABI:" << tiktok.abiVersion()
+                      << "| settings:" << QDir::toNativeSeparators(tiktokSettings)
+                      << "| detail:" << tiktok.detail().split(QLatin1Char('\n')).constFirst();
+    qInfo().noquote() << "tiktok output:" << tiktok.outputStatus()
+                      << "| engine stream FFI:" << (bridge.streamOutputAvailable()
+                                                        ? "available"
+                                                        : "missing");
 
     QQmlApplicationEngine qml;
 
@@ -255,6 +309,8 @@ int main(int argc, char *argv[])
     qml.rootContext()->setContextProperty(QStringLiteral("dockLayout"), &dockLayout);
     qml.rootContext()->setContextProperty(QStringLiteral("browserBridge"), &browser);
     qml.rootContext()->setContextProperty(QStringLiteral("soundboardStore"), &soundboard);
+    qml.rootContext()->setContextProperty(QStringLiteral("tiktokBridge"), &tiktok);
+    qml.rootContext()->setContextProperty(QStringLiteral("tiktokChat"), tiktok.chatModel());
     qml.rootContext()->setContextProperty(QStringLiteral("verifyMode"), verifyMode);
     qml.rootContext()->setContextProperty(QStringLiteral("verifyRestoreMode"),
                                           verifyRestoreMode);
@@ -313,6 +369,9 @@ int main(int argc, char *argv[])
 
     // Close WebView2 while the Qt top-level still exists, then leave COM.
     browser.shutdown();
+    // The service shutdown/free runs on a worker; the bridge stays alive until
+    // after that so a late wake-up cannot touch a freed handle.
+    tiktok.shutdown();
     if (comReady)
         CoUninitialize();
     return exitCode;

@@ -30,6 +30,37 @@ QString native(const QString &path)
     return QDir::toNativeSeparators(path);
 }
 
+// JSON string escaping for the per-session stream credentials. The key must
+// never be copied into a QString or a log line; this works on the raw UTF-8
+// bytes and the caller wipes the resulting document after the FFI call.
+QByteArray escapedJson(const QByteArray &utf8)
+{
+    QByteArray out;
+    out.reserve(utf8.size() + 8);
+    for (const char c : utf8) {
+        switch (c) {
+        case '"': out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\b': out += "\\b"; break;
+        case '\f': out += "\\f"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+            if (static_cast<unsigned char>(c) < 0x20) {
+                static const char hex[] = "0123456789abcdef";
+                out += "\\u00";
+                out += hex[(c >> 4) & 0x0f];
+                out += hex[c & 0x0f];
+            } else {
+                out += c;
+            }
+            break;
+        }
+    }
+    return out;
+}
+
 QString codeText(qint32 code)
 {
     switch (code) {
@@ -206,6 +237,8 @@ void EngineBridge::reset()
     m_previewDisable = nullptr;
     m_previewAcquire = nullptr;
     m_previewRelease = nullptr;
+    m_streamStart = nullptr;
+    m_streamStop = nullptr;
 
     // PreventUnloadHint keeps the DLL mapped until process exit, so deleting
     // QLibrary never detaches a live engine or its callbacks.
@@ -419,6 +452,10 @@ void EngineBridge::probe()
         m_library->resolve("ferrous_preview_shared_acquire"));
     m_previewRelease = reinterpret_cast<PreviewSharedReleaseFn>(
         m_library->resolve("ferrous_preview_shared_release"));
+    m_streamStart = reinterpret_cast<StreamStartFn>(
+        m_library->resolve("ferrous_stream_start"));
+    m_streamStop = reinterpret_cast<StreamStopFn>(
+        m_library->resolve("ferrous_stream_stop"));
 
     struct Symbol {
         const char *name;
@@ -459,6 +496,8 @@ void EngineBridge::probe()
         {"ferrous_preview_shared_disable", m_previewDisable != nullptr, false},
         {"ferrous_preview_shared_acquire", m_previewAcquire != nullptr, false},
         {"ferrous_preview_shared_release", m_previewRelease != nullptr, false},
+        {"ferrous_stream_start", m_streamStart != nullptr, false},
+        {"ferrous_stream_stop", m_streamStop != nullptr, false},
     };
 
     QStringList symbolNotes;
@@ -532,10 +571,79 @@ void EngineBridge::probe()
     qInfo().noquote() << "[engine] shared preview entry points:"
                       << (previewSharedResolved() ? "supported/enable/disable/acquire/release"
                                                   : "MISSING (local producer fallback)");
+    qInfo().noquote() << "[engine] stream output entry points:"
+                      << (streamOutputAvailable() ? "start/stop" : "MISSING");
 
     m_state = QStringLiteral("loaded");
     m_statsTimer.start();
     startEngine();
+}
+
+bool EngineBridge::streamOutputAvailable() const
+{
+    return m_library != nullptr && m_streamStart != nullptr && m_streamStop != nullptr;
+}
+
+bool EngineBridge::startStreamWithCredentials(const QString &server, const QByteArray &key,
+                                              QString *error)
+{
+    if (error != nullptr)
+        error->clear();
+    if (m_engine == nullptr) {
+        if (error != nullptr)
+            *error = QStringLiteral("engine not running");
+        return false;
+    }
+    if (m_streamStart == nullptr) {
+        if (error != nullptr)
+            *error = QStringLiteral("ferrous_ffi does not export ferrous_stream_start");
+        return false;
+    }
+    if (server.trimmed().isEmpty() || key.isEmpty()) {
+        if (error != nullptr)
+            *error = QStringLiteral("empty server URL or stream key");
+        return false;
+    }
+
+    const QByteArray serverUtf8 = server.toUtf8();
+    QByteArray escapedKey = escapedJson(key);
+    QByteArray document;
+    document.reserve(serverUtf8.size() + escapedKey.size() + 48);
+    document += "{\"main\":[\"";
+    document += escapedJson(serverUtf8);
+    document += "\",\"";
+    document += escapedKey;
+    document += "\"],\"destinations\":{}}";
+    escapedKey.fill('\0');
+    escapedKey.clear();
+
+    // ferrous_stream_start copies the session into the worker's job; our own
+    // buffer is wiped right after the call and never logged.
+    const qint32 code = m_streamStart(m_engine, document.constData());
+    document.fill('\0');
+    document.clear();
+
+    if (code != FERROUS_OK) {
+        QString detail = codeText(code);
+        const QString last = engineError();
+        if (!last.isEmpty())
+            detail += QStringLiteral(" - ") + last;
+        if (error != nullptr)
+            *error = detail;
+        qWarning().noquote() << "[engine] stream_start failed:" << detail;
+        return false;
+    }
+    qInfo().noquote()
+        << "[engine] stream_start queued with the TikTok session credentials (key not logged)";
+    return true;
+}
+
+void EngineBridge::stopStream()
+{
+    if (m_engine == nullptr || m_streamStop == nullptr)
+        return;
+    m_streamStop(m_engine);
+    qInfo() << "[engine] stream_stop requested";
 }
 
 void EngineBridge::startEngine()
@@ -1521,6 +1629,12 @@ void EngineBridge::handleEvent(const FerrousEvent &event, const QString &payload
 
     if (message.isEmpty())
         message = kind;
+
+    // Output hand-off: the TikTok room ends with the stream it was made for.
+    if ((event.kind == FERROUS_EV_OUTPUT_STOPPED || event.kind == FERROUS_EV_OUTPUT_FAILED)
+        && event.subject_id == FERROUS_OUTPUT_STREAM) {
+        emit streamOutputStopped();
+    }
 
     // Keep the structured scene/source panels in step with engine-side
     // changes. Dropped-event notices carry no collection change and can repeat.

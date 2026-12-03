@@ -13,10 +13,14 @@ Rectangle {
     property bool nativeFallback: false
     property bool browserOpen: false
     property bool soundboardOpen: false
+    property bool tiktokOpen: false
+    property bool tiktokChatOpen: false
 
     signal nativeFallbackToggled(bool value)
     signal browserToggleRequested()
     signal soundboardToggleRequested()
+    signal tiktokToggleRequested()
+    signal tiktokChatToggleRequested()
     signal menuOpenChanged(bool open)
     signal saveLayoutRequested()
     signal restoreLayoutRequested()
@@ -282,6 +286,20 @@ Rectangle {
                     checkable: true
                     checked: root.soundboardOpen
                     onTriggered: root.soundboardToggleRequested()
+                }
+
+                MenuItem {
+                    text: "TikTok LIVE dock"
+                    checkable: true
+                    checked: root.tiktokOpen
+                    onTriggered: root.tiktokToggleRequested()
+                }
+
+                MenuItem {
+                    text: "TikTok LIVE Chat dock"
+                    checkable: true
+                    checked: root.tiktokChatOpen
+                    onTriggered: root.tiktokChatToggleRequested()
                 }
 
                 MenuSeparator { }

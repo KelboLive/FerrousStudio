@@ -58,6 +58,10 @@ qt_add_executable(ferrous_qt
     webviewhost.cpp
     soundboardstore.h
     soundboardstore.cpp
+    tiktokchatmodel.h
+    tiktokchatmodel.cpp
+    tiktokbridge.h
+    tiktokbridge.cpp
 )
 
 set_source_files_properties(Theme.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
@@ -86,6 +90,8 @@ qt_add_qml_module(ferrous_qt
         SoundboardPad.qml
         SoundboardPanel.qml
         PadEditor.qml
+        TikTokDock.qml
+        TikTokChatDock.qml
         ControlsPanel.qml
         MixerPanel.qml
         StatsPanel.qml
@@ -99,6 +105,7 @@ qt_add_qml_module(ferrous_qt
 
 target_include_directories(ferrous_qt PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/../crates/ferrous-ffi/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../crates/ferrous-tiktok-ffi/include"
 )
 
 target_link_libraries(ferrous_qt PRIVATE
@@ -177,6 +184,24 @@ if(EXISTS "${FERROUS_FFI_DLL}")
         COMMENT "Copying ferrous_ffi.dll next to ferrous_qt.exe"
         VERBATIM
     )
+endif()
+
+# Same for the TikTok service DLL: the bridge loads it with QLibrary, so a
+# missing file is a disabled dock rather than a link error.
+set(FERROUS_TIKTOK_FFI_DLL
+    "${CMAKE_CURRENT_SOURCE_DIR}/../target/release/ferrous_tiktok_ffi.dll")
+if(EXISTS "${FERROUS_TIKTOK_FFI_DLL}")
+    add_custom_command(TARGET ferrous_qt POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${FERROUS_TIKTOK_FFI_DLL}"
+            "$<TARGET_FILE_DIR:ferrous_qt>/ferrous_tiktok_ffi.dll"
+        COMMENT "Copying ferrous_tiktok_ffi.dll next to ferrous_qt.exe"
+        VERBATIM
+    )
+else()
+    message(WARNING
+        "ferrous_tiktok_ffi.dll not built: the TikTok docks will report "
+        "'TikTok bridge unavailable'. Run cargo build --release -p ferrous-tiktok-ffi.")
 endif()
 
 set_target_properties(ferrous_qt PROPERTIES

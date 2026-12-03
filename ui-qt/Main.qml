@@ -13,7 +13,7 @@ import com.kdab.dockwidgets 2.0 as KDDW
 //
 // KDDW panel ids are the stable manifest used by docklayoutcontroller.*:
 //   scenes, sources, preview, controls, properties, mixer, stats, performance,
-//   browser, soundboard
+//   browser, soundboard, tiktok, tiktok-chat
 //
 // The Browser dock (Custom Browser Dock in the egui app) is a WebView2 child
 // HWND over browserArea. It is declared but closed in the default layout and
@@ -26,6 +26,11 @@ import com.kdab.dockwidgets 2.0 as KDDW
 // padTriggered/padReleased/stopAllRequested update the status bar and
 // padAdded/padRemoved/padPatched persist the pad model through
 // soundboardStore (temp JSON, or <verify-dir>/soundboard-pads.json).
+//
+// The TikTok LIVE and TikTok LIVE Chat docks are closed by default as well and
+// open from View. They talk to the headless service through `tiktokBridge`
+// (ferrous_tiktok_ffi.dll); tiktok.json is persisted beside the layout fixture
+// in evidence runs, never in the user profile.
 ApplicationWindow {
     id: root
 
@@ -76,6 +81,9 @@ ApplicationWindow {
     readonly property bool browserOpen: browserDw.isOpen
     // View → Soundboard reflects the Soundboard dock's KDDW open state.
     readonly property bool soundboardOpen: soundboardDw.isOpen
+    // View → TikTok LIVE / TikTok LIVE Chat reflect the docks' open state.
+    readonly property bool tiktokOpen: tiktokDw.isOpen
+    readonly property bool tiktokChatOpen: tiktokChatDw.isOpen
     property bool viewMenuOpen: false
 
     // Native WebView2 airspace guard: in-scene QML cannot draw over the child
@@ -113,6 +121,9 @@ ApplicationWindow {
         // default layout, but reopening from View restores it in place.
         controlsDw.addDockWidgetAsTab(browserDw);
         browserDw.close();
+        // TikTok LIVE is a closed tab beside Browser in the same group.
+        controlsDw.addDockWidgetAsTab(tiktokDw);
+        tiktokDw.close();
         dockArea.addDockWidget(mixerDw, KDDW.KDDockWidgets.Location_OnBottom, previewDw,
                                Qt.size(0, 195));
         dockArea.addDockWidget(statsDw, KDDW.KDDockWidgets.Location_OnRight, mixerDw,
@@ -123,6 +134,9 @@ ApplicationWindow {
         // place to reopen it, matching the Browser pattern.
         statsDw.addDockWidgetAsTab(soundboardDw);
         soundboardDw.close();
+        // TikTok LIVE Chat sits with Soundboard in the bottom-right group.
+        statsDw.addDockWidgetAsTab(tiktokChatDw);
+        tiktokChatDw.close();
     }
 
     // KDDW's nested bottom split can collapse the left/right column to the
@@ -404,6 +418,8 @@ ApplicationWindow {
             nativeFallback: root.nativeFallback
             browserOpen: root.browserOpen
             soundboardOpen: root.soundboardOpen
+            tiktokOpen: root.tiktokOpen
+            tiktokChatOpen: root.tiktokChatOpen
             onNativeFallbackToggled: function (value) {
                 root.nativeFallback = value
             }
@@ -421,6 +437,18 @@ ApplicationWindow {
                     soundboardDw.close()
                 else
                     soundboardDw.open()
+            }
+            onTiktokToggleRequested: {
+                if (tiktokDw.isOpen)
+                    tiktokDw.close()
+                else
+                    tiktokDw.open()
+            }
+            onTiktokChatToggleRequested: {
+                if (tiktokChatDw.isOpen)
+                    tiktokChatDw.close()
+                else
+                    tiktokChatDw.open()
             }
             onSaveLayoutRequested: dockLayout.save()
             onRestoreLayoutRequested: dockLayout.restore()
@@ -557,6 +585,28 @@ ApplicationWindow {
                     onPadRemoved: function (padId) { root.persistSoundboardPads() }
                     onPadPatched: function (patch) { root.persistSoundboardPads() }
                     onBrowseRequested: function (padId) { soundboardStore.noteBrowse(padId) }
+                }
+            }
+
+            KDDW.DockWidget {
+                id: tiktokDw
+                uniqueName: "tiktok"
+                title: "TikTok LIVE"
+                objectName: "dw-tiktok"
+
+                TikTokDock {
+                    id: tiktokPanel
+                }
+            }
+
+            KDDW.DockWidget {
+                id: tiktokChatDw
+                uniqueName: "tiktok-chat"
+                title: "TikTok LIVE Chat"
+                objectName: "dw-tiktok-chat"
+
+                TikTokChatDock {
+                    id: tiktokChatPanel
                 }
             }
         }
@@ -1087,6 +1137,73 @@ ApplicationWindow {
                 previewBridge.capture("38-soundboard-closed")
                 break
             case 66:
+                // TikTok LIVE: the dock is closed by default. Drive the same
+                // setters the panel uses, persist tiktok.json, then float it.
+                tiktokBridge.setEnabled(true)
+                tiktokBridge.setMature(false)
+                tiktokBridge.setTitle("Ferrous Qt shell verify")
+                tiktokBridge.setCategory("Software", "24412")
+                tiktokBridge.persist()
+                // Offline category results through the same mapping a search
+                // uses, so the picker is visible in the dock capture.
+                tiktokBridge.injectDemoCategories("Software")
+                if (!tiktokDw.isOpen)
+                    tiktokDw.open()
+                if (!dockLayout.floatPanel("tiktok", 560, 620))
+                    console.warn("[verify] float tiktok failed:", dockLayout.lastError)
+                console.log("[verify] tiktok bridge:", tiktokBridge.available,
+                            "| account:", tiktokBridge.accountStateText,
+                            "| dll:", tiktokBridge.libraryPath,
+                            "| settings:", tiktokBridge.settingsPath,
+                            "| output:", tiktokBridge.outputStatus)
+                break
+            case 67:
+                dockLayout.captureFloating(verifyDir + "/40-tiktok-dock.png")
+                dockLayout.captureRoot(verifyDir + "/40b-tiktok-dock-root.png")
+                console.log("[verify] tiktok floating:", tiktokDw.isFloating,
+                            "| enabled:", tiktokBridge.enabled,
+                            "| title:", tiktokBridge.title,
+                            "| category:", tiktokBridge.categoryName,
+                            "| mature:", tiktokBridge.mature)
+                break
+            case 68:
+                // The chat dock with an injected room feed (the category list
+                // was injected for the previous capture).
+                if (tiktokDw.isOpen)
+                    tiktokDw.close()
+                if (!tiktokChatDw.isOpen)
+                    tiktokChatDw.open()
+                if (!dockLayout.floatPanel("tiktok-chat", 680, 540))
+                    console.warn("[verify] float tiktok chat failed:", dockLayout.lastError)
+                tiktokBridge.injectDemoFeed()
+                console.log("[verify] tiktok chat status:", tiktokBridge.chatStatusText,
+                            "| rows:", tiktokChat.count,
+                            "| dropped:", tiktokBridge.droppedEvents)
+                break
+            case 69:
+                dockLayout.captureFloating(verifyDir + "/41-tiktok-chat-dock.png")
+                dockLayout.captureRoot(verifyDir + "/41b-tiktok-chat-dock-root.png")
+                console.log("[verify] tiktok chat rows:", tiktokChat.count,
+                            "| last:", tiktokChat.count > 0
+                                      ? tiktokChat.summaryAt(tiktokChat.count - 1) : "",
+                            "| max:", tiktokChat.maxRows)
+                break
+            case 70:
+                // Back to the default: both TikTok docks closed, tiktok.json and
+                // the schema-v5 envelope saved.
+                if (tiktokChatDw.isOpen)
+                    tiktokChatDw.close()
+                tiktokBridge.persist()
+                dockLayout.save()
+                console.log("[verify] tiktok closed:", !tiktokDw.isOpen,
+                            !tiktokChatDw.isOpen,
+                            "| layout:", dockLayout.statusText,
+                            "| settings:", tiktokBridge.settingsPath)
+                break
+            case 71:
+                previewBridge.capture("42-tiktok-closed")
+                break
+            case 72:
                 verifyTimer.stop()
                 Qt.quit()
                 break
@@ -1167,6 +1284,53 @@ ApplicationWindow {
                 }
                 break
             case 4:
+                // TikTok LIVE was saved as a closed-dock entry; reopen it and
+                // check the settings that came back from tiktok.json. Close the
+                // still-floating Soundboard first so the capture targets the
+                // TikTok window (captureFloating grabs every floating KDDW
+                // window).
+                if (!verifyBadMode) {
+                    soundboardPanel.closeEditor()
+                    if (soundboardDw.isOpen)
+                        soundboardDw.close()
+                    if (!tiktokDw.isOpen)
+                        tiktokDw.open()
+                    if (!dockLayout.floatPanel("tiktok", 560, 620))
+                        console.warn("[verify-restore] float tiktok failed:",
+                                     dockLayout.lastError)
+                    console.log("[verify-restore] tiktok:", tiktokBridge.available,
+                                "| title:", tiktokBridge.title,
+                                "| category:", tiktokBridge.categoryName,
+                                "| enabled:", tiktokBridge.enabled,
+                                "| settings:", tiktokBridge.settingsPath)
+                }
+                break
+            case 5:
+                if (!verifyBadMode) {
+                    dockLayout.captureFloating(verifyDir + "/43-tiktok-restored.png")
+                    dockLayout.captureRoot(verifyDir + "/43b-tiktok-restored-root.png")
+                    if (tiktokDw.isOpen)
+                        tiktokDw.close()
+                    if (!tiktokChatDw.isOpen)
+                        tiktokChatDw.open()
+                    if (!dockLayout.floatPanel("tiktok-chat", 680, 540))
+                        console.warn("[verify-restore] float tiktok chat failed:",
+                                     dockLayout.lastError)
+                }
+                break
+            case 6:
+                if (!verifyBadMode) {
+                    dockLayout.captureFloating(verifyDir + "/44-tiktok-chat-restored.png")
+                    dockLayout.captureRoot(verifyDir + "/44b-tiktok-chat-restored-root.png")
+                    console.log("[verify-restore] tiktok chat:", tiktokChatDw.isOpen,
+                                "| rows:", tiktokChat.count,
+                                "|", tiktokBridge.chatStatusText,
+                                "|", tiktokBridge.outputStatus)
+                }
+                break
+            case 7:
+                if (!verifyBadMode && tiktokChatDw.isOpen)
+                    tiktokChatDw.close()
                 restoreVerifyTimer.stop()
                 Qt.quit()
                 break

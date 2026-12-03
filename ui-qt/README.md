@@ -15,8 +15,10 @@ the shared-texture `TextureItem`), Controls (right, with Video/Audio/Output
 tabs), Properties (right, below Controls), Mixer (bottom), Stats +
 Performance (tabbed placeholders in a nested bottom-right split), the
 closed-by-default **Browser** dock (View → Browser) that hosts a live WebView2
-page, and the closed-by-default **Soundboard** dock (View → Soundboard) that
-hosts the 4×4 pad grid and inline pad editor. Panels can be tabbed together,
+page, the closed-by-default **Soundboard** dock (View → Soundboard) that hosts
+the 4×4 pad grid and inline pad editor, and the closed-by-default **TikTok
+LIVE** / **TikTok LIVE Chat** docks (View → …) that talk to the headless TikTok
+service through `ferrous_tiktok_ffi.dll`. Panels can be tabbed together,
 floated into real native windows, split arbitrarily, and re-docked by dragging.
 A versioned `ferrous.dock-layout` envelope persists the workspace.
 
@@ -53,6 +55,14 @@ every other control works.
   clips with `SetWindowRgn`, and bridges focus both ways. The shell keeps the
   egui app's airspace policy: in-scene QML overlays hide the page, native
   popup windows do not.
+- TikTok LIVE: `TikTokBridge` loads `ferrous_tiktok_ffi.dll` with `QLibrary`
+  (environment, exe dir, build tree), creates the headless service handle from
+  the persisted `tiktok.json`, polls its bounded event queue at ~30 Hz plus a
+  queued notify wake-up, and exposes account/room/chat state to
+  `TikTokDock.qml` / `TikTokChatDock.qml`. `go_live` → `take_start_result` hands
+  the server/key to the engine stream output; the key is wiped and never
+  logged. A missing DLL disables the docks and leaves the rest of the shell
+  untouched.
 
 ## Build
 
@@ -131,6 +141,15 @@ Manual copy is equivalent:
 copy /Y target\release\ferrous_ffi.dll ui-qt\build\
 ```
 
+The TikTok docks need `ferrous_tiktok_ffi.dll` beside the exe as well. CMake
+copies it when present; a missing copy only disables those docks (it is loaded
+with `QLibrary`, not linked):
+
+```bat
+cargo build --release -p ferrous-tiktok-ffi
+copy /Y target\release\ferrous_tiktok_ffi.dll ui-qt\build\
+```
+
 ## Deploy and run
 
 ```bat
@@ -178,7 +197,7 @@ ui-qt\build\ferrous_qt.exe 2> ui-qt\build\stderr.log
 
 ## Docking (KDDockWidgets 2.5.1)
 
-`Main.qml` declares a `KDDW.DockingArea` with `uniqueName: "FerrousMain"` and ten
+`Main.qml` declares a `KDDW.DockingArea` with `uniqueName: "FerrousMain"` and twelve
 `KDDW.DockWidget`s. The stable panel manifest is:
 
 | id | title | default position | content |
@@ -193,6 +212,8 @@ ui-qt\build\ferrous_qt.exe 2> ui-qt\build\stderr.log
 | `performance` | Performance | tabbed bottom-right | `PerformancePanel` placeholder |
 | `browser` | Browser | **closed** tab in Controls; View → Browser | `BrowserPanel` + WebView2 child |
 | `soundboard` | Soundboard | **closed** tab in the bottom-right group; View → Soundboard | `SoundboardPanel` (4×4 pad grid + `PadEditor`) |
+| `tiktok` | TikTok LIVE | **closed** tab in Controls; View → TikTok LIVE | `TikTokDock` (sign-in, title/category/mature, Go Live) |
+| `tiktok-chat` | TikTok LIVE Chat | **closed** tab in the bottom-right group; View → TikTok LIVE Chat | `TikTokChatDock` (room feed + live numbers) |
 
 The default layout is built in `Main.qml::buildDefaultLayout()` with
 `addDockWidget`/`addDockWidgetAsTab`:
@@ -208,6 +229,8 @@ preview centre
 
 browser: a closed tab in the Controls group, not visible until View → Browser
 soundboard: a closed tab in the bottom-right group, not visible until View → Soundboard
+tiktok: a closed tab in the Controls group, not visible until View → TikTok LIVE
+tiktok-chat: a closed tab in the bottom-right group, not visible until View → TikTok LIVE Chat
 ```
 
 KDDW 2.5.1 can collapse a nested `OnBottom` split to the guest's minimum width
@@ -230,7 +253,7 @@ versioned envelope; the raw `LayoutSaver` JSON is a *projection* inside it:
 ```json
 {
   "schema": "ferrous.dock-layout",
-  "schemaVersion": 4,
+  "schemaVersion": 5,
   "app": "FerrousStudio",
   "kddwVersion": "2.5.1",
   "qtVersion": "6.8.3",
@@ -269,6 +292,11 @@ versioned envelope; the raw `LayoutSaver` JSON is a *projection* inside it:
   `closedDockWidgets`; that is the closed-dock entry for this schema. A v3 (or
   older) envelope is refused before restore and the default layout is kept.
   View → Soundboard reopens it as a tab in the bottom-right group.
+- **Schema v5**: the manifest grew to twelve panels with `tiktok` (TikTok LIVE,
+  closed tab in the Controls group) and `tiktok-chat` (TikTok LIVE Chat, closed
+  tab in the bottom-right group). Both are saved as closed-dock entries and
+  reopened from View. A v4 (or older) envelope is refused before restore and
+  the default layout is kept; the old projection has no TikTok docks.
 - **Atomic write**: `QSaveFile`; `layoutVersion` increments on every save.
 - **Save/load timing**: normal runs save on `aboutToQuit`; evidence runs save
   explicitly at the point they want captured. `--verify` does not auto-save on
@@ -277,7 +305,7 @@ versioned envelope; the raw `LayoutSaver` JSON is a *projection* inside it:
   (`2.5.1`), `serializationVersion == 3`, main window `FerrousMain`, the
   `allDockWidgets` set equals the panel manifest, no duplicate/unknown ids in
   frames or closed docks, valid `currentTabIndex`, and the workspace manifest
-  contains exactly the ten known panel ids. Unknown ids are refused before
+  contains exactly the twelve known panel ids. Unknown ids are refused before
   `restoreLayout()` is called.
 - **Defensive restore / rollback**: `LayoutSaver::restoreLayout()` is not
   transactional in 2.5.1. The adapter snapshots the current layout first,
@@ -733,6 +761,159 @@ Automation helper: `dockLayout.floatPanel(name, width, height)` (default
 440×300) floats a dock at a chosen size; the soundboard evidence uses
 640×420 so the 4-column grid and the inline editor fit.
 
+## TikTok LIVE docks
+
+Two docks port the egui **TikTok** and **TikTok LIVE Chat** panels onto the
+headless service from `crates/ferrous-tiktok-ffi` (C ABI, header
+`crates/ferrous-tiktok-ffi/include/ferrous_tiktok.h`):
+
+| Dock id | Title | Content |
+|---|---|---|
+| `tiktok` | TikTok LIVE | `TikTokDock.qml` — Streamlabs sign-in/URL, account badge, enabled/mature, title, category search + results, Go Live / Cancel / End Live, room/status/errors |
+| `tiktok-chat` | TikTok LIVE Chat | `TikTokChatDock.qml` — `@handle` connect, viewer/peak/likes/diamonds/follows/gifts counters, bounded room feed (chat/gifts/follows/likes/joins/shares/viewers) |
+
+Both are added as **closed tabs** in `buildDefaultLayout()` (TikTok LIVE in the
+Controls group, the chat in the bottom-right group) and are opened from **View**
+in the toolbar. Closing them records `"open": false` in the schema-v5 envelope;
+`--verify-restore` proves the entries come back and reopen.
+
+### Bridge and DLL lookup
+
+`TikTokBridge` (C++/QObject, context property `tiktokBridge`; the chat model is
+`tiktokChat`) loads `ferrous_tiktok_ffi.dll` with `QLibrary` in this order:
+
+1. `FERROUS_TIKTOK_DLL` (an explicit file)
+2. `<exe dir>\ferrous_tiktok_ffi.dll` (the packaged/deployed layout)
+3. `<exe dir>\..\..\target\release\ferrous_tiktok_ffi.dll` (the build tree)
+4. `<exe dir>\..\..\target\debug\ferrous_tiktok_ffi.dll`, then
+   `target\release\ferrous_tiktok_ffi.dll` from the working directory
+
+Every entry point is resolved explicitly and `ft_tiktok_abi_version()` is
+compared with `FT_TIKTOK_ABI_VERSION` (`0x00010000`). The DLL is loaded with
+`QLibrary::PreventUnloadHint`, so a late queued wake-up can never jump into an
+unloaded module. A missing or incomplete DLL is **not fatal**: `available` is
+false, `detail` lists every path that was tried plus the build command, and the
+dock renders “TikTok bridge unavailable”. The engine, browser and other docks
+behave exactly as before.
+
+Build the DLL before the shell so CMake stages it next to the exe:
+
+```powershell
+cargo build --release -p ferrous-tiktok-ffi
+cargo build --release -p ferrous-ffi
+pwsh -File tools/package-qt.ps1        # now requires and stages both DLLs
+```
+
+### Handle, settings and events
+
+`main.cpp` calls `setSettingsPath()`, `setEphemeralStore()` and `start()` before
+QML loads, so the persisted `DockSettings` are part of the initial config.
+Normal runs use `%APPDATA%\Ferrous\dock-layout.json`'s sibling
+`tiktok.json` (`QStandardPaths::AppDataLocation`), and the session file is
+`tiktok.session` in the same directory. Evidence runs (`--verify`,
+`--verify-restore`, `--bench`) use `<verify-dir>/tiktok.json` and an in-memory
+token store, so they never read or write the keyring or the user profile.
+
+`tiktok.json` is the same document the egui shell writes (serde `DockSettings`):
+
+```json
+{
+  "enabled": true,
+  "title": "Ferrous Qt shell verify",
+  "category_name": "Software",
+  "category_id": "24412",
+  "mature": false
+}
+```
+
+It is written with `QSaveFile` ~400 ms after a change and again on shutdown.
+The config passed to `ft_tiktok_new` adds `session_file` and a
+`{"kind":"keyring"}` store (or `{"kind":"memory"}` for evidence runs).
+
+The notify hook is a static thunk that only posts the queued `wake()` signal;
+the GUI-thread slot drains up to 16 events. A 33 ms timer also polls, so a
+missed wake-up cannot stall the dock. Event mapping:
+
+| Service event | Dock effect |
+|---|---|
+| `FT_TIKTOK_EVENT_STATE` | mirrors `FtTikTokSnapshot`: account/live/chat state, flags, title/category, viewers/peak/likes/diamonds/follows/shares/gifts, elapsed, dropped |
+| `FT_TIKTOK_EVENT_LOGIN_URL` | fills the read-only URL field; “Open page” calls `Qt.openUrlExternally` |
+| `FT_TIKTOK_EVENT_CATEGORIES` | category list (`name`/`id`); `detail` is logged as the search error |
+| `FT_TIKTOK_EVENT_LIVE_STARTED` | room id, `LIVE` state, then `take_start_result` (below) |
+| `FT_TIKTOK_EVENT_LIVE_START_FAILED` / `LIVE_ENDED` | error/status text; an external room end also stops the local stream |
+| `FT_TIKTOK_EVENT_START_CANCELLED` / `RECOVERED` | system row in the chat model |
+| `FT_TIKTOK_EVENT_ROOM` | one bounded `TikTokChatModel` row (see below) |
+
+Room rows keep the newest 400 (`maxRows`), dropping the oldest in one batch.
+Formatting is done in C++ so the QML delegate only colours the row:
+
+| `room_kind` | Row kind | Summary |
+|---|---|---|
+| `CHAT` | chat | `@user: text` (plain text, never rich text) |
+| `GIFT` | gift | `@user sent Rose ×3 · 30 diamonds`, plus “combo finished” on the streak flag |
+| `LIKE` | like | `@user liked the LIVE ×12 · 1,240 total` |
+| `JOIN` / `FOLLOW` / `SHARE` | join/follow/share | `@user joined/followed/shared the LIVE` |
+| `VIEWERS` | viewers | `1,842 watching · 9,075 total` |
+| `WAITING` / `RECONNECTING` / `BLOCKED` / `ERROR` / `CONNECTED` / `LIVE_ENDED` | system/error | retry attempt/delay, block reason or room state |
+
+Gift image URLs are carried as a role for a future delegate, but no network
+image is loaded (offline evidence stays deterministic).
+
+### Go Live and the output hand-off
+
+1. `Go Live` calls `ft_tiktok_go_live` with the current title/category/mature.
+2. `FT_TIKTOK_EVENT_LIVE_STARTED` arrives; `ft_tiktok_take_start_result` returns
+   `server` + `key`.
+3. The bridge frees the Rust result (which wipes its key), copies the key into a
+   local `QByteArray`, and calls the shell's output hook.
+4. `EngineBridge::startStreamWithCredentials()` builds the ABI session JSON
+   `{"main":[server,key],"destinations":{}}` on raw UTF-8 bytes, calls
+   `ferrous_stream_start`, then zero-fills the session buffer.
+5. The bridge wipes its key copy immediately after the hook returns. The key is
+   never a QML property, never in the chat model, never in `tiktok.json`, and
+   never logged (only “key N bytes (not logged)” and the server host).
+6. When the engine reports `FERROUS_EV_OUTPUT_STOPPED` / `_FAILED` with
+   `subject_id == FERROUS_OUTPUT_STREAM`, `EngineBridge::streamOutputStopped`
+   fires and the bridge calls `ft_tiktok_stream_stopped`, disconnects the feed
+   and marks the output stopped. `End Live` stops the stream first and lets the
+   same signal end the room.
+7. If the loaded `ferrous_ffi.dll` has no `ferrous_stream_start` (an older
+   build), the hook fails, the dock shows **`output FFI not wired: credentials
+   discarded`**, and the just-created room is ended with
+   `ft_tiktok_stream_stopped`. No key is shown or saved.
+
+`End Live` in the panel calls `EngineBridge::stopStream()`; `Cancel` abandons an
+in-flight room creation with `ft_tiktok_cancel_start`; `Sign out` forgets the
+stored Streamlabs token.
+
+### Offline evidence and shutdown
+
+`--verify` exercises the full dock without a login: it sets the title,
+enabled, category and mature flag through the panel setters, persists
+`tiktok.json`, and injects five category results plus nine room-feed rows with
+`injectDemoFeed()` / `injectDemoCategories()` (guarded to `--verify`; they feed
+the same formatting path, never the service). No Streamlabs request is made and
+no key is created. The live numbers stay 0, because the bridge does not invent
+viewer counts.
+
+At exit `main.cpp` calls `tiktok.shutdown()` after the event loop: the poll and
+persist timers stop, the notify hook is cleared, and `ft_tiktok_shutdown(1500)`
++ `ft_tiktok_free` run on a worker thread before the object (and the library
+handle) go away. The GUI thread never runs the blocking ABI wait.
+
+Missing-DLL evidence: renaming `ferrous_tiktok_ffi.dll` in the exe directory and
+both build-tree copies, then running `--verify --verify-dir
+ui-qt\build\verify\missing-dll`, still exits 0 and writes
+`missing-dll/40-tiktok-dock.png` with “TikTok bridge unavailable”, the three
+attempted paths and “Build it with: cargo build --release -p
+ferrous-tiktok-ffi”. The chat dock stays usable for its (empty) model and the
+engine/browser evidence is unaffected.
+
+Current limits: a public @handle is required to watch a room; the room feed
+needs the account to be live; gift art is not downloaded; title/category/mature
+edits during an open room are sent to the service but TikTok/Streamlabs decide
+whether they show in the already-created room.
+
 ## Engine DLL lookup order
 
 `EngineBridge` checks, in order:
@@ -918,26 +1099,33 @@ ui-qt\build\ferrous_qt.exe --verify-bad --verify-dir ui-qt\build\verify\rollback
 ```
 
 `--verify-dir <path>` selects the screenshot/log directory (the default is
-`<exe dir>\verify`). `--verify` captures the preview and docking sequence, then
+`<exe dir>\verify`). `--tiktok-settings <path>` overrides `tiktok.json` and
+makes the bridge use an in-memory token store; `package-qt.ps1` passes it a temp
+path so the staged smoke test never reads the user profile. `--verify` captures
+the preview and docking sequence, then
 builds a three-scene/five-source collection through the FFI, captures the
 Scenes/Sources/Properties sequence, writes `<verify-dir>/collection.json`,
 saves the envelope with the tab group + floating group present, opens the
 Browser dock (page loaded + URL bar, a window resize, float into its own native
-window, re-dock, airspace guard), and finally opens the Soundboard dock as a
-640×420 float: six pads are added through `addPad()` (each `padAdded` rewrites
-`<verify-dir>/soundboard-pads.json`), a momentary pad is held for a screenshot,
-the inline editor is opened, a pad is patched, and both docks are closed before
-the schema-v4 envelope is saved.
+window, re-dock, airspace guard), opens the Soundboard dock as a 640×420 float
+(six pads through `addPad()`, each `padAdded` rewrites
+`<verify-dir>/soundboard-pads.json`; a momentary pad is held, the inline editor
+is opened, a pad is patched), then opens the TikTok LIVE dock as a 560×620
+float (title/enabled/category/mature set through the same setters the panel
+uses, persisted to `<verify-dir>/tiktok.json`, category results injected
+offline) and the TikTok LIVE Chat dock as a 680×540 float with an injected
+room feed. All four docks are closed and the schema-v5 envelope is saved.
 `--verify-restore` is a **fresh process** that loads that envelope and captures
-the restored workspace, then reopens Soundboard to show the pads loaded from
-`soundboard-pads.json`. `--verify-bad` loads a deliberately invalid envelope and
-captures the default-layout fallback; the second invocation uses a fixture that
-passes preflight but lies about a panel's floating state, exercising the
-snapshot/rollback path. `--bench` is a no-capture cadence run: it logs for 8 s
-and quits. Two lifecycle stress hooks are available for the shutdown checks
-below: `--rescan-after <ms>` calls `EngineBridge::probe()` at that time
-(including while an async start/apply is in flight) and `--quit-after <ms>`
-quits the event loop at that time. Both are ignored unless present.
+the restored workspace, then reopens Soundboard and both TikTok docks to show
+the pads and `tiktok.json` settings loaded from disk. `--verify-bad` loads a
+deliberately invalid envelope and captures the default-layout fallback; the
+second invocation uses a fixture that passes preflight but lies about a
+panel's floating state, exercising the snapshot/rollback path. `--bench` is a
+no-capture cadence run: it logs for 8 s and quits. Two lifecycle stress hooks
+are available for the shutdown checks below: `--rescan-after <ms>` calls
+`EngineBridge::probe()` at that time (including while an async start/apply is
+in flight) and `--quit-after <ms>` quits the event loop at that time. Both are
+ignored unless present.
 
 The engine status shown in the toolbar/status bar was:
 
@@ -1110,17 +1298,29 @@ directories keep the same capture set for reference):
 | `35b-soundboard-dock-root.png` | Root context for the floating Soundboard; the status bar reads `soundboard: saved 6 pad(s)` |
 | `36-soundboard-pressed.png` | **Pressed pad**: Air Horn held in momentary mode — bright fill, green border, level bars, footer `1 playing` |
 | `37-soundboard-editor.png` | Inline `PadEditor` for Applause (label, sound, hotkey, slot, hold mode, retrigger, volume) |
-| `38-soundboard-closed.png` | Both closed-by-default docks closed again before the schema-v4 envelope is saved |
+| `38-soundboard-closed.png` | Both closed-by-default docks closed again before the schema-v5 envelope is saved |
 | `39-soundboard-restored.png` | **Persistence**: fresh `--verify-restore` process reopens Soundboard; six pads loaded from `soundboard-pads.json`, including the patched `Applause (Big)` red pad |
-| `39b-soundboard-restored-root.png` | Restored root workspace (`layout v36`, open 8, floating 0) with the reopened Soundboard floating |
+| `39b-soundboard-restored-root.png` | Restored root workspace (`layout v54`, open 8, floating 0) with the reopened Soundboard floating |
+| `40-tiktok-dock.png` | **TikTok LIVE dock**: View → TikTok LIVE opened as a 560×620 float. Sign-in panel (no stored token), account badge “Not signed in”, enabled On, title, category field with five injected results, mature Off, Go Live, room/status and `output FFI ready` |
+| `40b-tiktok-dock-root.png` | Root context for the floating TikTok LIVE dock |
+| `41-tiktok-chat-dock.png` | **TikTok LIVE Chat dock**: 680×540 float, viewer/peak/likes/diamonds/follows/gifts counters and nine injected room rows (chat, join, follow, like, gift ×2, share, viewers), footer `9 rows · bounded to 400` |
+| `41b-tiktok-chat-dock-root.png` | Root context for the floating TikTok LIVE Chat dock |
+| `42-tiktok-closed.png` | Both TikTok docks closed again before the schema-v5 envelope is saved |
+| `43-tiktok-restored.png` | **Persistence**: fresh `--verify-restore` process reopens TikTok LIVE; title `Ferrous Qt shell verify`, category `Software`, enabled On loaded from `tiktok.json` |
+| `43b-tiktok-restored-root.png` | Restored root workspace with the reopened TikTok LIVE dock floating |
+| `44-tiktok-chat-restored.png` | Restored TikTok LIVE Chat dock (`layout v54`, no feed without a live room) |
+| `44b-tiktok-chat-restored-root.png` | Root context for the restored chat dock |
 
 The 21–27 sequence is generated entirely through the FFI in `--verify` cases
 35–42; cases 43–45 apply a 1280×720 settings document to force a ring generation
 change and capture `28-generation-change.png`; cases 45–56 cover the Browser
-dock. Cases 57–66 build the Soundboard fixture through `addPad()` (six pads,
+dock. Cases 57–65 build the Soundboard fixture through `addPad()` (six pads,
 persisted per `padAdded`), capture the floating dock, a held pad and the inline
-editor, patch a pad through `applyPatch()`, close Soundboard + Browser and save
-the schema-v4 envelope. No profile, `collections/*.json`,
+editor, and patch a pad through `applyPatch()`. Cases 66–72 set the TikTok
+title/enabled/category/mature through the panel setters and persist
+`tiktok.json`, inject category results and float the TikTok LIVE dock, inject
+nine room rows and float the chat dock, close both and save the schema-v5
+envelope. No profile, `collections/*.json`,
 or `active.json` is read or written;
 the resulting document is `<verify-dir>/collection.json` (2,043 bytes in this
 run). Its active scene contains the default `Display Capture` plus `Hero Color
@@ -1129,19 +1329,29 @@ Main` (color, `visible:false`, `x:120`, `y:80`, `scale_x/scale_y:1.35`,
 `Game Audio` (application_audio), while `Interview` and `Gameplay` are empty.
 
 Restore/validation logs live beside the screenshots: `run-dock.log`,
-`restore-dock.log`, `bad-restore.log`, `rollback/rollback.log`, and the
-collection run's `collection-verify.log` / `collection-restore.log`. Key lines:
+`restore-dock.log`, `bad-restore.log`, `rollback/rollback.log`,
+`run-tiktok.log` / `restore-tiktok.log`, and the collection run's
+`collection-verify.log` / `collection-restore.log`. Key lines:
 
 ```text
 [layout] restored ...\ferrous-dock-layout.json version 10
 qml: [verify-restore] status: restored layout v10
 qml: [verify-restore] open: 8 floating: 1 tabbed: 2 windows: 1
 
-[layout] refused ...\ferrous-dock-layout-bad.json - unknown dock id 'ghost-panel' in saved layout
+[layout] refused ...\ferrous-dock-layout-bad.json - workspace manifest contains unknown panel 'ghost-panel'
 qml: [verify-bad] status: restore refused
 
 [layout] restore rejected: panel 'mixer' floating=1, expected 0 rollback= true
 qml: [verify-bad] status: restore failed; previous layout restored
+
+[tiktok] loaded ...\ferrous_tiktok_ffi.dll | ABI 0x00010000
+[tiktok] service handle created | settings ...\tiktok.json | store memory (evidence run)
+[tiktok] injected 5 test category results (offline evidence; no service call)
+[tiktok] injected 9 test room rows (offline evidence; no service call)
+qml: [verify] tiktok chat rows: 9 | last: 1,842 watching · 9,075 total | max: 400
+qml: [verify-restore] tiktok: true | title: Ferrous Qt shell verify | category: Software | enabled: true
+[tiktok] shutting down the service on a worker thread
+[tiktok] service freed
 ```
 
 Preview reparenting appears in `run-dock.log` as `[texture] item windowChanged
@@ -1192,12 +1402,13 @@ sequence and confirms physical-pixel mapping and page scaling:
 `29-browser-page.png` in that directory shows the WebView2 page at
 `devicePixelRatio` 1.25 with the same logical layout.
 
-Restore was re-run against the v4 envelope (ten panels, Browser and Soundboard
-closed) in a fresh process: `[layout] restored ... version 36`, `open: 8
-floating: 0 tabbed: 2 windows: 0`, no error, and
-`[soundboard] loaded 6 pad(s)`. Neither closed-by-default dock is part of the
-visible default layout; reopening Soundboard from View shows the persisted pads
-(`39-soundboard-restored.png`).
+Restore was re-run against the v5 envelope (twelve panels; Browser, Soundboard,
+TikTok LIVE and TikTok LIVE Chat closed) in a fresh process: `[layout]
+restored ... version 54`, `open: 8 floating: 0 tabbed: 2 windows: 0`, no error,
+`[soundboard] loaded 6 pad(s)` and `[tiktok] settings ... enabled true | title
+23 chars | category Software`. None of the closed-by-default docks is part of
+the visible default layout; reopening them from View shows the persisted pads
+(`39-soundboard-restored.png`) and room settings (`43-tiktok-restored.png`).
 
 ### Measured frame cadence
 
@@ -1295,9 +1506,13 @@ ui-qt/
                            rounded region, focus bridge, hide-until-painted,
                            float reparenting, clean shutdown
   soundboardstore.h/.cpp   stub audio hooks + pad-model JSON persistence (QSaveFile)
+  tiktokbridge.h/.cpp      QLibrary load + ABI check, 30 Hz event poll + notify wake,
+                           snapshot/tiktok.json persistence, chat row mapping, start-result
+                           hand-off (key wiped), worker-thread shutdown
+  tiktokchatmodel.h/.cpp   bounded QAbstractListModel (400 rows) for the room feed
   Theme.qml                pragma Singleton, three palettes, glass levels, tokens
   GlassBackdrop.qml        cached Canvas bg + 3 static Glass blobs
-  Main.qml                 1440x860 window, KDDW DockingArea + ten docks, default layout,
+  Main.qml                 1440x860 window, KDDW DockingArea + twelve docks, default layout,
                            save/restore/reset, preview-mode switch, verify runs
   Toolbar.qml              brand, scene, theme/glass, layout save/restore/reset, chips
   ScenesPanel.qml          engine scene list, add/remove/rename/drag-reorder
@@ -1314,6 +1529,9 @@ ui-qt/
   SoundboardPad.qml        one pad: label/slot/hotkey/colour, hold modes, animation
   PadEditor.qml            inline pad editor (label, sound, hotkey, mode, volume, colour)
   SOUNDBOARD.md            component API, hold modes and integration notes
+  TikTokDock.qml           TikTok LIVE dock: sign-in/URL, account badge, title, category
+                           search, mature/enabled, Go Live/Cancel/End, status/output line
+  TikTokChatDock.qml       TikTok LIVE Chat dock: connect field, live counters, room feed
   ControlsPanel.qml        right dock, Video/Audio/Output tabs
   ParamRow.qml             label + value + slider row
   MixerPanel.qml           bottom mixer strip, six channels + master
@@ -1406,9 +1624,18 @@ ui-qt/
   the pad visual is local, and there is no global hotkey registration or file
   picker. See “Soundboard dock (stub audio)” for the FFI hook. The dock is
   closed by default and reopened from View → Soundboard.
+- **TikTok needs both DLLs.** `TikTokBridge` loads `ferrous_tiktok_ffi.dll`
+  dynamically; without it the two docks show “TikTok bridge unavailable” and
+  nothing else changes. Sign-in needs Streamlabs in the browser, the room feed
+  needs a public @handle and an actually live account, and the key hand-off
+  needs a `ferrous_ffi.dll` with `ferrous_stream_start` — otherwise the dock
+  reports “output FFI not wired” and discards the credentials. Gift images are
+  not downloaded, and settings edited during an open room are subject to what
+  TikTok accepts after creation. No real login is possible (or attempted) in an
+  offline evidence run.
 - The Mixer and Controls panels are still visual placeholders; Scenes, Sources,
-  Properties, the engine lifecycle/status, the preview paths and the Soundboard
-  pad model are wired.
+  Properties, the engine lifecycle/status, the preview paths, the Soundboard
+  pad model and the TikTok LIVE/chat docks are wired.
 - Screenshots are SDR `PrintWindow` captures at DPR 1.0 and forced DPR 1.25;
   mixed-DPI multi-monitor moves were not exercised in this slice.
 - The engine status renderer string is populated by the engine's render thread
