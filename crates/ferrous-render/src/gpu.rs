@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use ferrous_core::VideoFrame;
+use ferrous_core::{Transform, VideoFrame};
 
 use crate::gpufx::Fx;
 use crate::Layer;
@@ -50,6 +50,17 @@ pub struct PipelineCounters {
     pub idle_holds: u64,
     /// Frames the render thread left out because the encoder was behind.
     pub skipped_frames: u64,
+    /// Compositions that reused the cached static prefix (B4).
+    pub prefix_hits: u64,
+    /// Compositions with no usable static prefix (first frame, a change, or an unsafe scene).
+    pub prefix_misses: u64,
+    /// Static-prefix precompose passes (one per cache miss that built a prefix).
+    pub prefix_builds: u64,
+    /// Layer quads drawn into the canvas (the cached prefix counts as one). Offscreen prefix
+    /// precompose draws are not included; compare with `compose_passes` to see the work saved.
+    pub layer_draws: u64,
+    /// Layers in the static prefix cached by the last composition (gauge).
+    pub prefix_layers: u64,
     /// Live in-process encoder sessions on this compositor (gauge).
     pub encoder_sessions: u64,
     /// Encoder slot textures: sessions x slots x canvas BGRA (gauge).
@@ -78,6 +89,10 @@ impl PipelineCounters {
         self.frame_repeats += other.frame_repeats;
         self.idle_holds += other.idle_holds;
         self.skipped_frames += other.skipped_frames;
+        self.prefix_hits += other.prefix_hits;
+        self.prefix_misses += other.prefix_misses;
+        self.prefix_builds += other.prefix_builds;
+        self.layer_draws += other.layer_draws;
     }
 
     /// Adds another sample's work into this one. Gauges take `other`'s value: they describe an
@@ -85,6 +100,7 @@ impl PipelineCounters {
     /// from several compositors with [`Self::add_work`] first, then set their gauges explicitly.
     pub fn accumulate(&mut self, other: &Self) {
         self.add_work(other);
+        self.prefix_layers = other.prefix_layers;
         self.encoder_sessions = other.encoder_sessions;
         self.vram_encoder_bytes = other.vram_encoder_bytes;
         self.vram_nv12_bytes = other.vram_nv12_bytes;
@@ -112,6 +128,10 @@ impl PipelineCounters {
             frame_repeats: self.frame_repeats.saturating_sub(before.frame_repeats),
             idle_holds: self.idle_holds.saturating_sub(before.idle_holds),
             skipped_frames: self.skipped_frames.saturating_sub(before.skipped_frames),
+            prefix_hits: self.prefix_hits.saturating_sub(before.prefix_hits),
+            prefix_misses: self.prefix_misses.saturating_sub(before.prefix_misses),
+            prefix_builds: self.prefix_builds.saturating_sub(before.prefix_builds),
+            layer_draws: self.layer_draws.saturating_sub(before.layer_draws),
             ..*self
         }
     }
@@ -122,10 +142,12 @@ impl PipelineCounters {
         let per = |v: u64| v as f64 / n;
         let mb = |v: u64| v as f64 / (1024.0 * 1024.0);
         format!(
-            "compose passes {:.2}, filter passes {:.2}, nv12 passes {:.2}, source nv12 {:.2}, canvas copies {:.2}, repeat copies {:.2}, \
+            "compose passes {:.2}, layer draws {:.2}, filter passes {:.2}, nv12 passes {:.2}, source nv12 {:.2}, canvas copies {:.2}, repeat copies {:.2}, \
              readbacks {:.2}, vp blits {:.2}, encode submits {:.2}, repeats {:.2}, idle {:.2}, skipped {:.2}, \
+             prefix hits {:.2} ({} layers), misses {:.2}, builds {:.2}, \
              sessions {}, vram {:.0} MB (encoder {:.0} / nv12 {:.0} / spare {:.0})",
             per(self.compose_passes),
+            per(self.layer_draws),
             per(self.filter_passes),
             per(self.nv12_passes),
             per(self.source_nv12_passes),
@@ -137,6 +159,10 @@ impl PipelineCounters {
             per(self.frame_repeats),
             per(self.idle_holds),
             per(self.skipped_frames),
+            per(self.prefix_hits),
+            self.prefix_layers,
+            per(self.prefix_misses),
+            per(self.prefix_builds),
             self.encoder_sessions,
             mb(self.vram_bytes),
             mb(self.vram_encoder_bytes),
@@ -935,6 +961,185 @@ struct SharedTex {
     last_used: u64,
 }
 
+/// Everything a static prefix layer must keep matching to stay cached: its frame identity and size,
+/// the whole transform (position, scale, crop, opacity, rotation, filtering and blend), and the
+/// filter plan. Cloned only when a prefix is built or the previous frame's keys are recorded.
+struct PrefixLayerKey {
+    /// Keeps the frame alive, so its address can't be reused by a different picture.
+    frame: Arc<Vec<u8>>,
+    width: u32,
+    height: u32,
+    transform: Transform,
+    filters: Vec<crate::filters::GpuFilter>,
+    /// False for an unknown/plugin filter whose output might depend on more than its parameters.
+    /// Such a layer is never put in the prefix (the whole frame full-composes).
+    cacheable: bool,
+}
+
+/// Only filters whose output is fully determined by the frame and the parameters stored in the key
+/// may live in the static prefix. Built-ins qualify; a future plugin/time-varying filter must be
+/// added here explicitly (and normally answer false), so it can never be frozen into the cache.
+fn filters_cacheable(filters: &[crate::filters::GpuFilter]) -> bool {
+    use crate::filters::GpuFilter::*;
+    filters.iter().all(|f| match f {
+        ChromaKey { .. } | ColorCorrection { .. } | Scroll { .. } | Lut { .. } | Matte { .. } => {
+            true
+        }
+    })
+}
+
+impl PrefixLayerKey {
+    fn of(layer: &Layer<'_>) -> Self {
+        Self {
+            frame: layer.frame.identity().clone(),
+            width: layer.frame.width,
+            height: layer.frame.height,
+            transform: layer.transform,
+            filters: layer.filters.to_vec(),
+            cacheable: filters_cacheable(layer.filters),
+        }
+    }
+
+    /// True when `layer` is the same picture with the same placement and filters. Pointer identity
+    /// (with the old `Arc` held) is what tells a new frame from the one before it, exactly like the
+    /// source-texture cache and the scene memo.
+    fn matches(&self, layer: &Layer<'_>) -> bool {
+        self.cacheable
+            && filters_cacheable(layer.filters)
+            && Arc::ptr_eq(&self.frame, layer.frame.identity())
+            && self.width == layer.frame.width
+            && self.height == layer.frame.height
+            && self.transform == layer.transform
+            && self.filters.as_slice() == layer.filters
+    }
+}
+
+/// Whether a cached prefix describes these layers on this canvas. Size and layer count are part of
+/// the key: a resize (or a format change, which makes a new compositor), or a source add/remove, must
+/// rebuild.
+fn prefix_matches(
+    keys: &[PrefixLayerKey],
+    cache_size: (u32, u32),
+    canvas_size: (u32, u32),
+    total_layers: usize,
+    layers: &[Layer<'_>],
+) -> bool {
+    cache_size == canvas_size
+        && total_layers == layers.len()
+        && !keys.is_empty()
+        && keys.len() <= layers.len()
+        && keys
+            .iter()
+            .zip(layers)
+            .all(|(key, layer)| key.matches(layer))
+}
+
+/// What to do with the static prefix this composition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrefixPlan {
+    /// No prefix: draw every layer into the canvas (the first frame, a changed bottom layer, or an
+    /// unsafe layout). This is the default and must always be correct.
+    None,
+    /// The cached prefix still matches: draw it as one quad and then the layers above it.
+    Hit(usize),
+    /// `n` bottom layers are stable; precompose them into a fresh cache and draw that, then the
+    /// layers above them. The frame that fills the cache pays an extra offscreen pass.
+    Build(usize),
+}
+
+/// The precomposed static prefix: the canvas-sized BGRA texture, its sampling bind group and the
+/// layer keys it was built from. The texture is opaque (cleared black and composed exactly like the
+/// canvas) so drawing it full-screen with a replace blend is bit-identical to drawing its layers.
+struct PrefixCache {
+    _texture: wgpu::Texture,
+    bind: wgpu::BindGroup,
+    size: (u32, u32),
+    /// Layers in the whole draw list when this cache was built. A source add/remove anywhere is
+    /// treated as an invalidation (the brief's conservative rule); the next builds can then absorb
+    /// stable layers that were added above the old prefix.
+    total_layers: usize,
+    layers: Vec<PrefixLayerKey>,
+}
+
+/// Copies the cached prefix into the canvas (one full-screen quad, one texel load per pixel).
+struct PrefixPass {
+    pipe: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+}
+
+const PREFIX_SHADER: &str = r#"
+@group(0) @binding(0) var tex: texture_2d<f32>;
+
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let x = f32(i & 1u);
+    let y = f32((i >> 1u) & 1u);
+    return vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+}
+
+@fragment
+fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    // One-to-one: load the exact texel rather than filtering it again.
+    return textureLoad(tex, vec2<i32>(pos.xy), 0);
+}
+"#;
+
+impl PrefixPass {
+    fn new(device: &wgpu::Device) -> Self {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("static prefix"),
+            source: wgpu::ShaderSource::Wgsl(PREFIX_SHADER.into()),
+        });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("static prefix"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("static prefix"),
+            bind_group_layouts: &[Some(&layout)],
+            ..Default::default()
+        });
+        let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("static prefix"),
+            layout: Some(&pl),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Bgra8Unorm,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        Self { pipe, layout }
+    }
+}
+
 pub struct GpuCompositor {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -960,6 +1165,16 @@ pub struct GpuCompositor {
     cache: HashMap<usize, CachedTexture>,
     /// Shared textures opened so far, by ring slot id; dropped when unused for a while.
     shared: HashMap<u64, SharedTex>,
+    /// The precomposed static prefix (B4), and the pipeline that copies it into the canvas.
+    prefix: Option<PrefixCache>,
+    prefix_pass: Option<PrefixPass>,
+    /// The previous drawn frame's layers, to find the bottom layers that stayed unchanged. Holds
+    /// their frames, so a pointer can't be reused by a different picture.
+    last_layers: Vec<PrefixLayerKey>,
+    /// Layers in the prefix cached by the last composition (a gauge for the counters).
+    prefix_layers_gauge: u64,
+    /// `FERROUS_NO_STATIC_PREFIX` read once at startup: an escape hatch and an A/B switch.
+    prefix_enabled: bool,
     /// Capture fences opened so far, by fence id, with the frame count they were last waited on.
     #[cfg(windows)]
     fences: HashMap<u64, (windows::Win32::Graphics::Direct3D12::ID3D12Fence, u64)>,
@@ -1249,6 +1464,11 @@ impl GpuCompositor {
             height,
             cache: HashMap::new(),
             shared: HashMap::new(),
+            prefix: None,
+            prefix_pass: None,
+            last_layers: Vec::new(),
+            prefix_layers_gauge: 0,
+            prefix_enabled: std::env::var_os("FERROUS_NO_STATIC_PREFIX").is_none(),
             #[cfg(windows)]
             fences: HashMap::new(),
             held: [Vec::new(), Vec::new()],
@@ -1307,6 +1527,7 @@ impl GpuCompositor {
         #[cfg(windows)]
         self.poll_encoder_stats();
         let mut out = std::mem::take(&mut self.pipe);
+        out.prefix_layers = self.prefix_layers_gauge;
         out.encoder_sessions = self.encoder_count() as u64;
         let (encoder, nv12, spare) = self.vram_estimate();
         out.vram_encoder_bytes = encoder;
@@ -1864,9 +2085,29 @@ impl GpuCompositor {
     /// `nv12`, the frame also carries the GPU-converted NV12 picture.
     pub fn compose_into(&mut self, layers: &[Layer<'_>], buf: Vec<u8>, nv12: bool) -> VideoFrame {
         self.discard_pending();
-        let groups = self.prepare(layers);
-        self.record(&groups, 0, nv12);
+        let (groups, draw_prefix) = self.prepare(layers);
+        self.record(&groups, 0, nv12, draw_prefix);
         self.collect(0, buf)
+    }
+
+    /// Test-only: compose `layers` with the static prefix disabled, then put the compositor back
+    /// exactly as it was (cache, history and counters). This gives the parity tests a full-compose
+    /// reference without opening a second GPU device.
+    #[cfg(test)]
+    fn compose_full_reference(&mut self, layers: &[Layer<'_>]) -> VideoFrame {
+        let enabled = self.prefix_enabled;
+        let cache = self.prefix.take();
+        let last = std::mem::take(&mut self.last_layers);
+        let gauge = self.prefix_layers_gauge;
+        let pipe = self.pipe;
+        self.prefix_enabled = false;
+        let out = self.compose_into(layers, Vec::new(), false);
+        self.prefix_enabled = enabled;
+        self.prefix = cache;
+        self.last_layers = last;
+        self.prefix_layers_gauge = gauge;
+        self.pipe = pipe;
+        out
     }
 
     /// Pipelined: submits this frame and returns the one submitted last
@@ -1880,19 +2121,19 @@ impl GpuCompositor {
         buf: Vec<u8>,
         nv12: bool,
     ) -> (VideoFrame, bool) {
-        let groups = self.prepare(layers);
+        let (groups, draw_prefix) = self.prepare(layers);
         match self.pending.take() {
             Some(prev) => {
                 let cur = 1 - prev;
-                self.record(&groups, cur, nv12);
+                self.record(&groups, cur, nv12, draw_prefix);
                 let frame = self.collect(prev, buf);
                 self.pending = Some(cur);
                 (frame, false)
             }
             None => {
                 // Prime the pipeline: this frame now, plus one in flight.
-                self.record(&groups, 0, nv12);
-                self.record(&groups, 1, nv12);
+                self.record(&groups, 0, nv12, draw_prefix);
+                self.record(&groups, 1, nv12, draw_prefix);
                 let frame = self.collect(0, buf);
                 self.pending = Some(1);
                 (frame, true)
@@ -1908,7 +2149,12 @@ impl GpuCompositor {
     }
 
     /// Uploads sources and builds one bind group per drawn layer.
-    fn prepare(&mut self, layers: &[Layer<'_>]) -> Vec<(wgpu::BindGroup, usize)> {
+    ///
+    /// Also decides the B4 static-prefix plan: on a hit the bottom, unchanged layers are skipped
+    /// entirely (no upload, no filter pass, no quad) and the cached prefix is drawn as one quad;
+    /// on a miss those layers are re-precomposed into the cache. The returned flag says whether
+    /// [`Self::record`] must draw the cached prefix. `None`/any doubt means full compose.
+    fn prepare(&mut self, layers: &[Layer<'_>]) -> (Vec<(wgpu::BindGroup, usize)>, bool) {
         self.frames += 1;
         self.yuv_timed_now = 0;
         self.held.swap(0, 1);
@@ -1917,6 +2163,45 @@ impl GpuCompositor {
         self.shared.retain(|_, t| frames - t.last_used < 240);
         #[cfg(windows)]
         self.fences.retain(|_, (_, used)| frames - *used < 240);
+
+        // Static prefix (B4). Decide before touching textures, so a hit costs nothing for the
+        // cached layers. Any doubt drops the cache before anything is drawn.
+        let plan = self.prefix_plan(layers);
+        let (prefix_len, build) = match plan {
+            PrefixPlan::Hit(n) => (n, false),
+            PrefixPlan::Build(n) => (n, true),
+            PrefixPlan::None => (0, false),
+        };
+        if !matches!(plan, PrefixPlan::Hit(_)) {
+            self.prefix = None;
+        }
+        match plan {
+            PrefixPlan::Hit(_) => self.pipe.prefix_hits += 1,
+            PrefixPlan::Build(_) | PrefixPlan::None => self.pipe.prefix_misses += 1,
+        }
+        self.prefix_layers_gauge = if matches!(plan, PrefixPlan::None) {
+            0
+        } else {
+            prefix_len as u64
+        };
+        // Remember this frame for the next prefix decision (it holds the frames, so a freed
+        // buffer's address can't be mistaken for the same picture).
+        self.last_layers.clear();
+        self.last_layers
+            .extend(layers.iter().map(PrefixLayerKey::of));
+
+        // On a hit the prefix layers are not drawn or filtered, but their source textures are kept
+        // alive (so a later transform change does not have to upload them again). On a build they
+        // are drawn into the cache, ordered after the dynamic layers so the main pass keeps UBO
+        // slots 0.. and the offscreen pass uses the tail.
+        let order: Vec<usize> = if build {
+            (prefix_len..layers.len()).chain(0..prefix_len).collect()
+        } else if matches!(plan, PrefixPlan::Hit(_)) {
+            (prefix_len..layers.len()).collect()
+        } else {
+            (0..layers.len()).collect()
+        };
+
         // Layers that would draw nothing (invisible, or entirely outside the canvas) are left out
         // altogether: no upload, no NV12 conversion, no filter passes, no bind group.
         let (cw, ch) = (self.width as f32, self.height as f32);
@@ -1953,7 +2238,8 @@ impl GpuCompositor {
                 })
             })
             .collect();
-        // Frames no longer on screen: their textures go to the spare list.
+        // Frames no longer in the scene: their textures go to the spare list. Prefix layers count as
+        // present even on a hit, so their textures stay for the next invalidation.
         let gone: Vec<usize> = self
             .cache
             .keys()
@@ -1978,16 +2264,17 @@ impl GpuCompositor {
         }
 
         // Video filters run as passes over each filtered layer's texture, before the composite pass
-        // (submitted first, so the queue keeps them in order).
-        let live_luts: Vec<usize> = layers
+        // (submitted first, so the queue keeps them in order). Cached prefix layers are not included:
+        // their filters were baked into the prefix when it was built.
+        let live_luts: Vec<usize> = order
             .iter()
-            .flat_map(|l| l.filters.iter())
+            .flat_map(|&i| layers[i].filters.iter())
             .filter_map(|f| match f {
                 crate::filters::GpuFilter::Lut { lut, .. } => Some(Arc::as_ptr(lut) as usize),
                 _ => None,
             })
             .collect();
-        if self.fx.is_none() && layers.iter().any(|l| !l.filters.is_empty()) {
+        if self.fx.is_none() && order.iter().any(|&i| !layers[i].filters.is_empty()) {
             log::info!("GPU filters: compiling shaders");
             self.fx = Some(Fx::new(&self.device, &self.queue));
             log::info!("GPU filters: ready");
@@ -1997,11 +2284,11 @@ impl GpuCompositor {
         }
         let mut fx_encoder = None;
         let mut filter_passes = 0u64;
-        let views: Vec<Option<wgpu::TextureView>> = layers
+        let views: Vec<Option<wgpu::TextureView>> = order
             .iter()
-            .zip(&keys)
-            .map(|(l, key)| {
-                let src = self.view_for((*key)?);
+            .map(|&i| {
+                let l = &layers[i];
+                let src = self.view_for(keys[i]?);
                 if l.filters.is_empty() {
                     return Some(src);
                 }
@@ -2033,16 +2320,26 @@ impl GpuCompositor {
             self.queue.submit([enc.finish()]);
         }
 
-        if layers.len() > self.ubo_slots {
-            self.ubo_slots = layers.len().next_power_of_two();
+        if order.len() > self.ubo_slots {
+            self.ubo_slots = order.len().next_power_of_two();
             self.ubo = params_buffer(&self.device, self.ubo_stride, self.ubo_slots);
             self.layer_binds.clear();
         }
         let stride = self.ubo_stride as usize;
         let mut staged: Vec<u8> = Vec::new();
         let mut bind_groups = Vec::new();
-        for ((layer, view), region) in layers.iter().zip(&views).zip(&regions) {
+        // Layers are ordered dynamic-first for a build; count the ones that actually produced a
+        // group so the prefix tail can be split off (some layers draw nothing and have no group).
+        let dynamic_layers = if build {
+            layers.len() - prefix_len
+        } else {
+            order.len()
+        };
+        let mut dynamic_groups = 0usize;
+        for (pos, (&i, view)) in order.iter().zip(&views).enumerate() {
             let Some(view) = view else { continue };
+            let layer = &layers[i];
+            let region = &regions[i];
             let t = &layer.transform;
             let f = layer.frame;
             let [cl, ct, cr, cb] = t.crop;
@@ -2120,12 +2417,37 @@ impl GpuCompositor {
             bg.1 = frames;
             let bg = bg.0.clone();
             bind_groups.push((bg, t.blend as usize));
+            if pos < dynamic_layers {
+                dynamic_groups += 1;
+            }
         }
         if !staged.is_empty() {
             self.queue.write_buffer(&self.ubo, 0, &staged);
         }
         // Only what this frame drew is kept, so a bind group never holds on to a retired texture.
         self.layer_binds.retain(|_, (_, used)| *used == frames);
+
+        let draw_prefix = match plan {
+            PrefixPlan::Hit(_) => true,
+            PrefixPlan::Build(_) if prefix_len > 0 => {
+                // The dynamic layers were staged first; the prefix's bind groups are the tail.
+                let prefix_groups = bind_groups.split_off(dynamic_groups);
+                self.build_prefix(
+                    &prefix_groups,
+                    &layers[..prefix_len],
+                    dynamic_groups,
+                    layers.len(),
+                );
+                let built = self.prefix.is_some();
+                if !built {
+                    // Every prefix layer was invisible/offscreen: nothing to draw, and nothing
+                    // cached to report.
+                    self.prefix_layers_gauge = 0;
+                }
+                built
+            }
+            _ => false,
+        };
 
         // Opt-in diagnostics for tracking GPU-resident resources across a long session. The env
         // flag was cached at startup, so this costs one bool test per frame.
@@ -2182,7 +2504,119 @@ impl GpuCompositor {
             );
         }
 
-        bind_groups
+        (bind_groups, draw_prefix)
+    }
+
+    /// Decides the static-prefix plan from the cached prefix and the previous frame.
+    fn prefix_plan(&self, layers: &[Layer<'_>]) -> PrefixPlan {
+        if !self.prefix_enabled {
+            return PrefixPlan::None;
+        }
+        // The cached prefix is valid only while every layer it holds still matches, in order, and
+        // the canvas is the same size. Anything else (a change, a reorder, a new/removed layer below
+        // it, a resize) is a miss and the cache is dropped.
+        if let Some(cache) = &self.prefix {
+            if prefix_matches(
+                &cache.layers,
+                cache.size,
+                (self.width, self.height),
+                cache.total_layers,
+                layers,
+            ) {
+                return PrefixPlan::Hit(cache.layers.len());
+            }
+        }
+        // No usable cache. Build one from the bottom layers that were also identical last frame
+        // (a new frame is exactly what has changed). If the lowest layer is dynamic, or nothing
+        // above a stable bottom moved, there is nothing worth caching and the frame full-composes.
+        let mut n = 0;
+        while n < layers.len()
+            && n < self.last_layers.len()
+            && self.last_layers[n].matches(&layers[n])
+        {
+            n += 1;
+        }
+        if n > 0 && n < layers.len() {
+            PrefixPlan::Build(n)
+        } else {
+            PrefixPlan::None
+        }
+    }
+
+    /// Precomposes the first `layers.len()` groups into the prefix texture. Their parameters are
+    /// staged at UBO slots `base..` (the dynamic layers come first), so that is where the draw reads.
+    fn build_prefix(
+        &mut self,
+        groups: &[(wgpu::BindGroup, usize)],
+        layers: &[Layer<'_>],
+        base: usize,
+        total_layers: usize,
+    ) {
+        if groups.is_empty() {
+            return;
+        }
+        let size = (self.width, self.height);
+        if self.prefix_pass.is_none() {
+            self.prefix_pass = Some(PrefixPass::new(&self.device));
+        }
+        let pass = self.prefix_pass.as_ref().expect("made above");
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("static prefix"),
+            size: wgpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("static prefix"),
+            layout: &pass.layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            }],
+        });
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        {
+            let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("static prefix precompose"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            let mut current = usize::MAX;
+            for (i, (bg, blend)) in groups.iter().enumerate() {
+                if *blend != current {
+                    rp.set_pipeline(&self.pipelines[*blend]);
+                    current = *blend;
+                }
+                rp.set_bind_group(0, bg, &[((base + i) as u64 * self.ubo_stride) as u32]);
+                rp.draw(0..4, 0..1);
+            }
+        }
+        self.queue.submit([enc.finish()]);
+        self.prefix = Some(PrefixCache {
+            _texture: texture,
+            bind,
+            size,
+            total_layers,
+            layers: layers.iter().map(PrefixLayerKey::of).collect(),
+        });
+        self.pipe.prefix_builds += 1;
     }
 
     /// Whether the NV12 passes are ready (the canvas needs even sides).
@@ -2216,11 +2650,18 @@ impl GpuCompositor {
     }
 
     /// Draws the layers into the canvas and queues the copies into `slot`.
-    fn record(&mut self, groups: &[(wgpu::BindGroup, usize)], slot: usize, want_nv12: bool) {
+    fn record(
+        &mut self,
+        groups: &[(wgpu::BindGroup, usize)],
+        slot: usize,
+        want_nv12: bool,
+        draw_prefix: bool,
+    ) {
         let nv12 = want_nv12 && self.ensure_nv12();
         self.pipe.compose_passes += 1;
         let view = self.target_view.clone();
         let mut enc = self.device.create_command_encoder(&Default::default());
+        let mut drawn = 0u64;
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("composite"),
@@ -2242,6 +2683,14 @@ impl GpuCompositor {
                 }),
                 ..Default::default()
             });
+            if draw_prefix {
+                if let (Some(cache), Some(prefix_pass)) = (&self.prefix, &self.prefix_pass) {
+                    pass.set_pipeline(&prefix_pass.pipe);
+                    pass.set_bind_group(0, &cache.bind, &[]);
+                    pass.draw(0..4, 0..1);
+                    drawn += 1;
+                }
+            }
             let mut current = usize::MAX;
             for (i, (bg, blend)) in groups.iter().enumerate() {
                 if *blend != current {
@@ -2251,7 +2700,9 @@ impl GpuCompositor {
                 pass.set_bind_group(0, bg, &[(i as u64 * self.ubo_stride) as u32]);
                 pass.draw(0..4, 0..1);
             }
+            drawn += groups.len() as u64;
         }
+        self.pipe.layer_draws += drawn;
         let (w, h) = (self.width, self.height);
         let bgra = self.want_bgra;
         let s = &self.slots[slot];
@@ -3645,5 +4096,439 @@ mod tests {
         let bilinear = slope(&mut g, ferrous_core::ScaleFilter::Bilinear);
         assert!(slope(&mut g, ferrous_core::ScaleFilter::Bicubic) > bilinear);
         assert!(slope(&mut g, ferrous_core::ScaleFilter::Lanczos) > bilinear);
+    }
+
+    // ---- B4: static prefix ----
+
+    /// A small opaque box at `x`, the kind of dynamic layer that sits above a static background.
+    fn box_layer(f: &VideoFrame, x: f32) -> Layer<'_> {
+        Layer {
+            frame: f,
+            transform: Transform {
+                x,
+                y: 8.0,
+                ..Transform::default()
+            },
+            filters: &[],
+        }
+    }
+
+    /// Our GPU prefix tests share the machine with the other GPU tests; one at a time keeps the
+    /// number of live devices the same as the rest of the suite.
+    static PREFIX_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn prefix_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        PREFIX_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// True when `g` drew `layers` exactly like a full compose (prefix disabled for one frame,
+    /// with the compositor state restored afterwards).
+    fn assert_prefix_parity(g: &mut GpuCompositor, layers: &[Layer<'_>], what: &str) {
+        let cached = g.compose_into(layers, Vec::new(), false);
+        let full = g.compose_full_reference(layers);
+        assert_eq!(
+            cached.data, full.data,
+            "{what}: cached prefix changed pixels"
+        );
+    }
+
+    #[test]
+    fn static_prefix_hit_matches_full_compose_and_cuts_layer_draws() {
+        let _serial = prefix_test_lock();
+        let Some(mut g) = gpu(64, 48) else { return };
+        let frames = scene();
+        // Static background + a static overlay: two prefix layers, then one moving box.
+        let logo = VideoFrame::solid(12, 10, [30, 60, 220, 255]);
+        let a = VideoFrame::solid(16, 16, [200, 40, 40, 255]);
+        let b = VideoFrame::solid(16, 16, [40, 200, 40, 255]);
+        fn set<'a>(
+            bg: &'a VideoFrame,
+            logo: &'a VideoFrame,
+            box_: &'a VideoFrame,
+            x: f32,
+        ) -> Vec<Layer<'a>> {
+            vec![
+                layer(bg),
+                Layer {
+                    frame: logo,
+                    transform: Transform {
+                        x: 4.0,
+                        y: 4.0,
+                        ..Transform::default()
+                    },
+                    filters: &[],
+                },
+                box_layer(box_, x),
+            ]
+        }
+        // First frame: no history, so both full-compose.
+        assert_prefix_parity(&mut g, &set(&frames[0], &logo, &a, 8.0), "first frame");
+        // Second: the bottom two layers are unchanged, the box moved: build the prefix once.
+        assert_prefix_parity(&mut g, &set(&frames[0], &logo, &b, 12.0), "prefix build");
+        let c = g.take_pipeline_counters();
+        assert_eq!(c.prefix_builds, 1, "one precompose pass");
+        assert_eq!(c.prefix_hits, 0);
+        assert_eq!(c.prefix_misses, 2, "both frames had no usable cache");
+        assert_eq!(c.compose_passes, 2, "one canvas pass per composed frame");
+        // Full compose draws 3 layers twice; the build frame draws 1 prefix quad + 1 box
+        // (the offscreen precompose is counted by prefix_builds, not layer_draws).
+        assert_eq!(c.layer_draws, 3 + 2);
+        // Third: a pure hit, with no upload/filter/quad for the two static layers.
+        assert_prefix_parity(&mut g, &set(&frames[0], &logo, &a, 16.0), "prefix hit");
+        let c = g.take_pipeline_counters();
+        assert_eq!(c.prefix_hits, 1);
+        assert_eq!(c.prefix_builds, 0);
+        assert_eq!(c.prefix_misses, 0);
+        assert_eq!(c.compose_passes, 1);
+        assert_eq!(c.layer_draws, 2, "one prefix quad plus the moving box");
+    }
+
+    #[test]
+    fn static_prefix_invalidates_on_frame_transform_blend_and_filter_changes() {
+        let Some(mut g) = gpu(64, 48) else { return };
+        let _serial = prefix_test_lock();
+        let frames = scene();
+        let a = VideoFrame::solid(16, 16, [200, 40, 40, 255]);
+        let b = VideoFrame::solid(16, 16, [40, 200, 40, 255]);
+        fn plain<'a>(bg: &'a VideoFrame, box_: &'a VideoFrame, x: f32) -> Vec<Layer<'a>> {
+            vec![layer(bg), box_layer(box_, x)]
+        }
+        fn moved<'a>(bg: &'a VideoFrame, box_: &'a VideoFrame, x: f32) -> Vec<Layer<'a>> {
+            vec![
+                Layer {
+                    frame: bg,
+                    transform: Transform {
+                        x: 3.0,
+                        ..Transform::default()
+                    },
+                    filters: &[],
+                },
+                box_layer(box_, x),
+            ]
+        }
+        fn changed_blend<'a>(bg: &'a VideoFrame, box_: &'a VideoFrame, x: f32) -> Vec<Layer<'a>> {
+            vec![
+                Layer {
+                    frame: bg,
+                    transform: Transform {
+                        x: 3.0,
+                        blend: ferrous_core::BlendMode::Screen,
+                        ..Transform::default()
+                    },
+                    filters: &[],
+                },
+                box_layer(box_, x),
+            ]
+        }
+        fn filtered<'a>(
+            bg: &'a VideoFrame,
+            filters: &'a [crate::filters::GpuFilter],
+            box_: &'a VideoFrame,
+            x: f32,
+        ) -> Vec<Layer<'a>> {
+            vec![
+                Layer {
+                    frame: bg,
+                    transform: Transform {
+                        x: 3.0,
+                        ..Transform::default()
+                    },
+                    filters,
+                },
+                box_layer(box_, x),
+            ]
+        }
+
+        // Build a one-layer prefix (the background).
+        assert_prefix_parity(&mut g, &plain(&frames[0], &a, 8.0), "frame change: first");
+        assert_prefix_parity(&mut g, &plain(&frames[0], &b, 12.0), "frame change: build");
+        let c = g.take_pipeline_counters();
+        assert_eq!(c.prefix_builds, 1);
+
+        // Same frame buffer, moved background: the prefix must not be reused.
+        assert_prefix_parity(&mut g, &moved(&frames[0], &a, 16.0), "transform change");
+        let c = g.take_pipeline_counters();
+        assert_eq!(c.prefix_hits, 0, "a transform change is a miss");
+        assert_eq!(
+            c.prefix_builds, 0,
+            "the first layer changed, so nothing is cached"
+        );
+
+        // A blend-mode change is part of the same transform and must also invalidate.
+        assert_prefix_parity(&mut g, &moved(&frames[0], &b, 20.0), "recovery 1");
+        assert_prefix_parity(&mut g, &changed_blend(&frames[0], &a, 24.0), "blend change");
+        let c = g.take_pipeline_counters();
+        assert_eq!(c.prefix_hits, 0, "a blend change is a miss");
+
+        // Filters are part of the key and run only when the prefix is (re)built.
+        let scroll = crate::filters::GpuFilter::Scroll { dx: 1.0, dy: 0.0 };
+        let filters = std::slice::from_ref(&scroll);
+        assert_prefix_parity(
+            &mut g,
+            &filtered(&frames[0], filters, &b, 28.0),
+            "filter first",
+        );
+        assert_prefix_parity(
+            &mut g,
+            &filtered(&frames[0], filters, &a, 32.0),
+            "filter build",
+        );
+        let c = g.take_pipeline_counters();
+        assert_eq!(
+            c.prefix_builds, 1,
+            "the filtered background is in the prefix"
+        );
+        assert_eq!(c.filter_passes, 2, "the filter ran on both pre-hit frames");
+        assert_prefix_parity(
+            &mut g,
+            &filtered(&frames[0], filters, &b, 36.0),
+            "filter hit",
+        );
+        let c = g.take_pipeline_counters();
+        assert_eq!(c.prefix_hits, 1);
+        assert_eq!(
+            c.filter_passes, 0,
+            "a hit does not re-run the prefix filter"
+        );
+        let scroll2 = crate::filters::GpuFilter::Scroll { dx: 9.0, dy: 0.0 };
+        let filters2 = std::slice::from_ref(&scroll2);
+        assert_prefix_parity(
+            &mut g,
+            &filtered(&frames[0], filters2, &a, 40.0),
+            "filter parameter change",
+        );
+        let c = g.take_pipeline_counters();
+        assert_eq!(c.prefix_hits, 0, "a filter parameter change is a miss");
+        assert_eq!(c.filter_passes, 1);
+    }
+
+    #[test]
+    fn static_prefix_invalidates_when_a_new_frame_arrives_or_layers_reorder() {
+        let Some(mut g) = gpu(64, 48) else { return };
+        let _serial = prefix_test_lock();
+        let frames = scene();
+        let a = VideoFrame::solid(16, 16, [200, 40, 40, 255]);
+        let b = VideoFrame::solid(16, 16, [40, 200, 40, 255]);
+
+        // A static background, then a build, then a *new* background frame identity.
+        fn set<'a>(bg: &'a VideoFrame, box_: &'a VideoFrame, x: f32) -> Vec<Layer<'a>> {
+            vec![layer(bg), box_layer(box_, x)]
+        }
+        fn reordered<'a>(bg: &'a VideoFrame, box_: &'a VideoFrame, x: f32) -> Vec<Layer<'a>> {
+            vec![box_layer(box_, x), layer(bg)]
+        }
+        assert_prefix_parity(&mut g, &set(&frames[0], &a, 8.0), "first");
+        assert_prefix_parity(&mut g, &set(&frames[0], &b, 12.0), "build");
+        let c = g.take_pipeline_counters();
+        assert_eq!(c.prefix_builds, 1);
+        assert_prefix_parity(&mut g, &set(&frames[1], &a, 16.0), "new background frame");
+        let c = g.take_pipeline_counters();
+        assert_eq!(
+            c.prefix_hits, 0,
+            "a new background frame identity is a miss"
+        );
+        assert_eq!(c.prefix_builds, 0);
+
+        // Reorder: the dynamic box moved below the old prefix. The common prefix is empty.
+        assert_prefix_parity(&mut g, &set(&frames[1], &b, 20.0), "recovery");
+        let c = g.take_pipeline_counters();
+        assert_eq!(c.prefix_builds, 1, "the recovery frame rebuilds the prefix");
+        assert_prefix_parity(&mut g, &reordered(&frames[1], &a, 24.0), "reorder");
+        let c = g.take_pipeline_counters();
+        assert_eq!(
+            c.prefix_hits, 0,
+            "reorder moves a dynamic layer below the prefix"
+        );
+        assert_eq!(c.prefix_builds, 0);
+    }
+
+    #[test]
+    fn static_prefix_falls_back_when_the_bottom_layer_is_dynamic() {
+        let _serial = prefix_test_lock();
+        let Some(mut g) = gpu(64, 48) else { return };
+        let frames = scene();
+        let overlay = VideoFrame::solid(12, 10, [220, 220, 40, 255]);
+        fn set<'a>(game: &'a VideoFrame, overlay: &'a VideoFrame) -> Vec<Layer<'a>> {
+            vec![
+                layer(game),
+                Layer {
+                    frame: overlay,
+                    transform: Transform {
+                        x: 10.0,
+                        y: 10.0,
+                        ..Transform::default()
+                    },
+                    filters: &[],
+                },
+            ]
+        }
+        // A full-canvas game picture changes every frame: there is no static bottom layer.
+        for game in [&frames[0], &frames[1], &frames[0], &frames[1]] {
+            let _ = g.compose_into(&set(game, &overlay), Vec::new(), false);
+        }
+        let c = g.take_pipeline_counters();
+        assert_eq!(c.prefix_hits, 0);
+        assert_eq!(c.prefix_builds, 0, "never cache the dynamic bottom layer");
+        assert_eq!(c.layer_draws, 8, "every frame still draws both layers");
+    }
+
+    #[test]
+    fn prefix_matching_is_anchored_to_the_canvas_size_and_layer_count() {
+        let frames = scene();
+        let layers = [layer(&frames[0])];
+        let keys = vec![PrefixLayerKey::of(&layers[0])];
+        assert!(prefix_matches(&keys, (64, 48), (64, 48), 1, &layers));
+        assert!(
+            !prefix_matches(&keys, (64, 48), (63, 48), 1, &layers),
+            "resize"
+        );
+        assert!(
+            !prefix_matches(&keys, (64, 48), (64, 47), 1, &layers),
+            "resize"
+        );
+        assert!(
+            !prefix_matches(&keys, (64, 48), (64, 48), 2, &layers),
+            "layer count changed"
+        );
+        assert!(
+            !prefix_matches(&keys, (64, 48), (64, 48), 1, &[]),
+            "layer removed"
+        );
+        assert!(
+            PrefixLayerKey::of(&layers[0]).matches(&layers[0]),
+            "the same layer matches itself"
+        );
+    }
+
+    /// B4 measurement: a 1080p static background + two static overlays + one small moving box.
+    /// Run with:
+    /// `cargo test -p ferrous-render --release --lib static_prefix_work_report -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark: prints static-prefix work; run manually with --ignored --nocapture"]
+    fn static_prefix_work_report() {
+        let _serial = prefix_test_lock();
+        const W: u32 = 1920;
+        const H: u32 = 1080;
+        const N: usize = 180;
+        let Some(mut on) = gpu(W, H) else { return };
+        let Some(mut off) = gpu(W, H) else { return };
+        off.prefix_enabled = false;
+        on.set_want_bgra(false);
+        off.set_want_bgra(false);
+
+        let mut bg_data = vec![0u8; (W * H * 4) as usize];
+        for (i, px) in bg_data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (x, y) = (i % W as usize, i / W as usize);
+            px.copy_from_slice(&[
+                (x * 255 / W as usize) as u8,
+                (y * 255 / H as usize) as u8,
+                64,
+                255,
+            ]);
+        }
+        let bg = VideoFrame::new(W, H, bg_data);
+        let logo = VideoFrame::solid(480, 200, [30, 60, 220, 255]);
+        let bar = VideoFrame::solid(1760, 32, [220, 180, 30, 255]);
+        let bg_filter = crate::filters::GpuFilter::ColorCorrection {
+            gamma: 1.1,
+            contrast: 1.05,
+            brightness: 0.0,
+            saturation: 1.1,
+            hue_shift: 0.0,
+            opacity: 1.0,
+        };
+        let bg_filters = std::slice::from_ref(&bg_filter);
+        let boxes: Vec<VideoFrame> = (0..4)
+            .map(|i| VideoFrame::solid(320, 180, [40 + i as u8 * 50, 200 - i as u8 * 40, 80, 255]))
+            .collect();
+        fn set<'a>(
+            bg: &'a VideoFrame,
+            bg_filters: &'a [crate::filters::GpuFilter],
+            logo: &'a VideoFrame,
+            bar: &'a VideoFrame,
+            box_: &'a VideoFrame,
+            x: f32,
+        ) -> Vec<Layer<'a>> {
+            vec![
+                Layer {
+                    frame: bg,
+                    transform: Transform::default(),
+                    filters: bg_filters,
+                },
+                Layer {
+                    frame: logo,
+                    transform: Transform {
+                        x: 80.0,
+                        y: 70.0,
+                        ..Transform::default()
+                    },
+                    filters: &[],
+                },
+                Layer {
+                    frame: bar,
+                    transform: Transform {
+                        x: 80.0,
+                        y: 1000.0,
+                        ..Transform::default()
+                    },
+                    filters: &[],
+                },
+                Layer {
+                    frame: box_,
+                    transform: Transform {
+                        x,
+                        y: 700.0,
+                        ..Transform::default()
+                    },
+                    filters: &[],
+                },
+            ]
+        }
+
+        let run = |g: &mut GpuCompositor, label: &str| {
+            for i in 0..30 {
+                let f = &boxes[i % boxes.len()];
+                let x = (i * 37 % (W as usize - 320)) as f32;
+                g.compose_into(&set(&bg, bg_filters, &logo, &bar, f, x), Vec::new(), false);
+            }
+            // Reset the counters so the measured window is clean.
+            let _ = g.take_pipeline_counters();
+            let mut gpu_ms = 0.0f32;
+            let mut gpu_n = 0u32;
+            let t = std::time::Instant::now();
+            for i in 0..N {
+                let f = &boxes[(i + 30) % boxes.len()];
+                let x = ((i + 30) * 37 % (W as usize - 320)) as f32;
+                g.compose_into(&set(&bg, bg_filters, &logo, &bar, f, x), Vec::new(), false);
+                if let Some(ms) = g.last_gpu_ms() {
+                    gpu_ms += ms;
+                    gpu_n += 1;
+                }
+            }
+            let wall = t.elapsed().as_secs_f64() * 1000.0 / N as f64;
+            // `take_pipeline_counters` returns the work since the previous take; the warmup's take
+            // was reset above, so this is the measured window alone.
+            let c = g.take_pipeline_counters();
+            let per = |v: u64| v as f64 / N as f64;
+            let gpu = (gpu_n > 0).then(|| format!(", compose GPU {:.3} ms", gpu_ms / gpu_n as f32));
+            println!(
+                "static prefix {label:<3} | wall {wall:6.3} ms/frame{} | compose {:.2} ({} passes), layer draws {:.2} ({}), filter {:.2}, prefix hits {:.3} ({}), misses {:.3}, builds {:.3}",
+                gpu.unwrap_or_default(),
+                per(c.compose_passes),
+                c.compose_passes,
+                per(c.layer_draws),
+                c.layer_draws,
+                per(c.filter_passes),
+                per(c.prefix_hits),
+                c.prefix_hits,
+                per(c.prefix_misses),
+                per(c.prefix_builds),
+            );
+        };
+        // Baseline first, so a warm clock doesn't flatter the prefix.
+        run(&mut off, "off");
+        run(&mut on, "on");
     }
 }
