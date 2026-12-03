@@ -6,13 +6,13 @@ edition.workspace = true
 license.workspace = true # derived from Loukious/StreamLabsTikTokStreamKeyGenerator (GPL-3.0)
 
 [features]
-default = []
+default = ["egui"]
 # Store the Streamlabs token in the OS keychain (Windows Credential Manager) instead of memory.
 keyring-store = ["dep:keyring"]
 # The ready-made egui dock (`TikTokDock`).
-egui = ["dep:egui", "dep:image"]
+egui = ["dep:egui"]
 # The LIVE room feed: chat, gifts, likes, follows and viewers (`live`), and with `egui` its dock.
-live = ["dep:tokio-tungstenite", "dep:prost", "dep:flate2", "dep:futures-util", "dep:log"]
+live = ["dep:tokio-tungstenite", "dep:prost", "dep:flate2", "dep:futures-util", "dep:log", "dep:image"]
 
 [dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls"] }

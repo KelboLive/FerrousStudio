@@ -1,6 +1,10 @@
 //! Ready-made egui dock for TikTok LIVE.
 //!
-//! Drop `dock.ui(ui)` into any Ferrous dock/tile body. The host additionally calls:
+//! This is a thin view over [`crate::service::TikTokService`]: the headless service owns sign-in,
+//! room state, category search and the chat feed, while this module only renders it and forwards
+//! clicks as commands. A non-egui host (the Qt bridge) uses the service directly.
+//!
+//! Drop `dock.ui(ui, &host)` into any Ferrous dock/tile body. The host additionally calls:
 //!
 //! ```ignore
 //! // Start Streaming pressed:
@@ -21,278 +25,90 @@
 //! All network work runs on the Tokio runtime handle you pass in; the UI thread never blocks.
 
 use std::{
-    path::PathBuf,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        mpsc, Arc,
-    },
+    sync::Arc,
     time::{Duration, Instant},
 };
 
-use serde::{Deserialize, Serialize};
-use tokio::{runtime::Handle, sync::Mutex, task::AbortHandle};
-
 use crate::{
-    api::{AccountInfo, Category, DEFAULT_BASE},
-    auth::LoginFlow,
-    error::{Error, Result},
-    service::{LiveParams, RtmpCredentials, TikTokLive},
-    store::TokenStore,
-    StreamlabsClient,
+    api::Category,
+    error::Result,
+    service::{ServiceEvent, TikTokService},
 };
 
+pub use crate::service::{DockConfig, DockSettings, REAUTH, SHUTDOWN_END_WAIT};
+
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(300);
-const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 const ACCESS_URL: &str = "https://tiktok.com/falcon/live_g/live_access_pc_apply/result/index.html?id=GL6399433079641606942&lang=en-US";
-/// What a rejected/expired Streamlabs sign-in tells the person. Retrying the same token only loops.
-const REAUTH: &str = "Your Streamlabs sign-in expired or was rejected. Sign in again to go live.";
-/// How long app exit waits for the room's end to reach Streamlabs.
-pub const SHUTDOWN_END_WAIT: Duration = Duration::from_millis(1500);
-
-/// Persist these in Ferrous' own settings (serde).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct DockSettings {
-    /// "Use TikTok for the next stream".
-    pub enabled: bool,
-    pub title: String,
-    pub category_name: String,
-    /// Empty = "Other".
-    pub category_id: String,
-    pub mature: bool,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct DockConfig {
-    /// Where to remember a running room so a crash can't leave it open.
-    pub session_file: Option<PathBuf>,
-    /// Override for tests/mocks.
-    pub api_base: Option<String>,
-    pub web_base: Option<String>,
-}
-
-enum Account {
-    SignedOut,
-    SigningIn {
-        url: Option<String>,
-    },
-    Checking,
-    Ready(AccountInfo),
-    Failed(String),
-    /// The stored token was rejected (HTTP 401): ask for a fresh sign-in instead of retrying it.
-    Expired,
-}
-
-#[derive(Clone, PartialEq)]
-enum Status {
-    Idle,
-    Working(&'static str),
-    Live,
-    Error(String),
-}
-
-enum Event {
-    LoginUrl(String),
-    Token(Result<String>),
-    Account(Result<AccountInfo>),
-    Categories {
-        seq: u64,
-        result: Result<Vec<Category>>,
-    },
-    Started {
-        /// Which `request_start` this belongs to. A stale result is discarded.
-        gen: u64,
-        result: Result<RtmpCredentials>,
-        /// The room the request created, so a stale success can still be ended by id.
-        room_id: Option<String>,
-        /// The live handle that owns the room, so a stale success is cleaned up even if the dock
-        /// has since dropped its own reference (sign-out/re-auth).
-        live: Arc<Mutex<TikTokLive>>,
-    },
-    StartCancelled {
-        gen: u64,
-    },
-    Cleaned,
-    Ended(Result<()>),
-    Recovered(Result<bool>),
-}
 
 pub struct TikTokDock {
     ctx: egui::Context,
-    rt: Handle,
-    store: Arc<dyn TokenStore>,
-    cfg: DockConfig,
-    tx: mpsc::Sender<Event>,
-    rx: mpsc::Receiver<Event>,
-
-    pub settings: DockSettings,
-    client: Option<StreamlabsClient>,
-    live: Option<Arc<Mutex<TikTokLive>>>,
-    account: Account,
-    status: Status,
-    login_task: Option<AbortHandle>,
-    /// Bumped whenever a start is requested or cancelled; each worker checks it before and after
-    /// the HTTP call so a superseded create ends its own room instead of leaving it behind.
-    start_gen: u64,
-    start_active: Arc<AtomicU64>,
-
+    service: Arc<TikTokService>,
     suggestions: Vec<Category>,
     show_suggestions: bool,
-    search_seq: u64,
     search_edited: Option<Instant>,
     last_searched: String,
-
-    ready: Option<Result<RtmpCredentials>>,
 }
 
 impl TikTokDock {
     pub fn new(
         ctx: egui::Context,
-        rt: Handle,
-        store: Arc<dyn TokenStore>,
+        rt: tokio::runtime::Handle,
+        store: Arc<dyn crate::store::TokenStore>,
         settings: DockSettings,
         cfg: DockConfig,
     ) -> Self {
-        let (tx, rx) = mpsc::channel();
-        let mut d = Self {
-            ctx,
+        let repaint = ctx.clone();
+        let service = Arc::new(TikTokService::new_with_notify(
             rt,
             store,
-            cfg,
-            tx,
-            rx,
             settings,
-            client: None,
-            live: None,
-            account: Account::SignedOut,
-            status: Status::Idle,
-            login_task: None,
-            start_gen: 0,
-            start_active: Arc::new(AtomicU64::new(0)),
+            cfg,
+            Arc::new(move || repaint.request_repaint()),
+        ));
+        Self {
+            ctx,
+            service,
             suggestions: Vec::new(),
             show_suggestions: false,
-            search_seq: 0,
             search_edited: None,
             last_searched: String::new(),
-            ready: None,
-        };
-        if let Ok(Some(token)) = d.store.load() {
-            d.connect(&token);
         }
-        d
     }
 
     // ───────────────────────── host-facing API ─────────────────────────
 
     pub fn tiktok_enabled(&self) -> bool {
-        self.settings.enabled
+        self.service.settings().enabled
     }
 
     /// Signed in and the account is allowed to go live.
     pub fn is_ready(&self) -> bool {
-        matches!(&self.account, Account::Ready(i) if i.can_be_live)
+        self.service.snapshot().account.is_ready()
     }
 
     /// The signed-in account's TikTok @handle (without the @), once known.
     pub fn username(&self) -> Option<String> {
-        match &self.account {
-            Account::Ready(info) => info
-                .user
-                .as_ref()
-                .and_then(|u| u.username.clone())
-                .filter(|n| !n.is_empty()),
-            _ => None,
-        }
+        self.service.snapshot().account.username()
     }
 
     pub fn is_live(&self) -> bool {
-        self.status == Status::Live
+        self.service.snapshot().status == crate::service::LiveStatus::Live
     }
 
     /// A room creation is in flight (Start Streaming should keep holding the output back).
     pub fn is_starting(&self) -> bool {
-        matches!(self.status, Status::Working(_))
+        self.service.snapshot().status == crate::service::LiveStatus::Starting
     }
 
     /// Whether the stored sign-in was rejected and the person has to sign in again.
     pub fn needs_sign_in(&self) -> bool {
-        matches!(self.account, Account::Expired)
+        self.service.snapshot().account.needs_sign_in()
     }
 
     /// Begin creating the LIVE room. Hold the output back until `poll_start` yields.
     pub fn request_start(&mut self) {
         self.pump();
-        if matches!(self.status, Status::Working(_)) {
-            // A create is already running; it will deliver its own result. Overwriting `ready` here
-            // would discard a success that the app still needs.
-            return;
-        }
-        if self.status == Status::Live {
-            self.ready = Some(Err(Error::AlreadyLive));
-            return;
-        }
-        let Some(live) = self.live.clone() else {
-            let err = if self.needs_sign_in() {
-                Error::Login(REAUTH.into())
-            } else {
-                Error::NotSignedIn
-            };
-            self.ready = Some(Err(err));
-            return;
-        };
-        if !self.is_ready() {
-            let err = match &self.account {
-                Account::Checking => Error::Unexpected(
-                    "still checking this account's TikTok LIVE access; try again in a moment"
-                        .into(),
-                ),
-                Account::Failed(msg) => Error::Login(msg.clone()),
-                Account::Expired => Error::Login(REAUTH.into()),
-                _ => Error::NotEligible,
-            };
-            self.ready = Some(Err(err));
-            return;
-        }
-        self.status = Status::Working("Creating TikTok LIVE room…");
-        self.start_gen = self.start_gen.wrapping_add(1);
-        self.start_active.store(self.start_gen, Ordering::SeqCst);
-        let gen = self.start_gen;
-        let active = self.start_active.clone();
-        let s = &self.settings;
-        let params = LiveParams {
-            title: s.title.clone(),
-            category: (!s.category_id.is_empty()).then(|| Category {
-                full_name: s.category_name.clone(),
-                game_mask_id: s.category_id.clone(),
-            }),
-            mature: s.mature,
-        };
-        self.spawn(move || async move {
-            let owner = live.clone();
-            let mut live = live.lock().await;
-            // Cancelled while waiting for another call: don't create a room at all.
-            if active.load(Ordering::SeqCst) != gen {
-                return Event::StartCancelled { gen };
-            }
-            let r = live
-                .go_live(&params)
-                .await
-                .map(|s| (RtmpCredentials::from(s), s.id.clone()));
-            if r.is_ok() && active.load(Ordering::SeqCst) != gen {
-                // The UI cancelled while the request was in flight and the room exists now. Close
-                // it before the next start can see it as "already live". On failure the id stays on
-                // disk, so `recover_orphan` can still end it next launch.
-                let _ = live.end().await;
-                return Event::StartCancelled { gen };
-            }
-            let room_id = r.as_ref().ok().map(|(_, id)| id.clone());
-            Event::Started {
-                gen,
-                result: r.map(|(creds, _)| creds),
-                room_id,
-                live: owner,
-            }
-        });
+        self.service.go_live();
     }
 
     /// Cancel an in-flight room creation. The worker may still be in its HTTP call; it notices the
@@ -300,39 +116,19 @@ impl TikTokDock {
     /// is then free to create a fresh room.
     pub fn cancel_start(&mut self) {
         self.pump();
-        if !matches!(self.status, Status::Working(_)) {
-            return;
-        }
-        self.start_gen = self.start_gen.wrapping_add(1);
-        self.start_active.store(self.start_gen, Ordering::SeqCst);
-        self.status = Status::Idle;
-        self.ready = None;
+        self.service.cancel_start();
     }
 
     /// `Some` exactly once per `request_start`, when the room is ready (or failed).
-    pub fn poll_start(&mut self) -> Option<Result<RtmpCredentials>> {
+    pub fn poll_start(&mut self) -> Option<Result<crate::service::RtmpCredentials>> {
         self.pump();
-        self.ready.take()
+        self.service.take_start_result()
     }
 
     /// Call when the output stops, or fails to connect. Safe to call when not live.
     pub fn stream_stopped(&mut self) {
         self.pump();
-        let Some(live) = self.live.clone() else {
-            return;
-        };
-        if self.status == Status::Idle {
-            return;
-        }
-        self.status = Status::Working("Ending TikTok LIVE room…");
-        self.spawn(move || async move {
-            // Serialised behind any in-flight start by the mutex.
-            let r = match live.lock().await.end().await {
-                Err(Error::NotLive) => Ok(()),
-                r => r,
-            };
-            Event::Ended(r)
-        });
+        self.service.stream_stopped();
     }
 
     /// For app shutdown, from a non-async thread. Ends the room and waits (max 10 s).
@@ -344,136 +140,52 @@ impl TikTokDock {
     /// confirmed ended (or there was none); on timeout the session id stays in memory and on disk so
     /// `recover_orphan` can close it next launch.
     pub fn end_blocking_within(&mut self, wait: Duration) -> bool {
-        let Some(live) = self.live.clone() else {
-            return false;
-        };
-        let outcome: Option<Result<()>> = self.rt.block_on(async move {
-            tokio::time::timeout(wait, async move {
-                match live.lock().await.end().await {
-                    Err(Error::NotLive) => Ok(()),
-                    r => r,
-                }
-            })
-            .await
-            .ok()
-        });
-        match outcome {
-            Some(Ok(())) => {
-                self.status = Status::Idle;
-                true
-            }
-            Some(Err(e)) => {
-                self.status = Status::Error(format!("Couldn't end the TikTok room: {e}"));
-                false
-            }
-            // Timed out: leave the status and the durable session id alone for `recover_orphan`.
-            None => false,
-        }
+        self.pump();
+        let ended = self.service.end_blocking_within(wait);
+        self.pump();
+        ended
     }
 
-    pub fn settings(&self) -> &DockSettings {
-        &self.settings
+    /// The current room settings (clone; the service owns them).
+    pub fn settings(&self) -> DockSettings {
+        self.service.settings()
     }
 
     // ───────────────────────── internals ─────────────────────────
 
-    fn spawn<F, Fut>(&self, make: F)
-    where
-        F: FnOnce() -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = Event> + Send + 'static,
-    {
-        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
-        self.rt.spawn(async move {
-            let _ = tx.send(make().await);
-            ctx.request_repaint();
-        });
-    }
-
-    fn api_base(&self) -> String {
-        self.cfg
-            .api_base
-            .clone()
-            .unwrap_or_else(|| DEFAULT_BASE.into())
-    }
-
-    fn connect(&mut self, token: &str) {
-        match StreamlabsClient::with_base(token, self.api_base()) {
-            Ok(client) => {
-                let mut live = TikTokLive::new(client.clone());
-                if let Some(p) = &self.cfg.session_file {
-                    live = live.with_session_file(p);
-                }
-                let live = Arc::new(Mutex::new(live));
-                self.client = Some(client.clone());
-                self.live = Some(live.clone());
-                self.account = Account::Checking;
-
-                self.spawn({
-                    let live = live.clone();
-                    move || async move { Event::Recovered(live.lock().await.recover_orphan().await) }
-                });
-                self.spawn(move || async move { Event::Account(client.account_info().await) });
+    /// Apply finished background work. Called by `ui` and by the host-facing polls.
+    fn pump(&mut self) {
+        loop {
+            let events = self.service.poll_events(64);
+            if events.is_empty() {
+                return;
             }
-            Err(e) => self.account = Account::Failed(e.to_string()),
-        }
-    }
-
-    fn sign_out(&mut self) {
-        if let Some(h) = self.login_task.take() {
-            h.abort();
-        }
-        // Invalidate an in-flight start: it will end any room it created rather than strand it.
-        self.start_gen = self.start_gen.wrapping_add(1);
-        self.start_active.store(self.start_gen, Ordering::SeqCst);
-        let _ = self.store.clear();
-        self.client = None;
-        self.live = None;
-        self.account = Account::SignedOut;
-        self.suggestions.clear();
-        self.status = Status::Idle;
-        self.ready = None;
-    }
-
-    /// The stored token was rejected. Drop the in-memory client so Retry/sign-in rebuilds it, but
-    /// keep the token on disk: only an explicit sign-out clears it.
-    fn session_expired(&mut self) {
-        self.client = None;
-        if !self.is_live() {
-            self.live = None;
-            self.status = Status::Idle;
-        }
-        self.account = Account::Expired;
-        self.start_gen = self.start_gen.wrapping_add(1);
-        self.start_active.store(self.start_gen, Ordering::SeqCst);
-    }
-
-    fn start_login(&mut self) {
-        if let Some(h) = self.login_task.take() {
-            h.abort();
-        }
-        self.account = Account::SigningIn { url: None };
-        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
-        let (api, web) = (
-            self.api_base(),
-            self.cfg
-                .web_base
-                .clone()
-                .unwrap_or_else(|| "https://streamlabs.com".into()),
-        );
-        let task = self.rt.spawn(async move {
-            let send = |e| {
-                let _ = tx.send(e);
-                ctx.request_repaint();
-            };
-            match LoginFlow::begin_with_base(&api, &web).await {
-                Ok(flow) => {
-                    send(Event::LoginUrl(flow.url.clone()));
-                    send(Event::Token(flow.complete(LOGIN_TIMEOUT).await));
+            for event in events {
+                match event {
+                    ServiceEvent::LoginUrl(url) => {
+                        self.ctx.open_url(egui::OpenUrl::new_tab(url));
+                    }
+                    ServiceEvent::Categories {
+                        query,
+                        result: Ok(categories),
+                    } => {
+                        // Ignore a result the person has already typed past (the producer checks its
+                        // own sequence, but the event may still be queued when a newer search starts).
+                        if query == self.service.settings().category_name.trim() {
+                            self.suggestions = categories;
+                            self.show_suggestions = true;
+                        }
+                    }
+                    ServiceEvent::State(snapshot)
+                        if matches!(snapshot.account, crate::service::AccountState::SignedOut) =>
+                    {
+                        self.suggestions.clear();
+                        self.show_suggestions = false;
+                    }
+                    _ => {}
                 }
-                Err(e) => send(Event::Token(Err(e))),
             }
-        });
-        self.login_task = Some(task.abort_handle());
+        }
     }
 
     fn maybe_search(&mut self) {
@@ -486,112 +198,12 @@ impl TikTokDock {
             return;
         }
         self.search_edited = None;
-        let q = self.settings.category_name.trim().to_owned();
-        let Some(client) = self.client.clone() else {
-            return;
-        };
+        let q = self.service.settings().category_name.trim().to_owned();
         if q.is_empty() || q == self.last_searched {
             return;
         }
         self.last_searched = q.clone();
-        self.search_seq += 1;
-        let seq = self.search_seq;
-        self.spawn(move || async move {
-            Event::Categories {
-                seq,
-                result: client.search_categories(&q).await,
-            }
-        });
-    }
-
-    /// Apply finished background work. Called by `ui` and by the host-facing polls.
-    fn pump(&mut self) {
-        while let Ok(ev) = self.rx.try_recv() {
-            match ev {
-                Event::LoginUrl(url) => {
-                    self.ctx.open_url(egui::OpenUrl::new_tab(url.clone()));
-                    self.account = Account::SigningIn { url: Some(url) };
-                }
-                Event::Token(Ok(t)) => {
-                    if let Err(e) = self.store.save(&t) {
-                        self.status = Status::Error(format!("Couldn't save sign-in: {e}"));
-                    }
-                    self.login_task = None;
-                    self.connect(&t);
-                }
-                Event::Token(Err(e)) => {
-                    self.login_task = None;
-                    self.account = Account::SignedOut;
-                    self.status = Status::Error(e.to_string());
-                }
-                Event::Account(Ok(info)) => self.account = Account::Ready(info),
-                Event::Account(Err(e)) => {
-                    if is_unauthorized(&e) {
-                        self.session_expired();
-                    } else {
-                        self.account = Account::Failed(e.to_string());
-                    }
-                }
-                Event::Categories { seq, result } => {
-                    if seq == self.search_seq {
-                        if let Ok(c) = result {
-                            self.suggestions = c;
-                            self.show_suggestions = true;
-                        }
-                    }
-                }
-                Event::Started {
-                    gen,
-                    result,
-                    room_id,
-                    live,
-                } => {
-                    if gen != self.start_gen {
-                        // A cancelled/superseded create finished anyway: end the room it made (by
-                        // id, so a newer room is never touched) and never publish its credentials.
-                        if result.is_ok() {
-                            if let Some(id) = room_id {
-                                self.spawn(move || async move {
-                                    let _ = live.lock().await.end_room(&id).await;
-                                    Event::Cleaned
-                                });
-                            }
-                        }
-                        continue;
-                    }
-                    if matches!(&result, Err(e) if is_unauthorized(e)) {
-                        // The token went stale between the account check and the start.
-                        self.session_expired();
-                        self.ready = Some(Err(Error::Login(REAUTH.into())));
-                        continue;
-                    }
-                    self.status = match &result {
-                        Ok(_) => Status::Live,
-                        Err(e) => Status::Error(e.to_string()),
-                    };
-                    self.ready = Some(result);
-                }
-                Event::StartCancelled { gen } => {
-                    if gen == self.start_gen && matches!(self.status, Status::Working(_)) {
-                        self.status = Status::Idle;
-                    }
-                }
-                Event::Cleaned => {}
-                Event::Ended(r) => {
-                    self.status = match r {
-                        Ok(()) => Status::Idle,
-                        Err(e) => Status::Error(format!("Couldn't end the TikTok room: {e}")),
-                    };
-                }
-                Event::Recovered(r) => {
-                    if let Ok(true) = r {
-                        self.status = Status::Error(
-                            "Ended a TikTok room left open by a previous session.".into(),
-                        );
-                    }
-                }
-            }
-        }
+        self.service.search_categories(&q);
     }
 
     // ───────────────────────── UI ─────────────────────────
@@ -601,17 +213,20 @@ impl TikTokDock {
     pub fn ui(&mut self, ui: &mut egui::Ui, host: &PanelHost) -> PanelAction {
         self.pump();
         self.maybe_search();
+        let snapshot = self.service.snapshot();
+        let mut settings = snapshot.settings.clone();
         let mut action = PanelAction::None;
-        let live = host.streaming && matches!(self.status, Status::Live);
+        let live = host.streaming && snapshot.status == crate::service::LiveStatus::Live;
         ui.spacing_mut().item_spacing.y = 8.0;
 
-        self.account_ui(ui, host.streaming, live, host);
-        if !self.is_ready() {
-            self.status_ui(ui);
+        self.account_ui(ui, &snapshot.account, host.streaming, live, host);
+        if !snapshot.account.is_ready() {
+            self.status_ui(ui, &snapshot.status);
+            self.apply_settings(settings, &snapshot.settings);
             return action;
         }
         if live {
-            self.live_ui(ui, host);
+            self.live_ui(ui, &settings, host);
             if big_button(
                 ui,
                 "⏹  End LIVE",
@@ -624,18 +239,18 @@ impl TikTokDock {
             }
             hint(ui, "Stops the stream and ends the TikTok room");
         } else {
-            let busy = matches!(self.status, Status::Working(_)) || host.streaming;
+            let busy = snapshot.status.is_working() || host.streaming;
             ui.add_enabled_ui(!busy, |ui| {
-                self.switch_card(ui);
-                self.details_ui(ui);
+                self.switch_card(ui, &mut settings);
+                self.details_ui(ui, &mut settings);
             });
-            self.status_ui(ui);
-            let label = if matches!(self.status, Status::Working(_)) {
+            self.status_ui(ui, &snapshot.status);
+            let label = if snapshot.status == crate::service::LiveStatus::Starting {
                 "Creating your room…"
             } else {
                 "📡  Go LIVE on TikTok"
             };
-            let enabled = !busy && self.settings.enabled;
+            let enabled = !busy && settings.enabled;
             let r = ui
                 .add_enabled_ui(enabled, |ui| {
                     big_button(
@@ -651,17 +266,32 @@ impl TikTokDock {
             }
             hint(
                 ui,
-                if self.settings.enabled {
+                if settings.enabled {
                     "Same as Start Streaming · the room ends when you stop"
                 } else {
                     "Turn on “Use TikTok for next stream” first"
                 },
             );
         }
+        self.apply_settings(settings, &snapshot.settings);
         action
     }
 
-    fn account_ui(&mut self, ui: &mut egui::Ui, streaming: bool, live: bool, host: &PanelHost) {
+    fn apply_settings(&self, settings: DockSettings, current: &DockSettings) {
+        if &settings != current {
+            self.service.update_settings(|s| *s = settings);
+        }
+    }
+
+    fn account_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        account: &crate::service::AccountState,
+        streaming: bool,
+        live: bool,
+        host: &PanelHost,
+    ) {
+        use crate::service::AccountState;
         enum Act {
             None,
             Login,
@@ -670,8 +300,8 @@ impl TikTokDock {
             Retry,
         }
         let mut act = Act::None;
-        card(ui, |ui| match &self.account {
-            Account::SignedOut => {
+        card(ui, |ui| match account {
+            AccountState::SignedOut => {
                 ui.label(egui::RichText::new("Go live on TikTok from Ferrous Studio").strong());
                 hint(
                     ui,
@@ -688,7 +318,7 @@ impl TikTokDock {
                     act = Act::Login;
                 }
             }
-            Account::SigningIn { url } => {
+            AccountState::SigningIn { url } => {
                 ui.horizontal_wrapped(|ui| {
                     ui.spinner();
                     ui.label("Waiting for sign-in in your browser…");
@@ -704,13 +334,13 @@ impl TikTokDock {
                     }
                 });
             }
-            Account::Checking => {
+            AccountState::Checking => {
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label("Checking your account…");
                 });
             }
-            Account::Ready(info) => {
+            AccountState::Ready(info) => {
                 let name = info
                     .user
                     .as_ref()
@@ -762,7 +392,7 @@ impl TikTokDock {
                     ui.hyperlink_to("Request access", ACCESS_URL);
                 }
             }
-            Account::Failed(msg) => {
+            AccountState::Failed(msg) => {
                 ui.colored_label(egui::Color32::from_rgb(240, 120, 120), msg.as_str());
                 ui.horizontal(|ui| {
                     if pill(ui, "Retry").clicked() {
@@ -773,7 +403,7 @@ impl TikTokDock {
                     }
                 });
             }
-            Account::Expired => {
+            AccountState::Expired => {
                 ui.colored_label(egui::Color32::from_rgb(240, 120, 120), REAUTH);
                 ui.horizontal(|ui| {
                     // Retry would replay the rejected token; only a fresh sign-in helps.
@@ -788,19 +418,13 @@ impl TikTokDock {
         });
         match act {
             Act::None => {}
-            Act::Login => self.start_login(),
-            Act::Cancel | Act::SignOut => self.sign_out(),
-            Act::Retry => {
-                if let Ok(Some(t)) = self.store.load() {
-                    self.connect(&t);
-                } else {
-                    self.sign_out();
-                }
-            }
+            Act::Login => self.service.sign_in(),
+            Act::Cancel | Act::SignOut => self.service.sign_out(),
+            Act::Retry => self.service.retry(),
         }
     }
 
-    fn switch_card(&mut self, ui: &mut egui::Ui) {
+    fn switch_card(&mut self, ui: &mut egui::Ui, settings: &mut DockSettings) {
         card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
@@ -814,31 +438,31 @@ impl TikTokDock {
                     hint(ui, "Creates the room and fills in the key");
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    toggle(ui, &mut self.settings.enabled)
+                    toggle(ui, &mut settings.enabled)
                 });
             });
         });
     }
 
-    fn details_ui(&mut self, ui: &mut egui::Ui) {
+    fn details_ui(&mut self, ui: &mut egui::Ui, settings: &mut DockSettings) {
         ui.horizontal(|ui| {
             hint(ui, "Title");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 hint(
                     ui,
-                    &format!("{} characters", self.settings.title.chars().count()),
+                    &format!("{} characters", settings.title.chars().count()),
                 )
             });
         });
-        ui.add(field(&mut self.settings.title, "What's your LIVE about?"));
+        ui.add(field(&mut settings.title, "What's your LIVE about?"));
 
         hint(ui, "Category");
         let r = ui.add(field(
-            &mut self.settings.category_name,
+            &mut settings.category_name,
             "🔍  Search games and topics…",
         ));
         if r.changed() {
-            self.settings.category_id.clear(); // typed text invalidates the earlier pick
+            settings.category_id.clear(); // typed text invalidates the earlier pick
             self.search_edited = Some(Instant::now());
             self.show_suggestions = true;
         }
@@ -850,7 +474,7 @@ impl TikTokDock {
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         for c in &self.suggestions {
-                            let on = self.settings.category_id == c.game_mask_id
+                            let on = settings.category_id == c.game_mask_id
                                 && !c.game_mask_id.is_empty();
                             if ui
                                 .selectable_label(on, format!("🎮  {}", c.full_name))
@@ -863,12 +487,12 @@ impl TikTokDock {
             });
         }
         if let Some(c) = picked {
-            self.settings.category_name = c.full_name;
-            self.settings.category_id = c.game_mask_id;
-            self.last_searched = self.settings.category_name.clone();
+            settings.category_name = c.full_name;
+            settings.category_id = c.game_mask_id;
+            self.last_searched = settings.category_name.clone();
             self.show_suggestions = false;
         }
-        if self.settings.category_id.is_empty() {
+        if settings.category_id.is_empty() {
             hint(ui, "No category picked: TikTok will use “Other”.");
         }
 
@@ -876,31 +500,28 @@ impl TikTokDock {
             ui.label("Mature content");
             hint(ui, "· 18+ viewers only");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                toggle(ui, &mut self.settings.mature)
+                toggle(ui, &mut settings.mature)
             });
         });
     }
 
-    fn live_ui(&mut self, ui: &mut egui::Ui, host: &PanelHost) {
+    fn live_ui(&mut self, ui: &mut egui::Ui, settings: &DockSettings, host: &PanelHost) {
         card(ui, |ui| {
             hint(ui, "Room");
-            let title = if self.settings.title.trim().is_empty() {
+            let title = if settings.title.trim().is_empty() {
                 "Untitled LIVE"
             } else {
-                self.settings.title.as_str()
+                settings.title.as_str()
             };
             ui.label(egui::RichText::new(title).strong());
-            let cat = if self.settings.category_name.trim().is_empty() {
+            let cat = if settings.category_name.trim().is_empty() {
                 "Other"
             } else {
-                self.settings.category_name.as_str()
+                settings.category_name.as_str()
             };
             hint(
                 ui,
-                &format!(
-                    "🎮 {cat}{}",
-                    if self.settings.mature { " · 18+" } else { "" }
-                ),
+                &format!("🎮 {cat}{}", if settings.mature { " · 18+" } else { "" }),
             );
         });
         let ok = egui::Color32::from_rgb(93, 202, 165);
@@ -928,25 +549,26 @@ impl TikTokDock {
         }
     }
 
-    fn status_ui(&mut self, ui: &mut egui::Ui) {
-        match &self.status {
-            Status::Idle | Status::Live => {}
-            Status::Working(m) => {
+    fn status_ui(&mut self, ui: &mut egui::Ui, status: &crate::service::LiveStatus) {
+        match status {
+            crate::service::LiveStatus::Idle | crate::service::LiveStatus::Live => {}
+            crate::service::LiveStatus::Starting => {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(*m);
+                    ui.label("Creating TikTok LIVE room…");
                 });
             }
-            Status::Error(e) => {
+            crate::service::LiveStatus::Ending => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Ending TikTok LIVE room…");
+                });
+            }
+            crate::service::LiveStatus::Error(e) => {
                 ui.colored_label(egui::Color32::from_rgb(240, 120, 120), e.as_str());
             }
         }
     }
-}
-
-/// Streamlabs answers 401 when the stored token is rejected or expired.
-fn is_unauthorized(e: &Error) -> bool {
-    matches!(e, Error::Api { status: 401, .. })
 }
 
 /// What the rest of Ferrous Studio is doing, for the panel.

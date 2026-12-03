@@ -1,9 +1,23 @@
-//! The piece Ferrous Studio actually talks to.
+//! UI-agnostic service layer.
 //!
-//! Wire it up in three places:
-//!   * dock "Go Live"/Start Streaming  -> `TikTokLive::go_live`, then `host.set_custom_rtmp(..)`
-//!   * Stop Streaming                  -> `TikTokLive::end`, then `host.restore_rtmp()`
-//!   * dock fields                     -> `search_categories` (debounce keystrokes in the UI)
+//! [`TikTokLive`] is the low-level room handle: create with `go_live`, write the credentials into
+//! the host's RTMP fields, end with `end`. [`TikTokService`] is the headless state machine built on
+//! it - sign-in, settings, room lifecycle, category search and the public chat feed - with a
+//! command/event API that both the egui dock and the Qt bridge drive.
+//!
+//! Wire the low-level handle up in three places:
+//!   * Start Streaming -> `TikTokLive::go_live`, then `host.set_custom_rtmp(..)`
+//!   * Stop Streaming  -> `TikTokLive::end`, then `host.restore_rtmp()`
+//!   * category field  -> `search_categories` (debounce keystrokes in the UI)
+
+mod session;
+
+pub use session::{
+    AccountState, Command, DockConfig, DockSettings, LiveStarted, LiveStatus, ServiceEvent,
+    ServiceSnapshot, TikTokService, REAUTH, SHUTDOWN_END_WAIT,
+};
+#[cfg(feature = "live")]
+pub use session::{ChatSnapshot, ChatStats, ChatStatus};
 
 use std::path::PathBuf;
 use std::time::Duration;
