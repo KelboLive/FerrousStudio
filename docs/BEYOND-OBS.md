@@ -412,15 +412,15 @@ Beyond the brief's metrics:
 
 | Task | Status | Depends on | Result |
 |---|---|---|---|
-| B1 encoder fabric | open | P0-1, P0-2 | |
-| B2 held-frame capture | open | P0-2, P0-3 | |
+| B1 encoder fabric | done | P0-1, P0-2 | One BGRA to NV12 video-processor blit per encoder group feeds a 3-fence NV12 ring that every session in the group encodes from, each on its own D3D11 device via NT handles (one device for two sessions returns `NV_ENC_ERR_INVALID_DEVICE`; measured, then fixed). Stream+record 640x360: 2 conversions / 2 copies / 6 BGRA / 12 NV12 to **1 / 1 / 3 / 10**, 0 dropped; at 1080p ~106 to ~68 MB encoder VRAM and one full-frame NV12 write removed per frame. Bounded: 100 ms slot wait then drop + repeat; render thread never waits. `5be7f4d`. A different output size, colour space, adapter or non-NVENC encoder still needs its own ring. |
+| B2 held-frame capture | done (opt-in) | P0-2, P0-3 | WGC and DXGI publish the API surface; no `CopyResource` in steady state, `MAX_HELD = 3`, newest frame dropped when all lanes are held. DXGI held frames are not poolable, so the path stays opt-in (`FERROUS_CAPTURE_HOLD_DXGI=1`) with a watchdog. `a41ed25`. |
 | B3 damage compositing | done | B4 (done) | Persistent canvas + 32 px damage tiles merged into runs, bottom-up redraw, conservative full-compose fallback. 320×240 webcam over static 1440p: **2.7 % of tiles**, compose GPU **0.006 ms (3.8× below B4, ~5× below no-prefix)**, wall 0.150 vs 0.211 ms; parity byte-identical over 40- and 132-frame stale tests, shared-ring test too. `FERROUS_NO_DAMAGE=1` / `FERROUS_DAMAGE_DEBUG=1`. |
 | B4 static-layer atlas | done | — | Bottom static run cached as one BGRA atlas; hit skips uploads, filters and layer quads. Exact parity; 21 % lower wall, 29 % lower compose GPU, layer draws 4→2, background filter pass eliminated on hit. `FERROUS_NO_STATIC_PREFIX=1` disables. |
 | B5 filter fusion | open | P1-3 | |
-| B6 browser on-demand | open | P0-5 | |
-| B7 GPU media | open | P0-4 | |
+| B6 browser on-demand | done (interim) | P0-5 | Opaque pages switch to JPEG q95 after 8 opaque frames, identical payloads skipped, buffers reused: 13.18 to 3.81 ms/frame animated, ~6.5x less CPU/s, PSNR 44.4 dB; static pages ~0. The shared-texture host (D7) is still open. `f881719`. |
+| B7 GPU media | done | P0-4 | MF hardware decode publishes a shared BGRA ring slot + fence through the D3D11 video processor, no staging and no `Map`: 4K60 ~3-8 % CPU, 0 readbacks, 60 fps vs 19-31 % and 38-52 fps on the readback path. `eaac23d`. |
 | B8 content-aware control | open — deferred by GPU-BUDGET (needs proof) | D8, P2-4 | |
 | B9 multi-adapter | open — rejected by GPU-BUDGET | B1 | |
 | B10 plugin isolation/recovery | design done — M1 crash recovery next | — | Host is already per-source out-of-process. Plan: bounded backoff + registry republish + last-frame hold (M1), device-loss rebuild (M2), zero-copy output restart with keyframe (M3), shared-texture IPC (M4). See `docs/PLUGIN-ISOLATION.md`. |
 | B11 latency budget | open | D8 | |
-| B12 auto-tune | open | P2-4 | |
+| B12 auto-tune | done (engine), Qt wizard open | P2-4 | `ferrous_bench::autotune` runs a bounded 30-95 s candidate sweep with VMAF/SSIM measurement and realtime drop verification, emitting the `ferrous.autotune/1` result; exposed to Qt as `ferrous-autotune-ffi` (worker thread, bounded event queue, cancel). `65980b3`. |
