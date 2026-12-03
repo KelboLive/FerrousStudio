@@ -411,7 +411,7 @@ Beyond the brief's metrics:
 |---|---|---|---|
 | B1 encoder fabric | open | P0-1, P0-2 | |
 | B2 held-frame capture | open | P0-2, P0-3 | |
-| B3 damage compositing | open — B4 shipped, ready to start | B4 (done) | |
+| B3 damage compositing | done | B4 (done) | Persistent canvas + 32 px damage tiles merged into runs, bottom-up redraw, conservative full-compose fallback. 320×240 webcam over static 1440p: **2.7 % of tiles**, compose GPU **0.006 ms (3.8× below B4, ~5× below no-prefix)**, wall 0.150 vs 0.211 ms; parity byte-identical over 40- and 132-frame stale tests, shared-ring test too. `FERROUS_NO_DAMAGE=1` / `FERROUS_DAMAGE_DEBUG=1`. |
 | B4 static-layer atlas | done | — | Bottom static run cached as one BGRA atlas; hit skips uploads, filters and layer quads. Exact parity; 21 % lower wall, 29 % lower compose GPU, layer draws 4→2, background filter pass eliminated on hit. `FERROUS_NO_STATIC_PREFIX=1` disables. |
 | B5 filter fusion | open | P1-3 | |
 | B6 browser on-demand | open | P0-5 | |
