@@ -169,3 +169,22 @@ Appendix D, `BEYOND-OBS.md` §8, `PERFORMANCE.md`, `QT-DECISIONS.md`, `QT-PACKAG
 - KDDW 2.5.1 QtQuick tab reordering is a no-op and side bars crash; the envelope stores tab
   order but only group membership is verified. Qt `destroy` joins an in-flight async start
   synchronously (up to ~5 s mid-start; 53 ms idle); Re-scan/exit are safe but can pause.
+
+### Engine hooks the output ABI still wants
+
+Found while verifying the queued output controls (`01aa5e0`); none of these block today's shell, but each
+shows up as an approximation in `ferrous_outputs_get_json`:
+
+- **Stop has no completion signal.** `Control::stop_recording/streaming/replay` spawn threads and
+  return, so `OUTPUT_STOPPED` means "stop requested", not "file flushed". A `Receiver<Result<()>>`
+  or an `EngineEvent::OutputStopped { output, result }` would close it.
+- **No replay/vcam status.** `EngineStatus` carries `OutputStatus` only for record/stream, so the
+  snapshot builds replay/vcam elapsed from the FFI's own clock.
+- **No byte counter.** `OutputStats::bytes_piped` is not in `OutputStatus`; `bytes` is null for
+  outputs other than the record file.
+- **Starts are uncancellable.** `start_zero_copy` waits up to 3 s; a stop cannot abort the wait.
+- **Partial stream starts are flattened.** `start_streaming_as` returns one result while emitting
+  per-destination errors separately; a per-destination report would let the FFI set exact state.
+- **`Control` needs a `Running` engine.** Safe only because applies are refused with live outputs.
+- **Virtual-camera apartment.** The camera is created and dropped on the FFI worker; MF apartment
+  requirements are unverified on this machine.
