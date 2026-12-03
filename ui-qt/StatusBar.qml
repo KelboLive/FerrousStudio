@@ -121,8 +121,9 @@ Rectangle {
             text: root.nativeFallback
                   ? (previewBridge.active ? "preview: native child"
                                           : "preview: " + previewBridge.statusText)
-                  : (sharedPreview.active ? "preview: shared texture"
-                                          : "preview: " + sharedPreview.statusText)
+                  : "preview: " + sharedPreview.pathText
+                    + (sharedPreview.active && sharedPreview.fps > 0.5
+                       ? " · " + sharedPreview.fps.toFixed(0) + " fps" : "")
             color: (root.nativeFallback ? previewBridge.active : sharedPreview.active)
                    ? Theme.ok : Theme.faint
             font.family: Theme.uiFont

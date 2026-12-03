@@ -9,12 +9,14 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonParseError>
+#include <QMutexLocker>
 #include <QSaveFile>
 #include <QStandardPaths>
 #include <QStringList>
 #include <QTime>
 
 #include <utility>
+#include <cstring>
 
 namespace {
 
@@ -154,11 +156,22 @@ void EngineBridge::reset()
         joinClock.start();
         qInfo().noquote() << "[engine] destroying handle" << m_engine
                           << "(destroy joins any in-flight async start/apply)";
-        m_destroy(m_engine);
+        {
+            // The scene-graph render thread may be inside acquire/release on
+            // this handle. Block it for the (short) destroy; afterwards it sees
+            // a null handle and falls back to the local producer.
+            QMutexLocker lock(&m_engineMutex);
+            m_destroy(m_engine);
+            m_engine = nullptr;
+        }
         qInfo().noquote() << "[engine] destroy/join returned in"
                           << joinClock.elapsed() << "ms";
     }
-    m_engine = nullptr;
+    {
+        QMutexLocker lock(&m_engineMutex);
+        m_engine = nullptr;
+        ++m_engineEpoch;
+    }
 
     m_versionString = nullptr;
     m_abiVersion = nullptr;
@@ -188,6 +201,11 @@ void EngineBridge::reset()
     m_sourceMove = nullptr;
     m_sourceSetVisible = nullptr;
     m_sourceInfoFn = nullptr;
+    m_previewSupported = nullptr;
+    m_previewEnable = nullptr;
+    m_previewDisable = nullptr;
+    m_previewAcquire = nullptr;
+    m_previewRelease = nullptr;
 
     // PreventUnloadHint keeps the DLL mapped until process exit, so deleting
     // QLibrary never detaches a live engine or its callbacks.
@@ -391,6 +409,16 @@ void EngineBridge::probe()
     m_sourceSetVisible = reinterpret_cast<SourceSetVisibleFn>(
         m_library->resolve("ferrous_source_set_visible"));
     m_sourceInfoFn = reinterpret_cast<SourceInfoFn>(m_library->resolve("ferrous_source_info"));
+    m_previewSupported = reinterpret_cast<PreviewSharedSupportedFn>(
+        m_library->resolve("ferrous_preview_shared_supported"));
+    m_previewEnable = reinterpret_cast<PreviewSharedEnableFn>(
+        m_library->resolve("ferrous_preview_shared_enable"));
+    m_previewDisable = reinterpret_cast<PreviewSharedDisableFn>(
+        m_library->resolve("ferrous_preview_shared_disable"));
+    m_previewAcquire = reinterpret_cast<PreviewSharedAcquireFn>(
+        m_library->resolve("ferrous_preview_shared_acquire"));
+    m_previewRelease = reinterpret_cast<PreviewSharedReleaseFn>(
+        m_library->resolve("ferrous_preview_shared_release"));
 
     struct Symbol {
         const char *name;
@@ -426,6 +454,11 @@ void EngineBridge::probe()
         {"ferrous_source_move", m_sourceMove != nullptr, false},
         {"ferrous_source_set_visible", m_sourceSetVisible != nullptr, false},
         {"ferrous_source_info", m_sourceInfoFn != nullptr, false},
+        {"ferrous_preview_shared_supported", m_previewSupported != nullptr, false},
+        {"ferrous_preview_shared_enable", m_previewEnable != nullptr, false},
+        {"ferrous_preview_shared_disable", m_previewDisable != nullptr, false},
+        {"ferrous_preview_shared_acquire", m_previewAcquire != nullptr, false},
+        {"ferrous_preview_shared_release", m_previewRelease != nullptr, false},
     };
 
     QStringList symbolNotes;
@@ -496,6 +529,9 @@ void EngineBridge::probe()
                                                           : "apply_settings(MISSING, sync fallback)")
                       << "|"
                       << (m_pollEvent != nullptr ? "poll_event" : "poll_event(MISSING)");
+    qInfo().noquote() << "[engine] shared preview entry points:"
+                      << (previewSharedResolved() ? "supported/enable/disable/acquire/release"
+                                                  : "MISSING (local producer fallback)");
 
     m_state = QStringLiteral("loaded");
     m_statsTimer.start();
@@ -1290,6 +1326,22 @@ QString EngineBridge::sourceInfo(qulonglong id)
     return QString::fromUtf8(QJsonDocument(object).toJson(QJsonDocument::Compact));
 }
 
+QString EngineBridge::settingsJson()
+{
+    if (m_engine == nullptr || m_settingsJson == nullptr || m_stringFree == nullptr)
+        return {};
+    char *raw = nullptr;
+    const qint32 code = m_settingsJson(m_engine, &raw);
+    QString json;
+    if (code == FERROUS_OK && raw != nullptr)
+        json = QString::fromUtf8(raw);
+    if (raw != nullptr)
+        m_stringFree(raw);
+    if (code != FERROUS_OK)
+        qWarning().noquote() << "[engine] settings_json read failed:" << codeText(code);
+    return json;
+}
+
 bool EngineBridge::saveCollectionTo(const QString &path)
 {
     if (m_engine == nullptr) {
@@ -1634,4 +1686,62 @@ void EngineBridge::updateStatus()
     lines.append(QStringLiteral("Last error: ") +
                  (m_lastError.isEmpty() ? QStringLiteral("none") : m_lastError));
     m_detail = lines.join(QLatin1Char('\n'));
+}
+
+// ------------------------------------------------------------ shared preview
+
+bool EngineBridge::previewSharedResolved() const
+{
+    return m_previewSupported != nullptr && m_previewEnable != nullptr
+        && m_previewDisable != nullptr && m_previewAcquire != nullptr
+        && m_previewRelease != nullptr;
+}
+
+int EngineBridge::previewSharedSupported()
+{
+    QMutexLocker lock(&m_engineMutex);
+    if (m_engine == nullptr || m_previewSupported == nullptr)
+        return FERROUS_E_UNSUPPORTED;
+    return m_previewSupported(m_engine);
+}
+
+int EngineBridge::previewSharedEnable(quint32 width, quint32 height, quint32 format)
+{
+    QMutexLocker lock(&m_engineMutex);
+    if (m_engine == nullptr || m_previewEnable == nullptr)
+        return FERROUS_E_UNSUPPORTED;
+    FerrousSharedPreviewConfig config{};
+    config.struct_size = sizeof(FerrousSharedPreviewConfig);
+    config.width = width;
+    config.height = height;
+    config.format = format;
+    return m_previewEnable(m_engine, &config);
+}
+
+int EngineBridge::previewSharedDisable()
+{
+    QMutexLocker lock(&m_engineMutex);
+    if (m_engine == nullptr || m_previewDisable == nullptr)
+        return FERROUS_E_UNSUPPORTED;
+    return m_previewDisable(m_engine);
+}
+
+int EngineBridge::previewSharedAcquire(FerrousSharedPreview *out)
+{
+    if (out == nullptr)
+        return FERROUS_E_INVALID;
+    QMutexLocker lock(&m_engineMutex);
+    if (m_engine == nullptr || m_previewAcquire == nullptr)
+        return FERROUS_E_UNSUPPORTED;
+    std::memset(out, 0, sizeof(*out));
+    out->struct_size = sizeof(FerrousSharedPreview);
+    return m_previewAcquire(m_engine, out);
+}
+
+int EngineBridge::previewSharedRelease(quint64 generation)
+{
+    QMutexLocker lock(&m_engineMutex);
+    if (m_engine == nullptr || m_previewRelease == nullptr)
+        return FERROUS_E_UNSUPPORTED;
+    return m_previewRelease(m_engine, generation);
 }

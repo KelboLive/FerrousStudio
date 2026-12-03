@@ -31,6 +31,8 @@ qt_add_executable(ferrous_qt
     d3drenderer.cpp
     sharedpreviewcontroller.h
     sharedpreviewcontroller.cpp
+    enginepreviewsource.h
+    enginepreviewsource.cpp
     videoproducer.h
     videoproducer.cpp
 )

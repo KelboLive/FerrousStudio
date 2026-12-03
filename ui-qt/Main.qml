@@ -50,6 +50,13 @@ ApplicationWindow {
     property real selectedSourceId: -1
     // --verify evidence overlay: the collection JSON written to the verify dir.
     property bool collectionEvidenceVisible: false
+    // --verify: a Test Pattern source is added through the FFI so the engine
+    // shared preview has moving content before the first texture screenshot.
+    property bool verifyColorAdded: false
+    // --verify generation-change evidence: apply a 1280x720 video size through
+    // the async settings path, which recreates the engine compositor/ring.
+    property bool verifyGenerationApplied: false
+    property var verifyGenerationBefore: 0
     // false = shared texture + QSG item (default); true = child-HWND fallback.
     property bool nativeFallback: false
 
@@ -120,6 +127,16 @@ ApplicationWindow {
             root.toastText = kind + " · " + message
             root.toastError = error
             toastTimer.restart()
+        }
+    }
+
+    // Both GPU texture paths failed; fall back to the native child HWND rather
+    // than leaving a permanently black preview rectangle.
+    Connections {
+        target: sharedPreview
+        function onNativeFallbackRequested() {
+            console.warn("[shared-preview] switching to native child fallback")
+            root.nativeFallback = true
         }
     }
 
@@ -280,6 +297,15 @@ ApplicationWindow {
             root.framesThisSecond = 0;
             if (verifyMode || benchMode)
                 console.log("[qml] compositor fps", root.measuredFps)
+            // --bench needs moving engine content, otherwise a static scene is
+            // memoised and the shared ring does not publish new slots.
+            if (benchMode && engineBridge.ready && !root.verifyColorAdded) {
+                if (engineBridge.addSource("test_pattern", "Bench Bars")) {
+                    root.verifyColorAdded = true
+                    console.log("[bench] added Test Pattern via FFI:",
+                                engineBridge.collectionStatus)
+                }
+            }
         }
     }
 
@@ -458,8 +484,29 @@ ApplicationWindow {
             switch (root.verifyStep) {
             case 0:
             case 1:
+                // Give the engine a visible source through the FFI (never a
+                // profile/collection file) and wait for the shared ring to
+                // deliver frames before the first screenshot.
+                if (engineBridge.ready && !root.verifyColorAdded) {
+                    if (engineBridge.addSource("test_pattern", "Engine Bars")) {
+                        root.verifyColorAdded = true
+                        console.log("[verify] added Test Pattern source via FFI:",
+                                    engineBridge.collectionStatus)
+                    }
+                }
+                if (!sharedPreview.enginePath && root.verifyWaitTicks < 40
+                        && sharedPreview.pathText.indexOf("unavailable") < 0) {
+                    root.verifyWaitTicks += 1
+                    root.verifyStep = 0 // re-enter case 1 on the next tick
+                    console.log("[verify] waiting for engine shared frames:",
+                                sharedPreview.pathText,
+                                "|", sharedPreview.statusText)
+                }
                 break
             case 2:
+                console.log("[verify] preview path:", sharedPreview.pathText,
+                            "| status:", sharedPreview.statusText,
+                            "| engine:", sharedPreview.producerInfo)
                 previewBridge.capture("01-default-texture")
                 break
             case 3:
@@ -600,6 +647,7 @@ ApplicationWindow {
                 dockLayout.captureDesktop(verifyDir + "/18b-preview-floating-desktop.png")
                 console.log("[verify] preview floating:", dockLayout.panelReport())
                 console.log("[verify] preview texture active:", sharedPreview.active,
+                            "path:", sharedPreview.pathText,
                             "status:", sharedPreview.statusText)
                 break
             case 33:
@@ -694,6 +742,47 @@ ApplicationWindow {
                 break
             case 43:
                 root.collectionEvidenceVisible = false
+                // Generation-change evidence: applying a new video size makes
+                // the engine recreate the compositor and publish a new ring
+                // generation. The Qt consumer must drop the old D3D11
+                // texture/fence, open the new handles and keep rendering.
+                if (!root.verifyGenerationApplied) {
+                    root.verifyGenerationApplied = true
+                    let ep = sharedPreview.engineProducer
+                    root.verifyGenerationBefore = ep ? ep.generation : 0
+                    root.verifyWaitTicks = 0
+                    let settings = {}
+                    try {
+                        settings = JSON.parse(engineBridge.settingsJson())
+                    } catch (error) {
+                        console.warn("[verify] settings JSON parse failed:", error)
+                    }
+                    if (!settings.video)
+                        settings.video = {}
+                    settings.video.base_width = 1280
+                    settings.video.base_height = 720
+                    engineBridge.applySettingsAsync(JSON.stringify(settings))
+                    console.log("[verify] generation change requested; before:",
+                                root.verifyGenerationBefore,
+                                "engine generation:", ep ? ep.generation : -1)
+                }
+                if (sharedPreview.engineProducer
+                        && sharedPreview.engineProducer.generation === root.verifyGenerationBefore
+                        && root.verifyWaitTicks < 40) {
+                    root.verifyWaitTicks += 1
+                    root.verifyStep = 42 // re-enter case 43 on the next tick
+                } else {
+                    let ep = sharedPreview.engineProducer
+                    console.log("[verify] generation change:", root.verifyGenerationBefore,
+                                "->", ep ? ep.generation : -1,
+                                "size:", ep ? (ep.width + "x" + ep.height) : "n/a",
+                                "path:", sharedPreview.pathText)
+                }
+                break
+            case 44:
+                previewBridge.capture("28-generation-change")
+                break
+            case 45:
                 verifyTimer.stop()
                 Qt.quit()
                 break

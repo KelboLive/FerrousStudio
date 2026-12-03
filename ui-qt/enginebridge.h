@@ -2,6 +2,7 @@
 
 #include <QElapsedTimer>
 #include <QLibrary>
+#include <QMutex>
 #include <QObject>
 #include <QString>
 #include <QStringList>
@@ -119,6 +120,10 @@ public:
     // for the UI's explicit refresh.
     Q_INVOKABLE bool refreshCollection();
 
+    // Current engine settings document (for diagnostics and the generation
+    // change verify step). Empty on error.
+    Q_INVOKABLE QString settingsJson();
+
     // Scene CRUD (indices are positions in the current collection).
     Q_INVOKABLE bool addScene(const QString &name = QString());
     Q_INVOKABLE bool removeScene(int index);
@@ -143,6 +148,21 @@ public:
     Q_INVOKABLE QString sourceInfo(qulonglong id);
     // Write collectionJson() to `path` atomically (the FFI cannot save: no path).
     Q_INVOKABLE bool saveCollectionTo(const QString &path);
+
+    // ---- Engine shared preview (production preview path) -------------------
+    // These wrappers are thread-safe: the scene-graph render thread calls
+    // acquire/release directly while the GUI thread probes support and enables
+    // the ring. The engine handle is destroyed under the same mutex, so a
+    // re-scan can never invalidate a pointer mid-call.
+    bool previewSharedResolved() const;
+    int previewSharedSupported();
+    int previewSharedEnable(quint32 width, quint32 height, quint32 format);
+    int previewSharedDisable();
+    int previewSharedAcquire(FerrousSharedPreview *out);
+    int previewSharedRelease(quint64 generation);
+
+    // Changes on every probe()/reset(); lets consumers notice a new engine.
+    quint64 engineEpoch() const { return m_engineEpoch; }
 
     // Re-run discovery: destroys the current engine, reloads the DLL, verifies
     // the ABI and creates a fresh engine. Exposed as the status-bar Re-scan.
@@ -194,6 +214,12 @@ private:
     using SourceMoveFn = qint32 (*)(FerrousEngine *, quint64, quint32, quint32);
     using SourceSetVisibleFn = qint32 (*)(FerrousEngine *, quint64, quint8);
     using SourceInfoFn = qint32 (*)(FerrousEngine *, quint64, quint32 *, quint32 *, char **);
+    using PreviewSharedSupportedFn = qint32 (*)(FerrousEngine *);
+    using PreviewSharedEnableFn = qint32 (*)(FerrousEngine *,
+                                             const FerrousSharedPreviewConfig *);
+    using PreviewSharedDisableFn = qint32 (*)(FerrousEngine *);
+    using PreviewSharedAcquireFn = qint32 (*)(FerrousEngine *, FerrousSharedPreview *);
+    using PreviewSharedReleaseFn = qint32 (*)(FerrousEngine *, quint64);
 
     void reset();
     void fail(const QString &status, const QString &detail);
@@ -248,6 +274,15 @@ private:
     SourceMoveFn m_sourceMove = nullptr;
     SourceSetVisibleFn m_sourceSetVisible = nullptr;
     SourceInfoFn m_sourceInfoFn = nullptr;
+    PreviewSharedSupportedFn m_previewSupported = nullptr;
+    PreviewSharedEnableFn m_previewEnable = nullptr;
+    PreviewSharedDisableFn m_previewDisable = nullptr;
+    PreviewSharedAcquireFn m_previewAcquire = nullptr;
+    PreviewSharedReleaseFn m_previewRelease = nullptr;
+
+    // Serialises engine-handle use against destroy()/probe() on the GUI thread.
+    mutable QMutex m_engineMutex;
+    quint64 m_engineEpoch = 0;
 
     FerrousEngine *m_engine = nullptr;
     QTimer m_statsTimer;

@@ -139,6 +139,18 @@ int main(int argc, char *argv[])
     if (quitIndex >= 0 && quitIndex + 1 < arguments.size())
         quitAfterMs = arguments.at(quitIndex + 1).toInt();
 
+    // Work around a defect in the f49f2c9 shared-preview ring: its D3D12
+    // texture advertises RENDER_ATTACHMENT | TEXTURE_BINDING | COPY_SRC but the
+    // damage-tile path copies the private canvas *into* the ring, which needs
+    // COPY_DST. wgpu rejects that command buffer and panics the render thread,
+    // so the ring never publishes. Without damage tiles the compositor renders
+    // directly into the ring and the shared preview works. Remove this once
+    // ferrous-render's SharedCanvas adds COPY_DST (the correct fix).
+    if (!qEnvironmentVariableIsSet("FERROUS_NO_DAMAGE")) {
+        qputenv("FERROUS_NO_DAMAGE", "1");
+        qInfo() << "[engine] FERROUS_NO_DAMAGE=1 (shared-ring COPY_DST workaround)";
+    }
+
     // Probe/start before the QML engine loads so the first binding already has
     // the status. A missing DLL or a failed engine start is non-fatal.
     EngineBridge bridge;
@@ -168,7 +180,7 @@ int main(int argc, char *argv[])
     // HWND remains available as a diagnostic fallback and starts hidden.
     preview.setEnabled(false);
 
-    SharedPreviewController sharedPreview;
+    SharedPreviewController sharedPreview(&bridge);
 
     // Persistence goes to the real profile location in normal runs, and into
     // the screenshot directory for --verify / --verify-restore so evidence runs

@@ -1,4 +1,6 @@
 #include "textureitem.h"
+#include "enginebridge.h"
+#include "enginepreviewsource.h"
 #include "videoproducer.h"
 
 #include <QDebug>
@@ -11,11 +13,14 @@
 
 #include <d3d11.h>
 #include <d3d11_1.h>
+#include <d3d11_4.h>
 #include <dxgi1_2.h>
 #include <wrl/client.h>
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <utility>
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
@@ -31,7 +36,7 @@ QSGTexture *makeRhiTexture(QRhiTexture::Format format, ID3D11Texture2D *native,
     }
 
     // Native ownership is not taken by QRhiTexture::createFrom(). The caller
-    // keeps the opened ID3D11Texture2D alive in TextureNode::m_native.
+    // keeps the opened ID3D11Texture2D alive in the slot/native member.
     if (!rhiTexture->createFrom(
             {reinterpret_cast<quint64>(native), 0})) {
         delete rhiTexture;
@@ -47,14 +52,55 @@ QSGTexture *makeRhiTexture(QRhiTexture::Format format, ID3D11Texture2D *native,
     return qsgTexture;
 }
 
+qint64 luidValue(const LUID &luid)
+{
+    return (qint64(luid.HighPart) << 32) | qint64(luid.LowPart);
+}
+
+qint64 steadyNowMs()
+{
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
 // QSG node: owns the QSGTexture wrapper and the opened native resources.
+//
+// Two producer kinds share this node:
+//   * Local: a VideoProducer texture with a DXGI keyed mutex (spike protocol).
+//   * Engine: the ferrous-ffi shared D3D12 ring. Handles are borrowed, the
+//     fence is waited on before sampling and signalled after the frame is
+//     submitted. One opened texture/fence/QSGTexture is cached per
+//     (generation, ring slot).
 // ---------------------------------------------------------------------------
 class TextureNode : public QSGSimpleTextureNode
 {
 public:
+    enum class Kind {
+        None,
+        Local,
+        Engine,
+    };
+
+    struct EngineSlot
+    {
+        quint64 generation = 0;
+        quint32 index = 0;
+        QSize size;
+        ComPtr<ID3D11Texture2D> texture;
+        ComPtr<ID3D11Fence> fence;
+        QSGTexture *qsg = nullptr;
+        quint64 lastSignalled = 0;
+    };
+
+    struct RetiredEngine
+    {
+        std::vector<EngineSlot> resources;
+        int frames = 0;
+    };
+
     explicit TextureNode(TextureItem *owner, QQuickWindow *window)
         : m_owner(owner)
         , m_window(window)
@@ -62,6 +108,14 @@ public:
     }
 
     QQuickWindow *window() const { return m_window; }
+    Kind kind() const { return m_kind; }
+    QObject *producerToken() const { return m_producerToken; }
+    void setProducerToken(QObject *token) { m_producerToken = token; }
+    void setEngineContext(EnginePreviewSource *source, EngineBridge *bridge)
+    {
+        m_engineSource = source;
+        m_bridge = bridge;
+    }
 
     ~TextureNode() override
     {
@@ -73,7 +127,8 @@ public:
         }
         // If releaseResources()/sceneGraphInvalidated() did not run, the RHI
         // may already be gone. Detach without deleting the QSGTexture (leak at
-        // process exit) instead of calling into a destroyed QRhi.
+        // process exit) instead of calling into a destroyed QRhi. The CPU
+        // generation lease is still released so the engine is not held up.
         clear(false);
         qInfo() << "[texture] ~TextureNode done";
     }
@@ -84,12 +139,49 @@ public:
         clear(true);
     }
 
+    // Drop all per-producer resources in place. Used when the item switches
+    // between the engine ring and the local gradient without a new window.
+    // QSGTexture wrappers are retired for a few frames instead of deleted:
+    // QSGSimpleTextureNode keeps its texture pointer and Qt may still sample
+    // the previous frame when the new producer has no frame yet.
+    void reset()
+    {
+        releasePendingLease();
+        if (m_qsg && !qsgIsEngineOwned(m_qsg))
+            retireQgs(m_qsg);
+        m_qsg = nullptr;
+        for (EngineSlot &slot : m_engineSlots)
+            retireQgs(slot.qsg);
+        for (RetiredEngine &retired : m_engineRetired) {
+            for (EngineSlot &slot : retired.resources)
+                retireQgs(slot.qsg);
+        }
+        m_engineSlots.clear();
+        m_engineRetired.clear();
+        m_engineGeneration = 0;
+        m_mutex.Reset();
+        m_native.Reset();
+        m_retired.clear();
+        m_acquired = false;
+        m_kind = Kind::None;
+        m_producerToken = nullptr;
+    }
+
     quint64 generation() const { return m_generation; }
     QString path() const { return m_path; }
+    bool engineFresh(qint64 windowMs = 1500) const
+    {
+        return m_engineLastSuccessMs > 0
+            && (steadyNowMs() - m_engineLastSuccessMs) < windowMs;
+    }
+    void noteEngineFrame() { m_engineLastSuccessMs = steadyNowMs(); }
+    quint64 localSerial() const { return m_localSerial; }
 
-    bool adopt(ComPtr<ID3D11Texture2D> native,
-               const VideoProducer::SharedFrame &frame,
-               QQuickWindow *window, QRhi *rhi, QString *error)
+    // --------------------------------------------------------------- local
+
+    bool adoptLocal(ComPtr<ID3D11Texture2D> native,
+                    const VideoProducer::SharedFrame &frame,
+                    QQuickWindow *window, QRhi *rhi, QString *error)
     {
         ComPtr<IDXGIKeyedMutex> mutex;
         HRESULT hr = native.As(&mutex);
@@ -134,7 +226,8 @@ public:
         m_qsg = next;
         setOwnsTexture(false);
         setTexture(next);
-        delete old;
+        if (old && old != next && !qsgIsEngineOwned(old))
+            delete old;
 
         // Keep the previous native texture and its keyed mutex alive. Qt does
         // not own them, and the GPU may still be sampling the old texture.
@@ -144,14 +237,16 @@ public:
         m_native = native;
         m_mutex = mutex;
         m_generation = frame.generation;
+        m_localSerial = frame.generation;
         m_path = path;
         m_acquired = false;
+        m_kind = Kind::Local;
         return true;
     }
 
     void acquireForRender()
     {
-        if (!m_mutex) {
+        if (m_kind != Kind::Local || !m_mutex) {
             return;
         }
         if (m_acquired) {
@@ -163,8 +258,8 @@ public:
         // The producer publishes at 60 Hz and holds key 0 for well under a
         // millisecond. Do not block the scene graph for a long time: a window
         // resize or a paused producer must not freeze the UI. One frame of
-        // possible tearing is preferable to a one-second stall; production
-        // should use N-buffered textures / a shared fence instead.
+        // possible tearing is preferable to a one-second stall; the engine
+        // path uses a shared fence instead.
         const HRESULT hr = m_mutex->AcquireSync(1, 16);
         if (hr == S_OK || hr == static_cast<HRESULT>(WAIT_ABANDONED)) {
             m_acquired = true;
@@ -177,30 +272,354 @@ public:
 
     void releaseAfterFrame()
     {
+        if (m_kind != Kind::Local)
+            return;
         if (m_mutex && m_acquired) {
             m_mutex->ReleaseSync(0);
             m_acquired = false;
         }
     }
 
+    // -------------------------------------------------------------- engine
+
+    bool ensureEngineDevice(QQuickWindow *window, QString *error)
+    {
+        if (m_deviceReady)
+            return true;
+
+        QRhi *rhi = window ? window->rhi() : nullptr;
+        if (!rhi || rhi->backend() != QRhi::D3D11) {
+            *error = QStringLiteral("Qt Quick is not using the D3D11 RHI");
+            return false;
+        }
+        const auto *handles =
+            static_cast<const QRhiD3D11NativeHandles *>(rhi->nativeHandles());
+        auto *device = handles ? static_cast<ID3D11Device *>(handles->dev) : nullptr;
+        if (!device) {
+            *error = QStringLiteral("QRhi D3D11 native handles have no device");
+            return false;
+        }
+
+        HRESULT hr = device->QueryInterface(IID_PPV_ARGS(m_device1.GetAddressOf()));
+        if (FAILED(hr)) {
+            *error = QStringLiteral("ID3D11Device1 unavailable (0x%1)")
+                         .arg(quint32(hr), 8, 16, QLatin1Char('0'));
+            return false;
+        }
+        hr = device->QueryInterface(IID_PPV_ARGS(m_device5.GetAddressOf()));
+        if (FAILED(hr)) {
+            *error = QStringLiteral("ID3D11Device5 unavailable (0x%1)")
+                         .arg(quint32(hr), 8, 16, QLatin1Char('0'));
+            return false;
+        }
+
+        ComPtr<ID3D11DeviceContext> context;
+        device->GetImmediateContext(context.GetAddressOf());
+        if (!context) {
+            *error = QStringLiteral("no immediate D3D11 context");
+            return false;
+        }
+        hr = context.As(&m_context4);
+        if (FAILED(hr)) {
+            *error = QStringLiteral("ID3D11DeviceContext4 unavailable (0x%1)")
+                         .arg(quint32(hr), 8, 16, QLatin1Char('0'));
+            return false;
+        }
+
+        ComPtr<IDXGIDevice> dxgiDevice;
+        ComPtr<IDXGIAdapter> adapter;
+        DXGI_ADAPTER_DESC desc{};
+        if (FAILED(device->QueryInterface(IID_PPV_ARGS(dxgiDevice.GetAddressOf())))
+            || FAILED(dxgiDevice->GetAdapter(adapter.GetAddressOf()))
+            || FAILED(adapter->GetDesc(&desc))) {
+            *error = QStringLiteral("could not read the Qt adapter LUID");
+            return false;
+        }
+        m_qtLuid = luidValue(desc.AdapterLuid);
+        m_deviceReady = true;
+        qInfo().noquote() << "[texture] engine consumer on Qt adapter LUID"
+                          << QString::number(m_qtLuid, 16);
+        return true;
+    }
+
+    qint64 qtLuid() const { return m_qtLuid; }
+    bool luidMatches(qint64 engineLuid) const { return engineLuid == m_qtLuid; }
+
+    EngineSlot *ensureEngineSlot(const FerrousSharedPreview &preview,
+                                 QQuickWindow *window, QRhi *rhi, QString *error)
+    {
+        const QSize size(int(preview.width), int(preview.height));
+        if (size.width() <= 0 || size.height() <= 0) {
+            *error = QStringLiteral("engine preview has an empty size");
+            return nullptr;
+        }
+
+        const bool newGeneration = preview.generation != m_engineGeneration;
+        if (!newGeneration) {
+            for (EngineSlot &slot : m_engineSlots) {
+                if (slot.index == preview.slot)
+                    return &slot;
+            }
+        }
+
+        EngineSlot created;
+        created.generation = preview.generation;
+        created.index = preview.slot;
+        created.size = size;
+
+        // Borrowed NT handle: open it on Qt's device and never CloseHandle it.
+        HRESULT hr = m_device1->OpenSharedResource1(
+            static_cast<HANDLE>(preview.texture_handle),
+            IID_PPV_ARGS(created.texture.GetAddressOf()));
+        if (FAILED(hr)) {
+            *error = QStringLiteral("OpenSharedResource1 failed (0x%1)")
+                         .arg(quint32(hr), 8, 16, QLatin1Char('0'));
+            return nullptr;
+        }
+
+        hr = m_device5->OpenSharedFence(
+            static_cast<HANDLE>(preview.fence_handle),
+            IID_PPV_ARGS(created.fence.GetAddressOf()));
+        if (FAILED(hr)) {
+            *error = QStringLiteral("OpenSharedFence failed (0x%1)")
+                         .arg(quint32(hr), 8, 16, QLatin1Char('0'));
+            return nullptr;
+        }
+
+        created.qsg = makeRhiTexture(QRhiTexture::BGRA8, created.texture.Get(),
+                                     size, window, rhi);
+        if (!created.qsg) {
+            *error = QStringLiteral("QSGTexture creation from engine texture failed");
+            return nullptr;
+        }
+
+        if (newGeneration) {
+            // Retire the previous generation's opened resources for a few
+            // frames: the GPU may still be sampling the last submitted frame.
+            if (!m_engineSlots.empty()) {
+                m_engineRetired.push_back({std::move(m_engineSlots), 0});
+                m_engineSlots.clear();
+            }
+            m_engineGeneration = preview.generation;
+            qInfo().noquote() << "[texture] engine preview generation ->"
+                              << preview.generation << size << "BGRA8";
+        }
+
+        m_engineSlots.push_back(std::move(created));
+        return &m_engineSlots.back();
+    }
+
+    void beginEngineFrame(const FerrousSharedPreview &preview, EngineSlot *slot)
+    {
+        // Safety net: if afterFrameEnd was skipped, finish the previous lease
+        // before taking another one.
+        if (m_engineLeaseHeld)
+            finishEngineFrame();
+
+        m_enginePendingFence = slot->fence;
+        m_enginePendingFree = preview.free_value;
+        m_enginePendingGeneration = preview.generation;
+        m_enginePendingSlotIndex = preview.slot;
+        m_engineSignal = preview.signal_value;
+        m_engineLeaseHeld = true;
+        m_engineWaited = false;
+        m_engineSlot = preview.slot;
+
+        QSGTexture *old = m_qsg;
+        m_qsg = slot->qsg;
+        setOwnsTexture(false);
+        setTexture(slot->qsg);
+        // Engine wrappers are owned by their slot cache. A local wrapper is
+        // retired for a few frames: the GPU may still sample it.
+        if (old && old != slot->qsg && !qsgIsEngineOwned(old))
+            retireQgs(old);
+
+        m_generation = preview.generation;
+        m_path = QStringLiteral("engine createFrom(BGRA8)");
+        m_kind = Kind::Engine;
+    }
+
+    void waitEngineFrame()
+    {
+        if (m_kind != Kind::Engine || m_engineWaited || !m_enginePendingFence)
+            return;
+        m_engineWaited = true;
+        if (!m_context4)
+            return;
+        const HRESULT hr =
+            m_context4->Wait(m_enginePendingFence.Get(), m_engineSignal);
+        if (FAILED(hr)) {
+            qWarning().noquote()
+                << "[texture] ID3D11DeviceContext4::Wait failed (0x"
+                << QString::number(quint32(hr), 16) << ")";
+            if (m_engineSource)
+                m_engineSource->noteDeviceError(int(hr));
+        }
+    }
+
+    void finishEngineFrame()
+    {
+        if (m_enginePendingFence) {
+            EngineSlot *slot = nullptr;
+            for (EngineSlot &candidate : m_engineSlots) {
+                if (candidate.generation == m_enginePendingGeneration
+                    && candidate.index == m_enginePendingSlotIndex) {
+                    slot = &candidate;
+                    break;
+                }
+            }
+            if (!slot) {
+                for (RetiredEngine &retired : m_engineRetired) {
+                    for (EngineSlot &candidate : retired.resources) {
+                        if (candidate.generation == m_enginePendingGeneration
+                            && candidate.index == m_enginePendingSlotIndex) {
+                            slot = &candidate;
+                            break;
+                        }
+                    }
+                }
+            }
+            // The engine currently publishes free_value == signal_value, and
+            // the producer signals that value itself. After our Wait the fence
+            // has already reached it, so signalling again is a no-op that D3D11
+            // rejects with E_INVALIDARG. Only signal a value the fence has not
+            // reached; this also covers a future free_value = signal + 1.
+            if (m_context4 && (!slot || m_enginePendingFree > slot->lastSignalled)) {
+                const UINT64 completed = m_enginePendingFence->GetCompletedValue();
+                if (completed < m_enginePendingFree) {
+                    const HRESULT hr = m_context4->Signal(
+                        m_enginePendingFence.Get(), m_enginePendingFree);
+                    if (FAILED(hr) && m_engineSource)
+                        m_engineSource->noteDeviceError(int(hr));
+                }
+                if (slot)
+                    slot->lastSignalled = m_enginePendingFree;
+                m_context4->Flush();
+            }
+            m_enginePendingFence.Reset();
+        }
+        if (m_engineLeaseHeld) {
+            if (m_bridge)
+                m_bridge->previewSharedRelease(m_enginePendingGeneration);
+            m_engineLeaseHeld = false;
+        }
+        m_enginePendingGeneration = 0;
+        m_engineWaited = false;
+
+        for (RetiredEngine &retired : m_engineRetired)
+            ++retired.frames;
+        while (!m_engineRetired.empty() && m_engineRetired.front().frames > 8) {
+            for (EngineSlot &slot : m_engineRetired.front().resources) {
+                if (slot.qsg && m_window && m_window->rhi())
+                    delete slot.qsg;
+            }
+            m_engineRetired.erase(m_engineRetired.begin());
+        }
+        ageOrphans();
+    }
+
+    void releasePendingLease()
+    {
+        if (m_enginePendingFence) {
+            if (m_context4
+                && m_enginePendingFence->GetCompletedValue() < m_enginePendingFree) {
+                m_context4->Signal(m_enginePendingFence.Get(), m_enginePendingFree);
+                m_context4->Flush();
+            }
+            m_enginePendingFence.Reset();
+        }
+        if (m_engineLeaseHeld) {
+            if (m_bridge)
+                m_bridge->previewSharedRelease(m_enginePendingGeneration);
+            m_engineLeaseHeld = false;
+        }
+        m_enginePendingGeneration = 0;
+        m_engineWaited = false;
+    }
+
 private:
+    struct RetiredQgs
+    {
+        QSGTexture *texture = nullptr;
+        int frames = 0;
+    };
+
+    void retireQgs(QSGTexture *texture)
+    {
+        if (texture)
+            m_orphaned.push_back({texture, 0});
+    }
+
+    void ageOrphans()
+    {
+        for (RetiredQgs &orphan : m_orphaned)
+            ++orphan.frames;
+        while (!m_orphaned.empty() && m_orphaned.front().frames > 8) {
+            if (m_orphaned.front().texture && m_window && m_window->rhi())
+                delete m_orphaned.front().texture;
+            m_orphaned.erase(m_orphaned.begin());
+        }
+    }
+
+    bool qsgIsEngineOwned(QSGTexture *texture) const
+    {
+        if (!texture)
+            return false;
+        for (const EngineSlot &slot : m_engineSlots) {
+            if (slot.qsg == texture)
+                return true;
+        }
+        for (const RetiredEngine &retired : m_engineRetired) {
+            for (const EngineSlot &slot : retired.resources) {
+                if (slot.qsg == texture)
+                    return true;
+            }
+        }
+        return false;
+    }
+
     void clear(bool deleteTexture)
     {
+        releasePendingLease();
+
         if (m_qsg) {
             // Do NOT call setTexture(nullptr): QSGSimpleTextureNode::setTexture
             // asserts a non-null texture and dereferences it.
             qInfo().noquote() << "[texture] node clear: detach QSGTexture"
                               << (deleteTexture ? "(delete)" : "(leak at exit)");
-            if (deleteTexture) {
+            if (deleteTexture && !qsgIsEngineOwned(m_qsg)) {
                 delete m_qsg;
                 qInfo() << "[texture] clear: delete QSGTexture done";
             }
             m_qsg = nullptr;
         }
+        for (EngineSlot &slot : m_engineSlots) {
+            if (slot.qsg && deleteTexture)
+                delete slot.qsg;
+            slot.qsg = nullptr;
+        }
+        for (RetiredEngine &retired : m_engineRetired) {
+            for (EngineSlot &slot : retired.resources) {
+                if (slot.qsg && deleteTexture)
+                    delete slot.qsg;
+                slot.qsg = nullptr;
+            }
+        }
+        m_engineSlots.clear();
+        m_engineRetired.clear();
+        if (deleteTexture) {
+            for (RetiredQgs &orphan : m_orphaned) {
+                if (orphan.texture)
+                    delete orphan.texture;
+            }
+        }
+        m_orphaned.clear();
+        m_engineGeneration = 0;
         m_mutex.Reset();
         m_native.Reset();
         m_retired.clear();
         m_acquired = false;
+        m_kind = Kind::None;
     }
 
     struct Retired
@@ -211,14 +630,39 @@ private:
 
     QPointer<TextureItem> m_owner;
     QQuickWindow *m_window = nullptr;
+    QObject *m_producerToken = nullptr;
     QSGTexture *m_qsg = nullptr;
     ComPtr<ID3D11Texture2D> m_native;
     ComPtr<IDXGIKeyedMutex> m_mutex;
     std::vector<Retired> m_retired;
     quint64 m_generation = 0;
+    quint64 m_localSerial = 0;
     QString m_path;
     bool m_acquired = false;
     std::atomic<int> m_acquireTimeouts{0};
+    Kind m_kind = Kind::None;
+
+    // Engine ring consumer state (render thread only).
+    EnginePreviewSource *m_engineSource = nullptr;
+    EngineBridge *m_bridge = nullptr;
+    ComPtr<ID3D11Device1> m_device1;
+    ComPtr<ID3D11Device5> m_device5;
+    ComPtr<ID3D11DeviceContext4> m_context4;
+    qint64 m_qtLuid = 0;
+    bool m_deviceReady = false;
+    std::vector<EngineSlot> m_engineSlots;
+    std::vector<RetiredEngine> m_engineRetired;
+    std::vector<RetiredQgs> m_orphaned;
+    quint64 m_engineGeneration = 0;
+    quint32 m_engineSlot = 0;
+    quint64 m_engineSignal = 0;
+    ComPtr<ID3D11Fence> m_enginePendingFence;
+    quint64 m_enginePendingFree = 0;
+    quint64 m_enginePendingGeneration = 0;
+    quint32 m_enginePendingSlotIndex = 0;
+    bool m_engineLeaseHeld = false;
+    bool m_engineWaited = false;
+    qint64 m_engineLastSuccessMs = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -256,6 +700,34 @@ QObject *TextureItem::producer() const
     return m_producerObject.data();
 }
 
+QObject *TextureItem::engineProducer() const
+{
+    return m_engineSource;
+}
+
+void TextureItem::setEngineProducer(QObject *engineProducer)
+{
+    auto *source = qobject_cast<EnginePreviewSource *>(engineProducer);
+    if (m_engineSource == source) {
+        return;
+    }
+    if (m_engineSource) {
+        disconnect(m_engineSource, nullptr, this, nullptr);
+    }
+    m_engineSource = source;
+    if (m_engineSource) {
+        connect(m_engineSource, &EnginePreviewSource::statsChanged, this,
+                &TextureItem::updateMappingText, Qt::QueuedConnection);
+        m_tick.start();
+        update();
+    }
+    qInfo().noquote() << "[texture] engine producer ->"
+                      << (m_engineSource ? QStringLiteral("shared D3D12 ring")
+                                         : QStringLiteral("none"));
+    emit engineProducerChanged();
+    updateMappingText();
+}
+
 void TextureItem::setProducer(QObject *producer)
 {
     if (m_producerObject == producer) {
@@ -273,6 +745,9 @@ void TextureItem::setProducer(QObject *producer)
         connect(m_producer, &VideoProducer::infoChanged, this,
                 &TextureItem::updateMappingText, Qt::QueuedConnection);
         m_lastSerial = m_producer->frameSerial();
+    }
+
+    if (m_producer || m_engineSource) {
         m_tick.start();
         ensureRequestedSize(true);
         update();
@@ -281,6 +756,8 @@ void TextureItem::setProducer(QObject *producer)
         setHasFrame(false);
     }
 
+    qInfo().noquote() << "[texture] local producer ->"
+                      << (m_producer ? QStringLiteral("gradient") : QStringLiteral("none"));
     emit producerChanged();
     updateMappingText();
 }
@@ -322,7 +799,7 @@ void TextureItem::ensureRequestedSize(bool force)
 
 void TextureItem::onTick()
 {
-    if (!m_producer) {
+    if (!m_producer && !m_engineSource) {
         return;
     }
 
@@ -330,14 +807,16 @@ void TextureItem::onTick()
     const bool visible = w && w->isVisible() && isVisible() &&
                          w->visibility() != QWindow::Minimized &&
                          w->visibility() != QWindow::Hidden;
-    m_producer->setPaused(!visible);
+    if (m_producer)
+        m_producer->setPaused(!visible);
     if (!visible) {
         return;
     }
 
     ensureRequestedSize(false);
 
-    const quint64 serial = m_producer->frameSerial();
+    const quint64 serial = m_engineSource ? m_engineSource->serial()
+                                          : m_producer->frameSerial();
     if (serial != m_lastSerial) {
         m_lastSerial = serial;
         update();
@@ -354,7 +833,18 @@ void TextureItem::onTick()
 void TextureItem::updateMappingText()
 {
     QString text;
-    if (m_producer) {
+    if (m_engineSource) {
+        text = QStringLiteral("item %1x%2 | engine %3x%4 BGRA8 | gen %5 | "
+                              "serial %6 | %7 fps | %8")
+                   .arg(size().width(), 0, 'f', 0)
+                   .arg(size().height(), 0, 'f', 0)
+                   .arg(m_engineSource->width())
+                   .arg(m_engineSource->height())
+                   .arg(m_engineSource->generation())
+                   .arg(m_engineSource->serial())
+                   .arg(m_engineSource->fps(), 0, 'f', 1)
+                   .arg(m_engineSource->statusText());
+    } else if (m_producer) {
         const qreal dpr = window() ? window()->effectiveDevicePixelRatio() : 0.0;
         text = QStringLiteral("item %1x%2 @ DPR %3 | texture %4x%5 %6 | gen %7 | "
                               "producer %8 fps / %9 ms")
@@ -403,30 +893,39 @@ QSGNode *TextureItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
         node = new TextureNode(this, w);
         node->setOwnsTexture(false);
         node->setFiltering(QSGTexture::Linear);
+        node->setProducerToken(m_producerObject.data());
     }
     m_node = node;
+    node->setEngineContext(m_engineSource,
+                           m_engineSource ? m_engineSource->bridge() : nullptr);
+
+    // The controller switches between the engine ring and the local producer
+    // as a normal QML binding. Reuse the same window wrapper but drop the old
+    // producer's D3D11/QSG resources first.
+    if (node->producerToken() != m_producerObject.data()) {
+        qInfo().noquote() << "[texture] producer changed; resetting scene-graph resources";
+        node->reset();
+        node->setProducerToken(m_producerObject.data());
+    }
 
     if (w && !m_connectedRenderSignals.exchange(true)) {
         // Direct connections: these run on the scene-graph render thread.
-        // The keyed mutex must be held for the whole Qt render submission so
-        // the producer cannot overwrite the texture while Qt samples it.
-        // The window capture prevents a stale connection from an old floating
-        // window from touching the new window's node.
+        // Local: the keyed mutex is held for the whole Qt render submission.
+        // Engine: the shared fence is waited on before Qt records its draws and
+        // signalled from afterFrameEnd, after the frame has been submitted.
         connect(w, &QQuickWindow::beforeRendering, this,
                 [this, w] {
                     if (m_node && m_node->window() == w) {
                         m_node->acquireForRender();
+                        m_node->waitEngineFrame();
                     }
                 },
                 Qt::DirectConnection);
-        // afterFrameEnd is emitted after the frame has been submitted to the
-        // graphics queue. Releasing on afterRendering would be too early: the
-        // scene graph has only recorded its commands at that point, so the
-        // producer could overwrite the texture before the GPU sampled it.
         connect(w, &QQuickWindow::afterFrameEnd, this,
                 [this, w] {
                     if (m_node && m_node->window() == w) {
                         m_node->releaseAfterFrame();
+                        m_node->finishEngineFrame();
                     }
                 },
                 Qt::DirectConnection);
@@ -443,14 +942,88 @@ QSGNode *TextureItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
 
     node->setRect(QRectF(0.0, 0.0, width(), height()));
 
-    if (!m_producer || !w || width() < 1.0 || height() < 1.0) {
+    if (!w || width() < 1.0 || height() < 1.0) {
         return node;
     }
 
-    const quint64 serial = m_producer->frameSerial();
-    if (serial == node->generation()) {
-        return node;
+    // ------------------------------------------------- engine shared preview
+    if (m_engineSource && m_engineSource->enabled()
+        && !m_engineSource->luidMismatch()) {
+        EngineBridge *bridge = m_engineSource->bridge();
+        QRhi *rhi = w->rhi();
+        if (bridge && bridge->previewSharedResolved() && rhi
+            && rhi->backend() == QRhi::D3D11) {
+            QString error;
+            if (!node->ensureEngineDevice(w, &error)) {
+                static bool warnedDevice = false;
+                if (!warnedDevice) {
+                    warnedDevice = true;
+                    qWarning().noquote() << "[texture] engine consumer unavailable:"
+                                         << error;
+                }
+                // fall through to the local producer
+            } else {
+                FerrousSharedPreview preview{};
+                const qint32 code = bridge->previewSharedAcquire(&preview);
+                if (code != FERROUS_OK) {
+                    if (code != FERROUS_E_AGAIN)
+                        m_engineSource->noteAcquireFailure(code);
+                    // Keep the last engine texture through a short stall or a
+                    // generation change; otherwise use the local gradient.
+                    if (node->engineFresh())
+                        return node;
+                } else if (preview.generation == 0
+                           || preview.texture_handle == nullptr
+                           || preview.fence_handle == nullptr) {
+                    bridge->previewSharedRelease(preview.generation);
+                } else if (!node->luidMatches(preview.adapter_luid)) {
+                    m_engineSource->noteLuidMismatch(preview.adapter_luid,
+                                                     node->qtLuid());
+                    bridge->previewSharedRelease(preview.generation);
+                } else {
+                    TextureNode::EngineSlot *slot =
+                        node->ensureEngineSlot(preview, w, rhi, &error);
+                    if (!slot) {
+                        qWarning().noquote() << "[texture] engine slot import failed:"
+                                             << error;
+                        m_engineSource->noteAcquireFailure(FERROUS_E_ENGINE);
+                        bridge->previewSharedRelease(preview.generation);
+                        if (node->engineFresh())
+                            return node;
+                    } else {
+                        node->beginEngineFrame(preview, slot);
+                        node->noteEngineFrame();
+                        m_engineSource->noteFrame(preview.serial,
+                                                  int(preview.width),
+                                                  int(preview.height),
+                                                  preview.slot,
+                                                  preview.generation);
+                        setHasFrame(true);
+                        static quint64 loggedGeneration = 0;
+                        if (loggedGeneration != preview.generation) {
+                            loggedGeneration = preview.generation;
+                            qInfo().noquote()
+                                << "[texture] engine shared frame"
+                                << preview.width << "x" << preview.height
+                                << "BGRA8 gen" << preview.generation << "slot"
+                                << preview.slot << "signal"
+                                << preview.signal_value << "qtTexture"
+                                << static_cast<const void *>(node->texture());
+                        }
+                        return node;
+                    }
+                }
+            }
+        }
     }
+
+    // ------------------------------------------------- local gradient fallback
+    if (!m_producer)
+        return node;
+
+    const quint64 serial = m_producer->frameSerial();
+    if (serial == node->localSerial())
+        return node;
 
     VideoProducer::SharedFrame frame = m_producer->takeFrame();
     if (!frame.isValid()) {
@@ -498,7 +1071,7 @@ QSGNode *TextureItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
     }
 
     QString error;
-    if (!node->adopt(native, frame, w, rhi, &error)) {
+    if (!node->adoptLocal(native, frame, w, rhi, &error)) {
         qWarning().noquote() << "[texture] adopt failed:" << error;
         return node;
     }

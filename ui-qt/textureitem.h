@@ -9,6 +9,7 @@
 #include <atomic>
 
 class VideoProducer;
+class EnginePreviewSource;
 class TextureNode;
 
 // QQuickItem that draws a D3D11 shared texture produced outside Qt as a normal
@@ -22,6 +23,8 @@ class TextureItem : public QQuickItem
     QML_ELEMENT
 
     Q_PROPERTY(QObject *producer READ producer WRITE setProducer NOTIFY producerChanged)
+    Q_PROPERTY(QObject *engineProducer READ engineProducer WRITE setEngineProducer
+                   NOTIFY engineProducerChanged)
     Q_PROPERTY(QString mappingText READ mappingText NOTIFY mappingTextChanged)
     Q_PROPERTY(bool hasFrame READ hasFrame NOTIFY hasFrameChanged)
 
@@ -31,6 +34,9 @@ public:
 
     QObject *producer() const;
     void setProducer(QObject *producer);
+
+    QObject *engineProducer() const;
+    void setEngineProducer(QObject *engineProducer);
 
     QString mappingText() const { return m_mappingText; }
     bool hasFrame() const { return m_hasFrame; }
@@ -43,6 +49,7 @@ public:
 
 signals:
     void producerChanged();
+    void engineProducerChanged();
     void mappingTextChanged();
     void hasFrameChanged();
 
@@ -59,6 +66,7 @@ private:
 
     QPointer<QObject> m_producerObject;
     VideoProducer *m_producer = nullptr;
+    EnginePreviewSource *m_engineSource = nullptr;
 
     QTimer m_tick;
     quint64 m_lastSerial = 0;

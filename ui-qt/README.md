@@ -3,9 +3,11 @@
 First connected slice of the Qt Quick shell on branch `ui/modern-shell`. It
 loads the real `ferrous_ffi.dll`, creates a live `FerrousEngine`, uses the
 99-check parity theme from `qt-theme-spike/`, and hosts the production preview:
-a **shared D3D11 texture imported into the Qt Quick scene graph** inside
-`previewArea`. The old **native child-HWND preview** remains as a diagnostic
-fallback behind the toolbar toggle.
+the **engine's shared D3D12 preview ring** imported into the Qt Quick scene
+graph inside `previewArea`. A local synthetic D3D11 gradient is the warm
+fallback while the engine starts or if the ring is unsupported, and the old
+**native child-HWND preview** remains the last-resort diagnostic path behind the
+toolbar toggle.
 
 The layout is now **KDDockWidgets 2.5.1 (QtQuick frontend)**: the declarative
 docks are Scenes (left), Sources (left, below Scenes), Preview (centre, hosting
@@ -38,9 +40,11 @@ every other control works.
   `ferrous_engine_poll_event` from a 50 Hz GUI timer, keeps the last 100 events
   in memory, and destroys the handle before the DLL is released. Older DLLs
   without the async entry points fall back to the original synchronous path.
-- Preview: `SharedPreviewController` + `VideoProducer` + `TextureItem` render
-  off-Qt into an NT-handle texture and draw it as a normal `QSGSimpleTextureNode`.
-  `PreviewController` still owns the optional child-HWND/swap-chain fallback.
+- Preview: `SharedPreviewController` chooses between the engine shared ring
+  (`EnginePreviewSource` + `ferrous_preview_shared_*`) and the local
+  `VideoProducer` gradient; `TextureItem` samples the engine ring first and
+  falls back per frame. `PreviewController` still owns the optional
+  child-HWND/swap-chain last resort.
 
 ## Build
 
@@ -251,11 +255,109 @@ versioned envelope; the raw `LayoutSaver` JSON is a *projection* inside it:
 
 ## Preview paths
 
-### Default: shared texture through the Qt scene graph
+The shell selects a preview path at runtime, in order:
 
-`SharedPreviewController` owns a `VideoProducer`. The producer runs a
-`std::thread` with its own `ID3D11Device`/context and a 60 Hz target. It creates
-a `B8G8R8A8_UNORM` texture with:
+1. **Engine shared texture** — the compositor's D3D12 preview ring, published by
+   `ferrous_preview_shared_*` and imported into Qt's D3D11 RHI. This is the
+   production path and the only one that follows a floating Preview dock.
+2. **Local gradient** — `VideoProducer`'s own D3D11 device/thread, started at
+   boot and kept warm. It paints immediately while the engine starts, and stays
+   as the fallback if the ring is unsupported, the adapter LUID differs, or no
+   engine frame has arrived for 3 s.
+3. **Native child HWND** — `PreviewController`'s swap chain. `Main.qml` flips to
+   it automatically (`nativeFallbackRequested`) only if neither GPU texture path
+   produced a frame after 6 s; the toolbar toggle selects it manually.
+
+The active path is visible in the Preview header chip and the status bar, e.g.
+`preview: engine shared texture · 61 fps`, `preview: local gradient (engine
+shared starting)` or `preview: native child`.
+
+### Engine shared preview (primary)
+
+`EngineBridge` resolves `ferrous_preview_shared_supported`, `_enable`,
+`_disable`, `_acquire` and `_release` as optional exports and wraps them in a
+mutex, so the scene-graph render thread can call acquire/release while a
+Re-scan destroys the engine handle. `EnginePreviewSource` is the GUI-thread
+state machine:
+
+1. Wait for `FERROUS_EV_ENGINE_STARTED` (`EngineBridge::ready`).
+2. Call `ferrous_preview_shared_supported()`. A `0` before the render thread has
+   built the compositor is not final: call `ferrous_preview_shared_enable()` with
+   `format = FERROUS_PREVIEW_FORMAT_BGRA8`, `width/height = 0` (hints only; the
+   ring is allocated at `video.base_width × video.base_height`). Only
+   `FERROUS_E_UNSUPPORTED` marks the ring unusable.
+3. `TextureItem` then acquires one slot per rendered frame and imports it.
+
+The per-frame FFI/fence protocol is:
+
+```text
+GUI/render thread                         engine render thread
+-----------------                         --------------------
+ferrous_preview_shared_acquire(&p)  ->    publishes newest slot, lease on p.generation
+check p.adapter_luid == Qt D3D11 LUID
+OpenSharedResource1(p.texture_handle)     (borrowed NT handle; never CloseHandle)
+OpenSharedFence(p.fence_handle)           (borrowed NT handle; never CloseHandle)
+ID3D11DeviceContext4::Wait(fence, p.signal_value)   before Qt records its draw
+... Qt samples the texture ...
+afterFrameEnd:
+  Signal(fence, p.free_value); Flush()
+  ferrous_preview_shared_release(handle, p.generation)
+```
+
+Key details:
+
+- **One opened texture/fence/QSGTexture per `(generation, slot)`.** The ring is
+  3 BGRA8 slots; each slot has its own shared fence. A frame from a new slot
+  reuses its cached `QSGTexture` wrapper, so no per-frame allocation.
+- **BGRA8** is imported with `QRhiTexture::createFrom({native, 0})` +
+  `QQuickWindow::createTextureFromRhiTexture()`; `RGBA16F` is rejected by the
+  engine today (`FERROUS_E_UNSUPPORTED`) and the shell never requests it.
+- **LUID check.** The Qt device's `IDXGIAdapter::GetDesc().AdapterLuid` is
+  compared to `FerrousSharedPreview::adapter_luid` (encoded
+  `(HighPart << 32) | LowPart`). A mismatch releases the lease, reports
+  `engine shared: LUID mismatch`, and keeps the local gradient.
+- **Wait before sampling, signal after submission.** `Wait` runs from
+  `beforeRendering` (after `updatePaintNode` acquired the slot, before Qt
+  records its draws). `Signal(free_value)` + `Flush()` run from
+  `afterFrameEnd`, after submission; doing it in `afterRendering` would let the
+  producer overwrite a texture Qt is about to read. Because `f49f2c9` publishes
+  `free_value == signal_value`, the fence has already reached that value after
+  `Wait`; the consumer then skips the redundant signal (D3D11 rejects an equal
+  value with `E_INVALIDARG`) but still releases the lease. See Known limits.
+- **Release once per acquire.** The CPU lease is released in `afterFrameEnd`
+  together with the fence signal. A skipped `afterFrameEnd` is repaired at the
+  next acquire and in the node destructor, so the engine is never left holding a
+  generation.
+- **Generation changes** (video resize, settings apply, shared mode
+  re-enabled): a new `generation` arrives with the next acquire. The consumer
+  opens the first slot of the new generation *before* retiring the old slots,
+  keeps the previous `QSGTexture` alive for 8 frames, and keeps drawing the last
+  engine frame during the short `FERROUS_E_AGAIN` window. There is no black
+  frame and no stale-handle use. The `--verify` run exercises this by applying a
+  1280×720 settings document and capturing `28-generation-change.png`.
+- **Fallback is per frame.** `TextureItem` tries the engine ring first; if
+  acquire returns `FERROUS_E_AGAIN` and no engine frame has succeeded for
+  1.5 s, it draws the local producer for that frame. When the ring recovers it
+  switches back automatically. The local producer therefore also provides the
+  first paint (no black startup) and survives engine restarts.
+
+> **Known engine defect / workaround.** In `f49f2c9` the shared D3D12 texture
+> advertises `RENDER_ATTACHMENT | TEXTURE_BINDING | COPY_SRC` but the
+> damage-tile path copies the private canvas *into* the ring, which requires
+> `COPY_DST`. wgpu rejects that command buffer and panics the render thread, so
+> the ring never publishes. `main.cpp` sets `FERROUS_NO_DAMAGE=1` before
+> creating the engine (unless the caller already set it) so the compositor
+> renders directly into the ring. The correct one-line fix is to add
+> `wgpu::TextureUsages::COPY_DST` to the shared-canvas usage in
+> `ferrous-render/src/shared.rs`; remove the environment workaround once that
+> lands. Without it the shell stays on the local gradient, never black.
+
+### Local fallback: synthetic D3D11 gradient
+
+`SharedPreviewController` owns the local `VideoProducer` used for first paint and
+fallback. The producer runs a `std::thread` with its own
+`ID3D11Device`/context and a 60 Hz target. It creates a `B8G8R8A8_UNORM` texture
+with:
 
 ```cpp
 desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
@@ -328,7 +430,7 @@ UV orientation needs no flip: D3D's `v=0` is the top row, and
 red bottom edge, yellow top-left corner, white left edge and black right edge
 are visible in every texture screenshot.
 
-### Fallback: native child HWND (toolbar toggle)
+### Last resort: native child HWND (toolbar toggle)
 
 `PreviewController` parents a hidden `WS_CHILD | WS_CLIPSIBLINGS` HWND to the Qt
 window, maps `previewArea`'s scene rect × effective DPR to physical pixels,
@@ -346,8 +448,8 @@ The toolbar button **Child HWND fallback** toggles this path
 (`root.nativeFallback`). The default is unchecked: shared texture. When it is
 enabled, the shared path is paused and the QML texture layer is hidden; when it
 is disabled, the child is hidden and the shared producer resumes. The preview
-header shows a matching **SHARED TEXTURE (DEFAULT)** / **NATIVE CHILD
-(FALLBACK)** chip.
+header shows a matching **ENGINE SHARED TEXTURE** / **LOCAL GRADIENT
+(FALLBACK)** / **NATIVE CHILD (FALLBACK)** chip.
 
 ### Overlays over the texture
 
@@ -605,7 +707,31 @@ was copied to `ui-qt\build\ferrous_ffi.dll` for the run. Rebuilding the shell
 would make CMake copy the older release DLL again, so re-copy the CRUD build
 after a shell rebuild until the release build is fixed.
 
-### Startup timing (no ~1 s GUI stall)
+### Engine shared preview evidence
+
+The production run (`engine-shared-final.log`) confirms the engine ring is the
+active path, not the local gradient:
+
+```text
+[engine] shared preview entry points: supported/enable/disable/acquire/release
+[texture] engine consumer on Qt adapter LUID f393
+[texture] engine shared frame 1920 x 1080 BGRA8 gen 1 slot 2 signal 20
+qml: [verify] preview path: engine shared texture | status: engine shared texture · BGRA8 · 1920×1080 · 60 fps
+qml: [verify] generation change: 2 -> 3 size: 1280x720 path: engine shared texture
+[texture] engine shared frame 1280 x 720 BGRA8 gen 3 slot 2 signal 3
+```
+
+The `--verify` sequence adds a Test Pattern source through
+`ferrous_source_add_json` (never a profile file), so the ring has moving engine
+content: the SMPTE bars and their moving white sweep are the engine compositor,
+not the local gradient. `01-default-texture.png` shows the status bar reading
+`preview: engine shared texture · 61 fps`; `02-popup-over-texture.png` shows the
+QML popup over it; `18-preview-floating.png` / `19-preview-redocked.png` show
+the same ring in a floating KDDW window and after re-docking;
+`28-generation-change.png` is captured after the 1280×720 settings apply
+recreates the ring (generation 2 → 3).
+
+
 
 `EngineBridge` starts its app clock in the constructor, logs the point where the
 QML root is shown, the first `frameSwapped`, and the `ENGINE_STARTED` event on
@@ -653,7 +779,7 @@ directories keep the same capture set for reference):
 
 | File | Shows |
 |---|---|
-| `01-default-texture.png` | Default shared-texture preview, Graphite, engine chip, orientation bars, ComboBox/Popup overlays, and the live `settings_applied` event toast + `state: running · ready` status bar |
+| `01-default-texture.png` | Default **engine shared texture** preview: SMPTE test-pattern bars + desktop capture from the engine, Graphite, engine chip, ComboBox/Popup overlays, and the status bar reading `preview: engine shared texture · 61 fps` |
 | `02-popup-over-texture.png` | **Key image**: QML `Popup` fully visible over the imported BGRA8 texture |
 | `03-combobox-over-texture.png` | **Key image**: in-scene ComboBox dropdown covering the texture |
 | `04-studio-glass-texture.png` | Studio Glass palette, glass levels S/L/F, shared texture still live |
@@ -683,9 +809,12 @@ directories keep the same capture set for reference):
 | `25-visibility-off.png` | Eye toggle applied through `ferrous_source_set_visible`; row dimmed, eye hollow, Properties reads `Hidden` |
 | `26-transform-change.png` | **Transform**: X 120 px, Y 80 px, Scale 1.35, Opacity 0.55 on the sliders/chips, persisted through the partial transform patch |
 | `27-collection-json.png` | **Collection evidence**: the exact `collection.json` written to the verify dir, shown in a scrollable overlay over the live workspace |
+| `28-generation-change.png` | **Generation change**: after applying a 1280×720 settings document, the engine ring recreates (generation 2 → 3); the consumer opens the new handles and the preview keeps drawing |
 
 The 21–27 sequence is generated entirely through the FFI in `--verify` cases
-35–43. No profile, `collections/*.json`, or `active.json` is read or written;
+35–42; cases 43–45 apply a 1280×720 settings document to force a ring generation
+change and capture `28-generation-change.png`. No profile, `collections/*.json`,
+or `active.json` is read or written;
 the resulting document is `<verify-dir>/collection.json` (2,043 bytes in this
 run). Its active scene contains the default `Display Capture` plus `Hero Color
 Main` (color, `visible:false`, `x:120`, `y:80`, `scale_x/scale_y:1.35`,
@@ -735,6 +864,21 @@ skipped     = 0
 exit code   = 0
 ```
 
+Engine shared ring, same `--bench` shape with a moving Test Pattern source
+(`verify/engine-bench.log`, 8 s, no captures):
+
+```text
+path        = engine shared texture
+ring        = 1920 x 1080 BGRA8, generation 1, 3 slots
+engineFPS   = 59.70 .. 60.80  (serial deltas, 250 ms windows)
+frames      = 492 in 8 s      (~61.5 acquires/s)
+exit code   = 0
+```
+
+The serial can briefly read higher (up to ~99) during `--verify` captures because
+the engine may publish a nested composition as well as the final program
+picture; the steady-state ring cadence is 60 fps.
+
 During the scripted `--verify` run, producer FPS is `59.0 .. 61.1` at DPR 1.0
 and `55.5 .. 64.6` at DPR 1.25; the spread comes from `PrintWindow` readbacks,
 not the preview loop. The native fallback measures `60.0 .. 61.0` fps once its
@@ -783,10 +927,13 @@ ui-qt/
                            --verify/--verify-restore/--verify-bad/--bench, shutdown hooks
   docklayoutcontroller.*   ferrous.dock-layout envelope, validation, snapshot/rollback,
                            storage path, capture helpers, tab/float/dock automation
-  enginebridge.h/.cpp      explicit FFI resolution, ABI check, async lifecycle, 50 Hz event poll, log
-  sharedpreviewcontroller.* owns VideoProducer, exposes preview stats to QML
-  videoproducer.*          off-Qt D3D11 producer, shared NT handle + keyed mutex
-  textureitem.*            QQuickItem + QSGSimpleTextureNode, RHI import, resize/DPR,
+  enginebridge.h/.cpp      explicit FFI resolution, ABI check, async lifecycle, 50 Hz event poll,
+                           log, thread-safe shared-preview acquire/release wrappers
+  enginepreviewsource.*    engine ring probe/enable/status, cadence and fallback state machine
+  sharedpreviewcontroller.* chooses engine vs local producer, exposes preview stats/path to QML
+  videoproducer.*          local fallback: off-Qt D3D11 gradient, NT handle + keyed mutex
+  textureitem.*            QQuickItem + QSGSimpleTextureNode; engine slot cache (generation, slot),
+                           fence wait/signal, RHI import, per-frame local fallback, resize/DPR,
                            per-window wrapper recreation when a dock floats
   previewcontroller.*      optional child-HWND lifecycle, DPI mapping, region
   d3drenderer.*            D3D11 flip-discard gradient render thread (fallback)
@@ -837,20 +984,31 @@ ui-qt/
   cannot span a main-window panel and a floating panel. The shared texture path
   is per-window and recreates its QSG wrapper on reparent; the child-HWND
   fallback is main-window-only and hides when the Preview floats.
-- **One shared texture, one keyed mutex.** Correct and simple, but the render
-  thread blocks up to 16 ms for the producer and a paused producer can starve
-  the consumer for one frame. Production should use 2–3 shared textures with a
-  shared fence (or per-buffer keyed mutexes) so neither side waits.
-- **Same adapter required.** `OpenSharedResource1` fails if the producer and
-  Qt pick different adapters. The producer logs its LUID; device-lost/adapter
-  recovery is not implemented.
-- **Synthetic gradient, not engine video.** The producer is a local 60 Hz
-  gradient. The FFI preview entry points are still Phase 1 stubs; the same
-  `VideoProducer`/`TextureItem` boundary can later receive decoded frames
-  (NV12/P010 through a YUV→RGB step, then BGRA8/RGBA16F).
-- **RGBA16F is imported but SDR-composited.** `SharedPreviewController` can
-  switch formats (`setFormat("rgba16f")`), but the Qt swapchain remains SDR; HDR
-  needs Qt's `QSG_RHI_HDR` path and color-space work.
+- **Local fallback: one texture, one keyed mutex.** Correct and simple, but the
+  render thread can block up to 16 ms for the producer and a paused producer can
+  starve the consumer for one frame. The engine ring is the 3-slot fenced path;
+  this limit only applies while the local gradient is visible.
+- **Same adapter required.** `OpenSharedResource1` fails if the engine/ring and
+  Qt pick different adapters. The consumer compares LUIDs and falls back to the
+  local gradient; device-lost/adapter recovery is not implemented.
+- **Engine ring `free_value == signal_value`.** The producer already signals
+  that value, so the consumer's post-sample signal has nothing newer to publish
+  and D3D11 rejects an equal-value `Signal` (E_INVALIDARG). The consumer waits,
+  skips the redundant signal when the fence has already reached `free_value`,
+  and still releases the CPU lease. The producer therefore considers a slot free
+  as soon as its own submit is signalled; the 3-slot rotation leaves ~2 frames
+  of slack for Qt's sampling. A future engine change should publish
+  `free_value = signal_value + 1` (or a separate consumer fence) so the
+  producer can wait for the consumer explicitly.
+- **Engine ring depends on a temporary damage-tile workaround.** `f49f2c9`'s
+  shared D3D12 canvas lacks `COPY_DST`, so the damage-tile path makes wgpu panic
+  the render thread. The shell sets `FERROUS_NO_DAMAGE=1` before engine creation;
+  see the note in Preview paths. Once `ferrous-render` adds `COPY_DST`, remove
+  the workaround and re-enable damage tiles.
+- **RGBA16F is reserved, not imported.** The engine only publishes BGRA8 today;
+  `ferrous_preview_shared_enable(RGBA16F)` returns `FERROUS_E_UNSUPPORTED`. The
+  local producer can still switch formats for diagnostics, but the Qt swapchain
+  remains SDR.
 - **Exit wrapper detach.** One `QSGTexture` wrapper is intentionally not
   deleted at process exit (see Clean shutdown). The native texture and mutex
   are released.

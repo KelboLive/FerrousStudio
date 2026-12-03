@@ -75,8 +75,10 @@ Rectangle {
                     id: pathLabel
                     anchors.centerIn: parent
                     text: root.nativeFallback ? "NATIVE CHILD (FALLBACK)"
-                                              : "SHARED TEXTURE (DEFAULT)"
-                    color: root.nativeFallback ? Theme.warn : Theme.accent
+                          : (sharedPreview.enginePath ? "ENGINE SHARED TEXTURE"
+                                                      : "LOCAL GRADIENT (FALLBACK)")
+                    color: root.nativeFallback ? Theme.warn
+                           : (sharedPreview.enginePath ? Theme.accent : Theme.muted)
                     font.family: Theme.uiFont
                     font.pixelSize: 8
                     font.bold: true
@@ -126,7 +128,11 @@ Rectangle {
                     TextureItem {
                         id: texturePreview
                         anchors.fill: parent
-                        producer: sharedPreview.producer
+                        // The item tries the engine ring first and falls back to
+                        // the local gradient per frame, so the first paint is
+                        // never black while the engine starts or resizes.
+                        producer: sharedPreview.localProducer
+                        engineProducer: sharedPreview.engineProducer
                     }
                 }
 
@@ -158,7 +164,7 @@ Rectangle {
                     visible: root.nativeFallback ? !previewBridge.active
                                                  : !sharedPreview.active
                     text: root.nativeFallback ? "Native child preview"
-                                              : "Shared texture preview starting"
+                                              : sharedPreview.pathText
                     color: Theme.faint
                     font.family: Theme.uiFont
                     font.pixelSize: Math.max(20, Math.min(38, previewArea.width / 18))
@@ -331,10 +337,9 @@ Rectangle {
                             : "native child · live")
                          : previewBridge.statusText)
                       : (sharedPreview.active
-                         ? (sharedPreview.fps > 0.5
-                            ? "shared texture · " + sharedPreview.fps.toFixed(0) + " fps"
-                            : "shared texture · live")
-                         : sharedPreview.statusText)
+                         ? sharedPreview.pathText + " · "
+                           + sharedPreview.fps.toFixed(0) + " fps"
+                         : sharedPreview.pathText + " · " + sharedPreview.statusText)
                 color: (root.nativeFallback ? previewBridge.active : sharedPreview.active)
                        ? Theme.ok : Theme.faint
                 font.family: Theme.monoFont
