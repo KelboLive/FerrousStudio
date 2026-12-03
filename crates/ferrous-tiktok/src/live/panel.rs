@@ -1918,8 +1918,10 @@ mod tests {
 
     #[test]
     fn visible_cache_rebuilds_only_when_its_stamp_changes() {
-        let mut settings = ChatSettings::default();
-        settings.tab = Tab::Chat;
+        let mut settings = ChatSettings {
+            tab: Tab::Chat,
+            ..Default::default()
+        };
         let mut feed = VecDeque::new();
         feed.push_back(Item {
             kind: Kind::Note("note".into()),

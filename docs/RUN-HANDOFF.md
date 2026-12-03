@@ -205,6 +205,16 @@ Log: `%APPDATA%\Ferrous Studio\ferrous-studio.log`.
 
 ## Test matrix for the PC session
 
+Quick capture checks before gameplay:
+
+```powershell
+# Raw DXGI 20 s check (wakes the display, starts a full-screen ffplay reproducer)
+pwsh -NoProfile -File tools/dxgi-capture-check.ps1 -WithFFplay -Seconds 20
+
+# In-game frame time: baseline -> WGC -> DXGI, same fixed scene, elevated shell
+pwsh -NoProfile -File tools/capture-fps-ab.ps1 -ProcessName cs2.exe -Seconds 60
+```
+
 Run these in order and note the Task Manager **GPU Engine** split (`3D`, `Copy`,
 `Video Encode`, `Video Decode`) plus the Stats/Performance dock:
 

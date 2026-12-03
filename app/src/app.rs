@@ -7029,6 +7029,12 @@ impl FerrousApp {
                 // The popup was closed meanwhile: the room isn't used.
                 _ => t.watch_stream(false),
             },
+            // An expired sign-in is fixed in the dock (it offers Sign in again); a manual key
+            // paste would just fail the same way.
+            Err(ferrous_tiktok::Error::Login(msg)) => {
+                t.fill = None;
+                self.toast(format!("TikTok LIVE: {msg}"), true);
+            }
             Err(e) => {
                 t.fill = None;
                 self.toast(
