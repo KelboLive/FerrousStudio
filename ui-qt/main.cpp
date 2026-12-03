@@ -1,6 +1,12 @@
+#include "docklayoutcontroller.h"
 #include "enginebridge.h"
 #include "previewcontroller.h"
 #include "sharedpreviewcontroller.h"
+
+#include <kddockwidgets/Config.h>
+#include <kddockwidgets/KDDockWidgets.h>
+#include <kddockwidgets/core/ViewFactory.h>
+#include <kddockwidgets/qtquick/Platform.h>
 
 #include <QDir>
 #include <QElapsedTimer>
@@ -12,6 +18,7 @@
 #include <QQuickStyle>
 #include <QQuickWindow>
 #include <QSGRendererInterface>
+#include <QStandardPaths>
 
 #include <QDebug>
 #include <QFileInfo>
@@ -77,6 +84,20 @@ int main(int argc, char *argv[])
     QGuiApplication::setOrganizationName(QStringLiteral("Ferrous"));
     QGuiApplication::setOrganizationDomain(QStringLiteral("ferrous.studio"));
 
+    // KDDockWidgets has to know which frontend (and therefore which view
+    // factory) to instantiate before the QML engine loads the module.
+    KDDockWidgets::initFrontend(KDDockWidgets::FrontendType::QtQuick);
+
+    auto dockFlags = KDDockWidgets::Config::self().flags();
+    dockFlags |= KDDockWidgets::Config::Flag_AllowReorderTabs;
+    dockFlags |= KDDockWidgets::Config::Flag_TabsHaveCloseButton;
+    KDDockWidgets::Config::self().setFlags(dockFlags);
+
+    // The Qt Quick frontend has no segmented drop indicator in 2.5.1; keep the
+    // working Classic indicator and log no unsupported-feature warnings.
+    KDDockWidgets::Core::ViewFactory::s_dropIndicatorType =
+        KDDockWidgets::DropIndicatorType::Classic;
+
     // Explicit D3D11 RHI. The preview is a separate D3D11 child swap chain, so
     // both sides stay on the same API family. Call before the first window.
     QQuickWindow::setGraphicsApi(QSGRendererInterface::Direct3D11);
@@ -95,6 +116,9 @@ int main(int argc, char *argv[])
 
     const QStringList arguments = QCoreApplication::arguments();
     const bool verifyMode = arguments.contains(QStringLiteral("--verify"));
+    const bool verifyRestoreMode = arguments.contains(QStringLiteral("--verify-restore"));
+    const bool verifyBadMode = arguments.contains(QStringLiteral("--verify-bad"));
+    const bool restoreMode = verifyMode || verifyRestoreMode || verifyBadMode;
     const bool benchMode = arguments.contains(QStringLiteral("--bench"));
     QString verifyDir = QDir(QCoreApplication::applicationDirPath())
                             .filePath(QStringLiteral("verify"));
@@ -146,11 +170,56 @@ int main(int argc, char *argv[])
 
     SharedPreviewController sharedPreview;
 
+    // Persistence goes to the real profile location in normal runs, and into
+    // the screenshot directory for --verify / --verify-restore so evidence runs
+    // never touch a user profile. --layout-file overrides both.
+    QString layoutFile;
+    const int layoutFileIndex = arguments.indexOf(QStringLiteral("--layout-file"));
+    if (layoutFileIndex >= 0 && layoutFileIndex + 1 < arguments.size()) {
+        layoutFile = arguments.at(layoutFileIndex + 1);
+    } else if (restoreMode || benchMode) {
+        layoutFile = QDir(verifyDir).filePath(QStringLiteral("ferrous-dock-layout.json"));
+    } else {
+        const QString dataDir =
+            QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+        layoutFile = QDir(dataDir).filePath(QStringLiteral("dock-layout.json"));
+    }
+    QDir().mkpath(QFileInfo(layoutFile).absolutePath());
+
+    // Declared before the QML engine so it outlives QML teardown; the gateway
+    // pointer is attached after the engine exists.
+    DockLayoutController dockLayout;
+
     QQmlApplicationEngine qml;
+
+    // KDDockWidgets' shared QtQuick build ships the com/kdab/dockwidgets QML
+    // module in the build tree, not its install prefix. Try the runtime
+    // override first, then the module staged next to the exe by CMake, then the
+    // documented build-tree path.
+    QStringList kddwImportPaths;
+    if (qEnvironmentVariableIsSet("KDDW_QML_IMPORT"))
+        kddwImportPaths << qEnvironmentVariable("KDDW_QML_IMPORT");
+    kddwImportPaths << QCoreApplication::applicationDirPath();
+    kddwImportPaths << QString::fromLatin1(KDDW_QML_IMPORT_DIR);
+    kddwImportPaths.removeDuplicates();
+    for (const QString &path : kddwImportPaths)
+        qml.addImportPath(path);
+    qInfo().noquote() << "KDDW import paths:" << kddwImportPaths.join(", ");
+
+    KDDockWidgets::QtQuick::Platform::instance()->setQmlEngine(&qml);
+
+    dockLayout.setEngine(&qml);
+    dockLayout.setStoragePath(layoutFile);
+    qInfo().noquote() << "dock layout:" << QDir::toNativeSeparators(layoutFile);
+
     qml.rootContext()->setContextProperty(QStringLiteral("engineBridge"), &bridge);
     qml.rootContext()->setContextProperty(QStringLiteral("previewBridge"), &preview);
     qml.rootContext()->setContextProperty(QStringLiteral("sharedPreview"), &sharedPreview);
+    qml.rootContext()->setContextProperty(QStringLiteral("dockLayout"), &dockLayout);
     qml.rootContext()->setContextProperty(QStringLiteral("verifyMode"), verifyMode);
+    qml.rootContext()->setContextProperty(QStringLiteral("verifyRestoreMode"),
+                                          verifyRestoreMode);
+    qml.rootContext()->setContextProperty(QStringLiteral("verifyBadMode"), verifyBadMode);
     qml.rootContext()->setContextProperty(QStringLiteral("benchMode"), benchMode);
     qml.rootContext()->setContextProperty(QStringLiteral("verifyDir"), verifyDir);
 
@@ -162,7 +231,7 @@ int main(int argc, char *argv[])
 
     if (auto *window = qobject_cast<QQuickWindow *>(qml.rootObjects().constFirst())) {
         window->resize(1440, 860);
-        if (verifyMode) {
+        if (restoreMode) {
             // Deterministic position for PrintWindow evidence.
             window->setPosition(40, 40);
             window->requestActivate();
@@ -190,6 +259,16 @@ int main(int argc, char *argv[])
 
     if (verifyMode)
         qInfo().noquote() << "verify mode: screenshots ->" << QDir::toNativeSeparators(verifyDir);
+    if (verifyRestoreMode)
+        qInfo().noquote() << "verify-restore mode: layout ->" << QDir::toNativeSeparators(layoutFile);
+
+    // Normal runs persist the user's workspace on close. Evidence runs save
+    // explicitly at the point they want captured, so the saved fixture is not
+    // overwritten by teardown.
+    if (!restoreMode && !benchMode) {
+        QObject::connect(&app, &QCoreApplication::aboutToQuit, &app,
+                         [&dockLayout] { dockLayout.save(); });
+    }
 
     return app.exec();
 }

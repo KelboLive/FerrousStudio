@@ -1,13 +1,18 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import com.kdab.dockwidgets 2.0 as KDDW
 
-// Ferrous Studio Qt shell — connected vertical slice.
+// Ferrous Studio Qt shell — connected vertical slice with KDDockWidgets.
 //
-// Layout: 54 px toolbar / 240 px Scenes / split Preview + Controls / 178 px
-// mixer / 26 px status bar. The Preview dock hosts the production shared-texture
-// QSG preview (TextureItem) by default; the native child-HWND preview
-// (PreviewController) is a diagnostic fallback.
+// Layout: 54 px toolbar / KDDW docking area (Scenes left, Preview centre,
+// Controls right, Mixer bottom, Stats + Performance placeholders) / 26 px
+// status bar. The Preview dock hosts the production shared-texture QSG preview
+// (TextureItem) by default; the native child-HWND preview (PreviewController)
+// remains a diagnostic fallback.
+//
+// KDDW panel ids are the stable manifest used by docklayoutcontroller.*:
+//   scenes, preview, controls, mixer, stats, performance
 ApplicationWindow {
     id: root
 
@@ -18,6 +23,21 @@ ApplicationWindow {
     visible: true
     title: "Ferrous Studio — Qt Shell"
     color: Theme.bg
+
+    // KDDW's stock QtQuick title bars/tabs are palette-driven. Keep the dock
+    // chrome in the active Ferrous palette without replacing KDDW's components.
+    palette.window: Theme.chrome
+    palette.windowText: Theme.text
+    palette.base: Theme.panelFill
+    palette.alternateBase: Theme.surface
+    palette.text: Theme.text
+    palette.button: Theme.surface
+    palette.buttonText: Theme.text
+    palette.highlight: Theme.accent
+    palette.highlightedText: Theme.accentInk
+    palette.toolTipBase: Theme.surface
+    palette.toolTipText: Theme.text
+    palette.placeholderText: Theme.faint
 
     property string sceneName: "Main Scene"
     property int framesThisSecond: 0
@@ -32,6 +52,22 @@ ApplicationWindow {
     onNativeFallbackChanged: {
         sharedPreview.enabled = !nativeFallback
         previewBridge.enabled = nativeFallback
+    }
+
+    // ---------------------------------------------------------------- default
+    // Built once at startup, then captured by the C++ adapter as the fallback
+    // layout. Restore failures roll back to this projection.
+    function buildDefaultLayout() {
+        dockArea.addDockWidget(previewDw, KDDW.KDDockWidgets.Location_OnRight);
+        dockArea.addDockWidget(scenesDw, KDDW.KDDockWidgets.Location_OnLeft, previewDw,
+                               Qt.size(250, 0));
+        dockArea.addDockWidget(controlsDw, KDDW.KDDockWidgets.Location_OnRight, previewDw,
+                               Qt.size(340, 0));
+        dockArea.addDockWidget(mixerDw, KDDW.KDDockWidgets.Location_OnBottom, previewDw,
+                               Qt.size(0, 195));
+        dockArea.addDockWidget(statsDw, KDDW.KDDockWidgets.Location_OnRight, mixerDw,
+                               Qt.size(300, 0));
+        statsDw.addDockWidgetAsTab(performanceDw);
     }
 
     background: Item {
@@ -150,17 +186,6 @@ ApplicationWindow {
         onTriggered: Qt.quit()
     }
 
-    Component.onCompleted: {
-        // Attach the optional native fallback once the QML tree (and
-        // previewArea) exists. It starts disabled: the shared texture is the
-        // default path.
-        previewBridge.enabled = root.nativeFallback
-        previewBridge.attach(root, previewPanel.previewItem)
-        sharedPreview.enabled = !root.nativeFallback
-        if (verifyMode)
-            root.requestActivate()
-    }
-
     ColumnLayout {
         anchors.fill: parent
         spacing: 0
@@ -173,64 +198,82 @@ ApplicationWindow {
             onNativeFallbackToggled: function (value) {
                 root.nativeFallback = value
             }
+            onSaveLayoutRequested: dockLayout.save()
+            onRestoreLayoutRequested: dockLayout.restore()
+            onResetLayoutRequested: dockLayout.resetToDefault()
         }
 
-        RowLayout {
+        // KDDockWidgets owns this area: tabs, floating native windows, nested
+        // splits and re-docking. The toolbar and status bar stay regular QML.
+        KDDW.DockingArea {
+            id: dockArea
             Layout.fillWidth: true
             Layout.fillHeight: true
-            Layout.leftMargin: 10
-            Layout.rightMargin: 10
-            Layout.topMargin: 10
-            Layout.bottomMargin: 0
-            spacing: 10
+            uniqueName: "FerrousMain"
 
-            ScenesPanel {
-                Layout.preferredWidth: 240
-                Layout.minimumWidth: 220
-                Layout.fillHeight: true
+            KDDW.DockWidget {
+                id: scenesDw
+                uniqueName: "scenes"
+                title: "Scenes"
+                objectName: "dw-scenes"
 
-                onSceneActivated: function (name) { root.sceneName = name }
+                ScenesPanel {
+                    onSceneActivated: function (name) { root.sceneName = name }
+                }
             }
 
-            // SplitView gives the preview a real splitter: PreviewController
-            // tracks the resulting item geometry through width/height signals.
-            SplitView {
-                Layout.fillWidth: true
-                Layout.fillHeight: true
-                orientation: Qt.Horizontal
-
-                handle: Rectangle {
-                    implicitWidth: 6
-                    color: SplitHandle.pressed ? Theme.accent
-                           : (SplitHandle.hovered ? Theme.hoverBorder : Theme.lineSoft)
-                }
+            KDDW.DockWidget {
+                id: previewDw
+                uniqueName: "preview"
+                title: "Preview"
+                objectName: "dw-preview"
 
                 PreviewPanel {
                     id: previewPanel
-                    SplitView.fillWidth: true
-                    SplitView.minimumWidth: 420
                     sceneName: root.sceneName
                     measuredFps: root.measuredFps
                     nativeFallback: root.nativeFallback
                 }
+            }
+
+            KDDW.DockWidget {
+                id: controlsDw
+                uniqueName: "controls"
+                title: "Controls"
+                objectName: "dw-controls"
 
                 ControlsPanel {
                     id: controlsPanel
-                    SplitView.preferredWidth: 330
-                    SplitView.minimumWidth: 300
-                    SplitView.maximumWidth: 480
                     sceneName: root.sceneName
                 }
             }
-        }
 
-        MixerPanel {
-            Layout.fillWidth: true
-            Layout.preferredHeight: 178
-            Layout.leftMargin: 10
-            Layout.rightMargin: 10
-            Layout.topMargin: 10
-            Layout.bottomMargin: 10
+            KDDW.DockWidget {
+                id: mixerDw
+                uniqueName: "mixer"
+                title: "Mixer"
+                objectName: "dw-mixer"
+
+                MixerPanel { }
+            }
+
+            KDDW.DockWidget {
+                id: statsDw
+                uniqueName: "stats"
+                title: "Stats"
+                objectName: "dw-stats"
+
+                StatsPanel { }
+            }
+
+            KDDW.DockWidget {
+                id: performanceDw
+                uniqueName: "performance"
+                title: "Performance"
+                objectName: "dw-performance"
+
+                PerformancePanel { }
+            }
         }
 
         StatusBar {
@@ -239,10 +282,32 @@ ApplicationWindow {
         }
     }
 
+    Component.onCompleted: {
+        buildDefaultLayout()
+        dockLayout.captureDefault()
+
+        // Attach the optional native fallback once the QML tree (and
+        // previewArea) exists. It starts disabled: the shared texture is the
+        // default path.
+        previewBridge.enabled = root.nativeFallback
+        previewBridge.attach(root, previewPanel.previewItem)
+        sharedPreview.enabled = !root.nativeFallback
+
+        // Normal and --verify-restore runs load the saved envelope. The
+        // --verify run deliberately starts from the default layout so it can
+        // capture the documented default state first.
+        if (!verifyMode && !benchMode)
+            dockLayout.restoreOnStartup()
+
+        if (verifyMode || verifyRestoreMode)
+            root.requestActivate()
+    }
+
     // Automated evidence run: wait for the engine and the first shared-texture
     // frame, then capture the default QSG path, overlays over the texture, the
-    // palettes, resize/SplitView tracking, the native fallback, and the loaded
-    // engine with PrintWindow. Invoked with --verify [--verify-dir <path>].
+    // palettes, resize/SplitView tracking, the native fallback, the default
+    // docked layout, a tab group, a floating group, and the saved envelope.
+    // Invoked with --verify [--verify-dir <path>].
     Timer {
         id: verifyTimer
         interval: 1200
@@ -294,14 +359,14 @@ ApplicationWindow {
                 previewBridge.capture("06-window-resize")
                 break
             case 13:
-                // Splitter resize: widen the Controls dock, shrinking Preview.
-                controlsPanel.SplitView.preferredWidth = 420
+                // Dock-area resize: widening the window resizes the Preview
+                // dock and makes TextureItem recreate the shared texture.
+                root.width = 1560
                 break
             case 14:
-                previewBridge.capture("07-splitter")
+                previewBridge.capture("07-dock-area-resize")
                 break
             case 15:
-                controlsPanel.SplitView.preferredWidth = 330
                 root.width = 1440
                 root.height = 860
                 break
@@ -340,7 +405,126 @@ ApplicationWindow {
                 previewBridge.capture("12-engine-ready-events")
                 break
             case 23:
+                // Default KDDW layout: no restore has run in --verify mode.
+                previewBridge.capture("13-docked-default")
+                console.log("[verify] default layout:", dockLayout.panelReport())
+                break
+            case 24:
+                // Tab Stats into the Controls group (two panels, one group).
+                if (!dockLayout.tabPanel("stats", "controls"))
+                    console.warn("[verify] tabPanel failed:", dockLayout.lastError)
+                break
+            case 25:
+                previewBridge.capture("14-two-panels-tabbed")
+                console.log("[verify] tabbed layout:", dockLayout.panelReport())
+                break
+            case 26:
+                // Float the Mixer as a real native KDDW window.
+                if (!dockLayout.floatPanel("mixer"))
+                    console.warn("[verify] floatPanel failed:", dockLayout.lastError)
+                break
+            case 27:
+                dockLayout.captureRoot(verifyDir + "/15-floating-group-root.png")
+                dockLayout.captureFloating(verifyDir + "/15-floating-group.png")
+                dockLayout.captureDesktop(verifyDir + "/15b-floating-desktop.png")
+                console.log("[verify] floating layout:", dockLayout.panelReport())
+                break
+            case 28:
+                // Persist while the tab group and floating group are present.
+                // --verify does not auto-save on exit, so this is the fixture
+                // restored by the separate --verify-restore process.
+                dockLayout.save()
+                console.log("[verify] saved:", dockLayout.storagePath,
+                            "status:", dockLayout.statusText)
+                break
+            case 29:
+                // Prove re-docking in the same process. The saved envelope still
+                // contains the floating group from case 28.
+                dockLayout.dockPanel("mixer")
+                break
+            case 30:
+                previewBridge.capture("17-redocked-after-float")
+                console.log("[verify] redocked layout:", dockLayout.panelReport())
+                break
+            case 31:
+                // Reparent the Preview guest (TextureItem lives inside it) into
+                // a floating KDDW window. TextureItem must recreate its QSG
+                // wrapper for the new window; the shared texture must keep
+                // rendering in the floating group.
+                if (!dockLayout.floatPanel("preview"))
+                    console.warn("[verify] float preview failed:", dockLayout.lastError)
+                break
+            case 32:
+                dockLayout.captureFloating(verifyDir + "/18-preview-floating.png")
+                dockLayout.captureDesktop(verifyDir + "/18b-preview-floating-desktop.png")
+                console.log("[verify] preview floating:", dockLayout.panelReport())
+                console.log("[verify] preview texture active:", sharedPreview.active,
+                            "status:", sharedPreview.statusText)
+                break
+            case 33:
+                dockLayout.dockPanel("preview")
+                break
+            case 34:
+                previewBridge.capture("19-preview-redocked")
+                console.log("[verify] preview redocked:", dockLayout.panelReport())
+                break
+            case 35:
                 verifyTimer.stop()
+                Qt.quit()
+                break
+            }
+            root.verifyStep += 1
+        }
+    }
+
+    // Fresh-process restore evidence: `--verify-restore` starts a new process,
+    // loads the envelope saved by --verify, captures the restored tab group and
+    // floating group, then exits.
+    Timer {
+        id: restoreVerifyTimer
+        interval: 1600
+        repeat: true
+        running: verifyRestoreMode || verifyBadMode
+        onTriggered: {
+            switch (root.verifyStep) {
+            case 0:
+                break
+            case 1:
+                if (verifyBadMode) {
+                    previewBridge.capture("20-bad-restore-default")
+                    dockLayout.captureDesktop(verifyDir + "/20b-bad-restore-desktop.png")
+                } else {
+                    previewBridge.capture("16-restored-after-relaunch")
+                    dockLayout.captureFloating(verifyDir + "/16b-restored-floating.png")
+                    dockLayout.captureDesktop(verifyDir + "/16c-restored-desktop.png")
+                }
+
+                var report = JSON.parse(dockLayout.panelReport())
+                var openCount = 0
+                var floatingCount = 0
+                var tabbedCount = 0
+                for (var i = 0; i < report.panels.length; ++i) {
+                    var panel = report.panels[i]
+                    if (panel.open)
+                        openCount += 1
+                    if (panel.floating)
+                        floatingCount += 1
+                    if (panel.tabbed)
+                        tabbedCount += 1
+                }
+                console.log(verifyBadMode ? "[verify-bad] status:" : "[verify-restore] status:",
+                            dockLayout.statusText)
+                console.log(verifyBadMode ? "[verify-bad] error:" : "[verify-restore] error:",
+                            dockLayout.lastError)
+                console.log(verifyBadMode ? "[verify-bad] open:" : "[verify-restore] open:",
+                            openCount, "floating:", floatingCount,
+                            "tabbed:", tabbedCount,
+                            "windows:", report.floatingWindows)
+                console.log(verifyBadMode ? "[verify-bad] layout:" : "[verify-restore] layout:",
+                            dockLayout.panelReport())
+                break
+            case 2:
+                restoreVerifyTimer.stop()
                 Qt.quit()
                 break
             }

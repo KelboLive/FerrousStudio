@@ -13,6 +13,9 @@ Rectangle {
     property bool nativeFallback: false
 
     signal nativeFallbackToggled(bool value)
+    signal saveLayoutRequested()
+    signal restoreLayoutRequested()
+    signal resetLayoutRequested()
 
     implicitHeight: 54
     color: Theme.chrome
@@ -218,6 +221,35 @@ Rectangle {
                     selected: Theme.glassLevel === 2
                     onClicked: Theme.glassLevel = 2
                 }
+            }
+        }
+
+        RowLayout {
+            spacing: 2
+
+            Text {
+                text: "LAYOUT"
+                color: Theme.faint
+                font.family: Theme.uiFont
+                font.pixelSize: 9
+                font.letterSpacing: 1
+                Layout.rightMargin: 2
+            }
+
+            FerrousButton {
+                text: "Save"
+                compact: true
+                onClicked: root.saveLayoutRequested()
+            }
+            FerrousButton {
+                text: "Restore"
+                compact: true
+                onClicked: root.restoreLayoutRequested()
+            }
+            FerrousButton {
+                text: "Reset"
+                compact: true
+                onClicked: root.resetLayoutRequested()
             }
         }
 

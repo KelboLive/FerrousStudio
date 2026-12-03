@@ -55,10 +55,13 @@ QSGTexture *makeRhiTexture(QRhiTexture::Format format, ID3D11Texture2D *native,
 class TextureNode : public QSGSimpleTextureNode
 {
 public:
-    explicit TextureNode(TextureItem *owner)
+    explicit TextureNode(TextureItem *owner, QQuickWindow *window)
         : m_owner(owner)
+        , m_window(window)
     {
     }
+
+    QQuickWindow *window() const { return m_window; }
 
     ~TextureNode() override
     {
@@ -207,6 +210,7 @@ private:
     };
 
     QPointer<TextureItem> m_owner;
+    QQuickWindow *m_window = nullptr;
     QSGTexture *m_qsg = nullptr;
     ComPtr<ID3D11Texture2D> m_native;
     ComPtr<IDXGIKeyedMutex> m_mutex;
@@ -229,7 +233,9 @@ TextureItem::TextureItem(QQuickItem *parent)
     m_tick.setTimerType(Qt::PreciseTimer);
     connect(&m_tick, &QTimer::timeout, this, &TextureItem::onTick);
 
-    connect(this, &QQuickItem::windowChanged, this, [this](QQuickWindow *) {
+    connect(this, &QQuickItem::windowChanged, this, [this](QQuickWindow *window) {
+        qInfo().noquote() << "[texture] item windowChanged to"
+                          << (window ? window->title() : QStringLiteral("<null>"));
         m_connectedRenderSignals.store(false);
         ensureRequestedSize(true);
         update();
@@ -381,21 +387,34 @@ void TextureItem::setHasFrame(bool hasFrame)
 QSGNode *TextureItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
 {
     auto *node = static_cast<TextureNode *>(oldNode);
+    QQuickWindow *w = window();
+
+    // KDDW reparents the guest item into a floating QQuickWindow when the dock
+    // floats. The scene-graph wrapper belongs to the old window's RHI, so it
+    // cannot be reused across windows. Drop the old pointer (the old scene
+    // graph owns and destroys it) and create a fresh wrapper for this window.
+    if (node && node->window() != w) {
+        qInfo().noquote() << "[texture] preview window changed; recreating QSG wrapper"
+                          << static_cast<const void *>(node) << "->" << static_cast<const void *>(w);
+        node = nullptr;
+    }
+
     if (!node) {
-        node = new TextureNode(this);
+        node = new TextureNode(this, w);
         node->setOwnsTexture(false);
         node->setFiltering(QSGTexture::Linear);
     }
     m_node = node;
 
-    QQuickWindow *w = window();
     if (w && !m_connectedRenderSignals.exchange(true)) {
         // Direct connections: these run on the scene-graph render thread.
         // The keyed mutex must be held for the whole Qt render submission so
         // the producer cannot overwrite the texture while Qt samples it.
+        // The window capture prevents a stale connection from an old floating
+        // window from touching the new window's node.
         connect(w, &QQuickWindow::beforeRendering, this,
-                [this] {
-                    if (m_node) {
+                [this, w] {
+                    if (m_node && m_node->window() == w) {
                         m_node->acquireForRender();
                     }
                 },
@@ -405,8 +424,8 @@ QSGNode *TextureItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
         // scene graph has only recorded its commands at that point, so the
         // producer could overwrite the texture before the GPU sampled it.
         connect(w, &QQuickWindow::afterFrameEnd, this,
-                [this] {
-                    if (m_node) {
+                [this, w] {
+                    if (m_node && m_node->window() == w) {
                         m_node->releaseAfterFrame();
                     }
                 },

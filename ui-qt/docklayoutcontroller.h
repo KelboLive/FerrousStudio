@@ -1,0 +1,105 @@
+#pragma once
+
+#include <QJsonObject>
+#include <QObject>
+#include <QString>
+#include <QStringList>
+
+class QQmlApplicationEngine;
+class QQuickWindow;
+
+// Thin persistence/automation adapter around KDDockWidgets' LayoutSaver.
+//
+// The durable document is a small, versioned `ferrous.dock-layout` envelope:
+// a panel manifest plus the raw KDDW LayoutSaver JSON as a *projection*. The
+// projection is never trusted on its own:
+//
+//   * the envelope schema/version is validated;
+//   * the KDDW serialization version and version string are pinned;
+//   * every dock id in the projection is checked against the panel manifest
+//     before LayoutSaver sees the bytes;
+//   * the layout is snapshotted before restore and rolled back if the restored
+//     state does not match the manifest (LayoutSaver is not transactional);
+//   * if rollback also fails, the default layout captured at startup is
+//     re-applied.
+//
+// LayoutSaver JSON remains an implementation detail. A future step can replace
+// the `layout` object with a Ferrous plan (as in qt-layout-spike) without
+// changing the envelope contract.
+class DockLayoutController : public QObject
+{
+    Q_OBJECT
+    Q_PROPERTY(QString storagePath READ storagePath NOTIFY storagePathChanged)
+    Q_PROPERTY(QString statusText READ statusText NOTIFY statusTextChanged)
+    Q_PROPERTY(bool available READ available NOTIFY availableChanged)
+    Q_PROPERTY(int layoutVersion READ layoutVersion NOTIFY layoutVersionChanged)
+    Q_PROPERTY(QString lastError READ lastError NOTIFY statusTextChanged)
+
+public:
+    explicit DockLayoutController(QObject *parent = nullptr);
+
+    // Set after the QQmlApplicationEngine exists. The controller is declared
+    // before the engine in main() so it outlives QML teardown; otherwise the
+    // status-bar bindings briefly see a destroyed context property.
+    void setEngine(QQmlApplicationEngine *engine) { m_engine = engine; }
+
+    QString storagePath() const { return m_storagePath; }
+    QString statusText() const { return m_statusText; }
+    bool available() const;
+    int layoutVersion() const { return m_layoutVersion; }
+    QString lastError() const { return m_lastError; }
+
+    void setStoragePath(const QString &path);
+
+    // Canonical panel ids. Persisted in every envelope and checked on restore.
+    static QStringList panelNames();
+    static QString panelTitle(const QString &name);
+
+    // Save/load the envelope at storagePath(). save() writes atomically with
+    // QSaveFile; restore() validates, snapshots, restores and rolls back.
+    Q_INVOKABLE bool save();
+    Q_INVOKABLE bool restore();
+    Q_INVOKABLE bool saveTo(const QString &path);
+    Q_INVOKABLE bool restoreFrom(const QString &path);
+    Q_INVOKABLE bool restoreOnStartup();
+
+    // Capture the freshly built default layout, then re-apply it on demand.
+    Q_INVOKABLE void captureDefault();
+    Q_INVOKABLE bool resetToDefault();
+
+    // Small automation helpers used by the toolbar and --verify run.
+    Q_INVOKABLE bool tabPanel(const QString &dock, const QString &into);
+    Q_INVOKABLE bool floatPanel(const QString &name);
+    Q_INVOKABLE bool dockPanel(const QString &name);
+    Q_INVOKABLE QString panelReport() const;
+    Q_INVOKABLE QString layoutSummary() const;
+
+    // Captures for evidence. Root is the main QQuickWindow; floating captures
+    // each KDDW native floating window; desktop grabs the whole screen.
+    Q_INVOKABLE bool captureRoot(const QString &file);
+    Q_INVOKABLE bool captureFloating(const QString &file);
+    Q_INVOKABLE bool captureDesktop(const QString &file);
+
+signals:
+    void storagePathChanged();
+    void statusTextChanged();
+    void availableChanged();
+    void layoutVersionChanged();
+
+private:
+    QJsonObject buildEnvelope() const;
+    bool validateEnvelope(const QJsonObject &envelope, QString *error) const;
+    bool applyDefault(QString *error);
+    bool verifyManifestState(const QJsonObject &workspace, QString *error) const;
+    bool snapshotCurrent(QByteArray *bytes) const;
+    QQuickWindow *rootWindow() const;
+    void setStatus(const QString &status, const QString &error = QString());
+
+    QQmlApplicationEngine *m_engine = nullptr;
+    QString m_storagePath;
+    QString m_statusText = QStringLiteral("no layout loaded");
+    QString m_lastError;
+    int m_layoutVersion = 0;
+    QByteArray m_defaultLayout;
+    bool m_restoreAttempted = false;
+};

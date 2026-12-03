@@ -6,14 +6,25 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-find_package(Qt6 6.5 REQUIRED COMPONENTS Quick QuickControls2 Gui)
+find_package(Qt6 6.5 REQUIRED COMPONENTS Quick QuickControls2 Gui Widgets)
+find_package(KDDockWidgets-qt6 2.5 REQUIRED)
 
 qt_standard_project_setup()
+qt_policy(SET QTP0001 NEW)
+
+# KDDockWidgets' shared QtQuick build installs the library but not the
+# com/kdab/dockwidgets QML module. Point the build at the KDDW build tree (or an
+# installed/copied module directory) and stage a copy next to the executable so
+# the deployed app is self-contained.
+set(KDDW_QML_IMPORT_DIR "D:/build/kddw" CACHE PATH
+    "Directory containing the com/kdab/dockwidgets QML module")
 
 qt_add_executable(ferrous_qt
     main.cpp
     enginebridge.h
     enginebridge.cpp
+    docklayoutcontroller.h
+    docklayoutcontroller.cpp
     previewcontroller.h
     previewcontroller.cpp
     d3drenderer.h
@@ -29,6 +40,7 @@ set_source_files_properties(Theme.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
 qt_add_qml_module(ferrous_qt
     URI FerrousShell
     VERSION 1.0
+    IMPORT_PATH "${KDDW_QML_IMPORT_DIR}"
     SOURCES
         textureitem.h
         textureitem.cpp
@@ -42,6 +54,8 @@ qt_add_qml_module(ferrous_qt
         PreviewPanel.qml
         ControlsPanel.qml
         MixerPanel.qml
+        StatsPanel.qml
+        PerformancePanel.qml
         ChannelStrip.qml
         StatusBar.qml
         FerrousButton.qml
@@ -57,6 +71,7 @@ target_link_libraries(ferrous_qt PRIVATE
     Qt6::Quick
     Qt6::QuickControls2
     Qt6::GuiPrivate
+    KDAB::kddockwidgets
     d3d11
     dxgi
     d3dcompiler
@@ -70,7 +85,35 @@ target_compile_definitions(ferrous_qt PRIVATE
     _UNICODE
     NOMINMAX
     WIN32_LEAN_AND_MEAN
+    KDDW_QML_IMPORT_DIR="${KDDW_QML_IMPORT_DIR}"
 )
+
+# Stage the KDDW runtime and QML module beside the exe. The install rules for a
+# shared QtQuick build omit com/kdab/dockwidgets, so a deployed shell that only
+# calls windeployqt would fail to load the import.
+if(WIN32)
+    add_custom_command(TARGET ferrous_qt POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:KDAB::kddockwidgets>"
+            "$<TARGET_FILE_DIR:ferrous_qt>"
+        COMMENT "Copying KDDockWidgets runtime next to ferrous_qt.exe"
+        VERBATIM
+    )
+    if(EXISTS "${KDDW_QML_IMPORT_DIR}/com/kdab/dockwidgets")
+        add_custom_command(TARGET ferrous_qt POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_directory
+                "${KDDW_QML_IMPORT_DIR}/com/kdab/dockwidgets"
+                "$<TARGET_FILE_DIR:ferrous_qt>/com/kdab/dockwidgets"
+            COMMENT "Staging the KDDockWidgets QML module"
+            VERBATIM
+        )
+    else()
+        message(WARNING
+            "KDDW_QML_IMPORT_DIR does not contain com/kdab/dockwidgets: "
+            "${KDDW_QML_IMPORT_DIR}. Set it to the KDDW build tree or an "
+            "installed module directory.")
+    endif()
+endif()
 
 # Make the runtime staging self-contained when the FFI has already been built.
 set(FERROUS_FFI_DLL "${CMAKE_CURRENT_SOURCE_DIR}/../target/release/ferrous_ffi.dll")

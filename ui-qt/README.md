@@ -7,6 +7,14 @@ a **shared D3D11 texture imported into the Qt Quick scene graph** inside
 `previewArea`. The old **native child-HWND preview** remains as a diagnostic
 fallback behind the toolbar toggle.
 
+The layout is now **KDDockWidgets 2.5.1 (QtQuick frontend)**: the declarative
+docks are Scenes (left), Preview (centre, hosting the shared-texture
+`TextureItem`), Controls (right, with Video/Audio/Output tabs), Mixer (bottom),
+and Stats + Performance (tabbed placeholders in a nested bottom-right split).
+Panels can be tabbed together, floated into real native windows, split
+arbitrarily, and re-docked by dragging. A versioned `ferrous.dock-layout`
+envelope persists the workspace.
+
 The shell still starts and renders without the DLL: the engine chip reports
 `engine: not built`, the preview keeps rendering its local shared texture, and
 every other control works.
@@ -29,19 +37,45 @@ every other control works.
 
 ## Build
 
-From the repository root, in a VS 2022/2026 x64 developer prompt:
+Prerequisite: KDDockWidgets 2.5.1 with the QtQuick frontend and its QML
+module. The spike's build tree works unchanged:
 
 ```bat
 call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat"
+
+cmake -S D:\KDDockWidgets -B D:\build\kddw -G Ninja ^
+      -DCMAKE_BUILD_TYPE=Release ^
+      -DKDDockWidgets_FRONTENDS=qtquick ^
+      -DKDDockWidgets_QML_MODULE=ON ^
+      -DKDDockWidgets_EXAMPLES=OFF ^
+      -DKDDockWidgets_TESTS=OFF ^
+      -DCMAKE_PREFIX_PATH=D:\Qt\6.8.3\msvc2022_64 ^
+      -DCMAKE_INSTALL_PREFIX=D:\build\kddw-install
+cmake --build D:\build\kddw
+cmake --install D:\build\kddw
+```
+
+Then build the shell from the repository root in the same developer prompt.
+The KDDW install prefix is needed for the CMake package and the KDDW build tree
+is needed for the QML module (`com/kdab/dockwidgets`):
+
+```bat
 cmake -S ui-qt -B ui-qt\build -G Ninja -DCMAKE_BUILD_TYPE=Release ^
-      -DCMAKE_PREFIX_PATH=D:\Qt\6.8.3\msvc2022_64
+      -DCMAKE_PREFIX_PATH="D:\Qt\6.8.3\msvc2022_64;D:\build\kddw-install" ^
+      -DKDDW_QML_IMPORT_DIR=D:/build/kddw
 cmake --build ui-qt\build
 ```
 
 The target is `ferrous_qt`; the executable is `ui-qt\build\ferrous_qt.exe`.
 MSVC builds with `/W4 /permissive- /utf-8 /WX`; the current source is
-warning-clean. `textureitem.cpp` links `Qt6::GuiPrivate` for the semi-public
-QRhi headers, the same as `qt-texture-spike/`.
+warning-clean. `-DKDDW_QML_IMPORT_DIR` defaults to `D:/build/kddw`; override it
+if KDDW is installed elsewhere. CMake fails the module copy with a warning when
+that directory does not contain `com/kdab/dockwidgets`.
+
+`textureitem.cpp` links `Qt6::GuiPrivate` for the semi-public QRhi headers, the
+same as `qt-texture-spike/`. The KDDW config unconditionally calls
+`find_dependency(Qt6Widgets)` even for a QtQuick-only build, so Qt Widgets must
+be present at configure time.
 
 Build the engine DLL first (or use an existing `target\release\ferrous_ffi.dll`):
 
@@ -65,11 +99,33 @@ ui-qt\build\ferrous_qt.exe
 ```
 
 `windeployqt` must deploy `Qt6QuickEffects.dll` as well now: `PreviewPanel.qml`
-imports `QtQuick.Effects` for the rounded-corner mask.
+imports `QtQuick.Effects` for the rounded-corner mask. It does **not** know
+about KDDW's QML module, so the build does the KDDW staging itself.
 
-`build\` is generated and git-ignored. Keep the generated `build\FerrousShell`
-QML module directory next to the exe when copying the executable to another
-staging directory; the engine DLL is optional, the QML module is not.
+### KDDW QML import deployment
+
+KDDW's shared QtQuick build installs the DLL, headers and CMake package but not
+the `com/kdab/dockwidgets` QML module. The CMake build therefore:
+
+1. copies `kddockwidgets-qt62.dll` next to `ferrous_qt.exe`;
+2. copies the whole `com/kdab/dockwidgets` directory (qmldir, QML files,
+   `kddockwidgetsplugin.dll`, `qmltypes`) next to the executable.
+
+At runtime `main.cpp` adds import paths in this order:
+
+1. `KDDW_QML_IMPORT` (environment override);
+2. the executable directory (where CMake staged `com/kdab/dockwidgets`);
+3. the compile-time `KDDW_QML_IMPORT_DIR` (default `D:/build/kddw`, useful when
+   running from the build tree without the staged copy).
+
+Keep `com/kdab/dockwidgets` and the KDDW DLL next to the exe when copying the
+shell to another staging directory. Also keep the generated
+`build\FerrousShell` QML module directory. The engine DLL is optional; the QML
+modules are not.
+
+If a deployment omits the module, the app fails at QML load with
+`module "com.kdab.dockwidgets" is not installed`. That is the packaging gotcha
+the `qt-dock-spike` identified.
 
 To see Qt/QML diagnostics from the GUI-subsystem exe:
 
@@ -77,6 +133,96 @@ To see Qt/QML diagnostics from the GUI-subsystem exe:
 set QT_ASSUME_STDERR_HAS_CONSOLE=1
 ui-qt\build\ferrous_qt.exe 2> ui-qt\build\stderr.log
 ```
+
+## Docking (KDDockWidgets 2.5.1)
+
+`Main.qml` declares a `KDDW.DockingArea` with `uniqueName: "FerrousMain"` and six
+`KDDW.DockWidget`s. The stable panel manifest is:
+
+| id | title | default position | content |
+|---|---|---|---|
+| `scenes` | Scenes | left split | `ScenesPanel` |
+| `preview` | Preview | centre | `PreviewPanel` (`TextureItem` + `previewArea`) |
+| `controls` | Controls | right split | `ControlsPanel` (Video/Audio/Output tabs) |
+| `mixer` | Mixer | bottom split | `MixerPanel` |
+| `stats` | Stats | tabbed bottom-right | `StatsPanel` placeholder |
+| `performance` | Performance | tabbed bottom-right | `PerformancePanel` placeholder |
+
+The default layout is built in `Main.qml::buildDefaultLayout()` with
+`addDockWidget`/`addDockWidgetAsTab`:
+
+```text
+preview centre
+├─ scenes left (250 px)
+├─ controls right (340 px)
+├─ mixer bottom (195 px)
+│  └─ stats + performance tabbed right (300 px)
+```
+
+Tabs, floating native windows, arbitrary nested splits and drag re-docking are
+KDDW behaviour. The toolbar has **Save**, **Restore** and **Reset** actions;
+**Reset** re-applies the default layout captured at startup. KDDW is configured
+with `Flag_AllowReorderTabs` and `Flag_TabsHaveCloseButton`, the Classic drop
+indicator, and no auto-hide flags (see Known limits).
+
+### Persistence envelope
+
+`DockLayoutController` owns persistence. The durable document is a small
+versioned envelope; the raw `LayoutSaver` JSON is a *projection* inside it:
+
+```json
+{
+  "schema": "ferrous.dock-layout",
+  "schemaVersion": 1,
+  "app": "FerrousStudio",
+  "kddwVersion": "2.5.1",
+  "qtVersion": "6.8.3",
+  "savedAt": "2026-12-03T…Z",
+  "layoutVersion": 4,
+  "workspace": {
+    "panels": [
+      { "name": "mixer", "title": "Mixer", "open": true, "floating": true,
+        "tabbed": false, "tabIndex": 0, "groupId": "mixer",
+        "tabGroup": ["mixer"] }
+    ],
+    "groups": [ { "docks": ["stats", "performance"],
+                  "tabOrder": ["Stats", "Performance"],
+                  "currentIndex": 1 } ],
+    "openCount": 6,
+    "floatingCount": 1
+  },
+  "layout": { "serializationVersion": 3, "mainWindows": [ … ] }
+}
+```
+
+- **Storage**: normal runs use
+  `QStandardPaths::AppDataLocation/dock-layout.json`. `--verify` and
+  `--verify-restore` use `<verify-dir>/ferrous-dock-layout.json`, so evidence
+  runs never touch a user profile. `--layout-file <path>` overrides both.
+- **Atomic write**: `QSaveFile`; `layoutVersion` increments on every save.
+- **Save/load timing**: normal runs save on `aboutToQuit`; evidence runs save
+  explicitly at the point they want captured. `--verify` does not auto-save on
+  exit.
+- **Validation before KDDW sees the bytes**: schema/version, KDDW version
+  (`2.5.1`), `serializationVersion == 3`, main window `FerrousMain`, the
+  `allDockWidgets` set equals the panel manifest, no duplicate/unknown ids in
+  frames or closed docks, valid `currentTabIndex`, and the workspace manifest
+  contains exactly the six known panel ids. Unknown ids are refused before
+  `restoreLayout()` is called.
+- **Defensive restore / rollback**: `LayoutSaver::restoreLayout()` is not
+  transactional in 2.5.1. The adapter snapshots the current layout first,
+  restores, then verifies the manifest state (open/floating counts and tab-group
+  membership). On mismatch it restores the snapshot; if rollback also fails it
+  re-applies the default layout captured at startup.
+- **Fallback**: no saved file, invalid envelope, refused ids, or a failed
+  verified restore all leave the default layout in place.
+- **Tab order** is stored in `workspace.groups[].tabOrder` but not enforced on
+  restore: KDDW's Qt Quick `TabBar::moveTabTo()` is a no-op in 2.5.1 and
+  `LayoutSaver` does not reliably round-trip visual tab order. Group membership
+  is verified instead.
+- The canonical long-term model remains the RON/plan from `qt-layout-spike`;
+  this envelope is the Qt-shell projection for this step. Replacing the
+  `layout` object with a plan applier does not change the envelope contract.
 
 ## Preview paths
 
@@ -124,10 +270,28 @@ pixelSize = round(item.width() * window()->effectiveDevicePixelRatio()),
             round(item.height() * window()->effectiveDevicePixelRatio())
 ```
 
-`TextureItem::geometryChange()` reacts to the `SplitView` and window resizes;
+`TextureItem::geometryChange()` reacts to dock splitter and window resizes;
 the producer recreates its shared texture, increments the generation, and the
 item imports the new handle. Old native textures stay in a retired list for the
 node lifetime so an in-flight GPU frame cannot sample freed memory.
+
+### Floating the Preview dock (guest reparenting)
+
+KDDW reparents the dock's guest item into a separate `QQuickWindow` when the
+Preview floats. Each floating window has its own scene graph/RHI, so a
+`QSGTexture` wrapper created for the main window's RHI cannot be reused. On
+`QQuickItem::windowChanged` the item resets its render-signal hookup, and
+`updatePaintNode()` creates a fresh `TextureNode` for the new window. The old
+node stays owned by the old scene graph (it is not deleted from the wrong
+thread). `beforeRendering`/`afterFrameEnd` callbacks capture their window and
+only touch the node when it belongs to that window.
+
+Verify evidence: `18-preview-floating.png` is the Preview floating in its own
+native KDDW window with the live shared texture still drawing; the run log
+shows the item's `windowChanged` to the floating window followed by a new
+texture generation and `imported 340 x 191 BGRA8`. Re-docking the Preview
+(`19-preview-redocked.png`) brings the texture back without restarting the
+producer.
 
 Rounded clipping is done in QML, not with `SetWindowRgn`: the texture layer is
 rendered through a `MultiEffect` whose `maskSource` is a rounded `Rectangle`.
@@ -144,8 +308,14 @@ are visible in every texture screenshot.
 `PreviewController` parents a hidden `WS_CHILD | WS_CLIPSIBLINGS` HWND to the Qt
 window, maps `previewArea`'s scene rect × effective DPR to physical pixels,
 clips it with `SetWindowRgn`, shows it only after the first D3D11 Present, and
-tracks window and `SplitView` resizes. `D3DRenderer` owns a flip-discard
+tracks window and dock-split resizes. `D3DRenderer` owns a flip-discard
 swapchain on its own render thread.
+
+The child HWND is parented to the main window, so it cannot follow the Preview
+dock into a floating KDDW window. When `previewArea`'s window differs from the
+attached main window, `PreviewController::updateGeometry()` hides the child and
+reports `preview floating (use shared texture)`. That is intentional: the
+shared texture is the only preview path that follows guest reparenting.
 
 The toolbar button **Child HWND fallback** toggles this path
 (`root.nativeFallback`). The default is unchecked: shared texture. When it is
@@ -267,19 +437,30 @@ Built with MSVC 19.52 (VS 18) / Qt 6.8.3 / CMake 4.5.1 / Ninja at Release; the
 `/W4 /WX` build is warning-clean. `windeployqt --release --qmldir ui-qt`
 deployed the runtime into `ui-qt\build`, including `Qt6QuickEffects.dll`.
 
-Command used for the evidence runs:
+Command used for the evidence runs (each process exits 0):
 
 ```bat
 set QT_ASSUME_STDERR_HAS_CONSOLE=1
 ui-qt\build\ferrous_qt.exe --verify --verify-dir ui-qt\build\verify
+ui-qt\build\ferrous_qt.exe --verify-restore --verify-dir ui-qt\build\verify
+ui-qt\build\ferrous_qt.exe --verify-bad --verify-dir ui-qt\build\verify ^
+      --layout-file ui-qt\build\verify\ferrous-dock-layout-bad.json
+ui-qt\build\ferrous_qt.exe --verify-bad --verify-dir ui-qt\build\verify\rollback ^
+      --layout-file ui-qt\build\verify\ferrous-dock-layout-rollback.json
 ```
 
 `--verify-dir <path>` selects the screenshot/log directory (the default is
-`<exe dir>\verify`). `--bench` is a no-capture cadence run: it logs for 8 s and
-quits. Two lifecycle stress hooks are available for the shutdown checks below:
-`--rescan-after <ms>` calls `EngineBridge::probe()` at that time (including
-while an async start/apply is in flight) and `--quit-after <ms>` quits the
-event loop at that time. Both are ignored unless present.
+`<exe dir>\verify`). `--verify` captures the preview and docking sequence, then
+saves the envelope with the tab group + floating group present and exits.
+`--verify-restore` is a **fresh process** that loads that envelope and captures
+the restored workspace. `--verify-bad` loads a deliberately invalid envelope and
+captures the default-layout fallback; the second invocation uses a fixture that
+passes preflight but lies about a panel's floating state, exercising the
+snapshot/rollback path. `--bench` is a no-capture cadence run: it logs for 8 s
+and quits. Two lifecycle stress hooks are available for the shutdown checks
+below: `--rescan-after <ms>` calls `EngineBridge::probe()` at that time
+(including while an async start/apply is in flight) and `--quit-after <ms>`
+quits the event loop at that time. Both are ignored unless present.
 
 The engine status shown in the toolbar/status bar was:
 
@@ -289,7 +470,7 @@ state: running · ready · events: 2
 event: settings_applied · settings applied
 ```
 
-Engine and event calls in `ui-qt\build\verify\run.log` (none returned an error):
+Engine and event calls in `ui-qt\build\verify\run-dock.log` (none returned an error):
 
 ```text
 [engine] async entry points: start_async | apply_settings_async | poll_event
@@ -308,7 +489,7 @@ Engine and event calls in `ui-qt\build\verify\run.log` (none returned an error):
 
 `EngineBridge` starts its app clock in the constructor, logs the point where the
 QML root is shown, the first `frameSwapped`, and the `ENGINE_STARTED` event on
-the same timeline (`run.log`, this run):
+the same timeline (`run-dock.log`, this run):
 
 ```text
 [startup] window shown at 235 ms from app start
@@ -358,12 +539,42 @@ directories keep the same capture set for reference):
 | `04-studio-glass-texture.png` | Studio Glass palette, glass levels S/L/F, shared texture still live |
 | `05-broadcast-texture.png` | Broadcast red-tally shell, shared texture |
 | `06-window-resize.png` | Window resized to 1280 × 760; texture recreated |
-| `07-splitter.png` | Controls widened to 420 px; texture recreated |
+| `07-dock-area-resize.png` | Window widened to 1560 px; dock split resized and texture recreated |
 | `08-texture-restored.png` | Restored 1440 × 860 shell; texture back to 810 × 456 |
 | `09-native-child-fallback.png` | Toolbar fallback: native child HWND + swapchain, QML overlay hidden |
 | `10-native-child-only.png` | Fallback child HWND only, rounded `SetWindowRgn` corners |
 | `11-engine-loaded.png` | Restored shared texture after switching back; engine status loaded |
 | `12-engine-ready-events.png` | **Async/event evidence**: toolbar engine chip, status bar `state: running · ready`, `events: 2`, `event: settings_applied · settings applied` (the toast shows the same text live) |
+| `13-docked-default.png` | **Default docked layout**: Scenes left, Preview centre with live texture, Controls right, Mixer bottom, Stats + Performance tabbed bottom-right |
+| `14-two-panels-tabbed.png` | **Two panels tabbed**: Controls + Stats as one KDDW tab group on the right |
+| `15-floating-group.png` | **Floating group**: Mixer in its own native KDDW window, grabbed directly |
+| `15-floating-group-root.png` / `15b-floating-desktop.png` | Root-window and desktop context for the floating group |
+| `17-redocked-after-float.png` | Mixer re-docked into the main window; tab group still present |
+| `18-preview-floating.png` | **Preview-inside-dock / reparenting evidence**: Preview floating in a native KDDW window with the shared texture live |
+| `18b-preview-floating-desktop.png` | Desktop context for the floating Preview |
+| `19-preview-redocked.png` | Preview re-docked; texture continues without a producer restart |
+| `16-restored-after-relaunch.png` | **Persistence evidence**: fresh `--verify-restore` process, tab group + floating Mixer restored |
+| `16b-restored-floating.png` | The restored floating Mixer window |
+| `20-bad-restore-default.png` | Unknown dock id (`ghost-panel`) refused before restore; default layout remains |
+
+Restore/validation logs live beside the screenshots: `run-dock.log`,
+`restore-dock.log`, `bad-restore.log`, `rollback/rollback.log`. Key lines:
+
+```text
+[layout] restored ...\ferrous-dock-layout.json version 4
+qml: [verify-restore] status: restored layout v4
+qml: [verify-restore] open: 6 floating: 1 tabbed: 2 windows: 1
+
+[layout] refused ...\ferrous-dock-layout-bad.json - unknown dock id 'ghost-panel' in saved layout
+qml: [verify-bad] status: restore refused
+
+[layout] restore rejected: panel 'mixer' floating=1, expected 0 rollback= true
+qml: [verify-bad] status: restore failed; previous layout restored
+```
+
+Preview reparenting appears in `run-dock.log` as `[texture] item windowChanged
+to <null>`, then `to Ferrous Studio Qt Shell` when the Preview floats, followed
+by a new texture generation and `[texture] imported 340 x 191 BGRA8`.
 
 DPR 1.25 (run with `QT_SCALE_FACTOR=1.25`), `ui-qt\build\verify\dpr125\`:
 the original eleven states, captured at full physical resolution (1816 × 1114
@@ -372,7 +583,7 @@ for the full frame). Logs confirm exact physical sizes:
 ```text
 item 810 x 455.625 @ DPR 1.25  -> texture 1013 x 570
 item 816 x 459     @ DPR 1.25  -> texture 1020 x 574   (window resize)
-item 814 x 457.875 @ DPR 1.25  -> texture 1018 x 572   (SplitView)
+item 814 x 457.875 @ DPR 1.25  -> texture 1018 x 572   (dock resize)
 ```
 
 ### Measured frame cadence
@@ -432,31 +643,59 @@ render-thread job scheduled before RHI teardown.
 ```
 ui-qt/
   CMakeLists.txt           qt_add_executable + qt_add_qml_module (URI FerrousShell)
-  main.cpp                 D3D11 RHI, font, EngineBridge, controllers, --verify/--bench, shutdown hooks
+  main.cpp                 D3D11 RHI, KDDW init/import paths, EngineBridge, controllers,
+                           --verify/--verify-restore/--verify-bad/--bench, shutdown hooks
+  docklayoutcontroller.*   ferrous.dock-layout envelope, validation, snapshot/rollback,
+                           storage path, capture helpers, tab/float/dock automation
   enginebridge.h/.cpp      explicit FFI resolution, ABI check, async lifecycle, 50 Hz event poll, log
   sharedpreviewcontroller.* owns VideoProducer, exposes preview stats to QML
   videoproducer.*          off-Qt D3D11 producer, shared NT handle + keyed mutex
-  textureitem.*            QQuickItem + QSGSimpleTextureNode, RHI import, resize/DPR
+  textureitem.*            QQuickItem + QSGSimpleTextureNode, RHI import, resize/DPR,
+                           per-window wrapper recreation when a dock floats
   previewcontroller.*      optional child-HWND lifecycle, DPI mapping, region
   d3drenderer.*            D3D11 flip-discard gradient render thread (fallback)
   Theme.qml                pragma Singleton, three palettes, glass levels, tokens
   GlassBackdrop.qml        cached Canvas bg + 3 static Glass blobs
-  Main.qml                 1440x860 window, SplitView, preview-mode switch, verify run
-  Toolbar.qml              brand, scene, theme/glass, FPS/engine chips, fallback toggle
-  ScenesPanel.qml          left 240 px Scenes dock
+  Main.qml                 1440x860 window, KDDW DockingArea + six docks, default layout,
+                           save/restore/reset, preview-mode switch, verify runs
+  Toolbar.qml              brand, scene, theme/glass, layout save/restore/reset, chips
+  ScenesPanel.qml          left Scenes dock
   SceneRow.qml             reusable scene row
   PreviewPanel.qml         previewArea + TextureItem + rounded mask + overlays
-  ControlsPanel.qml        right dock, three tabs
+  ControlsPanel.qml        right dock, Video/Audio/Output tabs
   ParamRow.qml             label + value + slider row
-  MixerPanel.qml           bottom strip, six channels + master
+  MixerPanel.qml           bottom mixer strip, six channels + master
   ChannelStrip.qml         reusable fader/meter/M-S strip
+  StatsPanel.qml           Stats placeholder dock (render/present/encode counters)
+  PerformancePanel.qml     Performance placeholder dock (CPU/GPU/disk bars)
   FerrousButton.qml        flat button with HoverHandler + 90 ms animation
   TabBtn.qml               underline tab delegate
-  StatusBar.qml            engine/state/events/error/path/preview/theme/size
+  StatusBar.qml            engine/state/events/error/path/preview/dock/theme/size
 ```
 
 ## Known limits
 
+- **KDDW QML gaps (2.5.1).** The Qt Quick frontend has no working tab
+  reordering (`TabBar::moveTabTo()` is a no-op), no side bars/auto-hide
+  (`Flag_TitleBarShowAutoHide`/`Flag_AutoHideSupport` crash at QML load), and no
+  segmented drop indicator (the Classic indicator is used). Tab order is stored
+  in the envelope but cannot be repaired; group membership is verified instead.
+- **`LayoutSaver::restoreLayout()` is not transactional.** Unknown ids can
+  return `true` while mutating the layout. This shell preflights the projection
+  and snapshots/rolls back; see the persistence section. Do not treat raw
+  `LayoutSaver` JSON as a durable format.
+- **KDDW QML module packaging.** `cmake --install` of a shared QtQuick build
+  omits `com/kdab/dockwidgets`. The build stages the build-tree module next to
+  the exe and `main.cpp` also accepts `KDDW_QML_IMPORT`; a release that copies
+  only the exe + `windeployqt` output will fail to import the module.
+- **Stock KDDW chrome.** Title bars and tabs use KDDW's stock Qt Quick
+  components, darkened through the application palette. Product-quality chrome
+  needs custom `TitleBar.qml`/`TabBar.qml` components (KDDW examples
+  `customtitlebar`/`customtabbar`).
+- **Floating windows have separate scene graphs.** Cross-window QML effects
+  cannot span a main-window panel and a floating panel. The shared texture path
+  is per-window and recreates its QSG wrapper on reparent; the child-HWND
+  fallback is main-window-only and hides when the Preview floats.
 - **One shared texture, one keyed mutex.** Correct and simple, but the render
   thread blocks up to 16 ms for the producer and a paused producer can starve
   the consumer for one frame. Production should use 2–3 shared textures with a

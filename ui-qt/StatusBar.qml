@@ -136,6 +136,27 @@ Rectangle {
         }
 
         Text {
+            text: "dock: " + dockLayout.statusText
+            color: dockLayout.lastError !== "" ? Theme.warn : Theme.faint
+            font.family: Theme.uiFont
+            font.pixelSize: 10
+            elide: Text.ElideRight
+            Layout.maximumWidth: 240
+            ToolTip.visible: dockStatusHover.hovered
+            ToolTip.text: dockLayout.storagePath
+                         + (dockLayout.lastError !== ""
+                            ? "\\n" + dockLayout.lastError : "")
+
+            HoverHandler { id: dockStatusHover }
+        }
+
+        Rectangle {
+            width: 1
+            height: 12
+            color: Theme.lineSoft
+        }
+
+        Text {
             text: "theme: " + Theme.themeName
             color: Theme.faint
             font.family: Theme.uiFont

@@ -247,6 +247,22 @@ void PreviewController::updateGeometry()
         return;
     }
 
+    // KDDW can reparent the guest preview into a floating QQuickWindow. The
+    // child HWND is parented to the main window, so drawing it there would put
+    // the native surface in the wrong place. Hide it instead; the shared
+    // texture path is the only preview that follows a floating dock.
+    if (m_item->window() != m_window) {
+        if (m_childShown) {
+            ShowWindow(m_childHwnd, SW_HIDE);
+            m_childShown = false;
+            setActive(false);
+            qInfo() << "[preview] child hidden: preview dock moved to another window";
+        }
+        m_renderer.setPaused(true);
+        setStatusText(QStringLiteral("preview floating (use shared texture)"));
+        return;
+    }
+
     const bool windowVisible = m_window->isVisible() &&
                                m_window->visibility() != QWindow::Minimized &&
                                m_window->visibility() != QWindow::Hidden;
