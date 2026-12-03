@@ -8,10 +8,12 @@
     dist/, dist-redist/ or release/ trees. The step is deliberately local and
     repeatable: build ui-qt with the documented CMake/Ninja setup, run
     windeployqt, stage the pieces windeployqt does not know about (KDDockWidgets
-    runtime + QML module, ferrous_ffi.dll, licences, notices), launch the staged
-    exe from a temporary clean profile, and only then zip the result.
+    runtime + QML module, ferrous_ffi.dll, the TikTok and VST3 FFI DLLs,
+    licences, notices), launch the staged exe from a temporary clean profile,
+    and only then zip the result.
 
-    The Rust FFI DLL is not built here. Run `cargo build --release -p ferrous-ffi`
+    The Rust FFI DLLs are not built here. Run
+    `cargo build --release -p ferrous-ffi -p ferrous-tiktok-ffi -p ferrous-vst3-ffi`
     (or use -SkipBuild with an existing ui-qt build) before packaging.
 
 .PARAMETER BuildDir
@@ -493,12 +495,14 @@ function Invoke-StagedLaunchCheck {
     $exe = Join-Path $StagingDir 'ferrous_qt.exe'
     $ffi = Join-Path $StagingDir 'ferrous_ffi.dll'
     $tiktokFfi = Join-Path $StagingDir 'ferrous_tiktok_ffi.dll'
+    $vst3Ffi = Join-Path $StagingDir 'ferrous_vst3_ffi.dll'
     $webViewLoader = Join-Path $StagingDir 'WebView2Loader.dll'
     $kddwDll = Join-Path $StagingDir 'kddockwidgets-qt62.dll'
 
     $envNames = @(
         'APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP',
         'KDDW_QML_IMPORT', 'FERROUS_FFI_DLL', 'FERRROUS_FFI_DLL', 'FERROUS_TIKTOK_DLL',
+        'FERROUS_VST3_DLL', 'FERROUS_VST3_PATHS',
         'QT_ASSUME_STDERR_HAS_CONSOLE', 'QML_IMPORT_TRACE',
         'QML_IMPORT_PATH', 'QML2_IMPORT_PATH'
     )
@@ -521,6 +525,8 @@ function Invoke-StagedLaunchCheck {
         Remove-Item Env:FERROUS_FFI_DLL -ErrorAction SilentlyContinue
         Remove-Item Env:FERRROUS_FFI_DLL -ErrorAction SilentlyContinue
         Remove-Item Env:FERROUS_TIKTOK_DLL -ErrorAction SilentlyContinue
+        Remove-Item Env:FERROUS_VST3_DLL -ErrorAction SilentlyContinue
+        Remove-Item Env:FERROUS_VST3_PATHS -ErrorAction SilentlyContinue
         Remove-Item Env:QML_IMPORT_PATH -ErrorAction SilentlyContinue
         Remove-Item Env:QML2_IMPORT_PATH -ErrorAction SilentlyContinue
         Set-Item -Path Env:QT_ASSUME_STDERR_HAS_CONSOLE -Value '1'
@@ -590,6 +596,16 @@ function Invoke-StagedLaunchCheck {
                 "$($tiktokModule.FileName) (expected $tiktokFfi)")
         }
 
+        $vst3Module = $modules | Where-Object { $_.ModuleName -ieq 'ferrous_vst3_ffi.dll' } | Select-Object -First 1
+        if (-not $vst3Module) {
+            throw 'ferrous_vst3_ffi.dll was not loaded by the staged process.'
+        }
+        if (-not [string]::Equals([IO.Path]::GetFullPath($vst3Module.FileName),
+                [IO.Path]::GetFullPath($vst3Ffi), [StringComparison]::OrdinalIgnoreCase)) {
+            throw ("ferrous_vst3_ffi.dll loaded from the wrong location: " +
+                "$($vst3Module.FileName) (expected $vst3Ffi)")
+        }
+
         $webViewModule = $modules | Where-Object { $_.ModuleName -ieq 'WebView2Loader.dll' } | Select-Object -First 1
         if (-not $webViewModule) {
             throw 'WebView2Loader.dll was not loaded by the staged process.'
@@ -627,6 +643,9 @@ function Invoke-StagedLaunchCheck {
         if ($log -notmatch [regex]::Escape($tiktokFfi)) {
             throw "Qt log does not reference the staged ferrous_tiktok_ffi.dll: $tiktokFfi"
         }
+        if ($log -notmatch [regex]::Escape($vst3Ffi)) {
+            throw "Qt log does not reference the staged ferrous_vst3_ffi.dll: $vst3Ffi"
+        }
 
         # This dev build's executable still contains the compile-time
         # KDDW_QML_IMPORT_DIR fallback. Record which qmldir actually won so the
@@ -648,6 +667,7 @@ function Invoke-StagedLaunchCheck {
             "kddockwidgets-qt62.dll=$($kddwModule.FileName)",
             "ferrous_ffi.dll=$($ffiModule.FileName)",
             "ferrous_tiktok_ffi.dll=$($tiktokModule.FileName)",
+            "ferrous_vst3_ffi.dll=$($vst3Module.FileName)",
             "WebView2Loader.dll=$($webViewModule.FileName)",
             "kddw_qml_qmldir=$kddwQmlFrom",
             "staging=$StagingDir",
@@ -735,6 +755,8 @@ $ffiDll = Join-Path $RepoRoot 'target\release\ferrous_ffi.dll'
 Assert-PathExists $ffiDll 'ferrous_ffi.dll (run cargo build --release -p ferrous-ffi)'
 $tiktokFfiDll = Join-Path $RepoRoot 'target\release\ferrous_tiktok_ffi.dll'
 Assert-PathExists $tiktokFfiDll 'ferrous_tiktok_ffi.dll (run cargo build --release -p ferrous-tiktok-ffi)'
+$vst3FfiDll = Join-Path $RepoRoot 'target\release\ferrous_vst3_ffi.dll'
+Assert-PathExists $vst3FfiDll 'ferrous_vst3_ffi.dll (run cargo build --release -p ferrous-vst3-ffi)'
 # WebView2Loader is a load-time import of ferrous_qt.exe. CMake copies it into
 # the build directory; windeployqt does not know about it, so stage it here.
 $webView2Loader = Join-Path $BuildDir 'WebView2Loader.dll'
@@ -803,6 +825,7 @@ Write-Step "Staging executable, FFI, KDDockWidgets runtime and QML module"
 Copy-Item -LiteralPath $exe -Destination (Join-Path $Staging 'ferrous_qt.exe') -Force
 Copy-Item -LiteralPath $ffiDll -Destination (Join-Path $Staging 'ferrous_ffi.dll') -Force
 Copy-Item -LiteralPath $tiktokFfiDll -Destination (Join-Path $Staging 'ferrous_tiktok_ffi.dll') -Force
+Copy-Item -LiteralPath $vst3FfiDll -Destination (Join-Path $Staging 'ferrous_vst3_ffi.dll') -Force
 Copy-Item -LiteralPath $webView2Loader -Destination (Join-Path $Staging 'WebView2Loader.dll') -Force
 Copy-Item -LiteralPath $kddwRuntime -Destination (Join-Path $Staging 'kddockwidgets-qt62.dll') -Force
 
@@ -819,6 +842,7 @@ foreach ($pattern in @('*.exp', '*.lib', '*.pdb', '*.ilk')) {
 Assert-StagedFile $Staging 'ferrous_qt.exe' 'ferrous_qt.exe'
 Assert-StagedFile $Staging 'ferrous_ffi.dll' 'ferrous_ffi.dll'
 Assert-StagedFile $Staging 'ferrous_tiktok_ffi.dll' 'ferrous_tiktok_ffi.dll'
+Assert-StagedFile $Staging 'ferrous_vst3_ffi.dll' 'ferrous_vst3_ffi.dll'
 Assert-StagedFile $Staging 'WebView2Loader.dll' 'WebView2Loader.dll'
 Assert-StagedFile $Staging 'kddockwidgets-qt62.dll' 'kddockwidgets-qt62.dll'
 Assert-StagedFile $Staging 'com\kdab\dockwidgets\qmldir' 'KDDW QML qmldir'
@@ -891,6 +915,7 @@ Write-Host "  process stayed alive (pid $($evidence.Pid))"
 Write-Host "  KDDW runtime: $($evidence.KddwModule)"
 Write-Host "  FFI runtime : $($evidence.FfiModule)"
 Write-Host "  TikTok FFI  : staged with the FFI payload"
+Write-Host "  VST3 FFI    : staged with the FFI payload"
 Write-Host "  KDDW qmldir : $($evidence.KddwQmlFrom)"
 if ($evidence.KddwQmlFrom -ne 'staging') {
     Write-Host ('  note: this dev build still resolves com.kdab.dockwidgets ' +

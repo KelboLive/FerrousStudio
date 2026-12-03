@@ -4,6 +4,7 @@
 #include "sharedpreviewcontroller.h"
 #include "soundboardstore.h"
 #include "tiktokbridge.h"
+#include "vst3bridge.h"
 #include "webviewhost.h"
 
 #include <kddockwidgets/Config.h>
@@ -281,6 +282,24 @@ int main(int argc, char *argv[])
                                                         ? "available"
                                                         : "missing");
 
+    // VST3 plugin host (ferrous_vst3_ffi.dll). The bridge owns the loaded plugin
+    // and the native editor host; scan runs on the thread pool. Evidence runs
+    // persist the last state document beside the layout fixture, never in the
+    // user profile.
+    Vst3Bridge vst3;
+    const QString vst3State =
+        (restoreMode || benchMode)
+            ? QDir(verifyDir).filePath(QStringLiteral("vst3-state.json"))
+            : QDir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation))
+                  .filePath(QStringLiteral("vst3-state.json"));
+    vst3.setStatePath(vst3State);
+    vst3.setShotsDir(verifyDir);
+    qInfo().noquote() << "vst3 status:" << (vst3.available() ? "available" : "unavailable")
+                      << "| path:" << vst3.libraryPath() << "| ABI:" << vst3.abiVersion()
+                      << "| state:" << QDir::toNativeSeparators(vst3State);
+    if (!vst3.available())
+        qInfo().noquote() << "vst3 detail:" << vst3.detail().split(QLatin1Char('\n')).constFirst();
+
     QQmlApplicationEngine qml;
 
     // KDDockWidgets' shared QtQuick build ships the com/kdab/dockwidgets QML
@@ -311,6 +330,7 @@ int main(int argc, char *argv[])
     qml.rootContext()->setContextProperty(QStringLiteral("soundboardStore"), &soundboard);
     qml.rootContext()->setContextProperty(QStringLiteral("tiktokBridge"), &tiktok);
     qml.rootContext()->setContextProperty(QStringLiteral("tiktokChat"), tiktok.chatModel());
+    qml.rootContext()->setContextProperty(QStringLiteral("vst3Bridge"), &vst3);
     qml.rootContext()->setContextProperty(QStringLiteral("verifyMode"), verifyMode);
     qml.rootContext()->setContextProperty(QStringLiteral("verifyRestoreMode"),
                                           verifyRestoreMode);
@@ -367,6 +387,9 @@ int main(int argc, char *argv[])
 
     const int exitCode = app.exec();
 
+    // editor_close -> plugin_destroy -> editor HWND destroy, all on the GUI
+    // thread, before Qt tears the window down.
+    vst3.shutdown();
     // Close WebView2 while the Qt top-level still exists, then leave COM.
     browser.shutdown();
     // The service shutdown/free runs on a worker; the bridge stays alive until

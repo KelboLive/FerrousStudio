@@ -15,12 +15,14 @@ Rectangle {
     property bool soundboardOpen: false
     property bool tiktokOpen: false
     property bool tiktokChatOpen: false
+    property bool vst3Open: false
 
     signal nativeFallbackToggled(bool value)
     signal browserToggleRequested()
     signal soundboardToggleRequested()
     signal tiktokToggleRequested()
     signal tiktokChatToggleRequested()
+    signal vst3ToggleRequested()
     signal menuOpenChanged(bool open)
     signal saveLayoutRequested()
     signal restoreLayoutRequested()
@@ -300,6 +302,13 @@ Rectangle {
                     checkable: true
                     checked: root.tiktokChatOpen
                     onTriggered: root.tiktokChatToggleRequested()
+                }
+
+                MenuItem {
+                    text: "VST3 plugin dock"
+                    checkable: true
+                    checked: root.vst3Open
+                    onTriggered: root.vst3ToggleRequested()
                 }
 
                 MenuSeparator { }

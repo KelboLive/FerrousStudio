@@ -32,7 +32,7 @@
 namespace {
 
 constexpr const char *kSchema = "ferrous.dock-layout";
-constexpr int kSchemaVersion = 5;
+constexpr int kSchemaVersion = 6;
 constexpr const char *kMainWindowName = "FerrousMain";
 
 QString kddwVersion()
@@ -66,6 +66,8 @@ QString dockTitle(const QString &name)
         return QStringLiteral("TikTok LIVE");
     if (name == QStringLiteral("tiktok-chat"))
         return QStringLiteral("TikTok LIVE Chat");
+    if (name == QStringLiteral("vst3"))
+        return QStringLiteral("VST3");
     return name;
 }
 
@@ -97,7 +99,8 @@ QStringList DockLayoutController::panelNames()
              QStringLiteral("properties"), QStringLiteral("mixer"),
              QStringLiteral("stats"), QStringLiteral("performance"),
              QStringLiteral("browser"), QStringLiteral("soundboard"),
-             QStringLiteral("tiktok"), QStringLiteral("tiktok-chat") };
+             QStringLiteral("tiktok"), QStringLiteral("tiktok-chat"),
+             QStringLiteral("vst3") };
 }
 
 QString DockLayoutController::panelTitle(const QString &name)
@@ -702,6 +705,63 @@ bool DockLayoutController::dockPanel(const QString &name)
     if (dock->isFloating() && !dock->setFloating(false))
         return false;
     return !dock->isFloating();
+}
+
+bool DockLayoutController::activatePanel(const QString &name)
+{
+    auto *dock = KDDockWidgets::DockRegistry::self()->dockByName(name);
+    if (!dock) {
+        setStatus(QStringLiteral("activate failed"),
+                  QStringLiteral("unknown panel '%1'").arg(name));
+        return false;
+    }
+    if (!dock->isOpen())
+        dock->open();
+    for (auto *group : KDDockWidgets::DockRegistry::self()->groups()) {
+        const auto docks = group->dockWidgets();
+        for (int index = 0; index < docks.size(); ++index) {
+            if (docks.at(index) != dock)
+                continue;
+            group->setCurrentTabIndex(index);
+            group->setCurrentDockWidget(dock);
+            qInfo().noquote() << "[layout] activated panel" << name << "tab" << index
+                              << "group current" << group->currentIndex();
+            return dock->isCurrentTab();
+        }
+    }
+    return false;
+}
+
+bool DockLayoutController::resizeFloating(const QString &name, int width, int height)
+{
+    auto *dock = KDDockWidgets::DockRegistry::self()->dockByName(name);
+    if (!dock || !dock->isOpen() || !dock->isFloating()) {
+        setStatus(QStringLiteral("resize failed"),
+                  QStringLiteral("panel '%1' is not floating").arg(name));
+        return false;
+    }
+    QQuickWindow *fallback = nullptr;
+    const QString title = dockTitle(name);
+    for (QWindow *window : QGuiApplication::topLevelWindows()) {
+        auto *quick = qobject_cast<QQuickWindow *>(window);
+        if (!quick || window == rootWindow() || !window->isVisible())
+            continue;
+        if (!fallback)
+            fallback = quick;
+        if (window->title().contains(title, Qt::CaseInsensitive)) {
+            window->resize(width, height);
+            qInfo().noquote() << "[layout] resized floating" << name
+                              << QStringLiteral("%1x%2").arg(width).arg(height);
+            return true;
+        }
+    }
+    if (fallback) {
+        fallback->resize(width, height);
+        qInfo().noquote() << "[layout] resized floating" << name
+                          << QStringLiteral("%1x%2 (title fallback)").arg(width).arg(height);
+        return true;
+    }
+    return false;
 }
 
 int DockLayoutController::panelWidth(const QString &name) const

@@ -71,6 +71,10 @@ public:
     Q_INVOKABLE bool tabPanel(const QString &dock, const QString &into);
     Q_INVOKABLE bool floatPanel(const QString &name, int width = 440, int height = 300);
     Q_INVOKABLE bool dockPanel(const QString &name);
+    // Makes `name` the current tab of its KDDW group (open first if closed).
+    Q_INVOKABLE bool activatePanel(const QString &name);
+    // Resizes the native KDDW floating window that currently holds `name`.
+    Q_INVOKABLE bool resizeFloating(const QString &name, int width, int height);
     // Geometry helper: KDDW's nested OnBottom splits can inherit a collapsed
     // width. The shell measures a panel after first layout and nudges the
     // centre preview to restore the intended default column width.

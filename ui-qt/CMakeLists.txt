@@ -62,6 +62,12 @@ qt_add_executable(ferrous_qt
     tiktokchatmodel.cpp
     tiktokbridge.h
     tiktokbridge.cpp
+    vst3models.h
+    vst3models.cpp
+    vst3editorhost.h
+    vst3editorhost.cpp
+    vst3bridge.h
+    vst3bridge.cpp
 )
 
 set_source_files_properties(Theme.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
@@ -92,6 +98,7 @@ qt_add_qml_module(ferrous_qt
         PadEditor.qml
         TikTokDock.qml
         TikTokChatDock.qml
+        Vst3Panel.qml
         ControlsPanel.qml
         MixerPanel.qml
         StatsPanel.qml
@@ -106,6 +113,7 @@ qt_add_qml_module(ferrous_qt
 target_include_directories(ferrous_qt PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/../crates/ferrous-ffi/include"
     "${CMAKE_CURRENT_SOURCE_DIR}/../crates/ferrous-tiktok-ffi/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../crates/ferrous-vst3-ffi/include"
 )
 
 target_link_libraries(ferrous_qt PRIVATE
@@ -202,6 +210,50 @@ else()
     message(WARNING
         "ferrous_tiktok_ffi.dll not built: the TikTok docks will report "
         "'TikTok bridge unavailable'. Run cargo build --release -p ferrous-tiktok-ffi.")
+endif()
+
+# VST3 plugin host ABI. The dock resolves it with QLibrary; a missing DLL only
+# disables the VST3 panel.
+set(FERROUS_VST3_FFI_DLL
+    "${CMAKE_CURRENT_SOURCE_DIR}/../target/release/ferrous_vst3_ffi.dll")
+if(EXISTS "${FERROUS_VST3_FFI_DLL}")
+    add_custom_command(TARGET ferrous_qt POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${FERROUS_VST3_FFI_DLL}"
+            "$<TARGET_FILE_DIR:ferrous_qt>/ferrous_vst3_ffi.dll"
+        COMMENT "Copying ferrous_vst3_ffi.dll next to ferrous_qt.exe"
+        VERBATIM
+    )
+else()
+    message(WARNING
+        "ferrous_vst3_ffi.dll not built: the VST3 dock will report "
+        "'VST3 bridge unavailable'. Run cargo build --release -p ferrous-vst3-ffi.")
+endif()
+
+# Development-only VST3 bundle: the workspace's test effect is built by
+# `cargo build -p vst3-test-gain` (debug). Stage it as a real bundle under
+# <exe>/vst3-plugins so the dock's default search paths find it offline. It is
+# a test payload, never part of the packaged app (package-qt.ps1 copies files
+# explicitly and does not ship this folder).
+set(FERROUS_VST3_TEST_DLL_DEBUG
+    "${CMAKE_CURRENT_SOURCE_DIR}/../target/debug/vst3_test_gain.dll")
+set(FERROUS_VST3_TEST_DLL_RELEASE
+    "${CMAKE_CURRENT_SOURCE_DIR}/../target/release/vst3_test_gain.dll")
+if(EXISTS "${FERROUS_VST3_TEST_DLL_DEBUG}" OR EXISTS "${FERROUS_VST3_TEST_DLL_RELEASE}")
+    if(EXISTS "${FERROUS_VST3_TEST_DLL_DEBUG}")
+        set(FERROUS_VST3_TEST_DLL "${FERROUS_VST3_TEST_DLL_DEBUG}")
+    else()
+        set(FERROUS_VST3_TEST_DLL "${FERROUS_VST3_TEST_DLL_RELEASE}")
+    endif()
+    add_custom_command(TARGET ferrous_qt POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory
+            "$<TARGET_FILE_DIR:ferrous_qt>/vst3-plugins/FerrousTestGain.vst3/Contents/x86_64-win"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${FERROUS_VST3_TEST_DLL}"
+            "$<TARGET_FILE_DIR:ferrous_qt>/vst3-plugins/FerrousTestGain.vst3/Contents/x86_64-win/FerrousTestGain.vst3"
+        COMMENT "Staging the Ferrous test VST3 bundle"
+        VERBATIM
+    )
 endif()
 
 set_target_properties(ferrous_qt PROPERTIES

@@ -13,7 +13,7 @@ import com.kdab.dockwidgets 2.0 as KDDW
 //
 // KDDW panel ids are the stable manifest used by docklayoutcontroller.*:
 //   scenes, sources, preview, controls, properties, mixer, stats, performance,
-//   browser, soundboard, tiktok, tiktok-chat
+//   browser, soundboard, tiktok, tiktok-chat, vst3
 //
 // The Browser dock (Custom Browser Dock in the egui app) is a WebView2 child
 // HWND over browserArea. It is declared but closed in the default layout and
@@ -84,6 +84,7 @@ ApplicationWindow {
     // View → TikTok LIVE / TikTok LIVE Chat reflect the docks' open state.
     readonly property bool tiktokOpen: tiktokDw.isOpen
     readonly property bool tiktokChatOpen: tiktokChatDw.isOpen
+    readonly property bool vst3Open: vst3Dw.isOpen
     property bool viewMenuOpen: false
 
     // Native WebView2 airspace guard: in-scene QML cannot draw over the child
@@ -93,6 +94,19 @@ ApplicationWindow {
     Binding {
         target: browserBridge
         property: "covered"
+        value: root.collectionEvidenceVisible
+               || root.toastText !== ""
+               || root.viewMenuOpen
+               || previewPanel.overlayItemOpen
+    }
+
+    // The VST3 editor is a native child HWND over `vst3Panel.editorItem`, so it
+    // has the same airspace rule as the browser: hide it while a root-level
+    // in-scene overlay or the View menu is open. Native popups (QML Menu/Dialog
+    // on the default window path) are separate HWNDs and may overlap normally.
+    Binding {
+        target: vst3Bridge
+        property: "editorCovered"
         value: root.collectionEvidenceVisible
                || root.toastText !== ""
                || root.viewMenuOpen
@@ -117,6 +131,10 @@ ApplicationWindow {
                                Qt.size(340, 0));
         dockArea.addDockWidget(propertiesDw, KDDW.KDDockWidgets.Location_OnBottom, controlsDw,
                                Qt.size(340, 300));
+        // VST3 lives as a second tab in the Properties group (the egui
+        // Properties panel has no VST3 surface). Keep Properties current.
+        propertiesDw.addDockWidgetAsTab(vst3Dw);
+        propertiesDw.setAsCurrentTab();
         // Browser lives as a closed tab in the Controls group: out of the
         // default layout, but reopening from View restores it in place.
         controlsDw.addDockWidgetAsTab(browserDw);
@@ -420,6 +438,7 @@ ApplicationWindow {
             soundboardOpen: root.soundboardOpen
             tiktokOpen: root.tiktokOpen
             tiktokChatOpen: root.tiktokChatOpen
+            vst3Open: root.vst3Open
             onNativeFallbackToggled: function (value) {
                 root.nativeFallback = value
             }
@@ -449,6 +468,14 @@ ApplicationWindow {
                     tiktokChatDw.close()
                 else
                     tiktokChatDw.open()
+            }
+            onVst3ToggleRequested: {
+                if (vst3Dw.isOpen)
+                    vst3Dw.close()
+                else {
+                    vst3Dw.open()
+                    dockLayout.activatePanel("vst3")
+                }
             }
             onSaveLayoutRequested: dockLayout.save()
             onRestoreLayoutRequested: dockLayout.restore()
@@ -609,6 +636,18 @@ ApplicationWindow {
                     id: tiktokChatPanel
                 }
             }
+
+            KDDW.DockWidget {
+                id: vst3Dw
+                uniqueName: "vst3"
+                title: "VST3"
+                objectName: "dw-vst3"
+
+                Vst3Panel {
+                    id: vst3Panel
+                    dockFloating: vst3Dw.isFloating
+                }
+            }
         }
 
         StatusBar {
@@ -629,6 +668,9 @@ ApplicationWindow {
         // Browser dock: attach the placeholder; WebView2 starts lazily the
         // first time the dock becomes visible (View → Browser).
         browserBridge.attach(root, browserPanel.browserItem)
+        // VST3 editor host: the placeholder is only a rectangle; the native
+        // child HWND follows it once a plugin editor is opened.
+        vst3Bridge.attachEditor(root, vst3Panel.editorItem)
 
         // Soundboard stub: restore the persisted pad model in normal and
         // restore runs. --verify starts empty so its fixture is deterministic.
@@ -1204,6 +1246,188 @@ ApplicationWindow {
                 previewBridge.capture("42-tiktok-closed")
                 break
             case 72:
+                // VST3 plugin dock: a tab in the Properties group, floated for a
+                // usable editor/parameter layout. The scan runs on the worker
+                // thread; the next case waits for it.
+                if (!vst3Dw.isOpen)
+                    vst3Dw.open()
+                dockLayout.activatePanel("vst3")
+                if (!dockLayout.floatPanel("vst3", 1180, 700))
+                    console.warn("[verify] float vst3 failed:", dockLayout.lastError)
+                root.verifyWaitTicks = 0
+                vst3Bridge.rescan()
+                console.log("[verify] vst3 scan started | available:", vst3Bridge.available,
+                            "| dll:", vst3Bridge.libraryPath)
+                break
+            case 73:
+                if (vst3Bridge.scanning && root.verifyWaitTicks < 30) {
+                    root.verifyWaitTicks += 1
+                    root.verifyStep = 72 // re-enter case 73 on the next tick
+                } else {
+                    console.log("[verify] vst3 scan:", vst3Bridge.scanStatus,
+                                "| plugins:", vst3Bridge.pluginCount,
+                                "| paths:", vst3Bridge.searchPathText)
+                    for (let i = 0; i < vst3Bridge.pluginCount; ++i) {
+                        const entry = vst3Bridge.plugin(i)
+                        console.log("[verify] vst3 plugin", i, "|", entry.name,
+                                    "|", entry.vendor, "|", entry.category)
+                    }
+                }
+                break
+            case 74:
+                // The workspace test effect: loads, exposes Gain/Invert Phase,
+                // no programs. Its edit controller returns a null view, so the
+                // "Open editor" path must fail cleanly in the next case.
+                {
+                    const testIndex = vst3Bridge.findPlugin("Ferrous Studio Test Gain")
+                    if (testIndex >= 0) {
+                        vst3Bridge.selectIndex(testIndex)
+                        console.log("[verify] vst3 test load:", vst3Bridge.loadSelected(),
+                                    "| params:", vst3Bridge.paramCount,
+                                    "| programs:", vst3Bridge.programCount,
+                                    "| hasEditor:", vst3Bridge.hasEditor)
+                    }
+                    dockLayout.captureFloating(verifyDir + "/45-vst3-panel.png")
+                    dockLayout.captureRoot(verifyDir + "/45b-vst3-panel-root.png")
+                }
+                break
+            case 75:
+                // Editor-without-a-view: hasEditor is true for a controller, but
+                // editor_open fails. The dock keeps the plugin loaded and shows
+                // the reason; no window is left behind.
+                if (vst3Bridge.loaded) {
+                    const opened = vst3Bridge.openEditor()
+                    console.log("[verify] vst3 no-view editor:", opened,
+                                "|", vst3Bridge.editorError,
+                                "| state:", vst3Bridge.stateStatus)
+                    vst3Bridge.closeEditor()
+                }
+                dockLayout.captureFloating(verifyDir + "/46-vst3-no-editor.png")
+                break
+            case 76:
+                // Real plugin with a view (Klanghelm MJUCjr is installed on this
+                // machine; otherwise this case logs "not found" and continues).
+                {
+                    const realIndex = vst3Bridge.findPlugin("MJUC")
+                    if (realIndex >= 0) {
+                        vst3Bridge.selectIndex(realIndex)
+                        console.log("[verify] vst3 real load:", vst3Bridge.loadSelected(),
+                                    "|", vst3Bridge.pluginName,
+                                    "| params:", vst3Bridge.paramCount,
+                                    "| programs:", vst3Bridge.programCount,
+                                    "| hasEditor:", vst3Bridge.hasEditor)
+                    } else {
+                        console.warn("[verify] vst3: no plugin with an editor found")
+                    }
+                    if (vst3Bridge.loaded) {
+                        const before = vst3Bridge.param(0)
+                        if (before && before.paramId !== undefined)
+                            vst3Bridge.setParam(before.paramId, 0.75)
+                        const saved = vst3Bridge.saveState()
+                        const savedValue = vst3Bridge.param(0).value
+                        if (before && before.paramId !== undefined)
+                            vst3Bridge.setParam(before.paramId, 0.25)
+                        const changed = vst3Bridge.param(0)
+                        const restored = vst3Bridge.loadState()
+                        const after = vst3Bridge.param(0)
+                        console.log("[verify] vst3 state:", saved, restored,
+                                    "|", before ? before.paramName : "n/a",
+                                    "saved:", savedValue,
+                                    "changed:", changed ? changed.value : -1,
+                                    "restored:", after ? after.value : -1,
+                                    "| file:", vst3Bridge.statePath)
+                    }
+                }
+                break
+            case 77:
+                if (vst3Bridge.loaded) {
+                    const opened = vst3Bridge.openEditor()
+                    console.log("[verify] vst3 editor open:", opened,
+                                "| status:", vst3Bridge.editorStatus,
+                                "| size:", vst3Bridge.editorSizeText,
+                                "| dpi:", vst3Bridge.editorDpiText,
+                                "| resizable:", vst3Bridge.editorResizable)
+                }
+                break
+            case 78:
+                if (vst3Bridge.editorOpen) {
+                    vst3Bridge.captureWindow(verifyDir + "/47-vst3-editor.png")
+                    vst3Bridge.captureEditor(verifyDir + "/47b-vst3-editor-host.png")
+                    dockLayout.captureFloating(verifyDir + "/47c-vst3-editor-dock.png")
+                    console.log("[verify] vst3 editor:", vst3Bridge.editorSizeText,
+                                "| mapping:", vst3Bridge.editorMappingText,
+                                "| floating:", vst3Bridge.editorFloating)
+                }
+                break
+            case 79:
+                // Floating-window resize: the placeholder moves and the plugin
+                // receives editor_set_size in device pixels.
+                if (!dockLayout.resizeFloating("vst3", 1000, 620))
+                    console.warn("[verify] resize floating vst3 failed:", dockLayout.lastError)
+                break
+            case 80:
+                vst3Bridge.refreshEditorGeometry()
+                vst3Bridge.captureWindow(verifyDir + "/48-vst3-editor-resized.png")
+                console.log("[verify] vst3 editor resized:", vst3Bridge.editorMappingText,
+                            "|", vst3Bridge.editorSizeText)
+                break
+            case 81:
+                // Re-dock the VST3 guest while its editor is open: the owned host
+                // HWND is reparented to the main window. Tab it into the larger
+                // Preview group so the evidence shows a usable placeholder.
+                if (!dockLayout.tabPanel("vst3", "preview"))
+                    console.warn("[verify] tab vst3 into preview failed:", dockLayout.lastError)
+                dockLayout.activatePanel("vst3")
+                root.width = 1280
+                root.height = 760
+                break
+            case 82:
+                vst3Bridge.refreshEditorGeometry()
+                vst3Bridge.captureWindow(verifyDir + "/49-vst3-editor-docked.png")
+                console.log("[verify] vst3 editor docked:", vst3Bridge.editorMappingText,
+                            "| floating:", vst3Bridge.editorFloating,
+                            "| open:", vst3Bridge.editorOpen)
+                break
+            case 83:
+                vst3Bridge.closeEditor()
+                root.width = 1440
+                root.height = 860
+                if (!dockLayout.tabPanel("vst3", "properties"))
+                    console.warn("[verify] tab vst3 back into properties failed:",
+                                 dockLayout.lastError)
+                dockLayout.activatePanel("vst3")
+                console.log("[verify] vst3 editor closed:", !vst3Bridge.editorOpen)
+                break
+            case 84:
+                // Give the reparent/resize one frame before grabbing the root.
+                dockLayout.captureRoot(verifyDir + "/50-vst3-editor-closed.png")
+                if (vst3Dw.isOpen)
+                    vst3Dw.close()
+                dockLayout.save()
+                console.log("[verify] vst3 closed:", !vst3Dw.isOpen,
+                            "| layout:", dockLayout.statusText,
+                            "| version:", dockLayout.layoutVersion)
+                break
+            case 85:
+                dockLayout.captureRoot(verifyDir + "/51-vst3-closed.png")
+                break
+            case 86:
+                // Close/reopen evidence: the tab comes back inside the Properties
+                // group; activating is deferred one tick so KDDW's tab bar exists.
+                vst3Dw.open()
+                break
+            case 87:
+                dockLayout.activatePanel("vst3")
+                break
+            case 88:
+                dockLayout.captureRoot(verifyDir + "/52-vst3-reopened.png")
+                console.log("[verify] vst3 reopened:", vst3Dw.isOpen,
+                            "| floating:", vst3Dw.isFloating)
+                break
+            case 89:
+                if (vst3Dw.isOpen)
+                    vst3Dw.close()
+                dockLayout.save()
                 verifyTimer.stop()
                 Qt.quit()
                 break
@@ -1329,8 +1553,39 @@ ApplicationWindow {
                 }
                 break
             case 7:
-                if (!verifyBadMode && tiktokChatDw.isOpen)
-                    tiktokChatDw.close()
+                // VST3 tab restored (saved closed): reopen it, restore the state
+                // document written by --verify, and float it for the capture.
+                if (!verifyBadMode) {
+                    if (tiktokChatDw.isOpen)
+                        tiktokChatDw.close()
+                    if (!vst3Dw.isOpen)
+                        vst3Dw.open()
+                    dockLayout.activatePanel("vst3")
+                    const restored = vst3Bridge.loadState()
+                    console.log("[verify-restore] vst3 state:", restored,
+                                "| plugin:", vst3Bridge.pluginName,
+                                "| params:", vst3Bridge.paramCount,
+                                "| editor:", vst3Bridge.hasEditor,
+                                "|", vst3Bridge.stateStatus,
+                                "| file:", vst3Bridge.statePath)
+                    if (!dockLayout.floatPanel("vst3", 1180, 700))
+                        console.warn("[verify-restore] float vst3 failed:",
+                                     dockLayout.lastError)
+                }
+                break
+            case 8:
+                if (!verifyBadMode) {
+                    dockLayout.captureFloating(verifyDir + "/52-vst3-restored.png")
+                    dockLayout.captureRoot(verifyDir + "/52b-vst3-restored-root.png")
+                    console.log("[verify-restore] vst3 dock:", vst3Dw.isOpen,
+                                "floating:", vst3Dw.isFloating,
+                                "loaded:", vst3Bridge.loaded,
+                                "params:", vst3Bridge.paramCount)
+                }
+                break
+            case 9:
+                if (!verifyBadMode && vst3Dw.isOpen)
+                    vst3Dw.close()
                 restoreVerifyTimer.stop()
                 Qt.quit()
                 break

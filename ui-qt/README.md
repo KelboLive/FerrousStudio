@@ -18,9 +18,11 @@ closed-by-default **Browser** dock (View → Browser) that hosts a live WebView2
 page, the closed-by-default **Soundboard** dock (View → Soundboard) that hosts
 the 4×4 pad grid and inline pad editor, and the closed-by-default **TikTok
 LIVE** / **TikTok LIVE Chat** docks (View → …) that talk to the headless TikTok
-service through `ferrous_tiktok_ffi.dll`. Panels can be tabbed together,
-floated into real native windows, split arbitrarily, and re-docked by dragging.
-A versioned `ferrous.dock-layout` envelope persists the workspace.
+service through `ferrous_tiktok_ffi.dll`. The **VST3** tab in the Properties
+group hosts a plugin through `ferrous_vst3_ffi.dll` (scan, parameters, programs,
+state and the plugin's own editor in a native child window). Panels can be tabbed
+together, floated into real native windows, split arbitrarily, and re-docked by
+dragging. A versioned `ferrous.dock-layout` envelope persists the workspace.
 
 Scenes, Sources and Properties are **engine-backed**: `EngineBridge` parses
 `ferrous_engine_collection_json()` into `scenes`/`sources`, and the panels call
@@ -63,6 +65,12 @@ every other control works.
   the server/key to the engine stream output; the key is wiped and never
   logged. A missing DLL disables the docks and leaves the rest of the shell
   untouched.
+- VST3: `Vst3Bridge` loads `ferrous_vst3_ffi.dll` with `QLibrary`, scans on the
+  worker thread, loads one plugin, mirrors parameters/programs into bounded
+  models, saves/restores state and hosts the plugin's own editor in a dedicated
+  Win32 child HWND (`Vst3EditorHost`). The editor closes before the plugin is
+  destroyed; a missing DLL or a plugin without a view only disables the VST3
+  tab. See “VST3 plugin dock”.
 
 ## Build
 
@@ -150,6 +158,17 @@ cargo build --release -p ferrous-tiktok-ffi
 copy /Y target\release\ferrous_tiktok_ffi.dll ui-qt\build\
 ```
 
+The VST3 tab needs `ferrous_vst3_ffi.dll` and, for offline evidence, the test
+bundle staged under `ui-qt\build\vst3-plugins`. CMake copies both when present:
+
+```bat
+cargo build --release -p ferrous-vst3-ffi
+cargo build -p vst3-test-gain
+copy /Y target\release\ferrous_vst3_ffi.dll ui-qt\build\
+```
+
+A missing VST3 DLL is non-fatal (the dock reports “VST3 bridge unavailable”).
+
 ## Deploy and run
 
 ```bat
@@ -197,7 +216,7 @@ ui-qt\build\ferrous_qt.exe 2> ui-qt\build\stderr.log
 
 ## Docking (KDDockWidgets 2.5.1)
 
-`Main.qml` declares a `KDDW.DockingArea` with `uniqueName: "FerrousMain"` and twelve
+`Main.qml` declares a `KDDW.DockingArea` with `uniqueName: "FerrousMain"` and thirteen
 `KDDW.DockWidget`s. The stable panel manifest is:
 
 | id | title | default position | content |
@@ -206,7 +225,8 @@ ui-qt\build\ferrous_qt.exe 2> ui-qt\build\stderr.log
 | `sources` | Sources | left, below Scenes (300 px) | `SourcesPanel` (active scene list) |
 | `preview` | Preview | centre | `PreviewPanel` (`TextureItem` + `previewArea`) |
 | `controls` | Controls | right split (340 px) | `ControlsPanel` (Video/Audio/Output tabs) |
-| `properties` | Properties | right, below Controls (300 px) | `PropertiesPanel` (selected source) |
+| `properties` | Properties | right, below Controls (300 px) | `PropertiesPanel` (selected source) + `vst3` tab |
+| `vst3` | VST3 | tab in the Properties group | `Vst3Panel` (plugin picker/scan, parameters, programs, state, embedded editor) |
 | `mixer` | Mixer | bottom split | `MixerPanel` |
 | `stats` | Stats | tabbed bottom-right | `StatsPanel` placeholder |
 | `performance` | Performance | tabbed bottom-right | `PerformancePanel` placeholder |
@@ -223,7 +243,7 @@ preview centre
 ├─ scenes left (250 px)
 │  └─ sources below (300 px)
 ├─ controls right (340 px)
-│  └─ properties below (300 px)
+│  └─ properties below (300 px), with the vst3 tab
 ├─ mixer bottom (195 px)
 │  └─ stats + performance tabbed right (300 px)
 
@@ -253,7 +273,7 @@ versioned envelope; the raw `LayoutSaver` JSON is a *projection* inside it:
 ```json
 {
   "schema": "ferrous.dock-layout",
-  "schemaVersion": 5,
+  "schemaVersion": 6,
   "app": "FerrousStudio",
   "kddwVersion": "2.5.1",
   "qtVersion": "6.8.3",
@@ -297,6 +317,11 @@ versioned envelope; the raw `LayoutSaver` JSON is a *projection* inside it:
   tab in the bottom-right group). Both are saved as closed-dock entries and
   reopened from View. A v4 (or older) envelope is refused before restore and
   the default layout is kept; the old projection has no TikTok docks.
+- **Schema v6**: the manifest grew to thirteen panels with `vst3` (VST3), a tab
+  in the Properties group. The default layout leaves it open as the second tab
+  and keeps Properties current; closing it records a closed-dock entry that
+  View → VST3 plugin reopens. A v5 (or older) envelope is refused before
+  restore and the default layout is kept; the old projection has no VST3 dock.
 - **Atomic write**: `QSaveFile`; `layoutVersion` increments on every save.
 - **Save/load timing**: normal runs save on `aboutToQuit`; evidence runs save
   explicitly at the point they want captured. `--verify` does not auto-save on
@@ -305,7 +330,7 @@ versioned envelope; the raw `LayoutSaver` JSON is a *projection* inside it:
   (`2.5.1`), `serializationVersion == 3`, main window `FerrousMain`, the
   `allDockWidgets` set equals the panel manifest, no duplicate/unknown ids in
   frames or closed docks, valid `currentTabIndex`, and the workspace manifest
-  contains exactly the twelve known panel ids. Unknown ids are refused before
+  contains exactly the thirteen known panel ids. Unknown ids are refused before
   `restoreLayout()` is called.
 - **Defensive restore / rollback**: `LayoutSaver::restoreLayout()` is not
   transactional in 2.5.1. The adapter snapshots the current layout first,
@@ -774,7 +799,7 @@ headless service from `crates/ferrous-tiktok-ffi` (C ABI, header
 
 Both are added as **closed tabs** in `buildDefaultLayout()` (TikTok LIVE in the
 Controls group, the chat in the bottom-right group) and are opened from **View**
-in the toolbar. Closing them records `"open": false` in the schema-v5 envelope;
+in the toolbar. Closing them records `"open": false` in the schema-v6 envelope;
 `--verify-restore` proves the entries come back and reopen.
 
 ### Bridge and DLL lookup
@@ -801,7 +826,7 @@ Build the DLL before the shell so CMake stages it next to the exe:
 ```powershell
 cargo build --release -p ferrous-tiktok-ffi
 cargo build --release -p ferrous-ffi
-pwsh -File tools/package-qt.ps1        # now requires and stages both DLLs
+pwsh -File tools/package-qt.ps1        # now requires and stages all three FFI DLLs
 ```
 
 ### Handle, settings and events
@@ -913,6 +938,234 @@ Current limits: a public @handle is required to watch a room; the room feed
 needs the account to be live; gift art is not downloaded; title/category/mature
 edits during an open room are sent to the service but TikTok/Streamlabs decide
 whether they show in the already-created room.
+
+## VST3 plugin dock
+
+The egui app's Properties panel has no VST3 surface, so the Qt shell adds a
+dedicated **`vst3`** panel (title **VST3**, objectName `dw-vst3`) as the second
+tab of the **Properties** group. The default layout keeps Properties current;
+**View → VST3 plugin dock** closes/reopens it. Adding a panel bumped the dock
+envelope to **schema v6** (thirteen panels).
+
+`Vst3Panel.qml` owns the picker/scan UI, the parameter list, the program
+selector, state save/load and the editor placeholder. The C++ side is split in
+three files:
+
+| File | Role |
+|---|---|
+| `vst3bridge.h/.cpp` | loads `ferrous_vst3_ffi.dll`, resolves the ABI, worker-thread scan, plugin lifetime, params/programs/state, editor orchestration |
+| `vst3models.h/.cpp` | bounded `Vst3PluginModel` (400 rows) and `Vst3ParamModel` (1024 rows) |
+| `vst3editorhost.h/.cpp` | the Win32 child HWND that hosts the plugin's own editor |
+
+### Build and payload
+
+```powershell
+cargo build --release -p ferrous-vst3-ffi   # ferrous_vst3_ffi.dll
+cargo build -p vst3-test-gain               # test bundle payload (debug)
+cmake --build ui-qt\build                   # copies both next to the exe
+pwsh -File tools/package-qt.ps1             # stages ferrous_vst3_ffi.dll
+```
+
+CMake copies `target\release\ferrous_vst3_ffi.dll` next to `ferrous_qt.exe` and
+stages the workspace test effect as a real bundle at
+`<exe>\vst3-plugins\FerrousTestGain.vst3\Contents\x86_64-win\`. That bundle is a
+development payload; `package-qt.ps1` copies files explicitly and does not ship
+the folder. `package-qt.ps1` asserts that the staged process loaded
+`ferrous_vst3_ffi.dll` from the staging directory and that the Qt log references
+it.
+
+### DLL lookup, ABI and scan paths
+
+`Vst3Bridge` loads the DLL with `QLibrary` (PreventUnloadHint) in this order:
+
+1. `FERROUS_VST3_DLL` (file or directory)
+2. `<exe dir>\ferrous_vst3_ffi.dll`
+3. `<exe dir>\..\..\target\release\ferrous_vst3_ffi.dll`
+4. `<exe dir>\..\..\target\debug\ferrous_vst3_ffi.dll`
+5. `<cwd>\target\release\ferrous_vst3_ffi.dll`
+
+Every entry point is resolved explicitly and `ferrous_vst3_abi_version()` must
+equal `0x00010000`. A missing or incomplete DLL is **not fatal**: `available`
+is false, `detail` lists the candidates and the build command, and the rest of
+the shell is unchanged (verified by renaming the DLL: the process still exits
+0 and the dock reports "VST3 bridge unavailable").
+
+Search paths are `ferrous_vst3_default_search_paths_json()`, plus
+`FERROUS_VST3_PATHS` (semicolon-separated, optional), plus
+`<exe dir>\vst3-plugins` when it exists. `rescan()` builds the JSON array and
+runs `ferrous_vst3_scan_json` on the **Qt thread pool**; the GUI thread only
+parses the returned JSON and fills `Vst3PluginModel`. A bad bundle is reported
+in `errors` and never fails the scan. Every returned `char*` is released with
+`ferrous_vst3_string_free`; strings are never `free()`d.
+
+### Bridge API (QML context property `vst3Bridge`)
+
+| Area | Surface |
+|---|---|
+| Availability | `available`, `loaded`, `libraryPath`, `abiVersion`, `detail`, `lastError` |
+| Scan | `scanning`, `scanStatus`, `pluginCount`, `plugins` (model), `selectedIndex`, `selectedLabel`, `searchPathText`, `rescan()`, `scanPaths(list)`, `selectIndex(i)`, `findPlugin(text)` |
+| Load | `loadSelected()`, `loadPluginAt(i)`, `unload()`, `pluginName`, `pluginVendor`, `pluginCategory`, `pluginPath`, `pluginCid`, `hasEditor`, `editorAvailable`, `editorError` |
+| Parameters | `paramCount`, `params` (model), `param(row)`, `setParam(id, value)`, `refreshParams()` |
+| Programs | `programCount`, `programs`, `currentProgram`, `programListName`, `hasPrograms()`, `setProgram(i)` |
+| State | `statePath`, `stateStatus`, `saveState()`, `loadState()`, `saveStateTo(path)`, `loadStateFrom(path)` |
+| Editor | `attachEditor(window, item)`, `openEditor()`, `closeEditor()`, `editorOpen`, `editorCovered`, `editorFloating`, `editorResizable`, `editorStatus`, `editorSizeText`, `editorDpiText`, `editorMappingText`, `captureEditor(file)`, `captureWindow(file)` |
+
+The models cap their rows so a plugin with thousands of parameters or a folder
+with hundreds of bundles cannot grow the QML model without bound. Parameter
+`value`/`default` are normalised 0..1, exactly as the ABI returns them.
+
+`Vst3Panel` renders:
+
+- a slider per parameter; `steps == 0` is continuous, `steps == 1` is a
+  two-position toggle, `steps = n` snaps to `n + 1` positions;
+- `read_only` parameters stay visible but disabled;
+- the plugin's `display` string (dB, %, Off/On) next to the slider;
+- a **PROGRAM** selector; the installed plugins here expose no factory
+  programs, so it shows `no factory programs` (the code path is the same one a
+  program-bearing plugin uses, and `ferrous_vst3_plugin_set_program` is wired);
+- **Save state** / **Load state**, which write `ferrous.vst3-state` schema 1:
+
+```json
+{ "schema": "ferrous.vst3-state", "schemaVersion": 1,
+  "plugin": { "name": "MJUCjr", "vendor": "Klanghelm",
+              "path": "C:\\Program Files\\Common Files\\VST3\\MJUCjr.vst3",
+              "cid": "4D45366554A6D6A6A75636A72800000" },
+  "state": "…" }
+```
+
+Loading state uses the ABI's only restore path: close the editor, destroy the
+handle, call `ferrous_vst3_plugin_load(..., state, ...)` again. Normal runs
+use `%APPDATA%\Ferrous\Ferrous Studio Qt Shell\vst3-state.json`; evidence runs
+use `<verify-dir>\vst3-state.json`. A parameter round-trip is asserted by
+`--verify` (saved 0.75 → changed 0.25 → restored 0.75).
+
+### Editor host: lifetime, geometry, DPI, focus
+
+`Vst3EditorHost` creates one plain Win32 child window
+(`FerrousVst3EditorHost`, `WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS`) and
+makes it the parent passed to `ferrous_vst3_editor_open`. The plugin's view is
+a child of *our* window, not of Qt's top-level, which is why the guest can be
+floated and re-docked without invalidating the view.
+
+Rules:
+
+- **GUI thread only.** `editor_open/close/is_open/get_size/can_resize/set_size/
+  set_dpi_scale` are called from QML slots/timers/event filters on the GUI
+  thread. The plugin resize callback only posts a queued move/resize, so no
+  window (and never `editor_close`/`plugin_destroy`) is touched from inside the
+  plugin's call.
+- **Never destroy an open editor.** `loadInternal`, `unload`, state load,
+  `shutdown()` and the destructor all call `editor_close` before
+  `ferrous_vst3_plugin_destroy`.
+- **Physical pixels.** The placeholder scene rect is mapped with
+  `QQuickItem::mapRectToScene()` and multiplied by
+  `QQuickWindow::effectiveDevicePixelRatio()`; the HWND position/size and the
+  `editor_set_size` arguments are device pixels.
+- **Clipping.** `SetWindowRgn` clips the editor HWND to the placeholder rect, so
+  a fixed-size editor narrower than the plugin cannot paint over neighbouring
+  QML. The plugin keeps its own size; the extra area is clipped, not squashed.
+- **Resize.** A resizable editor receives `editor_set_size` whenever the
+  placeholder's physical size changes; the `applied` size becomes the HWND
+  size. Fixed-size editors ignore it and keep their initial size.
+- **DPI.** DPR changes (screen change or window move) call
+  `editor_set_dpi_scale`, then `editor_get_size`; `E_UNSUPPORTED` keeps the
+  existing size. `editor_open` also receives the current DPR.
+- **Focus.** Clicking a QML item while the plugin owns Win32 focus calls
+  `SetFocus(Qt top-level)`. Closing/hiding the editor returns focus to Qt. IME,
+  clipboard, drag/drop and accessibility routing are not implemented.
+- **Airspace.** The child HWND composites above every in-scene QML item. The
+  `editorCovered` binding hides it while the engine toast, the collection
+  evidence card, the View menu or a Preview item popup is open, and returns
+  focus to Qt. Native popup windows (Menu/Dialog) are separate HWNDs and may
+  overlap normally. All chrome stays outside `editorItem`.
+- **Float / re-dock.** On `QQuickItem::windowChanged` the host calls `SetParent`
+  on its own HWND, rebinds the window signals and re-applies the physical-pixel
+  rect. `--verify` floats the VST3 dock (editor 721×296 at 798×459 placeholder),
+  resizes the float to 1000×620, then tabs it into the Preview group while the
+  editor is open (`49-vst3-editor-docked.png`). No view is recreated.
+- **Small placeholder.** If **Open editor** is pressed while the placeholder is
+  under 520×320 logical px, the panel floats the dock at 1180×700 (or resizes
+  an existing float) before calling `editor_open`, so a fixed-size plugin is not
+  attached to a 160×26 sliver.
+- **No editor.** A plugin can report `hasEditor == 1` (it has an edit
+  controller) and still return a null view from `createView`. `editor_open`
+  then fails with `FERROUS_VST3_E_EDITOR`; the bridge keeps the plugin loaded,
+  clears `editorAvailable`, shows the reason and leaves no HWND behind. The
+  workspace test gain exercises exactly that path. A controller-less plugin
+  reports `hasEditor == 0` and the action is disabled.
+
+### Verification
+
+The `--verify` run (this build) scans the default VST3 folders plus the staged
+test bundle on the worker thread and logs:
+
+```text
+[vst3] loaded …\ferrous_vst3_ffi.dll | ABI 0x00010000 | ferrous-vst3-ffi 1.1.6
+[vst3] search paths: C:/Program Files/Common Files/VST3; …; …/vst3-plugins
+[vst3] scan finished: 2 plugin(s) · 0 error(s)
+qml: [verify] vst3 plugin 0 | MJUCjr | Klanghelm | Fx|Dynamics
+qml: [verify] vst3 plugin 1 | Ferrous Studio Test Gain | Ferrous Studio |
+qml: [verify] vst3 test load: true | params: 2 | programs: 0 | hasEditor: true
+qml: [verify] vst3 no-view editor: false | editor_open returned -4: the plugin has no editor
+qml: [verify] vst3 real load: true | MJUCjr | params: 6 | programs: 0 | hasEditor: true
+qml: [verify] vst3 state: true true | Compress saved: 0.75 changed: 0.25 restored: 0.75
+[vst3] editor opened 721x296 device px | DPR 1.00 | resizable no | HWND …
+qml: [verify] vst3 editor: editor 721×296 px | mapping: 798×459 px @ (365,207) · DPR 1.00
+qml: [verify] vst3 editor resized: 618×379 px @ (365,207) · DPR 1.00 | editor 721×296 px
+qml: [verify] vst3 editor docked: 372×232 px @ (588,297) · DPR 1.00 | floating: false | open: true
+[vst3] editor_close returned 0
+qml: [verify] vst3 closed: true | layout: saved ferrous-dock-layout.json layout v5
+```
+
+Evidence screenshots in `ui-qt\build\verify\`:
+
+| File | Shows |
+|---|---|
+| `45-vst3-panel.png` / `45b-…-root.png` | VST3 dock floated at 1180×700; the workspace test effect selected and loaded, 2 parameters, no programs, "Open editor" enabled |
+| `46-vst3-no-editor.png` | The no-view case: `editor_open -4`, plugin still loaded, no child window left behind |
+| `47-vst3-editor.png` | **Key image**: Klanghelm MJUCjr's own editor embedded in the floating VST3 dock, full 721×296 device-pixel view; parameters beside it |
+| `47b-vst3-editor-host.png` | `PrintWindow` of the owned editor HWND alone (the plugin's view) |
+| `47c-vst3-editor-dock.png` | The floating dock (QML side) while the native editor is embedded |
+| `48-vst3-editor-resized.png` | After resizing the float to 1000×620: mapping follows (618×379), fixed-size editor keeps 721×296 |
+| `49-vst3-editor-docked.png` | **Re-dock evidence**: VST3 tabbed into the Preview group; `SetParent` moved the owned HWND to the main window, editor still open |
+| `50-vst3-editor-closed.png` | Editor closed (airspace restored, no native window) |
+| `51-vst3-closed.png` | VST3 dock closed before the schema-v6 envelope save |
+| `52-vst3-reopened.png` | Close/reopen evidence: View → VST3 plugin dock reopens the tab in Properties (KDDW keeps the previous tab highlight; see Known limits) |
+| `52-vst3-restored.png` / `52b-…-root.png` | **Persistence**: fresh `--verify-restore` process reopens the dock and restores `vst3-state.json` (MJUCjr, 6 parameters) |
+
+The restore run loads the state document without scanning:
+
+```text
+qml: [verify-restore] vst3 state: true | plugin: MJUCjr | params: 6
+                    | editor: true | restored 498 chars from vst3-state.json
+qml: [verify-restore] vst3 dock: true floating: true loaded: true params: 6
+```
+
+### Current limits
+
+- **Mixed DPI.** `set_dpi_scale` is driven by the containing `QQuickWindow`'s
+  effective DPR and exercised only at 100% in this run. Per-monitor DPI changes
+  while a plugin editor is open, and plugins that refuse rescaling, are logged
+  but need a real two-monitor check.
+- **Crash isolation.** Plugin code runs in-process. A crashing plugin takes the
+  shell with it (the README recommends a helper process for hostile bundles).
+  Scanning is off the GUI thread, but a scan that crashes still crashes the
+  process.
+- **Programs.** None of the plugins present on this machine expose factory
+  programs; the selector path (`programs_json` → `set_program`) is wired but
+  only its empty state is shown.
+- **Fixed-size editors** keep the size the plugin asked for and are clipped to
+  the placeholder when the dock is smaller. There is no automatically scaled
+  host; resize or float the dock.
+- **Focus/input edge cases.** IME, clipboard, drag/drop, accessibility and
+  plugins that expect every `WM_KEYDOWN` before the shell still need per-plugin
+  validation (risk #7 in `docs/QT-UI-INVENTORY.md`).
+- **No editor view.** A plugin whose `createView` returns null is treated as
+  "no editor" even if `has_editor` reports a controller; the reason is shown and
+  nothing is leaked.
+- **Programs/state are per plugin instance.** Restoring state reloads the
+  plugin (the ABI has no separate `set_state`); this is intentional, and the
+  editor is closed first.
 
 ## Engine DLL lookup order
 
@@ -1114,10 +1367,15 @@ is opened, a pad is patched), then opens the TikTok LIVE dock as a 560×620
 float (title/enabled/category/mature set through the same setters the panel
 uses, persisted to `<verify-dir>/tiktok.json`, category results injected
 offline) and the TikTok LIVE Chat dock as a 680×540 float with an injected
-room feed. All four docks are closed and the schema-v5 envelope is saved.
+room feed. It then opens the VST3 tab as a 1180×700 float, scans on the worker
+thread (system VST3 folders + the staged test bundle), loads the test effect
+(no-view editor path), loads a real plugin with an editor (MJUCjr here), saves
+and restores a plugin state document, opens the embedded editor, resizes the
+float, tabs the dock into the Preview group while the editor is open, closes the
+editor, closes/reopens the VST3 dock and saves the schema-v6 envelope.
 `--verify-restore` is a **fresh process** that loads that envelope and captures
-the restored workspace, then reopens Soundboard and both TikTok docks to show
-the pads and `tiktok.json` settings loaded from disk. `--verify-bad` loads a
+the restored workspace, then reopens Soundboard, both TikTok docks and VST3 to
+show the pads, `tiktok.json` and `vst3-state.json` loaded from disk. `--verify-bad` loads a
 deliberately invalid envelope and captures the default-layout fallback; the
 second invocation uses a fixture that passes preflight but lies about a
 panel's floating state, exercising the snapshot/rollback path. `--bench` is a
@@ -1298,18 +1556,29 @@ directories keep the same capture set for reference):
 | `35b-soundboard-dock-root.png` | Root context for the floating Soundboard; the status bar reads `soundboard: saved 6 pad(s)` |
 | `36-soundboard-pressed.png` | **Pressed pad**: Air Horn held in momentary mode — bright fill, green border, level bars, footer `1 playing` |
 | `37-soundboard-editor.png` | Inline `PadEditor` for Applause (label, sound, hotkey, slot, hold mode, retrigger, volume) |
-| `38-soundboard-closed.png` | Both closed-by-default docks closed again before the schema-v5 envelope is saved |
+| `38-soundboard-closed.png` | Both closed-by-default docks closed again before the schema-v6 envelope is saved |
 | `39-soundboard-restored.png` | **Persistence**: fresh `--verify-restore` process reopens Soundboard; six pads loaded from `soundboard-pads.json`, including the patched `Applause (Big)` red pad |
 | `39b-soundboard-restored-root.png` | Restored root workspace (`layout v54`, open 8, floating 0) with the reopened Soundboard floating |
 | `40-tiktok-dock.png` | **TikTok LIVE dock**: View → TikTok LIVE opened as a 560×620 float. Sign-in panel (no stored token), account badge “Not signed in”, enabled On, title, category field with five injected results, mature Off, Go Live, room/status and `output FFI ready` |
 | `40b-tiktok-dock-root.png` | Root context for the floating TikTok LIVE dock |
 | `41-tiktok-chat-dock.png` | **TikTok LIVE Chat dock**: 680×540 float, viewer/peak/likes/diamonds/follows/gifts counters and nine injected room rows (chat, join, follow, like, gift ×2, share, viewers), footer `9 rows · bounded to 400` |
 | `41b-tiktok-chat-dock-root.png` | Root context for the floating TikTok LIVE Chat dock |
-| `42-tiktok-closed.png` | Both TikTok docks closed again before the schema-v5 envelope is saved |
+| `42-tiktok-closed.png` | Both TikTok docks closed again before the schema-v6 envelope is saved |
 | `43-tiktok-restored.png` | **Persistence**: fresh `--verify-restore` process reopens TikTok LIVE; title `Ferrous Qt shell verify`, category `Software`, enabled On loaded from `tiktok.json` |
 | `43b-tiktok-restored-root.png` | Restored root workspace with the reopened TikTok LIVE dock floating |
 | `44-tiktok-chat-restored.png` | Restored TikTok LIVE Chat dock (`layout v54`, no feed without a live room) |
 | `44b-tiktok-chat-restored-root.png` | Root context for the restored chat dock |
+| `45-vst3-panel.png` / `45b-vst3-panel-root.png` | **VST3 dock**: floated at 1180×700; test effect loaded, 2 parameters, no programs |
+| `46-vst3-no-editor.png` | Plugin whose `createView` returns null: `editor_open -4`, plugin stays loaded |
+| `47-vst3-editor.png` | **Embedded editor**: MJUCjr's own 721×296 view in the VST3 dock |
+| `47b-vst3-editor-host.png` | `PrintWindow` of the owned editor HWND |
+| `47c-vst3-editor-dock.png` | QML side of the floating dock while the native editor is embedded |
+| `48-vst3-editor-resized.png` | Float resized to 1000×620; editor mapping follows |
+| `49-vst3-editor-docked.png` | **Reparent**: VST3 tabbed into the Preview group with the editor still open |
+| `50-vst3-editor-closed.png` | Editor closed (no native window over the QML) |
+| `51-vst3-closed.png` | VST3 dock closed before the schema-v6 save |
+| `52-vst3-reopened.png` | View → VST3 plugin dock reopens the tab in Properties |
+| `52-vst3-restored.png` / `52b-vst3-restored-root.png` | **Persistence**: fresh process restores `vst3-state.json` (MJUCjr, 6 params) |
 
 The 21–27 sequence is generated entirely through the FFI in `--verify` cases
 35–42; cases 43–45 apply a 1280×720 settings document to force a ring generation
@@ -1319,10 +1588,14 @@ persisted per `padAdded`), capture the floating dock, a held pad and the inline
 editor, and patch a pad through `applyPatch()`. Cases 66–72 set the TikTok
 title/enabled/category/mature through the panel setters and persist
 `tiktok.json`, inject category results and float the TikTok LIVE dock, inject
-nine room rows and float the chat dock, close both and save the schema-v5
+nine room rows and float the chat dock. Cases 72–88 cover VST3: float the tab,
+scan on the worker thread, load the test effect and exercise the null-view editor
+path, load MJUCjr, round-trip `vst3-state.json` (0.75 → 0.25 → 0.75), open the
+embedded editor, resize the float, tab the dock into the Preview group with the
+editor open, close the editor, close/reopen the dock, and save the schema-v6
 envelope. No profile, `collections/*.json`,
 or `active.json` is read or written;
-the resulting document is `<verify-dir>/collection.json` (2,043 bytes in this
+the resulting document is `<verify-dir>/collection.json` (2,401 bytes in this
 run). Its active scene contains the default `Display Capture` plus `Hero Color
 Main` (color, `visible:false`, `x:120`, `y:80`, `scale_x/scale_y:1.35`,
 `opacity:0.55`), `Bars` (test_pattern), `Screen` (display_capture) and
@@ -1402,7 +1675,7 @@ sequence and confirms physical-pixel mapping and page scaling:
 `29-browser-page.png` in that directory shows the WebView2 page at
 `devicePixelRatio` 1.25 with the same logical layout.
 
-Restore was re-run against the v5 envelope (twelve panels; Browser, Soundboard,
+Restore was re-run against the v6 envelope (thirteen panels; Browser, Soundboard,
 TikTok LIVE and TikTok LIVE Chat closed) in a fresh process: `[layout]
 restored ... version 54`, `open: 8 floating: 0 tabbed: 2 windows: 0`, no error,
 `[soundboard] loaded 6 pad(s)` and `[tiktok] settings ... enabled true | title
@@ -1512,7 +1785,7 @@ ui-qt/
   tiktokchatmodel.h/.cpp   bounded QAbstractListModel (400 rows) for the room feed
   Theme.qml                pragma Singleton, three palettes, glass levels, tokens
   GlassBackdrop.qml        cached Canvas bg + 3 static Glass blobs
-  Main.qml                 1440x860 window, KDDW DockingArea + twelve docks, default layout,
+  Main.qml                 1440x860 window, KDDW DockingArea + thirteen docks, default layout,
                            save/restore/reset, preview-mode switch, verify runs
   Toolbar.qml              brand, scene, theme/glass, layout save/restore/reset, chips
   ScenesPanel.qml          engine scene list, add/remove/rename/drag-reorder
@@ -1532,6 +1805,10 @@ ui-qt/
   TikTokDock.qml           TikTok LIVE dock: sign-in/URL, account badge, title, category
                            search, mature/enabled, Go Live/Cancel/End, status/output line
   TikTokChatDock.qml       TikTok LIVE Chat dock: connect field, live counters, room feed
+  Vst3Panel.qml            VST3 tab: scan/picker, parameter list, programs, state, editor host
+  vst3bridge.h/.cpp        ferrous_vst3_ffi.dll binding: scan worker, load, params, state, editor
+  vst3models.h/.cpp        bounded plugin (400) and parameter (1024) list models
+  vst3editorhost.h/.cpp    Win32 child-HWND plugin editor: geometry, DPI, clip, reparent
   ControlsPanel.qml        right dock, Video/Audio/Output tabs
   ParamRow.qml             label + value + slider row
   MixerPanel.qml           bottom mixer strip, six channels + master
@@ -1545,6 +1822,12 @@ ui-qt/
 
 ## Known limits
 
+- **KDDW tab highlight after programmatic activation.** `Group::setCurrentTabIndex`
+  / `setCurrentDockWidget` switches the content and reports the right
+  `currentIndex`/`tabIndex`, but KDDW 2.5.1's Qt Quick tab bar can keep the
+  previous tab's highlight until the user clicks it. This affects the
+  `52-vst3-reopened.png` evidence (VST3 content, Properties highlight); the
+  layout model is correct. Tab reordering has the same upstream limitation.
 - **KDDW QML gaps (2.5.1).** The Qt Quick frontend has no working tab
   reordering (`TabBar::moveTabTo()` is a no-op), no side bars/auto-hide
   (`Flag_TitleBarShowAutoHide`/`Flag_AutoHideSupport` crash at QML load), and no
