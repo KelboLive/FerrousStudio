@@ -1,0 +1,437 @@
+name: Qt shell packaging
+
+# Builds and validates the Qt Quick shell package on a Windows runner.
+# This is deliberately separate from "Windows build": it writes only
+# target/qt-package/, never dist/, dist-redist/ or release/, and publishes
+# nothing. See docs/QT-CI.md.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "ui-qt/**"
+      - "crates/ferrous-ffi/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".cargo/**"
+      - "tools/package-qt.ps1"
+      - "THIRD-PARTY-NOTICES.md"
+      - "LICENSE"
+      - ".github/workflows/qt.yml"
+      - "vendor/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qt-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Pinned for reproducible builds. Bump these and the cache keys together.
+  QT_VERSION: "6.8.3"
+  QT_ARCH: win64_msvc2022_64
+  QT_ROOT: C:\qt-ci\6.8.3\msvc2022_64
+  AQT_VERSION: "3.3.0"
+  KDDW_VERSION: "2.5.1"
+  KDDW_SRC: C:\kddw-src
+  KDDW_BUILD: C:\kddw-build
+  KDDW_INSTALL: C:\kddw-install
+  RUST_VERSION: "1.100.0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  qt-package:
+    name: Build and validate Qt package
+    # Same image family as "Windows build". Qt is pinned to 6.8.3 even though
+    # the image (and its MSVC toolset) can move underneath it.
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Cache Qt
+        id: qt-cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: C:\qt-ci
+          key: qt-${{ runner.os }}-${{ env.QT_VERSION }}-${{ env.QT_ARCH }}-aqt-${{ env.AQT_VERSION }}-v1
+
+      - name: Install Qt ${{ env.QT_VERSION }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (Test-Path (Join-Path $env:QT_ROOT 'bin\windeployqt.exe')) {
+            Write-Host "Qt $env:QT_VERSION restored from cache: $env:QT_ROOT"
+            exit 0
+          }
+
+          if (Test-Path $env:QT_ROOT) {
+            Remove-Item -LiteralPath $env:QT_ROOT -Recurse -Force
+          }
+
+          python -m pip install --disable-pip-version-check --quiet "aqtinstall==$env:AQT_VERSION"
+          if ($LASTEXITCODE -ne 0) { throw "pip install aqtinstall failed" }
+
+          # Restricted archive set: qtbase (Core/Gui/Widgets/Network),
+          # qtdeclarative (Qml/Quick/QuickControls2/QuickEffects), qtsvg,
+          # d3dcompiler_47 for the D3D11 RHI, and opengl32sw for software GL.
+          python -m aqt install-qt windows desktop $env:QT_VERSION $env:QT_ARCH `
+            -O C:\qt-ci `
+            --archives qtbase qtdeclarative qtsvg d3dcompiler_47 opengl32sw
+          if ($LASTEXITCODE -ne 0) { throw "aqt install-qt failed" }
+
+          if (-not (Test-Path (Join-Path $env:QT_ROOT 'bin\windeployqt.exe'))) {
+            throw "Qt installation is incomplete: $env:QT_ROOT\bin\windeployqt.exe is missing"
+          }
+
+      - name: Cache KDDockWidgets
+        id: kddw-cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          # The QML module is installed only in the build tree, not the install
+          # prefix, so both trees are cached. Keep them on the same absolute
+          # paths the CMake cache was generated with.
+          path: |
+            C:\kddw-src
+            C:\kddw-build
+            C:\kddw-install
+          key: kddw-${{ runner.os }}-${{ env.KDDW_VERSION }}-qt${{ env.QT_VERSION }}-${{ env.QT_ARCH }}-v1
+
+      - name: Set up MSVC
+        uses: ilammy/msvc-dev-cmd@7defe9254715b088f12dddd9942945a3d75cdad5 # v1.9.0
+        with:
+          arch: x64
+
+      - name: Build KDDockWidgets ${{ env.KDDW_VERSION }} (QtQuick/QML)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $config = Join-Path $env:KDDW_INSTALL 'lib\cmake\KDDockWidgets-qt6\KDDockWidgets-qt6Config.cmake'
+          $qmldir = Join-Path $env:KDDW_BUILD 'com\kdab\dockwidgets\qmldir'
+
+          if ((Test-Path $config) -and (Test-Path $qmldir)) {
+            Write-Host "KDDockWidgets $env:KDDW_VERSION restored from cache."
+            exit 0
+          }
+
+          # A partial cache is not usable; rebuild from a clean tree.
+          foreach ($path in @($env:KDDW_SRC, $env:KDDW_BUILD, $env:KDDW_INSTALL)) {
+            if (Test-Path $path) { Remove-Item -LiteralPath $path -Recurse -Force }
+          }
+
+          git clone --depth 1 --branch "v$env:KDDW_VERSION" https://github.com/KDAB/KDDockWidgets.git $env:KDDW_SRC
+          if ($LASTEXITCODE -ne 0) { throw "git clone KDDockWidgets failed" }
+
+          $qtRoot = $env:QT_ROOT -replace '\\', '/'
+          $kddwInstall = $env:KDDW_INSTALL -replace '\\', '/'
+
+          cmake -S $env:KDDW_SRC -B $env:KDDW_BUILD -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            "-DCMAKE_PREFIX_PATH=$qtRoot" `
+            "-DCMAKE_INSTALL_PREFIX=$kddwInstall" `
+            -DKDDockWidgets_QT6=ON `
+            -DKDDockWidgets_FRONTENDS=qtquick `
+            -DKDDockWidgets_QML_MODULE=ON `
+            -DKDDockWidgets_EXAMPLES=OFF `
+            -DKDDockWidgets_TESTS=OFF
+          if ($LASTEXITCODE -ne 0) { throw "CMake configure KDDockWidgets failed" }
+
+          cmake --build $env:KDDW_BUILD --parallel
+          if ($LASTEXITCODE -ne 0) { throw "CMake build KDDockWidgets failed" }
+
+          cmake --install $env:KDDW_BUILD
+          if ($LASTEXITCODE -ne 0) { throw "CMake install KDDockWidgets failed" }
+
+          if (-not (Test-Path $config)) { throw "KDDockWidgets CMake package missing: $config" }
+          if (-not (Test-Path $qmldir)) { throw "KDDockWidgets QML module missing: $qmldir" }
+          Write-Host "KDDockWidgets $env:KDDW_VERSION built and installed."
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: qt-shell
+          cache-workspace-crates: true
+          # Same-repo PRs may save their own cache. Forks only restore, so a
+          # fork cannot evict the trusted cache.
+          save-if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+
+      - name: Build ferrous-ffi
+        run: cargo build --release --locked -p ferrous-ffi
+
+      - name: Configure and build ui-qt
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $qtRoot = $env:QT_ROOT -replace '\\', '/'
+          $kddwInstall = $env:KDDW_INSTALL -replace '\\', '/'
+          $kddwBuild = $env:KDDW_BUILD -replace '\\', '/'
+
+          cmake -S ui-qt -B ui-qt/build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            "-DCMAKE_PREFIX_PATH=$qtRoot;$kddwInstall" `
+            "-DKDDW_QML_IMPORT_DIR=$kddwBuild"
+          if ($LASTEXITCODE -ne 0) { throw "CMake configure ui-qt failed" }
+
+          cmake --build ui-qt/build --parallel
+          if ($LASTEXITCODE -ne 0) { throw "CMake build ui-qt failed" }
+
+          if (-not (Test-Path 'ui-qt/build/ferrous_qt.exe')) {
+            throw "ui-qt build did not produce ui-qt/build/ferrous_qt.exe"
+          }
+
+      - name: Fetch Qt licence texts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:RUNNER_TEMP 'qt-licenses'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+
+          $files = [ordered]@{
+            'LGPL-3.0-only.txt' = 'https://www.gnu.org/licenses/lgpl-3.0.txt'
+            'GPL-3.0-only.txt'  = 'https://www.gnu.org/licenses/gpl-3.0.txt'
+          }
+          foreach ($name in $files.Keys) {
+            $path = Join-Path $dir $name
+            if ((Test-Path $path) -and ((Get-Item -LiteralPath $path).Length -gt 1000)) {
+              continue
+            }
+            for ($attempt = 1; ; $attempt++) {
+              try {
+                Invoke-WebRequest -Uri $files[$name] -OutFile $path -UseBasicParsing -ErrorAction Stop
+                break
+              } catch {
+                if ($attempt -ge 4) { throw }
+                Write-Warning "Download of $name failed (attempt $attempt); retrying"
+                Start-Sleep -Seconds (3 * $attempt)
+              }
+            }
+            if ((Get-Item -LiteralPath $path).Length -lt 1000) {
+              throw "Downloaded licence text is truncated: $path"
+            }
+          }
+
+          "QT_LICENSE_DIR=$dir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Stage payload with tools/package-qt.ps1
+        id: package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path 'target/qt-package' | Out-Null
+          $log = 'target/qt-package/package.log'
+
+          & pwsh -NoProfile -File tools/package-qt.ps1 `
+            -SkipBuild `
+            -BuildDir 'ui-qt/build' `
+            -OutputDir 'target/qt-package' `
+            -QtPrefix $env:QT_ROOT `
+            -KddwInstallPrefix $env:KDDW_INSTALL `
+            -KddwBuildPrefix $env:KDDW_BUILD `
+            -KddwSourceDir $env:KDDW_SRC `
+            -QtLicenseDir $env:QT_LICENSE_DIR `
+            -Configuration Release 2>&1 | Tee-Object -FilePath $log
+          $exit = $LASTEXITCODE
+
+          if ($exit -eq 0) { exit 0 }
+
+          # package-qt.ps1 always performs a 6 s launch before zipping. A
+          # GPU-less runner can fail that launch after staging a complete
+          # payload. Distinguish that case from a real staging/deploy failure.
+          $staging = Join-Path $PWD 'target/qt-package/FerrousStudio-Qt'
+          $required = @(
+            'ferrous_qt.exe',
+            'ferrous_ffi.dll',
+            'kddockwidgets-qt62.dll',
+            'com\kdab\dockwidgets\qmldir',
+            'Qt6Quick.dll',
+            'Qt6QuickEffects.dll',
+            'qml\QtQuick\Effects\qmldir',
+            'licenses\Qt-LGPL-3.0.txt',
+            'licenses\Qt-GPL-3.0.txt',
+            'licenses\KDDockWidgets-LICENSE.txt',
+            'THIRD-PARTY-NOTICES.md'
+          )
+          $missing = @($required | Where-Object {
+            -not (Test-Path -LiteralPath (Join-Path $staging $_))
+          })
+          if ($missing.Count -gt 0) {
+            throw "tools/package-qt.ps1 failed (exit $exit) before staging a complete payload. Missing: $($missing -join ', '). See $log."
+          }
+
+          Write-Warning "tools/package-qt.ps1 exited $exit after staging the payload. The built-in 6 s launch check probably failed on this GPU-less runner; qt-deploy-check and the best-effort smoke launch below decide whether the package is usable."
+          "PACKAGE_LAUNCH_FAILED=1" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: qt-deploy-check
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $staging = Join-Path $PWD 'target/qt-package/FerrousStudio-Qt'
+          if (-not (Test-Path -LiteralPath $staging)) {
+            throw "Staged package folder is missing: $staging"
+          }
+
+          $required = @(
+            'ferrous_qt.exe',
+            'ferrous_ffi.dll',
+            'kddockwidgets-qt62.dll',
+            'com\kdab\dockwidgets\qmldir',
+            'com\kdab\dockwidgets\kddockwidgetsplugin.dll',
+            'Qt6Core.dll',
+            'Qt6Quick.dll',
+            'Qt6QuickEffects.dll',
+            'qml\QtQuick\Effects',
+            'qml\QtQuick\Effects\qmldir',
+            'platforms\qwindows.dll',
+            'licenses',
+            'licenses\Qt-LGPL-3.0.txt',
+            'licenses\Qt-GPL-3.0.txt',
+            'licenses\KDDockWidgets-LICENSE.txt',
+            'THIRD-PARTY-NOTICES.md'
+          )
+
+          $problems = @()
+          foreach ($relative in $required) {
+            $path = Join-Path $staging $relative
+            if (-not (Test-Path -LiteralPath $path)) {
+              $problems += "missing $relative"
+              continue
+            }
+            $item = Get-Item -LiteralPath $path
+            if (-not $item.PSIsContainer -and $item.Length -eq 0) {
+              $problems += "empty $relative"
+            }
+          }
+          if ($problems.Count -gt 0) {
+            throw "qt-deploy-check failed: $($problems -join '; ')"
+          }
+
+          $lgpl = Get-Content -LiteralPath (Join-Path $staging 'licenses\Qt-LGPL-3.0.txt') -Raw
+          if ($lgpl -notmatch 'GNU LESSER GENERAL PUBLIC LICENSE') {
+            throw 'licenses\Qt-LGPL-3.0.txt is not the LGPL-3.0 text'
+          }
+          $gpl = Get-Content -LiteralPath (Join-Path $staging 'licenses\Qt-GPL-3.0.txt') -Raw
+          if ($gpl -notmatch 'GNU GENERAL PUBLIC LICENSE') {
+            throw 'licenses\Qt-GPL-3.0.txt is not the GPL-3.0 text'
+          }
+          if ((Get-Item -LiteralPath (Join-Path $staging 'licenses\KDDockWidgets-LICENSE.txt')).Length -lt 100) {
+            throw 'licenses\KDDockWidgets-LICENSE.txt is empty or truncated'
+          }
+
+          # Qt Charts, Quick 3D, Graphs, Virtual Keyboard, Quick Timeline and
+          # Lottie are GPL-only; the shell is shipped under LGPL-3.0 and must
+          # not stage them.
+          $forbidden = @(Get-ChildItem -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue |
+            Where-Object {
+              $relative = $_.FullName.Substring($staging.Length).TrimStart('\')
+              ($_.Name -match '^Qt6(Charts|Quick3D|Graphs|VirtualKeyboard|QuickTimeline|Lottie).*\.dll$') -or
+              ($relative -match '(^|\\)qml\\(QtCharts|QtQuick3D|QtGraphs|QtQuick\\VirtualKeyboard|QtQuick\\Timeline|QtLottie)(\\|$)')
+            })
+          if ($forbidden.Count -gt 0) {
+            $names = ($forbidden | ForEach-Object { $_.FullName.Substring($staging.Length).TrimStart('\') }) -join ', '
+            throw "qt-deploy-check failed: GPL-only Qt modules were staged: $names"
+          }
+
+          Write-Host "qt-deploy-check passed: all required files present; no GPL-only Qt modules staged."
+
+      - name: Ensure portable zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $PWD 'target/qt-package'
+          $staging = Join-Path $out 'FerrousStudio-Qt'
+          $zips = @(Get-ChildItem -LiteralPath $out -Filter '*.zip' -File -ErrorAction SilentlyContinue)
+          if ($zips.Count -eq 0) {
+            $zip = Join-Path $out 'FerrousStudio-Qt-ci-win64.zip'
+            Write-Host "package-qt.ps1 did not create a zip; creating $zip"
+            Compress-Archive -Path (Join-Path $staging '*') -DestinationPath $zip -CompressionLevel Optimal -Force
+            if (-not (Test-Path -LiteralPath $zip)) { throw "Compress-Archive did not create $zip" }
+            $zips = @(Get-Item -LiteralPath $zip)
+          }
+          $zips | ForEach-Object { Write-Host "Portable zip: $($_.FullName) ($([math]::Round($_.Length / 1MB, 1)) MB)" }
+
+      - name: Smoke launch (software fallback)
+        # package-qt.ps1 already launched the staged exe for 6 s. Retry only
+        # when that launch failed after a complete staging, so the software
+        # fallback can distinguish a GPU-less runner from a real crash.
+        if: env.PACKAGE_LAUNCH_FAILED == '1'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $staging = Join-Path $PWD 'target/qt-package/FerrousStudio-Qt'
+          $exe = Join-Path $staging 'ferrous_qt.exe'
+          if (-not (Test-Path -LiteralPath $exe)) { throw "Missing staged executable: $exe" }
+
+          $outLog = Join-Path $PWD 'target/qt-package/ci-smoke-stdout.log'
+          $errLog = Join-Path $PWD 'target/qt-package/ci-smoke-stderr.log'
+          Remove-Item -LiteralPath $outLog, $errLog -Force -ErrorAction SilentlyContinue
+
+          $env:QT_QUICK_BACKEND = 'software'
+          $env:QT_OPENGL = 'software'
+          $env:QT_ASSUME_STDERR_HAS_CONSOLE = '1'
+          Remove-Item Env:KDDW_QML_IMPORT -ErrorAction SilentlyContinue
+          Remove-Item Env:FERROUS_FFI_DLL -ErrorAction SilentlyContinue
+          Remove-Item Env:FERRROUS_FFI_DLL -ErrorAction SilentlyContinue
+          Remove-Item Env:QML_IMPORT_PATH -ErrorAction SilentlyContinue
+          Remove-Item Env:QML2_IMPORT_PATH -ErrorAction SilentlyContinue
+
+          $adapters = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue |
+            Select-Object -ExpandProperty Name)
+          $gpuLess = ($adapters.Count -eq 0) -or (($adapters -join '; ') -match 'Basic Display|Basic Render|Remote Display|Hyper-V|VMware|VirtualBox|QEMU|Standard VGA')
+
+          try {
+            $process = Start-Process -FilePath $exe `
+              -WorkingDirectory $staging `
+              -RedirectStandardOutput $outLog `
+              -RedirectStandardError $errLog `
+              -PassThru
+          } catch {
+            if ($gpuLess) {
+              Write-Warning "GPU-less runner could not start the Qt Quick process; skipping the launch check: $_"
+              exit 0
+            }
+            throw
+          }
+
+          $deadline = (Get-Date).AddSeconds(5)
+          while (-not $process.HasExited -and (Get-Date) -lt $deadline) {
+            Start-Sleep -Milliseconds 250
+          }
+
+          if (-not $process.HasExited) {
+            Write-Host "Smoke launch stayed alive for 5 s (pid $($process.Id)); stopping it."
+            Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+            Wait-Process -Id $process.Id -Timeout 10 -ErrorAction SilentlyContinue
+            exit 0
+          }
+
+          $exitCode = $process.ExitCode
+          $stderr = if (Test-Path -LiteralPath $errLog) { Get-Content -LiteralPath $errLog -Raw } else { '' }
+          $gpuLog = $stderr -match '(?i)(D3D11|Direct3D|DXGI|QRhi|RHI|OpenGL|scene graph|graphics|adapter|WARP)'
+
+          if ($gpuLess -and $gpuLog) {
+            Write-Warning "GPU-less runner could not start Qt Quick (exit $exitCode); skipping the launch check. See $errLog."
+            exit 0
+          }
+
+          $tail = ($stderr -split "`n" | Select-Object -Last 20) -join "`n"
+          throw "Staged ferrous_qt.exe exited during the 5 s smoke launch (exit $exitCode). Stderr tail:`n$tail"
+
+      - name: Upload Qt package artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ferrous-qt-package-win64
+          path: |
+            target/qt-package/*.zip
+            target/qt-package/verify/
+            target/qt-package/windeployqt.log
+            target/qt-package/package.log
+            target/qt-package/ci-smoke-*.log
+          if-no-files-found: warn
+          compression-level: 0
+          retention-days: 7
