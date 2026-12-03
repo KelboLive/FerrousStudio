@@ -23,7 +23,7 @@ param(
     [string]$ProcessName,
 
     # Seconds of PresentMon recording per phase.
-    [ValidateRange(10, 600)]
+    [ValidateRange(2, 600)]
     [int]$Seconds = 30,
 
     # Warm-up after Ferrous reports the capture is live.
@@ -59,26 +59,182 @@ New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
 # ---------------------------------------------------------------------------
 # PresentMon
 # ---------------------------------------------------------------------------
+#
+# There are two incompatible PresentMon CLIs on a typical gaming box:
+#
+#   1.10.0        single-dash flags: -process_id, -output_file, -timed,
+#                 -no_top, -terminate_after_timed, msBetweenPresents column
+#   2.3.1 (DLSS4) double-dash flags: --process_id, --output_file, --timed,
+#                 --no_console_stats, --terminate_after_timed,
+#                 MsBetweenPresents column (also with --v1_metrics)
+#   FrameViewSDK  accepts the 2.x flags but exits 1 without printing anything
+#                 and without writing a CSV on this machine, so it is only
+#                 used when a probe capture actually produces frames.
+#
+# Two things are essential and were missing before:
+#   * --terminate_after_timed. Without it --timed stops recording but
+#     PresentMon keeps running, which looked like a hang.
+#   * a unique --session_name (plus --stop_existing_session) so a stale ETW
+#     session from a killed run does not make every later run fail - the
+#     FrameView build fails silently in that case.
+#
+# The CLI is detected from --help and each candidate is verified with a 1 s
+# probe capture against the target pid. The first candidate that writes frames
+# wins; otherwise the script fails with the reason for every candidate.
 
-function Find-PresentMon {
-    if ($PresentMon) {
-        if (-not (Test-Path -LiteralPath $PresentMon)) { throw "PresentMon not found: $PresentMon" }
-        return $PresentMon
-    }
-    $candidates = @(
-        "C:\Program Files\NVIDIA Corporation\FrameViewSDK\bin\PresentMon_x64.exe",
-        "C:\Program Files (x86)\RivaTuner Statistics Server\Plugins\Client\PresentMonDataProvider\PresentMon-2.3.1-x64.exe",
-        "C:\Program Files (x86)\RivaTuner Statistics Server\Plugins\Client\PresentMonDataProvider\PresentMon-1.10.0-x64.exe"
-    )
-    foreach ($c in $candidates) {
-        if (Test-Path -LiteralPath $c) { return $c }
-    }
-    $cmd = Get-Command PresentMon* -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($cmd) { return $cmd.Source }
-    throw "PresentMon was not found. Pass -PresentMon <path>."
+$PmSessionName = "FerrousFpsAB"
+
+$IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+    [Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $IsAdmin) {
+    Write-Warning "not elevated: PresentMon needs an ETW kernel session, so the capture will probably fail"
 }
 
-$PmExe = Find-PresentMon
+function Get-PresentMonCandidates {
+    if ($PresentMon) {
+        if (-not (Test-Path -LiteralPath $PresentMon)) { throw "PresentMon not found: $PresentMon" }
+        return @((Resolve-Path -LiteralPath $PresentMon).Path)
+    }
+    $rtss = "C:\Program Files (x86)\RivaTuner Statistics Server\Plugins\Client\PresentMonDataProvider"
+    $candidates = @(
+        "C:\Program Files\NVIDIA Corporation\FrameViewSDK\bin\PresentMon_x64.exe",
+        (Join-Path $rtss "PresentMon-2.3.1-x64.exe"),
+        (Join-Path $rtss "PresentMon-2.3.1-x64-DLSS4.exe"),
+        (Join-Path $rtss "PresentMon-1.10.0-x64.exe")
+    )
+    $found = @($candidates | Where-Object { Test-Path -LiteralPath $_ })
+    if ($found.Count -eq 0) {
+        $cmd = Get-Command PresentMon* -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($cmd) { $found = @($cmd.Source) }
+    }
+    if ($found.Count -eq 0) { throw "PresentMon was not found. Pass -PresentMon <path>." }
+    return $found
+}
+
+function Read-PmOutput([string]$Base) {
+    $text = ""
+    foreach ($f in @("$Base.out", "$Base.err")) {
+        if (Test-Path -LiteralPath $f) { $text += (Get-Content -LiteralPath $f -Raw) + "`n" }
+    }
+    return $text.Trim()
+}
+
+# --help exits 1 on every build, so the exit code is ignored and only the text
+# is used to learn which flag style this binary speaks.
+function Get-PresentMonCli([string]$Exe) {
+    $base = Join-Path $OutDir "presentmon-help"
+    Remove-Item "$base.out", "$base.err" -Force -ErrorAction SilentlyContinue
+    $p = Start-Process -FilePath $Exe -ArgumentList @("--help") -PassThru `
+        -RedirectStandardOutput "$base.out" -RedirectStandardError "$base.err" -WindowStyle Hidden
+    if (-not $p.WaitForExit(15000)) {
+        try { $p.Kill() } catch { }
+        Remove-Item "$base.out", "$base.err" -Force -ErrorAction SilentlyContinue
+        return $null
+    }
+    $help = Read-PmOutput $base
+    Remove-Item "$base.out", "$base.err" -Force -ErrorAction SilentlyContinue
+    if (-not $help) { return $null }
+
+    $style = $null
+    if ($help -match "--process_id") { $style = 2 }
+    elseif ($help -match "(?m)^\s+-process_id\b") { $style = 1 }
+    if (-not $style) { return $null }
+
+    $version = if ($help -match "PresentMon\s+([0-9][0-9A-Za-z.\-]*)") { $Matches[1] } else { "unknown" }
+    $d = if ($style -eq 2) { "--" } else { "-" }
+    [pscustomobject]@{
+        Exe          = $Exe
+        Version      = $version
+        Style        = $style
+        Terminate    = $help.Contains("${d}terminate_after_timed")
+        NoStats      = $help.Contains("${d}no_console_stats")
+        NoTop        = $help.Contains("${d}no_top")
+        SessionName  = $help.Contains("${d}session_name")
+        StopExisting = $help.Contains("${d}stop_existing_session")
+    }
+}
+
+function New-PmArguments([pscustomobject]$Cli, [int]$ProcessId, [string]$Csv, [int]$Seconds) {
+    $d = if ($Cli.Style -eq 2) { "--" } else { "-" }
+    $pmArgs = @(
+        "${d}process_id", "$ProcessId",
+        "${d}output_file", "`"$Csv`"",
+        "${d}timed", "$Seconds"
+    )
+    # Without terminate_after_timed, --timed stops recording but PresentMon
+    # stays alive - the "hang" seen with the RTSS 2.3.1 builds.
+    if ($Cli.Terminate) { $pmArgs += "${d}terminate_after_timed" }
+    if ($Cli.NoStats) { $pmArgs += "${d}no_console_stats" }
+    elseif ($Cli.NoTop) { $pmArgs += "${d}no_top" }
+    if ($Cli.SessionName) { $pmArgs += @("${d}session_name", $PmSessionName) }
+    if ($Cli.StopExisting) { $pmArgs += "${d}stop_existing_session" }
+    return $pmArgs
+}
+
+function Invoke-PmCapture([pscustomobject]$Cli, [int]$ProcessId, [string]$Csv, [int]$Seconds, [string]$Tag) {
+    if (Test-Path -LiteralPath $Csv) { Remove-Item -LiteralPath $Csv -Force }
+    $base = Join-Path $OutDir "presentmon-$Tag"
+    Remove-Item "$base.out", "$base.err" -Force -ErrorAction SilentlyContinue
+
+    $pmArgs = New-PmArguments $Cli $ProcessId $Csv $Seconds
+    Write-Verbose ("PresentMon: {0} {1}" -f $Cli.Exe, ($pmArgs -join " "))
+
+    $p = Start-Process -FilePath $Cli.Exe -ArgumentList $pmArgs -PassThru `
+        -RedirectStandardOutput "$base.out" -RedirectStandardError "$base.err" -WindowStyle Hidden
+    if (-not $p.WaitForExit(($Seconds + 20) * 1000)) {
+        try { $p.Kill(); [void]$p.WaitForExit(5000) } catch { }
+        throw ("PresentMon did not stop within {0} s (pid {1}); killed it" -f ($Seconds + 20), $p.Id)
+    }
+    [void]$p.WaitForExit()
+
+    [pscustomobject]@{
+        ExitCode = $p.ExitCode
+        Csv      = $Csv
+        Output   = (Read-PmOutput $base)
+    }
+}
+
+function Select-PresentMon([int]$ProcessId) {
+    $failures = New-Object System.Collections.Generic.List[string]
+    $n = 0
+    foreach ($exe in (Get-PresentMonCandidates)) {
+        $n++
+        $cli = $null
+        try { $cli = Get-PresentMonCli $exe } catch { }
+        if (-not $cli) {
+            $failures.Add(("{0}: --help did not describe a usable PresentMon CLI" -f $exe))
+            continue
+        }
+
+        $probeCsv = Join-Path $OutDir "presentmon-probe.csv"
+        try {
+            $r = Invoke-PmCapture $cli $ProcessId $probeCsv 1 ("probe$n")
+            if ($r.ExitCode -ne 0) {
+                $tail = (@($r.Output -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 2) -join " ").Trim()
+                throw ("exit code {0}{1}" -f $r.ExitCode, $(if ($tail) { ": $tail" } else { "" }))
+            }
+            $rows = @()
+            if (Test-Path -LiteralPath $probeCsv) {
+                try { $rows = @(Import-Csv -LiteralPath $probeCsv) } catch { $rows = @() }
+            }
+            if ($rows.Count -lt 3) {
+                throw ("{0} frame(s) in a 1 s probe; the target is not presenting frames" -f $rows.Count)
+            }
+            return [pscustomobject]@{ Cli = $cli; ProbeFrames = $rows.Count }
+        } catch {
+            $failures.Add(("{0}: {1}" -f $exe, $_.Exception.Message))
+        } finally {
+            Remove-Item -LiteralPath $probeCsv -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    $msg = "No working PresentMon capture found:`n" + (($failures | ForEach-Object { "  - $_" }) -join "`n")
+    $msg += "`nThe target process must be running and presenting frames (not paused, minimized or on a static menu)."
+    if (-not $IsAdmin) {
+        $msg += "`nThis shell is not elevated; PresentMon needs an ETW kernel session. Re-run from an elevated shell."
+    }
+    throw $msg
+}
 
 # ---------------------------------------------------------------------------
 # Config helpers
@@ -162,35 +318,44 @@ function New-PhaseConfig([string]$Phase) {
 # ---------------------------------------------------------------------------
 
 function Measure-Phase([string]$Label, [string]$Csv, [int]$ProcessId) {
-    $args = @(
-        "--process_id", "$ProcessId",
-        "--output_file", "`"$Csv`"",
-        "--timed", "$Seconds",
-        "--no_console_stats",
-        "--v1_metrics"
-    )
     Write-Host ("  recording {0} s -> {1}" -f $Seconds, $Csv)
-    $p = Start-Process -FilePath $PmExe -ArgumentList $args -PassThru -NoNewWindow
-    if (-not $p.WaitForExit(($Seconds + 30) * 1000)) {
-        $p.Kill()
-        throw "PresentMon did not finish for $Label"
+    $r = Invoke-PmCapture $PmCli $ProcessId $Csv $Seconds $Label
+
+    $output = (@($r.Output -split "`r?`n" |
+                Where-Object { $_.Trim() -and $_ -notmatch "^(Started|Stopped) recording\.?$" } |
+                Select-Object -Last 4) -join " ").Trim()
+    if ($r.ExitCode -ne 0) {
+        throw ("PresentMon exited {0} for {1}{2}" -f $r.ExitCode, $Label, $(if ($output) { ": $output" } else { "" }))
     }
-    if (-not (Test-Path -LiteralPath $Csv)) {
-        throw "PresentMon wrote no CSV for $Label (exit $($p.ExitCode))"
+
+    $stats = Get-FrameStats $Csv $Label
+    # Guard against a truncated capture that would silently skew the A/B.
+    if ($stats.Seconds -lt ($Seconds * 0.5)) {
+        throw ("PresentMon recorded only {0} s of frames for {1} (expected {2} s)" -f $stats.Seconds, $Label, $Seconds)
     }
-    return Get-FrameStats $Csv
+    return $stats
 }
 
-function Get-FrameStats([string]$Csv) {
-    $rows = Import-Csv -LiteralPath $Csv
-    if (-not $rows -or $rows.Count -lt 10) {
-        throw "too few frames in $Csv ($(@($rows).Count))"
+function Get-FrameStats([string]$Csv, [string]$Context) {
+    if (-not (Test-Path -LiteralPath $Csv)) {
+        throw "PresentMon wrote no CSV for $Context"
     }
-    $col = $rows[0].PSObject.Properties.Name | Where-Object { $_ -eq "MsBetweenPresents" } | Select-Object -First 1
+    $rows = @(Import-Csv -LiteralPath $Csv)
+    if ($rows.Count -lt 10) {
+        $hint = "the process has no active swapchain (not presenting, minimized, or on a loading screen?)"
+        throw ("only {0} frame(s) recorded for {1}: {2}" -f $rows.Count, $Context, $hint)
+    }
+
+    $names = @($rows[0].PSObject.Properties.Name)
+    # 2.x uses MsBetweenPresents, 1.10 uses msBetweenPresents.
+    $col = $names | Where-Object { $_ -ieq "MsBetweenPresents" } | Select-Object -First 1
     if (-not $col) {
-        $col = $rows[0].PSObject.Properties.Name | Where-Object { $_ -match "MsBetween" } | Select-Object -First 1
+        $col = $names | Where-Object { $_ -match "(?i)msbetweenpresents" } | Select-Object -First 1
     }
-    if (-not $col) { throw "no MsBetweenPresents column in $Csv" }
+    if (-not $col) {
+        $col = $names | Where-Object { $_ -match "(?i)msbetween" } | Select-Object -First 1
+    }
+    if (-not $col) { throw "no MsBetweenPresents column in $Csv (columns: $($names -join ', '))" }
 
     $times = foreach ($r in $rows) {
         $v = 0.0
@@ -273,9 +438,16 @@ if (-not $game) {
     throw "process '$ProcessName' is not running. Start the game in a repeatable scene first."
 }
 $gamePid = $game.Id
+
+# Pick the PresentMon build/CLI by actually capturing a second of frames, so a
+# broken build (FrameView SDK here) or a stale ETW session is skipped instead of
+# failing the whole run.
+$pm = Select-PresentMon $gamePid
+$PmCli = $pm.Cli
+
 Write-Host "game: $ProcessName (pid $gamePid)"
 Write-Host "out:  $OutDir"
-Write-Host "pm:   $PmExe"
+Write-Host ("pm:   {0} ({1}, {2}.x CLI, probe {3} frames/s)" -f $PmCli.Exe, $PmCli.Version, $PmCli.Style, $pm.ProbeFrames)
 
 $results = New-Object System.Collections.Generic.List[object]
 $started = Get-Date
@@ -311,12 +483,20 @@ foreach ($phase in $Phases) {
     $stats | Add-Member -NotePropertyName Phase -NotePropertyValue $phase -PassThru |
         Select-Object Phase, Frames, Seconds, AvgFps, Low1Fps, P999Ms, WorstMs |
         Format-Table -AutoSize | Out-Host
-    $results.Add([pscustomobject]@{ Phase = $phase } + $stats)
+    $results.Add([pscustomobject]([ordered]@{
+                Phase   = $phase
+                Frames  = $stats.Frames
+                Seconds = $stats.Seconds
+                AvgFps  = $stats.AvgFps
+                Low1Fps = $stats.Low1Fps
+                P999Ms  = $stats.P999Ms
+                WorstMs = $stats.WorstMs
+            }))
 }
 
 $summaryCsv = Join-Path $OutDir "summary.csv"
 $results | Select-Object Phase, Frames, Seconds, AvgFps, Low1Fps, P999Ms, WorstMs |
-    Export-Csv -Path $summaryCsv -NoTypeInformation
+    Export-Csv -Path $summaryCsv
 
 $summaryTxt = Join-Path $OutDir "summary.txt"
 @(

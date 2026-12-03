@@ -146,6 +146,23 @@ Local artifacts:
   WGC window was ~31.9 % and DXGI ~17.6 % in the older content; the decisive metric is game frame
   time with capture off vs on.
 
+### In-game frame-time A/B harness (2026-12-02)
+
+`tools/capture-fps-ab.ps1` records the running game with PresentMon in three phases (baseline, WGC
+Game Capture, DXGI Display Capture) and reports avg fps, 1 % low, p99.9 and worst frame time.
+
+- The NVIDIA FrameView `PresentMon_x64.exe` on this box exits 1 without writing a CSV even elevated.
+- The RTSS provider builds work with `--terminate_after_timed`:
+  `PresentMon-2.3.1-x64.exe --process_id <pid> --output_file <csv> --timed <s> --terminate_after_timed --no_console_stats`
+  (`PresentMon-1.10.0-x64.exe` uses single-dash flags plus `-no_top`). Without the terminate flag
+  `--timed` stops the recording but leaves the process running, which looked like a hang.
+- The script probes each candidate with a 1 s capture and picks the first that writes frames, so a
+  broken build or stale ETW session is skipped instead of failing the run. It must run elevated.
+- Validated on a 60 fps `ffplay testsrc2` source (baseline only): 280 frames, 4.96 s, 56.5 avg fps,
+  33.2 1 % low. Do not run the WGC/DXGI phases without a real game in a fixed scene.
+- Still pending: the actual in-game run (capture off vs WGC vs DXGI) at 240 Hz. Compare AvgFps and
+  Low1Fps against baseline on the same scene; the per-process 3D counter alone is not the verdict.
+
 ## Important environment note
 
 This OpenCode session starts every process with affinity `0xFFFF0000` (system mask is all 32 CPUs,
