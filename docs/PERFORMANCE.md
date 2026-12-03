@@ -232,6 +232,47 @@ re-vendor caveat are in [`vendor/egui-winit/FERROUS-PATCH.md`](../vendor/egui-wi
 and [`vendor/egui/FERROUS-PATCH.md`](../vendor/egui/FERROUS-PATCH.md); the sampled diagnosis is in
 [`RUN-HANDOFF.md`](RUN-HANDOFF.md#pointer-move-repaint-cost-2026-12-02).
 
+### Probe a live session
+
+[`tools/gpu-probe.ps1`](../tools/gpu-probe.ps1) samples the per-engine GPU counters once a second
+while you mark phases from its console, then prints a per-phase summary and the hottest seconds.
+Use it when a spike reproduces but `gpu-watch.ps1` cannot say which action caused it. The header and
+the summary print the probed executable's path, file version, size, SHA-256 and start time, so an
+old copy is visible in the output rather than guessed from the window title.
+
+```powershell
+# attach to the running app (reads %APPDATA%\Ferrous Studio\ferrous-studio.log)
+pwsh -File tools/gpu-probe.ps1
+
+# start dist\Ferrous Studio.exe with logging on, then attach
+pwsh -File tools/gpu-probe.ps1 -Launch
+
+# fixed pid and isolated config, explicit CSV
+pwsh -File tools/gpu-probe.ps1 -ProcessId 1234 -ConfigDir "$env:TEMP\ferrous-probe" -Csv out.csv
+```
+
+Press **I** idle, **H** hover (button up), **D** click-and-drag, **C** click then move, **O** pointer
+outside the window, **M** mark one event without changing the phase, **Q** stop. The keys are read
+from the probe's console, so press one there and switch back to Ferrous. Samples before the first
+key are reported as `start`. `-NoKeys` samples until `-MaxSeconds` (default 600), which is useful
+for a scripted run.
+
+`ferrous3d` is the busiest 3D engine of the Ferrous process and `dwm3d` the same for DWM; compare
+them to separate app rendering from desktop composition. `ferrousAnyMax` is the busiest engine of
+any type, so a non-zero value with 3D at zero is Copy or a codec. `allProc3dSum` adds every 3D
+engine of every process and can exceed 100; it is card-wide context, not Ferrous cost. `redraws`
+and `causes` come from the app's `UI redraws:` log line and stay empty unless it was started with
+`FERROUS_PERF_LOG=1` and the window is drawing: the line is written every 5 s, while without the
+variable it is only written every 5 minutes, too slow to match a sample. Release builds write that
+log; debug builds only write it to stderr. The hottest-seconds rows carry that rate whenever a
+log line falls in the window, including a `-NoKeys` run. Use a separate `-ConfigDir` per instance:
+the log line has no pid, so two instances sharing a config directory mix their redraw lines.
+
+Rows are appended to the CSV as they arrive, so Q or a stopped sampler keeps what was collected.
+The default is `%TEMP%\ferrous-probe-<yyyyMMdd-HHmmss>.csv`; the path is printed at the end.
+`-Launch` sets `FERROUS_PERF_LOG=1` and `FERROUS_CONFIG_DIR` for the app it starts, but if a Ferrous
+instance is already running it attaches to it instead and cannot turn logging on after the fact.
+
 ## How to measure
 
 - **In the app:** the **Performance Monitor** dock shows per-source capture/compositing times,

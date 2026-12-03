@@ -168,6 +168,11 @@ Local artifacts:
   config-isolated run (`FERROUS_CONFIG_DIR` pointing at a copy of `%APPDATA%\Ferrous Studio` with
   an empty collection) to measure pure UI, then repeat with the pointer still and moving. The live
   probes used here (`%TEMP%\ferrous-diag.ps1`, `%TEMP%\ferrous-jiggle.ps1`) are not in the repo.
+- Interactive follow-up: [`tools/gpu-probe.ps1`](../tools/gpu-probe.ps1) samples Ferrous 3D against
+  DWM once a second while you press I/H/D/C/O to mark idle, hover, drag, click and pointer-outside
+  phases (M marks one event, Q stops). It prints 3D/DWM per phase and the hottest seconds, plus the
+  app's redraw rate and causes when it was started with `FERROUS_PERF_LOG=1`; the CSV defaults to
+  `%TEMP%\ferrous-probe-<timestamp>.csv`.
 
 ## Display capture GPU probe (2026-12-02)
 
