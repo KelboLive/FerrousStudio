@@ -1,5 +1,5 @@
 //! Render-loop frame pacing and per-stage cost under a realistic load.
-//! `cargo run --release -p ferrous-engine --example render_bench -- [secs] [cpu|gpu] [light|heavy|4k]`
+//! `cargo run --release -p ferrous-engine --example render_bench -- [secs] [cpu|gpu] [light|heavy|4k|static|filters|encode]`
 //!
 //! light: 1080p60 canvas, a moving full-screen source (stand-in for game
 //!        capture), a scaled overlay, text, preview on.
@@ -7,10 +7,24 @@
 //!        with a receiver attached (shares the CPU, like a real setup).
 //! 4k:    3840x2160 canvas -> 1080p output (the P0-6 shape); the pipeline line reports the
 //!        per-frame compose pass GPU time and canvas copies so that change can be measured.
+//! static: the shape B4/B3 exist for: a still full-canvas colour, a still colour strip and a
+//!        still text overlay, plus one small 320x180 TestPattern box that moves. The
+//!        animated full-screen source in `light` is a different picture every frame, so it can
+//!        never hit the static prefix or damage only part of the canvas; this scene does both
+//!        (~3 % of the canvas tiles per frame after warm-up).
+//! filters: the same static layout, with three built-in GPU filters (colour correction,
+//!        chroma key, LUT) on the moving box, so `filter passes` is a steady 3 per frame.
+//!        A filtered dynamic layer is deliberately not damage-tile safe, so this scene
+//!        full-composes each frame (the filters are the point here, not the tiles).
+//! encode: the static layout + an in-process NVENC recording (`zero_copy_encoding`), i.e. the
+//!        real encoder fabric: one canvas -> slot copy per frame, one VideoProcessorBlt per
+//!        submitted picture, one session. If NVENC cannot start it says so and the scene keeps
+//!        running as the static layout.
 #![allow(clippy::field_reassign_with_default)]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ferrous_core::{
+    filters::{Filter, VideoFilter},
     LinkCodec, LinkOutputSettings, LinkSourceTarget, RendererMode, SceneCollection, Settings,
     SourceConfig, TextAlign, Transform, VideoSettings,
 };
@@ -19,6 +33,44 @@ use ferrous_engine::{Engine, PreviewConfig, FRAME_STAGES};
 fn pct(v: &mut [f32], p: f32) -> f32 {
     v.sort_by(|a, b| a.partial_cmp(b).unwrap());
     v[((v.len() - 1) as f32 * p) as usize]
+}
+
+/// Top-left of the animated box over a `canvas` at time `t` seconds. Slow enough that the
+/// frame-to-frame damage stays a thin union around one 320x180 box.
+fn box_position(t: f32, canvas: (u32, u32)) -> (f32, f32) {
+    let (w, h) = (320.0f32, 180.0f32);
+    let x = (canvas.0 as f32 - w) * (0.5 + 0.5 * (t * 0.25).sin());
+    let y = (canvas.1 as f32 - h) * (0.5 + 0.5 * (t * 0.18 + 1.7).cos());
+    (x, y)
+}
+
+/// Moves an item to `(x, y)` (top-left, canvas pixels).
+fn place(scenes: &mut SceneCollection, id: u64, x: f32, y: f32) {
+    if let Some(i) = scenes
+        .current_scene_mut()
+        .items
+        .iter_mut()
+        .find(|i| i.id == id)
+    {
+        i.transform.x = x;
+        i.transform.y = y;
+    }
+}
+
+/// A 3x3x3 identity `.cube` LUT, written next to the bench's scratch files. Identity so the
+/// scene stays deterministic, but a real LUT pass runs (the filter only plans a pass when the
+/// file parses).
+fn write_identity_lut(path: &std::path::Path) -> std::io::Result<()> {
+    let mut text = String::from("TITLE \"render_bench identity\"\nLUT_3D_SIZE 3\n");
+    for b in 0..3 {
+        for g in 0..3 {
+            for r in 0..3 {
+                let (r, g, b) = (r as f32 / 2.0, g as f32 / 2.0, b as f32 / 2.0);
+                text.push_str(&format!("{r:.1} {g:.1} {b:.1}\n"));
+            }
+        }
+    }
+    std::fs::write(path, text)
 }
 
 fn main() {
@@ -30,6 +82,10 @@ fn main() {
     // 4K canvas -> 1080p output: the shape P0-6 changes, kept here so the pipeline counters can
     // show the compose pass and copy cost at both ends of that decision.
     let uhd = scene == "4k";
+    // Mostly-static canvases (B4/B3) and the encoder variant, all with one small moving box.
+    let static_mix = matches!(scene, "static" | "filters" | "encode");
+    let filtered = scene == "filters";
+    let encode = scene == "encode";
     let (base_w, base_h) = if uhd { (3840, 2160) } else { (1920, 1080) };
     let mut settings = Settings::default();
     settings.video = VideoSettings {
@@ -46,7 +102,8 @@ fn main() {
         vertical: heavy.then_some((1080, 1920)),
         conversion: Default::default(),
         gpu_priority: false,
-        zero_copy_encoding: false,
+        // The encode scene's whole point: an in-process NVENC session fed one canvas copy/frame.
+        zero_copy_encoding: encode,
         gpu_preview: false,
         gpu_link_frames: false,
     };
@@ -54,13 +111,24 @@ fn main() {
     settings.audio.mic_enabled = false;
     // The 4k shape includes a 1080p encoder output: without one the only consumer is the 1280
     // preview, and P0-6 would (correctly) compose at 1280x720. Recording exercises the real shape.
-    let record_dir = uhd.then(|| {
-        let dir = std::env::temp_dir().join("ferrous-render-bench-4k");
+    let record_dir = (uhd || encode).then(|| {
+        let name = if encode {
+            "ferrous-render-bench-encode"
+        } else {
+            "ferrous-render-bench-4k"
+        };
+        let dir = std::env::temp_dir().join(name);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::create_dir_all(&dir);
         settings.record.folder = dir.clone();
         dir
     });
+    if encode {
+        // `zero_copy_config` only takes the in-process path for an NVIDIA encoder with the
+        // default (no custom) FFmpeg arguments.
+        settings.record.encoder.encoder = "h264_nvenc".into();
+        settings.record.encoder.preset = "p5".into();
+    }
     if heavy {
         settings.links = vec![LinkOutputSettings {
             enabled: true,
@@ -81,55 +149,157 @@ fn main() {
     }
     let mut scenes = SceneCollection::default();
     scenes.current_scene_mut().items.clear();
-    scenes.add_item(
-        "Game",
-        SourceConfig::TestPattern {
-            width: base_w,
-            height: base_h,
-        },
-    );
-    let cam = scenes.add_item(
-        "Cam",
-        SourceConfig::TestPattern {
-            width: 640,
-            height: 360,
-        },
-    );
-    scenes.add_item(
-        "Text",
-        SourceConfig::Text {
-            text: "Ferrous benchmark".into(),
-            from_file: None,
-            font: String::new(),
-            size: 48.0,
-            bgra: [255, 255, 255, 255],
-            outline: ([0, 0, 0, 255], 2),
-            background: [0, 0, 0, 0],
-            align: TextAlign::Left,
-            wrap_width: 0,
-        },
-    );
-    if let Some(i) = scenes
-        .current_scene_mut()
-        .items
-        .iter_mut()
-        .find(|i| i.id == cam)
-    {
-        i.transform = Transform {
-            x: base_w as f32 - 540.0,
-            y: base_h as f32 - 320.0,
-            scale_x: 0.8,
-            scale_y: 0.8,
-            ..Default::default()
-        };
+    // The one item the static/filters/encode scenes animate (`u64::MAX` = none).
+    let mut movers: Vec<u64> = Vec::new();
+    if static_mix {
+        // Bottom-up: a still full-canvas colour (the prefix's main layer), a still colour strip,
+        // a still text overlay, then the only thing that changes: the small box.
+        scenes.add_item(
+            "Bg",
+            SourceConfig::Color {
+                bgra: [24, 28, 40, 255],
+                width: base_w,
+                height: base_h,
+            },
+        );
+        let strip = scenes.add_item(
+            "Strip",
+            SourceConfig::Color {
+                bgra: [40, 96, 160, 255],
+                width: 480,
+                height: 56,
+            },
+        );
+        place(&mut scenes, strip, 48.0, 36.0);
+        let label = scenes.add_item(
+            "Text",
+            SourceConfig::Text {
+                text: "Ferrous benchmark".into(),
+                from_file: None,
+                font: String::new(),
+                size: 48.0,
+                bgra: [255, 255, 255, 255],
+                outline: ([0, 0, 0, 255], 2),
+                background: [0, 0, 0, 0],
+                align: TextAlign::Left,
+                wrap_width: 0,
+            },
+        );
+        place(&mut scenes, label, 48.0, 108.0);
+        let mov = scenes.add_item(
+            "Box",
+            SourceConfig::TestPattern {
+                width: 320,
+                height: 180,
+            },
+        );
+        let (x, y) = box_position(0.0, (base_w, base_h));
+        place(&mut scenes, mov, x, y);
+        movers.push(mov);
+        if filtered {
+            // Three built-in GPU filters: two stateless colour passes and a real `.cube` LUT.
+            let lut = std::env::temp_dir().join("ferrous-render-bench-lut.cube");
+            if let Err(e) = write_identity_lut(&lut) {
+                eprintln!("filters bench: could not write the LUT ({e}); using two filters");
+            }
+            let mut filters = vec![
+                Filter {
+                    enabled: true,
+                    filter: VideoFilter::ColorCorrection {
+                        gamma: 0.10,
+                        contrast: 0.15,
+                        brightness: 0.05,
+                        saturation: 0.25,
+                        hue_shift: 15.0,
+                        opacity: 1.0,
+                    },
+                },
+                Filter {
+                    enabled: true,
+                    filter: VideoFilter::ChromaKey {
+                        key_rgb: [0, 255, 0],
+                        similarity: 400,
+                        smoothness: 80,
+                        spill: 100,
+                    },
+                },
+            ];
+            if lut.exists() {
+                filters.push(Filter {
+                    enabled: true,
+                    filter: VideoFilter::Lut {
+                        path: lut,
+                        amount: 0.8,
+                    },
+                });
+            }
+            if let Some(i) = scenes
+                .current_scene_mut()
+                .items
+                .iter_mut()
+                .find(|i| i.id == mov)
+            {
+                i.video_filters = filters;
+            }
+        }
+    } else {
+        scenes.add_item(
+            "Game",
+            SourceConfig::TestPattern {
+                width: base_w,
+                height: base_h,
+            },
+        );
+        let cam = scenes.add_item(
+            "Cam",
+            SourceConfig::TestPattern {
+                width: 640,
+                height: 360,
+            },
+        );
+        scenes.add_item(
+            "Text",
+            SourceConfig::Text {
+                text: "Ferrous benchmark".into(),
+                from_file: None,
+                font: String::new(),
+                size: 48.0,
+                bgra: [255, 255, 255, 255],
+                outline: ([0, 0, 0, 255], 2),
+                background: [0, 0, 0, 0],
+                align: TextAlign::Left,
+                wrap_width: 0,
+            },
+        );
+        if let Some(i) = scenes
+            .current_scene_mut()
+            .items
+            .iter_mut()
+            .find(|i| i.id == cam)
+        {
+            i.transform = Transform {
+                x: base_w as f32 - 540.0,
+                y: base_h as f32 - 320.0,
+                scale_x: 0.8,
+                scale_y: 0.8,
+                ..Default::default()
+            };
+        }
     }
-    let engine = Engine::start(settings, scenes);
+    let engine = Engine::start(settings, scenes.clone());
     let _record = record_dir
         .as_ref()
         .and_then(|_| match engine.start_recording() {
             Ok(p) => Some(p),
             Err(e) => {
-                eprintln!("4k bench: could not start the 1080p recording: {e:#}");
+                if encode {
+                    eprintln!(
+                        "encode bench: the in-process NVENC session did not start ({e:#}); \
+                         running the static layout only (sessions stay 0)"
+                    );
+                } else {
+                    eprintln!("4k bench: could not start the 1080p recording: {e:#}");
+                }
                 None
             }
         });
@@ -154,7 +324,21 @@ fn main() {
     std::thread::sleep(Duration::from_secs(3)); // warm up
     let (pipe_before, pipe_frames_before) = engine.pipeline_counters();
     let lag0 = engine.status().lagged_frames;
-    std::thread::sleep(Duration::from_secs(secs));
+    if static_mix {
+        // Push the box's new position like the UI does (a scene update per tick); the box's own
+        // TestPattern animation makes each dynamic frame new even between updates.
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(secs) {
+            let (x, y) = box_position(start.elapsed().as_secs_f32(), (base_w, base_h));
+            for id in &movers {
+                place(&mut scenes, *id, x, y);
+            }
+            engine.set_scenes(&scenes);
+            std::thread::sleep(Duration::from_millis(16));
+        }
+    } else {
+        std::thread::sleep(Duration::from_secs(secs));
+    }
     let st = engine.status();
     let (pipe_after, pipe_frames_after) = engine.pipeline_counters();
     let ft = engine.frame_times();
@@ -169,7 +353,7 @@ fn main() {
     println!(
         "{} {:<5} | {} | frame interval {imean:.2} ms (sd {isd:.2}, p99 {:.1}, max {:.1}), >25ms: {late} | work mean {wmean:.2} p95 {:.2} p99 {:.2} max {:.2} ms | lagged {}",
         if gpu { "GPU" } else { "CPU" },
-        if uhd { "4k" } else if heavy { "heavy" } else { "light" },
+        if uhd { "4k" } else { scene },
         st.renderer,
         pct(&mut iv, 0.99), iv.last().copied().unwrap_or(0.0),
         pct(&mut wk.clone(), 0.95),
