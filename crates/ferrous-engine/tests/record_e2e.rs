@@ -9,7 +9,7 @@ use ferrous_core::{
     RecordingFormat, RendererMode, SceneCollection, Settings, SourceConfig, Transform,
     VideoSettings,
 };
-use ferrous_engine::Engine;
+use ferrous_engine::{Engine, PreviewConfig};
 
 fn have_ffmpeg() -> bool {
     Command::new("ffprobe").arg("-version").output().is_ok()
@@ -67,7 +67,9 @@ fn record_with(format: RecordingFormat, encoder: &str, renderer: RendererMode) -
         fps: 30,
         renderer,
         vertical: None,
-        conversion: Default::default(),
+        // The fixture has no preview consumer and encodes through Ferrous's converter, so P0-6 may
+        // compose at the 320x180 output size.
+        conversion: ferrous_core::ConversionMode::Ferrous,
         gpu_priority: false,
         zero_copy_encoding: false,
         gpu_preview: false,
@@ -110,11 +112,26 @@ fn record_with(format: RecordingFormat, encoder: &str, renderer: RendererMode) -
     };
 
     let engine = Engine::start(settings, scenes);
+    engine.set_preview_config(PreviewConfig {
+        enabled: false,
+        ..Default::default()
+    });
     std::thread::sleep(Duration::from_millis(300));
     let path = engine.start_recording().expect("start recording");
     std::thread::sleep(Duration::from_secs(3));
     let st = engine.status();
     assert!(st.recording.active);
+    if renderer != RendererMode::Cpu {
+        // 640x360 base -> 320x180 output, composed at the output size: 10x6 damage tiles, not 20x12.
+        println!(
+            "compose {}x{}, {} damage tiles",
+            st.pipeline.compose_width, st.pipeline.compose_height, st.pipeline.damage_canvas_tiles
+        );
+        assert_eq!(
+            st.pipeline.damage_canvas_tiles, 60,
+            "the encoder-only canvas should compose at 320x180 (tile gauge), not base"
+        );
+    }
     engine.stop_recording();
     // Stop runs in the background; wait for the "saved" event.
     let mut saved = false;

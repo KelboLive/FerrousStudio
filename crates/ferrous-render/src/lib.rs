@@ -39,6 +39,9 @@ pub struct Composed {
 /// keeps its buffer, so downstream consumers can skip work too.
 pub struct Renderer {
     backend: Backend,
+    /// Logical (base) canvas size. Item transforms are authored in this space; see
+    /// [`Renderer::scale_transform`].
+    base: (u32, u32),
     memo: Memo,
     pool: FramePool,
     /// Read the GPU result a frame late instead of waiting for it.
@@ -133,6 +136,7 @@ impl Renderer {
         (
             Self {
                 backend,
+                base: (width, height),
                 memo: Memo::default(),
                 pool: FramePool::default(),
                 pipelined: false,
@@ -176,6 +180,48 @@ impl Renderer {
     /// True when compositing on the GPU.
     pub fn is_gpu(&self) -> bool {
         matches!(self.backend, Backend::Gpu(_))
+    }
+
+    /// Logical canvas size the scene was authored at (the configured video base).
+    pub fn base_size(&self) -> (u32, u32) {
+        self.base
+    }
+
+    /// Size the next composition will produce (the compose size).
+    pub fn size(&self) -> (u32, u32) {
+        match &self.backend {
+            Backend::Cpu(c) => c.size(),
+            Backend::Gpu(g) => g.size(),
+        }
+    }
+
+    /// Places a base-canvas transform on the current compose size. Identity when composing at base.
+    pub fn scale_transform(&self, t: Transform) -> Transform {
+        t.scaled(self.base, self.size())
+    }
+
+    /// Composes at a new size from now on (P0-6). The base size is unchanged: transforms are still
+    /// authored against it. Fails, leaving the old size, when the backend cannot resize (an
+    /// in-process encoder or shared ring is attached).
+    ///
+    /// All memoised frames and pooled buffers belong to the old size, so they are dropped. The
+    /// engine keeps the switch lazy (a short grace period) and calls this only when the wanted size
+    /// has settled, so a preview toggling between base and output width does not thrash.
+    pub fn set_canvas_size(&mut self, width: u32, height: u32) -> anyhow::Result<()> {
+        if (width, height) == self.size() {
+            return Ok(());
+        }
+        match &mut self.backend {
+            Backend::Cpu(c) => c.set_size(width, height),
+            Backend::Gpu(g) => g.reconfigure(width, height)?,
+        }
+        self.memo = Memo::default();
+        self.pool = FramePool::default();
+        self.preview_inputs = None;
+        self.in_flight = None;
+        self.memoized = false;
+        self.force_draw = true;
+        Ok(())
     }
 
     /// True when frames that live only in a shared GPU texture can be drawn: the GPU compositor on
@@ -525,13 +571,6 @@ impl Renderer {
         frame
     }
 
-    pub fn size(&self) -> (u32, u32) {
-        match &self.backend {
-            Backend::Cpu(c) => c.size(),
-            Backend::Gpu(g) => g.size(),
-        }
-    }
-
     /// The last GPU pass time, when on the GPU path with timestamp queries.
     pub fn last_gpu_ms(&self) -> Option<f32> {
         match &self.backend {
@@ -697,6 +736,13 @@ impl Compositor {
 
     pub fn size(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+
+    /// Composes at a new size. The pixels are rebuilt from the transforms on the next composition;
+    /// only the canvas dimensions live here.
+    pub fn set_size(&mut self, width: u32, height: u32) {
+        self.width = width;
+        self.height = height;
     }
 
     pub fn compose(&self, layers: &[Layer<'_>]) -> VideoFrame {
@@ -1871,6 +1917,151 @@ mod tests {
         }
         assert!(n > 2000);
         assert!(worst <= 8, "max interior diff {worst}");
+    }
+
+    /// P0-6 parity: composing at the output size must match composing at base and downscaling.
+    /// Smooth content keeps resampling differences small; a flat-colour/edge scene would put the
+    /// whole error on a handful of edge pixels, which is why this uses gradients and a soft overlay.
+    #[test]
+    fn output_size_compose_matches_base_then_downscale() {
+        use ferrous_core::ScaleFilter;
+        let (bw, bh) = (3840u32, 2160u32);
+        let (ow, oh) = (1920u32, 1080u32);
+        let bg = {
+            let mut d = vec![0u8; (bw * bh * 4) as usize];
+            for y in 0..bh {
+                for x in 0..bw {
+                    let i = ((y * bw + x) * 4) as usize;
+                    d[i] = ((x + y) * 255 / (bw + bh - 2)) as u8;
+                    d[i + 1] = (y * 255 / (bh - 1)) as u8;
+                    d[i + 2] = (x * 255 / (bw - 1)) as u8;
+                    d[i + 3] = 255;
+                }
+            }
+            VideoFrame::new(bw, bh, d)
+        };
+        let overlay = {
+            let (w, h) = (1280u32, 720u32);
+            let mut d = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h {
+                for x in 0..w {
+                    let dx = (x as f32 / (w - 1) as f32 - 0.5) * 2.0;
+                    let dy = (y as f32 / (h - 1) as f32 - 0.5) * 2.0;
+                    let a = (1.0 - (dx * dx + dy * dy)).clamp(0.0, 1.0);
+                    let i = ((y * w + x) * 4) as usize;
+                    d[i] = 40;
+                    d[i + 1] = 90;
+                    d[i + 2] = 220;
+                    d[i + 3] = (a * 220.0) as u8;
+                }
+            }
+            VideoFrame::new(w, h, d)
+        };
+        let base_t = |filter| Transform {
+            x: 640.0,
+            y: 360.0,
+            scale_filter: filter,
+            ..Default::default()
+        };
+        let compare = |filter: ScaleFilter| {
+            let old_layers = [
+                Layer {
+                    frame: &bg,
+                    transform: Transform::default(),
+                    filters: &[],
+                },
+                Layer {
+                    frame: &overlay,
+                    transform: base_t(filter),
+                    filters: &[],
+                },
+            ];
+            let base = Compositor::new(bw, bh).compose(&old_layers);
+            let old = Compositor::new(ow, oh).compose(&[Layer {
+                frame: &base,
+                transform: Transform {
+                    scale_x: ow as f32 / bw as f32,
+                    scale_y: oh as f32 / bh as f32,
+                    scale_filter: filter,
+                    ..Default::default()
+                },
+                filters: &[],
+            }]);
+            let scaled = |t: Transform| t.scaled((bw, bh), (ow, oh));
+            let new = Compositor::new(ow, oh).compose(&[
+                Layer {
+                    frame: &bg,
+                    transform: scaled(Transform::default()),
+                    filters: &[],
+                },
+                Layer {
+                    frame: &overlay,
+                    transform: scaled(base_t(filter)),
+                    filters: &[],
+                },
+            ]);
+            assert_eq!((old.width, old.height), (new.width, new.height));
+            let mut diffs: Vec<u8> = Vec::with_capacity((ow * oh * 3) as usize);
+            let (mut sa, mut sb) = (0f64, 0f64);
+            for (a, b) in old
+                .data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(new.data.as_chunks::<4>().0.iter())
+            {
+                for c in 0..3 {
+                    let d = (i32::from(a[c]) - i32::from(b[c])).unsigned_abs() as u8;
+                    diffs.push(d);
+                    // Luma for the global SSIM below.
+                }
+                let la = 0.0722 * a[0] as f64 + 0.7152 * a[1] as f64 + 0.2126 * a[2] as f64;
+                let lb = 0.0722 * b[0] as f64 + 0.7152 * b[1] as f64 + 0.2126 * b[2] as f64;
+                sa += la;
+                sb += lb;
+            }
+            let n = (ow * oh) as f64;
+            let (ma, mb) = (sa / n, sb / n);
+            let (mut va, mut vb, mut cov) = (0f64, 0f64, 0f64);
+            for (a, b) in old
+                .data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(new.data.as_chunks::<4>().0.iter())
+            {
+                let la = 0.0722 * a[0] as f64 + 0.7152 * a[1] as f64 + 0.2126 * a[2] as f64;
+                let lb = 0.0722 * b[0] as f64 + 0.7152 * b[1] as f64 + 0.2126 * b[2] as f64;
+                va += (la - ma) * (la - ma);
+                vb += (lb - mb) * (lb - mb);
+                cov += (la - ma) * (lb - mb);
+            }
+            let (va, vb, cov) = (va / n, vb / n, cov / n);
+            let c1 = (0.01 * 255.0f64).powi(2);
+            let c2 = (0.03 * 255.0f64).powi(2);
+            let ssim = ((2.0 * ma * mb + c1) * (2.0 * cov + c2))
+                / ((ma * ma + mb * mb + c1) * (va + vb + c2));
+            diffs.sort_unstable();
+            let mean = diffs.iter().map(|d| *d as f64).sum::<f64>() / diffs.len() as f64;
+            let p99 = diffs[(diffs.len() as f64 * 0.99) as usize];
+            let max = *diffs.last().unwrap();
+            (mean, p99, max, ssim)
+        };
+        for filter in [ScaleFilter::Auto, ScaleFilter::Area] {
+            let (mean, _, max, ssim) = compare(filter);
+            eprintln!("P0-6 parity {filter:?}: mean {mean:.3}/255 max {max}/255 SSIM {ssim:.5}");
+            assert!(mean <= 0.5, "{filter:?}: mean {mean:.3}/255");
+            assert!(max <= 2, "{filter:?}: max {max}/255");
+            assert!(ssim >= 0.995, "{filter:?}: SSIM {ssim:.5}");
+        }
+        for filter in [ScaleFilter::Point, ScaleFilter::Bilinear] {
+            let (mean, p99, max, _) = compare(filter);
+            eprintln!("P0-6 parity {filter:?}: mean {mean:.3}/255 p99 {p99}/255 max {max}/255");
+            assert!(
+                p99 <= 4,
+                "{filter:?}: p99 {p99}/255, max {max}, mean {mean:.3}"
+            );
+        }
     }
 
     #[test]

@@ -328,6 +328,17 @@ fn one() -> f32 {
     1.0
 }
 
+/// One axis of [`Transform::scaled`]. The only rounding in the mapping: keep a thousandth of a
+/// pixel so repeated resizes (a preview toggling) do not accumulate f32 noise, while projectors
+/// and stinger layouts stay sub-pixel accurate.
+fn scale_axis(v: f32, to: u32, from: u32) -> f32 {
+    if from == 0 {
+        return v;
+    }
+    let scaled = v * to as f32 / from as f32;
+    (scaled * 1000.0).round() / 1000.0
+}
+
 impl Default for Transform {
     fn default() -> Self {
         Self {
@@ -524,6 +535,24 @@ impl Transform {
         let (w, h) = self.output_size(src_w, src_h);
         let (lx, ly) = self.to_local(src_w, src_h, px, py);
         lx >= 0.0 && ly >= 0.0 && lx <= w && ly <= h
+    }
+
+    /// The same placement expressed on a canvas of another size.
+    ///
+    /// Used when a canvas is composed below its logical (base) resolution: positions and scales
+    /// shrink with the canvas, while the source rectangle (`crop`), angle and look (`opacity`,
+    /// `blend`, `scale_filter`) stay attached to the source and do not change.
+    pub fn scaled(&self, from: (u32, u32), to: (u32, u32)) -> Self {
+        if from == to || from.0 == 0 || from.1 == 0 {
+            return *self;
+        }
+        Self {
+            x: scale_axis(self.x, to.0, from.0),
+            y: scale_axis(self.y, to.1, from.1),
+            scale_x: scale_axis(self.scale_x, to.0, from.0),
+            scale_y: scale_axis(self.scale_y, to.1, from.1),
+            ..*self
+        }
     }
 
     /// Scale uniformly so a `src_w x src_h` source fits inside the canvas,
@@ -1338,6 +1367,48 @@ mod tests {
         let (w, h) = t.output_size(1280, 1024);
         assert!((h - 1080.0).abs() < 0.01);
         assert!((t.x - (1920.0 - w) / 2.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn scaled_maps_the_canvas_and_leaves_the_source_look_alone() {
+        let t = Transform {
+            x: 960.0,
+            y: 540.0,
+            scale_x: 0.5,
+            scale_y: 0.25,
+            crop: [4, 8, 16, 32],
+            opacity: 0.6,
+            rotation: 30.0,
+            scale_filter: ScaleFilter::Lanczos,
+            blend: BlendMode::Screen,
+        };
+        let s = t.scaled((3840, 2160), (1920, 1080));
+        assert_eq!((s.x, s.y), (480.0, 270.0));
+        assert_eq!((s.scale_x, s.scale_y), (0.25, 0.125));
+        assert_eq!(s.crop, t.crop);
+        assert_eq!(s.opacity, t.opacity);
+        assert_eq!(s.rotation, t.rotation);
+        assert_eq!(s.scale_filter, t.scale_filter);
+        assert_eq!(s.blend, t.blend);
+        // Same size and the same aspect keep the placement bit-for-bit.
+        assert_eq!(t.scaled((1920, 1080), (1920, 1080)), t);
+        let e = Transform::default().scaled((640, 360), (320, 180));
+        assert_eq!((e.x, e.y, e.scale_x, e.scale_y), (0.0, 0.0, 0.5, 0.5));
+    }
+
+    #[test]
+    fn scaled_keeps_an_output_size_in_proportion() {
+        let t = Transform {
+            x: 100.0,
+            y: 50.0,
+            scale_x: 2.0,
+            scale_y: 1.5,
+            ..Default::default()
+        };
+        let base = t.output_size(320, 180);
+        let mini = t.scaled((1920, 1080), (960, 540)).output_size(320, 180);
+        assert!(((base.0 / 2.0) - mini.0).abs() < 1e-3);
+        assert!(((base.1 / 2.0) - mini.1).abs() < 1e-3);
     }
 
     #[test]

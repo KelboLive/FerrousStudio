@@ -91,6 +91,9 @@ pub struct PipelineCounters {
     /// Total of the three pools above (encoder slots + NVENC NV12 pool + spare pools); the canvas
     /// and preview targets are not counted (gauge).
     pub vram_bytes: u64,
+    /// Canvas size the compositor is composing at this instant (gauge).
+    pub compose_width: u32,
+    pub compose_height: u32,
 }
 
 impl PipelineCounters {
@@ -131,6 +134,8 @@ impl PipelineCounters {
         self.vram_nv12_bytes = other.vram_nv12_bytes;
         self.vram_spare_bytes = other.vram_spare_bytes;
         self.vram_bytes = other.vram_bytes;
+        self.compose_width = other.compose_width;
+        self.compose_height = other.compose_height;
     }
 
     /// The work done since `before`, with `self`'s gauges. Saturates, so a counter reset (a new
@@ -182,11 +187,13 @@ impl PipelineCounters {
         let per = |v: u64| v as f64 / n;
         let mb = |v: u64| v as f64 / (1024.0 * 1024.0);
         format!(
-            "compose passes {:.2}, layer draws {:.2}, filter passes {:.2}, nv12 passes {:.2}, source nv12 {:.2}, canvas copies {:.2}, repeat copies {:.2}, \
+            "compose {}x{}, compose passes {:.2}, layer draws {:.2}, filter passes {:.2}, nv12 passes {:.2}, source nv12 {:.2}, canvas copies {:.2}, repeat copies {:.2}, \
              readbacks {:.2}, vp blits {:.2}, encode submits {:.2}, repeats {:.2}, idle {:.2}, skipped {:.2}, \
              prefix hits {:.2} ({} layers), misses {:.2}, builds {:.2}, \
              damage {:.2} tiles/frame over {} frames ({:.2}% of {} tiles), fallbacks {:.2}, \
              sessions {}, vram {:.0} MB (encoder {:.0} / nv12 {:.0} / spare {:.0})",
+            self.compose_width,
+            self.compose_height,
             per(self.compose_passes),
             per(self.layer_draws),
             per(self.filter_passes),
@@ -2059,6 +2066,8 @@ impl GpuCompositor {
         let mut out = std::mem::take(&mut self.pipe);
         out.prefix_layers = self.prefix_layers_gauge;
         out.damage_canvas_tiles = self.damage_canvas_tiles_gauge;
+        out.compose_width = self.width;
+        out.compose_height = self.height;
         out.encoder_sessions = self.encoder_count() as u64;
         let (encoder, nv12, spare) = self.vram_estimate();
         out.vram_encoder_bytes = encoder;
@@ -2140,6 +2149,111 @@ impl GpuCompositor {
 
     pub fn size(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+
+    /// Rebuilds every resource whose layout depends on the canvas size and drops the caches derived
+    /// from the old picture. The sources themselves stay cached: they are source-sized.
+    ///
+    /// This is only legal while no in-process encoder is attached: an encoder owns slots and NVENC
+    /// surfaces at the size it was created with, and resizing underneath it would corrupt the
+    /// stream. Callers see an error and compose at the old size (the engine falls back to base).
+    pub fn reconfigure(&mut self, width: u32, height: u32) -> anyhow::Result<()> {
+        if (width, height) == (self.width, self.height) {
+            return Ok(());
+        }
+        if width < 2 || height < 2 {
+            anyhow::bail!("the compose size must be at least 2x2 ({width}x{height})");
+        }
+        #[cfg(windows)]
+        if !self.encoders.is_empty() {
+            anyhow::bail!("the compositor has an in-process encoder attached");
+        }
+        #[cfg(windows)]
+        if self.shared_ring.is_some() {
+            anyhow::bail!("the shared preview ring is attached");
+        }
+        // Finish what is in flight before the read-back slots and the canvas disappear.
+        self.discard_pending();
+        for slot in 0..self.slots.len() {
+            self.drain(slot);
+        }
+        let target = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("canvas"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let target_view = target.create_view(&Default::default());
+        let padded_row = (width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+            * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let slots = (0..2)
+            .map(|_| Slot {
+                bgra: map_buffer(
+                    &self.device,
+                    "readback",
+                    u64::from(padded_row) * u64::from(height),
+                ),
+                ts: self
+                    .timing
+                    .is_some()
+                    .then(|| map_buffer(&self.device, "ts read", 16 + 16 * u64::from(YUV_TIMED))),
+                yuv_timed: 0,
+                planes: None,
+                done: Arc::new(AtomicUsize::new(0)),
+                expect: 0,
+                has_nv12: false,
+                nv12_jfif: false,
+                has_bgra: false,
+                preview: None,
+                has_preview: false,
+                sub: None,
+            })
+            .collect();
+        self.target = target;
+        self.target_view = target_view;
+        self.padded_row = padded_row;
+        self.slots = slots;
+        self.pending = None;
+        self.width = width;
+        self.height = height;
+        // Everything derived from the old canvas/read-backs is stale. Sources in `cache` and open
+        // shared textures stay: they are keyed by source identity and size, not canvas size.
+        self.nv12 = None;
+        self.nv12_pool.clear();
+        self.preview_pass = None;
+        self.last_preview = None;
+        self.preview_drawn = false;
+        self.preview_generation += 1;
+        self.target_blit_bind = None;
+        self.prefix = None;
+        self.prefix_pass = None;
+        self.tile_plan = TilePlan::default();
+        self.canvas_fresh = false;
+        self.damage_mark.clear();
+        self.damage_canvas_tiles_gauge = 0;
+        self.last_layers.clear();
+        self.prefix_layers_gauge = 0;
+        self.layer_binds.clear();
+        self.spare.clear();
+        self.spare_yuv.clear();
+        self.shared_last = None;
+        self.shared_live = false;
+        self.perf_pass_ms = None;
+        self.perf_yuv_ms = None;
+        self.yuv_timed_now = 0;
+        log::info!("GPU compositor reconfigured to {width}x{height}");
+        Ok(())
     }
 
     pub fn cached_textures(&self) -> usize {

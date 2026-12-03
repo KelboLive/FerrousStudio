@@ -528,6 +528,11 @@ pub struct Output {
     video_closed: Arc<AtomicBool>,
     /// Takes the GPU compositor's NV12 as it is, so frames don't need their BGRA read back.
     nv12_input: bool,
+    /// The size this output asks the compositor for: the encoder input (output) size.
+    frame_size: (u32, u32),
+    /// The FFmpeg input is still `video.base_*` (FFmpeg conversion/custom arguments), so the
+    /// compositor may not shrink this output below base.
+    needs_base_frames: bool,
     owed_frames: Arc<AtomicU64>,
     pub stats: Arc<OutputStats>,
     /// Delegates keyframe requests to an external encoder (zero-copy NVENC).
@@ -634,15 +639,13 @@ impl Output {
         ));
         let owed = Arc::new(AtomicU64::new(0));
         let audio_stop = Arc::new(AtomicBool::new(false));
-        let frame_bytes = cfg.video.base_width as usize * cfg.video.base_height as usize * 4;
-        let converter = (effective_conversion(&cfg.video, &cfg.encoder) == ConversionMode::Ferrous)
-            .then(|| {
-                convert::Converter::new(
-                    (cfg.video.base_width, cfg.video.base_height),
-                    encoder_input_size(&cfg.video),
-                    encoder_layout(&cfg.encoder),
-                )
-            });
+        // Conversion is decided from the configuration, but the source size is taken from each
+        // frame: P0-6 composes below the base (at the encoder output size), so the converter's
+        // source can shrink after the output was started. The destination stays the encoder input.
+        let convert = effective_conversion(&cfg.video, &cfg.encoder) == ConversionMode::Ferrous;
+        let convert_layout = encoder_layout(&cfg.encoder);
+        let convert_size = encoder_input_size(&cfg.video);
+        let base_size = (cfg.video.base_width, cfg.video.base_height);
         // A few frames of buffer; more just adds latency and memory.
         // Compressed live streams get a small queue: a multi-second backlog makes the stream
         // permanently late after any muxer/network hiccup. Files and replay segments can buffer more.
@@ -678,6 +681,8 @@ impl Output {
             thread::Builder::new().name("output-video".into()).spawn(move || {
                 let mut yuv = Vec::new();
                 let mut converted: Option<Arc<Vec<u8>>> = None;
+                // Built from the first frame's size (the compose size); rebuilt if it changes.
+                let mut converter: Option<((u32, u32), convert::Converter)> = None;
                 let mut last_perf = Instant::now();
                 loop {
                     // Ends when every sender is gone, or when the output is stopping and nothing is
@@ -719,21 +724,53 @@ impl Output {
                         VideoIn::Frame(f) => f,
                     };
                     // The GPU's NV12 needs no BGRA (the compositor may not have read any back).
-                    let ready = converter.as_ref().and_then(|c| c.ready_made(&frame));
-                    if ready.is_none() && frame.byte_len() != frame_bytes {
+                    let ready = if convert {
+                        let src = (frame.width, frame.height);
+                        if converter.as_ref().is_none_or(|(s, _)| *s != src) {
+                            converter = Some((
+                                src,
+                                convert::Converter::new(src, convert_size, convert_layout),
+                            ));
+                        }
+                        converter
+                            .as_ref()
+                            .and_then(|(_, c)| c.ready_made(&frame))
+                    } else {
+                        None
+                    };
+                    if ready.is_none() {
                         // The first frame or two after an output starts can come from a GPU read-back
                         // that was requested before this output existed (only the preview wanted it,
                         // so it has no full picture). Nothing to write; the next frame has one.
                         if frame.byte_len() == 0 {
                             log::debug!("output: skipped a frame without a picture (output just started)");
-                        } else {
-                            log::error!("frame size mismatch: {frame:?}");
+                            continue;
                         }
-                        continue;
+                        if convert {
+                            let expected = frame.width as usize * frame.height as usize * 4;
+                            if frame.byte_len() != expected {
+                                log::error!(
+                                    "frame size mismatch: {frame:?}, expected {expected} BGRA bytes for {}x{}",
+                                    frame.width,
+                                    frame.height
+                                );
+                                continue;
+                            }
+                        } else {
+                            let (bw, bh) = base_size;
+                            let expected = bw as usize * bh as usize * 4;
+                            if (frame.width, frame.height) != base_size || frame.byte_len() != expected
+                            {
+                                log::error!(
+                                    "frame size mismatch: {frame:?}, FFmpeg input is {bw}x{bh}"
+                                );
+                                continue;
+                            }
+                        }
                     }
                     let bytes: &[u8] = match (&converter, ready) {
                         (_, Some(r)) => r,
-                        (Some(c), None) => {
+                        (Some((_, c)), None) => {
                             // A static scene hands over the same buffer each
                             // tick; its YUV from last time is still valid.
                             if !converted.as_ref().is_some_and(|p| Arc::ptr_eq(p, &frame.data)) {
@@ -858,6 +895,10 @@ impl Output {
             nv12_input: encoded.is_none()
                 && effective_conversion(&cfg.video, &cfg.encoder) == ConversionMode::Ferrous
                 && gpu_nv12_applies(&cfg.video, &cfg.encoder),
+            frame_size: encoder_input_size(&cfg.video),
+            needs_base_frames: encoded.is_none()
+                && (effective_conversion(&cfg.video, &cfg.encoder) == ConversionMode::Ffmpeg
+                    || !cfg.encoder.custom_args.trim().is_empty()),
             video_closed,
             owed_frames: owed,
             stats,
@@ -957,6 +998,17 @@ impl Output {
     /// Whether this output reads the GPU compositor's (video) NV12.
     pub fn takes_nv12(&self) -> bool {
         self.nv12_input
+    }
+
+    /// The frame size this output wants the compositor to produce (its encoder input size).
+    pub fn frame_size(&self) -> (u32, u32) {
+        self.frame_size
+    }
+
+    /// Whether this output still pipes BGRA at `video.base_*` to FFmpeg, so the compositor must
+    /// keep composing at base while it is running.
+    pub fn needs_base_frames(&self) -> bool {
+        self.needs_base_frames
     }
 
     pub fn pid(&self) -> u32 {

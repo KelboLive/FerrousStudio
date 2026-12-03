@@ -52,6 +52,15 @@ fn main() {
     };
     settings.audio.desktop_enabled = false;
     settings.audio.mic_enabled = false;
+    // The 4k shape includes a 1080p encoder output: without one the only consumer is the 1280
+    // preview, and P0-6 would (correctly) compose at 1280x720. Recording exercises the real shape.
+    let record_dir = uhd.then(|| {
+        let dir = std::env::temp_dir().join("ferrous-render-bench-4k");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        settings.record.folder = dir.clone();
+        dir
+    });
     if heavy {
         settings.links = vec![LinkOutputSettings {
             enabled: true,
@@ -115,6 +124,15 @@ fn main() {
         };
     }
     let engine = Engine::start(settings, scenes);
+    let _record = record_dir
+        .as_ref()
+        .and_then(|_| match engine.start_recording() {
+            Ok(p) => Some(p),
+            Err(e) => {
+                eprintln!("4k bench: could not start the 1080p recording: {e:#}");
+                None
+            }
+        });
     engine.set_preview_config(PreviewConfig {
         enabled: true,
         main: true,
@@ -183,5 +201,11 @@ fn main() {
         println!("    pipe/frame: counters unavailable (render thread not sampling)");
     } else {
         println!("    pipe/frame: {}", pipe.summary(pipe_frames));
+    }
+    if let Some(dir) = record_dir {
+        engine.stop_recording();
+        // Let FFmpeg finalise before removing the scratch folder.
+        std::thread::sleep(Duration::from_millis(500));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

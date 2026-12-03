@@ -189,6 +189,67 @@ const MAIN_REASONS: [&str; 9] = [
     "non-vertical extra output",
 ];
 
+/// Rounds a dimension down to an even number (4:2:0 needs even sizes).
+fn even(v: u32) -> u32 {
+    (v & !1).max(2)
+}
+
+/// Same aspect within one base pixel (M1 only shrinks same-aspect canvases).
+fn same_aspect(base: (u32, u32), size: (u32, u32)) -> bool {
+    if base.0 == 0 || base.1 == 0 || size.0 == 0 || size.1 == 0 {
+        return false;
+    }
+    let left = u64::from(size.0) * u64::from(base.1);
+    let right = u64::from(size.1) * u64::from(base.0);
+    left.abs_diff(right) <= u64::from(base.0.max(base.1))
+}
+
+/// P0-6's composition resolution policy.
+///
+/// Compose at the largest size a current consumer needs, never above the logical base:
+///
+/// * `force_base` (a display/shared-ring/projector/studio/transition/vcam/nested/encoder consumer)
+///   keeps the old behaviour;
+/// * otherwise the preview's read-back width and every FFmpeg output's encoder input size compete;
+/// * a consumer with another aspect, or one asking for more than the base, falls back to base.
+///
+/// The caller still has to reconfigure the renderer; this only decides the target.
+fn compose_size(
+    base: (u32, u32),
+    force_base: bool,
+    preview_width: Option<u32>,
+    outputs: &[(u32, u32)],
+) -> (u32, u32) {
+    if force_base || base.0 < 16 || base.1 < 16 {
+        return base;
+    }
+    let mut w = 0u32;
+    let mut h = 0u32;
+    if let Some(pw) = preview_width {
+        let pw = even(pw.clamp(16, base.0));
+        w = w.max(pw);
+        h = h.max(even(
+            (u64::from(base.1) * u64::from(pw) / u64::from(base.0)) as u32,
+        ));
+    }
+    for &(ow, oh) in outputs {
+        let (ow, oh) = (even(ow), even(oh));
+        if ow > base.0 || oh > base.1 || !same_aspect(base, (ow, oh)) {
+            return base;
+        }
+        w = w.max(ow);
+        h = h.max(oh);
+    }
+    if w == 0 || h == 0 {
+        return base;
+    }
+    let (w, h) = (even(w.min(base.0)), even(h.min(base.1)));
+    if (w, h) == base || w >= base.0 || h >= base.1 || !same_aspect(base, (w, h)) {
+        return base;
+    }
+    (w, h)
+}
+
 impl PerfLog {
     fn new() -> Self {
         Self {
@@ -2208,6 +2269,13 @@ fn render_loop(
     // stall watchdog never fires; that costs one encode a second, not 60.
     let mut last_link_refresh = Instant::now();
     let mut link_clients_last = false;
+    // P0-6: the wanted compose size and the frame it was first wanted on (a short grace period
+    // keeps a preview toggling between base and output width from rebuilding the compositor).
+    let mut pending_compose: Option<((u32, u32), u64)> = None;
+    // Escape hatch / A-B switch: keep composing at the logical base (the pre-P0-6 path). Read once;
+    // the hot path must not look up environment variables.
+    let force_compose_base =
+        std::env::var_os("FERROUS_COMPOSE_BASE").is_some_and(|v| !v.is_empty() && v != "0");
     // Whether the program canvas was served from the memo last frame (a still picture).
     let mut program_static_last = false;
     let (mut last_multiview, mut multiview_next) = (Instant::now(), 0usize);
@@ -2280,10 +2348,30 @@ fn render_loop(
                 Some(&mut compositor)
             };
             let res = match target {
-                Some(t) => t
-                    .add_gpu_encoder(r.config, r.sink, r.hold_static)
-                    .map(|_| ())
-                    .map_err(|e| format!("{e:#}")),
+                Some(t) => {
+                    // An in-process encoder owns surfaces at its canvas size, so the program
+                    // compositor must be back at base before it attaches (P0-6 never resizes under
+                    // an encoder). The vertical canvas is its own size and is never shrunk.
+                    let want = if r.vertical {
+                        t.size()
+                    } else {
+                        (video.base_width, video.base_height)
+                    };
+                    let sized = if t.size() == want {
+                        Ok(())
+                    } else {
+                        t.set_canvas_size(want.0, want.1)
+                    };
+                    match sized {
+                        Ok(()) => t
+                            .add_gpu_encoder(r.config, r.sink, r.hold_static)
+                            .map(|_| ())
+                            .map_err(|e| format!("{e:#}")),
+                        Err(e) => Err(format!(
+                            "could not restore the canvas before encoding: {e:#}"
+                        )),
+                    }
+                }
                 None => Err("the vertical canvas is off".to_string()),
             };
             let _ = r.reply.send(res);
@@ -2302,43 +2390,11 @@ fn render_loop(
             vpreview_src = None;
         }
 
-        // Apply a shared-preview request. The render thread owns the ring; FFI callers only set the
-        // request and poll the published slot.
+        // A shared-preview request is applied after the compose size is chosen: the ring is
+        // allocated at the canvas size, so the renderer must already be at its base for it.
         let requested_shared = *shared.shared_preview_cfg.lock();
-        if requested_shared != applied_shared {
-            match requested_shared {
-                Some(cfg) => match compositor.enable_shared_preview(cfg.format) {
-                    Ok(()) => {
-                        *shared.shared_preview_support.lock() = SharedPreviewSupport {
-                            supported: true,
-                            reason: None,
-                        };
-                        log::info!(
-                            "shared preview enabled: {}x{} {} (3 slots, {} MB)",
-                            compositor.size().0,
-                            compositor.size().1,
-                            cfg.format.label(),
-                            compositor.shared_preview_vram().unwrap_or(0) / (1024 * 1024)
-                        );
-                    }
-                    Err(error) => {
-                        let reason = format!("{error:#}");
-                        log::warn!("shared preview unavailable: {reason}");
-                        *shared.shared_preview_support.lock() = SharedPreviewSupport {
-                            supported: false,
-                            reason: Some(reason),
-                        };
-                        *shared.shared_preview.lock() = None;
-                    }
-                },
-                None => {
-                    compositor.disable_shared_preview();
-                    *shared.shared_preview.lock() = None;
-                }
-            }
-            applied_shared = requested_shared;
-        }
-        let shared_on = applied_shared.is_some() && shared.shared_preview_support.lock().supported;
+        let shared_wanted =
+            requested_shared.is_some() && shared.shared_preview_support.lock().supported;
 
         let scenes = shared.scenes.lock().clone();
         // Diff sources against the scenes only when they changed, plus a
@@ -2439,6 +2495,11 @@ fn render_loop(
                 l.sender.has_clients()
                     && matches!(l.cfg.target, ferrous_core::LinkSourceTarget::Scene { .. })
             });
+        // With pipelined read-back the frame returned now was drawn last time, so a preview due
+        // next frame counts too.
+        let preview_soon = pcfg.enabled
+            && pcfg.main
+            && (preview_due || (pipelined_readback && (frame_no + 1).is_multiple_of(divisor)));
         if on_gpu {
             // What the program picture has to come back as, this frame:
             // - video NV12 (BT.709) for outputs that take the GPU's NV12, and Hardware links fed
@@ -2524,11 +2585,6 @@ fn render_loop(
             let jfif = jpeg_yuv_links && !video_nv12;
             compositor.set_nv12(video_nv12 || jfif);
             compositor.set_nv12_jfif(jfif);
-            // With pipelined read-back the frame returned now was drawn last time, so a preview due
-            // next frame counts too.
-            let preview_soon = pcfg.enabled
-                && pcfg.main
-                && (preview_due || (pipelined_readback && (frame_no + 1).is_multiple_of(divisor)));
             let jpeg_needs_bgra = jpeg_yuv_links && !jfif;
             // The preview is drawn at its own size on the GPU and read back on its own (a quarter of
             // the bytes or less, no CPU downscale), so it doesn't need the full picture.
@@ -2555,6 +2611,9 @@ fn render_loop(
             matches!(l.cfg.target, ferrous_core::LinkSourceTarget::Program)
                 && l.sender.has_clients()
         });
+        // Scene/source Links also compose through this renderer and publish whole frames; keep them
+        // on the base path in M1 rather than changing the size their consumers receive.
+        let any_link_on = shared.links.lock().iter().any(|l| l.sender.has_clients());
         let outputs_active = {
             let o = shared.outputs.lock();
             o.record.is_some()
@@ -2590,7 +2649,7 @@ fn render_loop(
         let main_reasons = {
             let o = shared.outputs.lock();
             [
-                main_due || shared_on,
+                main_due || shared_wanted,
                 o.record.is_some() || o.stream.is_some(),
                 o.replay.is_some(),
                 o.vcam.is_some(),
@@ -2605,11 +2664,134 @@ fn render_loop(
         if let Some(p) = &mut perf_log {
             p.main_canvas(!main_idle, main_reasons);
         }
+        // P0-6: compose no larger than the largest current consumer needs. Base-size consumers
+        // (shared ring, studio, transition, vcam, source projector, multiview, an in-process
+        // encoder, nested scenes, Links, and outputs FFmpeg still scales from base) keep the old
+        // path. Otherwise the preview read-back and the FFmpeg outputs' encoder sizes compete.
+        let (output_sizes, outputs_need_base, any_encoded, vcam_on) = {
+            let o = shared.outputs.lock();
+            let mut sizes = Vec::new();
+            let mut need_base = false;
+            let mut encoded = false;
+            let outs = o
+                .record
+                .iter()
+                .chain(o.stream.iter())
+                .chain(o.replay.iter().map(|(x, _)| x))
+                .chain(
+                    o.extras
+                        .iter()
+                        .filter(|e| !e.vertical)
+                        .filter_map(|e| e.output.as_ref()),
+                );
+            for out in outs {
+                if out.encoded() {
+                    encoded = true;
+                } else if out.needs_base_frames() {
+                    need_base = true;
+                } else {
+                    sizes.push(out.frame_size());
+                }
+            }
+            (sizes, need_base, encoded, o.vcam.is_some())
+        };
+        let nested = scenes.scenes.get(program).is_some_and(|s| {
+            s.items
+                .iter()
+                .any(|i| matches!(i.source, SourceConfig::Scene { .. }))
+        });
+        let force_base = shared_wanted
+            || studio_on
+            || in_transition
+            || encoding
+            || any_link_on
+            || shared.multiview.load(Ordering::Relaxed)
+            || shared.source_watch.lock().is_some()
+            || vcam_on
+            || outputs_need_base
+            || any_encoded
+            || nested
+            || compositor.gpu_encoder_count() > 0;
+        let target = compose_size(
+            (video.base_width, video.base_height),
+            force_base || force_compose_base,
+            preview_soon.then_some(pcfg.width),
+            &output_sizes,
+        );
+        if target != compositor.size() {
+            let first = match pending_compose {
+                Some((size, at)) if size == target => at,
+                _ => {
+                    pending_compose = Some((target, frame_no));
+                    frame_no
+                }
+            };
+            // Growing back to base (a new consumer) is urgent; shrinking waits two frames.
+            let to_base = target == (video.base_width, video.base_height);
+            if to_base || frame_no.saturating_sub(first) >= 2 {
+                match compositor.set_canvas_size(target.0, target.1) {
+                    Ok(()) => pending_compose = None,
+                    Err(e) => {
+                        log::warn!(
+                            "compose at {}x{} not possible ({e:#}); keeping the base size",
+                            target.0,
+                            target.1
+                        );
+                        pending_compose = None;
+                        let base = (video.base_width, video.base_height);
+                        if compositor.size() != base {
+                            if let Err(e) = compositor.set_canvas_size(base.0, base.1) {
+                                log::error!("could not restore the base compose size: {e:#}");
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            pending_compose = None;
+        }
+        // The renderer is now at its final size for this frame: the shared ring can be created at
+        // that size (it forces base above) and the program picture composed.
+        if requested_shared != applied_shared {
+            match requested_shared {
+                Some(cfg) => match compositor.enable_shared_preview(cfg.format) {
+                    Ok(()) => {
+                        *shared.shared_preview_support.lock() = SharedPreviewSupport {
+                            supported: true,
+                            reason: None,
+                        };
+                        log::info!(
+                            "shared preview enabled: {}x{} {} (3 slots, {} MB)",
+                            compositor.size().0,
+                            compositor.size().1,
+                            cfg.format.label(),
+                            compositor.shared_preview_vram().unwrap_or(0) / (1024 * 1024)
+                        );
+                    }
+                    Err(error) => {
+                        let reason = format!("{error:#}");
+                        log::warn!("shared preview unavailable: {reason}");
+                        *shared.shared_preview_support.lock() = SharedPreviewSupport {
+                            supported: false,
+                            reason: Some(reason),
+                        };
+                        *shared.shared_preview.lock() = None;
+                    }
+                },
+                None => {
+                    compositor.disable_shared_preview();
+                    *shared.shared_preview.lock() = None;
+                }
+            }
+            applied_shared = requested_shared;
+        }
+        let shared_on = applied_shared.is_some() && shared.shared_preview_support.lock().supported;
         compositor.set_shared_preview_live(shared_on);
         let to = if main_idle {
+            let (w, h) = compositor.size();
             VideoFrame {
-                width: video.base_width,
-                height: video.base_height,
+                width: w,
+                height: h,
                 data: Arc::new(Vec::new()),
                 nv12: None,
                 nv12_jfif: false,
@@ -2673,6 +2855,10 @@ fn render_loop(
                                         sf.height,
                                         video.base_width,
                                         video.base_height,
+                                    )
+                                    .scaled(
+                                        (video.base_width, video.base_height),
+                                        compositor.size(),
                                     );
                                     let mut layers = vec![Layer {
                                         frame: &under,
@@ -2704,6 +2890,10 @@ fn render_loop(
                                                 pic.height,
                                                 video.base_width,
                                                 video.base_height,
+                                            )
+                                            .scaled(
+                                                (video.base_width, video.base_height),
+                                                compositor.size(),
                                             );
                                             compositor.compose(&[
                                                 Layer {
@@ -3551,6 +3741,9 @@ fn compose_nested(
         let Some(transform) = presence(cache, item) else {
             continue;
         };
+        // Item layouts are authored on the base canvas. When P0-6 composes below base, move the
+        // placement into the smaller space; crop/rotation/opacity/blend stay untouched.
+        let transform = compositor.scale_transform(transform);
         if let (SourceConfig::Scene { name }, Some(all)) = (&item.source, all) {
             if depth < MAX_NESTING && *name != scene.name {
                 if let Some(inner) = all.scenes.iter().find(|s| s.name == *name) {
@@ -4633,6 +4826,56 @@ mod perf_log_tests {
         assert_eq!(p.gpu[0].1, 0, "the window reset, timings included");
         p.frame(16.7, 4.0, [1.0; 6], 0.5, 3);
         assert_eq!(p.work.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod compose_size_tests {
+    use super::*;
+
+    #[test]
+    fn a_base_consumer_keeps_the_base_canvas() {
+        let base = (3840, 2160);
+        assert_eq!(compose_size(base, true, Some(1280), &[(1920, 1080)]), base);
+    }
+
+    #[test]
+    fn the_largest_output_wins_over_the_preview() {
+        let base = (3840, 2160);
+        assert_eq!(
+            compose_size(base, false, Some(1280), &[(1920, 1080)]),
+            (1920, 1080)
+        );
+        // A preview wider than the encoder output still sets the floor.
+        assert_eq!(
+            compose_size(base, false, Some(2560), &[(1280, 720)]),
+            (2560, 1440)
+        );
+    }
+
+    #[test]
+    fn preview_only_composes_at_the_preview_width() {
+        assert_eq!(
+            compose_size((1920, 1080), false, Some(1280), &[]),
+            (1280, 720)
+        );
+    }
+
+    #[test]
+    fn an_odd_or_cross_aspect_output_falls_back_to_base() {
+        let base = (1920, 1080);
+        assert_eq!(compose_size(base, false, None, &[(1024, 768)]), base);
+        assert_eq!(compose_size(base, false, None, &[(1920, 1080)]), base);
+        // Never above base.
+        assert_eq!(compose_size(base, false, None, &[(3840, 2160)]), base);
+    }
+
+    #[test]
+    fn a_small_odd_output_rounds_to_even() {
+        assert_eq!(
+            compose_size((1920, 1080), false, None, &[(1367, 769)]),
+            (1366, 768)
+        );
     }
 }
 
