@@ -428,7 +428,7 @@ fn invalid_json_and_unsupported_calls_return_codes_not_panics() {
         // A null output is refused even for a live handle.
         assert_eq!(ferrous_engine_poll_event(handle, ptr::null_mut()), -1);
 
-        // Scene CRUD is live; outputs/preview and the path-less scene save remain stubs.
+        // Scene CRUD is live; scene_save and the CPU preview pull remain stubs.
         let name = CString::new("Second scene").unwrap();
         let mut index = 7u32;
         assert_eq!(
@@ -438,10 +438,6 @@ fn invalid_json_and_unsupported_calls_return_codes_not_panics() {
         assert_eq!(index, 1);
         assert_eq!(ferrous_engine_scene_count(handle), 2);
         assert_eq!(ferrous_scene_save(handle), FERROUS_E_UNSUPPORTED);
-        assert_eq!(
-            ferrous_record_start(handle, ptr::null_mut()),
-            FERROUS_E_UNSUPPORTED
-        );
         let mut destination = [0u8; 16];
         let (mut width, mut height, mut serial) = (0u32, 0u32, 0u64);
         assert_eq!(
@@ -1118,5 +1114,291 @@ fn shared_preview_enable_acquire_release_and_disable() {
             disabled == FERROUS_OK || disabled == FERROUS_E_BUSY,
             "unexpected disable code {disabled}"
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Outputs (recording / streaming / replay / virtual camera)
+// ---------------------------------------------------------------------------
+
+static TEMP_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
+
+/// A test-owned directory removed on drop, including any recording the CPU encoder produced.
+struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "ferrous-ffi-{label}-{}-{}",
+            std::process::id(),
+            TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&path).expect("create temp dir");
+        Self(path)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Reads the whole settings object through the ABI.
+unsafe fn settings_value(handle: *mut FerrousEngine) -> serde_json::Value {
+    let mut out: *mut c_char = ptr::null_mut();
+    assert_eq!(
+        unsafe { ferrous_engine_settings_json(handle, &mut out) },
+        FERROUS_OK
+    );
+    // SAFETY: `take_string` frees the Rust-owned string.
+    serde_json::from_str(&unsafe { take_string(out) }).expect("settings JSON")
+}
+
+/// Reads the output snapshot through the ABI.
+unsafe fn outputs_value(handle: *mut FerrousEngine) -> serde_json::Value {
+    let mut out: *mut c_char = ptr::null_mut();
+    assert_eq!(
+        unsafe { ferrous_outputs_get_json(handle, &mut out) },
+        FERROUS_OK
+    );
+    // SAFETY: `take_string` frees the Rust-owned string.
+    serde_json::from_str(&unsafe { take_string(out) }).expect("outputs JSON")
+}
+
+/// Asserts every key the Qt Controls panel reads exists in one output object.
+fn assert_output_schema(output: &serde_json::Value) {
+    for key in [
+        "state",
+        "active",
+        "target",
+        "path",
+        "elapsed_secs",
+        "frames",
+        "frames_skipped",
+        "bytes",
+        "bitrate_kbps",
+        "speed",
+        "reconnecting",
+        "connected",
+        "error",
+    ] {
+        assert!(output.get(key).is_some(), "output object is missing {key}");
+    }
+}
+
+#[test]
+fn outputs_snapshot_reports_every_output_and_rejects_null_arguments() {
+    let _serial = engine_lock();
+    // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
+    unsafe {
+        let engine = EngineHandle::create();
+        let handle = engine.ptr();
+        assert!(!handle.is_null(), "engine failed to start");
+
+        let outputs = outputs_value(handle);
+        assert_eq!(outputs["engine_state"], "running");
+        assert!(outputs["link"].is_array());
+        for name in ["record", "stream", "replay", "vcam"] {
+            let output = &outputs[name];
+            assert_output_schema(output);
+            assert_eq!(output["state"], "stopped", "{name} should start stopped");
+            assert_eq!(output["active"], false);
+            assert!(output["error"].is_null());
+            assert_eq!(output["frames"], 0);
+        }
+        // The engine does not expose a byte counter for every output; recording uses the file.
+        assert!(outputs["record"]["bytes"].is_null());
+        assert!(outputs["stream"]["bytes"].is_null());
+
+        let mut out: *mut c_char = ptr::null_mut();
+        assert_eq!(
+            ferrous_outputs_get_json(ptr::null_mut(), &mut out),
+            FERROUS_E_INVALID
+        );
+        assert!(out.is_null());
+        assert_eq!(
+            ferrous_outputs_get_json(handle, ptr::null_mut()),
+            FERROUS_E_INVALID
+        );
+    }
+}
+
+#[test]
+fn recording_start_stop_completes_with_events_and_is_idempotent() {
+    let _serial = engine_lock();
+    // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
+    unsafe {
+        let engine = EngineHandle::create();
+        let handle = engine.ptr();
+        assert!(!handle.is_null(), "engine failed to start");
+        let temp = TempDir::new("record");
+
+        // Point recordings at a test-owned directory. The default encoder is libx264, so this
+        // exercises the CPU path when no hardware encoder is available.
+        let mut settings = settings_value(handle);
+        settings["record"]["folder"] =
+            serde_json::Value::String(temp.path().to_string_lossy().into_owned());
+        let settings = CString::new(settings.to_string()).unwrap();
+        assert_eq!(
+            ferrous_engine_apply_settings(handle, settings.as_ptr()),
+            FERROUS_OK
+        );
+
+        let mut path: *mut c_char = ptr::null_mut();
+        assert_eq!(ferrous_record_start(handle, &mut path), FERROUS_OK);
+        // The start is asynchronous: the path is not known until the worker has run.
+        assert!(path.is_null(), "the async start cannot return a path yet");
+        // A second start while the first is queued is refused precisely.
+        assert_eq!(
+            ferrous_record_start(handle, ptr::null_mut()),
+            FERROUS_E_BUSY
+        );
+
+        let started = wait_for_event(
+            handle,
+            &[FERROUS_EV_OUTPUT_STARTED, FERROUS_EV_OUTPUT_FAILED],
+            Duration::from_secs(30),
+        );
+        assert_eq!(started.subject_id, FERROUS_OUTPUT_RECORD);
+        let payload = take_event_payload(&started).expect("output event payload");
+        let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(payload["kind"], "output_started");
+        assert_eq!(payload["output"], "record");
+        assert!(
+            payload["path"].is_string(),
+            "started payload must carry the recording path: {payload}"
+        );
+
+        let snapshot = outputs_value(handle);
+        assert_eq!(snapshot["record"]["state"], "running");
+        assert_eq!(snapshot["record"]["active"], true);
+        assert_eq!(snapshot["record"]["path"], payload["path"]);
+        assert_eq!(snapshot["record"]["target"], payload["path"]);
+        assert!(snapshot["record"]["elapsed_secs"].as_f64().unwrap() >= 0.0);
+        assert!(snapshot["record"]["frames"].as_u64().is_some());
+
+        ferrous_record_stop(handle);
+        let stopped = wait_for_event(
+            handle,
+            &[FERROUS_EV_OUTPUT_STOPPED, FERROUS_EV_OUTPUT_FAILED],
+            Duration::from_secs(30),
+        );
+        assert_eq!(stopped.subject_id, FERROUS_OUTPUT_RECORD);
+        assert_eq!(
+            stopped.kind, FERROUS_EV_OUTPUT_STOPPED,
+            "output stop failed"
+        );
+        if !stopped.payload_json.is_null() {
+            // SAFETY: not freed yet and came from this ABI. The test is one outer unsafe block.
+            ferrous_string_free(stopped.payload_json);
+        }
+        let snapshot = outputs_value(handle);
+        assert_eq!(snapshot["record"]["state"], "stopped");
+        assert_eq!(snapshot["record"]["active"], false);
+        assert!(snapshot["record"]["error"].is_null());
+
+        // Stopping an already-stopped output is a no-op, not an error and not a second event.
+        ferrous_record_stop(handle);
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while Instant::now() < deadline {
+            if let Some(event) = poll_event(handle) {
+                assert_ne!(
+                    event.kind, FERROUS_EV_OUTPUT_STOPPED,
+                    "a second stop must not emit another completion event"
+                );
+                if !event.payload_json.is_null() {
+                    // SAFETY: not freed yet and came from this ABI.
+                    ferrous_string_free(event.payload_json);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+#[test]
+fn stream_json_validation_and_failure_completion_follow_the_contract() {
+    let _serial = engine_lock();
+    // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
+    unsafe {
+        let engine = EngineHandle::create();
+        let handle = engine.ptr();
+        assert!(!handle.is_null(), "engine failed to start");
+
+        // Null and malformed session JSON change nothing.
+        assert_eq!(ferrous_stream_start(handle, ptr::null()), FERROUS_E_INVALID);
+        let malformed = CString::new("not json").unwrap();
+        assert_eq!(
+            ferrous_stream_start(handle, malformed.as_ptr()),
+            FERROUS_E_INVALID
+        );
+        let wrong_shape = CString::new(r#"{"main":"rtmp://host/app"}"#).unwrap();
+        assert_eq!(
+            ferrous_stream_start(handle, wrong_shape.as_ptr()),
+            FERROUS_E_INVALID
+        );
+        assert_eq!(outputs_value(handle)["stream"]["state"], "stopped");
+
+        // Make "use the saved settings" deterministic: no server and no extra destinations.
+        let mut settings = settings_value(handle);
+        settings["stream"]["server"] = serde_json::Value::String(String::new());
+        settings["stream"]["key"] = serde_json::Value::String(String::new());
+        settings["destinations"] = serde_json::Value::Array(Vec::new());
+        let settings = CString::new(settings.to_string()).unwrap();
+        assert_eq!(
+            ferrous_engine_apply_settings(handle, settings.as_ptr()),
+            FERROUS_OK
+        );
+
+        // `{}` means "use the saved settings". They have no server in this test, so the queued
+        // start completes with a precise failure instead of leaving a phantom output running.
+        let empty = CString::new("{}").unwrap();
+        assert_eq!(ferrous_stream_start(handle, empty.as_ptr()), FERROUS_OK);
+        assert_eq!(ferrous_stream_start(handle, empty.as_ptr()), FERROUS_E_BUSY);
+
+        let failed = wait_for_event(
+            handle,
+            &[FERROUS_EV_OUTPUT_STARTED, FERROUS_EV_OUTPUT_FAILED],
+            Duration::from_secs(20),
+        );
+        assert_eq!(failed.subject_id, FERROUS_OUTPUT_STREAM);
+        assert_eq!(failed.kind, FERROUS_EV_OUTPUT_FAILED);
+        assert_ne!(failed.code, FERROUS_OK);
+        let payload = take_event_payload(&failed).expect("failure payload");
+        let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(payload["kind"], "output_failed");
+        assert_eq!(payload["output"], "stream");
+        assert_eq!(payload["phase"], "start");
+        assert!(payload["message"].as_str().is_some_and(|m| !m.is_empty()));
+
+        let snapshot = outputs_value(handle);
+        assert_eq!(snapshot["stream"]["state"], "failed");
+        assert!(snapshot["stream"]["error"].is_string());
+
+        // A stop from `failed` clears the slot and still completes on the event timer.
+        ferrous_stream_stop(handle);
+        let stopped = wait_for_event(
+            handle,
+            &[FERROUS_EV_OUTPUT_STOPPED],
+            Duration::from_secs(10),
+        );
+        assert_eq!(stopped.subject_id, FERROUS_OUTPUT_STREAM);
+        if !stopped.payload_json.is_null() {
+            // SAFETY: not freed yet and came from this ABI.
+            ferrous_string_free(stopped.payload_json);
+        }
+        let snapshot = outputs_value(handle);
+        assert_eq!(snapshot["stream"]["state"], "stopped");
+        assert!(snapshot["stream"]["error"].is_null());
+
+        // Saving a replay buffer that is not running is an engine error with no path.
+        let mut path: *mut c_char = ptr::null_mut();
+        assert_eq!(ferrous_replay_save(handle, &mut path), FERROUS_E_ENGINE);
+        assert!(path.is_null());
     }
 }

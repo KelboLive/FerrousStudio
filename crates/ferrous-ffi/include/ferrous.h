@@ -18,6 +18,26 @@
 #define FERROUS_ABI_VERSION 65536
 
 /**
+ * `subject_id` for recording events and status entries.
+ */
+#define FERROUS_OUTPUT_RECORD 1
+
+/**
+ * `subject_id` for streaming events and status entries.
+ */
+#define FERROUS_OUTPUT_STREAM 2
+
+/**
+ * `subject_id` for replay-buffer events and status entries.
+ */
+#define FERROUS_OUTPUT_REPLAY 3
+
+/**
+ * `subject_id` for virtual-camera events and status entries.
+ */
+#define FERROUS_OUTPUT_VCAM 4
+
+/**
  * BGRA8 (`DXGI_FORMAT_B8G8R8A8_UNORM`), the engine's compositor canvas format.
  */
 #define FERROUS_PREVIEW_FORMAT_BGRA8 1
@@ -55,7 +75,8 @@ typedef int FerrousEventKind;
  * The string is independent of the struct, so the caller may keep it after the next poll.
  * The `kind` string inside the payload matches the `FERROUS_EV_*` code:
  * `info`, `error`, `engine_started`, `engine_start_failed`, `settings_applied`,
- * `settings_failed` or `events_dropped`.
+ * `settings_failed`, `events_dropped`, `output_started`, `output_stopped` or `output_failed`.
+ * Output events carry `subject_id` = `FERROUS_OUTPUT_*` (record/stream/replay/vcam).
  */
 typedef struct FerrousEvent {
     /**
@@ -298,6 +319,11 @@ typedef struct FerrousSharedPreview {
  */
 #define FERROUS_EV_EVENTS_DROPPED 11
 
+/**
+ * An output could not start, stop, or ended on its own; `code` says why.
+ */
+#define FERROUS_EV_OUTPUT_FAILED 12
+
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
@@ -510,7 +536,12 @@ int32_t ferrous_last_error(char *buf, size_t cap);
 void ferrous_string_free(char *s);
 
 /**
- * Starts recording. `*out_path` receives the recording path on success (Rust-owned string).
+ * Starts recording. Returns `FERROUS_OK` when the start is queued, not when the file is open.
+ *
+ * `*out_path` is set to null: the path is chosen on the worker (the engine creates it) and is
+ * delivered in the `FERROUS_EV_OUTPUT_STARTED` payload (`path`/`target`) and in
+ * `ferrous_outputs_get_json`. Completion is `FERROUS_EV_OUTPUT_STARTED`,
+ * `FERROUS_EV_OUTPUT_STOPPED` or `FERROUS_EV_OUTPUT_FAILED`.
  *
  * # Safety
  * `handle` must be live; `out_path` writable for one `char*` or null.
@@ -518,7 +549,8 @@ void ferrous_string_free(char *s);
 FerrousCode ferrous_record_start(struct FerrousEngine *handle, char **out_path);
 
 /**
- * Stops recording; the file is finalised asynchronously.
+ * Stops recording. The file is finalised asynchronously; completion is
+ * `FERROUS_EV_OUTPUT_STOPPED` and finalisation errors arrive as engine events.
  *
  * # Safety
  * `handle` must be live.
@@ -526,7 +558,8 @@ FerrousCode ferrous_record_start(struct FerrousEngine *handle, char **out_path);
 void ferrous_record_stop(struct FerrousEngine *handle);
 
 /**
- * Starts streaming. `session_json` is `{"main":[...],"destinations":{...}}`.
+ * Starts streaming. `session_json` is `{"main":[...],"destinations":{...}}`; `null` is invalid,
+ * use `{}` to keep the saved settings. Returns `FERROUS_OK` when the start is queued.
  *
  * # Safety
  * `handle` must be live; `session_json` must be NUL-terminated UTF-8.
@@ -534,7 +567,7 @@ void ferrous_record_stop(struct FerrousEngine *handle);
 FerrousCode ferrous_stream_start(struct FerrousEngine *handle, const char *session_json);
 
 /**
- * Stops streaming immediately.
+ * Stops streaming immediately. Completion is `FERROUS_EV_OUTPUT_STOPPED`.
  *
  * # Safety
  * `handle` must be live.
@@ -542,7 +575,7 @@ FerrousCode ferrous_stream_start(struct FerrousEngine *handle, const char *sessi
 void ferrous_stream_stop(struct FerrousEngine *handle);
 
 /**
- * Starts the replay buffer.
+ * Starts the replay buffer. Returns `FERROUS_OK` when the start is queued.
  *
  * # Safety
  * `handle` must be live.
@@ -550,7 +583,7 @@ void ferrous_stream_stop(struct FerrousEngine *handle);
 FerrousCode ferrous_replay_start(struct FerrousEngine *handle);
 
 /**
- * Stops and discards the replay buffer.
+ * Stops and discards the replay buffer. Completion is `FERROUS_EV_OUTPUT_STOPPED`.
  *
  * # Safety
  * `handle` must be live.
@@ -558,7 +591,12 @@ FerrousCode ferrous_replay_start(struct FerrousEngine *handle);
 void ferrous_replay_stop(struct FerrousEngine *handle);
 
 /**
- * Saves the replay buffer. `*out_path` receives the saved clip path (Rust-owned string).
+ * Saves the replay buffer. `*out_path` receives the destination path immediately; the clip is
+ * encoded in the background and completion arrives as an engine `info`/`error` event.
+ *
+ * Returns `FERROUS_E_ENGINE` when the buffer is not running, `FERROUS_E_BUSY` while a
+ * synchronous command owns the engine. This call does not block: it snapshots the buffer and
+ * spawns the encoder.
  *
  * # Safety
  * `handle` must be live; `out_path` writable for one `char*` or null.
@@ -566,7 +604,8 @@ void ferrous_replay_stop(struct FerrousEngine *handle);
 FerrousCode ferrous_replay_save(struct FerrousEngine *handle, char **out_path);
 
 /**
- * Starts the virtual camera.
+ * Starts the virtual camera. Returns `FERROUS_OK` when the start is queued; registration with
+ * the OS and the camera driver happen on the worker.
  *
  * # Safety
  * `handle` must be live.
@@ -574,7 +613,7 @@ FerrousCode ferrous_replay_save(struct FerrousEngine *handle, char **out_path);
 FerrousCode ferrous_vcam_start(struct FerrousEngine *handle);
 
 /**
- * Stops the virtual camera.
+ * Stops the virtual camera. Completion is `FERROUS_EV_OUTPUT_STOPPED`.
  *
  * # Safety
  * `handle` must be live.
@@ -582,7 +621,17 @@ FerrousCode ferrous_vcam_start(struct FerrousEngine *handle);
 void ferrous_vcam_stop(struct FerrousEngine *handle);
 
 /**
- * Copies the output state (recording/streaming/replay/vcam/Link) to `*out_json`.
+ * Copies a snapshot of all outputs to `*out_json`.
+ *
+ * The object has `engine_state` plus `record`, `stream`, `replay`, `vcam` and `link` entries.
+ * Each output entry has `state` (`stopped`/`starting`/`running`/`stopping`/`failed`), `active`,
+ * `target`, `path`, `elapsed_secs`, `frames`, `frames_skipped`, `bytes` (recording file size when
+ * known; `null` for outputs the engine does not measure), `bitrate_kbps`, `speed`,
+ * `reconnecting`, `connected` and `error`. `link` is an array of running Ferrous Link senders.
+ *
+ * This is a cheap poll: it uses `try_lock`, so it never waits for a synchronous settings apply.
+ * It also reconciles an output the engine already ended on its own and emits
+ * `FERROUS_EV_OUTPUT_FAILED`.
  *
  * # Safety
  * `handle` must be live; `out_json` writable for one `char*`.

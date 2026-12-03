@@ -46,6 +46,7 @@ use crate::error::{
     FERROUS_OK,
 };
 use crate::events::{EventQueue, QueuedEvent};
+use crate::outputs::{OutputKind, OutputsState, StreamSession};
 use crate::strings::{input_str, write_optional_string, write_string};
 
 /// Lifecycle of the engine inside a handle.
@@ -75,6 +76,9 @@ pub(crate) struct EngineInner {
     pub(crate) last_error: Mutex<Option<String>>,
     /// Engine events drained for `ferrous_engine_poll_event`.
     pub(crate) events: EventQueue,
+    /// Recording/streaming/replay/vcam state owned by the FFI, plus the worker's completion
+    /// bookkeeping. The engine only exposes live numbers for recording and streaming.
+    pub(crate) outputs: Mutex<OutputsState>,
 }
 
 impl EngineInner {
@@ -84,6 +88,7 @@ impl EngineInner {
             collection: Mutex::new(collection),
             last_error: Mutex::new(None),
             events: EventQueue::default(),
+            outputs: Mutex::new(OutputsState::default()),
         }
     }
 
@@ -268,11 +273,17 @@ fn slot_unavailable(slot: &EngineSlot) -> (FerrousCode, String) {
 }
 
 /// Commands accepted by the handle's worker thread.
-enum Job {
+pub(crate) enum Job {
     /// Build the engine with default settings and the handle's current collection.
     Start,
     /// Apply whole settings without blocking the caller.
     ApplySettings(Box<Settings>),
+    /// Start one output. The engine call can block for seconds (FFmpeg spawn, GPU encoder), so it
+    /// runs here rather than on the GUI thread. Completion is an output event.
+    StartOutput(OutputKind, Option<StreamSession>),
+    /// Stop one output. Stops return quickly, but queueing them keeps the state machine's
+    /// transitions in submission order with starts.
+    StopOutput(OutputKind),
 }
 
 /// Pending async jobs a handle will accept before `ferrous_engine_apply_settings_async`
@@ -453,6 +464,31 @@ impl FerrousEngine {
         drop(sender);
         if let Some(join) = join {
             let _ = join.join();
+        }
+    }
+
+    /// Queues one job for the handle's worker without blocking.
+    ///
+    /// `FERROUS_E_BUSY` means the bounded queue is full (retry after the next completion event);
+    /// `FERROUS_E_ENGINE` means the worker is gone. The message is recorded on the handle.
+    pub(crate) fn enqueue_job(&self, job: Job) -> Result<(), FerrousCode> {
+        let worker = self.worker.lock();
+        let Some(sender) = worker.sender.as_ref() else {
+            self.inner
+                .remember_error("the ferrous-ffi worker is not running".to_string());
+            return Err(FERROUS_E_ENGINE);
+        };
+        match sender.try_send(job) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => {
+                set_last_error("the ferrous-ffi job queue is full; retry when an event arrives");
+                Err(FERROUS_E_BUSY)
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                self.inner
+                    .remember_error("the ferrous-ffi worker stopped unexpectedly".to_string());
+                Err(FERROUS_E_ENGINE)
+            }
         }
     }
 }
@@ -882,22 +918,6 @@ pub(crate) fn remember_error(handle: &FerrousEngine, message: String) {
     handle.inner.remember_error(message);
 }
 
-/// Shared body for the remaining Phase 2 stubs (outputs and preview): validates the handle,
-/// records why, returns `FERROUS_E_UNSUPPORTED`. The caller must have wrapped it in [`guard`] and
-/// [`begin`].
-pub(crate) fn stub(handle: *mut FerrousEngine, entry_point: &str) -> FerrousCode {
-    // SAFETY: the caller passes the handle it received; null is handled here.
-    let handle = match unsafe { as_ref(handle) } {
-        Ok(handle) => handle,
-        Err(code) => return code,
-    };
-    remember_error(
-        handle,
-        format!("{entry_point} is not implemented in this ABI slice"),
-    );
-    crate::error::FERROUS_E_UNSUPPORTED
-}
-
 /// Body of the handle's worker thread. Runs jobs in submission order until the sender is
 /// dropped by `ferrous_engine_destroy`.
 fn worker_loop(inner: Arc<EngineInner>, jobs: Receiver<Job>) {
@@ -905,6 +925,10 @@ fn worker_loop(inner: Arc<EngineInner>, jobs: Receiver<Job>) {
         match job {
             Job::Start => run_start(&inner),
             Job::ApplySettings(settings) => run_apply(&inner, settings),
+            Job::StartOutput(kind, session) => {
+                crate::outputs::run_start_output(&inner, kind, session)
+            }
+            Job::StopOutput(kind) => crate::outputs::run_stop_output(&inner, kind),
         }
     }
 }

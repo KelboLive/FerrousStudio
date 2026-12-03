@@ -267,6 +267,138 @@ on the Qt GUI thread. Never call them per-frame from more than one thread; acqui
 reference-counted, so a single consumer per frame is expected. The textures are produced on the
 engine render thread; the only cross-thread handoff is the fence and the published metadata.
 
+## Outputs (recording, streaming, replay, virtual camera)
+
+The FFI owns a four-slot state machine and runs every blocking engine call on the handle's
+existing worker thread. A start returns as soon as it is **queued**; the Qt Controls panel must
+treat `FERROUS_OK` as "accepted", not "open", and wait for an output event. Stops are queued too,
+so a stop issued while a start is still blocking runs in order and the output never survives
+unnoticed.
+
+| Call | Blocks? | Completion |
+|---|---|---|
+| `ferrous_record_start(handle, &path)` | no (queued) | `FERROUS_EV_OUTPUT_STARTED` / `_STOPPED` / `_FAILED` |
+| `ferrous_record_stop(handle)` | no (queued) | `FERROUS_EV_OUTPUT_STOPPED` |
+| `ferrous_stream_start(handle, session_json)` | no (JSON parsed on the caller) | same as record |
+| `ferrous_stream_stop(handle)` | no (queued) | `FERROUS_EV_OUTPUT_STOPPED` |
+| `ferrous_replay_start(handle)` | no (queued) | same as record |
+| `ferrous_replay_stop(handle)` | no (queued) | `FERROUS_EV_OUTPUT_STOPPED` |
+| `ferrous_replay_save(handle, &path)` | no (snapshots + spawns) | returns the path; the clip finishes as `info`/`error` |
+| `ferrous_vcam_start(handle)` | no (queued) | same as record |
+| `ferrous_vcam_stop(handle)` | no (queued) | `FERROUS_EV_OUTPUT_STOPPED` |
+| `ferrous_outputs_get_json(handle, &json)` | no (`try_lock`) | - |
+
+**Recording path.** `ferrous_record_start` always writes `*out_path = NULL`: the engine creates
+the file on the worker, after the call has returned. The path is in the started event
+(`payload.path`, also `payload.target`) and in `ferrous_outputs_get_json` as `record.path`.
+
+**State machine.** `state` is one of `stopped`, `starting`, `running`, `stopping`, `failed`:
+
+```text
+                  start accepted                 worker success
+  Stopped/Failed -------------> Starting ---------------------> Running
+       ^                          |                                |
+       |                          | worker failure                 | stop accepted
+       |                          v                                v
+       |                        Failed <---- (stop also accepted) Stopping
+       |                          |                                |
+       +--------- stop -----------+---------- worker stop --------+
+```
+
+- A second start while `starting`, `running` or `stopping` returns `FERROUS_E_BUSY` and changes
+  nothing.
+- A stop while `starting` sets `stopping`; when the start returns the worker stops the fresh
+  output and emits only `FERROUS_EV_OUTPUT_STOPPED` (with the path for a recording).
+- A stop while `stopped` is a no-op and emits no event. A stop while `failed` clears the slot,
+  moves it to `stopped` and emits `FERROUS_EV_OUTPUT_STOPPED`, so a toggle can recover.
+- The worker serialises starts/stops with settings applies, so a settings apply queued before a
+  start runs first and the start uses the new settings.
+- `ferrous_outputs_get_json` reconciles an output the engine already ended on its own (FFmpeg
+  exited, connection dropped, device lost): the slot becomes `failed` and an
+  `FERROUS_EV_OUTPUT_FAILED` event (`phase:"runtime"`) is queued. A stream that is reconnecting
+  stays `running` with `reconnecting:true`.
+
+**Error mapping.** Null pointers and malformed session JSON return `FERROUS_E_INVALID` before
+anything is queued. `FERROUS_E_AGAIN` means the engine is still starting;
+`FERROUS_E_NOT_RUNNING` means startup failed; `FERROUS_E_BUSY` means the engine is applying
+settings, another synchronous command owns it, the output is already starting/running/stopping,
+or the 16-slot worker queue is full. Engine start failures are delivered asynchronously as
+`FERROUS_EV_OUTPUT_FAILED` with `code = FERROUS_E_ENGINE`; the message is also on the handle.
+
+**Session JSON.** `ferrous_stream_start` accepts
+`{"main":["rtmp://ingest/live","key"]|null,"destinations":{"Name":["url","key"]}}`. A missing or
+`null` `main` uses the saved server/key; `{}` is valid and means "saved settings"; `null` (the
+pointer) and malformed JSON are `FERROUS_E_INVALID`. Destination names match
+`settings.destinations`. Stream keys are never copied into events or JSON: `target` is the main
+server URL only, or `"saved stream settings"`.
+
+**Output snapshot.** `ferrous_outputs_get_json` returns:
+
+```json
+{
+  "engine_state": "running",
+  "record": {
+    "state": "running", "active": true,
+    "target": "C:\\recordings\\clip.mkv", "path": "C:\\recordings\\clip.mkv",
+    "elapsed_secs": 12.4, "frames": 744, "frames_skipped": 0,
+    "bytes": 18350080, "bitrate_kbps": 6000.0, "speed": 1.0,
+    "reconnecting": false, "connected": false, "error": null
+  },
+  "stream": { "...": "same keys" },
+  "replay": { "...": "same keys" },
+  "vcam":   { "...": "same keys plus connected/frames from the camera driver" },
+  "link":   [ { "name": "Ferrous Link", "port": 7331, "clients": 1, "frames_sent": 300,
+                "frames_dropped": 0, "frames_skipped": 0, "bytes_sent": 123456,
+                "kbps": 8000, "quality": 90 } ]
+}
+```
+
+`bytes` is the recording file size when the path is known; it is `null` for outputs the engine
+does not count in bytes. Replay and vcam have no engine-side elapsed/bitrate/frame counters, so
+the FFI reports its own elapsed time, `frames` from `virtual_camera_status` for vcam, and zeros
+for replay. `error` is the current failure, or a warning for a partially successful start.
+
+**Event payloads.** Output events set `subject_id` to `FERROUS_OUTPUT_RECORD` (1),
+`FERROUS_OUTPUT_STREAM` (2), `FERROUS_OUTPUT_REPLAY` (3) or `FERROUS_OUTPUT_VCAM` (4):
+
+| Kind | `code` | `payload_json` |
+|---|---|---|
+| `FERROUS_EV_OUTPUT_STARTED` | 0 | `{"kind":"output_started","output":"record","target":"...","path":"...","warning":null}` |
+| `FERROUS_EV_OUTPUT_STOPPED` | 0 | `{"kind":"output_stopped","output":"record","target":"...","path":"...","elapsed_secs":1.2}` |
+| `FERROUS_EV_OUTPUT_FAILED` | error | `{"kind":"output_failed","output":"stream","phase":"start","message":"..."}` |
+
+`phase` is `start`, `stop` or `runtime`. Partial starts (some stream destinations live, main
+failed) are reported as `running` with a `warning` in the started event and a non-null `error`;
+the engine also emits one `error` event per failed destination.
+
+**Ownership.** Event payloads and `ferrous_outputs_get_json` strings are Rust-owned; free them
+with `ferrous_string_free`. Paths in events are copies, not handles. The handle owns all output
+state; the engine owns the encoder processes/threads. `ferrous_engine_destroy` stops them (the
+engine's `Drop` flushes a recording synchronously and stops replay/stream/vcam), so do not
+unload the DLL while outputs may still be running.
+
+**Engine limitations / hooks still needed.**
+
+- `Control::stop_recording`, `stop_streaming`, `stop_replay` and `save_replay` spawn finaliser
+  threads and return; there is no completion signal. The FFI therefore reports STOPPED when the
+  encoder has been told to stop, not when FFmpeg has flushed. A hook such as
+  `Control::stop_*() -> Receiver<Result<()>>` (or a `recording_finalized` engine event) would
+  make the Qt status exact.
+- `EngineStatus` exposes `OutputStatus` only for recording and streaming; replay/vcam have no
+  elapsed/frame/bitrate/bytes counters. A `replay_status()`/`vcam_status()` returning
+  `OutputStatus` would remove the FFI-side elapsed approximation.
+- A start can block for up to ~3 s waiting for the render thread to create the zero-copy
+  encoder; it has no cancellation token. Stopping during that window can only take effect after
+  the start returns. A `Control::start_*` that accepts a cancellation flag would let a stop
+  abort the spawn.
+- `start_streaming_as` can return `Err` while extra destinations are already live (or `Ok` while
+  one failed). The FFI checks `Control::is_streaming()` and reports `running` with a warning;
+  per-destination completion events from the engine would be cleaner.
+- `Control` can only be obtained from a `Running` engine. That is safe here because settings
+  applies are refused while recording/streaming, and output jobs are serialised with applies;
+  a future engine that allows pipeline restarts with live outputs would need a stop handle that
+  outlives the `Engine` borrow.
+
 ## Events
 
 `ferrous_engine_poll_event` drains `Engine::drain_events()` into a bounded queue inside the
@@ -279,8 +411,8 @@ argument. It never blocks and is meant for a 60 Hz `QTimer` on the GUI thread.
 |---|---|---|---|---|
 | `FERROUS_EV_INFO` | 0 | Engine informational message | `"info"` | `0` |
 | `FERROUS_EV_ERROR` | 1 | Engine error | `"error"` | `FERROUS_E_ENGINE` |
-| `FERROUS_EV_OUTPUT_STARTED` | 2 | Reserved; engine does not emit it yet | - | - |
-| `FERROUS_EV_OUTPUT_STOPPED` | 3 | Reserved; engine does not emit it yet | - | - |
+| `FERROUS_EV_OUTPUT_STARTED` | 2 | An output started | `"output_started"` | `0` |
+| `FERROUS_EV_OUTPUT_STOPPED` | 3 | An output stopped | `"output_stopped"` | `0` |
 | `FERROUS_EV_SOURCE_ERROR` | 4 | Reserved; engine does not emit it yet | - | - |
 | `FERROUS_EV_PREVIEW_READY` | 5 | Reserved (A0 pulls preview instead) | - | - |
 | `FERROUS_EV_DEVICE_LOST` | 6 | Reserved; engine does not emit it yet | - | - |
@@ -289,9 +421,12 @@ argument. It never blocks and is meant for a 60 Hz `QTimer` on the GUI thread.
 | `FERROUS_EV_SETTINGS_APPLIED` | 9 | Async settings applied | `"settings_applied"` | `0` |
 | `FERROUS_EV_SETTINGS_FAILED` | 10 | Async settings failed | `"settings_failed"` | `FERROUS_E_ENGINE`, `FERROUS_E_AGAIN`, `FERROUS_E_NOT_RUNNING` or `FERROUS_E_PANIC` |
 | `FERROUS_EV_EVENTS_DROPPED` | 11 | FFI event queue overflowed | `"events_dropped"` | `0` |
+| `FERROUS_EV_OUTPUT_FAILED` | 12 | An output failed to start/stop or ended on its own | `"output_failed"` | `FERROUS_E_ENGINE`, `FERROUS_E_BUSY` or `FERROUS_E_NOT_RUNNING` |
 
 Engine events carry `{"kind":"info"|"error","message":"..."}`. Async completion events and the
 overflow warning carry no message unless something failed; failure payloads include `message`.
+Output events are documented in [Outputs](#outputs-recording-streaming-replay-virtual-camera)
+and use `subject_id` = `FERROUS_OUTPUT_*`.
 
 **Overflow.** The FFI queue holds 1024 events. When a newly drained event does not fit, the
 *oldest* queued event is discarded and a counter is incremented. The next poll returns one
@@ -315,10 +450,10 @@ Every fallible call returns a `FerrousCode`. `FERROUS_OK` is 0; errors are negat
 |---|---|
 | `FERROUS_E_INVALID` (-1) | Null pointer, malformed UTF-8, bad JSON, unknown scene index/source id, value out of range. Nothing changed. |
 | `FERROUS_E_NOT_RUNNING` (-2) | The engine failed to start, or has been destroyed. |
-| `FERROUS_E_BUSY` (-3) | The worker is applying settings, a synchronous command holds the engine, or the async job queue is full. Retry after the next event. |
+| `FERROUS_E_BUSY` (-3) | The worker is applying settings, a synchronous command holds the engine, an output is already starting/running/stopping, or the async job queue is full. Retry after the next event. |
 | `FERROUS_E_ENGINE` (-4) | The engine failed; see the message. |
 | `FERROUS_E_PANIC` (-5) | A Rust panic was caught; the call had no effect. |
-| `FERROUS_E_UNSUPPORTED` (-6) | Not implemented in this ABI slice (outputs, preview, `ferrous_scene_save`). |
+| `FERROUS_E_UNSUPPORTED` (-6) | Not implemented in this ABI slice (`ferrous_scene_save`, or a renderer without the shared preview). |
 | `FERROUS_E_TIMEOUT` (-7) | Reserved. |
 | `FERROUS_E_AGAIN` (-8) | No data ready yet, or the async start is still in progress. Retry after the start event. |
 
@@ -339,8 +474,12 @@ Messages are available two ways:
   it to the engine before returning. They may be called while a poller runs on another thread;
   short lock contention is absorbed, and a long synchronous settings apply returns
   `FERROUS_E_BUSY` instead of blocking the GUI.
-- Blocking calls (`ferrous_engine_create`, synchronous `ferrous_engine_apply_settings`, and in
-  Phase 2 output starts) belong on a worker thread. The `*_async` forms do that work internally.
+- Blocking calls (`ferrous_engine_create` and synchronous `ferrous_engine_apply_settings`)
+  belong on a worker thread. The `*_async` lifecycle/settings forms do that work internally.
+- Output starts/stops and replay saves never block the GUI: the start/stop calls queue work on the
+  handle's worker and return immediately; completion arrives as an output event. The worker
+  serialises output jobs with async settings applies. See
+  [Outputs](#outputs-recording-streaming-replay-virtual-camera).
 - `ferrous_engine_poll_event` drains and pops one event; call it from one timer/thread. It never
   blocks on engine work, including while the worker applies settings.
 - `ferrous_preview_copy_rgba` may be polled on the render/GUI thread; it never blocks.
@@ -365,14 +504,15 @@ Implemented against the real `ferrous_engine::Engine`:
   `ferrous_engine_scene_count`, `ferrous_engine_status_json` (includes `state`/`ready`),
   `ferrous_engine_renderer`;
 - `ferrous_engine_poll_event` with the real bounded event queue and stable event codes;
+- outputs: recording, streaming, replay, virtual camera and the `ferrous_outputs_get_json`
+  snapshot, with the async state machine, completion events and runtime reconciliation described
+  above;
 - error plumbing (`ferrous_engine_last_error`, `ferrous_last_error`, `ferrous_string_free`).
 
 Clearly marked TODO stubs (declared with their final signatures):
 
 - `ferrous_scene_save` returns `FERROUS_E_UNSUPPORTED`: the FFI has no active collection path;
   write `ferrous_engine_collection_json` in the shell instead;
-- outputs (`ferrous_record_*`, `ferrous_stream_*`, `ferrous_replay_*`, `ferrous_vcam_*`,
-  `ferrous_outputs_get_json`) return `FERROUS_E_UNSUPPORTED`;
 - `ferrous_preview_copy_rgba` returns `FERROUS_E_AGAIN` because the engine's CPU `PreviewFrame` is
   not wired into the FFI yet; use the shared preview (above) or keep polling.
 
@@ -390,13 +530,16 @@ cargo clippy -p ferrous-ffi --all-targets -- -D warnings
 cargo fmt -p ferrous-ffi --check
 ```
 
-Unit tests cover event mapping, queue ordering and overflow accounting, and shared-preview struct
+Unit tests cover event mapping, queue ordering and overflow accounting, outputs event payloads,
+output state/session parsing, elapsed freezing, the status JSON schema, and shared-preview struct
 layout/format constants. Integration tests cover null/error paths, the sync lifecycle, async start
 + settings completion events, scene CRUD and active-scene preservation, source config/id
 round-trips (colour, test pattern, display capture, application audio), collection JSON
-round-trip/validation, concurrent polling during mutations, and shared-preview enable/acquire/
-release including null and unsupported paths. `ferrous-render` adds ring/fence unit tests and a GPU
-test that composes a known pattern into the shared canvas and reads it back on a second D3D11
-device. Tests that start a real engine (render, audio and Link threads) are serialised so they do
-not stack; expect them to take a few seconds each. They use in-memory defaults and do not read or
-write `%APPDATA%\Ferrous Studio`.
+round-trip/validation, concurrent polling during mutations, recording start/stop against a
+test-owned folder (CPU `libx264` when no hardware encoder is present), double start/stop and
+stream session validation/failure completion, and shared-preview enable/acquire/release including
+null and unsupported paths. `ferrous-render` adds ring/fence unit tests and a GPU test that
+composes a known pattern into the shared canvas and reads it back on a second D3D11 device. Tests
+that start a real engine (render, audio and Link threads) are serialised so they do not stack;
+expect them to take a few seconds each. They use in-memory defaults and do not read or write
+`%APPDATA%\Ferrous Studio`; recordings go to a temporary directory that is deleted afterwards.

@@ -230,17 +230,20 @@ pub unsafe extern "C" fn ferrous_preview_shared_enable(
             }
             _ => return FERROUS_E_INVALID,
         };
-        // If the renderer has already reported itself incapable, fail now instead of pretending.
+        // If the renderer cannot share a texture — or has not reported support yet — fail
+        // cleanly. Calling into the render thread without a compositor can crash.
         match handle
             .inner
             .try_with_running(|engine| engine.shared_preview_support())
         {
-            Ok(support) if !support.supported && support.reason.is_some() => {
+            Ok(support) if !support.supported => {
                 remember_error(
                     handle,
                     format!(
                         "the shared preview is unavailable: {}",
-                        support.reason.unwrap_or_default()
+                        support
+                            .reason
+                            .unwrap_or_else(|| "the renderer is not ready".to_string())
                     ),
                 );
                 return FERROUS_E_UNSUPPORTED;

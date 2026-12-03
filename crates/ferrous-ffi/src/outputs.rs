@@ -1,18 +1,815 @@
 //! Recording, streaming, replay and virtual-camera controls.
 //!
-//! These are Phase 2 stubs with their final signatures. `ferrous-engine` already implements
-//! every operation through `Engine`/`Control`; wiring them is a body swap, not an ABI change.
-//! Output starts block (FFmpeg spawn, GPU encoder) and must be called from a worker thread;
-//! stops return immediately. See `docs/QT-ENGINE-ABI.md` §2.
+//! The engine's start calls block: FFmpeg is spawned, a GPU encoder may wait up to three seconds
+//! for the render thread, and a stream may try several destinations. They therefore run on the
+//! handle's worker thread, never on the caller's GUI thread. The entry points below reserve the
+//! output's slot in a small state machine and return `FERROUS_OK` meaning **queued**; completion
+//! arrives through [`crate::ferrous_engine_poll_event`]:
+//!
+//! | Output | Started | Stopped | Failed |
+//! |---|---|---|---|
+//! | recording | `FERROUS_EV_OUTPUT_STARTED` | `FERROUS_EV_OUTPUT_STOPPED` | `FERROUS_EV_OUTPUT_FAILED` |
+//! | streaming | same | same | same |
+//! | replay | same | same | same |
+//! | virtual camera | same | same | same |
+//!
+//! `ferrous_outputs_get_json` is the cheap poll: it reports the FFI state, the engine's live
+//! counters and the last error. `ferrous_replay_save` is the one synchronous call: it snapshots
+//! the replay directory, returns the destination path immediately and lets the engine encode the
+//! clip in the background.
+//!
+//! # State machine
+//!
+//! ```text
+//!                  start accepted                 worker success
+//!   Stopped/Failed -------------> Starting ---------------------> Running
+//!        ^                          |                                |
+//!        |                          | worker failure                 | stop accepted
+//!        |                          v                                v
+//!        |                        Failed <---- (stop also accepted) Stopping
+//!        |                          |                                |
+//!        +--------- stop -----------+---------- worker stop --------+
+//! ```
+//!
+//! A stop requested while a start is still in flight sets `Stopping`; when the start finishes the
+//! worker sees the request and stops the freshly created output instead of publishing `Running`.
+//! A second start while `Starting`, `Running` or `Stopping` returns `FERROUS_E_BUSY`. A stop while
+//! `Stopped` is a no-op and emits no event.
+//!
+//! # Stream session JSON
+//!
+//! `ferrous_stream_start` accepts the format from `docs/QT-ENGINE-ABI.md`:
+//!
+//! ```json
+//! {"main": ["rtmp://ingest.example/live", "key"], "destinations": {"Vertical": ["srt://...", "key"]}}
+//! ```
+//!
+//! `main` may be `null`/absent to use the saved server and key. Destination names are matched
+//! against `settings.destinations`. Stream keys are never copied into events or output JSON.
 
+use std::collections::HashMap;
 use std::ffi::c_char;
-use std::ptr;
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::time::Instant;
 
-use crate::engine::{stub, FerrousEngine};
-use crate::error::{begin, guard, FerrousCode, FERROUS_E_INVALID};
-use crate::strings::input_str;
+use ferrous_engine::{Control, Engine, EngineStatus, OutputStatus};
+use serde::Deserialize;
 
-/// Starts recording. `*out_path` receives the recording path on success (Rust-owned string).
+use crate::engine::{as_ref, remember_error, EngineInner, EngineSlot, FerrousEngine};
+use crate::error::{
+    begin, guard, last_error_message, set_last_error, FerrousCode, FERROUS_E_BUSY,
+    FERROUS_E_ENGINE, FERROUS_E_INVALID, FERROUS_OK,
+};
+use crate::events::QueuedEvent;
+use crate::strings::{input_str, write_string};
+
+/// `subject_id` for recording events and status entries.
+pub const FERROUS_OUTPUT_RECORD: u64 = 1;
+/// `subject_id` for streaming events and status entries.
+pub const FERROUS_OUTPUT_STREAM: u64 = 2;
+/// `subject_id` for replay-buffer events and status entries.
+pub const FERROUS_OUTPUT_REPLAY: u64 = 3;
+/// `subject_id` for virtual-camera events and status entries.
+pub const FERROUS_OUTPUT_VCAM: u64 = 4;
+
+/// Which output a call refers to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OutputKind {
+    Record,
+    Stream,
+    Replay,
+    Vcam,
+}
+
+impl OutputKind {
+    /// Stable `subject_id` used by events and the status JSON.
+    pub(crate) fn id(self) -> u64 {
+        match self {
+            Self::Record => FERROUS_OUTPUT_RECORD,
+            Self::Stream => FERROUS_OUTPUT_STREAM,
+            Self::Replay => FERROUS_OUTPUT_REPLAY,
+            Self::Vcam => FERROUS_OUTPUT_VCAM,
+        }
+    }
+
+    /// Stable key used in event payloads and the status JSON.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Record => "record",
+            Self::Stream => "stream",
+            Self::Replay => "replay",
+            Self::Vcam => "vcam",
+        }
+    }
+}
+
+/// The parsed `session_json` accepted by `ferrous_stream_start`.
+///
+/// `main` and `destinations` are optional; a missing field means "use the saved settings".
+#[derive(Clone, Debug, Default, Deserialize)]
+pub(crate) struct StreamSession {
+    #[serde(default)]
+    pub(crate) main: Option<(String, String)>,
+    #[serde(default)]
+    pub(crate) destinations: HashMap<String, (String, String)>,
+}
+
+impl StreamSession {
+    /// A target safe to show in the UI and events. The key is never included.
+    fn display_target(&self) -> String {
+        if let Some((server, _)) = &self.main {
+            if !server.trim().is_empty() {
+                return server.clone();
+            }
+        }
+        if self.destinations.is_empty() {
+            "saved stream settings".to_string()
+        } else {
+            "saved stream settings + destinations".to_string()
+        }
+    }
+}
+
+/// Lifecycle of one output inside the handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OutputPhase {
+    Stopped,
+    Starting,
+    Running,
+    Stopping,
+    Failed,
+}
+
+impl OutputPhase {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Stopped => "stopped",
+            Self::Starting => "starting",
+            Self::Running => "running",
+            Self::Stopping => "stopping",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// One output's FFI-owned state. Field transitions are made under [`OutputsState`]'s mutex.
+#[derive(Clone, Debug)]
+pub(crate) struct OutputSlot {
+    phase: OutputPhase,
+    /// Path for recording (also the display target), or a redacted URL/description.
+    target: Option<String>,
+    path: Option<PathBuf>,
+    started_at: Option<Instant>,
+    ended_at: Option<Instant>,
+    /// The current failure, or a warning for a partially successful start.
+    error: Option<String>,
+    /// The phase a pending stop must restore if the stop itself fails.
+    stop_from: Option<OutputPhase>,
+    /// A stop was requested and the worker has not completed it yet. Prevents the start job and
+    /// the stop job from both emitting `FERROUS_EV_OUTPUT_STOPPED`.
+    stop_pending: bool,
+    /// Bumped on every phase change; lets the status poll detect that it raced a worker.
+    generation: u64,
+}
+
+impl Default for OutputSlot {
+    fn default() -> Self {
+        Self {
+            phase: OutputPhase::Stopped,
+            target: None,
+            path: None,
+            started_at: None,
+            ended_at: None,
+            error: None,
+            stop_from: None,
+            stop_pending: false,
+            generation: 0,
+        }
+    }
+}
+
+impl OutputSlot {
+    fn transition(&mut self, phase: OutputPhase) {
+        self.phase = phase;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn elapsed_secs(&self) -> f64 {
+        match (self.started_at, self.ended_at) {
+            (Some(start), Some(end)) => (end - start).as_secs_f64().max(0.0),
+            (Some(start), None) => start.elapsed().as_secs_f64().max(0.0),
+            _ => 0.0,
+        }
+    }
+
+    fn clear_activity(&mut self, phase: OutputPhase, now: Instant) {
+        self.transition(phase);
+        self.ended_at = Some(now);
+        self.stop_from = None;
+        self.stop_pending = false;
+    }
+}
+
+/// All four outputs, locked together so a status snapshot is internally consistent.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct OutputsState {
+    pub(crate) record: OutputSlot,
+    pub(crate) stream: OutputSlot,
+    pub(crate) replay: OutputSlot,
+    pub(crate) vcam: OutputSlot,
+}
+
+impl OutputsState {
+    fn slot(&self, kind: OutputKind) -> &OutputSlot {
+        match kind {
+            OutputKind::Record => &self.record,
+            OutputKind::Stream => &self.stream,
+            OutputKind::Replay => &self.replay,
+            OutputKind::Vcam => &self.vcam,
+        }
+    }
+
+    fn slot_mut(&mut self, kind: OutputKind) -> &mut OutputSlot {
+        match kind {
+            OutputKind::Record => &mut self.record,
+            OutputKind::Stream => &mut self.stream,
+            OutputKind::Replay => &mut self.replay,
+            OutputKind::Vcam => &mut self.vcam,
+        }
+    }
+}
+
+/// What a successful engine start produced.
+struct Started {
+    target: String,
+    path: Option<PathBuf>,
+    warning: Option<String>,
+}
+
+/// Reserves the slot for a start and queues the blocking work on the handle's worker.
+fn start_output(
+    handle: &FerrousEngine,
+    kind: OutputKind,
+    session: Option<StreamSession>,
+) -> FerrousCode {
+    // Fail fast with the documented codes instead of queueing work that cannot run. This takes
+    // the engine lock for microseconds only (the blocking start happens later on the worker).
+    if let Err(code) = handle.inner.try_with_running(|_| ()) {
+        return code;
+    }
+
+    let previous = {
+        let mut outputs = handle.inner.outputs.lock();
+        let slot = outputs.slot_mut(kind);
+        match slot.phase {
+            OutputPhase::Stopped | OutputPhase::Failed => {
+                let previous = slot.clone();
+                slot.transition(OutputPhase::Starting);
+                slot.target = Some(match (&session, kind) {
+                    (Some(session), OutputKind::Stream) => session.display_target(),
+                    (_, OutputKind::Record) => "recording".to_string(),
+                    (_, OutputKind::Replay) => "replay buffer".to_string(),
+                    (_, OutputKind::Vcam) => "Ferrous Studio Virtual Camera".to_string(),
+                    (_, OutputKind::Stream) => "saved stream settings".to_string(),
+                });
+                slot.path = None;
+                slot.started_at = None;
+                slot.ended_at = None;
+                slot.error = None;
+                slot.stop_from = None;
+                slot.stop_pending = false;
+                previous
+            }
+            OutputPhase::Starting | OutputPhase::Running | OutputPhase::Stopping => {
+                let phase = slot.phase;
+                drop(outputs);
+                remember_error(
+                    handle,
+                    format!(
+                        "{} is already {}; stop it before starting again",
+                        kind.as_str(),
+                        phase.as_str()
+                    ),
+                );
+                return FERROUS_E_BUSY;
+            }
+        }
+    };
+
+    match handle.enqueue_job(crate::engine::Job::StartOutput(kind, session)) {
+        Ok(()) => FERROUS_OK,
+        Err(code) => {
+            // Nothing ran: put the slot back exactly as it was so a retry is possible.
+            let mut outputs = handle.inner.outputs.lock();
+            *outputs.slot_mut(kind) = previous;
+            code
+        }
+    }
+}
+
+/// Requests a stop and queues the engine call on the worker.
+fn stop_output(handle: &FerrousEngine, kind: OutputKind) -> FerrousCode {
+    let (previous, complete_without_job) = {
+        let mut outputs = handle.inner.outputs.lock();
+        let slot = outputs.slot_mut(kind);
+        match slot.phase {
+            OutputPhase::Stopped => return FERROUS_OK,
+            OutputPhase::Failed => {
+                let previous = slot.clone();
+                slot.clear_activity(OutputPhase::Stopped, Instant::now());
+                slot.error = None;
+                (previous, true)
+            }
+            OutputPhase::Running | OutputPhase::Starting => {
+                let previous = slot.clone();
+                slot.stop_from = Some(slot.phase);
+                slot.stop_pending = true;
+                slot.transition(OutputPhase::Stopping);
+                (previous, false)
+            }
+            OutputPhase::Stopping => return FERROUS_OK,
+        }
+    };
+
+    if complete_without_job {
+        push_stopped(handle, kind);
+        return FERROUS_OK;
+    }
+
+    match handle.enqueue_job(crate::engine::Job::StopOutput(kind)) {
+        Ok(()) => FERROUS_OK,
+        Err(code) => {
+            // The output is still running: restore the phase and tell the UI why.
+            let error = {
+                let mut outputs = handle.inner.outputs.lock();
+                let slot = outputs.slot_mut(kind);
+                *slot = previous;
+                format!("could not queue the stop: {code}")
+            };
+            remember_error(handle, format!("could not stop {}: {error}", kind.as_str()));
+            handle.inner.events.push(QueuedEvent::output_failed(
+                kind.id(),
+                kind.as_str(),
+                "stop",
+                code,
+                &error,
+            ));
+            code
+        }
+    }
+}
+
+/// Body of a queued start. Runs on the handle's worker thread.
+pub(crate) fn run_start_output(
+    inner: &EngineInner,
+    kind: OutputKind,
+    session: Option<StreamSession>,
+) {
+    let control = match inner.with_running(|engine| engine.control()) {
+        Ok(control) => control,
+        Err(code) => {
+            let message = last_error_message()
+                .unwrap_or_else(|| format!("the engine is not available (code {code})"));
+            finish_start(inner, kind, None, Err((code, message)));
+            return;
+        }
+    };
+    let outcome = start_with_control(&control, kind, session);
+    finish_start(inner, kind, Some(&control), outcome);
+}
+
+/// Body of a queued stop. Runs on the handle's worker thread.
+pub(crate) fn run_stop_output(inner: &EngineInner, kind: OutputKind) {
+    // The start job may have seen the stop request and already stopped the fresh output.
+    if !inner.outputs.lock().slot(kind).stop_pending {
+        return;
+    }
+    let control = match inner.with_running(|engine| engine.control()) {
+        Ok(control) => control,
+        Err(code) => {
+            let message = last_error_message()
+                .unwrap_or_else(|| format!("the engine is not available (code {code})"));
+            {
+                let mut outputs = inner.outputs.lock();
+                let slot = outputs.slot_mut(kind);
+                if !slot.stop_pending {
+                    return;
+                }
+                if let Some(previous) = slot.stop_from.take() {
+                    slot.transition(previous);
+                }
+                slot.stop_pending = false;
+                slot.error = Some(message.clone());
+            }
+            inner.remember_error(format!("could not stop {}: {message}", kind.as_str()));
+            inner.events.push(QueuedEvent::output_failed(
+                kind.id(),
+                kind.as_str(),
+                "stop",
+                code,
+                &message,
+            ));
+            return;
+        }
+    };
+
+    stop_with_control(&control, kind);
+    let elapsed = {
+        let mut outputs = inner.outputs.lock();
+        let slot = outputs.slot_mut(kind);
+        if !slot.stop_pending {
+            // The start job completed the stop while we were waiting for the engine.
+            return;
+        }
+        slot.clear_activity(OutputPhase::Stopped, Instant::now());
+        slot.error = None;
+        slot.elapsed_secs()
+    };
+    push_stopped_elapsed(inner, kind, elapsed);
+}
+
+/// Runs the engine's blocking start and maps its result to the FFI's completion shape.
+fn start_with_control(
+    control: &Control,
+    kind: OutputKind,
+    session: Option<StreamSession>,
+) -> Result<Started, (FerrousCode, String)> {
+    match kind {
+        OutputKind::Record => control
+            .start_recording()
+            .map(|path| Started {
+                target: path.display().to_string(),
+                path: Some(path),
+                warning: None,
+            })
+            .map_err(|error| (FERROUS_E_ENGINE, format!("{error:#}"))),
+        OutputKind::Stream => {
+            let session = session.unwrap_or_default();
+            let target = session.display_target();
+            match control.start_streaming_as(&session.destinations, session.main) {
+                Ok(()) => Ok(Started {
+                    target,
+                    path: None,
+                    warning: None,
+                }),
+                // Extra destinations may have started while the main stream failed. The engine
+                // reports each failure as an engine event; the FFI state is still "running".
+                Err(error) if control.is_streaming() => Ok(Started {
+                    target,
+                    path: None,
+                    warning: Some(format!("partially started: {error:#}")),
+                }),
+                Err(error) => Err((FERROUS_E_ENGINE, format!("{error:#}"))),
+            }
+        }
+        OutputKind::Replay => match control.start_replay() {
+            Ok(()) => Ok(Started {
+                target: "replay buffer".to_string(),
+                path: None,
+                warning: None,
+            }),
+            // The main buffer may be live even if the optional vertical one failed.
+            Err(error) if control.is_replay_active() => Ok(Started {
+                target: "replay buffer".to_string(),
+                path: None,
+                warning: Some(format!("vertical replay did not start: {error:#}")),
+            }),
+            Err(error) => Err((FERROUS_E_ENGINE, format!("{error:#}"))),
+        },
+        OutputKind::Vcam => match control.start_virtual_camera() {
+            Ok(()) => Ok(Started {
+                target: "Ferrous Studio Virtual Camera".to_string(),
+                path: None,
+                warning: None,
+            }),
+            Err(error) if control.is_virtual_camera_active() => Ok(Started {
+                target: "Ferrous Studio Virtual Camera".to_string(),
+                path: None,
+                warning: Some(format!("camera registered with a warning: {error:#}")),
+            }),
+            Err(error) => Err((FERROUS_E_ENGINE, format!("{error:#}"))),
+        },
+    }
+}
+
+/// Publishes the result of a start unless a stop arrived while it was running.
+fn finish_start(
+    inner: &EngineInner,
+    kind: OutputKind,
+    control: Option<&Control>,
+    outcome: Result<Started, (FerrousCode, String)>,
+) {
+    let now = Instant::now();
+    let (stop_requested, previous_generation) = {
+        let outputs = inner.outputs.lock();
+        let slot = outputs.slot(kind);
+        (slot.phase != OutputPhase::Starting, slot.generation)
+    };
+    // Keep what the start produced: a stop made while the start was in flight must still report
+    // the recording path / stream target in its STOPPED event.
+    let started_snapshot = match &outcome {
+        Ok(started) => Some((
+            started.target.clone(),
+            started.path.clone(),
+            started.warning.clone(),
+        )),
+        Err(_) => None,
+    };
+
+    if stop_requested {
+        // The user asked to stop before the start returned: do not leave the output running.
+        if let Some(control) = control {
+            stop_with_control(control, kind);
+        }
+        let (target, path, elapsed) = {
+            let mut outputs = inner.outputs.lock();
+            let slot = outputs.slot_mut(kind);
+            if slot.generation != previous_generation {
+                // Another transition won the race; leave its state alone.
+                return;
+            }
+            slot.clear_activity(OutputPhase::Stopped, now);
+            slot.error = None;
+            if let Some((target, path, warning)) = started_snapshot {
+                slot.target = Some(target);
+                slot.path = path;
+                slot.started_at = Some(now);
+                slot.error = warning;
+            }
+            (slot.target.clone(), slot.path.clone(), slot.elapsed_secs())
+        };
+        inner.events.push(QueuedEvent::output_stopped(
+            kind.id(),
+            kind.as_str(),
+            target.as_deref(),
+            path.as_deref()
+                .map(|path| path.display().to_string())
+                .as_deref(),
+            elapsed,
+        ));
+        return;
+    }
+
+    match outcome {
+        Ok(started) => {
+            let (target, warning) = {
+                let mut outputs = inner.outputs.lock();
+                let slot = outputs.slot_mut(kind);
+                if slot.phase != OutputPhase::Starting {
+                    return;
+                }
+                slot.transition(OutputPhase::Running);
+                slot.target = Some(started.target.clone());
+                slot.path = started.path.clone();
+                slot.started_at = Some(now);
+                slot.ended_at = None;
+                slot.error = started.warning.clone();
+                slot.stop_from = None;
+                slot.stop_pending = false;
+                (started.target.clone(), started.warning.clone())
+            };
+            inner.events.push(QueuedEvent::output_started(
+                kind.id(),
+                kind.as_str(),
+                Some(&target),
+                started
+                    .path
+                    .as_deref()
+                    .map(|path| path.display().to_string())
+                    .as_deref(),
+                warning.as_deref(),
+            ));
+        }
+        Err((code, message)) => {
+            {
+                let mut outputs = inner.outputs.lock();
+                let slot = outputs.slot_mut(kind);
+                if slot.phase != OutputPhase::Starting {
+                    return;
+                }
+                slot.clear_activity(OutputPhase::Failed, now);
+                slot.error = Some(message.clone());
+            }
+            inner.remember_error(format!("could not start {}: {message}", kind.as_str()));
+            inner.events.push(QueuedEvent::output_failed(
+                kind.id(),
+                kind.as_str(),
+                "start",
+                code,
+                &message,
+            ));
+        }
+    }
+}
+
+fn stop_with_control(control: &Control, kind: OutputKind) {
+    match kind {
+        OutputKind::Record => control.stop_recording(),
+        OutputKind::Stream => control.stop_streaming(),
+        OutputKind::Replay => control.stop_replay(),
+        OutputKind::Vcam => control.stop_virtual_camera(),
+    }
+}
+
+/// Emits a stopped event for a slot that is already in `Stopped`.
+fn push_stopped(handle: &FerrousEngine, kind: OutputKind) {
+    let elapsed = handle.inner.outputs.lock().slot(kind).elapsed_secs();
+    push_stopped_elapsed(&handle.inner, kind, elapsed);
+}
+
+fn push_stopped_elapsed(inner: &EngineInner, kind: OutputKind, elapsed: f64) {
+    let (target, path) = {
+        let outputs = inner.outputs.lock();
+        let slot = outputs.slot(kind);
+        (slot.target.clone(), slot.path.clone())
+    };
+    inner.events.push(QueuedEvent::output_stopped(
+        kind.id(),
+        kind.as_str(),
+        target.as_deref(),
+        path.as_deref()
+            .map(|path| path.display().to_string())
+            .as_deref(),
+        elapsed,
+    ));
+}
+
+/// Reads the engine's live view without blocking the GUI on a synchronous command.
+struct EngineView {
+    state: &'static str,
+    status: EngineStatus,
+    /// `Engine::is_streaming()`: the main stream or any extra destination is live/retrying.
+    stream_active: bool,
+    replay_active: bool,
+    vcam: Option<(bool, u64)>,
+    links: Vec<serde_json::Value>,
+}
+
+fn engine_view(inner: &EngineInner) -> EngineView {
+    let Some(slot) = inner.engine.try_lock() else {
+        return EngineView {
+            state: "busy",
+            status: EngineStatus::default(),
+            stream_active: false,
+            replay_active: false,
+            vcam: None,
+            links: Vec::new(),
+        };
+    };
+    match &*slot {
+        EngineSlot::Running(engine) => EngineView {
+            state: "running",
+            status: engine.status(),
+            stream_active: engine.is_streaming(),
+            replay_active: engine.is_replay_active(),
+            vcam: engine.virtual_camera_status(),
+            links: link_json(engine),
+        },
+        _ => EngineView {
+            state: engine_state_name(&slot),
+            status: EngineStatus::default(),
+            stream_active: false,
+            replay_active: false,
+            vcam: None,
+            links: Vec::new(),
+        },
+    }
+}
+
+fn engine_state_name(slot: &EngineSlot) -> &'static str {
+    match slot {
+        EngineSlot::Starting => "starting",
+        EngineSlot::Running(_) => "running",
+        EngineSlot::Applying => "applying",
+        EngineSlot::Failed(_) => "failed",
+    }
+}
+
+fn link_json(engine: &Engine) -> Vec<serde_json::Value> {
+    engine
+        .link_stats()
+        .into_iter()
+        .map(|(name, port, stats)| {
+            serde_json::json!({
+                "name": name,
+                "port": port,
+                "clients": stats.clients.load(Ordering::Relaxed),
+                "frames_sent": stats.frames_sent.load(Ordering::Relaxed),
+                "frames_dropped": stats.frames_dropped.load(Ordering::Relaxed),
+                "frames_skipped": stats.frames_skipped.load(Ordering::Relaxed),
+                "bytes_sent": stats.bytes_sent.load(Ordering::Relaxed),
+                "kbps": stats.kbps.load(Ordering::Relaxed),
+                "quality": stats.quality.load(Ordering::Relaxed),
+            })
+        })
+        .collect()
+}
+
+/// Reconciles a phase the engine has already ended on its own (FFmpeg exit, device loss).
+///
+/// The engine removes a dead output and emits an `EngineEvent::Error`; without this the FFI
+/// phase would stay `Running` forever. Polling is the only place that sees both sides, so the
+/// snapshot does the transition under the outputs lock and emits `FERROUS_EV_OUTPUT_FAILED`.
+fn reconcile_dead_outputs(inner: &EngineInner, view: &EngineView) {
+    if view.state != "running" {
+        return;
+    }
+    let snapshot = inner.outputs.lock().clone();
+    for kind in [
+        OutputKind::Record,
+        OutputKind::Stream,
+        OutputKind::Replay,
+        OutputKind::Vcam,
+    ] {
+        let slot = snapshot.slot(kind);
+        if slot.phase != OutputPhase::Running {
+            continue;
+        }
+        let alive = match kind {
+            OutputKind::Record => view.status.recording.active,
+            OutputKind::Stream => view.stream_active || view.status.streaming.reconnecting,
+            OutputKind::Replay => view.replay_active,
+            OutputKind::Vcam => view.vcam.is_some(),
+        };
+        if alive {
+            continue;
+        }
+        let message = match kind {
+            OutputKind::Record => "the recording output stopped (see the engine error event)",
+            OutputKind::Stream => "the stream output stopped (see the engine error event)",
+            OutputKind::Replay => "the replay buffer stopped (see the engine error event)",
+            OutputKind::Vcam => "the virtual camera stopped (see the engine error event)",
+        };
+        let generation = slot.generation;
+        let mut outputs = inner.outputs.lock();
+        let slot = outputs.slot_mut(kind);
+        if slot.phase != OutputPhase::Running || slot.generation != generation {
+            continue;
+        }
+        slot.clear_activity(OutputPhase::Failed, Instant::now());
+        slot.error = Some(message.to_string());
+        drop(outputs);
+        inner.events.push(QueuedEvent::output_failed(
+            kind.id(),
+            kind.as_str(),
+            "runtime",
+            FERROUS_E_ENGINE,
+            message,
+        ));
+    }
+}
+
+/// Builds one output's status object. `live` and `vcam` are the engine's counters when available.
+fn slot_json(
+    slot: &OutputSlot,
+    live: Option<&OutputStatus>,
+    vcam: Option<(bool, u64)>,
+    bytes: Option<u64>,
+) -> serde_json::Value {
+    let (frames, skipped, bitrate, speed, reconnecting) = match live {
+        Some(status) => (
+            status.frames_written,
+            status.frames_skipped,
+            status.bitrate_kbps,
+            status.speed,
+            status.reconnecting,
+        ),
+        None => (0, 0, 0.0, 0.0, false),
+    };
+    let (frames, connected) = match vcam {
+        Some((connected, frames)) => (frames, connected),
+        None => (frames, false),
+    };
+    // The engine measures elapsed time from the output's own start; prefer it while running and
+    // fall back to the FFI timestamp when the engine is busy or the output is replay/vcam.
+    let elapsed = live
+        .filter(|status| status.active)
+        .map(|status| status.elapsed.as_secs_f64())
+        .unwrap_or_else(|| slot.elapsed_secs());
+    serde_json::json!({
+        "state": slot.phase.as_str(),
+        "active": slot.phase == OutputPhase::Running,
+        "target": slot.target,
+        "path": slot.path.as_ref().map(|path| path.display().to_string()),
+        "elapsed_secs": elapsed,
+        "frames": frames,
+        "frames_skipped": skipped,
+        "bytes": bytes,
+        "bitrate_kbps": bitrate,
+        "speed": speed,
+        "reconnecting": reconnecting,
+        "connected": connected,
+        "error": slot.error,
+    })
+}
+
+/// Starts recording. Returns `FERROUS_OK` when the start is queued, not when the file is open.
+///
+/// `*out_path` is set to null: the path is chosen on the worker (the engine creates it) and is
+/// delivered in the `FERROUS_EV_OUTPUT_STARTED` payload (`path`/`target`) and in
+/// `ferrous_outputs_get_json`. Completion is `FERROUS_EV_OUTPUT_STARTED`,
+/// `FERROUS_EV_OUTPUT_STOPPED` or `FERROUS_EV_OUTPUT_FAILED`.
 ///
 /// # Safety
 /// `handle` must be live; `out_path` writable for one `char*` or null.
@@ -25,23 +822,36 @@ pub unsafe extern "C" fn ferrous_record_start(
     guard(|| {
         if !out_path.is_null() {
             // SAFETY: writable per the contract.
-            unsafe { *out_path = ptr::null_mut() };
+            unsafe { *out_path = std::ptr::null_mut() };
         }
-        stub(handle, "ferrous_record_start")
+        // SAFETY: the caller guarantees the pointer contract.
+        let handle = match unsafe { as_ref(handle) } {
+            Ok(handle) => handle,
+            Err(code) => return code,
+        };
+        start_output(handle, OutputKind::Record, None)
     })
 }
 
-/// Stops recording; the file is finalised asynchronously.
+/// Stops recording. The file is finalised asynchronously; completion is
+/// `FERROUS_EV_OUTPUT_STOPPED` and finalisation errors arrive as engine events.
 ///
 /// # Safety
 /// `handle` must be live.
 #[no_mangle]
 pub unsafe extern "C" fn ferrous_record_stop(handle: *mut FerrousEngine) {
     begin();
-    let _ = guard(|| stub(handle, "ferrous_record_stop"));
+    let _ = guard(|| {
+        // SAFETY: the caller guarantees the pointer contract.
+        match unsafe { as_ref(handle) } {
+            Ok(handle) => stop_output(handle, OutputKind::Record),
+            Err(code) => code,
+        }
+    });
 }
 
-/// Starts streaming. `session_json` is `{"main":[...],"destinations":{...}}`.
+/// Starts streaming. `session_json` is `{"main":[...],"destinations":{...}}`; `null` is invalid,
+/// use `{}` to keep the saved settings. Returns `FERROUS_OK` when the start is queued.
 ///
 /// # Safety
 /// `handle` must be live; `session_json` must be NUL-terminated UTF-8.
@@ -52,45 +862,81 @@ pub unsafe extern "C" fn ferrous_stream_start(
 ) -> FerrousCode {
     begin();
     guard(|| {
-        // SAFETY: the pointer contract is the caller's.
-        if unsafe { input_str(session_json) }.is_err() {
-            return FERROUS_E_INVALID;
-        }
-        stub(handle, "ferrous_stream_start")
+        // SAFETY: the caller guarantees the pointer contract.
+        let handle = match unsafe { as_ref(handle) } {
+            Ok(handle) => handle,
+            Err(code) => return code,
+        };
+        // SAFETY: see above.
+        let text = match unsafe { input_str(session_json) } {
+            Ok(text) => text,
+            Err(code) => return code,
+        };
+        let session: StreamSession = match serde_json::from_str(text) {
+            Ok(session) => session,
+            Err(error) => {
+                remember_error(handle, format!("invalid stream session JSON: {error}"));
+                return FERROUS_E_INVALID;
+            }
+        };
+        start_output(handle, OutputKind::Stream, Some(session))
     })
 }
 
-/// Stops streaming immediately.
+/// Stops streaming immediately. Completion is `FERROUS_EV_OUTPUT_STOPPED`.
 ///
 /// # Safety
 /// `handle` must be live.
 #[no_mangle]
 pub unsafe extern "C" fn ferrous_stream_stop(handle: *mut FerrousEngine) {
     begin();
-    let _ = guard(|| stub(handle, "ferrous_stream_stop"));
+    let _ = guard(|| {
+        // SAFETY: the caller guarantees the pointer contract.
+        match unsafe { as_ref(handle) } {
+            Ok(handle) => stop_output(handle, OutputKind::Stream),
+            Err(code) => code,
+        }
+    });
 }
 
-/// Starts the replay buffer.
+/// Starts the replay buffer. Returns `FERROUS_OK` when the start is queued.
 ///
 /// # Safety
 /// `handle` must be live.
 #[no_mangle]
 pub unsafe extern "C" fn ferrous_replay_start(handle: *mut FerrousEngine) -> FerrousCode {
     begin();
-    guard(|| stub(handle, "ferrous_replay_start"))
+    guard(|| {
+        // SAFETY: the caller guarantees the pointer contract.
+        match unsafe { as_ref(handle) } {
+            Ok(handle) => start_output(handle, OutputKind::Replay, None),
+            Err(code) => code,
+        }
+    })
 }
 
-/// Stops and discards the replay buffer.
+/// Stops and discards the replay buffer. Completion is `FERROUS_EV_OUTPUT_STOPPED`.
 ///
 /// # Safety
 /// `handle` must be live.
 #[no_mangle]
 pub unsafe extern "C" fn ferrous_replay_stop(handle: *mut FerrousEngine) {
     begin();
-    let _ = guard(|| stub(handle, "ferrous_replay_stop"));
+    let _ = guard(|| {
+        // SAFETY: the caller guarantees the pointer contract.
+        match unsafe { as_ref(handle) } {
+            Ok(handle) => stop_output(handle, OutputKind::Replay),
+            Err(code) => code,
+        }
+    });
 }
 
-/// Saves the replay buffer. `*out_path` receives the saved clip path (Rust-owned string).
+/// Saves the replay buffer. `*out_path` receives the destination path immediately; the clip is
+/// encoded in the background and completion arrives as an engine `info`/`error` event.
+///
+/// Returns `FERROUS_E_ENGINE` when the buffer is not running, `FERROUS_E_BUSY` while a
+/// synchronous command owns the engine. This call does not block: it snapshots the buffer and
+/// spawns the encoder.
 ///
 /// # Safety
 /// `handle` must be live; `out_path` writable for one `char*` or null.
@@ -103,33 +949,78 @@ pub unsafe extern "C" fn ferrous_replay_save(
     guard(|| {
         if !out_path.is_null() {
             // SAFETY: writable per the contract.
-            unsafe { *out_path = ptr::null_mut() };
+            unsafe { *out_path = std::ptr::null_mut() };
         }
-        stub(handle, "ferrous_replay_save")
+        // SAFETY: the caller guarantees the pointer contract.
+        let handle = match unsafe { as_ref(handle) } {
+            Ok(handle) => handle,
+            Err(code) => return code,
+        };
+        match handle.inner.try_with_running(|engine| engine.save_replay()) {
+            Ok(Ok(path)) => {
+                if out_path.is_null() {
+                    // A null output is allowed: save, but do not return the path.
+                    return FERROUS_OK;
+                }
+                // SAFETY: `out_path` is writable per the contract.
+                unsafe { write_string(out_path, &path.display().to_string()) }
+            }
+            Ok(Err(error)) => {
+                remember_error(
+                    handle,
+                    format!("could not save the replay buffer: {error:#}"),
+                );
+                FERROUS_E_ENGINE
+            }
+            Err(code) => code,
+        }
     })
 }
 
-/// Starts the virtual camera.
+/// Starts the virtual camera. Returns `FERROUS_OK` when the start is queued; registration with
+/// the OS and the camera driver happen on the worker.
 ///
 /// # Safety
 /// `handle` must be live.
 #[no_mangle]
 pub unsafe extern "C" fn ferrous_vcam_start(handle: *mut FerrousEngine) -> FerrousCode {
     begin();
-    guard(|| stub(handle, "ferrous_vcam_start"))
+    guard(|| {
+        // SAFETY: the caller guarantees the pointer contract.
+        match unsafe { as_ref(handle) } {
+            Ok(handle) => start_output(handle, OutputKind::Vcam, None),
+            Err(code) => code,
+        }
+    })
 }
 
-/// Stops the virtual camera.
+/// Stops the virtual camera. Completion is `FERROUS_EV_OUTPUT_STOPPED`.
 ///
 /// # Safety
 /// `handle` must be live.
 #[no_mangle]
 pub unsafe extern "C" fn ferrous_vcam_stop(handle: *mut FerrousEngine) {
     begin();
-    let _ = guard(|| stub(handle, "ferrous_vcam_stop"));
+    let _ = guard(|| {
+        // SAFETY: the caller guarantees the pointer contract.
+        match unsafe { as_ref(handle) } {
+            Ok(handle) => stop_output(handle, OutputKind::Vcam),
+            Err(code) => code,
+        }
+    });
 }
 
-/// Copies the output state (recording/streaming/replay/vcam/Link) to `*out_json`.
+/// Copies a snapshot of all outputs to `*out_json`.
+///
+/// The object has `engine_state` plus `record`, `stream`, `replay`, `vcam` and `link` entries.
+/// Each output entry has `state` (`stopped`/`starting`/`running`/`stopping`/`failed`), `active`,
+/// `target`, `path`, `elapsed_secs`, `frames`, `frames_skipped`, `bytes` (recording file size when
+/// known; `null` for outputs the engine does not measure), `bitrate_kbps`, `speed`,
+/// `reconnecting`, `connected` and `error`. `link` is an array of running Ferrous Link senders.
+///
+/// This is a cheap poll: it uses `try_lock`, so it never waits for a synchronous settings apply.
+/// It also reconciles an output the engine already ended on its own and emits
+/// `FERROUS_EV_OUTPUT_FAILED`.
 ///
 /// # Safety
 /// `handle` must be live; `out_json` writable for one `char*`.
@@ -141,10 +1032,160 @@ pub unsafe extern "C" fn ferrous_outputs_get_json(
     begin();
     guard(|| {
         if out_json.is_null() {
+            set_last_error("null output string pointer");
             return FERROUS_E_INVALID;
         }
-        // SAFETY: writable per the contract.
-        unsafe { *out_json = ptr::null_mut() };
-        stub(handle, "ferrous_outputs_get_json")
+        // SAFETY: writable for one `char*` per the contract. Clear it before any failure so the
+        // caller never mistakes a stale pointer for output.
+        unsafe { *out_json = std::ptr::null_mut() };
+        // SAFETY: the caller guarantees the pointer contract.
+        let handle = match unsafe { as_ref(handle) } {
+            Ok(handle) => handle,
+            Err(code) => return code,
+        };
+
+        let view = engine_view(&handle.inner);
+        reconcile_dead_outputs(&handle.inner, &view);
+        let outputs = handle.inner.outputs.lock().clone();
+
+        let record_bytes = outputs
+            .record
+            .path
+            .as_ref()
+            .and_then(|path| std::fs::metadata(path).ok().map(|metadata| metadata.len()));
+        let record = slot_json(
+            &outputs.record,
+            Some(&view.status.recording),
+            None,
+            record_bytes,
+        );
+        let stream = slot_json(&outputs.stream, Some(&view.status.streaming), None, None);
+        let replay = slot_json(&outputs.replay, None, None, None);
+        let vcam = slot_json(&outputs.vcam, None, view.vcam, None);
+
+        let json = serde_json::json!({
+            "engine_state": view.state,
+            "record": record,
+            "stream": stream,
+            "replay": replay,
+            "vcam": vcam,
+            "link": view.links,
+        });
+        // SAFETY: `out_json` is writable per the contract.
+        unsafe { write_string(out_json, &json.to_string()) }
     })
+}
+
+/// Compile-time proof that the worker's `Control` clone crosses threads.
+#[allow(dead_code)]
+fn _assert_control_is_send() {
+    fn assert<T: Send>() {}
+    assert::<Control>();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_output_has_a_unique_subject_id_and_key() {
+        let kinds = [
+            OutputKind::Record,
+            OutputKind::Stream,
+            OutputKind::Replay,
+            OutputKind::Vcam,
+        ];
+        let mut ids = std::collections::HashSet::new();
+        let mut names = std::collections::HashSet::new();
+        for kind in kinds {
+            assert!(ids.insert(kind.id()), "duplicate id for {}", kind.as_str());
+            assert!(
+                names.insert(kind.as_str()),
+                "duplicate key for {}",
+                kind.id()
+            );
+        }
+        assert_eq!(
+            ids,
+            std::collections::HashSet::from([
+                FERROUS_OUTPUT_RECORD,
+                FERROUS_OUTPUT_STREAM,
+                FERROUS_OUTPUT_REPLAY,
+                FERROUS_OUTPUT_VCAM,
+            ])
+        );
+    }
+
+    #[test]
+    fn session_json_accepts_the_documented_shape() {
+        let session: StreamSession = serde_json::from_str(
+            r#"{"main":["rtmp://ingest/live","secret"],"destinations":{"Vertical":["srt://host:9000","k"]}}"#,
+        )
+        .expect("session JSON");
+        assert_eq!(session.main.as_ref().unwrap().0, "rtmp://ingest/live");
+        assert_eq!(session.destinations.len(), 1);
+        // The display target never includes the key.
+        assert_eq!(session.display_target(), "rtmp://ingest/live");
+        assert!(!session.display_target().contains("secret"));
+    }
+
+    #[test]
+    fn an_empty_or_null_session_means_saved_settings() {
+        let session: StreamSession = serde_json::from_str("{}").unwrap();
+        assert!(session.main.is_none());
+        assert!(session.destinations.is_empty());
+        assert_eq!(session.display_target(), "saved stream settings");
+
+        let session: StreamSession =
+            serde_json::from_str(r#"{"main":null,"destinations":{}}"#).unwrap();
+        assert!(session.main.is_none());
+    }
+
+    #[test]
+    fn a_slot_reports_frozen_elapsed_after_stop() {
+        let mut slot = OutputSlot::default();
+        slot.transition(OutputPhase::Starting);
+        slot.started_at = Some(Instant::now() - std::time::Duration::from_secs(3));
+        slot.transition(OutputPhase::Running);
+        assert!(slot.elapsed_secs() >= 3.0);
+
+        slot.clear_activity(OutputPhase::Stopped, Instant::now());
+        let stopped = slot.elapsed_secs();
+        assert!(stopped >= 3.0);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert_eq!(slot.elapsed_secs(), stopped, "elapsed must not grow");
+    }
+
+    #[test]
+    fn slot_json_has_the_documented_keys() {
+        let mut slot = OutputSlot::default();
+        slot.transition(OutputPhase::Running);
+        slot.target = Some("C:\\recordings\\clip.mkv".to_string());
+        slot.started_at = Some(Instant::now());
+        let status = OutputStatus {
+            active: true,
+            ..OutputStatus::default()
+        };
+        let value = slot_json(&slot, Some(&status), None, Some(1024));
+        for key in [
+            "state",
+            "active",
+            "target",
+            "path",
+            "elapsed_secs",
+            "frames",
+            "frames_skipped",
+            "bytes",
+            "bitrate_kbps",
+            "speed",
+            "reconnecting",
+            "connected",
+            "error",
+        ] {
+            assert!(value.get(key).is_some(), "missing {key}");
+        }
+        assert_eq!(value["state"], "running");
+        assert_eq!(value["active"], true);
+        assert_eq!(value["bytes"], 1024);
+    }
 }

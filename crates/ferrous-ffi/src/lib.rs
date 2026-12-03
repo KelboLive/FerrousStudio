@@ -6,13 +6,13 @@
 //!
 //! # Threading
 //! The handle is `Send + Sync`. Cheap calls (JSON getters, scene/source queries and mutations,
-//! preview pull) may come from any thread; blocking calls (`ferrous_engine_create`,
-//! `ferrous_engine_apply_settings`, and in Phase 2 output starts) belong on a worker thread.
-//! Only one command runs at a time. `ferrous_engine_start_async` and
-//! `ferrous_engine_apply_settings_async` run the blocking part on a handle-owned worker and
-//! signal completion with an event, so the Qt GUI thread never waits for the ~1 s pipeline
-//! change. Scene/source mutations publish the new collection synchronously; rendering picks it
-//! up on the next frame.
+//! preview pull, output status) may come from any thread; blocking calls (`ferrous_engine_create`,
+//! `ferrous_engine_apply_settings`) belong on a worker thread. Only one command runs at a time.
+//! `ferrous_engine_start_async` and `ferrous_engine_apply_settings_async` run the blocking part on
+//! a handle-owned worker and signal completion with an event, so the Qt GUI thread never waits for
+//! the ~1 s pipeline change. Output starts/stops are always queued on that worker (a start can
+//! block for seconds); completion is `FERROUS_EV_OUTPUT_STARTED/_STOPPED/_FAILED`. Scene/source
+//! mutations publish the new collection synchronously; rendering picks it up on the next frame.
 //!
 //! # Ownership
 //! - `FerrousEngine*` is created by [`ferrous_engine_create`] or
@@ -56,13 +56,15 @@ pub use events::{
     ferrous_engine_poll_event, ferrous_last_error, ferrous_string_free, FerrousEvent,
     FerrousEventKind, FERROUS_EV_DEVICE_LOST, FERROUS_EV_ENGINE_STARTED,
     FERROUS_EV_ENGINE_START_FAILED, FERROUS_EV_ERROR, FERROUS_EV_EVENTS_DROPPED, FERROUS_EV_INFO,
-    FERROUS_EV_OUTPUT_STARTED, FERROUS_EV_OUTPUT_STOPPED, FERROUS_EV_PREVIEW_READY,
-    FERROUS_EV_SETTINGS_APPLIED, FERROUS_EV_SETTINGS_FAILED, FERROUS_EV_SOURCE_ERROR,
+    FERROUS_EV_OUTPUT_FAILED, FERROUS_EV_OUTPUT_STARTED, FERROUS_EV_OUTPUT_STOPPED,
+    FERROUS_EV_PREVIEW_READY, FERROUS_EV_SETTINGS_APPLIED, FERROUS_EV_SETTINGS_FAILED,
+    FERROUS_EV_SOURCE_ERROR,
 };
 pub use outputs::{
     ferrous_outputs_get_json, ferrous_record_start, ferrous_record_stop, ferrous_replay_save,
     ferrous_replay_start, ferrous_replay_stop, ferrous_stream_start, ferrous_stream_stop,
-    ferrous_vcam_start, ferrous_vcam_stop,
+    ferrous_vcam_start, ferrous_vcam_stop, FERROUS_OUTPUT_RECORD, FERROUS_OUTPUT_REPLAY,
+    FERROUS_OUTPUT_STREAM, FERROUS_OUTPUT_VCAM,
 };
 pub use preview::{
     ferrous_preview_copy_rgba, ferrous_preview_set_config, ferrous_preview_shared_acquire,

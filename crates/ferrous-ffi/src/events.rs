@@ -53,6 +53,8 @@ pub const FERROUS_EV_SETTINGS_APPLIED: FerrousEventKind = 9;
 pub const FERROUS_EV_SETTINGS_FAILED: FerrousEventKind = 10;
 /// The FFI queue overflowed; the payload's `dropped` field is the number discarded.
 pub const FERROUS_EV_EVENTS_DROPPED: FerrousEventKind = 11;
+/// An output could not start, stop, or ended on its own; `code` says why.
+pub const FERROUS_EV_OUTPUT_FAILED: FerrousEventKind = 12;
 
 /// Maximum number of engine events buffered inside one handle.
 ///
@@ -66,7 +68,8 @@ pub(crate) const EVENT_QUEUE_CAPACITY: usize = 1024;
 /// The string is independent of the struct, so the caller may keep it after the next poll.
 /// The `kind` string inside the payload matches the `FERROUS_EV_*` code:
 /// `info`, `error`, `engine_started`, `engine_start_failed`, `settings_applied`,
-/// `settings_failed` or `events_dropped`.
+/// `settings_failed`, `events_dropped`, `output_started`, `output_stopped` or `output_failed`.
+/// Output events carry `subject_id` = `FERROUS_OUTPUT_*` (record/stream/replay/vcam).
 #[repr(C)]
 pub struct FerrousEvent {
     /// Set by the ABI to `sizeof(FerrousEvent)`. Set it to 0 on input to accept any version.
@@ -150,6 +153,75 @@ impl QueuedEvent {
             code,
             subject_id: 0,
             payload_json: Some(payload("settings_failed", Some(&message))),
+        }
+    }
+
+    /// An output start completed.
+    pub(crate) fn output_started(
+        subject_id: u64,
+        output: &str,
+        target: Option<&str>,
+        path: Option<&str>,
+        warning: Option<&str>,
+    ) -> Self {
+        let payload = serde_json::json!({
+            "kind": "output_started",
+            "output": output,
+            "target": target,
+            "path": path,
+            "warning": warning,
+        });
+        Self {
+            kind: FERROUS_EV_OUTPUT_STARTED,
+            code: FERROUS_OK,
+            subject_id,
+            payload_json: Some(payload.to_string()),
+        }
+    }
+
+    /// An output stop completed. `elapsed_secs` is the time it ran.
+    pub(crate) fn output_stopped(
+        subject_id: u64,
+        output: &str,
+        target: Option<&str>,
+        path: Option<&str>,
+        elapsed_secs: f64,
+    ) -> Self {
+        let payload = serde_json::json!({
+            "kind": "output_stopped",
+            "output": output,
+            "target": target,
+            "path": path,
+            "elapsed_secs": elapsed_secs,
+        });
+        Self {
+            kind: FERROUS_EV_OUTPUT_STOPPED,
+            code: FERROUS_OK,
+            subject_id,
+            payload_json: Some(payload.to_string()),
+        }
+    }
+
+    /// An output could not start/stop, or ended on its own. `phase` is `start`, `stop` or
+    /// `runtime`.
+    pub(crate) fn output_failed(
+        subject_id: u64,
+        output: &str,
+        phase: &str,
+        code: FerrousCode,
+        message: &str,
+    ) -> Self {
+        let payload = serde_json::json!({
+            "kind": "output_failed",
+            "output": output,
+            "phase": phase,
+            "message": message,
+        });
+        Self {
+            kind: FERROUS_EV_OUTPUT_FAILED,
+            code,
+            subject_id,
+            payload_json: Some(payload.to_string()),
         }
     }
 
@@ -402,6 +474,43 @@ mod tests {
         let payload: serde_json::Value =
             serde_json::from_str(mapped.payload_json.as_deref().unwrap()).unwrap();
         assert_eq!(payload["kind"], "error");
+        assert_eq!(payload["message"], "boom");
+    }
+
+    #[test]
+    fn output_events_carry_the_documented_payloads() {
+        let started = QueuedEvent::output_started(
+            7,
+            "record",
+            Some("C:\\rec\\a.mkv"),
+            Some("C:\\rec\\a.mkv"),
+            None,
+        );
+        assert_eq!(started.kind, FERROUS_EV_OUTPUT_STARTED);
+        assert_eq!(started.code, FERROUS_OK);
+        assert_eq!(started.subject_id, 7);
+        let payload: serde_json::Value =
+            serde_json::from_str(started.payload_json.as_deref().unwrap()).unwrap();
+        assert_eq!(payload["kind"], "output_started");
+        assert_eq!(payload["output"], "record");
+        assert_eq!(payload["path"], "C:\\rec\\a.mkv");
+        assert!(payload["warning"].is_null());
+
+        let stopped = QueuedEvent::output_stopped(7, "record", Some("target"), None, 1.25);
+        assert_eq!(stopped.kind, FERROUS_EV_OUTPUT_STOPPED);
+        let payload: serde_json::Value =
+            serde_json::from_str(stopped.payload_json.as_deref().unwrap()).unwrap();
+        assert_eq!(payload["kind"], "output_stopped");
+        assert_eq!(payload["elapsed_secs"], 1.25);
+
+        let failed = QueuedEvent::output_failed(3, "replay", "start", FERROUS_E_ENGINE, "boom");
+        assert_eq!(failed.kind, FERROUS_EV_OUTPUT_FAILED);
+        assert_eq!(failed.code, FERROUS_E_ENGINE);
+        assert_eq!(failed.subject_id, 3);
+        let payload: serde_json::Value =
+            serde_json::from_str(failed.payload_json.as_deref().unwrap()).unwrap();
+        assert_eq!(payload["kind"], "output_failed");
+        assert_eq!(payload["phase"], "start");
         assert_eq!(payload["message"], "boom");
     }
 
