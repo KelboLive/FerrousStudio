@@ -166,7 +166,7 @@ impl TikTok {
                 self.chat_saved = now;
             }
         }
-        let Ok(now) = serde_json::to_string_pretty(self.dock.settings()) else {
+        let Ok(now) = serde_json::to_string_pretty(&self.dock.settings()) else {
             return;
         };
         if now != self.saved {

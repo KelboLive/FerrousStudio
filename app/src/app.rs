@@ -277,6 +277,11 @@ pub struct FerrousApp {
     pending_fit: HashSet<u64>,
     add_source: crate::add_source::State,
     monitors: Vec<MonitorInfo>,
+    /// Monitor and GoXLR enumeration wait until the shell has painted once: neither is needed to
+    /// draw the window, and both can block on a sleeping display or a slow audio driver.
+    startup_scan_done: bool,
+    /// Update passes seen; used only to defer that first-frame work.
+    frames_seen: u64,
     windows: Vec<WindowInfo>,
     video_devices: Vec<String>,
     dshow_audio_devices: Vec<String>,
@@ -292,6 +297,9 @@ pub struct FerrousApp {
     perf_state: crate::docks::PerfState,
     /// Animated meter/fader state per mixer channel.
     strips: HashMap<String, crate::mixer::Strip>,
+    /// The shortest slow-tick wake a widget asked for this frame; `None` when nothing dynamic is
+    /// on screen. The mixer meters keep their own paced wake (see `mixer_dock`).
+    tick_wait: Option<Duration>,
     /// The modular dock layout (every card is a dock).
     layout: crate::layout::Layout,
     /// Name typed into View → Saved layouts → Save current.
@@ -414,8 +422,10 @@ impl FerrousApp {
         share_window_device(cc, &settings);
         // A saved "use TikTok for the next stream" has to work without opening the dock first.
         let tiktok_enabled = crate::tiktok::saved_enabled();
-        let goxlr = ferrous_audio::goxlr::detect();
-        let goxlr_misses = u32::from(goxlr.is_none());
+        // GoXLR and monitor enumeration are deferred until after the first frame (see `tick`):
+        // both enumerate drivers and can block on a sleeping display or a remote session.
+        let goxlr = None;
+        let goxlr_misses = 0;
         let pace = Arc::new(FramePace::new());
         pace.set_max_fps(settings.ui.max_fps);
         let engine = Engine::start(settings.clone(), scenes.clone());
@@ -473,7 +483,9 @@ impl FerrousApp {
             confirm_resize: None,
             pending_fit: HashSet::new(),
             add_source: Default::default(),
-            monitors: ferrous_capture::list_monitors(),
+            monitors: Vec::new(),
+            startup_scan_done: false,
+            frames_seen: 0,
             windows: Vec::new(),
             video_devices: Vec::new(),
             dshow_audio_devices: Vec::new(),
@@ -483,6 +495,7 @@ impl FerrousApp {
             audio_apps: Vec::new(),
             hotkeys: crate::hotkeys::Hotkeys::new(cc.egui_ctx.clone()),
             smooth: Default::default(),
+            tick_wait: None,
             setup_dismissed: false,
             perf_state: Default::default(),
             remote: None,
@@ -530,8 +543,9 @@ impl FerrousApp {
             app.ensure_tiktok(&cc.egui_ctx);
         }
         if app.settings.ui.check_updates {
-            app.update_check.start();
+            app.update_check.start(&cc.egui_ctx);
         }
+        crate::startup::app_ready();
         app
     }
 
@@ -544,6 +558,15 @@ impl FerrousApp {
         }
         self.tiktok_built = true;
         self.tiktok = crate::tiktok::TikTok::new(ctx);
+    }
+
+    /// Opens Add Source, retrying the monitor list if the deferred scan found none (a display
+    /// plugged in later, or enumeration failed at launch). Only on demand, never at startup.
+    fn open_add_source(&mut self) {
+        if self.monitors.is_empty() {
+            self.monitors = ferrous_capture::list_monitors();
+        }
+        self.add_source.open();
     }
 
     fn toast(&mut self, text: impl Into<String>, error: bool) {
@@ -746,6 +769,16 @@ impl FerrousApp {
     }
 
     fn tick(&mut self, ctx: &egui::Context) {
+        // Enumeration of monitors and a GoXLR is deferred past the first painted frame: the shell
+        // draws from settings and the scene, not from either list. The second update already runs
+        // after the first frame was presented, so the window never waits for it.
+        if !self.startup_scan_done && self.frames_seen > 1 {
+            self.startup_scan_done = true;
+            self.monitors = ferrous_capture::list_monitors();
+            self.goxlr = ferrous_audio::goxlr::detect();
+            self.goxlr_checked = Instant::now();
+            self.goxlr_misses = u32::from(self.goxlr.is_none());
+        }
         // Vertical-only layouts close the main Preview; if the vertical canvas is turned off, bring
         // the main one back so there is always a picture.
         if self.vertical_size().is_none() && !self.layout.is_open(crate::layout::Dock::Preview) {
@@ -809,14 +842,7 @@ impl FerrousApp {
         // 3 s forever. After a minute of misses, probe once every 30 s instead — still enough to
         // notice one being plugged in later. A GoXLR that is there, or the Settings window being
         // open (where plugging it in shows up), keeps the fast probe.
-        let probe_every = if self.goxlr.is_some()
-            || self.settings_win.open
-            || self.goxlr_misses < GOXLR_MISSES_BEFORE_BACKOFF
-        {
-            Duration::from_secs(3)
-        } else {
-            Duration::from_secs(30)
-        };
+        let probe_every = self.goxlr_probe_every();
         if self.goxlr_checked.elapsed() >= probe_every {
             self.goxlr_checked = Instant::now();
             self.goxlr = ferrous_audio::goxlr::detect();
@@ -985,10 +1011,18 @@ impl FerrousApp {
         self.toasts.retain(|t| {
             t.at.elapsed() < Duration::from_secs(if t.error || t.action.is_some() { 10 } else { 5 })
         });
-        // New previews, hotkeys, remote commands and input all wake the UI
-        // themselves, and docks that animate schedule their own repaints;
-        // this slow tick only keeps clocks and status text current.
-        ctx.request_repaint_after(Duration::from_millis(250));
+        // Toasts expire on a timer and a background start reports back on its own thread; while
+        // either is pending the UI must keep passing. A running encoder's status text counts up.
+        if !self.toasts.is_empty() || !self.starting.is_empty() {
+            self.want_tick(Duration::from_millis(250));
+        }
+        if self.engine.is_recording() || self.engine.is_streaming() {
+            self.want_tick(Duration::from_millis(500));
+        }
+        // There is no unconditional slow tick. `schedule_idle_tick` runs at the end of the update,
+        // once every widget has said whether it needs one: clocks, toasts, active meters and an
+        // encoder need a wake; a still window asks for none and egui sleeps until input, a preview
+        // frame or a hotkey arrives.
         self.log_ui_rate(ctx);
     }
 
@@ -1060,6 +1094,49 @@ impl FerrousApp {
             );
             self.ui_rate = Some((now, passes));
         }
+    }
+
+    /// How often to re-check for a GoXLR. Fast while one is present or Settings is open (so the
+    /// list is current); after a minute of misses it backs off to half a minute, but the first
+    /// minute is fast enough to notice one being plugged in.
+    fn goxlr_probe_every(&self) -> Duration {
+        if self.goxlr.is_some()
+            || self.settings_win.open
+            || self.goxlr_misses < GOXLR_MISSES_BEFORE_BACKOFF
+        {
+            Duration::from_secs(3)
+        } else {
+            Duration::from_secs(30)
+        }
+    }
+
+    /// Ask the idle tick for a wake no later than `d`. Widgets call this only while they have
+    /// something that changes on its own; the earliest request wins.
+    fn want_tick(&mut self, d: Duration) {
+        self.tick_wait = Some(self.tick_wait.map_or(d, |w| w.min(d)));
+    }
+
+    /// The one remaining slow tick, plus the slow GoXLR probe.
+    ///
+    /// Input, preview frames, hotkeys, remote commands and the docks/editors that animate all wake
+    /// the UI themselves. Widgets that do count up (toasts, an encoder's bitrate and speed, the
+    /// Stats/Performance samples) call [`Self::want_tick`] while they are visible. When none does,
+    /// no slow tick is requested: only the GoXLR probe keeps a (3 s, then 30 s) timer.
+    fn schedule_idle_tick(&self, ctx: &egui::Context) {
+        // The first pass is done; run the deferred monitor/GoXLR enumeration on the next one,
+        // before settling into the slow tick.
+        if !self.startup_scan_done {
+            ctx.request_repaint();
+            return;
+        }
+        // Notice a GoXLR being plugged in or removed without polling every frame. Never wake in
+        // less than 50 ms even if the deadline has passed: the next pass re-arms it.
+        let due = self
+            .goxlr_probe_every()
+            .saturating_sub(self.goxlr_checked.elapsed())
+            .max(Duration::from_millis(50));
+        let wait = self.tick_wait.map_or(due, |w| w.min(due));
+        ctx.request_repaint_after(wait);
     }
 
     // ------------------------------------------------------------- top bar
@@ -1256,7 +1333,7 @@ impl FerrousApp {
                 }
                 ui.separator();
                 if ui.button(format!("Check for updates…   (v{})", crate::update::CURRENT)).on_hover_text("Asks GitHub for the latest release.").clicked() {
-                    self.update_check.check_now();
+                    self.update_check.check_now(ui.ctx());
                     ui.close();
                 }
             });
@@ -1857,7 +1934,7 @@ impl FerrousApp {
             let (can_undo, can_redo) = (self.history.can_undo(), self.history.can_redo());
             widgets::toolbar(ui, 6, |ui, tb| {
                 if tb.icon(ui, Icon::Plus, "Add a source", true).clicked() {
-                    self.add_source.open();
+                    self.open_add_source();
                 }
                 if tb
                     .icon(ui, Icon::Minus, "Remove source", sel.is_some())
@@ -3122,8 +3199,7 @@ impl FerrousApp {
                     fps_target: self.settings.video.fps,
                 };
                 crate::docks::stats_dock(ui, &input, &mut self.settings.ui, &mut self.smooth);
-                ui.ctx()
-                    .request_repaint_after(std::time::Duration::from_millis(250));
+                self.want_tick(Duration::from_millis(250));
             }
             Dock::Performance => {
                 let perf = self.engine.perf();
@@ -3159,6 +3235,7 @@ impl FerrousApp {
                     &mut self.settings.ui,
                     &mut self.smooth,
                 );
+                self.want_tick(Duration::from_millis(250));
             }
         }
     }
@@ -4050,24 +4127,24 @@ impl FerrousApp {
                 i.viewport().focused == Some(false),
             )
         });
+        // A still mixer with no live audio asks for no repaints at all; a channel that can start
+        // playing on its own (desktop/mic, a media source) is polled once a second, and a moving
+        // meter keeps its cap. Soundboard pads only play on a click or hotkey, both of which wake
+        // the UI, so an idle soundboard channel needs no poll.
+        let live = channels.iter().any(|c| c.active() && c.id != "soundboard");
         let every = if minimised {
-            500
-        } else if inactive {
-            if animating {
-                100
-            } else {
-                250
-            }
+            Some(500)
         } else if animating {
-            // 30 fps while meters or faders move. A full-window repaint costs about 1.5 ms of GPU
-            // here, so 60 fps made a meeting/desktop-audio meter the most expensive thing on
-            // screen; 30 fps is still smooth and halves that.
-            33
+            Some(if inactive { 100 } else { 33 })
+        } else if live {
+            Some(1000)
         } else {
-            100
+            None
         };
-        self.pace
-            .wake_in(ui.ctx(), std::time::Duration::from_millis(every));
+        if let Some(ms) = every {
+            self.pace
+                .wake_in(ui.ctx(), std::time::Duration::from_millis(ms));
+        }
         let vertical = self.settings.ui.mixer_vertical;
         let mut set_volume: Vec<(String, f32)> = Vec::new();
         let mut open_props = None;
@@ -6487,7 +6564,7 @@ impl FerrousApp {
                     c.set_muted(false);
                 }
             }
-            Fix::AddSource => self.add_source.open(),
+            Fix::AddSource => self.open_add_source(),
         }
     }
 
@@ -6670,7 +6747,7 @@ impl FerrousApp {
             });
         }
         if ui.small_button("More kinds…").clicked() {
-            self.add_source.open();
+            self.open_add_source();
         }
         if let Some(k) = pick {
             self.add_source_kind(k);
@@ -7123,6 +7200,9 @@ impl eframe::App for FerrousApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        crate::startup::begin_frame();
+        self.frames_seen = self.frames_seen.saturating_add(1);
+        self.tick_wait = None;
         self.fix_tiny_window(ui.ctx());
         // The window redraws at most `max_fps` times a second, however many things ask for a
         // repaint (preview frames, meters, input): on a 240 Hz display it otherwise drew ~190
@@ -7329,6 +7409,8 @@ impl eframe::App for FerrousApp {
         let frames = std::mem::take(&mut self.web_frames);
         let ids: Vec<u32> = self.settings.ui.custom_docks.iter().map(|c| c.id).collect();
         self.webdocks.sync(&ctx, frame, frames, &ids);
+        self.schedule_idle_tick(&ctx);
+        crate::startup::end_frame(&ctx);
     }
 }
 

@@ -26,6 +26,7 @@ mod remote;
 mod settings_ui;
 mod setup;
 mod starter_sounds;
+mod startup;
 mod theme;
 mod tiktok;
 mod update;
@@ -35,6 +36,7 @@ mod widgets;
 mod wizard;
 
 fn main() -> eframe::Result {
+    crate::startup::init();
     // Helper mode: list one VST3 bundle's effects as JSON and exit. The app
     // scans plugins this way so a plugin that crashes on load can't take
     // Ferrous down with it.
@@ -83,6 +85,7 @@ fn main() -> eframe::Result {
         "Ferrous Studio",
         options,
         Box::new(|cc| {
+            crate::startup::window_shown();
             theme::apply(&cc.egui_ctx);
             Ok(Box::new(app::FerrousApp::new(cc)))
         }),

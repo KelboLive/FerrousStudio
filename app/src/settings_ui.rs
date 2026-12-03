@@ -22,9 +22,12 @@ pub type SharedProbe = Arc<Mutex<ProbeState>>;
 /// Runs the encoder probe on a background thread.
 pub fn start_probe(ffmpeg_setting: &str, ctx: egui::Context) -> SharedProbe {
     let state = Arc::new(Mutex::new(ProbeState::Running));
-    let path = ferrous_encode::ffmpeg::locate(ffmpeg_setting);
+    let ffmpeg_setting = ffmpeg_setting.to_string();
     let out = state.clone();
     std::thread::spawn(move || {
+        // The PATH scan / file probe is file I/O; keep it on this thread, not before the first
+        // frame. `Running` covers the window between the call and this lookup.
+        let path = ferrous_encode::ffmpeg::locate(&ffmpeg_setting);
         let result = match ferrous_encode::probe(&path) {
             Ok(r) => ProbeState::Done(Arc::new(r)),
             Err(e) => ProbeState::Failed(format!(

@@ -44,20 +44,20 @@ pub struct Checker {
 
 impl Checker {
     /// Starts the startup check. Call once when the window opens; a second call does nothing.
-    pub fn start(&mut self) {
+    pub fn start(&mut self, ctx: &eframe::egui::Context) {
         if self.started {
             return;
         }
         self.started = true;
-        self.spawn(false);
+        self.spawn(false, ctx.clone());
     }
 
     /// A check the user asked for from the Help menu. Works even when the startup check is off.
-    pub fn check_now(&mut self) {
+    pub fn check_now(&mut self, ctx: &eframe::egui::Context) {
         if self.rx.is_some() {
             return;
         }
-        self.spawn(true);
+        self.spawn(true, ctx.clone());
     }
 
     /// The finished check's result, if one finished since the last frame.
@@ -76,7 +76,7 @@ impl Checker {
         }
     }
 
-    fn spawn(&mut self, manual: bool) {
+    fn spawn(&mut self, manual: bool, ctx: eframe::egui::Context) {
         let (tx, rx) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("update check".into())
@@ -90,6 +90,8 @@ impl Checker {
                     result: fetch(),
                     manual,
                 });
+                // The idle UI no longer polls: wake it so the result is shown promptly.
+                ctx.request_repaint();
             });
         match spawned {
             Ok(_) => self.rx = Some(rx),

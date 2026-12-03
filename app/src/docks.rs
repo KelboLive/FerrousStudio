@@ -1115,7 +1115,6 @@ pub fn perf_dock(
         order.sort_by(|a, b| cost(b).total_cmp(&cost(a)));
     }
     perf_cards(ui, st, &order, outputs, sys, smooth, ui.available_width());
-    ui.ctx().request_repaint_after(Duration::from_millis(250));
 }
 
 /// CPU and GPU history in one chart: gridlines labelled in percent, "60 s ago" and "now" under the
