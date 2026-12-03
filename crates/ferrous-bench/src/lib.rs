@@ -9,7 +9,12 @@
 //! - **Ingest servers**: TCP connect latency and jitter to each candidate
 //!   (Twitch's published list, YouTube primary/backup, or custom URLs), and
 //!   optionally Twitch's bandwidth-test mode, which streams without going live.
+//! - **Auto-tune**: encodes a short representative clip with every usable
+//!   encoder/preset, measures speed, first packet, real-time drops and
+//!   VMAF/SSIM, then recommends an explainable setting with headroom. It is
+//!   advisory and never touches live output settings.
 
+pub mod autotune;
 pub mod compare;
 pub mod ingest;
 
