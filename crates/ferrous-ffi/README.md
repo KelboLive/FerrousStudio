@@ -46,7 +46,8 @@ cd crates/ferrous-ffi
 cbindgen --config cbindgen.toml --crate ferrous-ffi --output include/ferrous.h
 ```
 
-The header is plain C with `extern "C"` guards and compiles as both MSVC C and C++.
+The header is plain C with `extern "C"` guards and compiles as both MSVC C and C++ (`cl /c /W4
+/WX`, with `/EHsc` for C++).
 
 ## First call sequence (C++)
 
@@ -56,38 +57,126 @@ The header is plain C with `extern "C"` guards and compiles as both MSVC C and C
 if (ferrous_abi_version() != FERROUS_ABI_VERSION) {
     // wrong DLL; refuse to continue
 }
-FerrousEngine* engine = ferrous_engine_create();  // blocks ~1 s; null on failure
+
+// Blocking create, or the non-blocking form:
+FerrousEngine* engine = ferrous_engine_create();       // blocks ~1 s
+// FerrousEngine* engine = ferrous_engine_start_async(); // returns at once
 if (!engine) {
     char message[512];
     ferrous_last_error(message, sizeof message);
     // report, then give up
 }
+
+// With start_async, wait for completion on the event timer:
+//   FERROUS_EV_ENGINE_STARTED -> ready
+//   FERROUS_EV_ENGINE_START_FAILED -> read the payload / ferrous_engine_last_error
+
 // Push the profile/collection the shell loaded from %APPDATA%\Ferrous Studio:
-ferrous_engine_apply_settings(engine, settings_json_utf8);
+ferrous_engine_apply_settings_async(engine, settings_json_utf8); // or the blocking form
 ferrous_engine_set_collection(engine, collection_json_utf8);
-// ... see ferrous.h ...
+// In the 60 Hz QTimer:
+FerrousEvent event;
+while (ferrous_engine_poll_event(engine, &event) == 1) {
+    // use event.kind / event.code / event.payload_json
+    ferrous_string_free(event.payload_json); // if non-null
+}
+
 // Before unloading the DLL:
 ferrous_engine_destroy(engine);
 ```
 
-`ferrous_engine_create` starts with `Settings::default()` and `SceneCollection::default()`. The
-shell loads `profiles/*.json` and `collections/*.json` itself and pushes them through the two
-JSON calls above (Phase 2 adds profile/library entry points).
+`ferrous_engine_create` and `ferrous_engine_start_async` both begin with `Settings::default()`
+and `SceneCollection::default()`. The shell loads `profiles/*.json` and `collections/*.json`
+itself and pushes them through the JSON calls above (Phase 2 adds profile/library entry points).
+
+## Async lifecycle and settings
+
+The blocking work stays on a worker thread owned by the handle, so the Qt GUI thread never waits
+for the ~1 s engine start or a video/audio pipeline restart.
+
+| Call | Blocks? | Completion |
+|---|---|---|
+| `ferrous_engine_create` | yes (~1 s) | returns the ready handle |
+| `ferrous_engine_start_async` | no | `FERROUS_EV_ENGINE_STARTED` or `FERROUS_EV_ENGINE_START_FAILED` |
+| `ferrous_engine_apply_settings` | yes (pipeline restart) | return code |
+| `ferrous_engine_apply_settings_async` | no (JSON parse only) | `FERROUS_EV_SETTINGS_APPLIED` or `FERROUS_EV_SETTINGS_FAILED` |
+
+- `ferrous_engine_start_async` returns a handle immediately. Until the start event arrives,
+  calls that need the engine return `FERROUS_E_AGAIN`; status JSON reports
+  `"state":"starting"`. A failed start is sticky: those calls return `FERROUS_E_NOT_RUNNING`.
+  If a synchronous command holds the engine lock, status reports `"state":"busy"` instead of
+  waiting.
+- `ferrous_engine_apply_settings_async` parses and validates JSON on the caller's thread, then
+  queues the parsed `Settings`. Success means **queued**, not applied. Jobs run in submission
+  order after any pending start.
+- The handle accepts at most 16 pending async jobs. A full queue returns `FERROUS_E_BUSY`
+  without blocking; retry after the next completion event.
+- While the worker applies settings it moves the engine to an internal `applying` state, so
+  `ferrous_engine_poll_event` and `ferrous_engine_status_json` stay non-blocking. Calls that
+  need the engine itself (`settings_json`, `renderer`, `set_collection`) return
+  `FERROUS_E_BUSY` until the settings event arrives (and also while a synchronous command holds
+  the engine).
+- `ferrous_engine_destroy` stops the worker's queue and joins the worker before freeing the
+  handle, so it waits for an in-flight start/apply (about a second). Do not destroy the handle
+  concurrently with another call.
+
+Synchronous `ferrous_engine_create` / `ferrous_engine_apply_settings` keep their Phase 1
+behaviour and are still available for callers that already use a worker thread.
 
 ## Ownership
 
 | Value | Owner | Rule |
 |---|---|---|
-| `FerrousEngine*` | caller (C++) | Created by `ferrous_engine_create`; destroyed exactly once by `ferrous_engine_destroy`. Null is a no-op. The pointer is invalid afterwards. |
+| `FerrousEngine*` | caller (C++) | Created by `ferrous_engine_create` or `ferrous_engine_start_async`; destroyed exactly once by `ferrous_engine_destroy`. Null is a no-op. The pointer is invalid afterwards. |
 | `char*` returned by the ABI | Rust | Free with `ferrous_string_free`, exactly once. Never `free()` it in C/C++; never free it in Rust twice. |
 | `ferrous_version_string()` | process (`'static`) | Do **not** free. Valid for the lifetime of the DLL. |
-| `const char*` arguments | caller | Borrowed for the call only; Rust never keeps the pointer. Must be NUL-terminated UTF-8. |
-| `FerrousEvent` | caller (by value) | Its `payload_json` (when non-null) is a separate Rust-owned string; free it with `ferrous_string_free`. |
+| `const char*` arguments | caller | Borrowed for the call only; Rust never keeps the pointer. Must be NUL-terminated UTF-8. The async settings call copies the parsed value before returning. |
+| `FerrousEvent` | caller (by value) | Its `payload_json` (when non-null) is a separate Rust-owned string; free it with `ferrous_string_free` before the next poll overwrites it. |
 | `uint8_t* dst` (preview) | caller | Rust only writes into the caller's buffer; no allocation crosses the boundary. |
 
-`ferrous_engine_destroy` joins the render thread and finalises recordings. Never call
+`ferrous_engine_destroy` joins the worker and render threads and finalises recordings. Never call
 `FreeLibrary` while an engine (or its threads) may still be alive: destroy first. The engine also
 must not be destroyed concurrently with another call on the same handle.
+
+## Events
+
+`ferrous_engine_poll_event` drains `Engine::drain_events()` into a bounded queue inside the
+handle and returns one event per call: `1` = event written, `0` = empty, `-1` = invalid
+argument. It never blocks and is meant for a 60 Hz `QTimer` on the GUI thread.
+
+`FerrousEvent.kind` is stable; new values are appended:
+
+| Code | Value | Meaning | `payload_json` `kind` | `code` |
+|---|---|---|---|---|
+| `FERROUS_EV_INFO` | 0 | Engine informational message | `"info"` | `0` |
+| `FERROUS_EV_ERROR` | 1 | Engine error | `"error"` | `FERROUS_E_ENGINE` |
+| `FERROUS_EV_OUTPUT_STARTED` | 2 | Reserved; engine does not emit it yet | - | - |
+| `FERROUS_EV_OUTPUT_STOPPED` | 3 | Reserved; engine does not emit it yet | - | - |
+| `FERROUS_EV_SOURCE_ERROR` | 4 | Reserved; engine does not emit it yet | - | - |
+| `FERROUS_EV_PREVIEW_READY` | 5 | Reserved (A0 pulls preview instead) | - | - |
+| `FERROUS_EV_DEVICE_LOST` | 6 | Reserved; engine does not emit it yet | - | - |
+| `FERROUS_EV_ENGINE_STARTED` | 7 | Async start finished | `"engine_started"` | `0` |
+| `FERROUS_EV_ENGINE_START_FAILED` | 8 | Async start failed | `"engine_start_failed"` | `FERROUS_E_ENGINE` |
+| `FERROUS_EV_SETTINGS_APPLIED` | 9 | Async settings applied | `"settings_applied"` | `0` |
+| `FERROUS_EV_SETTINGS_FAILED` | 10 | Async settings failed | `"settings_failed"` | `FERROUS_E_ENGINE`, `FERROUS_E_AGAIN`, `FERROUS_E_NOT_RUNNING` or `FERROUS_E_PANIC` |
+| `FERROUS_EV_EVENTS_DROPPED` | 11 | FFI event queue overflowed | `"events_dropped"` | `0` |
+
+Engine events carry `{"kind":"info"|"error","message":"..."}`. Async completion events and the
+overflow warning carry no message unless something failed; failure payloads include `message`.
+
+**Overflow.** The FFI queue holds 1024 events. When a newly drained event does not fit, the
+*oldest* queued event is discarded and a counter is incremented. The next poll returns one
+coalesced `FERROUS_EV_EVENTS_DROPPED` event with `{"kind":"events_dropped","dropped":N}` before
+the remaining events, so overflow is never silent. The newest events are kept. If the queue
+stays overrun, warnings and real events alternate so repeated warnings cannot starve the
+consumer.
+
+The engine also has its own bounded (1024) queue; if the shell stops polling entirely, the
+engine drops new events before the FFI can see them. Poll continuously to keep both queues
+short.
+
+`EngineEvent` currently has only `Info` and `Error`; every engine event kind therefore has a
+mapping. Codes 2-6 are reserved for future engine-side kinds.
 
 ## Error handling
 
@@ -96,13 +185,13 @@ Every fallible call returns a `FerrousCode`. `FERROUS_OK` is 0; errors are negat
 | Code | Meaning |
 |---|---|
 | `FERROUS_E_INVALID` (-1) | Null pointer, malformed UTF-8, bad JSON, value out of range. Nothing changed. |
-| `FERROUS_E_NOT_RUNNING` (-2) | Reserved for a stopped engine. |
-| `FERROUS_E_BUSY` (-3) | Reserved for a refused pipeline change while live. |
+| `FERROUS_E_NOT_RUNNING` (-2) | The engine failed to start, or has been destroyed. |
+| `FERROUS_E_BUSY` (-3) | The worker is applying settings, or the async job queue is full. Retry after the next event. |
 | `FERROUS_E_ENGINE` (-4) | The engine failed; see the message. |
 | `FERROUS_E_PANIC` (-5) | A Rust panic was caught; the call had no effect. |
 | `FERROUS_E_UNSUPPORTED` (-6) | Not implemented in this Phase 1 slice. |
 | `FERROUS_E_TIMEOUT` (-7) | Reserved. |
-| `FERROUS_E_AGAIN` (-8) | No data ready yet. |
+| `FERROUS_E_AGAIN` (-8) | No data ready yet, or the async start is still in progress. Retry after the start event. |
 
 Messages are available two ways:
 
@@ -117,10 +206,10 @@ Messages are available two ways:
 - The handle is thread-safe; commands are serialised internally.
 - Cheap calls (JSON getters, `ferrous_engine_scene_count`, status, event poll, preview pull) may
   run on the Qt GUI thread.
-- Blocking calls (`ferrous_engine_create`, `ferrous_engine_apply_settings` when video/audio
-  devices change, and in Phase 2 output starts) belong on a worker thread.
-- `ferrous_engine_poll_event` is designed for a 60 Hz `QTimer` on the GUI thread; it never blocks
-  and returns 0 when the queue is empty.
+- Blocking calls (`ferrous_engine_create`, synchronous `ferrous_engine_apply_settings`, and in
+  Phase 2 output starts) belong on a worker thread. The `*_async` forms do that work internally.
+- `ferrous_engine_poll_event` drains and pops one event; call it from one timer/thread. It never
+  blocks on engine work, including while the worker applies settings.
 - `ferrous_preview_copy_rgba` may be polled on the render/GUI thread; it never blocks.
 
 ## What is live in this slice
@@ -128,11 +217,13 @@ Messages are available two ways:
 Implemented against the real `ferrous_engine::Engine`:
 
 - ABI/version strings (`ferrous_abi_version`, `ferrous_version_string`);
-- `ferrous_engine_create` / `ferrous_engine_destroy`;
-- `ferrous_engine_apply_settings` (full `Settings` JSON, may restart the pipeline);
+- `ferrous_engine_create` / `ferrous_engine_start_async` / `ferrous_engine_destroy`;
+- `ferrous_engine_apply_settings` and `ferrous_engine_apply_settings_async`;
 - `ferrous_engine_set_collection` (validates, clamps `current`, pushes `Engine::set_scenes`);
 - `ferrous_engine_settings_json`, `ferrous_engine_collection_json`,
-  `ferrous_engine_scene_count`, `ferrous_engine_status_json`, `ferrous_engine_renderer`;
+  `ferrous_engine_scene_count`, `ferrous_engine_status_json` (includes `state`/`ready`),
+  `ferrous_engine_renderer`;
+- `ferrous_engine_poll_event` with the real bounded event queue and stable event codes;
 - error plumbing (`ferrous_engine_last_error`, `ferrous_last_error`, `ferrous_string_free`).
 
 Clearly marked TODO stubs (declared with their final signatures, returning
@@ -145,9 +236,7 @@ polls it every frame):
 - preview (`ferrous_preview_set_config`, `_copy_rgba`, `_attach_hwnd`, `_resize`,
   `_set_visible`, `_detach`).
 
-`ferrous_engine_poll_event` keeps the final `FerrousEvent` layout but always returns 0 in Phase 1
-(draining `Engine::drain_events` is the Phase 2 change). No audio, callback, shared-texture or log
-bridge entry points are exposed yet.
+No audio, callback, shared-texture or log bridge entry points are exposed yet.
 
 ## Tests
 
@@ -157,6 +246,8 @@ cargo clippy -p ferrous-ffi --all-targets -- -D warnings
 cargo fmt -p ferrous-ffi --check
 ```
 
-The integration tests start real engines (render, audio and Link threads), serialised so they do
-not stack; expect them to take a few seconds. They use in-memory defaults and do not read or write
+Unit tests cover event mapping, queue ordering and overflow accounting. Integration tests cover
+null/error paths, the sync lifecycle, and async start + settings completion events. Tests that
+start a real engine (render, audio and Link threads) are serialised so they do not stack; expect
+them to take a few seconds. They use in-memory defaults and do not read or write
 `%APPDATA%\Ferrous Studio`.

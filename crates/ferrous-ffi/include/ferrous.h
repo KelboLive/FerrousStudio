@@ -18,8 +18,8 @@
 #define FERROUS_ABI_VERSION 65536
 
 /**
- * Opaque C handle. Created by [`ferrous_engine_create`], freed only by
- * [`ferrous_engine_destroy`].
+ * Opaque C handle. Created by [`ferrous_engine_create`] or [`ferrous_engine_start_async`],
+ * freed only by [`ferrous_engine_destroy`].
  *
  *
  * The struct intentionally has no `#[repr(C)]`: its layout is private to Rust and C/C++ only
@@ -34,7 +34,7 @@ typedef struct FerrousEngine FerrousEngine;
 typedef int32_t FerrousCode;
 
 /**
- * Event severity/kind. Mirrors the design note; no event kinds are emitted yet.
+ * Event severity/kind. Stable across ABI additions; new values are appended.
  */
 typedef int FerrousEventKind;
 
@@ -43,6 +43,9 @@ typedef int FerrousEventKind;
  *
  * `payload_json` is UTF-8 JSON owned by Rust; free it with [`crate::ferrous_string_free`].
  * The string is independent of the struct, so the caller may keep it after the next poll.
+ * The `kind` string inside the payload matches the `FERROUS_EV_*` code:
+ * `info`, `error`, `engine_started`, `engine_start_failed`, `settings_applied`,
+ * `settings_failed` or `events_dropped`.
  */
 typedef struct FerrousEvent {
     /**
@@ -143,7 +146,7 @@ typedef struct FerrousPreviewConfig {
 #define FERROUS_E_AGAIN -8
 
 /**
- * Informational message.
+ * Informational message from the engine.
  */
 #define FERROUS_EV_INFO 0
 
@@ -177,6 +180,31 @@ typedef struct FerrousPreviewConfig {
  */
 #define FERROUS_EV_DEVICE_LOST 6
 
+/**
+ * `ferrous_engine_start_async` finished starting the engine.
+ */
+#define FERROUS_EV_ENGINE_STARTED 7
+
+/**
+ * `ferrous_engine_start_async` failed; see the payload and the handle's last error.
+ */
+#define FERROUS_EV_ENGINE_START_FAILED 8
+
+/**
+ * `ferrous_engine_apply_settings_async` applied the settings.
+ */
+#define FERROUS_EV_SETTINGS_APPLIED 9
+
+/**
+ * `ferrous_engine_apply_settings_async` failed; `code` says why.
+ */
+#define FERROUS_EV_SETTINGS_FAILED 10
+
+/**
+ * The FFI queue overflowed; the payload's `dropped` field is the number discarded.
+ */
+#define FERROUS_EV_EVENTS_DROPPED 11
+
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
@@ -198,7 +226,8 @@ uint32_t ferrous_abi_version(void);
  * Creates the engine with default settings and a default one-scene collection.
  *
  * Blocks for roughly a second: audio devices, the render thread and Link start here. Call it
- * from a worker thread if the shell must stay responsive.
+ * from a worker thread if the shell must stay responsive, or use
+ * [`ferrous_engine_start_async`].
  *
  * Returns null if the engine could not start (a panic is caught and reported through
  * `ferrous_last_error`). The caller owns the returned handle and must pass it to
@@ -207,14 +236,28 @@ uint32_t ferrous_abi_version(void);
 struct FerrousEngine *ferrous_engine_create(void);
 
 /**
- * Destroys the engine: stops outputs, joins the render thread and frees the handle.
+ * Starts the engine on a worker thread and returns a handle immediately.
  *
- * Must be called exactly once for every successful [`ferrous_engine_create`], from any thread.
- * The pointer is invalid afterwards; the caller must not use it again. A null pointer is a
- * no-op. Never `FreeLibrary` the DLL while engine threads may still be alive: destroy first.
+ * The engine is not usable yet: `ferrous_engine_poll_event` reports
+ * `FERROUS_EV_ENGINE_STARTED` when it is ready, or `FERROUS_EV_ENGINE_START_FAILED` with the
+ * reason. Calls that need the engine return `FERROUS_E_AGAIN` until then.
+ *
+ * Returns null if the worker thread could not be spawned (the reason is in
+ * `ferrous_last_error`). The caller owns a non-null handle and must destroy it exactly once.
+ */
+struct FerrousEngine *ferrous_engine_start_async(void);
+
+/**
+ * Destroys the engine: stops outputs, joins the worker and render threads, frees the handle.
+ *
+ * Must be called exactly once for every successful create/start, from any thread. If an async
+ * start or settings apply is in flight this waits for it to finish (about a second). The
+ * pointer is invalid afterwards; the caller must not use it again. A null pointer is a no-op.
+ * Never `FreeLibrary` the DLL while engine threads may still be alive: destroy first.
  *
  * # Safety
- * `handle` must be null or a live pointer from [`ferrous_engine_create`].
+ * `handle` must be null or a live pointer from [`ferrous_engine_create`] /
+ * [`ferrous_engine_start_async`].
  */
 void ferrous_engine_destroy(struct FerrousEngine *handle);
 
@@ -223,7 +266,8 @@ void ferrous_engine_destroy(struct FerrousEngine *handle);
  *
  * The JSON must be a whole settings object (it is deserialised, not merged). This may block:
  * changing video/audio-device settings restarts the render thread and audio, and is refused
- * (`FERROUS_E_ENGINE`) while recording/streaming. Call it from a worker thread.
+ * (`FERROUS_E_ENGINE`) while recording/streaming. Call it from a worker thread, or use
+ * [`ferrous_engine_apply_settings_async`].
  *
  * # Safety
  * `handle` must be live; `json` must be a NUL-terminated UTF-8 string valid for the call.
@@ -231,12 +275,31 @@ void ferrous_engine_destroy(struct FerrousEngine *handle);
 FerrousCode ferrous_engine_apply_settings(struct FerrousEngine *handle, const char *json);
 
 /**
+ * Queues a complete settings object for the worker thread and returns immediately.
+ *
+ * The JSON is parsed on the caller's thread, so malformed input still returns
+ * `FERROUS_E_INVALID` synchronously and nothing is queued. Success means "queued", not
+ * "applied": completion is signalled by `FERROUS_EV_SETTINGS_APPLIED` or
+ * `FERROUS_EV_SETTINGS_FAILED` from [`ferrous_engine_poll_event`]. Jobs run in submission
+ * order after any pending async start.
+ *
+ * Returns `FERROUS_E_NOT_RUNNING` when startup has already failed.
+ *
+ * # Safety
+ * `handle` must be live; `json` must be a NUL-terminated UTF-8 string valid for the call. The
+ * string is copied before returning, so it need not outlive the call.
+ */
+FerrousCode ferrous_engine_apply_settings_async(struct FerrousEngine *handle, const char *json);
+
+/**
  * Replaces the scene collection from whole-collection UTF-8 JSON (the same format as
  * `collections/*.json`).
  *
  * The collection must contain at least one scene; `current` is clamped instead of rejected.
- * This is cheap and does not block on the render thread. For per-scene edits use the
- * `ferrous_scene_*` entry points (Phase 2).
+ * This is cheap and does not block on the render thread. It returns `FERROUS_E_AGAIN` while an
+ * async start is still running and `FERROUS_E_BUSY` while the worker applies settings (or
+ * another synchronous command holds the engine); retry after the corresponding event. For
+ * per-scene edits use the `ferrous_scene_*` entry points (Phase 2).
  *
  * # Safety
  * `handle` must be live; `json` must be a NUL-terminated UTF-8 string valid for the call.
@@ -245,6 +308,9 @@ FerrousCode ferrous_engine_set_collection(struct FerrousEngine *handle, const ch
 
 /**
  * Copies the engine's current settings to `*out` as UTF-8 JSON.
+ *
+ * Returns `FERROUS_E_AGAIN` while an async start is in progress and `FERROUS_E_BUSY` while the
+ * worker applies settings or another synchronous command holds the engine.
  *
  * # Safety
  * `handle` must be live; `out` must be writable for one `char*`.
@@ -268,8 +334,11 @@ FerrousCode ferrous_engine_collection_json(struct FerrousEngine *handle, char **
 uint32_t ferrous_engine_scene_count(struct FerrousEngine *handle);
 
 /**
- * A small JSON status snapshot for the shell's status line: version, renderer, fps, output
- * flags and scene count. Polling it is cheap and does not lock the render thread.
+ * A small JSON status snapshot for the shell's status line: lifecycle state, version, renderer,
+ * fps, output flags and scene count. Polling it is cheap and does not lock the render thread;
+ * during an async start/apply it reports `"state":"starting"`/`"applying"` with default
+ * counters instead of blocking. If a synchronous command holds the engine lock it reports
+ * `"state":"busy"` instead of waiting.
  *
  * # Safety
  * `handle` must be live; `out` must be writable for one `char*`.
@@ -294,6 +363,9 @@ int32_t ferrous_engine_last_error(struct FerrousEngine *handle, char **out);
  * The engine's best description of itself (`"GPU: <adapter>"` or `"CPU"`). The returned
  * string is Rust-owned; free it with `ferrous_string_free`.
  *
+ * Returns `FERROUS_E_AGAIN` while an async start is in progress and `FERROUS_E_BUSY` while the
+ * worker applies settings or another synchronous command holds the engine.
+ *
  * # Safety
  * `handle` must be live; `out` must be writable for one `char*`.
  */
@@ -302,12 +374,19 @@ FerrousCode ferrous_engine_renderer(struct FerrousEngine *handle, char **out);
 /**
  * Polls at most one event into `out`.
  *
- * Returns 1 when an event was written, 0 when the queue is empty (Phase 1 always returns 0),
- * and -1 on invalid arguments. Call it from a timer on the GUI thread; it never blocks.
+ * Returns 1 when an event was written, 0 when the queue is empty, and `FERROUS_E_INVALID` (-1)
+ * on invalid arguments. Call it from a timer on the GUI thread; it never blocks. Each call
+ * drains the engine's queue first (when the engine lock is free), so polling also keeps the
+ * engine queue short.
+ *
+ * If the FFI queue overflowed, an `FERROUS_EV_EVENTS_DROPPED` event is returned before the
+ * remaining queued events.
  *
  * # Safety
  * `handle` must be live; `out` must be writable for one `FerrousEvent`. If
- * `out.struct_size` is non-zero it must be at least `sizeof(FerrousEvent)`.
+ * `out.struct_size` is non-zero it must be at least `sizeof(FerrousEvent)`. A non-null
+ * `out.payload_json` from a previous poll must be freed with `ferrous_string_free` before the
+ * next poll overwrites it.
  */
 int ferrous_engine_poll_event(struct FerrousEngine *handle, struct FerrousEvent *out);
 

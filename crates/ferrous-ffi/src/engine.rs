@@ -1,21 +1,210 @@
-//! The opaque engine handle and the lifecycle/settings/collection entry points.
+//! The opaque engine handle, lifecycle/settings/collection entry points, and the optional
+//! worker thread used by the non-blocking lifecycle calls.
+//!
+//! ## Threading model
+//!
+//! A handle owns three pieces of state:
+//!
+//! - an [`EngineSlot`] (starting / running / applying / failed), protected by one mutex;
+//! - the FFI's authoritative `SceneCollection`, protected by a second mutex;
+//! - a bounded [`EventQueue`] filled from `Engine::drain_events()`.
+//!
+//! `ferrous_engine_create` starts the engine on the calling thread (about a second). The
+//! `*_async` calls instead hand the blocking work to one named worker thread owned by the handle
+//! and signal completion through [`crate::ferrous_engine_poll_event`]:
+//!
+//! | Call | Completion event |
+//! |---|---|
+//! | `ferrous_engine_start_async` | `FERROUS_EV_ENGINE_STARTED` or `FERROUS_EV_ENGINE_START_FAILED` |
+//! | `ferrous_engine_apply_settings_async` | `FERROUS_EV_SETTINGS_APPLIED` or `FERROUS_EV_SETTINGS_FAILED` |
+//!
+//! While the worker is applying settings the engine is temporarily moved out of the slot into
+//! `EngineSlot::Applying`. That keeps `ferrous_engine_poll_event` and status polling
+//! non-blocking; calls that need the engine itself return `FERROUS_E_BUSY` until the apply
+//! completes. Sync `ferrous_engine_apply_settings` is unchanged and still blocks the calling
+//! thread, so Qt should use the async form from the GUI thread.
+//!
+//! `ferrous_engine_destroy` drops the worker's command sender and joins the worker before
+//! freeing the handle; it therefore waits for an in-flight start/apply to finish (about a
+//! second) but never leaves a worker running against freed memory.
 
 use std::ffi::c_char;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
 
 use ferrous_core::{SceneCollection, Settings};
-use ferrous_engine::Engine;
+use ferrous_engine::{Engine, EngineStatus};
 use parking_lot::Mutex;
 
 use crate::error::{
-    begin, guard, panic_message, set_last_error, FerrousCode, FERROUS_ABI_VERSION,
-    FERROUS_E_ENGINE, FERROUS_E_INVALID, FERROUS_OK,
+    begin, guard, panic_message, set_last_error, FerrousCode, FERROUS_ABI_VERSION, FERROUS_E_AGAIN,
+    FERROUS_E_BUSY, FERROUS_E_ENGINE, FERROUS_E_INVALID, FERROUS_E_NOT_RUNNING, FERROUS_E_PANIC,
+    FERROUS_OK,
 };
+use crate::events::{EventQueue, QueuedEvent};
 use crate::strings::{input_str, write_optional_string, write_string};
 
-/// Opaque C handle. Created by [`ferrous_engine_create`], freed only by
-/// [`ferrous_engine_destroy`].
+/// Lifecycle of the engine inside a handle.
+///
+/// The worker thread is the only writer while an async start/apply is in flight. The mutex is
+/// held only for short state changes, never while `Engine::start`/`apply_settings` blocks.
+pub(crate) enum EngineSlot {
+    /// `ferrous_engine_start_async` is still starting the engine.
+    Starting,
+    /// The engine is ready for commands.
+    Running(Box<Engine>),
+    /// A worker has temporarily taken the engine to apply settings.
+    Applying,
+    /// Startup failed; the message is sticky for the handle's lifetime.
+    Failed(String),
+}
+
+/// State shared between the C handle and its worker thread.
+pub(crate) struct EngineInner {
+    /// The real engine, or the current lifecycle placeholder. `Engine::apply_settings` takes
+    /// `&mut self`, hence the mutex.
+    pub(crate) engine: Mutex<EngineSlot>,
+    /// The collection currently pushed to the engine. The engine only keeps a clone, so the FFI
+    /// owns the authoritative copy for `get`/CRUD and future undo.
+    pub(crate) collection: Mutex<SceneCollection>,
+    /// Last error for this handle, returned by [`ferrous_engine_last_error`].
+    pub(crate) last_error: Mutex<Option<String>>,
+    /// Engine events drained for `ferrous_engine_poll_event`.
+    pub(crate) events: EventQueue,
+}
+
+impl EngineInner {
+    fn with_slot(slot: EngineSlot, collection: SceneCollection) -> Self {
+        Self {
+            engine: Mutex::new(slot),
+            collection: Mutex::new(collection),
+            last_error: Mutex::new(None),
+            events: EventQueue::default(),
+        }
+    }
+
+    /// Stores an error both on the handle and on the calling thread.
+    pub(crate) fn remember_error(&self, message: String) {
+        *self.last_error.lock() = Some(message.clone());
+        set_last_error(message);
+    }
+
+    /// Runs `f` with the live engine, or reports why it is unavailable.
+    ///
+    /// This does not wait for an async start/apply; callers get `FERROUS_E_AGAIN` (starting) or
+    /// `FERROUS_E_BUSY` (applying) instead. A failed start is sticky and returns
+    /// `FERROUS_E_NOT_RUNNING`.
+    pub(crate) fn with_running<T>(
+        &self,
+        f: impl FnOnce(&mut Engine) -> T,
+    ) -> Result<T, FerrousCode> {
+        let mut slot = self.engine.lock();
+        if let EngineSlot::Running(engine) = &mut *slot {
+            return Ok(f(engine));
+        }
+        let (code, message) = slot_unavailable(&slot);
+        drop(slot);
+        if code == FERROUS_E_NOT_RUNNING {
+            self.remember_error(message);
+        } else {
+            set_last_error(message);
+        }
+        Err(code)
+    }
+
+    /// Like [`Self::with_running`], but never waits for a synchronous command's lock. Used by
+    /// read-only getters that may run on the GUI thread.
+    pub(crate) fn try_with_running<T>(
+        &self,
+        f: impl FnOnce(&mut Engine) -> T,
+    ) -> Result<T, FerrousCode> {
+        let Some(mut slot) = self.engine.try_lock() else {
+            set_last_error("the engine is busy with a synchronous command");
+            return Err(FERROUS_E_BUSY);
+        };
+        if let EngineSlot::Running(engine) = &mut *slot {
+            return Ok(f(engine));
+        }
+        let (code, message) = slot_unavailable(&slot);
+        drop(slot);
+        if code == FERROUS_E_NOT_RUNNING {
+            self.remember_error(message);
+        } else {
+            set_last_error(message);
+        }
+        Err(code)
+    }
+
+    /// Drains the engine queue into the FFI queue. Never holds the engine lock while pushing
+    /// into the FFI queue, and uses `try_lock` so a synchronous command that is holding the
+    /// engine cannot block the GUI's event timer. If the lock is busy, events stay in the
+    /// engine queue and are drained by a later poll.
+    pub(crate) fn pump_events(&self) {
+        let drained = match self.engine.try_lock() {
+            Some(mut slot) => match &mut *slot {
+                EngineSlot::Running(engine) => engine.drain_events(),
+                EngineSlot::Starting | EngineSlot::Applying | EngineSlot::Failed(_) => Vec::new(),
+            },
+            None => Vec::new(),
+        };
+        for event in drained {
+            self.events.push(QueuedEvent::from_engine_event(event));
+        }
+    }
+}
+
+impl Default for EngineInner {
+    fn default() -> Self {
+        Self::with_slot(EngineSlot::Starting, SceneCollection::default())
+    }
+}
+
+/// Describes why an engine-dependent call cannot run right now.
+fn slot_unavailable(slot: &EngineSlot) -> (FerrousCode, String) {
+    match slot {
+        EngineSlot::Starting => (
+            FERROUS_E_AGAIN,
+            "the engine is still starting; wait for FERROUS_EV_ENGINE_STARTED".to_string(),
+        ),
+        EngineSlot::Applying => (
+            FERROUS_E_BUSY,
+            "the engine is applying settings; retry after FERROUS_EV_SETTINGS_APPLIED".to_string(),
+        ),
+        EngineSlot::Failed(message) => (
+            FERROUS_E_NOT_RUNNING,
+            format!("the engine is not running: {message}"),
+        ),
+        EngineSlot::Running(_) => (
+            FERROUS_E_ENGINE,
+            "the engine state changed unexpectedly".to_string(),
+        ),
+    }
+}
+
+/// Commands accepted by the handle's worker thread.
+enum Job {
+    /// Build the engine with default settings and the handle's current collection.
+    Start,
+    /// Apply whole settings without blocking the caller.
+    ApplySettings(Box<Settings>),
+}
+
+/// Pending async jobs a handle will accept before `ferrous_engine_apply_settings_async`
+/// returns `FERROUS_E_BUSY`. The queue is intentionally small: apply jobs each restart the
+/// pipeline, so a deep backlog would only delay the user's latest request.
+const JOB_QUEUE_CAPACITY: usize = 16;
+
+/// The handle's worker thread, if it is still alive.
+struct Worker {
+    sender: Option<SyncSender<Job>>,
+    join: Option<JoinHandle<()>>,
+}
+
+/// Opaque C handle. Created by [`ferrous_engine_create`] or [`ferrous_engine_start_async`],
+/// freed only by [`ferrous_engine_destroy`].
 ///
 /// cbindgen:opaque
 ///
@@ -23,13 +212,8 @@ use crate::strings::{input_str, write_optional_string, write_string};
 /// ever sees a pointer. The handle is `Send + Sync`, so Qt may call it from the GUI thread and
 /// from worker threads; commands are serialised by the mutexes inside.
 pub struct FerrousEngine {
-    /// The real engine. `apply_settings` takes `&mut self`, hence the mutex.
-    pub(crate) engine: Mutex<Engine>,
-    /// The collection currently pushed to the engine. The engine only keeps a clone, so the FFI
-    /// owns the authoritative copy for `get`/CRUD and future undo.
-    pub(crate) collection: Mutex<SceneCollection>,
-    /// Last error for this handle, returned by [`ferrous_engine_last_error`].
-    pub(crate) last_error: Mutex<Option<String>>,
+    pub(crate) inner: Arc<EngineInner>,
+    worker: Mutex<Worker>,
 }
 
 /// Compile-time proof that the handle may be called from multiple Qt threads.
@@ -56,60 +240,58 @@ pub(crate) fn guard_ptr<F: FnOnce() -> *mut FerrousEngine>(f: F) -> *mut Ferrous
     }
 }
 
+/// Spawns the handle's worker and wraps the shared state in a C-owned box.
+fn spawn_handle(
+    inner: Arc<EngineInner>,
+    first_job: Option<Job>,
+) -> Result<*mut FerrousEngine, String> {
+    let (sender, receiver) = mpsc::sync_channel(JOB_QUEUE_CAPACITY);
+    let worker_inner = Arc::clone(&inner);
+    let join = thread::Builder::new()
+        .name("ferrous-ffi-worker".to_string())
+        .spawn(move || worker_loop(worker_inner, receiver))
+        .map_err(|error| format!("could not start the ferrous-ffi worker thread: {error}"))?;
+    if let Some(job) = first_job {
+        sender
+            .try_send(job)
+            .map_err(|_| "the ferrous-ffi worker thread stopped unexpectedly".to_string())?;
+    }
+    Ok(Box::into_raw(Box::new(FerrousEngine {
+        inner,
+        worker: Mutex::new(Worker {
+            sender: Some(sender),
+            join: Some(join),
+        }),
+    })))
+}
+
 /// Builds a handle around a freshly started engine. Called by [`ferrous_engine_create`].
-fn build() -> *mut FerrousEngine {
+fn build_sync() -> Result<*mut FerrousEngine, String> {
     // Phase 1 starts from defaults: the shell loads a profile/collection through
     // `ferrous_engine_apply_settings` / `ferrous_engine_set_collection`. Reading the active
     // profile from `%APPDATA%` is deliberately left to the shell so tests never touch user data.
     let settings = Settings::default();
     let collection = SceneCollection::default();
     let engine = Engine::start(settings, collection.clone());
-    Box::into_raw(Box::new(FerrousEngine {
-        engine: Mutex::new(engine),
-        collection: Mutex::new(collection),
-        last_error: Mutex::new(None),
-    }))
+    let inner = Arc::new(EngineInner::with_slot(
+        EngineSlot::Running(Box::new(engine)),
+        collection,
+    ));
+    spawn_handle(inner, None)
 }
 
-/// # Safety
-/// `handle` must be null or a pointer returned by [`ferrous_engine_create`] that has not been
-/// destroyed yet.
-pub(crate) unsafe fn as_ref<'a>(
-    handle: *mut FerrousEngine,
-) -> Result<&'a FerrousEngine, FerrousCode> {
-    if handle.is_null() {
-        set_last_error("null FerrousEngine handle");
-        return Err(FERROUS_E_INVALID);
-    }
-    // SAFETY: non-null and owned by the caller per the function contract.
-    Ok(unsafe { &*handle })
-}
-
-/// Stores an error both on the handle and on the calling thread.
-pub(crate) fn remember_error(handle: &FerrousEngine, message: String) {
-    *handle.last_error.lock() = Some(message.clone());
-    set_last_error(message);
-}
-
-/// Shared body for the Phase 2 stubs: validates the handle, records why, returns
-/// `FERROUS_E_UNSUPPORTED`. The caller must have wrapped it in [`guard`] and [`begin`].
-pub(crate) fn stub(handle: *mut FerrousEngine, entry_point: &str) -> FerrousCode {
-    // SAFETY: the caller passes the handle it received; null is handled here.
-    let handle = match unsafe { as_ref(handle) } {
-        Ok(handle) => handle,
-        Err(code) => return code,
-    };
-    remember_error(
-        handle,
-        format!("{entry_point} is not implemented in this Phase 1 ABI slice"),
-    );
-    crate::error::FERROUS_E_UNSUPPORTED
+/// Builds a handle whose engine starts on the worker thread. Called by
+/// [`ferrous_engine_start_async`].
+fn build_async() -> Result<*mut FerrousEngine, String> {
+    let inner = Arc::new(EngineInner::default());
+    spawn_handle(inner, Some(Job::Start))
 }
 
 /// Creates the engine with default settings and a default one-scene collection.
 ///
 /// Blocks for roughly a second: audio devices, the render thread and Link start here. Call it
-/// from a worker thread if the shell must stay responsive.
+/// from a worker thread if the shell must stay responsive, or use
+/// [`ferrous_engine_start_async`].
 ///
 /// Returns null if the engine could not start (a panic is caught and reported through
 /// `ferrous_last_error`). The caller owns the returned handle and must pass it to
@@ -117,17 +299,45 @@ pub(crate) fn stub(handle: *mut FerrousEngine, entry_point: &str) -> FerrousCode
 #[no_mangle]
 pub extern "C" fn ferrous_engine_create() -> *mut FerrousEngine {
     begin();
-    guard_ptr(build)
+    guard_ptr(|| match build_sync() {
+        Ok(handle) => handle,
+        Err(message) => {
+            set_last_error(message);
+            ptr::null_mut()
+        }
+    })
 }
 
-/// Destroys the engine: stops outputs, joins the render thread and frees the handle.
+/// Starts the engine on a worker thread and returns a handle immediately.
 ///
-/// Must be called exactly once for every successful [`ferrous_engine_create`], from any thread.
-/// The pointer is invalid afterwards; the caller must not use it again. A null pointer is a
-/// no-op. Never `FreeLibrary` the DLL while engine threads may still be alive: destroy first.
+/// The engine is not usable yet: `ferrous_engine_poll_event` reports
+/// `FERROUS_EV_ENGINE_STARTED` when it is ready, or `FERROUS_EV_ENGINE_START_FAILED` with the
+/// reason. Calls that need the engine return `FERROUS_E_AGAIN` until then.
+///
+/// Returns null if the worker thread could not be spawned (the reason is in
+/// `ferrous_last_error`). The caller owns a non-null handle and must destroy it exactly once.
+#[no_mangle]
+pub extern "C" fn ferrous_engine_start_async() -> *mut FerrousEngine {
+    begin();
+    guard_ptr(|| match build_async() {
+        Ok(handle) => handle,
+        Err(message) => {
+            set_last_error(message);
+            ptr::null_mut()
+        }
+    })
+}
+
+/// Destroys the engine: stops outputs, joins the worker and render threads, frees the handle.
+///
+/// Must be called exactly once for every successful create/start, from any thread. If an async
+/// start or settings apply is in flight this waits for it to finish (about a second). The
+/// pointer is invalid afterwards; the caller must not use it again. A null pointer is a no-op.
+/// Never `FreeLibrary` the DLL while engine threads may still be alive: destroy first.
 ///
 /// # Safety
-/// `handle` must be null or a live pointer from [`ferrous_engine_create`].
+/// `handle` must be null or a live pointer from [`ferrous_engine_create`] /
+/// [`ferrous_engine_start_async`].
 #[no_mangle]
 pub unsafe extern "C" fn ferrous_engine_destroy(handle: *mut FerrousEngine) {
     begin();
@@ -136,17 +346,35 @@ pub unsafe extern "C" fn ferrous_engine_destroy(handle: *mut FerrousEngine) {
     }
     // SAFETY: the caller transfers ownership exactly once (documented contract).
     let _ = guard(|| {
-        // SAFETY: the pointer came from Box::into_raw in `build`.
-        drop(unsafe { Box::from_raw(handle) });
+        // SAFETY: the pointer came from Box::into_raw in `spawn_handle`.
+        let handle = unsafe { Box::from_raw(handle) };
+        handle.shutdown();
+        drop(handle);
         FERROUS_OK
     });
+}
+
+impl FerrousEngine {
+    /// Stops the worker, then waits for it. Called only by `ferrous_engine_destroy`, when no
+    /// other call may be using the handle.
+    fn shutdown(&self) {
+        let (sender, join) = {
+            let mut worker = self.worker.lock();
+            (worker.sender.take(), worker.join.take())
+        };
+        drop(sender);
+        if let Some(join) = join {
+            let _ = join.join();
+        }
+    }
 }
 
 /// Applies a complete `ferrous_core::Settings` as UTF-8 JSON.
 ///
 /// The JSON must be a whole settings object (it is deserialised, not merged). This may block:
 /// changing video/audio-device settings restarts the render thread and audio, and is refused
-/// (`FERROUS_E_ENGINE`) while recording/streaming. Call it from a worker thread.
+/// (`FERROUS_E_ENGINE`) while recording/streaming. Call it from a worker thread, or use
+/// [`ferrous_engine_apply_settings_async`].
 ///
 /// # Safety
 /// `handle` must be live; `json` must be a NUL-terminated UTF-8 string valid for the call.
@@ -174,11 +402,85 @@ pub unsafe extern "C" fn ferrous_engine_apply_settings(
                 return FERROUS_E_INVALID;
             }
         };
-        let mut engine = handle.engine.lock();
-        match engine.apply_settings(settings) {
-            Ok(()) => FERROUS_OK,
-            Err(err) => {
+        match handle
+            .inner
+            .with_running(|engine| engine.apply_settings(settings))
+        {
+            Ok(Ok(())) => FERROUS_OK,
+            Ok(Err(err)) => {
                 remember_error(handle, format!("could not apply settings: {err:#}"));
+                FERROUS_E_ENGINE
+            }
+            Err(code) => code,
+        }
+    })
+}
+
+/// Queues a complete settings object for the worker thread and returns immediately.
+///
+/// The JSON is parsed on the caller's thread, so malformed input still returns
+/// `FERROUS_E_INVALID` synchronously and nothing is queued. Success means "queued", not
+/// "applied": completion is signalled by `FERROUS_EV_SETTINGS_APPLIED` or
+/// `FERROUS_EV_SETTINGS_FAILED` from [`ferrous_engine_poll_event`]. Jobs run in submission
+/// order after any pending async start.
+///
+/// Returns `FERROUS_E_NOT_RUNNING` when startup has already failed.
+///
+/// # Safety
+/// `handle` must be live; `json` must be a NUL-terminated UTF-8 string valid for the call. The
+/// string is copied before returning, so it need not outlive the call.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_engine_apply_settings_async(
+    handle: *mut FerrousEngine,
+    json: *const c_char,
+) -> FerrousCode {
+    begin();
+    guard(|| {
+        // SAFETY: the caller guarantees the pointer contracts.
+        let handle = match unsafe { as_ref(handle) } {
+            Ok(handle) => handle,
+            Err(code) => return code,
+        };
+        // SAFETY: see above.
+        let text = match unsafe { input_str(json) } {
+            Ok(text) => text,
+            Err(code) => return code,
+        };
+        let settings: Settings = match serde_json::from_str(text) {
+            Ok(settings) => settings,
+            Err(err) => {
+                remember_error(handle, format!("invalid settings JSON: {err}"));
+                return FERROUS_E_INVALID;
+            }
+        };
+        // Do not wait for a synchronous command that happens to hold the engine: the worker can
+        // still queue this job behind it. `try_lock` keeps this entry point non-blocking.
+        if let Some(slot) = handle.inner.engine.try_lock() {
+            if let EngineSlot::Failed(message) = &*slot {
+                let message = message.clone();
+                drop(slot);
+                remember_error(handle, format!("the engine is not running: {message}"));
+                return FERROUS_E_NOT_RUNNING;
+            }
+        }
+        let worker = handle.worker.lock();
+        let Some(sender) = worker.sender.as_ref() else {
+            remember_error(handle, "the ferrous-ffi worker is not running".to_string());
+            return FERROUS_E_ENGINE;
+        };
+        match sender.try_send(Job::ApplySettings(Box::new(settings))) {
+            Ok(()) => FERROUS_OK,
+            Err(TrySendError::Full(_)) => {
+                set_last_error(
+                    "the ferrous-ffi settings queue is full; retry when an event arrives",
+                );
+                FERROUS_E_BUSY
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                remember_error(
+                    handle,
+                    "the ferrous-ffi worker stopped unexpectedly".to_string(),
+                );
                 FERROUS_E_ENGINE
             }
         }
@@ -189,8 +491,10 @@ pub unsafe extern "C" fn ferrous_engine_apply_settings(
 /// `collections/*.json`).
 ///
 /// The collection must contain at least one scene; `current` is clamped instead of rejected.
-/// This is cheap and does not block on the render thread. For per-scene edits use the
-/// `ferrous_scene_*` entry points (Phase 2).
+/// This is cheap and does not block on the render thread. It returns `FERROUS_E_AGAIN` while an
+/// async start is still running and `FERROUS_E_BUSY` while the worker applies settings (or
+/// another synchronous command holds the engine); retry after the corresponding event. For
+/// per-scene edits use the `ferrous_scene_*` entry points (Phase 2).
 ///
 /// # Safety
 /// `handle` must be live; `json` must be a NUL-terminated UTF-8 string valid for the call.
@@ -229,15 +533,46 @@ pub unsafe extern "C" fn ferrous_engine_set_collection(
             collection.current = collection.scenes.len() - 1;
         }
         {
-            let engine = handle.engine.lock();
-            engine.set_scenes(&collection);
+            let mut slot = match handle.inner.engine.try_lock() {
+                Some(slot) => slot,
+                None => {
+                    set_last_error("the engine is busy with a synchronous command; retry");
+                    return FERROUS_E_BUSY;
+                }
+            };
+            match &mut *slot {
+                EngineSlot::Running(engine) => engine.set_scenes(&collection),
+                EngineSlot::Starting => {
+                    drop(slot);
+                    set_last_error(
+                        "the engine is still starting; retry after FERROUS_EV_ENGINE_STARTED",
+                    );
+                    return FERROUS_E_AGAIN;
+                }
+                EngineSlot::Applying => {
+                    drop(slot);
+                    set_last_error(
+                        "the engine is applying settings; retry after FERROUS_EV_SETTINGS_APPLIED",
+                    );
+                    return FERROUS_E_BUSY;
+                }
+                EngineSlot::Failed(message) => {
+                    let message = message.clone();
+                    drop(slot);
+                    remember_error(handle, format!("the engine is not running: {message}"));
+                    return FERROUS_E_NOT_RUNNING;
+                }
+            }
         }
-        *handle.collection.lock() = collection;
+        *handle.inner.collection.lock() = collection;
         FERROUS_OK
     })
 }
 
 /// Copies the engine's current settings to `*out` as UTF-8 JSON.
+///
+/// Returns `FERROUS_E_AGAIN` while an async start is in progress and `FERROUS_E_BUSY` while the
+/// worker applies settings or another synchronous command holds the engine.
 ///
 /// # Safety
 /// `handle` must be live; `out` must be writable for one `char*`.
@@ -253,9 +588,12 @@ pub unsafe extern "C" fn ferrous_engine_settings_json(
             Ok(handle) => handle,
             Err(code) => return code,
         };
-        let json = {
-            let engine = handle.engine.lock();
-            serde_json::to_string(engine.settings())
+        let json = match handle
+            .inner
+            .try_with_running(|engine| serde_json::to_string(engine.settings()))
+        {
+            Ok(json) => json,
+            Err(code) => return code,
         };
         match json {
             // SAFETY: `out` is writable per the contract.
@@ -284,7 +622,7 @@ pub unsafe extern "C" fn ferrous_engine_collection_json(
             Ok(handle) => handle,
             Err(code) => return code,
         };
-        let json = serde_json::to_string(&*handle.collection.lock());
+        let json = serde_json::to_string(&*handle.inner.collection.lock());
         match json {
             // SAFETY: `out` is writable per the contract.
             Ok(json) => unsafe { write_string(out, &json) },
@@ -308,13 +646,22 @@ pub unsafe extern "C" fn ferrous_engine_scene_count(handle: *mut FerrousEngine) 
         let Ok(handle) = (unsafe { as_ref(handle) }) else {
             return 0;
         };
-        handle.collection.lock().scenes.len().min(i32::MAX as usize) as i32
+        handle
+            .inner
+            .collection
+            .lock()
+            .scenes
+            .len()
+            .min(i32::MAX as usize) as i32
     });
     count.max(0) as u32
 }
 
-/// A small JSON status snapshot for the shell's status line: version, renderer, fps, output
-/// flags and scene count. Polling it is cheap and does not lock the render thread.
+/// A small JSON status snapshot for the shell's status line: lifecycle state, version, renderer,
+/// fps, output flags and scene count. Polling it is cheap and does not lock the render thread;
+/// during an async start/apply it reports `"state":"starting"`/`"applying"` with default
+/// counters instead of blocking. If a synchronous command holds the engine lock it reports
+/// `"state":"busy"` instead of waiting.
 ///
 /// # Safety
 /// `handle` must be live; `out` must be writable for one `char*`.
@@ -331,17 +678,25 @@ pub unsafe extern "C" fn ferrous_engine_status_json(
             Err(code) => return code,
         };
         // Read the engine status first, then the collection: never hold both locks at once.
-        let status = {
-            let engine = handle.engine.lock();
-            engine.status()
+        // `try_lock` keeps this poll non-blocking while a synchronous apply owns the engine.
+        let (state, status) = match handle.inner.engine.try_lock() {
+            Some(slot) => match &*slot {
+                EngineSlot::Running(engine) => ("running", engine.status()),
+                EngineSlot::Starting => ("starting", EngineStatus::default()),
+                EngineSlot::Applying => ("applying", EngineStatus::default()),
+                EngineSlot::Failed(_) => ("failed", EngineStatus::default()),
+            },
+            None => ("busy", EngineStatus::default()),
         };
         let (scene_count, current_scene) = {
-            let collection = handle.collection.lock();
+            let collection = handle.inner.collection.lock();
             (collection.scenes.len(), collection.current)
         };
         let json = serde_json::json!({
             "version": env!("CARGO_PKG_VERSION"),
             "abi_version": FERROUS_ABI_VERSION,
+            "state": state,
+            "ready": state == "running",
             "renderer": status.renderer,
             "fps": status.fps,
             "render_ms": status.render_ms,
@@ -383,7 +738,7 @@ pub unsafe extern "C" fn ferrous_engine_last_error(
         }
         // SAFETY: non-null and owned by the caller per the contract.
         let handle = unsafe { &*handle };
-        let message = handle.last_error.lock().clone();
+        let message = handle.inner.last_error.lock().clone();
         // SAFETY: out is writable per the contract.
         unsafe { write_optional_string(out, message.as_deref()) }
     })
@@ -391,6 +746,9 @@ pub unsafe extern "C" fn ferrous_engine_last_error(
 
 /// The engine's best description of itself (`"GPU: <adapter>"` or `"CPU"`). The returned
 /// string is Rust-owned; free it with `ferrous_string_free`.
+///
+/// Returns `FERROUS_E_AGAIN` while an async start is in progress and `FERROUS_E_BUSY` while the
+/// worker applies settings or another synchronous command holds the engine.
 ///
 /// # Safety
 /// `handle` must be live; `out` must be writable for one `char*`.
@@ -406,8 +764,128 @@ pub unsafe extern "C" fn ferrous_engine_renderer(
             Ok(handle) => handle,
             Err(code) => return code,
         };
-        let renderer = handle.engine.lock().status().renderer;
+        let renderer = match handle
+            .inner
+            .try_with_running(|engine| engine.status().renderer)
+        {
+            Ok(renderer) => renderer,
+            Err(code) => return code,
+        };
         // SAFETY: `out` is writable per the contract.
         unsafe { write_string(out, &renderer) }
     })
+}
+
+/// # Safety
+/// `handle` must be null or a pointer returned by [`ferrous_engine_create`] /
+/// [`ferrous_engine_start_async`] that has not been destroyed yet.
+pub(crate) unsafe fn as_ref<'a>(
+    handle: *mut FerrousEngine,
+) -> Result<&'a FerrousEngine, FerrousCode> {
+    if handle.is_null() {
+        set_last_error("null FerrousEngine handle");
+        return Err(FERROUS_E_INVALID);
+    }
+    // SAFETY: non-null and owned by the caller per the function contract.
+    Ok(unsafe { &*handle })
+}
+
+/// Stores an error both on the handle and on the calling thread.
+pub(crate) fn remember_error(handle: &FerrousEngine, message: String) {
+    handle.inner.remember_error(message);
+}
+
+/// Shared body for the Phase 2 stubs: validates the handle, records why, returns
+/// `FERROUS_E_UNSUPPORTED`. The caller must have wrapped it in [`guard`] and [`begin`].
+pub(crate) fn stub(handle: *mut FerrousEngine, entry_point: &str) -> FerrousCode {
+    // SAFETY: the caller passes the handle it received; null is handled here.
+    let handle = match unsafe { as_ref(handle) } {
+        Ok(handle) => handle,
+        Err(code) => return code,
+    };
+    remember_error(
+        handle,
+        format!("{entry_point} is not implemented in this Phase 1 ABI slice"),
+    );
+    crate::error::FERROUS_E_UNSUPPORTED
+}
+
+/// Body of the handle's worker thread. Runs jobs in submission order until the sender is
+/// dropped by `ferrous_engine_destroy`.
+fn worker_loop(inner: Arc<EngineInner>, jobs: Receiver<Job>) {
+    for job in jobs {
+        match job {
+            Job::Start => run_start(&inner),
+            Job::ApplySettings(settings) => run_apply(&inner, settings),
+        }
+    }
+}
+
+/// Starts the engine on the worker thread. Panics are contained so the thread stays usable and
+/// the failure reaches C through an event.
+fn run_start(inner: &EngineInner) {
+    // No collection edits are accepted while Starting, so this snapshot cannot go stale.
+    let collection = inner.collection.lock().clone();
+    let started = catch_unwind(AssertUnwindSafe(|| {
+        Engine::start(Settings::default(), collection)
+    }));
+    match started {
+        Ok(engine) => {
+            *inner.engine.lock() = EngineSlot::Running(Box::new(engine));
+            inner.events.push(QueuedEvent::engine_started());
+        }
+        Err(payload) => {
+            let message = format!("engine start failed: {}", panic_message(payload.as_ref()));
+            *inner.engine.lock() = EngineSlot::Failed(message.clone());
+            inner.remember_error(message.clone());
+            inner.events.push(QueuedEvent::engine_start_failed(message));
+        }
+    }
+}
+
+/// Applies settings on the worker thread without holding the engine lock while the pipeline
+/// restarts. The engine is moved to `Applying`, so polls and status reads stay non-blocking.
+fn run_apply(inner: &EngineInner, settings: Box<Settings>) {
+    let mut engine = {
+        let mut slot = inner.engine.lock();
+        match std::mem::replace(&mut *slot, EngineSlot::Applying) {
+            EngineSlot::Running(engine) => engine,
+            other => {
+                *slot = other;
+                let (code, message) = slot_unavailable(&slot);
+                drop(slot);
+                inner
+                    .events
+                    .push(QueuedEvent::settings_failed(code, message));
+                return;
+            }
+        }
+    };
+
+    let outcome = catch_unwind(AssertUnwindSafe(|| engine.apply_settings(*settings)));
+
+    // Put the engine back before publishing the completion event, so a poll that sees the event
+    // can immediately issue the next command.
+    *inner.engine.lock() = EngineSlot::Running(engine);
+
+    match outcome {
+        Ok(Ok(())) => inner.events.push(QueuedEvent::settings_applied()),
+        Ok(Err(err)) => {
+            let message = format!("could not apply settings: {err:#}");
+            inner.remember_error(message.clone());
+            inner
+                .events
+                .push(QueuedEvent::settings_failed(FERROUS_E_ENGINE, message));
+        }
+        Err(payload) => {
+            let message = format!(
+                "settings apply panicked: {}",
+                panic_message(payload.as_ref())
+            );
+            inner.remember_error(message.clone());
+            inner
+                .events
+                .push(QueuedEvent::settings_failed(FERROUS_E_PANIC, message));
+        }
+    }
 }

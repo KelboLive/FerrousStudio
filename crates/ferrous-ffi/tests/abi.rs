@@ -8,6 +8,7 @@ use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 use std::ptr;
 use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 use ferrous_ffi::*;
 
@@ -41,6 +42,54 @@ fn empty_event() -> FerrousEvent {
     }
 }
 
+/// Polls one event through the ABI. Panics on the invalid-argument code, which tests treat as a
+/// bug rather than an expected outcome.
+fn poll_event(handle: *mut FerrousEngine) -> Option<FerrousEvent> {
+    let mut event = empty_event();
+    // SAFETY: `handle` is live for the duration of the test and `event` is writable.
+    match unsafe { ferrous_engine_poll_event(handle, &mut event) } {
+        0 => None,
+        1 => Some(event),
+        code => panic!("ferrous_engine_poll_event returned {code}"),
+    }
+}
+
+/// Copies and frees the Rust-owned payload of an event, if any.
+fn take_event_payload(event: &FerrousEvent) -> Option<String> {
+    if event.payload_json.is_null() {
+        return None;
+    }
+    // SAFETY: the payload is a Rust-owned string from this ABI and is freed exactly once here.
+    Some(unsafe { take_string(event.payload_json) })
+}
+
+/// Waits for one of `kinds`, discarding unrelated engine events. The returned event's payload is
+/// still owned by the caller; free it with `take_event_payload` (or `ferrous_string_free`).
+fn wait_for_event(
+    handle: *mut FerrousEngine,
+    kinds: &[FerrousEventKind],
+    timeout: Duration,
+) -> FerrousEvent {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(event) = poll_event(handle) {
+            if kinds.contains(&event.kind) {
+                return event;
+            }
+            // Discard startup/info events unrelated to this test.
+            if !event.payload_json.is_null() {
+                // SAFETY: the event payload came from this ABI and has not been freed.
+                unsafe { ferrous_string_free(event.payload_json) };
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for event kinds {kinds:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// Destroys the engine even when an assertion fails, so a failed test never leaves the render and
 /// audio threads behind.
 struct EngineHandle(*mut FerrousEngine);
@@ -49,6 +98,11 @@ impl EngineHandle {
     fn create() -> Self {
         // The create entry point is safe: it takes no pointers and returns an owned handle.
         Self(ferrous_engine_create())
+    }
+
+    fn start_async() -> Self {
+        // Safe: no pointer arguments; the handle is owned until Drop.
+        Self(ferrous_engine_start_async())
     }
 
     fn ptr(&self) -> *mut FerrousEngine {
@@ -88,6 +142,10 @@ fn null_handles_and_pointers_are_rejected_without_crashing() {
         );
         assert_eq!(
             ferrous_engine_set_collection(ptr::null_mut(), ptr::null()),
+            FERROUS_E_INVALID
+        );
+        assert_eq!(
+            ferrous_engine_apply_settings_async(ptr::null_mut(), ptr::null()),
             FERROUS_E_INVALID
         );
         assert_eq!(ferrous_engine_scene_count(ptr::null_mut()), 0);
@@ -132,10 +190,21 @@ fn engine_lifecycle_json_round_trip_and_event_poll() {
         let handle = engine.ptr();
         assert!(!handle.is_null(), "engine failed to start");
 
-        // A fresh engine has no queued events in this slice.
-        let mut event = empty_event();
-        assert_eq!(ferrous_engine_poll_event(handle, &mut event), 0);
-        assert!(event.payload_json.is_null());
+        // A fresh engine may already have startup info/error events (plugins, GPU fallback).
+        // Drain a few and check the ABI shape instead of assuming an empty queue.
+        for _ in 0..16 {
+            let Some(event) = poll_event(handle) else {
+                break;
+            };
+            assert_eq!(
+                event.struct_size as usize,
+                std::mem::size_of::<FerrousEvent>()
+            );
+            assert!(matches!(event.kind, FERROUS_EV_INFO | FERROUS_EV_ERROR));
+            let payload = take_event_payload(&event).expect("engine events carry a JSON payload");
+            let payload: serde_json::Value = serde_json::from_str(&payload).expect("valid JSON");
+            assert!(payload["kind"].is_string());
+        }
 
         // Settings getter returns parseable JSON.
         let mut settings_json: *mut c_char = ptr::null_mut();
@@ -194,6 +263,82 @@ fn engine_lifecycle_json_round_trip_and_event_poll() {
 }
 
 #[test]
+fn async_start_and_settings_apply_signal_completion_events() {
+    let _serial = engine_lock();
+    // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
+    unsafe {
+        let engine = EngineHandle::start_async();
+        let handle = engine.ptr();
+        assert!(!handle.is_null(), "async start failed to create a handle");
+
+        // The handle exists before the engine does. Status must answer without blocking and
+        // report a lifecycle state; the exact state can race with a fast worker.
+        let mut status_json: *mut c_char = ptr::null_mut();
+        assert_eq!(
+            ferrous_engine_status_json(handle, &mut status_json),
+            FERROUS_OK
+        );
+        let status: serde_json::Value = serde_json::from_str(&take_string(status_json)).unwrap();
+        assert!(matches!(
+            status["state"].as_str(),
+            Some("starting" | "running" | "applying" | "busy" | "failed")
+        ));
+
+        // Queue a settings apply while the start is still in flight. The worker must run it
+        // after the start and report completion through events, in submission order.
+        let default_settings =
+            CString::new(serde_json::to_string(&ferrous_core::Settings::default()).unwrap())
+                .unwrap();
+        assert_eq!(
+            ferrous_engine_apply_settings_async(handle, default_settings.as_ptr()),
+            FERROUS_OK
+        );
+
+        let started = wait_for_event(
+            handle,
+            &[FERROUS_EV_ENGINE_STARTED, FERROUS_EV_ENGINE_START_FAILED],
+            Duration::from_secs(60),
+        );
+        let payload = take_event_payload(&started).expect("start event payload");
+        let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(
+            started.kind, FERROUS_EV_ENGINE_STARTED,
+            "async start failed: {payload}"
+        );
+        assert_eq!(started.code, FERROUS_OK);
+        assert_eq!(payload["kind"], "engine_started");
+        assert_eq!(
+            started.struct_size as usize,
+            std::mem::size_of::<FerrousEvent>()
+        );
+
+        let applied = wait_for_event(
+            handle,
+            &[FERROUS_EV_SETTINGS_APPLIED, FERROUS_EV_SETTINGS_FAILED],
+            Duration::from_secs(60),
+        );
+        let payload = take_event_payload(&applied).expect("settings event payload");
+        let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(
+            applied.kind, FERROUS_EV_SETTINGS_APPLIED,
+            "async settings apply failed: {payload}"
+        );
+        assert_eq!(applied.code, FERROUS_OK);
+        assert_eq!(payload["kind"], "settings_applied");
+
+        // Completion also flips the status snapshot to running.
+        let mut status_json: *mut c_char = ptr::null_mut();
+        assert_eq!(
+            ferrous_engine_status_json(handle, &mut status_json),
+            FERROUS_OK
+        );
+        let status: serde_json::Value = serde_json::from_str(&take_string(status_json)).unwrap();
+        assert_eq!(status["state"], "running");
+        assert_eq!(status["ready"], true);
+    }
+}
+
+#[test]
 fn invalid_json_and_unsupported_calls_return_codes_not_panics() {
     let _serial = engine_lock();
     // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
@@ -235,6 +380,8 @@ fn invalid_json_and_unsupported_calls_return_codes_not_panics() {
         let mut event = empty_event();
         event.struct_size = 1;
         assert_eq!(ferrous_engine_poll_event(handle, &mut event), -1);
+        // A null output is refused even for a live handle.
+        assert_eq!(ferrous_engine_poll_event(handle, ptr::null_mut()), -1);
 
         // Phase 2 entry points fail cleanly with a code.
         let name = CString::new("Second scene").unwrap();
