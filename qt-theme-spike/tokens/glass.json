@@ -1,0 +1,197 @@
+{
+    "accent": {
+        "a": 255,
+        "b": 252,
+        "g": 132,
+        "hex": "#ffc084fc",
+        "r": 192
+    },
+    "accent2": {
+        "a": 255,
+        "b": 212,
+        "g": 234,
+        "hex": "#ff5eead4",
+        "r": 94
+    },
+    "bg": {
+        "a": 255,
+        "b": 12,
+        "g": 3,
+        "hex": "#ff05030c",
+        "r": 5
+    },
+    "blobs": [
+        {
+            "alpha": 77,
+            "color": {
+                "a": 255,
+                "b": 246,
+                "g": 92,
+                "hex": "#ff8b5cf6",
+                "r": 139
+            },
+            "radius": 0.5,
+            "x": 0.1,
+            "y": -0.05
+        },
+        {
+            "alpha": 41,
+            "color": {
+                "a": 255,
+                "b": 191,
+                "g": 212,
+                "hex": "#ff2dd4bf",
+                "r": 45
+            },
+            "radius": 0.42,
+            "x": 0.95,
+            "y": 0.05
+        },
+        {
+            "alpha": 36,
+            "color": {
+                "a": 255,
+                "b": 153,
+                "g": 72,
+                "hex": "#ffec4899",
+                "r": 236
+            },
+            "radius": 0.56,
+            "x": 0.7,
+            "y": 1.1
+        }
+    ],
+    "border": {
+        "a": 43,
+        "b": 255,
+        "g": 167,
+        "hex": "#2bb9a7ff",
+        "r": 185
+    },
+    "chrome": {
+        "a": 7,
+        "b": 255,
+        "g": 255,
+        "hex": "#07ffffff",
+        "r": 255
+    },
+    "chromeFillAlpha": 0.027450980392156862,
+    "faint": {
+        "a": 255,
+        "b": 169,
+        "g": 122,
+        "hex": "#ff8b7aa9",
+        "r": 139
+    },
+    "fullGlass": true,
+    "gap": 9,
+    "glassBodyEdgeAlpha": 0.054901960784313725,
+    "glassBodyTopAlpha": 0.023529411764705882,
+    "glassLevel": 2,
+    "glassSheenAlpha": 0.03137254901960784,
+    "glassSheenEdgeAlpha": 0.06274509803921569,
+    "glassStrength": 1,
+    "glassy": true,
+    "highContrast": false,
+    "hoverBorder": {
+        "a": 73,
+        "b": 255,
+        "g": 210,
+        "hex": "#49dbd2ff",
+        "r": 219
+    },
+    "hoverSurface": {
+        "a": 255,
+        "b": 81,
+        "g": 47,
+        "hex": "#ff362f51",
+        "r": 54
+    },
+    "lineSoft": {
+        "a": 43,
+        "b": 255,
+        "g": 167,
+        "hex": "#2bb9a7ff",
+        "r": 185
+    },
+    "muted": {
+        "a": 255,
+        "b": 209,
+        "g": 167,
+        "hex": "#ffb4a7d1",
+        "r": 180
+    },
+    "onAccentInk": {
+        "a": 255,
+        "b": 43,
+        "g": 10,
+        "hex": "#ff170a2b",
+        "r": 23
+    },
+    "pad": 9,
+    "panel": {
+        "a": 255,
+        "b": 42,
+        "g": 17,
+        "hex": "#ff17112a",
+        "r": 23
+    },
+    "panelFill": {
+        "a": 10,
+        "b": 255,
+        "g": 255,
+        "hex": "#0affffff",
+        "r": 255
+    },
+    "panelFillAlpha": 0.0392156862745098,
+    "pressedSurface": {
+        "a": 255,
+        "b": 92,
+        "g": 61,
+        "hex": "#ff433d5c",
+        "r": 67
+    },
+    "radius": 16,
+    "radiusSm": 11,
+    "selectionFill": {
+        "a": 89,
+        "b": 252,
+        "g": 132,
+        "hex": "#59c084fc",
+        "r": 192
+    },
+    "shadow": {
+        "a": 110,
+        "b": 0,
+        "g": 0,
+        "hex": "#6e000000",
+        "r": 0
+    },
+    "source": "app/src/theme.rs",
+    "style": 1,
+    "surface": {
+        "a": 255,
+        "b": 66,
+        "g": 29,
+        "hex": "#ff241d42",
+        "r": 36
+    },
+    "tabHeight": 36,
+    "text": {
+        "a": 255,
+        "b": 255,
+        "g": 236,
+        "hex": "#fff1ecff",
+        "r": 241
+    },
+    "theme": "Studio Glass",
+    "themeKey": "glass",
+    "track": {
+        "a": 23,
+        "b": 255,
+        "g": 255,
+        "hex": "#17ffffff",
+        "r": 255
+    },
+    "uppercaseHeaders": false
+}

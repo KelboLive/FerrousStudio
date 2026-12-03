@@ -1,0 +1,158 @@
+{
+    "accent": {
+        "a": 255,
+        "b": 48,
+        "g": 59,
+        "hex": "#ffff3b30",
+        "r": 255
+    },
+    "accent2": {
+        "a": 255,
+        "b": 61,
+        "g": 138,
+        "hex": "#ffff8a3d",
+        "r": 255
+    },
+    "bg": {
+        "a": 255,
+        "b": 11,
+        "g": 10,
+        "hex": "#ff0a0a0b",
+        "r": 10
+    },
+    "blobs": [
+    ],
+    "border": {
+        "a": 255,
+        "b": 52,
+        "g": 45,
+        "hex": "#ff2d2d34",
+        "r": 45
+    },
+    "chrome": {
+        "a": 255,
+        "b": 11,
+        "g": 10,
+        "hex": "#ff0a0a0b",
+        "r": 10
+    },
+    "chromeFillAlpha": 1,
+    "faint": {
+        "a": 255,
+        "b": 116,
+        "g": 106,
+        "hex": "#ff6a6a74",
+        "r": 106
+    },
+    "fullGlass": false,
+    "gap": 8,
+    "glassBodyEdgeAlpha": 0.054901960784313725,
+    "glassBodyTopAlpha": 0.023529411764705882,
+    "glassLevel": 2,
+    "glassSheenAlpha": 0.03137254901960784,
+    "glassSheenEdgeAlpha": 0.06274509803921569,
+    "glassStrength": 0,
+    "glassy": false,
+    "highContrast": false,
+    "hoverBorder": {
+        "a": 255,
+        "b": 63,
+        "g": 59,
+        "hex": "#ff3b3b3f",
+        "r": 59
+    },
+    "hoverSurface": {
+        "a": 255,
+        "b": 52,
+        "g": 48,
+        "hex": "#ff303034",
+        "r": 48
+    },
+    "lineSoft": {
+        "a": 255,
+        "b": 31,
+        "g": 27,
+        "hex": "#ff1b1b1f",
+        "r": 27
+    },
+    "muted": {
+        "a": 255,
+        "b": 166,
+        "g": 156,
+        "hex": "#ff9c9ca6",
+        "r": 156
+    },
+    "onAccentInk": {
+        "a": 255,
+        "b": 255,
+        "g": 255,
+        "hex": "#ffffffff",
+        "r": 255
+    },
+    "pad": 10,
+    "panel": {
+        "a": 255,
+        "b": 22,
+        "g": 20,
+        "hex": "#ff141416",
+        "r": 20
+    },
+    "panelFill": {
+        "a": 255,
+        "b": 22,
+        "g": 20,
+        "hex": "#ff141416",
+        "r": 20
+    },
+    "panelFillAlpha": 1,
+    "pressedSurface": {
+        "a": 255,
+        "b": 65,
+        "g": 62,
+        "hex": "#ff3e3e41",
+        "r": 62
+    },
+    "radius": 6,
+    "radiusSm": 4,
+    "selectionFill": {
+        "a": 89,
+        "b": 48,
+        "g": 59,
+        "hex": "#59ff3b30",
+        "r": 255
+    },
+    "shadow": {
+        "a": 110,
+        "b": 0,
+        "g": 0,
+        "hex": "#6e000000",
+        "r": 0
+    },
+    "source": "app/src/theme.rs",
+    "style": 2,
+    "surface": {
+        "a": 255,
+        "b": 34,
+        "g": 30,
+        "hex": "#ff1e1e22",
+        "r": 30
+    },
+    "tabHeight": 34,
+    "text": {
+        "a": 255,
+        "b": 255,
+        "g": 255,
+        "hex": "#ffffffff",
+        "r": 255
+    },
+    "theme": "Broadcast",
+    "themeKey": "broadcast",
+    "track": {
+        "a": 255,
+        "b": 34,
+        "g": 30,
+        "hex": "#ff1e1e22",
+        "r": 30
+    },
+    "uppercaseHeaders": true
+}

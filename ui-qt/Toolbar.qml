@@ -1,0 +1,259 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+import QtQuick.Window
+
+// Top chrome: brand, current scene, theme switch, live FPS/engine chips and
+// the primary record action. All buttons use FerrousButton's 90 ms hover.
+Rectangle {
+    id: root
+
+    property string sceneName: "Main Scene"
+    property real measuredFps: 0
+
+    implicitHeight: 54
+    color: Theme.chrome
+
+    Rectangle {
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        height: 1
+        color: Theme.lineSoft
+    }
+
+    component StatusChip: Rectangle {
+        id: chip
+
+        property string label: ""
+        property color dotColor: Theme.faint
+        property string tooltip: ""
+
+        implicitWidth: Math.min(220, chipText.implicitWidth + 26)
+        implicitHeight: 22
+        radius: Theme.radiusSm
+        color: Theme.surface
+        border.width: 1
+        border.color: Theme.border
+
+        HoverHandler { id: chipHover }
+
+        Row {
+            anchors.centerIn: parent
+            spacing: 6
+
+            Rectangle {
+                width: 6
+                height: 6
+                radius: 3
+                color: chip.dotColor
+                anchors.verticalCenter: parent.verticalCenter
+            }
+
+            Text {
+                id: chipText
+                text: chip.label
+                color: Theme.muted
+                font.family: Theme.uiFont
+                font.pixelSize: 10
+                elide: Text.ElideMiddle
+                width: Math.min(implicitWidth, 190)
+            }
+        }
+
+        ToolTip.visible: chip.tooltip !== "" && chipHover.hovered
+        ToolTip.text: chip.tooltip
+        ToolTip.delay: 500
+    }
+
+    RowLayout {
+        anchors.fill: parent
+        anchors.leftMargin: 14
+        anchors.rightMargin: 14
+        spacing: 10
+
+        Rectangle {
+            width: 28
+            height: 28
+            radius: Theme.radiusSm
+            color: Theme.accent
+
+            Text {
+                anchors.centerIn: parent
+                text: "F"
+                color: Theme.accentInk
+                font.family: Theme.uiFont
+                font.pixelSize: 17
+                font.bold: true
+            }
+        }
+
+        ColumnLayout {
+            spacing: 0
+
+            Text {
+                text: "Ferrous Studio"
+                color: Theme.text
+                font.family: Theme.uiFont
+                font.pixelSize: 14
+                font.bold: true
+            }
+
+            Text {
+                text: "Qt shell · connected slice"
+                color: Theme.faint
+                font.family: Theme.uiFont
+                font.pixelSize: 9
+                font.letterSpacing: 0.4
+            }
+        }
+
+        Rectangle {
+            Layout.leftMargin: 6
+            Layout.rightMargin: 2
+            width: 1
+            height: 22
+            color: Theme.lineSoft
+        }
+
+        // Current scene name, as in the Rust toolbar.
+        Rectangle {
+            implicitWidth: sceneRow.implicitWidth + 18
+            implicitHeight: 30
+            radius: Theme.radiusSm
+            color: Theme.surface
+            border.width: 1
+            border.color: Theme.border
+
+            Row {
+                id: sceneRow
+                anchors.centerIn: parent
+                spacing: 8
+
+                Text {
+                    text: "SCENE"
+                    color: Theme.faint
+                    font.family: Theme.uiFont
+                    font.pixelSize: 9
+                    font.letterSpacing: 1
+                }
+
+                Text {
+                    text: root.sceneName
+                    color: Theme.text
+                    font.family: Theme.uiFont
+                    font.pixelSize: 11
+                    font.bold: true
+                }
+            }
+        }
+
+        Item { Layout.fillWidth: true }
+
+        RowLayout {
+            spacing: 4
+
+            Text {
+                text: "THEME"
+                color: Theme.faint
+                font.family: Theme.uiFont
+                font.pixelSize: 9
+                font.letterSpacing: 1
+                Layout.rightMargin: 2
+            }
+
+            FerrousButton {
+                text: "Graphite"
+                compact: true
+                selected: Theme.style === Theme.Style.Graphite
+                onClicked: Theme.style = Theme.Style.Graphite
+            }
+            FerrousButton {
+                text: "Studio Glass"
+                compact: true
+                selected: Theme.style === Theme.Style.Glass
+                onClicked: Theme.style = Theme.Style.Glass
+            }
+            FerrousButton {
+                text: "Broadcast"
+                compact: true
+                selected: Theme.style === Theme.Style.Broadcast
+                onClicked: Theme.style = Theme.Style.Broadcast
+            }
+
+            RowLayout {
+                visible: Theme.style === Theme.Style.Glass && Window.width >= 1240
+                spacing: 2
+                Layout.leftMargin: 2
+
+                Text {
+                    text: "GLASS"
+                    color: Theme.faint
+                    font.family: Theme.uiFont
+                    font.pixelSize: 9
+                    font.letterSpacing: 1
+                }
+
+                FerrousButton {
+                    text: "S"
+                    compact: true
+                    implicitWidth: 22
+                    selected: Theme.glassLevel === 0
+                    onClicked: Theme.glassLevel = 0
+                }
+                FerrousButton {
+                    text: "L"
+                    compact: true
+                    implicitWidth: 22
+                    selected: Theme.glassLevel === 1
+                    onClicked: Theme.glassLevel = 1
+                }
+                FerrousButton {
+                    text: "F"
+                    compact: true
+                    implicitWidth: 22
+                    selected: Theme.glassLevel === 2
+                    onClicked: Theme.glassLevel = 2
+                }
+            }
+        }
+
+        Rectangle {
+            width: 1
+            height: 22
+            color: Theme.lineSoft
+        }
+
+        StatusChip {
+            label: root.measuredFps > 0.5
+                   ? root.measuredFps.toFixed(0) + " fps"
+                   : "UI idle"
+            dotColor: root.measuredFps >= 30 ? Theme.ok
+                      : root.measuredFps > 0.5 ? Theme.warn
+                                               : Theme.faint
+            tooltip: "Frames presented by the Qt compositor in the last second. "
+                     + "The shell is event-driven, so it reads idle when nothing moves."
+        }
+
+        StatusChip {
+            label: engineBridge.status
+            dotColor: engineBridge.running ? Theme.ok
+                      : engineBridge.loaded ? Theme.warn
+                                            : Theme.faint
+            tooltip: engineBridge.detail
+        }
+
+        FerrousButton {
+            text: "Native preview"
+            compact: true
+            checkable: true
+            checked: previewBridge.enabled
+            onClicked: previewBridge.enabled = checked
+        }
+
+        FerrousButton {
+            text: "● Record"
+            accent: true
+        }
+    }
+}

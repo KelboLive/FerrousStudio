@@ -1,0 +1,113 @@
+//! C ABI for the Ferrous engine.
+//!
+//! This crate is the Phase 1 vertical slice of the Qt shell boundary described in
+//! `docs/QT-ENGINE-ABI.md`: an opaque `FerrousEngine` handle, JSON-in/JSON-out for rich values,
+//! flat `#[repr(C)]` structs only, and no Rust panic ever crossing into C or C++.
+//!
+//! # Threading
+//! The handle is `Send + Sync`. Cheap calls (JSON getters, scene count, preview pull) may come
+//! from any thread; blocking calls (`ferrous_engine_create`, `ferrous_engine_apply_settings`,
+//! and in Phase 2 output starts) belong on a worker thread. Only one command runs at a time.
+//!
+//! # Ownership
+//! - `FerrousEngine*` is created by [`ferrous_engine_create`] and must be destroyed exactly once
+//!   with [`ferrous_engine_destroy`]. Null is accepted by destroy.
+//! - Every `char*` *returned* by this ABI is allocated by Rust and must be freed with
+//!   [`ferrous_string_free`]. [`ferrous_version_string`] is a static literal and must not be
+//!   freed. Every `const char*` *passed in* is borrowed for the call only.
+//! - `FerrousEvent` is a value copy; its `payload_json` (when non-null) is freed separately.
+//!
+//! # Errors
+//! Fallible calls return a `FerrousCode` (`FERROUS_OK` or a negative `FERROUS_E_*`). The message
+//! for the current call is available from [`ferrous_engine_last_error`] (per handle) or
+//! [`ferrous_last_error`] (thread-local), and is cleared at the start of each call.
+//!
+//! The C header lives in `include/ferrous.h`; regenerate it with the command in `README.md`.
+
+#![deny(unsafe_op_in_unsafe_fn)]
+
+mod engine;
+mod error;
+mod events;
+mod outputs;
+mod preview;
+mod scenes;
+mod strings;
+
+pub use engine::{
+    ferrous_engine_apply_settings, ferrous_engine_collection_json, ferrous_engine_create,
+    ferrous_engine_destroy, ferrous_engine_last_error, ferrous_engine_renderer,
+    ferrous_engine_scene_count, ferrous_engine_set_collection, ferrous_engine_settings_json,
+    ferrous_engine_status_json, FerrousEngine,
+};
+pub use error::{
+    FerrousCode, FERROUS_ABI_VERSION, FERROUS_E_AGAIN, FERROUS_E_BUSY, FERROUS_E_ENGINE,
+    FERROUS_E_INVALID, FERROUS_E_NOT_RUNNING, FERROUS_E_PANIC, FERROUS_E_TIMEOUT,
+    FERROUS_E_UNSUPPORTED, FERROUS_OK,
+};
+pub use events::{
+    ferrous_engine_poll_event, ferrous_last_error, ferrous_string_free, FerrousEvent,
+    FerrousEventKind, FERROUS_EV_DEVICE_LOST, FERROUS_EV_ERROR, FERROUS_EV_INFO,
+    FERROUS_EV_OUTPUT_STARTED, FERROUS_EV_OUTPUT_STOPPED, FERROUS_EV_PREVIEW_READY,
+    FERROUS_EV_SOURCE_ERROR,
+};
+pub use outputs::{
+    ferrous_outputs_get_json, ferrous_record_start, ferrous_record_stop, ferrous_replay_save,
+    ferrous_replay_start, ferrous_replay_stop, ferrous_stream_start, ferrous_stream_stop,
+    ferrous_vcam_start, ferrous_vcam_stop,
+};
+pub use preview::{
+    ferrous_preview_attach_hwnd, ferrous_preview_copy_rgba, ferrous_preview_detach,
+    ferrous_preview_resize, ferrous_preview_set_config, ferrous_preview_set_visible,
+    FerrousPreviewConfig,
+};
+pub use scenes::{
+    ferrous_scene_add, ferrous_scene_move, ferrous_scene_remove, ferrous_scene_rename,
+    ferrous_scene_save, ferrous_scene_set_current, ferrous_source_add_json, ferrous_source_info,
+    ferrous_source_move, ferrous_source_remove, ferrous_source_set_visible,
+    ferrous_source_update_json,
+};
+
+use std::ffi::c_char;
+
+/// Static, NUL-terminated version line for the shell's status bar.
+///
+/// e.g. `Ferrous Studio 1.1.6 (engine ABI 1.0.0)`. Valid for the process lifetime; do **not**
+/// free it. Reading it needs no engine handle, so the shell can log it before creating one.
+#[no_mangle]
+pub extern "C" fn ferrous_version_string() -> *const c_char {
+    concat!(
+        "Ferrous Studio ",
+        env!("CARGO_PKG_VERSION"),
+        " (engine ABI 1.0.0)\0"
+    )
+    .as_ptr()
+    .cast()
+}
+
+/// ABI generation, `0x00010000` for this header. Compare it at startup and refuse a mismatch.
+#[no_mangle]
+pub extern "C" fn ferrous_abi_version() -> u32 {
+    FERROUS_ABI_VERSION
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CStr;
+
+    #[test]
+    fn abi_version_is_one_zero() {
+        assert_eq!(ferrous_abi_version(), 0x0001_0000);
+        assert_eq!(ferrous_abi_version(), FERROUS_ABI_VERSION);
+    }
+
+    #[test]
+    fn version_string_is_static_utf8() {
+        // SAFETY: the function returns a static NUL-terminated literal.
+        let version = unsafe { CStr::from_ptr(ferrous_version_string()) };
+        let text = version.to_str().expect("UTF-8");
+        assert!(text.contains("Ferrous Studio"));
+        assert!(text.contains("engine ABI 1.0.0"));
+    }
+}

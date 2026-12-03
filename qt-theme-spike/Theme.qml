@@ -1,0 +1,263 @@
+pragma Singleton
+import QtQuick
+
+// Ferrous Studio theme singleton — Qt port of app/src/theme.rs.
+//
+// The Rust shell is the source of truth. Every token below is copied from
+// `PALETTES` in app/src/theme.rs (Graphite, Glass, Broadcast) and the derived
+// rules in the functions of that file (`line_soft`, `chrome`, `panel_fill`,
+// glass levels, high contrast, hover/pressed fills). Hex values are converted
+// byte-for-byte; alpha values are documented as n/255.
+//
+// Switch at runtime with `Theme.style = Theme.Style.Glass` (or
+// `Theme.setStyleByName("glass")`). All properties are bindings, so the whole
+// scene restyles without reloading QML.
+QtObject {
+    id: theme
+
+    enum Style {
+        Graphite,
+        Glass,
+        Broadcast
+    }
+
+    property int style: Theme.Style.Graphite
+
+    // Glass levels from theme.rs: 0 solid, 1 light, 2 full. Only Studio Glass
+    // reads this; it scales the blobs (1.0 full / 0.6 light) and enables the
+    // translucent panel film. High contrast forces glass off.
+    property int glassLevel: 2
+
+    // Accessibility switch from theme.rs (CONTRAST). Kept in the spike so the
+    // token set is complete; not exposed in the toolbar.
+    property bool highContrast: false
+
+    // Windows system faces, as in app/src/fonts.rs.
+    readonly property string uiFont: "Segoe UI"
+    readonly property string displayFont: "Segoe UI Semibold"
+    readonly property string monoFont: "Cascadia Mono"
+
+    // Type scale from theme.rs `apply()`: Small 10.5, Body/Button 12.5,
+    // Heading 16 (display face), Mono 12, display 26, caption 10.5, dock 10.
+    readonly property real fontSmall: 10.5
+    readonly property real fontBody: 12.5
+    readonly property real fontHeading: 16
+    readonly property real fontMono: 12
+    readonly property real fontDisplay: 26
+    readonly property real fontCaption: 10.5
+    readonly property real fontDock: 10
+
+    // ---------------------------------------------------------------- palettes
+
+    readonly property QtObject graphite: QtObject {
+        readonly property string key: "graphite"
+        readonly property string name: "Graphite"
+        readonly property string tagline: "neutral, crisp and quiet"
+        readonly property color bg: "#08090c"
+        readonly property color panel: "#101318"
+        readonly property color surface: "#191e26"
+        readonly property color border: "#242b36"
+        readonly property color text: "#e9edf4"
+        readonly property color muted: "#8b95a7"
+        readonly property color faint: "#5d6879"
+        readonly property color accent: "#6aa7ff"
+        readonly property color accent2: "#a78bfa"
+        readonly property color onAccentInk: "#07101f"
+        readonly property var blobs: []
+        readonly property real radius: 12
+        readonly property real radiusSm: 8
+        readonly property real tabHeight: 34
+        readonly property real pad: 12
+        readonly property real gap: 8
+        readonly property bool glass: false
+        readonly property bool uppercaseHeaders: false
+    }
+
+    readonly property QtObject studioGlass: QtObject {
+        readonly property string key: "glass"
+        readonly property string name: "Studio Glass"
+        readonly property string tagline: "violet and teal light through frosted panels"
+        readonly property color bg: "#05030c"
+        readonly property color panel: "#17112a"
+        readonly property color surface: "#241d42"
+        // rgba(185, 167, 255, 43) — 43/255 = 16.86 % lavender hairline.
+        readonly property color border: Qt.rgba(185 / 255, 167 / 255, 255 / 255, 43 / 255)
+        readonly property color text: "#f1ecff"
+        readonly property color muted: "#b4a7d1"
+        readonly property color faint: "#8b7aa9"
+        readonly property color accent: "#c084fc"
+        readonly property color accent2: "#5eead4"
+        readonly property color onAccentInk: "#170a2b"
+        // Blob(centre x, centre y, radius, colour, alpha) from theme.rs:97-101.
+        // Centre and radius are fractions of the window; alpha is 0-255.
+        readonly property var blobs: [
+            { x: 0.10, y: -0.05, radius: 0.50, color: Qt.rgba(0x8b / 255, 0x5c / 255, 0xf6 / 255, 1), alpha: 77 },
+            { x: 0.95, y: 0.05, radius: 0.42, color: Qt.rgba(0x2d / 255, 0xd4 / 255, 0xbf / 255, 1), alpha: 41 },
+            { x: 0.70, y: 1.10, radius: 0.56, color: Qt.rgba(0xec / 255, 0x48 / 255, 0x99 / 255, 1), alpha: 36 }
+        ]
+        readonly property real radius: 16
+        readonly property real radiusSm: 11
+        readonly property real tabHeight: 36
+        readonly property real pad: 9
+        readonly property real gap: 9
+        readonly property bool glass: true
+        readonly property bool uppercaseHeaders: false
+    }
+
+    readonly property QtObject broadcast: QtObject {
+        readonly property string key: "broadcast"
+        readonly property string name: "Broadcast"
+        readonly property string tagline: "a near-black console with a red tally light"
+        readonly property color bg: "#0a0a0b"
+        readonly property color panel: "#141416"
+        readonly property color surface: "#1e1e22"
+        readonly property color border: "#2d2d34"
+        readonly property color text: "#ffffff"
+        readonly property color muted: "#9c9ca6"
+        readonly property color faint: "#6a6a74"
+        readonly property color accent: "#ff3b30"
+        readonly property color accent2: "#ff8a3d"
+        readonly property color onAccentInk: "#ffffff"
+        readonly property var blobs: []
+        readonly property real radius: 6
+        readonly property real radiusSm: 4
+        readonly property real tabHeight: 34
+        readonly property real pad: 10
+        readonly property real gap: 8
+        readonly property bool glass: false
+        readonly property bool uppercaseHeaders: true
+    }
+
+    readonly property QtObject active: style === Theme.Style.Glass
+                                          ? studioGlass
+                                          : style === Theme.Style.Broadcast
+                                            ? broadcast
+                                            : graphite
+
+    // ----------------------------------------------------------------- helpers
+
+    function lerp(c1, c2, t) {
+        return Qt.rgba(c1.r + (c2.r - c1.r) * t,
+                       c1.g + (c2.g - c1.g) * t,
+                       c1.b + (c2.b - c1.b) * t,
+                       c1.a + (c2.a - c1.a) * t)
+    }
+
+    // theme.rs `shade`: multiply RGB, keep alpha.
+    function shade(c, f) {
+        return Qt.rgba(c.r * f, c.g * f, c.b * f, c.a)
+    }
+
+    // egui stores Color32 premultiplied, so `lerp_to_gamma` interpolates the
+    // premultiplied components (and alpha) before un-premultiplying for QML.
+    // This only differs from a plain component lerp for translucent colours,
+    // i.e. the Glass hairline.
+    function lerpPremul(c1, c2, t) {
+        const a = c1.a + (c2.a - c1.a) * t
+        if (a <= 0)
+            return Qt.rgba(0, 0, 0, 0)
+        const p1r = c1.r * c1.a
+        const p1g = c1.g * c1.a
+        const p1b = c1.b * c1.a
+        const p2r = c2.r * c2.a
+        const p2g = c2.g * c2.a
+        const p2b = c2.b * c2.a
+        return Qt.rgba((p1r + (p2r - p1r) * t) / a,
+                       (p1g + (p2g - p1g) * t) / a,
+                       (p1b + (p2b - p1b) * t) / a,
+                       a)
+    }
+
+    // theme.rs `on`: black or white by perceived luminance.
+    function inkOn(c) {
+        const l = 0.299 * c.r * 255 + 0.587 * c.g * 255 + 0.114 * c.b * 255
+        return l > 150 ? "#000000" : "#ffffff"
+    }
+
+    function setStyleByName(name) {
+        const n = ("" + name).toLowerCase()
+        if (n === "glass" || n === "studio glass" || n === "studioglass")
+            style = Theme.Style.Glass
+        else if (n === "broadcast")
+            style = Theme.Style.Broadcast
+        else
+            style = Theme.Style.Graphite
+    }
+
+    // ------------------------------------------------------- resolved palette
+
+    readonly property string themeName: highContrast ? "High Contrast" : active.name
+    readonly property string themeKey: active.key
+    readonly property string tagline: active.tagline
+
+    readonly property bool glassy: !highContrast && active.glass && glassLevel > 0
+    readonly property bool fullGlass: !highContrast && active.glass && glassLevel >= 2
+    // theme.rs paint_backdrop: full glass 1.0, light glass 0.6, flat 0.
+    readonly property real glassStrength: fullGlass ? 1.0 : (glassy ? 0.6 : 0.0)
+
+    readonly property color bg: highContrast ? "#000000" : active.bg
+    readonly property color panel: highContrast ? "#0a0a0a" : active.panel
+    readonly property color surface: highContrast ? "#1c1c1c" : active.surface
+    readonly property color border: highContrast ? "#bdbdbd" : active.border
+    readonly property color text: highContrast ? "#ffffff" : active.text
+    readonly property color muted: highContrast ? "#d4d4d4" : active.muted
+    readonly property color faint: highContrast ? muted : active.faint
+    // high contrast lightens the accent by 25 % in gamma space.
+    readonly property color accent: highContrast ? lerp(active.accent, Qt.rgba(1, 1, 1, 1), 0.25) : active.accent
+    readonly property color accent2: active.accent2
+    readonly property color onAccentInk: highContrast ? inkOn(accent) : active.onAccentInk
+
+    // The three static Glass glows, in paint order. Empty on the flat shells.
+    readonly property var blobs: active.blobs
+
+    // theme.rs line_soft(): 17 % lavender hairline on Glass, 60 % border on the
+    // flat shells, plain border under high contrast.
+    readonly property color lineSoft: highContrast
+                                      ? border
+                                      : (active.glass ? active.border : shade(active.border, 0.6))
+
+    // theme.rs chrome()/panel_fill(): translucent white films on Glass, opaque
+    // palette values on Graphite/Broadcast.
+    readonly property color chrome: glassy ? Qt.rgba(1, 1, 1, 7 / 255) : bg
+    readonly property color panelFill: glassy ? Qt.rgba(1, 1, 1, 10 / 255) : panel
+    readonly property real chromeFillAlpha: glassy ? 7 / 255 : 1
+    readonly property real panelFillAlpha: glassy ? 10 / 255 : 1
+
+    // Glass body/sheen films from theme.rs:623-688.
+    readonly property real glassBodyTopAlpha: 6 / 255
+    readonly property real glassBodyEdgeAlpha: 14 / 255
+    readonly property real glassSheenAlpha: 8 / 255
+    readonly property real glassSheenEdgeAlpha: 16 / 255
+
+    // Hover/pressed fills: surface -> white in gamma space, as in theme.rs:468-472.
+    readonly property color hoverSurface: lerp(surface, Qt.rgba(1, 1, 1, 1), 0.08)
+    readonly property color pressedSurface: lerp(surface, Qt.rgba(1, 1, 1, 1), 0.14)
+    readonly property color hoverBorder: lerpPremul(lineSoft, Qt.rgba(1, 1, 1, 1), 0.14)
+
+    // Selection fill: theme.rs `accent().linear_multiply(0.35)`, i.e. the
+    // palette accent at 35 % alpha over the panel.
+    readonly property color selectionFill: Qt.rgba(accent.r, accent.g, accent.b, 0.35)
+    readonly property color accentSoft: Qt.rgba(accent.r, accent.g, accent.b, 0.20)
+    readonly property color accentDim: Qt.rgba(accent.r, accent.g, accent.b, 0.42)
+
+    // Spike-only convenience track colour (mirrors ui-qt/Theme.qml); not a
+    // theme.rs token.
+    readonly property color track: glassy ? Qt.rgba(1, 1, 1, 0.09) : surface
+
+    // theme.rs window shadow: black alpha 110, y offset 10, blur 40.
+    readonly property color shadow: Qt.rgba(0, 0, 0, 110 / 255)
+
+    // Geometry tokens.
+    readonly property real radius: active.radius
+    readonly property real radiusSm: active.radiusSm
+    readonly property real tabHeight: active.tabHeight
+    readonly property real pad: active.pad
+    readonly property real gap: active.gap
+    readonly property bool uppercaseHeaders: active.uppercaseHeaders
+
+    // Semantic status colours are fixed across shells (theme.rs:354-365).
+    readonly property color live: "#e5484d"
+    readonly property color rec: "#e5484d"
+    readonly property color ok: "#46c97a"
+    readonly property color warn: "#f2c04a"
+}

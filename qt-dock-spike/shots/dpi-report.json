@@ -1,0 +1,631 @@
+{
+    "checks": [
+        {
+            "check": "dpi-floating-native",
+            "detail": "visibleNonMainTopLevels=1 handle=410c10",
+            "ok": true
+        },
+        {
+            "check": "dpi-consistent",
+            "detail": "main dpr=1.5 floating dpr=1.5 screen dpr=1.5",
+            "ok": true
+        }
+    ],
+    "dpi": {
+        "floatingDevicePixelRatio": 1.5,
+        "floatingGeometry": "460x320+1206+80",
+        "floatingWindow": {
+            "devicePixelRatio": 1.5,
+            "geometry": "460x320+1206+80",
+            "handle": "410c10",
+            "mainWindow": false,
+            "title": "Performance",
+            "type": 1,
+            "visible": true
+        },
+        "mainDevicePixelRatio": 1.5,
+        "screenDevicePixelRatio": 1.5,
+        "visibleNonMainTopLevels": 1
+    },
+    "dropIndicatorType": "Segmented",
+    "events": [
+        {
+            "groups": {
+                "floatingWindows": 1,
+                "groupCount": 7,
+                "groups": [
+                    {
+                        "currentIndex": 0,
+                        "docks": [
+                            "preview"
+                        ],
+                        "index": 0,
+                        "tabOrder": [
+                            "Preview"
+                        ],
+                        "tabbed": false
+                    },
+                    {
+                        "currentIndex": 1,
+                        "docks": [
+                            "scenes",
+                            "sources"
+                        ],
+                        "index": 1,
+                        "tabOrder": [
+                            "Scenes",
+                            "Sources"
+                        ],
+                        "tabbed": true
+                    },
+                    {
+                        "currentIndex": 0,
+                        "docks": [
+                            "controls"
+                        ],
+                        "index": 2,
+                        "tabOrder": [
+                            "Controls"
+                        ],
+                        "tabbed": false
+                    },
+                    {
+                        "currentIndex": 0,
+                        "docks": [
+                            "browser"
+                        ],
+                        "index": 3,
+                        "tabOrder": [
+                            "Browser"
+                        ],
+                        "tabbed": false
+                    },
+                    {
+                        "currentIndex": 0,
+                        "docks": [
+                            "mixer"
+                        ],
+                        "index": 4,
+                        "tabOrder": [
+                            "Mixer"
+                        ],
+                        "tabbed": false
+                    },
+                    {
+                        "currentIndex": 0,
+                        "docks": [
+                            "stats"
+                        ],
+                        "index": 5,
+                        "tabOrder": [
+                            "Stats"
+                        ],
+                        "tabbed": false
+                    },
+                    {
+                        "currentIndex": 0,
+                        "docks": [
+                            "performance"
+                        ],
+                        "index": 6,
+                        "tabOrder": [
+                            "Performance"
+                        ],
+                        "tabbed": false
+                    }
+                ],
+                "tabbedGroupCount": 1
+            },
+            "label": "dpi-floating",
+            "nativeWindows": [
+                {
+                    "devicePixelRatio": 1.5,
+                    "geometry": "1440x860+20+20",
+                    "handle": "35078a",
+                    "mainWindow": true,
+                    "title": "Ferrous Studio — Qt Quick Docking Spike",
+                    "type": 1,
+                    "visible": true
+                },
+                {
+                    "devicePixelRatio": 1.5,
+                    "geometry": "1x1+853+463",
+                    "handle": "a0072e",
+                    "mainWindow": false,
+                    "title": "",
+                    "type": 11,
+                    "visible": false
+                },
+                {
+                    "devicePixelRatio": 1.5,
+                    "geometry": "460x320+1206+80",
+                    "handle": "410c10",
+                    "mainWindow": false,
+                    "title": "Performance",
+                    "type": 1,
+                    "visible": true
+                },
+                {
+                    "devicePixelRatio": 1.5,
+                    "geometry": "1x1+853+463",
+                    "handle": "480a82",
+                    "mainWindow": false,
+                    "title": "",
+                    "type": 11,
+                    "visible": false
+                }
+            ],
+            "panels": [
+                {
+                    "devicePixelRatio": 1.5,
+                    "floating": false,
+                    "geometry": "1440x860+20+20",
+                    "groupId": "scenes",
+                    "guestWindowHandle": "35078a",
+                    "guestWindowIsFloating": false,
+                    "guestWindowTitle": "Ferrous Studio — Qt Quick Docking Spike",
+                    "name": "scenes",
+                    "nativeHandle": "35078a",
+                    "nativeIsTopLevel": true,
+                    "nativeSeparateFromMain": false,
+                    "open": true,
+                    "tabGroup": [
+                        "scenes",
+                        "sources"
+                    ],
+                    "tabIndex": 0,
+                    "tabbed": true,
+                    "title": "Scenes",
+                    "wasRestored": false,
+                    "windowTitle": "Ferrous Studio — Qt Quick Docking Spike"
+                },
+                {
+                    "devicePixelRatio": 1.5,
+                    "floating": false,
+                    "geometry": "1440x860+20+20",
+                    "groupId": "scenes",
+                    "guestWindowHandle": "35078a",
+                    "guestWindowIsFloating": false,
+                    "guestWindowTitle": "Ferrous Studio — Qt Quick Docking Spike",
+                    "name": "sources",
+                    "nativeHandle": "35078a",
+                    "nativeIsTopLevel": true,
+                    "nativeSeparateFromMain": false,
+                    "open": true,
+                    "tabGroup": [
+                        "scenes",
+                        "sources"
+                    ],
+                    "tabIndex": 1,
+                    "tabbed": true,
+                    "title": "Sources",
+                    "wasRestored": false,
+                    "windowTitle": "Ferrous Studio — Qt Quick Docking Spike"
+                },
+                {
+                    "devicePixelRatio": 1.5,
+                    "floating": false,
+                    "geometry": "1440x860+20+20",
+                    "groupId": "preview",
+                    "guestWindowHandle": "35078a",
+                    "guestWindowIsFloating": false,
+                    "guestWindowTitle": "Ferrous Studio — Qt Quick Docking Spike",
+                    "name": "preview",
+                    "nativeHandle": "35078a",
+                    "nativeIsTopLevel": true,
+                    "nativeSeparateFromMain": false,
+                    "open": true,
+                    "tabGroup": [
+                        "preview"
+                    ],
+                    "tabIndex": 0,
+                    "tabbed": false,
+                    "title": "Preview",
+                    "wasRestored": false,
+                    "windowTitle": "Ferrous Studio — Qt Quick Docking Spike"
+                },
+                {
+                    "devicePixelRatio": 1.5,
+                    "floating": false,
+                    "geometry": "1440x860+20+20",
+                    "groupId": "controls",
+                    "guestWindowHandle": "35078a",
+                    "guestWindowIsFloating": false,
+                    "guestWindowTitle": "Ferrous Studio — Qt Quick Docking Spike",
+                    "name": "controls",
+                    "nativeHandle": "35078a",
+                    "nativeIsTopLevel": true,
+                    "nativeSeparateFromMain": false,
+                    "open": true,
+                    "tabGroup": [
+                        "controls"
+                    ],
+                    "tabIndex": 0,
+                    "tabbed": false,
+                    "title": "Controls",
+                    "wasRestored": false,
+                    "windowTitle": "Ferrous Studio — Qt Quick Docking Spike"
+                },
+                {
+                    "devicePixelRatio": 1.5,
+                    "floating": false,
+                    "geometry": "1440x860+20+20",
+                    "groupId": "mixer",
+                    "guestWindowHandle": "35078a",
+                    "guestWindowIsFloating": false,
+                    "guestWindowTitle": "Ferrous Studio — Qt Quick Docking Spike",
+                    "name": "mixer",
+                    "nativeHandle": "35078a",
+                    "nativeIsTopLevel": true,
+                    "nativeSeparateFromMain": false,
+                    "open": true,
+                    "tabGroup": [
+                        "mixer"
+                    ],
+                    "tabIndex": 0,
+                    "tabbed": false,
+                    "title": "Mixer",
+                    "wasRestored": false,
+                    "windowTitle": "Ferrous Studio — Qt Quick Docking Spike"
+                },
+                {
+                    "devicePixelRatio": 1.5,
+                    "floating": false,
+                    "geometry": "1440x860+20+20",
+                    "groupId": "stats",
+                    "guestWindowHandle": "35078a",
+                    "guestWindowIsFloating": false,
+                    "guestWindowTitle": "Ferrous Studio — Qt Quick Docking Spike",
+                    "name": "stats",
+                    "nativeHandle": "35078a",
+                    "nativeIsTopLevel": true,
+                    "nativeSeparateFromMain": false,
+                    "open": true,
+                    "tabGroup": [
+                        "stats"
+                    ],
+                    "tabIndex": 0,
+                    "tabbed": false,
+                    "title": "Stats",
+                    "wasRestored": false,
+                    "windowTitle": "Ferrous Studio — Qt Quick Docking Spike"
+                },
+                {
+                    "devicePixelRatio": 1.5,
+                    "floating": true,
+                    "geometry": "1440x860+20+20",
+                    "groupId": "performance",
+                    "guestWindowHandle": "410c10",
+                    "guestWindowIsFloating": true,
+                    "guestWindowTitle": "Performance",
+                    "name": "performance",
+                    "nativeHandle": "35078a",
+                    "nativeIsTopLevel": true,
+                    "nativeSeparateFromMain": false,
+                    "open": true,
+                    "tabGroup": [
+                        "performance"
+                    ],
+                    "tabIndex": 0,
+                    "tabbed": false,
+                    "title": "Performance",
+                    "wasRestored": false,
+                    "windowTitle": "Ferrous Studio — Qt Quick Docking Spike"
+                },
+                {
+                    "devicePixelRatio": 1.5,
+                    "floating": false,
+                    "geometry": "1440x860+20+20",
+                    "groupId": "browser",
+                    "guestWindowHandle": "35078a",
+                    "guestWindowIsFloating": false,
+                    "guestWindowTitle": "Ferrous Studio — Qt Quick Docking Spike",
+                    "name": "browser",
+                    "nativeHandle": "35078a",
+                    "nativeIsTopLevel": true,
+                    "nativeSeparateFromMain": false,
+                    "open": true,
+                    "tabGroup": [
+                        "browser"
+                    ],
+                    "tabIndex": 0,
+                    "tabbed": false,
+                    "title": "Browser",
+                    "wasRestored": false,
+                    "windowTitle": "Ferrous Studio — Qt Quick Docking Spike"
+                }
+            ],
+            "time": "2026-12-03T13:43:32.057Z"
+        },
+        {
+            "label": "shot:14-dpi-floating.png"
+        }
+    ],
+    "findings": {
+        "floatingWindows": "Floating groups are real top-level native windows with their own QQuickWindow and DPR",
+        "segmentedDropIndicator": "QtQuick backend rejects it: 'Only QtWidget backend supports segmented drop indicators'; Classic indicator works (02b-drop-indicator.png)",
+        "sideBars": "Flag_TitleBarShowAutoHide / Flag_AutoHideSupport crash the QtQuick app at load (0xC0000005); API moveToSideBar() without the flag logs a minimization-disabled warning and does nothing",
+        "tabReorder": "QtQuick TabBar::moveTabTo() is a no-op in v2.5.1; tab order/current tab are not reliably round-tripped by LayoutSaver",
+        "transactionalRestore": "LayoutSaver::restoreLayout() returned true for a layout referencing a missing dock; it left an empty dock column and floated the replaced panel. Preflight + rollback needed."
+    },
+    "groupsFinal": {
+        "floatingWindows": 1,
+        "groupCount": 7,
+        "groups": [
+            {
+                "currentIndex": 0,
+                "docks": [
+                    "preview"
+                ],
+                "index": 0,
+                "tabOrder": [
+                    "Preview"
+                ],
+                "tabbed": false
+            },
+            {
+                "currentIndex": 1,
+                "docks": [
+                    "scenes",
+                    "sources"
+                ],
+                "index": 1,
+                "tabOrder": [
+                    "Scenes",
+                    "Sources"
+                ],
+                "tabbed": true
+            },
+            {
+                "currentIndex": 0,
+                "docks": [
+                    "controls"
+                ],
+                "index": 2,
+                "tabOrder": [
+                    "Controls"
+                ],
+                "tabbed": false
+            },
+            {
+                "currentIndex": 0,
+                "docks": [
+                    "browser"
+                ],
+                "index": 3,
+                "tabOrder": [
+                    "Browser"
+                ],
+                "tabbed": false
+            },
+            {
+                "currentIndex": 0,
+                "docks": [
+                    "mixer"
+                ],
+                "index": 4,
+                "tabOrder": [
+                    "Mixer"
+                ],
+                "tabbed": false
+            },
+            {
+                "currentIndex": 0,
+                "docks": [
+                    "stats"
+                ],
+                "index": 5,
+                "tabOrder": [
+                    "Stats"
+                ],
+                "tabbed": false
+            },
+            {
+                "currentIndex": 0,
+                "docks": [
+                    "performance"
+                ],
+                "index": 6,
+                "tabOrder": [
+                    "Performance"
+                ],
+                "tabbed": false
+            }
+        ],
+        "tabbedGroupCount": 1
+    },
+    "kddw": "2.5.1 (674f28453219dddedafd4b8f33cf094e8e546be3)",
+    "panelsFinal": [
+        {
+            "devicePixelRatio": 1.5,
+            "floating": false,
+            "geometry": "1440x860+20+20",
+            "groupId": "scenes",
+            "guestWindowHandle": "35078a",
+            "guestWindowIsFloating": false,
+            "guestWindowTitle": "Ferrous Studio — Qt Quick Docking Spike",
+            "name": "scenes",
+            "nativeHandle": "35078a",
+            "nativeIsTopLevel": true,
+            "nativeSeparateFromMain": false,
+            "open": true,
+            "tabGroup": [
+                "scenes",
+                "sources"
+            ],
+            "tabIndex": 0,
+            "tabbed": true,
+            "title": "Scenes",
+            "wasRestored": false,
+            "windowTitle": "Ferrous Studio — Qt Quick Docking Spike"
+        },
+        {
+            "devicePixelRatio": 1.5,
+            "floating": false,
+            "geometry": "1440x860+20+20",
+            "groupId": "scenes",
+            "guestWindowHandle": "35078a",
+            "guestWindowIsFloating": false,
+            "guestWindowTitle": "Ferrous Studio — Qt Quick Docking Spike",
+            "name": "sources",
+            "nativeHandle": "35078a",
+            "nativeIsTopLevel": true,
+            "nativeSeparateFromMain": false,
+            "open": true,
+            "tabGroup": [
+                "scenes",
+                "sources"
+            ],
+            "tabIndex": 1,
+            "tabbed": true,
+            "title": "Sources",
+            "wasRestored": false,
+            "windowTitle": "Ferrous Studio — Qt Quick Docking Spike"
+        },
+        {
+            "devicePixelRatio": 1.5,
+            "floating": false,
+            "geometry": "1440x860+20+20",
+            "groupId": "preview",
+            "guestWindowHandle": "35078a",
+            "guestWindowIsFloating": false,
+            "guestWindowTitle": "Ferrous Studio — Qt Quick Docking Spike",
+            "name": "preview",
+            "nativeHandle": "35078a",
+            "nativeIsTopLevel": true,
+            "nativeSeparateFromMain": false,
+            "open": true,
+            "tabGroup": [
+                "preview"
+            ],
+            "tabIndex": 0,
+            "tabbed": false,
+            "title": "Preview",
+            "wasRestored": false,
+            "windowTitle": "Ferrous Studio — Qt Quick Docking Spike"
+        },
+        {
+            "devicePixelRatio": 1.5,
+            "floating": false,
+            "geometry": "1440x860+20+20",
+            "groupId": "controls",
+            "guestWindowHandle": "35078a",
+            "guestWindowIsFloating": false,
+            "guestWindowTitle": "Ferrous Studio — Qt Quick Docking Spike",
+            "name": "controls",
+            "nativeHandle": "35078a",
+            "nativeIsTopLevel": true,
+            "nativeSeparateFromMain": false,
+            "open": true,
+            "tabGroup": [
+                "controls"
+            ],
+            "tabIndex": 0,
+            "tabbed": false,
+            "title": "Controls",
+            "wasRestored": false,
+            "windowTitle": "Ferrous Studio — Qt Quick Docking Spike"
+        },
+        {
+            "devicePixelRatio": 1.5,
+            "floating": false,
+            "geometry": "1440x860+20+20",
+            "groupId": "mixer",
+            "guestWindowHandle": "35078a",
+            "guestWindowIsFloating": false,
+            "guestWindowTitle": "Ferrous Studio — Qt Quick Docking Spike",
+            "name": "mixer",
+            "nativeHandle": "35078a",
+            "nativeIsTopLevel": true,
+            "nativeSeparateFromMain": false,
+            "open": true,
+            "tabGroup": [
+                "mixer"
+            ],
+            "tabIndex": 0,
+            "tabbed": false,
+            "title": "Mixer",
+            "wasRestored": false,
+            "windowTitle": "Ferrous Studio — Qt Quick Docking Spike"
+        },
+        {
+            "devicePixelRatio": 1.5,
+            "floating": false,
+            "geometry": "1440x860+20+20",
+            "groupId": "stats",
+            "guestWindowHandle": "35078a",
+            "guestWindowIsFloating": false,
+            "guestWindowTitle": "Ferrous Studio — Qt Quick Docking Spike",
+            "name": "stats",
+            "nativeHandle": "35078a",
+            "nativeIsTopLevel": true,
+            "nativeSeparateFromMain": false,
+            "open": true,
+            "tabGroup": [
+                "stats"
+            ],
+            "tabIndex": 0,
+            "tabbed": false,
+            "title": "Stats",
+            "wasRestored": false,
+            "windowTitle": "Ferrous Studio — Qt Quick Docking Spike"
+        },
+        {
+            "devicePixelRatio": 1.5,
+            "floating": true,
+            "geometry": "1440x860+20+20",
+            "groupId": "performance",
+            "guestWindowHandle": "410c10",
+            "guestWindowIsFloating": true,
+            "guestWindowTitle": "Performance",
+            "name": "performance",
+            "nativeHandle": "35078a",
+            "nativeIsTopLevel": true,
+            "nativeSeparateFromMain": false,
+            "open": true,
+            "tabGroup": [
+                "performance"
+            ],
+            "tabIndex": 0,
+            "tabbed": false,
+            "title": "Performance",
+            "wasRestored": false,
+            "windowTitle": "Ferrous Studio — Qt Quick Docking Spike"
+        },
+        {
+            "devicePixelRatio": 1.5,
+            "floating": false,
+            "geometry": "1440x860+20+20",
+            "groupId": "browser",
+            "guestWindowHandle": "35078a",
+            "guestWindowIsFloating": false,
+            "guestWindowTitle": "Ferrous Studio — Qt Quick Docking Spike",
+            "name": "browser",
+            "nativeHandle": "35078a",
+            "nativeIsTopLevel": true,
+            "nativeSeparateFromMain": false,
+            "open": true,
+            "tabGroup": [
+                "browser"
+            ],
+            "tabIndex": 0,
+            "tabbed": false,
+            "title": "Browser",
+            "wasRestored": false,
+            "windowTitle": "Ferrous Studio — Qt Quick Docking Spike"
+        }
+    ],
+    "phase": "dpi",
+    "qt": "6.8.3",
+    "screens": [
+        {
+            "availableGeometry": "1707x928+0+0",
+            "devicePixelRatio": 1.5,
+            "geometry": "1707x960+0+0",
+            "logicalDotsPerInch": 96,
+            "name": "LG ULTRAGEAR+"
+        }
+    ],
+    "spike": "ferrous-qt-dock-spike",
+    "timestamp": "2026-12-03T13:43:30Z"
+}
