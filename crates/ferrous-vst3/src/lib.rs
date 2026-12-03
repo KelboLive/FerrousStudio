@@ -1258,6 +1258,17 @@ impl Plugin {
         out
     }
 
+    /// The plugin's edit controller (a new reference), for hosts that need
+    /// to talk to it directly (editor views, program lists). `None` if the
+    /// plugin has no controller.
+    ///
+    /// The returned pointer is only valid while this `Plugin` is alive: it
+    /// keeps the plugin's library loaded. Release it before dropping the
+    /// plugin.
+    pub fn edit_controller(&self) -> Option<ComPtr<IEditController>> {
+        self.controller.clone()
+    }
+
     /// Whether the plugin has its own editor that can open here.
     pub fn has_editor(&self) -> bool {
         #[cfg(windows)]

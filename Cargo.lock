@@ -2126,6 +2126,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrous-vst3-ffi"
+version = "1.1.6"
+dependencies = [
+ "ferrous-vst3",
+ "libloading 0.9.1",
+ "log",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "vst3",
+ "windows",
+]
+
+[[package]]
 name = "ferrous-webdock"
 version = "1.1.6"
 dependencies = [
