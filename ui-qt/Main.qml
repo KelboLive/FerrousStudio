@@ -81,6 +81,10 @@ ApplicationWindow {
     property string verifyMixerId: ""
     property real verifyMixerBefore: 0
     property bool verifyStreamRejected: false
+    // --verify Settings window: preset round-trip names/values (never a secret).
+    property string verifyPresetName: ""
+    property var verifyPresetFps: 30
+    property var verifyBaseFps: 60
     // false = shared texture + QSG item (default); true = child-HWND fallback.
     property bool nativeFallback: false
     // View → Browser reflects the Browser dock's KDDW open state.
@@ -105,6 +109,7 @@ ApplicationWindow {
                || root.viewMenuOpen
                || previewPanel.overlayItemOpen
                || setupDialog.visible
+               || settingsDialog.visible
     }
 
     // The VST3 editor is a native child HWND over `vst3Panel.editorItem`, so it
@@ -119,6 +124,7 @@ ApplicationWindow {
                || root.viewMenuOpen
                || previewPanel.overlayItemOpen
                || setupDialog.visible
+               || settingsDialog.visible
     }
 
     onNativeFallbackChanged: {
@@ -399,6 +405,12 @@ ApplicationWindow {
         context: Qt.ApplicationShortcut
         onActivated: Theme.style = Theme.Style.Broadcast
     }
+    // Settings sits next to Setup & Benchmark in the View menu.
+    Shortcut {
+        sequence: "Ctrl+,"
+        context: Qt.ApplicationShortcut
+        onActivated: settingsDialog.openDialog()
+    }
 
     // Real compositor readout for the toolbar chip. The shell is event-driven,
     // so the value falls back to "UI idle" when nothing is repainting.
@@ -493,6 +505,7 @@ ApplicationWindow {
             onRestoreLayoutRequested: dockLayout.restore()
             onResetLayoutRequested: dockLayout.resetToDefault()
             onSetupRequested: setupDialog.openDialog()
+            onSettingsRequested: settingsDialog.openDialog()
         }
 
         // KDDockWidgets owns this area: tabs, floating native windows, nested
@@ -1779,8 +1792,337 @@ ApplicationWindow {
                             "| controls:", controlsBridge.available,
                             "| mixer:", mixerBridge.available,
                             "| autotune:", autotuneBridge.available)
-                verifyTimer.stop()
-                Qt.quit()
+                break
+            case 109:
+                // ---- Settings: schema availability, then open in Graphite.
+                {
+                    var tabIds = []
+                    for (var t = 0; t < configBridge.tabs.length; ++t)
+                        tabIds.push(configBridge.tabs[t].id)
+                    console.log("[verify] config bridge:", configBridge.report())
+                    console.log("[verify] config schema:", configBridge.schemaId,
+                                "| ABI:", configBridge.abiVersion,
+                                "| tabs:", configBridge.tabCount,
+                                "| fields:", configBridge.fieldCount,
+                                "| available:", configBridge.available,
+                                "| tab ids:", tabIds.join(","))
+                    console.log("[verify] config document:", configBridge.sourceText,
+                                "| live:", configBridge.documentLive,
+                                "| dirty:", configBridge.dirty,
+                                "| errors:", configBridge.errorCount,
+                                "| warnings:", configBridge.warningCount)
+                    settingsDialog.openDialog()
+                }
+                break
+            case 110:
+                dockLayout.captureRoot(verifyDir + "/61-settings-graphite.png")
+                console.log("[verify] settings graphite: open:", settingsDialog.visible,
+                            "| tab:", settingsDialog.activeTabId,
+                            "| fields in tab:", settingsDialog.activeTabFieldCount,
+                            "| advanced:", settingsDialog.activeAdvancedCount)
+                settingsDialog.closeDialog()
+                console.log("[verify] settings closed (graphite):",
+                            !settingsDialog.visible)
+                break
+            case 111:
+                Theme.style = Theme.Style.Glass
+                Theme.glassLevel = 2
+                settingsDialog.openDialog()
+                break
+            case 112:
+                dockLayout.captureRoot(verifyDir + "/62-settings-glass.png")
+                console.log("[verify] settings glass: open:", settingsDialog.visible,
+                            "| theme:", Theme.themeName)
+                settingsDialog.closeDialog()
+                console.log("[verify] settings closed (glass):",
+                            !settingsDialog.visible)
+                break
+            case 113:
+                Theme.style = Theme.Style.Broadcast
+                settingsDialog.openDialog()
+                break
+            case 114:
+                dockLayout.captureRoot(verifyDir + "/63-settings-broadcast.png")
+                console.log("[verify] settings broadcast: open:", settingsDialog.visible,
+                            "| theme:", Theme.themeName)
+                settingsDialog.closeDialog()
+                console.log("[verify] settings closed (broadcast):",
+                            !settingsDialog.visible)
+                break
+            case 115:
+                Theme.style = Theme.Style.Graphite
+                settingsDialog.openDialog()
+                configBridge.searchQuery = "bitrate"
+                console.log("[verify] settings search 'bitrate':",
+                            configBridge.filteredFields.length, "matches")
+                break
+            case 116:
+                // Search across tabs, then jump to the first hit.
+                {
+                    dockLayout.captureRoot(verifyDir + "/64-settings-search.png")
+                    var hits = configBridge.filteredFields
+                    console.log("[verify] settings search hits:",
+                                hits.length,
+                                "| first:", hits.length > 0 ? hits[0].path : "-",
+                                "| across tabs:",
+                                hits.length > 0 ? hits[0].tabLabel : "-")
+                    if (hits.length > 0)
+                        settingsDialog.jumpToField(hits[0])
+                    console.log("[verify] settings search jump: tab",
+                                settingsDialog.activeTabId,
+                                "| highlight:", settingsDialog.highlightPath,
+                                "| query cleared:", configBridge.searchQuery === "")
+                }
+                break
+            case 117:
+                // The jump selected the Stream tab and highlighted the row.
+                dockLayout.captureRoot(verifyDir + "/64b-settings-search-jump.png")
+                // An edit marks the window dirty; Revert restores the base.
+                {
+                    var beforeFps = configBridge.value("ui.max_fps")
+                    configBridge.setValue("ui.max_fps", 30)
+                    console.log("[verify] settings edit: ui.max_fps",
+                                beforeFps, "->", configBridge.value("ui.max_fps"),
+                                "| dirty:", configBridge.dirty,
+                                "| errors:", configBridge.errorCount,
+                                "| restart:", configBridge.restartNotice)
+                    configBridge.revert()
+                    console.log("[verify] settings revert: ui.max_fps",
+                                configBridge.value("ui.max_fps"),
+                                "| dirty:", configBridge.dirty,
+                                "| errors:", configBridge.errorCount)
+                }
+                break
+            case 118:
+                // Invalid values are rejected by the full-document validator
+                // with the field's own path, and block Apply.
+                {
+                    configBridge.verifySetValue("stream.service", "Not a service")
+                    configBridge.validate()
+                    console.log("[verify] settings invalid enum: stream.service",
+                                "| errors:", configBridge.errorCount,
+                                "| path:", configBridge.errors.length > 0
+                                          ? configBridge.errors[0].path : "-",
+                                "| message:", configBridge.errorAt("stream.service"))
+                    configBridge.revert()
+
+                    configBridge.verifySetValue("stream.encoder.encoder", "")
+                    configBridge.validate()
+                    console.log("[verify] settings required: stream.encoder.encoder=''",
+                                "| errors:", configBridge.errorCount,
+                                "| path:", configBridge.errors.length > 0
+                                          ? configBridge.errors[0].path : "-",
+                                "| message:", configBridge.errorAt(
+                                                "stream.encoder.encoder"))
+                    configBridge.revert()
+
+                    configBridge.verifySetValue("video.base_width", 99999)
+                    var report = configBridge.validate()
+                    console.log("[verify] settings invalid range: video.base_width=99999",
+                                "| ok:", report.ok,
+                                "| errors:", configBridge.errorCount,
+                                "| path:", configBridge.errors.length > 0
+                                          ? configBridge.errors[0].path : "-",
+                                "| message:", configBridge.errorAt("video.base_width"),
+                                "| canApply:", configBridge.canApply)
+                    var accepted = configBridge.apply()
+                    console.log("[verify] settings apply refused while invalid:",
+                                !accepted,
+                                "| state:", configBridge.applyState,
+                                "| text:", configBridge.applyText)
+                }
+                break
+            case 119:
+                // Apply is also refused while the engine is not running. Then
+                // a secret field is set and never echoed into the log.
+                {
+                    configBridge.revert()
+                    var forced = configBridge.verifySetEngineReady(false)
+                    var accepted = configBridge.apply()
+                    console.log("[verify] settings apply refused engine not running:",
+                                forced, "| refused:", !accepted,
+                                "| state:", configBridge.applyState,
+                                "| canApply:", configBridge.canApply)
+                    configBridge.verifySetEngineReady(true)
+                    configBridge.verifySetValue("stream.key",
+                                                "verify-sentinel-not-logged-7f3a")
+                    console.log("[verify] settings secret field:",
+                                configBridge.secretReport(),
+                                "| isSecret:", configBridge.isSecret("stream.key"),
+                                "| state:", configBridge.secretState("stream.key"))
+                    settingsDialog.selectTab("stream")
+                }
+                break
+            case 120:
+                // Secret rows are masked; the sentinel never appears in output.
+                {
+                    dockLayout.captureRoot(verifyDir + "/65-settings-secret-masked.png")
+                    console.log("[verify] settings stream tab:",
+                                settingsDialog.activeTabId,
+                                "| fields:", settingsDialog.activeTabFieldCount,
+                                "| secret state:", configBridge.secretState("stream.key"),
+                                "|", configBridge.secretReport())
+                    configBridge.revert()
+                    console.log("[verify] settings secret after revert:",
+                                configBridge.secretState("stream.key"),
+                                "| dirty:", configBridge.dirty)
+
+                    // Preset round-trip: save a document that differs from the
+                    // engine base, mutate, then load it back (no apply).
+                    root.verifyPresetName = "Verify Settings " + Date.now()
+                    root.verifyBaseFps = configBridge.value("ui.max_fps")
+                    root.verifyPresetFps = root.verifyBaseFps === 30 ? 60 : 30
+                    configBridge.setValue("ui.max_fps", root.verifyPresetFps)
+                    root.verifyWaitTicks = 0
+                    configBridge.savePreset(root.verifyPresetName)
+                    console.log("[verify] settings preset save requested:",
+                                root.verifyPresetName,
+                                "| ui.max_fps:", root.verifyPresetFps,
+                                "| store:", configBridge.presetPath)
+                }
+                break
+            case 121:
+                {
+                    if (configBridge.presetBusy && root.verifyWaitTicks < 30) {
+                        root.verifyWaitTicks += 1
+                        root.verifyStep = 120
+                        console.log("[verify] settings preset save waiting:",
+                                    configBridge.presetStatus)
+                    } else {
+                        console.log("[verify] settings preset saved:",
+                                    !configBridge.presetBusy,
+                                    "| count:", configBridge.presetCount,
+                                    "| status:", configBridge.presetStatus,
+                                    "| store:", configBridge.presetPath)
+                        configBridge.setValue("ui.max_fps", root.verifyBaseFps)
+                        console.log("[verify] settings before preset load: ui.max_fps",
+                                    configBridge.value("ui.max_fps"),
+                                    "| dirty:", configBridge.dirty)
+                        root.verifyWaitTicks = 0
+                        configBridge.loadPreset(root.verifyPresetName)
+                    }
+                }
+                break
+            case 122:
+                {
+                    if (configBridge.presetBusy && root.verifyWaitTicks < 30) {
+                        root.verifyWaitTicks += 1
+                        root.verifyStep = 121
+                        console.log("[verify] settings preset load waiting:",
+                                    configBridge.presetStatus)
+                    } else {
+                        console.log("[verify] settings preset loaded: ui.max_fps",
+                                    configBridge.value("ui.max_fps"),
+                                    "| expected:", root.verifyPresetFps,
+                                    "| dirty:", configBridge.dirty,
+                                    "| applyState:", configBridge.applyState,
+                                    "| applyText:", configBridge.applyText,
+                                    "| status:", configBridge.presetStatus)
+                        dockLayout.captureRoot(verifyDir + "/66-settings-preset-loaded.png")
+                        root.verifyWaitTicks = 0
+                        configBridge.deletePreset(root.verifyPresetName)
+                    }
+                }
+                break
+            case 123:
+                {
+                    if (configBridge.presetBusy && root.verifyWaitTicks < 30) {
+                        root.verifyWaitTicks += 1
+                        root.verifyStep = 122
+                        console.log("[verify] settings preset delete waiting:",
+                                    configBridge.presetStatus)
+                    } else {
+                        console.log("[verify] settings preset deleted:",
+                                    configBridge.presetCount === 0,
+                                    "| count:", configBridge.presetCount,
+                                    "| status:", configBridge.presetStatus)
+                        // Advanced disclosure + a generated list editor.
+                        settingsDialog.selectTab("recording")
+                        settingsDialog.advancedOpen = true
+                        console.log("[verify] settings advanced: tab:", settingsDialog.activeTabId,
+                                    "| open:", settingsDialog.advancedOpen,
+                                    "| advanced fields:", settingsDialog.activeAdvancedCount)
+                    }
+                }
+                break
+            case 124:
+                {
+                    dockLayout.captureRoot(verifyDir + "/67-settings-recording-advanced.png")
+                    console.log("[verify] settings recording advanced: fields:",
+                                settingsDialog.activeTabFieldCount,
+                                "| open:", settingsDialog.advancedOpen)
+                    settingsDialog.selectTab("link")
+                    configBridge.setValue("links", [{
+                        "enabled": false,
+                        "name": "Verify Link",
+                        "target": { "kind": "program" },
+                        "codec": { "codec": "jpeg", "quality": 80, "full_chroma": false },
+                        "width": 0,
+                        "height": 0,
+                        "fps": 0,
+                        "port": 0,
+                        "pin": "",
+                        "audio": true,
+                        "audio_track": 0
+                    }])
+                    var linkValue = configBridge.value("links")
+                    console.log("[verify] settings list fixture: links:",
+                                linkValue === undefined || linkValue === null
+                                    ? -1 : linkValue.length,
+                                "| errors:", configBridge.errorCount,
+                                "| path:", configBridge.errors.length > 0
+                                          ? configBridge.errors[0].path : "-")
+                }
+                break
+            case 125:
+                {
+                    dockLayout.captureRoot(verifyDir + "/68-settings-link-list.png")
+                    var linkValue = configBridge.value("links")
+                    console.log("[verify] settings link list: rows:",
+                                linkValue === undefined || linkValue === null
+                                    ? -1 : linkValue.length,
+                                "| errors:", configBridge.errorCount,
+                                "| message:", configBridge.errorAt("links"))
+                    configBridge.revert()
+                    // A successful async apply of the (unchanged) full document
+                    // proves the settings_applied path, not just the refusals.
+                    var acceptedApply = configBridge.apply()
+                    console.log("[verify] settings apply accepted:", acceptedApply,
+                                "| live:", configBridge.documentLive,
+                                "| dirty:", configBridge.dirty,
+                                "| errors:", configBridge.errorCount,
+                                "| state:", configBridge.applyState,
+                                "| text:", configBridge.applyText)
+                    root.verifyWaitTicks = 0
+                }
+                break
+            case 126:
+                {
+                    if (configBridge.busy && root.verifyWaitTicks < 30) {
+                        root.verifyWaitTicks += 1
+                        root.verifyStep = 125
+                        console.log("[verify] settings apply waiting:",
+                                    configBridge.applyState, configBridge.applyText)
+                    } else {
+                        console.log("[verify] settings apply completed:",
+                                    configBridge.applyState,
+                                    "| text:", configBridge.applyText,
+                                    "| dirty:", configBridge.dirty,
+                                    "| ui.max_fps:", configBridge.value("ui.max_fps"))
+                        settingsDialog.closeDialog()
+                        Theme.style = Theme.Style.Graphite
+                        console.log("[verify] settings closed:", !settingsDialog.visible,
+                                    "| dirty:", configBridge.dirty)
+                        console.log("[verify] settings evidence done | config:",
+                                    configBridge.available,
+                                    "| tabs:", configBridge.tabCount,
+                                    "| fields:", configBridge.fieldCount,
+                                    "| document:", configBridge.sourceText,
+                                    "| presets:", configBridge.presetCount)
+                        verifyTimer.stop()
+                        Qt.quit()
+                    }
+                }
                 break
             }
             root.verifyStep += 1
@@ -1950,5 +2292,11 @@ ApplicationWindow {
     // schema. View → Setup & Benchmark… opens it.
     SetupDialog {
         id: setupDialog
+    }
+
+    // Settings — generated from ferrous.config.schema/1. View → Settings… or
+    // Ctrl+, opens it. It is an in-window Popup, not a dock.
+    SettingsDialog {
+        id: settingsDialog
     }
 }

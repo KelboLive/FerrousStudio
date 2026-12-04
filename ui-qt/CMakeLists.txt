@@ -19,6 +19,15 @@ qt_policy(SET QTP0001 NEW)
 set(KDDW_QML_IMPORT_DIR "D:/build/kddw" CACHE PATH
     "Directory containing the com/kdab/dockwidgets QML module")
 
+# Qt's own QML modules (QtQuick.Dialogs, used by the Settings window) live in
+# <Qt prefix>/qml. A build-tree run reports QmlImportsPath as the build folder,
+# which only holds a partial copy, so remember the installation path and add it
+# as an import path when it exists. Deployed packages get the modules from
+# windeployqt and do not need this.
+get_filename_component(QT_QML_PREFIX "${Qt6_DIR}/../../.." ABSOLUTE)
+set(QT_QML_IMPORT_DIR "${QT_QML_PREFIX}/qml" CACHE PATH
+    "Directory containing Qt's qml modules")
+
 # Microsoft.Web.WebView2 native SDK (headers + loader). The spike already
 # downloaded and extracted the matching package; the Evergreen runtime is
 # installed on the machine. Only the loader DLL is shipped next to the exe.
@@ -62,6 +71,8 @@ qt_add_executable(ferrous_qt
     controlsbridge.cpp
     autotunebridge.h
     autotunebridge.cpp
+    configbridge.h
+    configbridge.cpp
     mixerbridge.h
     mixerbridge.cpp
     tiktokchatmodel.h
@@ -101,6 +112,10 @@ set(FERROUS_QML_FILES
     ControlsPanel.qml
     MixerPanel.qml
     SetupDialog.qml
+    SettingsDialog.qml
+    SettingsField.qml
+    SettingsListField.qml
+    SettingsDragSpin.qml
     StatsPanel.qml
     PerformancePanel.qml
     ChannelStrip.qml
@@ -141,6 +156,7 @@ target_include_directories(ferrous_qt PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/../crates/ferrous-tiktok-ffi/include"
     "${CMAKE_CURRENT_SOURCE_DIR}/../crates/ferrous-vst3-ffi/include"
     "${CMAKE_CURRENT_SOURCE_DIR}/../crates/ferrous-autotune-ffi/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../crates/ferrous-config-ffi/include"
 )
 
 target_link_libraries(ferrous_qt PRIVATE
@@ -166,6 +182,7 @@ target_compile_definitions(ferrous_qt PRIVATE
     NOMINMAX
     WIN32_LEAN_AND_MEAN
     KDDW_QML_IMPORT_DIR="${KDDW_QML_IMPORT_DIR}"
+    QT_QML_IMPORT_DIR="${QT_QML_IMPORT_DIR}"
 )
 
 # Stage the native/runtime payload beside the exe: the WebView2 loader, the
@@ -272,6 +289,24 @@ else()
     message(WARNING
         "ferrous_autotune_ffi.dll not built: Setup & Benchmark will report "
         "'Auto-tune bridge unavailable'. Run cargo build --release -p ferrous-autotune-ffi.")
+endif()
+
+# Configuration service (Settings window + presets). Loaded with QLibrary; a
+# missing DLL only disables Settings.
+set(FERROUS_CONFIG_FFI_DLL
+    "${CMAKE_CURRENT_SOURCE_DIR}/../target/release/ferrous_config_ffi.dll")
+if(EXISTS "${FERROUS_CONFIG_FFI_DLL}")
+    add_custom_command(TARGET ferrous_qt POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${FERROUS_CONFIG_FFI_DLL}"
+            "$<TARGET_FILE_DIR:ferrous_qt>/ferrous_config_ffi.dll"
+        COMMENT "Copying ferrous_config_ffi.dll next to ferrous_qt.exe"
+        VERBATIM
+    )
+else()
+    message(WARNING
+        "ferrous_config_ffi.dll not built: the Settings window will report "
+        "'config service unavailable'. Run cargo build --release -p ferrous-config-ffi.")
 endif()
 
 # Development-only VST3 bundle: the workspace's test effect is built by

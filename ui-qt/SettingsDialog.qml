@@ -1,0 +1,965 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Dialogs
+import QtQuick.Layouts
+
+// Settings — the 8-tab window generated from `ferrous.config.schema/1`.
+//
+// An in-window Popup (no native child HWNDs, no KDDW dock, no schema bump).
+// Every label, range, default, option and visibility rule comes from the config
+// service; QML only chooses a widget by `kind`. The document is the engine's
+// whole settings object; edits mutate it, Apply sends the whole document, and a
+// preset load only marks the window dirty.
+//
+// Type sizes are integers on purpose: Qt 6.8.3 qml.exe rejects fractional
+// font.pixelSize at load time.
+Popup {
+    id: settingsDialog
+
+    property string activeTabId: "general"
+    property bool advancedOpen: false
+    property string highlightPath: ""
+    property string pendingScrollPath: ""
+    property string presetName: "Preset"
+    property string lastActionText: ""
+
+    readonly property var activeTab: tabForId(activeTabId)
+    readonly property int activeTabFieldCount: fieldCountForTab(activeTab)
+    readonly property int activeAdvancedCount: advancedCountForTab(activeTab)
+    readonly property bool searching: configBridge.searchQuery.trim() !== ""
+
+    parent: Overlay.overlay
+    anchors.centerIn: parent
+    width: 720
+    height: 560
+    modal: true
+    dim: true
+    focus: true
+    padding: 0
+    closePolicy: Popup.CloseOnEscape
+    objectName: "settingsDialog"
+
+    onClosed: {
+        saveAsPopup.close()
+        highlightPath = ""
+    }
+
+    function openDialog() {
+        // Re-read the live document when there are no local edits; a dirty
+        // window is never overwritten just by reopening.
+        configBridge.refreshDocument(!configBridge.dirty)
+        activeTabId = configBridge.tabs.length > 0 ? configBridge.tabs[0].id : "general"
+        advancedOpen = false
+        highlightPath = ""
+        lastActionText = ""
+        configBridge.searchQuery = ""
+        searchField.text = ""
+        configBridge.refreshPresets()
+        open()
+        forceActiveFocus()
+    }
+
+    function closeDialog() {
+        close()
+    }
+
+    function tabForId(id) {
+        for (var i = 0; i < configBridge.tabs.length; ++i) {
+            if (configBridge.tabs[i].id === id)
+                return configBridge.tabs[i]
+        }
+        return null
+    }
+
+    function fieldCountForTab(tab) {
+        if (tab === null)
+            return 0
+        var count = 0
+        for (var g = 0; g < tab.groups.length; ++g)
+            count += tab.groups[g].fields.length
+        return count
+    }
+
+    function advancedCountForTab(tab) {
+        if (tab === null)
+            return 0
+        var count = 0
+        for (var g = 0; g < tab.groups.length; ++g) {
+            var fields = tab.groups[g].fields
+            for (var f = 0; f < fields.length; ++f) {
+                if (fields[f].advanced === true)
+                    count += 1
+            }
+        }
+        return count
+    }
+
+    function visibleFieldsForGroup(group) {
+        var out = []
+        if (group === undefined || group === null)
+            return out
+        for (var i = 0; i < group.fields.length; ++i) {
+            var field = group.fields[i]
+            if (field.advanced === true && !advancedOpen)
+                continue
+            out.push(field)
+        }
+        return out
+    }
+
+    function selectTab(id) {
+        activeTabId = id
+        advancedOpen = false
+        highlightPath = ""
+        configBridge.searchQuery = ""
+        searchField.text = ""
+        contentScroll.contentItem.contentY = 0
+    }
+
+    function jumpToField(field) {
+        if (field === undefined || field === null)
+            return
+        var target = configBridge.fieldForPath(field.path)
+        if (target === null || target.path === undefined) {
+            lastActionText = "No Settings row for " + field.path
+            return
+        }
+        activeTabId = target.tabId
+        if (target.advanced === true)
+            advancedOpen = true
+        highlightPath = target.path
+        configBridge.searchQuery = ""
+        searchField.text = ""
+        pendingScrollPath = target.path
+        scrollTimer.restart()
+    }
+
+    function jumpToPath(path) {
+        var target = configBridge.fieldForPath(path)
+        if (target === null || target.path === undefined) {
+            lastActionText = "No Settings row for " + path
+            return
+        }
+        jumpToField(target)
+    }
+
+    function allFieldRows() {
+        var rows = []
+        function walk(item) {
+            if (item === null || item === undefined)
+                return
+            var children = item.children
+            if (children === undefined)
+                return
+            for (var i = 0; i < children.length; ++i) {
+                var child = children[i]
+                if (child.isSettingsField === true)
+                    rows.push(child)
+                walk(child)
+            }
+        }
+        walk(contentColumn)
+        return rows
+    }
+
+    function scrollToPath(path) {
+        var rows = allFieldRows()
+        for (var i = 0; i < rows.length; ++i) {
+            if (rows[i].path === path) {
+                var y = rows[i].mapToItem(contentColumn, 0, 0).y
+                contentScroll.contentItem.contentY = Math.max(0, y - 14)
+                return true
+            }
+        }
+        return false
+    }
+
+    function urlToPath(url) {
+        var text = "" + url
+        if (text.indexOf("file:///") === 0)
+            text = text.substring(8)
+        else if (text.indexOf("file://") === 0)
+            text = text.substring(7)
+        try {
+            return decodeURIComponent(text)
+        } catch (error) {
+            return text
+        }
+    }
+
+    function presetNameAt(index) {
+        if (index < 0 || index >= configBridge.presets.length)
+            return ""
+        return configBridge.presets[index].name
+    }
+
+    function applyPresetToName() {
+        var name = presetCombo.currentText
+        if (name !== "")
+            configBridge.loadPreset(name)
+    }
+
+    Timer {
+        id: scrollTimer
+        interval: 40
+        repeat: false
+        onTriggered: {
+            if (!settingsDialog.scrollToPath(settingsDialog.pendingScrollPath))
+                settingsDialog.scrollToPath(settingsDialog.pendingScrollPath)
+        }
+    }
+
+    background: Rectangle {
+        color: Theme.surface
+        radius: Theme.radius
+        border.width: 1
+        border.color: Theme.border
+    }
+
+    contentItem: Item {
+        implicitWidth: 720
+        implicitHeight: 560
+
+        Column {
+            anchors.fill: parent
+            spacing: 0
+
+            // ------------------------------------------------------------ header
+            Item {
+                width: parent.width
+                height: 50
+
+                Column {
+                    anchors.left: parent.left
+                    anchors.leftMargin: 18
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: 1
+
+                    Text {
+                        text: "Settings"
+                        color: Theme.text
+                        font.family: Theme.displayFont
+                        font.pixelSize: 16
+                        font.bold: true
+                    }
+
+                    Text {
+                        text: "Generated from ferrous.config.schema/1  ·  "
+                              + configBridge.tabCount + " tabs  ·  "
+                              + configBridge.fieldCount + " fields"
+                        color: Theme.muted
+                        font.family: Theme.uiFont
+                        font.pixelSize: 9
+                    }
+                }
+
+                Row {
+                    anchors.right: parent.right
+                    anchors.rightMargin: 16
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: 6
+
+                    Rectangle {
+                        width: abiText.implicitWidth + 16
+                        height: 22
+                        radius: Theme.radiusSm
+                        color: Theme.panelFill
+                        border.width: 1
+                        border.color: Theme.border
+
+                        Text {
+                            id: abiText
+                            anchors.centerIn: parent
+                            text: "config " + (configBridge.abiVersion !== ""
+                                               ? configBridge.abiVersion : "unavailable")
+                            color: configBridge.available ? Theme.muted : Theme.warn
+                            font.family: Theme.monoFont
+                            font.pixelSize: 9
+                        }
+                    }
+
+                    FerrousButton {
+                        text: "Close"
+                        compact: true
+                        onClicked: settingsDialog.closeDialog()
+                    }
+                }
+            }
+
+            Rectangle {
+                width: parent.width
+                height: 1
+                color: Theme.lineSoft
+            }
+
+            // ------------------------------------------------------------ search
+            Item {
+                width: parent.width
+                height: 38
+
+                RowLayout {
+                    anchors.fill: parent
+                    anchors.leftMargin: 18
+                    anchors.rightMargin: 18
+                    spacing: 8
+
+                    TextField {
+                        id: searchField
+                        Layout.fillWidth: true
+                        implicitHeight: 26
+                        selectByMouse: true
+                        placeholderText: "Search every tab — label, help, keywords or path"
+                        font.family: Theme.uiFont
+                        font.pixelSize: 10
+                        color: Theme.text
+                        leftPadding: 8
+                        rightPadding: 8
+                        topPadding: 0
+                        bottomPadding: 0
+                        background: Rectangle {
+                            color: Theme.panelFill
+                            radius: Theme.radiusSm
+                            border.width: 1
+                            border.color: searchField.activeFocus ? Theme.accent : Theme.border
+                        }
+                        onTextChanged: {
+                            if (configBridge.searchQuery !== text)
+                                configBridge.searchQuery = text
+                        }
+                    }
+
+                    Text {
+                        visible: settingsDialog.searching
+                        text: configBridge.filteredFields.length + " match"
+                              + (configBridge.filteredFields.length === 1 ? "" : "es")
+                        color: Theme.muted
+                        font.family: Theme.monoFont
+                        font.pixelSize: 9
+                    }
+
+                    FerrousButton {
+                        text: "Clear"
+                        compact: true
+                        enabled: searchField.text !== ""
+                        onClicked: {
+                            searchField.text = ""
+                            configBridge.searchQuery = ""
+                        }
+                    }
+                }
+
+                Connections {
+                    target: configBridge
+                    function onSearchChanged() {
+                        if (configBridge.searchQuery === "" && searchField.text !== "")
+                            searchField.text = ""
+                    }
+                }
+            }
+
+            Rectangle {
+                width: parent.width
+                height: 1
+                color: Theme.lineSoft
+            }
+
+            // -------------------------------------------------------------- body
+            RowLayout {
+                width: parent.width
+                height: 375
+                spacing: 0
+                enabled: !configBridge.busy
+
+                // Tab rail: one button per schema tab.
+                Rectangle {
+                    Layout.preferredWidth: 138
+                    Layout.fillHeight: true
+                    color: Theme.chrome
+
+                    Column {
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.top: parent.top
+                        anchors.margins: 8
+                        spacing: 2
+
+                        Repeater {
+                            model: configBridge.tabs
+
+                            FerrousButton {
+                                required property var modelData
+
+                                width: parent.width
+                                height: 32
+                                text: modelData.label
+                                compact: true
+                                selected: settingsDialog.activeTabId === modelData.id
+                                onClicked: settingsDialog.selectTab(modelData.id)
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.bottom: parent.bottom
+                        anchors.margins: 12
+                        height: 1
+                        color: Theme.lineSoft
+                    }
+
+                    Text {
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.bottom: parent.bottom
+                        anchors.margins: 10
+                        text: configBridge.documentLive ? "live engine document"
+                                                         : "defaults (engine not running)"
+                        color: configBridge.documentLive ? Theme.faint : Theme.warn
+                        font.family: Theme.monoFont
+                        font.pixelSize: 8
+                        wrapMode: Text.WordWrap
+                    }
+                }
+
+                Rectangle {
+                    Layout.preferredWidth: 1
+                    Layout.fillHeight: true
+                    color: Theme.lineSoft
+                }
+
+                // Tab content or cross-tab search results.
+                ScrollView {
+                    id: contentScroll
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    clip: true
+                    contentWidth: availableWidth
+                    ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+                    ScrollBar.vertical.policy: ScrollBar.AsNeeded
+
+                    Column {
+                        id: contentColumn
+                        width: contentScroll.availableWidth
+                        spacing: 0
+
+                        // ---- search results
+                        Column {
+                            width: parent.width
+                            visible: settingsDialog.searching
+                            spacing: 0
+
+                            Repeater {
+                                model: configBridge.filteredFields
+
+                                Rectangle {
+                                    id: resultRow
+
+                                    required property var modelData
+                                    required property int index
+
+                                    width: contentColumn.width
+                                    height: 44
+                                    color: resultHover.hovered ? Theme.hoverSurface
+                                                               : index % 2 === 0 ? "transparent"
+                                                                                 : Theme.chrome
+
+                                    HoverHandler { id: resultHover }
+                                    TapHandler {
+                                        onTapped: settingsDialog.jumpToField(resultRow.modelData)
+                                    }
+
+                                    Column {
+                                        anchors.left: parent.left
+                                        anchors.right: parent.right
+                                        anchors.leftMargin: 14
+                                        anchors.rightMargin: 14
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        spacing: 1
+
+                                        Text {
+                                            width: parent.width
+                                            text: resultRow.modelData.tabLabel + "  /  "
+                                                  + resultRow.modelData.groupLabel + "  /  "
+                                                  + resultRow.modelData.path
+                                            color: Theme.faint
+                                            font.family: Theme.monoFont
+                                            font.pixelSize: 8
+                                            elide: Text.ElideRight
+                                        }
+
+                                        Text {
+                                            width: parent.width
+                                            text: resultRow.modelData.label
+                                            color: Theme.text
+                                            font.family: Theme.uiFont
+                                            font.pixelSize: 11
+                                            elide: Text.ElideRight
+                                        }
+                                    }
+                                }
+                            }
+
+                            Text {
+                                width: parent.width
+                                visible: configBridge.filteredFields.length === 0
+                                text: "No field matches '" + configBridge.searchQuery + "'."
+                                color: Theme.muted
+                                font.family: Theme.uiFont
+                                font.pixelSize: 11
+                                horizontalAlignment: Text.AlignHCenter
+                                topPadding: 28
+                            }
+                        }
+
+                        // ---- active tab
+                        Column {
+                            width: parent.width
+                            visible: !settingsDialog.searching
+                            spacing: 0
+
+                            Item {
+                                width: parent.width
+                                height: 34
+
+                                Text {
+                                    anchors.left: parent.left
+                                    anchors.leftMargin: 14
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: settingsDialog.activeTab !== null
+                                          ? settingsDialog.activeTab.label : ""
+                                    color: Theme.text
+                                    font.family: Theme.displayFont
+                                    font.pixelSize: 13
+                                    font.bold: true
+                                }
+
+                                Row {
+                                    anchors.right: parent.right
+                                    anchors.rightMargin: 14
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    spacing: 8
+
+                                    Text {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        text: settingsDialog.activeTabFieldCount + " field"
+                                              + (settingsDialog.activeTabFieldCount === 1 ? "" : "s")
+                                        color: Theme.faint
+                                        font.family: Theme.monoFont
+                                        font.pixelSize: 8
+                                    }
+
+                                    FerrousButton {
+                                        visible: settingsDialog.activeAdvancedCount > 0
+                                        text: settingsDialog.advancedOpen
+                                              ? "Hide advanced"
+                                              : "Show " + settingsDialog.activeAdvancedCount
+                                                + " advanced"
+                                        compact: true
+                                        selected: settingsDialog.advancedOpen
+                                        onClicked: settingsDialog.advancedOpen =
+                                                   !settingsDialog.advancedOpen
+                                    }
+                                }
+                            }
+
+                            Repeater {
+                                model: settingsDialog.activeTab !== null
+                                       ? settingsDialog.activeTab.groups : []
+
+                                Column {
+                                    id: groupSection
+                                    required property var modelData
+
+                                    width: contentColumn.width
+                                    spacing: 2
+                                    visible: settingsDialog.visibleFieldsForGroup(groupSection.modelData).length > 0
+
+                                    Item {
+                                        width: parent.width
+                                        height: 30
+
+                                        Text {
+                                            anchors.left: parent.left
+                                            anchors.leftMargin: 14
+                                            anchors.bottom: parent.bottom
+                                            anchors.bottomMargin: 3
+                                            text: Theme.uppercaseHeaders
+                                                  ? groupSection.modelData.label.toUpperCase()
+                                                  : groupSection.modelData.label
+                                            color: Theme.faint
+                                            font.family: Theme.uiFont
+                                            font.pixelSize: 9
+                                            font.letterSpacing: 1
+                                        }
+
+                                        Rectangle {
+                                            anchors.left: parent.left
+                                            anchors.right: parent.right
+                                            anchors.bottom: parent.bottom
+                                            anchors.leftMargin: 14
+                                            anchors.rightMargin: 14
+                                            height: 1
+                                            color: Theme.lineSoft
+                                            opacity: 0.6
+                                        }
+                                    }
+
+                                    Repeater {
+                                        model: settingsDialog.visibleFieldsForGroup(groupSection.modelData)
+
+                                        SettingsField {
+                                            required property var modelData
+
+                                            width: contentColumn.width
+                                            field: modelData
+                                            path: modelData.path
+                                            highlighted: settingsDialog.highlightPath === modelData.path
+                                                         || (settingsDialog.highlightPath !== ""
+                                                             && modelData.path.indexOf(
+                                                                 settingsDialog.highlightPath + ".") === 0)
+                                        }
+                                    }
+
+                                    Item { width: 1; height: 6 }
+                                }
+                            }
+
+                            Item { width: 1; height: 8 }
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                width: parent.width
+                height: 1
+                color: Theme.lineSoft
+            }
+
+            // ------------------------------------------------------------ footer
+            Item {
+                width: parent.width
+                height: 94
+
+                Column {
+                    anchors.fill: parent
+                    anchors.leftMargin: 18
+                    anchors.rightMargin: 18
+                    anchors.topMargin: 6
+                    anchors.bottomMargin: 6
+                    spacing: 3
+
+                    // Error summary + document actions.
+                    RowLayout {
+                        width: parent.width
+                        height: 28
+                        spacing: 6
+
+                        Text {
+                            visible: configBridge.errorCount > 0
+                            text: configBridge.errorCount + " error"
+                                  + (configBridge.errorCount === 1 ? "" : "s") + ":"
+                            color: Theme.warn
+                            font.family: Theme.uiFont
+                            font.pixelSize: 9
+                            font.bold: true
+                        }
+
+                        Row {
+                            Layout.fillWidth: true
+                            spacing: 10
+                            clip: true
+
+                            Repeater {
+                                model: configBridge.errors
+
+                                Text {
+                                    id: errorPath
+                                    required property var modelData
+                                    required property int index
+
+                                    visible: index < 3
+                                    text: modelData.path !== "" ? modelData.path : "document"
+                                    color: Theme.warn
+                                    font.family: Theme.monoFont
+                                    font.pixelSize: 9
+                                    elide: Text.ElideRight
+                                    width: Math.min(implicitWidth, 150)
+
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: settingsDialog.jumpToPath(errorPath.modelData.path)
+                                    }
+                                }
+                            }
+                        }
+
+                        Text {
+                            visible: configBridge.errorCount === 0
+                            Layout.fillWidth: true
+                            text: configBridge.restartNotice !== ""
+                                  ? configBridge.restartNotice
+                                  : configBridge.valid
+                                    ? "All values valid"
+                                    : "Checking…"
+                            color: configBridge.restartNotice !== "" ? Theme.accent : Theme.faint
+                            font.family: Theme.uiFont
+                            font.pixelSize: 9
+                            elide: Text.ElideRight
+                        }
+
+                        FerrousButton {
+                            text: "Restore defaults"
+                            compact: true
+                            enabled: !configBridge.busy
+                            onClicked: {
+                                configBridge.resetDefaults()
+                                settingsDialog.lastActionText = "document reset to schema defaults"
+                            }
+                        }
+
+                        FerrousButton {
+                            text: "Revert"
+                            compact: true
+                            enabled: configBridge.dirty && !configBridge.busy
+                            onClicked: {
+                                configBridge.revert()
+                                settingsDialog.lastActionText = "edits reverted"
+                            }
+                        }
+
+                        FerrousButton {
+                            text: configBridge.applyState === "applying" ? "Applying…" : "Apply"
+                            accent: true
+                            enabled: configBridge.canApply
+                            opacity: enabled ? 1.0 : 0.45
+                            onClicked: {
+                                settingsDialog.lastActionText = ""
+                                configBridge.apply()
+                            }
+                        }
+                    }
+
+                    Rectangle { width: parent.width; height: 1; color: Theme.lineSoft }
+
+                    // Presets: full settings documents, never applied on load.
+                    RowLayout {
+                        width: parent.width
+                        height: 26
+                        spacing: 6
+
+                        Text {
+                            text: "PRESET"
+                            color: Theme.faint
+                            font.family: Theme.uiFont
+                            font.pixelSize: 8
+                            font.letterSpacing: 1
+                        }
+
+                        ComboBox {
+                            id: presetCombo
+                            Layout.preferredWidth: 168
+                            implicitHeight: 24
+                            leftPadding: 8
+                            font.family: Theme.uiFont
+                            font.pixelSize: 9
+                            model: {
+                                var names = []
+                                for (var i = 0; i < configBridge.presets.length; ++i)
+                                    names.push(configBridge.presets[i].name)
+                                return names
+                            }
+                            currentIndex: count > 0 ? 0 : -1
+                            background: Rectangle {
+                                color: Theme.panelFill
+                                radius: Theme.radiusSm
+                                border.width: 1
+                                border.color: presetCombo.activeFocus ? Theme.accent
+                                                                      : Theme.border
+                            }
+                            contentItem: Text {
+                                text: presetCombo.displayText !== ""
+                                      ? presetCombo.displayText : "No presets"
+                                color: Theme.text
+                                font: presetCombo.font
+                                elide: Text.ElideRight
+                                verticalAlignment: Text.AlignVCenter
+                            }
+                        }
+
+                        FerrousButton {
+                            text: "Load"
+                            compact: true
+                            enabled: configBridge.presetCount > 0 && !configBridge.presetBusy && !configBridge.busy
+                            onClicked: settingsDialog.applyPresetToName()
+                        }
+
+                        FerrousButton {
+                            text: "Save as…"
+                            compact: true
+                            enabled: !configBridge.presetBusy && !configBridge.busy
+                            onClicked: {
+                                settingsDialog.presetName =
+                                        "Preset " + (configBridge.presetCount + 1)
+                                saveAsPopup.open()
+                            }
+                        }
+
+                        FerrousButton {
+                            text: "Delete"
+                            compact: true
+                            enabled: configBridge.presetCount > 0 && !configBridge.presetBusy && !configBridge.busy
+                            onClicked: {
+                                var name = settingsDialog.presetNameAt(presetCombo.currentIndex)
+                                if (name !== "")
+                                    configBridge.deletePreset(name)
+                            }
+                        }
+
+                        FerrousButton {
+                            text: "Import…"
+                            compact: true
+                            enabled: !configBridge.presetBusy && !configBridge.busy
+                            onClicked: importDialog.open()
+                        }
+
+                        FerrousButton {
+                            text: "Export…"
+                            compact: true
+                            enabled: configBridge.presetCount > 0 && !configBridge.presetBusy && !configBridge.busy
+                            onClicked: exportDialog.open()
+                        }
+
+                        Text {
+                            Layout.fillWidth: true
+                            text: configBridge.presetStatus
+                            color: configBridge.presetStatus.indexOf("failed") >= 0
+                                   ? Theme.warn : Theme.faint
+                            font.family: Theme.uiFont
+                            font.pixelSize: 9
+                            elide: Text.ElideRight
+                        }
+                    }
+
+                    Text {
+                        width: parent.width
+                        text: settingsDialog.lastActionText !== ""
+                              ? settingsDialog.lastActionText
+                              : configBridge.applyText !== ""
+                                ? configBridge.applyText
+                                : configBridge.sourceText
+                        color: configBridge.applyState === "failed"
+                               || configBridge.applyState === "refused"
+                               ? Theme.warn : Theme.faint
+                        font.family: Theme.uiFont
+                        font.pixelSize: 9
+                        elide: Text.ElideRight
+                    }
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- save as
+    Popup {
+        id: saveAsPopup
+
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: 320
+        height: 132
+        modal: true
+        dim: true
+        focus: true
+        padding: 0
+        closePolicy: Popup.CloseOnEscape
+
+        background: Rectangle {
+            color: Theme.surface
+            radius: Theme.radiusSm
+            border.width: 1
+            border.color: Theme.border
+        }
+
+        contentItem: Column {
+            anchors.fill: parent
+            anchors.margins: 14
+            spacing: 8
+
+            Text {
+                text: "Save the current settings as a preset"
+                color: Theme.text
+                font.family: Theme.uiFont
+                font.pixelSize: 11
+            }
+
+            TextField {
+                id: presetNameField
+                width: parent.width
+                implicitHeight: 26
+                font.family: Theme.uiFont
+                font.pixelSize: 10
+                color: Theme.text
+                selectByMouse: true
+                background: Rectangle {
+                    color: Theme.panelFill
+                    radius: Theme.radiusSm
+                    border.width: 1
+                    border.color: presetNameField.activeFocus ? Theme.accent : Theme.border
+                }
+                onTextChanged: settingsDialog.presetName = text
+            }
+
+            Row {
+                spacing: 8
+                anchors.right: parent.right
+
+                FerrousButton {
+                    text: "Cancel"
+                    compact: true
+                    onClicked: saveAsPopup.close()
+                }
+
+                FerrousButton {
+                    text: "Save"
+                    compact: true
+                    accent: true
+                    onClicked: {
+                        if (settingsDialog.presetName.trim() !== "")
+                            configBridge.savePreset(settingsDialog.presetName)
+                        saveAsPopup.close()
+                    }
+                }
+            }
+        }
+
+        onOpened: {
+            presetNameField.text = settingsDialog.presetName
+            presetNameField.forceActiveFocus()
+            presetNameField.selectAll()
+        }
+    }
+
+    FileDialog {
+        id: importDialog
+        title: "Import presets"
+        fileMode: FileDialog.OpenFile
+        nameFilters: ["Preset files (*.json)", "All files (*)"]
+        onAccepted: configBridge.importPreset(settingsDialog.urlToPath(selectedFile))
+    }
+
+    FileDialog {
+        id: exportDialog
+        title: "Export preset"
+        fileMode: FileDialog.SaveFile
+        defaultSuffix: "json"
+        nameFilters: ["Preset files (*.json)", "All files (*)"]
+        onAccepted: {
+            var name = settingsDialog.presetNameAt(presetCombo.currentIndex)
+            if (name !== "")
+                configBridge.exportPreset(settingsDialog.urlToPath(selectedFile), name)
+        }
+    }
+}

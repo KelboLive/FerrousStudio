@@ -194,7 +194,23 @@ copy /Y target\release\ferrous_autotune_ffi.dll ui-qt\build\
 ```
 
 CMake copies it when present and `package-qt.ps1` stages and checks it with the
-other three FFI DLLs.
+other FFI DLLs.
+
+The Settings window needs `ferrous_config_ffi.dll` beside the exe (loaded with
+`QLibrary`, so a missing copy only disables Settings). Header:
+`crates/ferrous-config-ffi/include/ferrous_config.h`:
+
+```bat
+cargo build --release -p ferrous-config-ffi
+copy /Y target\release\ferrous_config_ffi.dll ui-qt\build\
+```
+
+CMake copies it when present; `package-qt.ps1` requires, stages and asserts it
+and checks the staged process loaded it. `SettingsDialog.qml` imports
+`QtQuick.Dialogs`, so the package also needs `qml\QtQuick\Dialogs\qmldir`
+(windeployqt deploys it). When running directly from the build tree, main.cpp
+adds the compile-time `QT_QML_IMPORT_DIR` (`<Qt prefix>/qml`) because
+`QmlImportsPath` points at the build folder and holds only a partial copy.
 
 ## Deploy and run
 
@@ -1521,6 +1537,184 @@ or temp clip is created by a verify run.
   the chosen `rationale` during review; today Apply updates both encoders and
   the output size in one step.
 
+## Settings window (generated from the config schema)
+
+`SettingsDialog.qml` is the 8-tab Settings window (720×560), generated at
+runtime from `ferrous.config.schema/1`. It is an in-window QML `Popup` in the
+main window's overlay layer: no KDDW dock, no native child HWND and no schema
+bump. **View → Settings…** or **Ctrl+,** opens it; **Setup & Benchmark…** sits
+next to it in the same menu.
+
+`configbridge.{h,cpp}` (`ferrous_config_ffi.dll`, loaded with `QLibrary`,
+context property `configBridge`) is the only consumer of the config service:
+
+| Piece | Role |
+|---|---|
+| `ConfigBridge` | schema → `tabs`/`allFields`, dotted-path `value`/`setValue`, `dirty`/`revert`/`resetDefaults`, full-document `validate`/`apply`, preset CRUD on a one-thread pool |
+| `SettingsDialog.qml` | tab rail, cross-tab search, groups, advanced disclosure, footer errors + presets |
+| `SettingsField.qml` | one field row; widget by schema `kind`; `visible_when`; secret masking |
+| `SettingsListField.qml` | list records (destinations / hotkeys / links), loaded by URL so the two components do not form a QML type cycle |
+| `SettingsDragSpin.qml` | integer/float editor with min/max/step/unit (Qt Quick `SpinBox` is integer-only) |
+
+The schema is the source of truth: labels, help, ranges, steps, units,
+defaults, enum options, keyword search text, `advanced`, `affects`, `visible_when`
+and `secret` all come from the service. QML never duplicates a range or an
+option list. `fields(tabId)` returns a tab's fields; `allFields` carries
+`tabId`/`tabLabel`/`groupId`/`groupLabel` for the search results and the error
+jump. `searchQuery`/`filteredFields` filter on path, label, help and keywords.
+
+### Document, validation and apply (binding)
+
+1. The base document is `EngineBridge::settingsJson()`
+   (`ferrous_engine_settings_json`), read when the bridge starts (if the engine
+   is ready), when Settings opens without local edits, and when the engine
+   becomes ready. Without a running engine the window shows a document built
+   **only** from schema defaults and marks it `defaults (engine not running)`.
+2. Edits mutate a copy through `setValue(path, value)`. The value is coerced by
+   the schema `kind` but is not clamped or enum-checked: `validate()` is what
+   reports a bad value, so an out-of-range or non-option value is visible and
+   blocks Apply with the field's own path.
+3. Every edit runs `ferrous_config_validate_json` on the **whole document**
+   (never a bare patch) and exposes `errors`/`warnings`; `errorAt(path)` marks
+   the row and the footer chips jump to the field. `$context` is not sent: a
+   missing stream key or recording folder is therefore a warning until the user
+   actually starts something.
+4. `apply()` is refused while the config service is unavailable, while an apply
+   is in flight, while the document is not live, while the engine is not
+   running, or while any error exists. On success it queues the full document
+   with `ferrous_engine_apply_settings_async` and surfaces
+   `settings_applied` / `settings_failed`; a successful apply snapshots the
+   document as the new base. Fields with `affects: restart` only produce a
+   footer warning (`restartNotice`), never a block.
+5. `Revert` restores the base; `Restore defaults` overwrites every schema field
+   with its schema `default` and leaves leaves outside the schema (mixer, dock
+   layout, soundboard) untouched, so Apply cannot silently reset unrelated
+   state.
+
+### Presets
+
+Presets are full settings documents stored by the config service. The bridge
+uses `ferrous_config_presets_json`, `_preset_save`, `_preset_load`,
+`_preset_delete`, `_preset_import` and `_preset_export`, and frees every returned
+string with `ferrous_config_string_free`.
+
+- The calls rewrite one bounded file, so they run on a one-thread `QThreadPool`
+  and report back through `presetResult(operation, ok, detail)`. A failed call
+  reads `ferrous_config_last_error()` immediately (success does not clear it).
+- **Load only replaces the in-memory document and marks it dirty; it never
+  applies.** Apply stays a separate, explicit press.
+- The service stores presets **without secrets**. Loading merges the current
+  document's secret values back (stream key, destination keys, PINs, remote
+  password), so a preset cannot blank a live credential.
+- Save as…, Load, Delete, Import… and Export… are in the footer; the native
+  pickers are Qt Quick `FileDialog`s. Evidence runs point `FERROUS_CONFIG_DIR`
+  at `<verify-dir>/config`, never at the user profile.
+
+### Secrets
+
+Fields with `secret: true` (`stream.key`, `remote.password`, destination keys,
+Link PINs) render as `TextField` with `TextInput.Password` and a `KEY` chip. The
+bridge never logs a value: `report()` has counts and paths only, and
+`secretReport()` states `masked (set|empty)` plus a leak check that searches the
+diagnostics for the value. `--verify` sets a sentinel, proves it is masked and
+absent from the log, then reverts it.
+
+### Widgets by schema kind
+
+| `kind` | Widget |
+|---|---|
+| `bool` | `CheckBox` (On/Off) |
+| `int` / `float` | `SettingsDragSpin` with `min`/`max`/`step`/`unit` |
+| `text` / `path` | `TextField`; `path` adds **Browse…** (`FolderDialog` for folder-like paths, `FileDialog` otherwise) |
+| `enum` | `ComboBox` from `options`; an `options_source` enum is an editable field because the service does not enumerate devices/encoders |
+| `multiselect` | one checkable row per bit mask option |
+| `color` | swatch + `ColorDialog` + hex field |
+| `size` | enabled switch + two spins (min/max are `[w,h]` pairs) |
+| `list` | `SettingsListField`: record cards, add/remove, per-record `SettingsField` |
+| `object` | JSON text area with an **Apply JSON** button (the service validates the tagged union) |
+
+Advanced fields are collapsed behind the tab's **Show N advanced** toggle;
+`visible_when` conditions re-evaluate against the document (or the record inside
+a list). Type sizes are integers: Qt 6.8.3 `qml.exe` rejects fractional
+`font.pixelSize`.
+
+### Build and packaging
+
+The config service is a release cdylib like the other FFI crates:
+
+```bat
+cargo build --release -p ferrous-config-ffi
+copy /Y target\release\ferrous_config_ffi.dll ui-qt\build\
+```
+
+CMake also copies it post-build when present; `tools/package-qt.ps1` requires,
+stages and asserts `ferrous_config_ffi.dll`, and the staged smoke launch checks
+that the process loaded it from the staging folder (same pattern as the other
+four DLLs). The Settings window imports `QtQuick.Dialogs` (native Browse/Import/
+Export pickers), so the package check also asserts
+`qml\QtQuick\Dialogs\qmldir`. A build-tree run adds the compile-time
+`QT_QML_IMPORT_DIR` (`<Qt prefix>/qml`) because `QmlImportsPath` resolves to the
+build folder and only has a partial copy; `windeployqt --qmldir ui-qt` deploys
+the real module.
+
+### Offline evidence
+
+`--verify` cases 109–123 cover the window:
+
+- `61-settings-graphite.png`, `62-settings-glass.png`,
+  `63-settings-broadcast.png` — the dialog open in each theme (closed and
+  reopened between shots).
+- `64-settings-search.png` — `bitrate` across tabs (7 matches), then a jump to
+  the first hit with the query cleared and the field highlighted.
+- `64b-settings-search-jump.png` — the Stream tab after the jump, with the
+  matching rate-control row highlighted.
+- `65-settings-secret-masked.png` — the Stream tab with a sentinel stream key
+  shown as bullets; the log proves it is not in the diagnostics.
+- `66-settings-preset-loaded.png` — a saved preset loaded back into the
+  document (`ui.max_fps` 30 restored), dirty, Apply still un-pressed.
+- `67-settings-recording-advanced.png` — the Recording tab with the advanced
+  disclosure open (encoder preset, keyframe, B-frames, custom FFmpeg args).
+- `68-settings-link-list.png` — the generated Ferrous Link list editor with one
+  record (target/codec objects, PIN secret, add/remove).
+
+The log also records: 8 tabs / 64 fields / schema id / ABI; the live document
+source; a value edit making the window dirty followed by Revert restoring it;
+`video.base_width=99999` rejected with the field's path and Apply refused; Apply
+refused with the engine reported not running; preset save → mutate → load
+round-trip with `applyState=idle`; and preset delete returning the store to
+zero. A final `apply()` of the unchanged, validated document completes through
+`ferrous_engine_apply_settings_async` (`settings_applied`, `applyState=applied`,
+`dirty=false`), so both the refusal and the success paths are covered. The
+`verifySetEngineReady`/`verifySetValue` helpers only act with
+`setVerifyMode(true)`.
+
+### What Settings still lacks (schema gaps)
+
+- **`options_source` choices are not exposed.** `stream.encoder.encoder`,
+  `stream.encoder.preset`, `audio.desktop_device`, `audio.mic_device`,
+  `audio.monitor_device` and the hotkey scene/source/channel fields name a
+  source (`probe.encoders`, `audio.input_devices`, `scenes`, …) but the config
+  service has no call that lists the values. The window therefore shows an
+  editable field with the current value instead of inventing a list; wiring
+  those lists needs an FFI surface (engine probe/audio enumeration) or a
+  schema-provided option query.
+- **`kind: path` does not say file vs folder.** The window uses a folder picker
+  for names ending in folder/dir (`record.folder`) and a file picker otherwise
+  (`ffmpeg_path`); a schema `path` role would remove the heuristic.
+- **`kind: object` has no sub-schema.** Link `target`/`codec` are tagged unions
+  documented only in the field `help`, so they are edited as validated JSON
+  rather than a structured editor.
+- **Optional `enum` null meaning is not described.** For the audio device
+  fields the schema says `optional` but not that null means “follow Windows”;
+  the UI shows an empty editable value.
+- **No per-field `depends_on` for a reset** and no unit for some counts (e.g.
+  Link port 0 = automatic is in `help`). No color field exists yet in the
+  schema, so the `color` branch is implemented but unexercised.
+- Not in this pass: the uninstaller manifest (`ferrous_config_cleanup_json`),
+  redaction preview, profile switching, and a “reload from engine” button
+  separate from Revert. The preset store is a single file and is shared with
+  any other window by the service.
+
 ## Engine DLL lookup order
 
 `EngineBridge` checks, in order:
@@ -1731,7 +1925,12 @@ covers Controls/Mixer (panel captures, replay pending transition, invalid stream
 JSON rejection, fader round-trip) and Setup & Benchmark: bridge availability and
 config, the event-kind mapping, a real disabled auto-tune run, an invalid config
 rejection, a fixture result through the parser, Apply refused while the engine
-is not running, and the dialog open in the three themes.
+is not running, and the dialog open in the three themes. It finally covers the
+Settings window (schema availability, search across tabs, edit/dirty/Revert,
+invalid-value rejection, Apply refused while invalid and while the engine is not
+running, masked secret, preset save → mutate → load without Apply) and captures
+it in all three themes. The Settings details are in “Settings window (generated
+from the config schema)”.
 `--verify-restore` is a **fresh process** that loads that envelope and captures
 the restored workspace, then reopens Soundboard, both TikTok docks and VST3 to
 show the pads, `tiktok.json` and `vst3-state.json` loaded from disk. `--verify-bad` loads a
@@ -2214,6 +2413,14 @@ ui-qt/
   autotunebridge.h/.cpp    ferrous_autotune_ffi.dll binding: 30 Hz poll + queued
                            notify wake, phase/progress mapping, result table,
                            settings patch through apply_settings_async
+  configbridge.h/.cpp      ferrous_config_ffi.dll binding: schema/index, document
+                           value/setValue, full-document validate/apply, preset pool
+  SettingsDialog.qml       Settings popup: tab rail, cross-tab search, groups,
+                           advanced disclosure, footer errors + preset controls
+  SettingsField.qml        one schema field row; widget by kind, visible_when,
+                           secret masking, Browse, object JSON
+  SettingsListField.qml    generated list records (destinations/hotkeys/links)
+  SettingsDragSpin.qml     int/float editor with min/max/step/unit
   StatsPanel.qml           Stats placeholder dock (render/present/encode counters)
   PerformancePanel.qml     Performance placeholder dock (CPU/GPU/disk bars)
   FerrousButton.qml        flat button with HoverHandler + 90 ms animation
@@ -2299,9 +2506,14 @@ ui-qt/
   ~5 s mid-start in this environment; 53 ms when idle). Correctness is
   preserved; a background destroy plus a "restarting" placeholder would keep
   the UI animating during that join.
-- Settings are the engine defaults, recorded to `%TEMP%` and pushed back; the
-  shell does not read `%APPDATA%\Ferrous Studio` yet. The egui and Qt shells
-  must not share a live profile once real profile loading lands.
+- Settings: the window reads and writes the **live engine document**
+  (`ferrous_engine_settings_json`) and applies the whole document through the
+  async path. Presets are stored by the config service in
+  `%APPDATA%\Ferrous Studio\settings-presets.json` (or `FERROUS_CONFIG_DIR`);
+  the Qt shell still does not load the live `settings.json` file or a profile
+  itself, so the egui and Qt shells must not share a live profile once real
+  profile loading lands. The remaining schema gaps (options sources, file vs
+  folder paths, object sub-schemas) are listed in “What Settings still lacks”.
 - **Soundboard has no audio backend yet.** `padTriggered` / `padReleased` /
   `stopAllRequested` only log and update the status bar; pad edits persist to
   `%TEMP%\ferrous-qt-soundboard.json` (or the verify dir). No sound is played,

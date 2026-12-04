@@ -28,6 +28,7 @@ Rectangle {
     signal restoreLayoutRequested()
     signal resetLayoutRequested()
     signal setupRequested()
+    signal settingsRequested()
 
     function openViewMenu() {
         viewMenu.open()
@@ -275,6 +276,11 @@ Rectangle {
                     radius: Theme.radiusSm
                     border.width: 1
                     border.color: Theme.border
+                }
+
+                MenuItem {
+                    text: "Settings…"
+                    onTriggered: root.settingsRequested()
                 }
 
                 MenuItem {

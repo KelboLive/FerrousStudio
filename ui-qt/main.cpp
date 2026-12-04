@@ -1,5 +1,6 @@
 #include "docklayoutcontroller.h"
 #include "autotunebridge.h"
+#include "configbridge.h"
 #include "controlsbridge.h"
 #include "enginebridge.h"
 #include "mixerbridge.h"
@@ -20,6 +21,7 @@
 #include <QFont>
 #include <QFontDatabase>
 #include <QGuiApplication>
+#include <QLibraryInfo>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickStyle>
@@ -330,6 +332,25 @@ int main(int argc, char *argv[])
             << "autotune detail:"
             << autotune.detail().split(QLatin1Char('\n')).constFirst();
 
+    // Configuration service: the schema, validation and preset store behind the
+    // Settings window. Evidence runs keep the preset file inside the verify
+    // directory, never in the user's %APPDATA% profile. Set before the bridge
+    // constructor, which loads the preset list.
+    if (restoreMode || benchMode) {
+        const QString configDir = QDir(verifyDir).filePath(QStringLiteral("config"));
+        qputenv("FERROUS_CONFIG_DIR", QDir::toNativeSeparators(configDir).toUtf8());
+        qInfo().noquote() << "config dir:" << QDir::toNativeSeparators(configDir);
+    }
+    ConfigBridge config(&bridge);
+    config.setVerifyMode(verifyMode);
+    qInfo().noquote() << "config status:" << (config.available() ? "available" : "unavailable")
+                      << "| path:" << config.libraryPath() << "| ABI:" << config.abiVersion()
+                      << "| schema:" << config.schemaId() << "| tabs:" << config.tabCount()
+                      << "| fields:" << config.fieldCount();
+    if (!config.available())
+        qInfo().noquote() << "config detail:"
+                          << config.detail().split(QLatin1Char('\n')).constFirst();
+
     QQmlApplicationEngine qml;
 
     // KDDockWidgets' shared QtQuick build ships the com/kdab/dockwidgets QML
@@ -344,7 +365,23 @@ int main(int argc, char *argv[])
     kddwImportPaths.removeDuplicates();
     for (const QString &path : kddwImportPaths)
         qml.addImportPath(path);
+    // QtQuick.Dialogs (Settings Browse / preset import/export) lives in the Qt
+    // installation's qml directory. A build-tree run resolves QmlImportsPath to
+    // the build folder, which only has a partial copy, so add the compile-time
+    // installation path first when it exists. Deployed packages get it from
+    // windeployqt.
+    const QString qtQmlPrefix = QString::fromLatin1(QT_QML_IMPORT_DIR);
+    if (QFileInfo::exists(qtQmlPrefix + QStringLiteral("/QtQuick/Dialogs/qmldir")))
+        qml.addImportPath(qtQmlPrefix);
+    const QString qtQmlImports = QLibraryInfo::path(QLibraryInfo::QmlImportsPath);
+    if (!qtQmlImports.isEmpty())
+        qml.addImportPath(qtQmlImports);
     qInfo().noquote() << "KDDW import paths:" << kddwImportPaths.join(", ");
+    qInfo().noquote() << "Qt QML import path:" << QDir::toNativeSeparators(qtQmlImports);
+    qInfo().noquote() << "Qt QML prefix:" << QDir::toNativeSeparators(qtQmlPrefix)
+                      << "| dialogs:"
+                      << QFileInfo::exists(qtQmlPrefix
+                                           + QStringLiteral("/QtQuick/Dialogs/qmldir"));
 
     KDDockWidgets::QtQuick::Platform::instance()->setQmlEngine(&qml);
 
@@ -364,6 +401,7 @@ int main(int argc, char *argv[])
     qml.rootContext()->setContextProperty(QStringLiteral("tiktokChat"), tiktok.chatModel());
     qml.rootContext()->setContextProperty(QStringLiteral("vst3Bridge"), &vst3);
     qml.rootContext()->setContextProperty(QStringLiteral("autotuneBridge"), &autotune);
+    qml.rootContext()->setContextProperty(QStringLiteral("configBridge"), &config);
     qml.rootContext()->setContextProperty(QStringLiteral("verifyMode"), verifyMode);
     qml.rootContext()->setContextProperty(QStringLiteral("verifyRestoreMode"),
                                           verifyRestoreMode);
