@@ -251,6 +251,7 @@ void EngineBridge::reset()
     m_previewDisable = nullptr;
     m_previewAcquire = nullptr;
     m_previewRelease = nullptr;
+    m_previewSetConfig = nullptr;
     m_streamStart = nullptr;
     m_streamStop = nullptr;
     m_recordStart = nullptr;
@@ -506,6 +507,8 @@ void EngineBridge::probe()
         m_library->resolve("ferrous_preview_shared_acquire"));
     m_previewRelease = reinterpret_cast<PreviewSharedReleaseFn>(
         m_library->resolve("ferrous_preview_shared_release"));
+    m_previewSetConfig = reinterpret_cast<PreviewSetConfigFn>(
+        m_library->resolve("ferrous_preview_set_config"));
     m_streamStart = reinterpret_cast<StreamStartFn>(
         m_library->resolve("ferrous_stream_start"));
     m_streamStop = reinterpret_cast<StreamStopFn>(
@@ -608,6 +611,7 @@ void EngineBridge::probe()
         {"ferrous_preview_shared_disable", m_previewDisable != nullptr, false},
         {"ferrous_preview_shared_acquire", m_previewAcquire != nullptr, false},
         {"ferrous_preview_shared_release", m_previewRelease != nullptr, false},
+        {"ferrous_preview_set_config", m_previewSetConfig != nullptr, false},
         {"ferrous_stream_start", m_streamStart != nullptr, false},
         {"ferrous_stream_stop", m_streamStop != nullptr, false},
         {"ferrous_record_start", m_recordStart != nullptr, false},
@@ -712,6 +716,10 @@ void EngineBridge::probe()
     qInfo().noquote() << "[engine] shared preview entry points:"
                       << (previewSharedResolved() ? "supported/enable/disable/acquire/release"
                                                   : "MISSING (local producer fallback)");
+    qInfo().noquote() << "[engine] CPU preview config entry point:"
+                      << (m_previewSetConfig != nullptr
+                              ? "ferrous_preview_set_config (off while the ring is the source)"
+                              : "MISSING (the engine keeps composing its default CPU preview)");
     qInfo().noquote() << "[engine] stream output entry points:"
                       << (streamOutputAvailable() ? "start/stop" : "MISSING");
     qInfo().noquote() << "[engine] output entry points:"
@@ -2682,6 +2690,26 @@ int EngineBridge::previewSharedDisable()
     if (m_engine == nullptr || m_previewDisable == nullptr)
         return FERROUS_E_UNSUPPORTED;
     return m_previewDisable(m_engine);
+}
+
+int EngineBridge::previewSetConfig(bool main, bool vertical, quint32 widthPx,
+                                   quint32 verticalWidthPx, quint32 maxFps)
+{
+    QMutexLocker lock(&m_engineMutex);
+    if (m_engine == nullptr || m_previewSetConfig == nullptr)
+        return FERROUS_E_UNSUPPORTED;
+    FerrousPreviewConfig config{};
+    config.struct_size = sizeof(FerrousPreviewConfig);
+    // 16:9 hints, only used when a canvas is enabled; the engine rounds the
+    // width to 64 px (preview.rs:131-138).
+    config.width = 16;
+    config.height = 9;
+    config.width_px = widthPx;
+    config.vertical_width_px = verticalWidthPx;
+    config.main = main ? 1 : 0;
+    config.vertical = vertical ? 1 : 0;
+    config.max_fps = maxFps;
+    return m_previewSetConfig(m_engine, &config);
 }
 
 int EngineBridge::previewSharedAcquire(FerrousSharedPreview *out)

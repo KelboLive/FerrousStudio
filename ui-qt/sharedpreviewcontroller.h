@@ -130,6 +130,14 @@ private slots:
     void foldGpuState();
 
 private:
+    // Whether the engine still needs to compose/read back a CPU preview for
+    // this shell. Off while the shared ring is the source: the pane draws that
+    // texture and nobody reads the 1280-px BGRA frame. On again before any
+    // path that actually needs CPU frames (the local producer, a native
+    // child-HWND fallback, a disabled preview, or an unsupported ring).
+    void applyCpuPreview(bool wanted, bool force = false);
+    bool ringIsSource() const;
+
     EngineBridge *m_bridge = nullptr;
     VideoProducer *m_local = nullptr;
     EnginePreviewSource *m_engine = nullptr;
@@ -155,4 +163,9 @@ private:
     QString m_gpuBannerDetail;
     quint64 m_verifySerial = 0;
     bool m_verifyGpuHold = false;
+
+    // Last CPU preview state sent to the engine: -1 unknown/needs re-send,
+    // 0 off, 1 on, -2 the DLL has no ferrous_preview_set_config.
+    int m_cpuPreview = -1;
+    quint64 m_cpuPreviewEpoch = 0;
 };

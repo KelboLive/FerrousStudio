@@ -191,6 +191,17 @@ public:
     int previewSharedAcquire(FerrousSharedPreview *out);
     int previewSharedRelease(quint64 generation);
 
+    // Tells the engine which CPU preview canvases the shell still reads.
+    // `ferrous_preview_set_config` runs the 1280-px compose pass, the BGRA
+    // read-back and the frame notification for every enabled canvas, every
+    // frame (preview.rs:131-138, engine lib.rs:3827-3828). The Qt pane draws
+    // the shared D3D12 ring instead, so the shell turns both canvases off while
+    // the ring is the source and restores them before a fallback could read the
+    // CPU frames. Returns FERROUS_E_UNSUPPORTED when the DLL predates the call.
+    int previewSetConfig(bool main, bool vertical, quint32 widthPx = 1280,
+                         quint32 verticalWidthPx = 720, quint32 maxFps = 0);
+    bool previewConfigResolved() const { return m_previewSetConfig != nullptr; }
+
     // Changes on every probe()/reset(); lets consumers notice a new engine.
     quint64 engineEpoch() const { return m_engineEpoch; }
 
@@ -385,6 +396,7 @@ private:
     using PreviewSharedDisableFn = qint32 (*)(FerrousEngine *);
     using PreviewSharedAcquireFn = qint32 (*)(FerrousEngine *, FerrousSharedPreview *);
     using PreviewSharedReleaseFn = qint32 (*)(FerrousEngine *, quint64);
+    using PreviewSetConfigFn = qint32 (*)(FerrousEngine *, const FerrousPreviewConfig *);
     using StreamStartFn = qint32 (*)(FerrousEngine *, const char *);
     using StreamStopFn = void (*)(FerrousEngine *);
     using RecordStartFn = qint32 (*)(FerrousEngine *, char **);
@@ -482,6 +494,7 @@ private:
     PreviewSharedDisableFn m_previewDisable = nullptr;
     PreviewSharedAcquireFn m_previewAcquire = nullptr;
     PreviewSharedReleaseFn m_previewRelease = nullptr;
+    PreviewSetConfigFn m_previewSetConfig = nullptr;
     StreamStartFn m_streamStart = nullptr;
     StreamStopFn m_streamStop = nullptr;
     RecordStartFn m_recordStart = nullptr;

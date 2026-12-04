@@ -110,6 +110,11 @@ void SharedPreviewController::setEnabled(bool enabled)
     if (m_engine)
         m_engine->setEnabled(enabled);
 
+    // With the pane off nothing consumes the ring, so restore the engine's
+    // default CPU preview rather than leaving a silently disabled one behind.
+    if (!enabled)
+        applyCpuPreview(true, true);
+
     if (!m_local) {
         emit enabledChanged();
         return;
@@ -137,6 +142,45 @@ void SharedPreviewController::setEnabled(bool enabled)
     emit enabledChanged();
     emit producerChanged();
     emit statsChanged();
+}
+
+bool SharedPreviewController::ringIsSource() const
+{
+    if (!m_enabled || !m_engine || m_nativeRequested)
+        return false;
+    // An unsupported/mismatched ring already fell back, and a stale "supported"
+    // flag is not enough: without a live producer there is nothing to draw.
+    if (m_engine->luidMismatch() || m_engine->deviceFailed() || m_engine->unsupported())
+        return false;
+    return m_engine->supported();
+}
+
+void SharedPreviewController::applyCpuPreview(bool wanted, bool force)
+{
+    if (!m_bridge || m_cpuPreview == -2)
+        return;
+    const int target = wanted ? 1 : 0;
+    if (!force && m_cpuPreview == target)
+        return;
+
+    const qint32 code = m_bridge->previewSetConfig(wanted, wanted);
+    if (code == FERROUS_E_UNSUPPORTED) {
+        // Older DLL: keep the engine's default (CPU preview on) and never spam.
+        m_cpuPreview = -2;
+        qWarning().noquote()
+            << "[preview-config] ferrous_preview_set_config is missing; the engine keeps"
+               " its default CPU preview (1280 px compose + read-back)";
+        return;
+    }
+    if (code != FERROUS_OK) {
+        // Not running / busy / again: the 250 ms tick retries. The engine's
+        // default is CPU-on, which is also the safe side for a fallback.
+        return;
+    }
+    m_cpuPreview = target;
+    qInfo().noquote() << "[preview-config] engine CPU preview"
+                      << (wanted ? "on (a fallback may read its frames)"
+                                 : "off (shared ring is the source; no compose/read-back)");
 }
 
 void SharedPreviewController::setFormat(const QString &name)
@@ -311,6 +355,15 @@ void SharedPreviewController::onStatsTick()
     // ring re-open. Same 250 ms cadence as the rest of these readouts.
     foldGpuState();
 
+    // A new engine handle starts from the default preview config: re-send ours.
+    if (m_bridge) {
+        const quint64 epoch = m_bridge->engineEpoch();
+        if (epoch != m_cpuPreviewEpoch) {
+            m_cpuPreviewEpoch = epoch;
+            m_cpuPreview = -1;
+        }
+    }
+
     const bool engineActive = m_enabled && m_engine && m_engine->active();
     const bool pathChanged = engineActive != m_enginePath;
     m_enginePath = engineActive;
@@ -366,6 +419,11 @@ void SharedPreviewController::onStatsTick()
             << "[shared-preview] no GPU texture frames; requesting child-HWND fallback";
         emit nativeFallbackRequested();
     }
+
+    // Only the shared ring avoids the CPU preview. Everything else (local
+    // gradient, native child fallback, disabled pane, unsupported/LUID-mismatch
+    // ring) may need the engine's CPU frames, so they are on before use.
+    applyCpuPreview(!ringIsSource());
 
     qInfo().noquote()
         << QStringLiteral("[shared-preview-stats] path=%1 fps=%2 frames=%3 size=%4x%5 "
