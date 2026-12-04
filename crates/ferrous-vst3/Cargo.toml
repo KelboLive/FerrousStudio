@@ -12,6 +12,9 @@ base64.workspace = true
 anyhow.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+log.workspace = true
+ferrous-core.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi"] }

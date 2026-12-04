@@ -62,9 +62,26 @@ fn last_error() -> Option<String> {
 fn scan() -> serde_json::Value {
     let dir = bundle().parent().unwrap().to_path_buf();
     let paths = CString::new(serde_json::to_string(&[dir]).unwrap()).unwrap();
+    // A cache file of this test process's own, so the developer's real cache is untouched.
+    let cache = std::env::temp_dir().join(format!(
+        "ferrous-vst3-ffi-{}.cache.json",
+        std::process::id()
+    ));
+    let cache = CString::new(cache.to_str().unwrap()).unwrap();
     let mut out = ptr::null_mut();
     assert_eq!(
-        unsafe { ferrous_vst3_scan_json(paths.as_ptr(), &mut out) },
+        unsafe {
+            ferrous_vst3_scan_ex_json(
+                paths.as_ptr(),
+                cache.as_ptr(),
+                1,
+                None,
+                ptr::null_mut(),
+                None,
+                ptr::null_mut(),
+                &mut out,
+            )
+        },
         FERROUS_VST3_OK
     );
     serde_json::from_str(&take(out)).unwrap()

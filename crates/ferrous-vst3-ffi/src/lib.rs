@@ -4,9 +4,10 @@
 //! in a window the caller owns.
 //!
 //! # Threading (GUI-thread affinity)
-//! - `ferrous_vst3_scan_json` and the string/error helpers may run on any thread. Scanning
-//!   loads plugin binaries in this process; run it on a worker thread, ideally in a helper
-//!   process.
+//! - `ferrous_vst3_scan_json` / `ferrous_vst3_scan_ex_json` and the string/error helpers may run
+//!   on any thread. A scan loads only the bundles that changed since the last one (unchanged
+//!   bundles come from the on-disk scan cache), but still loads plugin binaries into this
+//!   process: run it on a worker thread, ideally in a helper process.
 //! - `ferrous_vst3_editor_*` calls **must** all run on the thread that owns the parent window
 //!   (the Qt GUI thread): VST3 views are created, attached, resized and removed there. The
 //!   resize callback is invoked on that same thread, from inside a call into the plugin.
@@ -127,15 +128,111 @@ pub extern "C" fn ferrous_vst3_last_error() -> *mut c_char {
 // ------------------------------------------------------------------ enumeration
 
 #[derive(Serialize)]
-struct ScanError {
-    path: PathBuf,
-    message: String,
-}
-
-#[derive(Serialize)]
 struct ScanResult {
     plugins: Vec<ferrous_vst3::ClassInfo>,
-    errors: Vec<ScanError>,
+    errors: Vec<ferrous_vst3::ScanIssue>,
+    /// Bundles published from the cache without loading the module.
+    cached: usize,
+    /// Bundles loaded on this run.
+    loaded: usize,
+    /// Bundles found under the folders (the progress total).
+    total: usize,
+    /// `true` when the cancel callback stopped the scan: `plugins` is a prefix of a full scan.
+    cancelled: bool,
+    elapsed_ms: f64,
+}
+
+impl From<ferrous_vst3::ScanReport> for ScanResult {
+    fn from(report: ferrous_vst3::ScanReport) -> Self {
+        Self {
+            plugins: report.classes,
+            errors: report.errors,
+            cached: report.cached,
+            loaded: report.loaded,
+            total: report.bundles,
+            cancelled: report.cancelled,
+            elapsed_ms: report.elapsed.as_secs_f64() * 1000.0,
+        }
+    }
+}
+
+/// Called on the scanning thread before the first bundle and after each one, with the number of
+/// bundles finished and found. Do not call back into this library from it, and do not unwind.
+pub type FerrousVst3ScanProgressFn =
+    Option<unsafe extern "C" fn(user: *mut c_void, scanned: u32, total: u32)>;
+
+/// Polled on the scanning thread **before each bundle** (never inside a load, which cannot be
+/// interrupted safely). Return non-zero to stop; the scan then returns what it finished. Do not
+/// call back into this library from it, and do not unwind.
+pub type FerrousVst3ScanCancelFn = Option<unsafe extern "C" fn(user: *mut c_void) -> i32>;
+
+fn search_dirs(search_paths_json: *const c_char) -> Result<Vec<PathBuf>, FerrousVst3Code> {
+    if search_paths_json.is_null() {
+        return Ok(ferrous_vst3::default_search_paths());
+    }
+    // SAFETY: caller contract.
+    let text = unsafe { input_str(search_paths_json) }?;
+    serde_json::from_str::<Vec<PathBuf>>(text).map_err(|e| {
+        fail(
+            FERROUS_VST3_E_INVALID,
+            format!("search paths must be a JSON array of strings: {e}"),
+        )
+    })
+}
+
+/// # Safety
+/// Forwards the pointer/callback contracts of [`ferrous_vst3_scan_ex_json`]; `out` must be
+/// writable.
+#[allow(clippy::too_many_arguments)]
+unsafe fn scan_impl(
+    search_paths_json: *const c_char,
+    cache_path: *const c_char,
+    use_cache: bool,
+    on_progress: FerrousVst3ScanProgressFn,
+    progress_user: *mut c_void,
+    should_cancel: FerrousVst3ScanCancelFn,
+    cancel_user: *mut c_void,
+    out: *mut *mut c_char,
+) -> FerrousVst3Code {
+    let dirs = match search_dirs(search_paths_json) {
+        Ok(dirs) => dirs,
+        Err(code) => return code,
+    };
+    let mut options = ferrous_vst3::ScanOptions {
+        use_cache,
+        ..ferrous_vst3::ScanOptions::default()
+    };
+    if !cache_path.is_null() {
+        // SAFETY: caller contract.
+        let text = match unsafe { input_str(cache_path) } {
+            Ok(t) => t,
+            Err(code) => return code,
+        };
+        if text.trim().is_empty() {
+            return fail(FERROUS_VST3_E_INVALID, "cache path is empty");
+        }
+        options.cache_path = Some(PathBuf::from(text));
+    }
+    let cancel = || match should_cancel {
+        // SAFETY: caller contract; callback must not unwind.
+        Some(f) => (unsafe { f(cancel_user) }) != 0,
+        None => false,
+    };
+    let mut progress = |p: &ferrous_vst3::ScanProgress| {
+        if let Some(f) = on_progress {
+            // SAFETY: caller contract; callback must not unwind.
+            unsafe {
+                f(
+                    progress_user,
+                    p.scanned.min(u32::MAX as usize) as u32,
+                    p.total.min(u32::MAX as usize) as u32,
+                )
+            }
+        }
+    };
+    let report = ferrous_vst3::scan_dirs(&dirs, &options, &cancel, &mut progress);
+    // SAFETY: forwarded contract.
+    unsafe { write_json(out, &ScanResult::from(report)) }
 }
 
 /// The folders searched by default, as a JSON array of strings.
@@ -157,9 +254,17 @@ pub unsafe extern "C" fn ferrous_vst3_default_search_paths_json(
 /// Lists the effect plugins in `search_paths_json` (a JSON array of folder paths) or, when
 /// that is null, in the default VST3 folders.
 ///
-/// The result is `{"plugins":[{"path","cid","name","vendor","category"}],"errors":[{"path",
-/// "message"}]}`; a bundle that fails to load is reported in `errors` and does not fail the
-/// call. This loads plugin binaries into the process: call it from a worker thread.
+/// The scan is incremental and cached: an unchanged bundle's classes come from the scan cache
+/// (the settings folder, or `FERROUS_VST3_CACHE`) and its binary is **not** loaded, so a rescan
+/// after installing one plugin only loads that plugin. The result is
+/// `{"plugins":[{"path","cid","name","vendor","category","has_editor"}],"errors":[{"path",
+/// "message"}],"cached":n,"loaded":n,"total":n,"cancelled":false,"elapsed_ms":n}`, where `cached`
+/// and `loaded` count *bundles*. A bundle that fails to load is reported in `errors`, is not
+/// cached, and does not fail the call.
+///
+/// Use [`ferrous_vst3_scan_ex_json`] to force a rescan, choose the cache file, watch progress or
+/// cancel. Scanning still loads the changed plugin binaries into this process: call it from a
+/// worker thread, ideally in a helper process.
 ///
 /// # Safety
 /// `search_paths_json` must be null or NUL-terminated UTF-8. `out` must be writable storage
@@ -170,45 +275,66 @@ pub unsafe extern "C" fn ferrous_vst3_scan_json(
     out: *mut *mut c_char,
 ) -> FerrousVst3Code {
     guard(|| {
-        let dirs: Vec<PathBuf> = if search_paths_json.is_null() {
-            ferrous_vst3::default_search_paths()
-        } else {
-            // SAFETY: caller contract.
-            let text = match unsafe { input_str(search_paths_json) } {
-                Ok(t) => t,
-                Err(code) => return code,
-            };
-            match serde_json::from_str::<Vec<PathBuf>>(text) {
-                Ok(v) => v,
-                Err(e) => {
-                    return fail(
-                        FERROUS_VST3_E_INVALID,
-                        format!("search paths must be a JSON array of strings: {e}"),
-                    )
-                }
-            }
-        };
-        let mut result = ScanResult {
-            plugins: Vec::new(),
-            errors: Vec::new(),
-        };
-        for bundle in ferrous_vst3::find_bundles(&dirs) {
-            // A plugin that panics while loading must not abort the scan.
-            let scanned = std::panic::catch_unwind(|| ferrous_vst3::scan(&bundle));
-            match scanned {
-                Ok(Ok(mut classes)) => result.plugins.append(&mut classes),
-                Ok(Err(e)) => result.errors.push(ScanError {
-                    path: bundle,
-                    message: format!("{e:#}"),
-                }),
-                Err(_) => result.errors.push(ScanError {
-                    path: bundle,
-                    message: "panic while scanning".into(),
-                }),
-            }
+        // SAFETY: forwarded contract (no cache path, progress or cancel callback).
+        unsafe {
+            scan_impl(
+                search_paths_json,
+                std::ptr::null(),
+                true,
+                None,
+                std::ptr::null_mut(),
+                None,
+                std::ptr::null_mut(),
+                out,
+            )
         }
+    })
+}
+
+/// [`ferrous_vst3_scan_json`] with cache control, progress and cancellation.
+///
+/// `cache_path` is the cache file to read and write; null uses the default (the settings folder,
+/// or `FERROUS_VST3_CACHE`). Pass the same file from every process that scans the same folders.
+/// `use_cache` is 1 for an incremental scan, 0 to load every bundle (a forced rescan; the cache is
+/// rewritten from what loads).
+///
+/// `on_progress` (optional) is called on the calling thread before the first bundle and after
+/// each one. `should_cancel` (optional) is polled before each bundle; when it returns non-zero the
+/// scan stops with `cancelled` set and the plugin list so far, and the cache it built is kept, so
+/// calling again resumes the scan. A load is never interrupted.
+///
+/// The result is the same JSON as [`ferrous_vst3_scan_json`]; `cancelled == true` means `plugins`
+/// is partial.
+///
+/// # Safety
+/// The strings must be null or NUL-terminated UTF-8. The callbacks must not unwind, must not call
+/// back into this library, and `progress_user`/`cancel_user` must stay valid for the call.
+/// `out` must be writable storage for one `char*`.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_vst3_scan_ex_json(
+    search_paths_json: *const c_char,
+    cache_path: *const c_char,
+    use_cache: i32,
+    on_progress: FerrousVst3ScanProgressFn,
+    progress_user: *mut c_void,
+    should_cancel: FerrousVst3ScanCancelFn,
+    cancel_user: *mut c_void,
+    out: *mut *mut c_char,
+) -> FerrousVst3Code {
+    guard(|| {
         // SAFETY: forwarded contract.
-        unsafe { write_json(out, &result) }
+        unsafe {
+            scan_impl(
+                search_paths_json,
+                cache_path,
+                use_cache != 0,
+                on_progress,
+                progress_user,
+                should_cancel,
+                cancel_user,
+                out,
+            )
+        }
     })
 }
 
@@ -270,6 +396,11 @@ pub unsafe extern "C" fn ferrous_vst3_plugin_load(
             state,
         ) {
             Ok(plugin) => {
+                // A cached plugin was published without loading, so its editor hint is learned
+                // here, once, and a later scan can show it without loading either.
+                if cfg!(windows) {
+                    ferrous_vst3::cache::record_editor(Path::new(bundle), cid, plugin.has_editor());
+                }
                 let handle = Box::new(FerrousVst3Plugin {
                     editor: Mutex::new(None),
                     plugin: Mutex::new(plugin),

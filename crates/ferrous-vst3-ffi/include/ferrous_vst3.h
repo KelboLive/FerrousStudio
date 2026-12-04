@@ -25,6 +25,19 @@ typedef struct FerrousVst3Plugin FerrousVst3Plugin;
 typedef int32_t FerrousVst3Code;
 
 /**
+ * Called on the scanning thread before the first bundle and after each one, with the number of
+ * bundles finished and found. Do not call back into this library from it, and do not unwind.
+ */
+typedef void (*FerrousVst3ScanProgressFn)(void *user, uint32_t scanned, uint32_t total);
+
+/**
+ * Polled on the scanning thread **before each bundle** (never inside a load, which cannot be
+ * interrupted safely). Return non-zero to stop; the scan then returns what it finished. Do not
+ * call back into this library from it, and do not unwind.
+ */
+typedef int32_t (*FerrousVst3ScanCancelFn)(void *user);
+
+/**
  * Called when the plugin asks for a new editor size (device pixels), on the GUI thread, from
  * inside a call into the plugin. Resize the parent window to it. Must not unwind or call
  * `ferrous_vst3_editor_close` / `ferrous_vst3_plugin_destroy`.
@@ -120,15 +133,46 @@ FerrousVst3Code ferrous_vst3_default_search_paths_json(char **out);
  * Lists the effect plugins in `search_paths_json` (a JSON array of folder paths) or, when
  * that is null, in the default VST3 folders.
  *
- * The result is `{"plugins":[{"path","cid","name","vendor","category"}],"errors":[{"path",
- * "message"}]}`; a bundle that fails to load is reported in `errors` and does not fail the
- * call. This loads plugin binaries into the process: call it from a worker thread.
+ * The scan is incremental and cached: an unchanged bundle's classes come from the scan cache
+ * (the settings folder, or `FERROUS_VST3_CACHE`) and its binary is **not** loaded, so a rescan
+ * after installing one plugin only loads that plugin. The result is
+ * `{"plugins":[{"path","cid","name","vendor","category","has_editor"}],"errors":[{"path",
+ * "message"}],"cached":n,"loaded":n,"total":n,"cancelled":false,"elapsed_ms":n}`, where `cached`
+ * and `loaded` count *bundles*. A bundle that fails to load is reported in `errors`, is not
+ * cached, and does not fail the call.
+ *
+ * Use [`ferrous_vst3_scan_ex_json`] to force a rescan, choose the cache file, watch progress or
+ * cancel. Scanning still loads the changed plugin binaries into this process: call it from a
+ * worker thread, ideally in a helper process.
  *
  * # Safety
  * `search_paths_json` must be null or NUL-terminated UTF-8. `out` must be writable storage
  * for one `char*`; free the result with [`ferrous_vst3_string_free`].
  */
 FerrousVst3Code ferrous_vst3_scan_json(const char *search_paths_json, char **out);
+
+/**
+ * [`ferrous_vst3_scan_json`] with cache control, progress and cancellation.
+ *
+ * `cache_path` is the cache file to read and write; null uses the default (the settings folder,
+ * or `FERROUS_VST3_CACHE`). Pass the same file from every process that scans the same folders.
+ * `use_cache` is 1 for an incremental scan, 0 to load every bundle (a forced rescan; the cache is
+ * rewritten from what loads).
+ *
+ * `on_progress` (optional) is called on the calling thread before the first bundle and after
+ * each one. `should_cancel` (optional) is polled before each bundle; when it returns non-zero the
+ * scan stops with `cancelled` set and the plugin list so far, and the cache it built is kept, so
+ * calling again resumes the scan. A load is never interrupted.
+ *
+ * The result is the same JSON as [`ferrous_vst3_scan_json`]; `cancelled == true` means `plugins`
+ * is partial.
+ *
+ * # Safety
+ * The strings must be null or NUL-terminated UTF-8. The callbacks must not unwind, must not call
+ * back into this library, and `progress_user`/`cancel_user` must stay valid for the call.
+ * `out` must be writable storage for one `char*`.
+ */
+FerrousVst3Code ferrous_vst3_scan_ex_json(const char *search_paths_json, const char *cache_path, int32_t use_cache, FerrousVst3ScanProgressFn on_progress, void *progress_user, FerrousVst3ScanCancelFn should_cancel, void *cancel_user, char **out);
 
 /**
  * Creates and starts plugin class `cid` (32 hex digits) from `bundle_path`, for stereo blocks

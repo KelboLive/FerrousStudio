@@ -12,6 +12,17 @@ static void on_resize(void *user, int32_t w, int32_t h) {
     (void)h;
 }
 
+static void on_scan_progress(void *user, uint32_t scanned, uint32_t total) {
+    (void)user;
+    (void)scanned;
+    (void)total;
+}
+
+static int32_t on_scan_cancel(void *user) {
+    (void)user;
+    return 0;
+}
+
 /* Taking each function's address into a typed pointer checks its exact signature. */
 static void signatures(void) {
     uint32_t (*abi)(void) = ferrous_vst3_abi_version;
@@ -20,6 +31,11 @@ static void signatures(void) {
     char *(*lasterr)(void) = ferrous_vst3_last_error;
     FerrousVst3Code (*defpaths)(char **) = ferrous_vst3_default_search_paths_json;
     FerrousVst3Code (*scan)(const char *, char **) = ferrous_vst3_scan_json;
+    FerrousVst3Code (*scanex)(const char *, const char *, int32_t, FerrousVst3ScanProgressFn,
+                              void *, FerrousVst3ScanCancelFn, void *, char **) =
+        ferrous_vst3_scan_ex_json;
+    FerrousVst3ScanProgressFn scanprog = on_scan_progress;
+    FerrousVst3ScanCancelFn scancel = on_scan_cancel;
     FerrousVst3Code (*load)(const char *, const char *, double, uint32_t, const char *,
                             FerrousVst3Plugin **) = ferrous_vst3_plugin_load;
     void (*destroy)(FerrousVst3Plugin *) = ferrous_vst3_plugin_destroy;
@@ -42,7 +58,8 @@ static void signatures(void) {
         ferrous_vst3_editor_set_size;
     FerrousVst3Code (*setdpi)(FerrousVst3Plugin *, double) = ferrous_vst3_editor_set_dpi_scale;
     FerrousVst3ResizeFn cb = on_resize;
-    (void)abi; (void)ver; (void)sfree; (void)lasterr; (void)defpaths; (void)scan; (void)load;
+    (void)abi; (void)ver; (void)sfree; (void)lasterr; (void)defpaths; (void)scan; (void)scanex;
+    (void)scanprog; (void)scancel; (void)load;
     (void)destroy; (void)name; (void)save; (void)params; (void)setp; (void)getp; (void)progs;
     (void)setprog; (void)hased; (void)open; (void)close; (void)isopen; (void)getsz; (void)canrs;
     (void)setsz; (void)setdpi; (void)cb;
@@ -63,6 +80,15 @@ int main(void) {
     }
     if (ferrous_vst3_default_search_paths_json(&paths) != FERROUS_VST3_OK || paths == NULL) {
         return 3;
+    }
+    ferrous_vst3_string_free(paths);
+    paths = NULL;
+
+    /* No folders, no cache, no callbacks: the empty scan is a valid, cheap call. */
+    if (ferrous_vst3_scan_ex_json("[]", NULL, 0, NULL, NULL, NULL, NULL, &paths) !=
+            FERROUS_VST3_OK ||
+        paths == NULL) {
+        return 6;
     }
     ferrous_vst3_string_free(paths);
 

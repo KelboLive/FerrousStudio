@@ -10,6 +10,12 @@
 //! component and controller, transfer state, set up processing, activate
 //! buses, set active, set processing). The VST 3 SDK and the `vst3` binding
 //! crate are MIT-licensed.
+//!
+//! [`scan::scan_dirs`] is the incremental directory scan: an unchanged bundle
+//! is published from the versioned cache in [`cache`] without loading its
+//! binary, a changed one is loaded and remembered, a removed one is pruned.
+//! [`scan`] loads one bundle unconditionally (what the app's helper process
+//! uses). A module loads only when a plugin is actually instantiated.
 
 // Casts that look redundant here aren't on Windows (the SDK's integer
 // types differ by platform).
@@ -26,6 +32,11 @@ use parking_lot::Mutex;
 use vst3::Steinberg::Vst::*;
 use vst3::Steinberg::*;
 use vst3::{Class, ComPtr, ComRef, ComWrapper, Interface};
+
+pub mod cache;
+pub mod scan;
+
+pub use scan::{scan_dirs, scan_dirs_simple, ScanIssue, ScanOptions, ScanProgress, ScanReport};
 
 #[cfg(windows)]
 mod editor;
@@ -130,6 +141,11 @@ pub struct ClassInfo {
     pub vendor: String,
     /// e.g. "Fx|Dynamics" (empty if the plugin doesn't say).
     pub category: String,
+    /// Whether the plugin has its own editor (Windows), as last seen when it was instantiated.
+    /// A scan reads class metadata only, so this is `None` (JSON `null`) until a load or the scan
+    /// cache has learned it; `false` there means "known to have no editor".
+    #[serde(default)]
+    pub has_editor: Option<bool>,
 }
 
 // ---------------------------------------------------------------- module
@@ -231,6 +247,8 @@ impl Module {
                     name: cstr(&info.name),
                     vendor: v,
                     category,
+                    // A factory says nothing about views; instantiation is where it is learned.
+                    has_editor: None,
                 });
             }
         }
