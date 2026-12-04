@@ -73,6 +73,12 @@ qt_add_executable(ferrous_qt
     autotunebridge.cpp
     configbridge.h
     configbridge.cpp
+    obsimportbridge.h
+    obsimportbridge.cpp
+    preflightbridge.h
+    preflightbridge.cpp
+    diagnosticsbridge.h
+    diagnosticsbridge.cpp
     mixerbridge.h
     mixerbridge.cpp
     statsbridge.h
@@ -115,6 +121,9 @@ set(FERROUS_QML_FILES
     MixerPanel.qml
     SetupDialog.qml
     SettingsDialog.qml
+    ObsImportDialog.qml
+    PreflightDialog.qml
+    DiagnosticsDialog.qml
     SettingsField.qml
     SettingsListField.qml
     SettingsDragSpin.qml
@@ -159,6 +168,9 @@ target_include_directories(ferrous_qt PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/../crates/ferrous-vst3-ffi/include"
     "${CMAKE_CURRENT_SOURCE_DIR}/../crates/ferrous-autotune-ffi/include"
     "${CMAKE_CURRENT_SOURCE_DIR}/../crates/ferrous-config-ffi/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../crates/ferrous-obsimport-ffi/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../crates/ferrous-preflight-ffi/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../crates/ferrous-diagnostics-ffi/include"
 )
 
 target_link_libraries(ferrous_qt PRIVATE
@@ -309,6 +321,59 @@ else()
     message(WARNING
         "ferrous_config_ffi.dll not built: the Settings window will report "
         "'config service unavailable'. Run cargo build --release -p ferrous-config-ffi.")
+endif()
+
+# OBS import service (Import from OBS wizard). Loaded with QLibrary at startup;
+# a missing DLL only disables the wizard.
+set(FERROUS_OBSIMPORT_FFI_DLL
+    "${CMAKE_CURRENT_SOURCE_DIR}/../target/release/ferrous_obsimport_ffi.dll")
+if(EXISTS "${FERROUS_OBSIMPORT_FFI_DLL}")
+    add_custom_command(TARGET ferrous_qt POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${FERROUS_OBSIMPORT_FFI_DLL}"
+            "$<TARGET_FILE_DIR:ferrous_qt>/ferrous_obsimport_ffi.dll"
+        COMMENT "Copying ferrous_obsimport_ffi.dll next to ferrous_qt.exe"
+        VERBATIM
+    )
+else()
+    message(WARNING
+        "ferrous_obsimport_ffi.dll not built: Import from OBS will report "
+        "'OBS import bridge unavailable'. Run cargo build --release -p ferrous-obsimport-ffi.")
+endif()
+
+# Pre-flight checks. Loaded at startup so the packaged-process check sees it.
+set(FERROUS_PREFLIGHT_FFI_DLL
+    "${CMAKE_CURRENT_SOURCE_DIR}/../target/release/ferrous_preflight_ffi.dll")
+if(EXISTS "${FERROUS_PREFLIGHT_FFI_DLL}")
+    add_custom_command(TARGET ferrous_qt POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${FERROUS_PREFLIGHT_FFI_DLL}"
+            "$<TARGET_FILE_DIR:ferrous_qt>/ferrous_preflight_ffi.dll"
+        COMMENT "Copying ferrous_preflight_ffi.dll next to ferrous_qt.exe"
+        VERBATIM
+    )
+else()
+    message(WARNING
+        "ferrous_preflight_ffi.dll not built: Pre-flight will report "
+        "'Pre-flight bridge unavailable'. Run cargo build --release -p ferrous-preflight-ffi.")
+endif()
+
+# Diagnostics support bundle. Loaded at startup so the packaged-process check
+# sees it; the dialog only calls preview/write on demand.
+set(FERROUS_DIAGNOSTICS_FFI_DLL
+    "${CMAKE_CURRENT_SOURCE_DIR}/../target/release/ferrous_diagnostics_ffi.dll")
+if(EXISTS "${FERROUS_DIAGNOSTICS_FFI_DLL}")
+    add_custom_command(TARGET ferrous_qt POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${FERROUS_DIAGNOSTICS_FFI_DLL}"
+            "$<TARGET_FILE_DIR:ferrous_qt>/ferrous_diagnostics_ffi.dll"
+        COMMENT "Copying ferrous_diagnostics_ffi.dll next to ferrous_qt.exe"
+        VERBATIM
+    )
+else()
+    message(WARNING
+        "ferrous_diagnostics_ffi.dll not built: Save diagnostics will report "
+        "'Diagnostics bridge unavailable'. Run cargo build --release -p ferrous-diagnostics-ffi.")
 endif()
 
 # Development-only VST3 bundle: the workspace's test effect is built by

@@ -29,6 +29,9 @@ Rectangle {
     signal resetLayoutRequested()
     signal setupRequested()
     signal settingsRequested()
+    signal obsImportRequested()
+    signal preflightRequested()
+    signal diagnosticsRequested()
 
     function openViewMenu() {
         viewMenu.open()
@@ -286,6 +289,23 @@ Rectangle {
                 MenuItem {
                     text: "Setup & Benchmark…"
                     onTriggered: root.setupRequested()
+                }
+
+                MenuItem {
+                    text: "Pre-flight checks…"
+                    onTriggered: root.preflightRequested()
+                }
+
+                MenuItem {
+                    text: "Import from OBS…"
+                    onTriggered: root.obsImportRequested()
+                }
+
+                MenuSeparator { }
+
+                MenuItem {
+                    text: "Save diagnostics…"
+                    onTriggered: root.diagnosticsRequested()
                 }
 
                 MenuSeparator { }

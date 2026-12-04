@@ -140,6 +140,11 @@ EngineBridge::EngineBridge(QObject *parent)
     m_collectionRetry.setInterval(150);
     connect(&m_collectionRetry, &QTimer::timeout, this, &EngineBridge::applyDefaultCollection);
 
+    m_collectionSetRetry.setSingleShot(true);
+    m_collectionSetRetry.setInterval(150);
+    connect(&m_collectionSetRetry, &QTimer::timeout, this,
+            &EngineBridge::applyPendingCollectionSet);
+
     m_collectionRefreshTimer.setSingleShot(true);
     m_collectionRefreshTimer.setInterval(150);
     connect(&m_collectionRefreshTimer, &QTimer::timeout, this, &EngineBridge::refreshCollection);
@@ -183,6 +188,7 @@ void EngineBridge::reset()
     m_pollTimer.stop();
     m_settingsRetry.stop();
     m_collectionRetry.stop();
+    m_collectionSetRetry.stop();
     m_collectionRefreshTimer.stop();
     m_mutationTimer.stop();
 
@@ -282,6 +288,7 @@ void EngineBridge::reset()
     m_settingsApplyResult.clear();
     m_collectionApplyResult.clear();
     m_pendingSettingsDocument.clear();
+    m_pendingCollectionSetDocument.clear();
     m_state.clear();
     m_sceneCount = 0;
     m_engineFps = 0.0;
@@ -290,6 +297,7 @@ void EngineBridge::reset()
     m_settingsPending = false;
     m_settingsRetryCount = 0;
     m_collectionRetryCount = 0;
+    m_collectionSetRetryCount = 0;
     m_collectionRefreshAttempts = 0;
     m_mutationAttempts = 0;
     m_pendingMutations.clear();
@@ -1379,6 +1387,79 @@ void EngineBridge::applyDefaultCollection()
 }
 
 // ---------------------------------------------------------------- collection
+
+bool EngineBridge::setCollectionJson(const QString &json)
+{
+    m_collectionSetRetry.stop();
+    m_collectionSetRetryCount = 0;
+
+    if (m_engine == nullptr || !m_ready) {
+        m_lastError = QStringLiteral("engine not ready");
+        m_collectionApplyResult = m_lastError;
+        emit statusChanged();
+        return false;
+    }
+    if (m_setCollection == nullptr) {
+        m_lastError = QStringLiteral("ferrous_engine_set_collection is not exported");
+        m_collectionApplyResult = m_lastError;
+        emit statusChanged();
+        return false;
+    }
+
+    const QByteArray document = json.trimmed().toUtf8();
+    if (document.isEmpty()) {
+        m_lastError = QStringLiteral("empty collection document");
+        m_collectionApplyResult = m_lastError;
+        emit statusChanged();
+        return false;
+    }
+
+    m_pendingCollectionSetDocument = QString::fromUtf8(document);
+    return applyPendingCollectionSet();
+}
+
+bool EngineBridge::applyPendingCollectionSet()
+{
+    m_collectionSetRetry.stop();
+
+    if (m_engine == nullptr || !m_ready || m_setCollection == nullptr
+        || m_pendingCollectionSetDocument.isEmpty()) {
+        return false;
+    }
+
+    const QByteArray document = m_pendingCollectionSetDocument.toUtf8();
+    const qint32 code = m_setCollection(m_engine, document.constData());
+    m_collectionApplyResult = codeText(code);
+
+    if (code == FERROUS_OK) {
+        m_pendingCollectionSetDocument.clear();
+        m_collectionSetRetryCount = 0;
+        qInfo() << "[engine] set_collection (import) -> OK";
+        updateStatus();
+        emit statusChanged();
+        refreshCollection();
+        return true;
+    }
+
+    if (code == FERROUS_E_BUSY || code == FERROUS_E_AGAIN) {
+        ++m_collectionSetRetryCount;
+        if (m_collectionSetRetryCount <= 40) {
+            qInfo().noquote() << "[engine] set_collection (import) ->" << codeText(code)
+                              << "; retry" << m_collectionSetRetryCount;
+            m_collectionSetRetry.start();
+            emit statusChanged();
+            return true; // queued, not applied yet
+        }
+    }
+
+    m_lastError = engineError();
+    m_pendingCollectionSetDocument.clear();
+    qWarning().noquote() << "[engine] set_collection (import) failed:" << codeText(code)
+                         << m_lastError;
+    updateStatus();
+    emit statusChanged();
+    return false;
+}
 
 QString EngineBridge::sourceKindLabel(const QString &kind)
 {

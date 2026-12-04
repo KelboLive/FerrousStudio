@@ -8,12 +8,13 @@
     dist/, dist-redist/ or release/ trees. The step is deliberately local and
     repeatable: build ui-qt with the documented CMake/Ninja setup, run
     windeployqt, stage the pieces windeployqt does not know about (KDDockWidgets
-    runtime + QML module, ferrous_ffi.dll, the TikTok, VST3, auto-tune and
-    config FFI DLLs, licences, notices), launch the staged exe from a temporary
+    runtime + QML module, ferrous_ffi.dll, the TikTok, VST3, auto-tune,
+    config, OBS import, pre-flight and diagnostics FFI DLLs, licences,
+    notices), launch the staged exe from a temporary
     clean profile, and only then zip the result.
 
     The Rust FFI DLLs are not built here. Run
-    `cargo build --release -p ferrous-ffi -p ferrous-tiktok-ffi -p ferrous-vst3-ffi -p ferrous-autotune-ffi -p ferrous-config-ffi`
+    `cargo build --release -p ferrous-ffi -p ferrous-tiktok-ffi -p ferrous-vst3-ffi -p ferrous-autotune-ffi -p ferrous-config-ffi -p ferrous-obsimport-ffi -p ferrous-preflight-ffi -p ferrous-diagnostics-ffi`
     (or use -SkipBuild with an existing ui-qt build) before packaging.
 
 .PARAMETER BuildDir
@@ -498,6 +499,9 @@ function Invoke-StagedLaunchCheck {
     $vst3Ffi = Join-Path $StagingDir 'ferrous_vst3_ffi.dll'
     $autotuneFfi = Join-Path $StagingDir 'ferrous_autotune_ffi.dll'
     $configFfi = Join-Path $StagingDir 'ferrous_config_ffi.dll'
+    $obsImportFfi = Join-Path $StagingDir 'ferrous_obsimport_ffi.dll'
+    $preflightFfi = Join-Path $StagingDir 'ferrous_preflight_ffi.dll'
+    $diagnosticsFfi = Join-Path $StagingDir 'ferrous_diagnostics_ffi.dll'
     $webViewLoader = Join-Path $StagingDir 'WebView2Loader.dll'
     $kddwDll = Join-Path $StagingDir 'kddockwidgets-qt62.dll'
 
@@ -506,6 +510,7 @@ function Invoke-StagedLaunchCheck {
         'KDDW_QML_IMPORT', 'FERROUS_FFI_DLL', 'FERRROUS_FFI_DLL', 'FERROUS_TIKTOK_DLL',
         'FERROUS_VST3_DLL', 'FERROUS_VST3_PATHS', 'FERROUS_AUTOTUNE_DLL',
         'FERROUS_CONFIG_DLL', 'FERROUS_CONFIG_DIR',
+        'FERROUS_OBSIMPORT_DLL', 'FERROUS_PREFLIGHT_DLL', 'FERROUS_DIAGNOSTICS_DLL',
         'QT_ASSUME_STDERR_HAS_CONSOLE', 'QML_IMPORT_TRACE',
         'QML_IMPORT_PATH', 'QML2_IMPORT_PATH'
     )
@@ -533,6 +538,9 @@ function Invoke-StagedLaunchCheck {
         Remove-Item Env:FERROUS_AUTOTUNE_DLL -ErrorAction SilentlyContinue
         Remove-Item Env:FERROUS_CONFIG_DLL -ErrorAction SilentlyContinue
         Remove-Item Env:FERROUS_CONFIG_DIR -ErrorAction SilentlyContinue
+        Remove-Item Env:FERROUS_OBSIMPORT_DLL -ErrorAction SilentlyContinue
+        Remove-Item Env:FERROUS_PREFLIGHT_DLL -ErrorAction SilentlyContinue
+        Remove-Item Env:FERROUS_DIAGNOSTICS_DLL -ErrorAction SilentlyContinue
         Remove-Item Env:QML_IMPORT_PATH -ErrorAction SilentlyContinue
         Remove-Item Env:QML2_IMPORT_PATH -ErrorAction SilentlyContinue
         Set-Item -Path Env:QT_ASSUME_STDERR_HAS_CONSOLE -Value '1'
@@ -632,6 +640,36 @@ function Invoke-StagedLaunchCheck {
                 "$($configModule.FileName) (expected $configFfi)")
         }
 
+        $obsImportModule = $modules | Where-Object { $_.ModuleName -ieq 'ferrous_obsimport_ffi.dll' } | Select-Object -First 1
+        if (-not $obsImportModule) {
+            throw 'ferrous_obsimport_ffi.dll was not loaded by the staged process.'
+        }
+        if (-not [string]::Equals([IO.Path]::GetFullPath($obsImportModule.FileName),
+                [IO.Path]::GetFullPath($obsImportFfi), [StringComparison]::OrdinalIgnoreCase)) {
+            throw ("ferrous_obsimport_ffi.dll loaded from the wrong location: " +
+                "$($obsImportModule.FileName) (expected $obsImportFfi)")
+        }
+
+        $preflightModule = $modules | Where-Object { $_.ModuleName -ieq 'ferrous_preflight_ffi.dll' } | Select-Object -First 1
+        if (-not $preflightModule) {
+            throw 'ferrous_preflight_ffi.dll was not loaded by the staged process.'
+        }
+        if (-not [string]::Equals([IO.Path]::GetFullPath($preflightModule.FileName),
+                [IO.Path]::GetFullPath($preflightFfi), [StringComparison]::OrdinalIgnoreCase)) {
+            throw ("ferrous_preflight_ffi.dll loaded from the wrong location: " +
+                "$($preflightModule.FileName) (expected $preflightFfi)")
+        }
+
+        $diagnosticsModule = $modules | Where-Object { $_.ModuleName -ieq 'ferrous_diagnostics_ffi.dll' } | Select-Object -First 1
+        if (-not $diagnosticsModule) {
+            throw 'ferrous_diagnostics_ffi.dll was not loaded by the staged process.'
+        }
+        if (-not [string]::Equals([IO.Path]::GetFullPath($diagnosticsModule.FileName),
+                [IO.Path]::GetFullPath($diagnosticsFfi), [StringComparison]::OrdinalIgnoreCase)) {
+            throw ("ferrous_diagnostics_ffi.dll loaded from the wrong location: " +
+                "$($diagnosticsModule.FileName) (expected $diagnosticsFfi)")
+        }
+
         $webViewModule = $modules | Where-Object { $_.ModuleName -ieq 'WebView2Loader.dll' } | Select-Object -First 1
         if (-not $webViewModule) {
             throw 'WebView2Loader.dll was not loaded by the staged process.'
@@ -678,6 +716,15 @@ function Invoke-StagedLaunchCheck {
         if ($log -notmatch [regex]::Escape($configFfi)) {
             throw "Qt log does not reference the staged ferrous_config_ffi.dll: $configFfi"
         }
+        if ($log -notmatch [regex]::Escape($obsImportFfi)) {
+            throw "Qt log does not reference the staged ferrous_obsimport_ffi.dll: $obsImportFfi"
+        }
+        if ($log -notmatch [regex]::Escape($preflightFfi)) {
+            throw "Qt log does not reference the staged ferrous_preflight_ffi.dll: $preflightFfi"
+        }
+        if ($log -notmatch [regex]::Escape($diagnosticsFfi)) {
+            throw "Qt log does not reference the staged ferrous_diagnostics_ffi.dll: $diagnosticsFfi"
+        }
 
         # This dev build's executable still contains the compile-time
         # KDDW_QML_IMPORT_DIR fallback. Record which qmldir actually won so the
@@ -702,6 +749,9 @@ function Invoke-StagedLaunchCheck {
             "ferrous_vst3_ffi.dll=$($vst3Module.FileName)",
             "ferrous_autotune_ffi.dll=$($autotuneModule.FileName)",
             "ferrous_config_ffi.dll=$($configModule.FileName)",
+            "ferrous_obsimport_ffi.dll=$($obsImportModule.FileName)",
+            "ferrous_preflight_ffi.dll=$($preflightModule.FileName)",
+            "ferrous_diagnostics_ffi.dll=$($diagnosticsModule.FileName)",
             "WebView2Loader.dll=$($webViewModule.FileName)",
             "kddw_qml_qmldir=$kddwQmlFrom",
             "staging=$StagingDir",
@@ -795,6 +845,12 @@ $autotuneFfiDll = Join-Path $RepoRoot 'target\release\ferrous_autotune_ffi.dll'
 Assert-PathExists $autotuneFfiDll 'ferrous_autotune_ffi.dll (run cargo build --release -p ferrous-autotune-ffi)'
 $configFfiDll = Join-Path $RepoRoot 'target\release\ferrous_config_ffi.dll'
 Assert-PathExists $configFfiDll 'ferrous_config_ffi.dll (run cargo build --release -p ferrous-config-ffi)'
+$obsImportFfiDll = Join-Path $RepoRoot 'target\release\ferrous_obsimport_ffi.dll'
+Assert-PathExists $obsImportFfiDll 'ferrous_obsimport_ffi.dll (run cargo build --release -p ferrous-obsimport-ffi)'
+$preflightFfiDll = Join-Path $RepoRoot 'target\release\ferrous_preflight_ffi.dll'
+Assert-PathExists $preflightFfiDll 'ferrous_preflight_ffi.dll (run cargo build --release -p ferrous-preflight-ffi)'
+$diagnosticsFfiDll = Join-Path $RepoRoot 'target\release\ferrous_diagnostics_ffi.dll'
+Assert-PathExists $diagnosticsFfiDll 'ferrous_diagnostics_ffi.dll (run cargo build --release -p ferrous-diagnostics-ffi)'
 $filtersFfiDll = Join-Path $RepoRoot 'target\release\ferrous_filters_ffi.dll'
 Assert-PathExists $filtersFfiDll 'ferrous_filters_ffi.dll (run cargo build --release -p ferrous-filters-ffi)'
 # WebView2Loader is a load-time import of ferrous_qt.exe. CMake copies it into
@@ -868,6 +924,9 @@ Copy-Item -LiteralPath $tiktokFfiDll -Destination (Join-Path $Staging 'ferrous_t
 Copy-Item -LiteralPath $vst3FfiDll -Destination (Join-Path $Staging 'ferrous_vst3_ffi.dll') -Force
 Copy-Item -LiteralPath $autotuneFfiDll -Destination (Join-Path $Staging 'ferrous_autotune_ffi.dll') -Force
 Copy-Item -LiteralPath $configFfiDll -Destination (Join-Path $Staging 'ferrous_config_ffi.dll') -Force
+Copy-Item -LiteralPath $obsImportFfiDll -Destination (Join-Path $Staging 'ferrous_obsimport_ffi.dll') -Force
+Copy-Item -LiteralPath $preflightFfiDll -Destination (Join-Path $Staging 'ferrous_preflight_ffi.dll') -Force
+Copy-Item -LiteralPath $diagnosticsFfiDll -Destination (Join-Path $Staging 'ferrous_diagnostics_ffi.dll') -Force
 # Staged for the Filters panel. There is no load assertion yet: the shell does not link the
 # filters DLL until that panel lands, so asserting it would fail packaging.
 Copy-Item -LiteralPath $filtersFfiDll -Destination (Join-Path $Staging 'ferrous_filters_ffi.dll') -Force
@@ -890,6 +949,9 @@ Assert-StagedFile $Staging 'ferrous_tiktok_ffi.dll' 'ferrous_tiktok_ffi.dll'
 Assert-StagedFile $Staging 'ferrous_vst3_ffi.dll' 'ferrous_vst3_ffi.dll'
 Assert-StagedFile $Staging 'ferrous_autotune_ffi.dll' 'ferrous_autotune_ffi.dll'
 Assert-StagedFile $Staging 'ferrous_config_ffi.dll' 'ferrous_config_ffi.dll'
+Assert-StagedFile $Staging 'ferrous_obsimport_ffi.dll' 'ferrous_obsimport_ffi.dll'
+Assert-StagedFile $Staging 'ferrous_preflight_ffi.dll' 'ferrous_preflight_ffi.dll'
+Assert-StagedFile $Staging 'ferrous_diagnostics_ffi.dll' 'ferrous_diagnostics_ffi.dll'
 Assert-StagedFile $Staging 'WebView2Loader.dll' 'WebView2Loader.dll'
 Assert-StagedFile $Staging 'kddockwidgets-qt62.dll' 'kddockwidgets-qt62.dll'
 Assert-StagedFile $Staging 'com\kdab\dockwidgets\qmldir' 'KDDW QML qmldir'
@@ -965,6 +1027,9 @@ Write-Host "  FFI runtime : $($evidence.FfiModule)"
 Write-Host "  TikTok FFI  : staged with the FFI payload"
 Write-Host "  VST3 FFI    : staged with the FFI payload"
 Write-Host "  Config FFI  : staged with the FFI payload"
+Write-Host "  OBS import  : staged with the FFI payload"
+Write-Host "  Pre-flight  : staged with the FFI payload"
+Write-Host "  Diagnostics : staged with the FFI payload"
 Write-Host "  KDDW qmldir : $($evidence.KddwQmlFrom)"
 if ($evidence.KddwQmlFrom -ne 'staging') {
     Write-Host ('  note: this dev build still resolves com.kdab.dockwidgets ' +

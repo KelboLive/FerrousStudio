@@ -2,8 +2,11 @@
 #include "autotunebridge.h"
 #include "configbridge.h"
 #include "controlsbridge.h"
+#include "diagnosticsbridge.h"
 #include "enginebridge.h"
 #include "mixerbridge.h"
+#include "obsimportbridge.h"
+#include "preflightbridge.h"
 #include "previewcontroller.h"
 #include "sharedpreviewcontroller.h"
 #include "soundboardstore.h"
@@ -362,6 +365,43 @@ int main(int argc, char *argv[])
         qInfo().noquote() << "config detail:"
                           << config.detail().split(QLatin1Char('\n')).constFirst();
 
+    // OBS import, Pre-flight and Diagnostics. All three load their DLL at
+    // startup (so the packaged-process check sees them) and keep the dialog
+    // state in memory. Evidence runs never write into the operator profile:
+    // the fixtures and the diagnostics output live in the verify directory.
+    ObsImportBridge obsImport(&bridge);
+    obsImport.setVerifyMode(verifyMode);
+    qInfo().noquote() << "obs import:" << (obsImport.available() ? "available" : "unavailable")
+                      << "| path:" << obsImport.libraryPath()
+                      << "| ABI:" << obsImport.abiVersion()
+                      << "| version:" << obsImport.versionString();
+    if (!obsImport.available())
+        qInfo().noquote() << "obs import detail:"
+                          << obsImport.detail().split(QLatin1Char('\n')).constFirst();
+
+    PreflightBridge preflight(&bridge, &config);
+    qInfo().noquote() << "preflight:" << (preflight.available() ? "available" : "unavailable")
+                      << "| path:" << preflight.libraryPath()
+                      << "| ABI:" << preflight.abiVersion()
+                      << "| version:" << preflight.versionString()
+                      << "| poll:" << preflight.pollHz() << "Hz";
+    if (!preflight.available())
+        qInfo().noquote() << "preflight detail:"
+                          << preflight.detail().split(QLatin1Char('\n')).constFirst();
+
+    DiagnosticsBridge diagnostics(&bridge, &config);
+    diagnostics.setVerifyMode(verifyMode);
+    if (verifyMode || verifyRestoreMode || verifyBadMode)
+        diagnostics.setOutputDir(QDir(verifyDir).filePath(QStringLiteral("diagnostics")));
+    qInfo().noquote() << "diagnostics:"
+                      << (diagnostics.available() ? "available" : "unavailable")
+                      << "| path:" << diagnostics.libraryPath()
+                      << "| ABI:" << diagnostics.abiVersion()
+                      << "| version:" << diagnostics.versionString();
+    if (!diagnostics.available())
+        qInfo().noquote() << "diagnostics detail:"
+                          << diagnostics.detail().split(QLatin1Char('\n')).constFirst();
+
     QQmlApplicationEngine qml;
 
     // KDDockWidgets' shared QtQuick build ships the com/kdab/dockwidgets QML
@@ -414,6 +454,9 @@ int main(int argc, char *argv[])
     qml.rootContext()->setContextProperty(QStringLiteral("vst3Bridge"), &vst3);
     qml.rootContext()->setContextProperty(QStringLiteral("autotuneBridge"), &autotune);
     qml.rootContext()->setContextProperty(QStringLiteral("configBridge"), &config);
+    qml.rootContext()->setContextProperty(QStringLiteral("obsImportBridge"), &obsImport);
+    qml.rootContext()->setContextProperty(QStringLiteral("preflightBridge"), &preflight);
+    qml.rootContext()->setContextProperty(QStringLiteral("diagnosticsBridge"), &diagnostics);
     qml.rootContext()->setContextProperty(QStringLiteral("verifyMode"), verifyMode);
     qml.rootContext()->setContextProperty(QStringLiteral("verifyRestoreMode"),
                                           verifyRestoreMode);
@@ -470,6 +513,10 @@ int main(int argc, char *argv[])
 
     const int exitCode = app.exec();
 
+    // Stop the preflight worker before the window/QML teardown: free cancels a
+    // run still in flight and bounds the wait (~3 s). The OBS import pool is
+    // drained by its destructor; neither touches the engine after this point.
+    preflight.stop();
     // editor_close -> plugin_destroy -> editor HWND destroy, all on the GUI
     // thread, before Qt tears the window down.
     vst3.shutdown();

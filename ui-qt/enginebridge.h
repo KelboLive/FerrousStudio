@@ -151,6 +151,13 @@ public:
     // Write collectionJson() to `path` atomically (the FFI cannot save: no path).
     Q_INVOKABLE bool saveCollectionTo(const QString &path);
 
+    // Replace the live collection with a `ferrous_engine_set_collection`
+    // document (the OBS import wizard uses this after the person confirms the
+    // preview). Nothing is written unless the caller invokes it. A busy/again
+    // answer is retried through a short single-shot timer; the result is in
+    // collectionStatus(). Returns false when the engine or the export is absent.
+    Q_INVOKABLE bool setCollectionJson(const QString &json);
+
     // ---- Engine shared preview (production preview path) -------------------
     // These wrappers are thread-safe: the scene-graph render thread calls
     // acquire/release directly while the GUI thread probes support and enables
@@ -322,6 +329,7 @@ private:
     void startEngine();
     void beginSettingsApply();
     void applyDefaultCollection();
+    bool applyPendingCollectionSet();
     QString prepareSettingsDocument(bool *needsRetry = nullptr);
     void refreshStatus();
     void updateStatus();
@@ -411,6 +419,7 @@ private:
     QTimer m_pollTimer;
     QTimer m_settingsRetry;
     QTimer m_collectionRetry;
+    QTimer m_collectionSetRetry;
     QTimer m_collectionRefreshTimer;
     QTimer m_mutationTimer;
 
@@ -427,6 +436,7 @@ private:
     QString m_settingsApplyResult;
     QString m_collectionApplyResult;
     QString m_pendingSettingsDocument;
+    QString m_pendingCollectionSetDocument;
     QString m_state;
     int m_sceneCount = 0;
     double m_engineFps = 0.0;
@@ -435,6 +445,7 @@ private:
     bool m_settingsPending = false;
     int m_settingsRetryCount = 0;
     int m_collectionRetryCount = 0;
+    int m_collectionSetRetryCount = 0;
     int m_collectionRefreshAttempts = 0;
     int m_mutationAttempts = 0;
 

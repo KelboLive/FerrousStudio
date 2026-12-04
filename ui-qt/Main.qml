@@ -85,6 +85,10 @@ ApplicationWindow {
     property string verifyPresetName: ""
     property var verifyPresetFps: 30
     property var verifyBaseFps: 60
+    // --verify OBS import: scene count before the preview (must not change).
+    property int verifyScenesBefore: 0
+    property bool verifyObsImportStarted: false
+    property bool verifyPreflightStarted: false
     // false = shared texture + QSG item (default); true = child-HWND fallback.
     property bool nativeFallback: false
     // View → Browser reflects the Browser dock's KDDW open state.
@@ -110,6 +114,9 @@ ApplicationWindow {
                || previewPanel.overlayItemOpen
                || setupDialog.visible
                || settingsDialog.visible
+               || obsImportDialog.visible
+               || preflightDialog.visible
+               || diagnosticsDialog.visible
     }
 
     // The VST3 editor is a native child HWND over `vst3Panel.editorItem`, so it
@@ -125,6 +132,9 @@ ApplicationWindow {
                || previewPanel.overlayItemOpen
                || setupDialog.visible
                || settingsDialog.visible
+               || obsImportDialog.visible
+               || preflightDialog.visible
+               || diagnosticsDialog.visible
     }
 
     onNativeFallbackChanged: {
@@ -525,6 +535,9 @@ ApplicationWindow {
             onResetLayoutRequested: dockLayout.resetToDefault()
             onSetupRequested: setupDialog.openDialog()
             onSettingsRequested: settingsDialog.openDialog()
+            onObsImportRequested: obsImportDialog.openDialog()
+            onPreflightRequested: preflightDialog.openDialog()
+            onDiagnosticsRequested: diagnosticsDialog.openDialog()
         }
 
         // KDDockWidgets owns this area: tabs, floating native windows, nested
@@ -2306,8 +2319,229 @@ ApplicationWindow {
                             "| samples:", statsBridge.sampleCount,
                             "| columns:", statsBridge.columns,
                             "| settings:", statsBridge.settingsPath())
-                verifyTimer.stop()
-                Qt.quit()
+                break
+            case 142:
+                // ---- OBS import: availability, fixtures, preview -----------
+                // Each bridge reports its own availability property; a missing
+                // DLL leaves the dialog disabled and the rest of the shell works.
+                if (!root.verifyObsImportStarted) {
+                    root.verifyObsImportStarted = true
+                    console.log("[verify] obs import:", obsImportBridge.report())
+                    console.log("[verify] preflight:", preflightBridge.report())
+                    console.log("[verify] diagnostics:", diagnosticsBridge.report())
+                    root.verifyScenesBefore = engineBridge.scenes.length
+                    const obsFixture = obsImportBridge.writeFixtureForVerify(verifyDir)
+                    const diagFixture = diagnosticsBridge.writeSettingsFixtureForVerify(verifyDir)
+                    console.log("[verify] obs fixtures:", obsFixture,
+                                "| diagnostics settings:", diagFixture,
+                                "| live scenes:", root.verifyScenesBefore)
+                    console.log("[verify] obs preview started:",
+                                obsImportBridge.importFile(obsFixture))
+                    root.verifyWaitTicks = 0
+                }
+                if (obsImportBridge.busy && root.verifyWaitTicks < 30) {
+                    root.verifyWaitTicks += 1
+                    root.verifyStep = 141 // re-enter case 142 on the next tick
+                }
+                break
+            case 143:
+                console.log("[verify] obs preview:", obsImportBridge.hasReport,
+                            "|", obsImportBridge.reportSummary,
+                            "| unsupported:", obsImportBridge.unsupportedCount,
+                            "| warnings:", obsImportBridge.warnings.length,
+                            "| live scenes before:", root.verifyScenesBefore,
+                            "after:", engineBridge.scenes.length,
+                            "| unchanged:",
+                            root.verifyScenesBefore === engineBridge.scenes.length)
+                for (var ui = 0; ui < obsImportBridge.unsupported.length; ++ui) {
+                    const row = obsImportBridge.unsupported[ui]
+                    console.log("[verify] obs unsupported:", row.scene, "/", row.item,
+                                "| obs:", row.obsKind,
+                                "| bridged:", row.bridged,
+                                "| reason:", row.reason)
+                }
+                obsImportDialog.openDialog()
+                break
+            case 144:
+                dockLayout.captureRoot(verifyDir + "/76-obs-import-graphite.png")
+                console.log("[verify] obs dialog graphite: open:", obsImportDialog.visible,
+                            "| has report:", obsImportBridge.hasReport)
+                break
+            case 145:
+                obsImportDialog.closeDialog()
+                console.log("[verify] obs dialog closed:", !obsImportDialog.visible)
+                Theme.style = Theme.Style.Glass
+                obsImportDialog.openDialog()
+                break
+            case 146:
+                dockLayout.captureRoot(verifyDir + "/77-obs-import-glass.png")
+                console.log("[verify] obs dialog glass: open:", obsImportDialog.visible,
+                            "| style:", Theme.themeName)
+                obsImportDialog.closeDialog()
+                Theme.style = Theme.Style.Broadcast
+                obsImportDialog.openDialog()
+                break
+            case 147:
+                dockLayout.captureRoot(verifyDir + "/78-obs-import-broadcast.png")
+                console.log("[verify] obs dialog broadcast: open:", obsImportDialog.visible,
+                            "| style:", Theme.themeName)
+                obsImportDialog.closeDialog()
+                Theme.style = Theme.Style.Graphite
+                // The ONE call that changes the live collection. The preview
+                // cases above prove it was untouched before this point.
+                {
+                    const accepted = obsImportBridge.confirmImport()
+                    console.log("[verify] obs confirm:", accepted,
+                                "| state:", obsImportBridge.importState,
+                                "|", obsImportBridge.importText,
+                                "| scenes before:", root.verifyScenesBefore,
+                                "| after:", engineBridge.scenes.length)
+                }
+                root.verifyWaitTicks = 0
+                break
+            case 148:
+                if (engineBridge.scenes.length === root.verifyScenesBefore
+                        && root.verifyWaitTicks < 12) {
+                    root.verifyWaitTicks += 1
+                    root.verifyStep = 147 // re-enter case 148 on the next tick
+                } else {
+                    console.log("[verify] obs imported live:", engineBridge.scenes.length,
+                                "scene(s) | before:", root.verifyScenesBefore,
+                                "| active:", engineBridge.activeSceneName,
+                                "|", engineBridge.collectionStatus)
+                }
+                break
+            case 149:
+                // ---- Pre-flight: empty config rejection + a missing path ----
+                if (!root.verifyPreflightStarted) {
+                    root.verifyPreflightStarted = true
+                    const rejected = preflightBridge.startWithConfig("")
+                    console.log("[verify] preflight empty config rejected:", !rejected,
+                                "| accepted:", rejected,
+                                "| state:", preflightBridge.state,
+                                "| handle:", preflightBridge.handleLive,
+                                "| error:", preflightBridge.errorText)
+                    const badPath = verifyDir.split("\\").join("/") + "/no-such-ffmpeg.exe"
+                    const config = JSON.stringify({
+                        "ffmpeg_path": badPath
+                    })
+                    console.log("[verify] preflight missing ffmpeg accepted:",
+                                preflightBridge.startWithConfig(config),
+                                "| config:", preflightBridge.configSummary)
+                    root.verifyWaitTicks = 0
+                }
+                if (preflightBridge.running && root.verifyWaitTicks < 30) {
+                    root.verifyWaitTicks += 1
+                    root.verifyStep = 148 // re-enter case 149 on the next tick
+                }
+                break
+            case 150:
+                console.log("[verify] preflight result:", preflightBridge.report())
+                for (var pr = 0; pr < preflightBridge.rows.length; ++pr) {
+                    const check = preflightBridge.rows[pr]
+                    console.log("[verify] preflight check:", check.id, "=", check.status,
+                                "|", check.detail,
+                                "| fix:", check.fix)
+                }
+                preflightDialog.openDialog()
+                break
+            case 151:
+                dockLayout.captureRoot(verifyDir + "/79-preflight-graphite.png")
+                console.log("[verify] preflight dialog graphite: open:",
+                            preflightDialog.visible,
+                            "| state:", preflightBridge.state,
+                            "| verdict:", preflightBridge.verdict)
+                break
+            case 152:
+                preflightDialog.closeDialog()
+                console.log("[verify] preflight dialog closed:", !preflightDialog.visible)
+                Theme.style = Theme.Style.Glass
+                preflightDialog.openDialog()
+                break
+            case 153:
+                dockLayout.captureRoot(verifyDir + "/80-preflight-glass.png")
+                console.log("[verify] preflight dialog glass: open:",
+                            preflightDialog.visible, "| style:", Theme.themeName)
+                preflightDialog.closeDialog()
+                Theme.style = Theme.Style.Broadcast
+                preflightDialog.openDialog()
+                break
+            case 154:
+                dockLayout.captureRoot(verifyDir + "/81-preflight-broadcast.png")
+                console.log("[verify] preflight dialog broadcast: open:",
+                            preflightDialog.visible, "| style:", Theme.themeName)
+                preflightDialog.closeDialog()
+                Theme.style = Theme.Style.Graphite
+                // Safe fix: open + focus the FFmpeg setting; never installs or
+                // writes anything. The row is the ffmpeg check (index 0).
+                {
+                    const fixed = preflightBridge.applyFix(0)
+                    console.log("[verify] preflight fix:", fixed,
+                                "| settings open:", settingsDialog.visible,
+                                "| tab:", settingsDialog.activeTabId,
+                                "| highlight:", settingsDialog.highlightPath)
+                    settingsDialog.closeDialog()
+                }
+                break
+            case 155:
+                // ---- Diagnostics: consent preview ---------------------------
+                console.log("[verify] diagnostics preview:", diagnosticsBridge.preview(),
+                            "|", diagnosticsBridge.report())
+                console.log("[verify] diagnostics destination:",
+                            diagnosticsBridge.outputPath,
+                            "| redacted:", diagnosticsBridge.redacted.join(", "))
+                diagnosticsDialog.openDialog()
+                break
+            case 156:
+                dockLayout.captureRoot(verifyDir + "/82-diagnostics-graphite.png")
+                console.log("[verify] diagnostics dialog graphite: open:",
+                            diagnosticsDialog.visible,
+                            "| files:", diagnosticsBridge.fileCount,
+                            "| state:", diagnosticsBridge.state)
+                diagnosticsDialog.closeDialog()
+                Theme.style = Theme.Style.Glass
+                diagnosticsDialog.openDialog()
+                break
+            case 157:
+                dockLayout.captureRoot(verifyDir + "/83-diagnostics-glass.png")
+                console.log("[verify] diagnostics dialog glass: open:",
+                            diagnosticsDialog.visible, "| style:", Theme.themeName)
+                diagnosticsDialog.closeDialog()
+                Theme.style = Theme.Style.Broadcast
+                diagnosticsDialog.openDialog()
+                break
+            case 158:
+                dockLayout.captureRoot(verifyDir + "/84-diagnostics-broadcast.png")
+                console.log("[verify] diagnostics dialog broadcast: open:",
+                            diagnosticsDialog.visible, "| style:", Theme.themeName)
+                diagnosticsDialog.closeDialog()
+                Theme.style = Theme.Style.Graphite
+                // Fresh preview immediately before the write, so the consent
+                // preview and the written member list describe the same config.
+                diagnosticsBridge.preview()
+                {
+                    const wrote = diagnosticsBridge.writeBundle()
+                    console.log("[verify] diagnostics write:", wrote,
+                                "| state:", diagnosticsBridge.state,
+                                "| path:", diagnosticsBridge.writtenPath)
+                }
+                root.verifyWaitTicks = 0
+                break
+            case 159:
+                if (diagnosticsBridge.writing && root.verifyWaitTicks < 10) {
+                    root.verifyWaitTicks += 1
+                    root.verifyStep = 158 // re-enter case 159 on the next tick
+                } else {
+                    console.log("[verify] diagnostics scan:",
+                                diagnosticsBridge.verifyBundleScan())
+                    console.log("[verify] diagnostics final:", diagnosticsBridge.report())
+                    console.log("[verify] verify done | obs:",
+                                obsImportBridge.available,
+                                "| preflight:", preflightBridge.available,
+                                "| diagnostics:", diagnosticsBridge.available)
+                    verifyTimer.stop()
+                    Qt.quit()
+                }
                 break
             }
             root.verifyStep += 1
@@ -2483,5 +2717,42 @@ ApplicationWindow {
     // Ctrl+, opens it. It is an in-window Popup, not a dock.
     SettingsDialog {
         id: settingsDialog
+    }
+
+    // Import from OBS, Pre-flight checks and Save diagnostics. All three are
+    // overlay Popups: no dock manifest entry, no schema bump, no native child
+    // HWND. The three bridges load their DLL at startup.
+    ObsImportDialog {
+        id: obsImportDialog
+    }
+
+    PreflightDialog {
+        id: preflightDialog
+    }
+
+    DiagnosticsDialog {
+        id: diagnosticsDialog
+    }
+
+    // Pre-flight fix actions are deliberately indirect: the bridge only names
+    // the tab/path, and the shell opens Settings. Close the Pre-flight popup
+    // first so two modal dialogs are never stacked.
+    Connections {
+        target: preflightBridge
+
+        function onOpenSettingsRequested(tab) {
+            preflightDialog.closeDialog()
+            settingsDialog.openDialog()
+            if (tab !== "")
+                settingsDialog.selectTab(tab)
+            console.log("[preflight] fix: opened Settings tab", tab)
+        }
+
+        function onFocusSettingRequested(path) {
+            settingsDialog.openDialog()
+            settingsDialog.jumpToPath(path)
+            console.log("[preflight] fix: focused", path,
+                        "| tab:", settingsDialog.activeTabId)
+        }
     }
 }

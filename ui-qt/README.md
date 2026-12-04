@@ -41,6 +41,16 @@ applies it through `ferrous_engine_apply_settings_async` on request. It is a
 Popup, not a dock: the dock manifest and schema are unchanged. See “Setup &
 Benchmark (Auto-tune this PC)”.
 
+The rest of the wizard is now wired the same way, as three more overlay Popups
+(no docks, no native child HWNDs): **Pre-flight checks** (`Pre-flight checks…`,
+`ferrous_preflight_ffi.dll`), **Import from OBS** (`Import from OBS…`,
+`ferrous_obsimport_ffi.dll`) and **Save diagnostics** (`Save diagnostics…`,
+`ferrous_diagnostics_ffi.dll`). The same View menu also has **Settings…**. The
+OBS import previews a collection and only changes the workspace on Confirm; the
+profile is a separate choice. Pre-flight rows carry safe fix actions (open
+Settings, focus a field, show the folder). Diagnostics always calls the consent
+preview first, writes one local .zip on request and never uploads it.
+
 The shell still starts and renders without the DLL: the engine chip reports
 `engine: not built`, the preview keeps rendering its local shared texture, and
 every other control works.
@@ -211,7 +221,26 @@ and checks the staged process loaded it. `SettingsDialog.qml` imports
 `QtQuick.Dialogs`, so the package also needs `qml\QtQuick\Dialogs\qmldir`
 (windeployqt deploys it). When running directly from the build tree, main.cpp
 adds the compile-time `QT_QML_IMPORT_DIR` (`<Qt prefix>/qml`) because
-`QmlImportsPath` points at the build folder and holds only a partial copy.
+`QmlImportsPath` points at the build folder and holds only a partial copy; a
+build-tree run also needs `<Qt prefix>\bin` on `PATH` so the dialogs plugin can
+resolve its own Qt DLLs (the packaged tree gets them from windeployqt).
+
+The OBS import wizard, Pre-flight checks and Save diagnostics need their three
+DLLs beside the exe. All three are loaded with `QLibrary` at startup, so a
+missing copy disables only that dialog (and would fail the packaged-process
+check, which is why `package-qt.ps1` asserts them):
+
+```bat
+cargo build --release -p ferrous-obsimport-ffi -p ferrous-preflight-ffi -p ferrous-diagnostics-ffi
+copy /Y target\release\ferrous_obsimport_ffi.dll ui-qt\build\
+copy /Y target\release\ferrous_preflight_ffi.dll ui-qt\build\
+copy /Y target\release\ferrous_diagnostics_ffi.dll ui-qt\build\
+```
+
+CMake copies each when present; `package-qt.ps1` requires, stages, asserts and
+checks the loaded module path of all three. The headers are committed under
+`crates/ferrous-{obsimport,preflight,diagnostics}-ffi/include/`, so no Rust
+toolchain is needed to compile the shell.
 
 ## Deploy and run
 
@@ -1671,15 +1700,20 @@ or temp clip is created by a verify run.
 - **Benchmark** tab (Setup & Benchmark in the egui shell): the render/encode
   benchmark and the storage/network measurements, so the dialog can show
   measured numbers next to the auto-tune recommendation.
-- **Pre-flight checks**: FFmpeg present and version, hardware encoder probe,
-  ingest reachability, audio devices, hotkey conflicts, free disk space and
-  writable recording folder — each with a fix-it link.
+- **Audio devices and hotkey conflicts** are not checks in the pre-flight ABI
+  yet; the dialog shows the five checks the service exposes (FFmpeg, encoders,
+  ingest, recording folder, OBS host).
 - **Wizard flow**: platform/service selection, stream key entry (masked, never
   logged), the `ui.setup_done` flag so Setup runs once on first launch, and a
   first-run redirect to the dialog.
 - **Apply scope**: per-output choice (stream only / record only) and surfacing
   the chosen `rationale` during review; today Apply updates both encoders and
   the output size in one step.
+- **OBS import extras**: several collections in one pass (the crate previews and
+  confirms one at a time here), and applying a profile's encoder choice (the
+  crate deliberately leaves the encoder as set in Ferrous Studio).
+- **Diagnostics extras**: a per-field redaction viewer inside the .zip and a
+  log file to include (this shell does not write one yet).
 
 ## Settings window (generated from the config schema)
 
@@ -1858,6 +1892,196 @@ zero. A final `apply()` of the unchanged, validated document completes through
   redaction preview, profile switching, and a “reload from engine” button
   separate from Revert. The preset store is a single file and is shared with
   any other window by the service.
+
+## Import from OBS (wizard)
+
+`ObsImportDialog.qml` is the wizard and `obsimportbridge.{h,cpp}` is the C++ side
+(context property `obsImportBridge`, DLL `ferrous_obsimport_ffi.dll`). **View →
+Import from OBS…** opens it. It is a QML `Popup` in the overlay layer, like Setup
+and Settings: not a KDDW dock, no schema bump, no native child HWND.
+
+### Flow (binding)
+
+1. **Detect.** `openDialog()` calls `ferrous_obs_detect_json` on the bridge's
+   worker. The dialog lists `install.scenes` (collections) and `install.profiles`
+   (profiles). When OBS is not installed it says so and offers **Scan folder…**
+   (`ferrous_obs_scan_json`, for portable installs) and **Browse file…**
+   (`FileDialog`, one scene collection `.json`). Nothing is written to the OBS
+   folders.
+2. **Pick.** Clicking a collection imports it **as a preview** on the worker
+   (`ferrous_obs_import_file`). A browsed file also becomes the selected list
+   entry, so the list always matches the report on screen.
+3. **Review.** The right pane shows the collection name, the count chips
+   (`scenes`, `items`, `mapped`, `unsupported`, `skipped`, `warnings`), the
+   per-source mapping table (`OBS name`, `OBS kind`, Ferrous kind or
+   `unsupported`), the skipped list behind **Show skipped**, and every warning.
+   Unsupported rows carry the importer's `reason`; `bridged: true` is labelled
+   "runs in OBS" (the item is kept as an `obs_plugin` source and needs OBS Studio
+   and the plugin installed), `bridged: false` means the item is **not** in the
+   collection.
+4. **Confirm.** **Import collection** is disabled until a preview exists and is
+   the **only** call that changes the live workspace:
+   `obsImportBridge.confirmImport()` → `EngineBridge::setCollectionJson()` →
+   `ferrous_engine_set_collection`. The engine's collection model is re-read
+   immediately, so Scenes/Sources refresh. A busy/again answer is retried on a
+   150 ms single-shot timer (40 attempts) rather than reported as a failure.
+5. **Profile (separate).** The profile picker and **Apply profile (separate)**
+   button are a distinct choice, labelled as such. It calls
+   `ferrous_obs_apply_profile_onto` with the engine's current settings document,
+   then queues the returned document through
+   `ferrous_engine_apply_settings_async`. It shows the `applied` lines and
+   `warnings`, and points to Settings → Stream for the key. The profile reader
+   never reads OBS's stream key; the only key in the result is the one already
+   in the engine document, and it is never logged.
+
+### Threading and errors
+
+Detection, import and profile merge are file I/O plus JSON, so they run on a
+dedicated one-thread `QThreadPool`; results are posted back with a queued invoke
+on the bridge (discarded if the bridge is gone). The destructor clears the queue
+and waits for the worker before the library is released. The bridge reports
+`busy` while a task runs, so the dialog disables the controls instead of
+queueing two imports.
+
+`ferrous_obsimport_last_error()` is read on the worker that made the failing
+call and shown as `reportError`; a bad file never leaves a partial preview. The
+`ferrous.obsimport/1` document is kept in memory until Confirm, so **the live
+collection is unchanged by detection and preview** (the `--verify` run asserts
+the scene count is identical before and after the preview).
+
+### Offline evidence
+
+`--verify` cases 142–148:
+
+- `76-obs-import-graphite.png` — fixture collection previewed: 1 scene, 4 items,
+  2 mapped, 2 unsupported (`spectralizer`, `slideshow`) with reasons, 2 warnings;
+  the live engine still has its original 3 scenes.
+- `77-obs-import-glass.png`, `78-obs-import-broadcast.png` — the same dialog
+  closed and reopened in Studio Glass and Broadcast.
+- After `confirmImport()`: the log shows `set_collection (import) -> OK`,
+  `scenes before: 3 after: 1`, and the active scene re-read from the engine.
+
+The fixture is written into `<verify-dir>` by the bridge (verify mode only); the
+normal wizard never creates a file.
+
+## Pre-flight checks
+
+`PreflightDialog.qml` + `preflightbridge.{h,cpp}` (`ferrous_preflight_ffi.dll`,
+context property `preflightBridge`). **View → Pre-flight checks…** opens it.
+Opening starts one run; **Re-run** is the explicit restart.
+
+### Rows and verdict
+
+One 15 Hz `QTimer` polls `ferrous_preflight_poll_event` (8 events per tick). The
+Rust worker runs the checks in parallel; CHECK events update five fixed rows in
+completion order, and DONE fetches `ferrous_preflight_result_json` once and
+renders it:
+
+| Row | What it reports |
+|---|---|
+| `ffmpeg` | located FFmpeg (setting, exe dir, `ffmpeg/bin`, PATH), version, first stderr line |
+| `encoders` | `libx264`, `aac`, NVENC list; warns when only CPU encoding will work |
+| `ingest` | scheme/host/port only, TCP connect (SRT resolves the name only) |
+| `disk` | folder exists/created/writable, free space, estimated hours at the bitrate |
+| `obs_host` | whether `ferrous-obs-host` is next to the exe (optional) |
+
+Each row shows a status dot/word (`PENDING`, `OK`, `WARN`, `FAIL`), its
+one-line `detail` and the `fix` text. The header carries the overall verdict
+(`READY`, `READY WITH WARNINGS`, `BLOCKED`), the summary counts and elapsed time.
+The footer states the config that was sent. The server is reduced to
+`scheme://host:port` by the bridge before it is displayed, so a key in the URL
+can never appear in the dialog or a log line.
+
+The config is built from the current Settings document (ConfigBridge's document,
+or the engine's own `settings_json` when the config service is unavailable):
+`ffmpeg_path`, `record.folder` → `record_folder`, `stream.server`,
+`video.output_*`/`fps` (falling back to the base canvas) and
+`stream.encoder.bitrate_kbps` → `encoder.bitrate_kbps`. The service validates
+every field itself; an empty document is rejected with the library's own error.
+
+### Fix actions (safe only)
+
+`applyFix(row)` never writes anything: `open_settings` opens Settings on the
+named tab, `browse_file` opens **Advanced** and focuses `ffmpeg_path`. Rows the
+service gives no action for use an explicit destination (Stream → server,
+Recording → folder, Advanced → FFmpeg). `openFolderForRow(row)` opens the
+recording folder with `QDesktopServices`. The dialog closes itself before
+Settings opens, so two modal popups are never stacked. **No** fix installs
+FFmpeg, changes the network, frees disk space or starts the OBS host; those rows
+only say what is wrong.
+
+The handle is freed on DONE/FAILED/CANCELLED and in the destructor/`stop()`; a
+run in flight when the dialog closes is cancelled (bounded ~3 s).
+
+### Offline evidence
+
+`--verify` cases 149–154:
+
+- An empty config is rejected (`startWithConfig("")` returns false, state stays
+  idle, no handle).
+- A config with a non-existent `ffmpeg_path` runs all checks and reports
+  `ffmpeg = warn` with the configured path named in the detail (FFmpeg is found
+  elsewhere on this PC), `encoders = ok`, `disk = warn` (no folder),
+  `obs_host = warn`; verdict `READY WITH WARNINGS`.
+- `79-preflight-graphite.png`, `80-preflight-glass.png`,
+  `81-preflight-broadcast.png` — open/close/open in each theme with the result.
+- The log proves the safe fix: `applyFix(0)` opens Settings on `advanced` with
+  `ffmpeg_path` highlighted, then closes it.
+
+## Save diagnostics (support bundle)
+
+`DiagnosticsDialog.qml` + `diagnosticsbridge.{h,cpp}`
+(`ferrous_diagnostics_ffi.dll`, context property `diagnosticsBridge`).
+**View → Save diagnostics…** opens it. It is local only: the crate has no
+network code and the shell never uploads, mails or attaches the file.
+
+### Consent flow (binding)
+
+1. **Preview.** Opening calls `ferrous_diag_preview_json` through the bridge. The
+   dialog shows every member (`manifest.json`, `README.txt`,
+   `settings.redacted.json`, `state.redacted.json`, `env.json`,
+   `logs/<name>.tail.txt`), its uncompressed size and kind, the destination
+   path, the redacted field names and every warning. A preview writes nothing
+   and creates no folder.
+2. **Save.** **Save bundle** is enabled only with a preview. The bridge rebuilds
+   the config and refuses if it differs from the previewed one (the notes are
+   part of the config; editing them marks the preview stale and asks for a
+   refresh). Then it calls `ferrous_diag_write_bundle` with the SAME document.
+   `E_EXISTS` (one-second file-name resolution) retries once after 1.1 s.
+3. **Reveal.** The returned absolute path is shown and **Show in folder** runs
+   `explorer.exe /select,<path>`. Nothing else happens.
+
+The config is `output_dir` (Documents/Ferrous Studio/Diagnostics normally,
+`<verify-dir>/diagnostics` in evidence runs), the live Settings document (as
+`settings_json`, never a log line), `gpu`, `engine_running`, an `app_state`
+block (`engine_state`, scene count, last error), the version map and the notes.
+There is no log file in this shell yet, so the bundle says "no log was given"
+instead of inventing one.
+
+### Redaction
+
+The settings and app state go through the config service's own redaction: any
+field named `key`, `pin`, `password`, `token`, `secret` or `passphrase` becomes
+`<redacted>`, a `server` URL loses credentials and query, free text is scanned
+for the known secret values, and the crate refuses to write (`E_UNSAFE`) if a
+known secret is still in a member. The dialog lists the redacted field names
+only, never values. The privacy banner tells the person to open the .zip before
+sharing because paths and log lines can contain their Windows user name.
+
+### Offline evidence
+
+`--verify` cases 155–159 use a settings fixture with the known fake key
+`FIXTURE-KEY-verify-8b1c0f4e-not-a-secret`:
+
+- `82-diagnostics-graphite.png`, `83-diagnostics-glass.png`,
+  `84-diagnostics-broadcast.png` — the consent preview in each theme; 5 files,
+  3.9 KiB uncompressed, `settings.stream.key` listed as hidden, 2 warnings.
+- The bundle is written after a fresh preview of the same config. The log prints
+  `members=5 | preview=5 | match=yes | missing=- | extra=- | scanned=5 |
+  scanned_bytes=4022 | key_found=no | key_redacted=yes`; `verifyBundleScan()`
+  lists the archive with `tar -tf`, compares it with the previewed member list,
+  extracts every member with `tar -xf` and scans the decompressed bytes (plus
+  the preview JSON) for the fixture key. The key is in none of them.
 
 ## Engine DLL lookup order
 
@@ -2073,8 +2297,14 @@ is not running, and the dialog open in the three themes. It finally covers the
 Settings window (schema availability, search across tabs, edit/dirty/Revert,
 invalid-value rejection, Apply refused while invalid and while the engine is not
 running, masked secret, preset save → mutate → load without Apply) and captures
-it in all three themes. The Settings details are in “Settings window (generated
-from the config schema)”.
+it in all three themes. It then covers the three new wizard dialogs: OBS import
+(fixture preview with unsupported reasons, live collection unchanged, Confirm
+changes it, dialog in all three themes), Pre-flight (empty config rejected,
+missing FFmpeg path reported, all five rows and the safe Settings fix) and Save
+diagnostics (consent preview, files/sizes/hidden fields, bundle written after a
+fresh preview, archive member list equals the preview, fixture key absent from
+every decompressed member, dialog in all three themes). The Settings and new
+dialog details are in their own sections.
 `--verify-restore` is a **fresh process** that loads that envelope and captures
 the restored workspace, then reopens Soundboard, both TikTok docks and VST3 to
 show the pads, `tiktok.json` and `vst3-state.json` loaded from disk. `--verify-bad` loads a
@@ -2559,6 +2789,20 @@ ui-qt/
                            settings patch through apply_settings_async
   configbridge.h/.cpp      ferrous_config_ffi.dll binding: schema/index, document
                            value/setValue, full-document validate/apply, preset pool
+  obsimportbridge.h/.cpp   ferrous_obsimport_ffi.dll binding: detect/scan, one-collection
+                           preview worker, confirm through engine set_collection,
+                           separate profile merge through apply_settings_async
+  preflightbridge.h/.cpp   ferrous_preflight_ffi.dll binding: Settings → preflight
+                           config, 15 Hz event poll, five rows, result/fix JSON,
+                           safe Settings/folder actions
+  diagnosticsbridge.h/.cpp ferrous_diagnostics_ffi.dll binding: consent preview,
+                           same-config write guard, Explorer reveal, verify-only
+                           member/key scan
+  ObsImportDialog.qml      Import from OBS popup: detect, collection list, mapping
+                           table, unsupported reasons, warnings, confirm, profile
+  PreflightDialog.qml      Pre-flight popup: five checks, verdict, fix buttons
+  DiagnosticsDialog.qml    Save diagnostics popup: files/sizes, hidden fields,
+                           warnings, notes, save + reveal
   SettingsDialog.qml       Settings popup: tab rail, cross-tab search, groups,
                            advanced disclosure, footer errors + preset controls
   SettingsField.qml        one schema field row; widget by kind, visible_when,
