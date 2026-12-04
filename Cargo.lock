@@ -1880,6 +1880,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrous-chatrules-ffi"
+version = "1.1.6"
+dependencies = [
+ "log",
+ "regex",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ferrous-config-ffi"
 version = "1.1.6"
 dependencies = [
@@ -2202,17 +2212,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ferrous-streamservices-ffi"
-version = "1.1.6"
-dependencies = [
- "ferrous-core",
- "ferrous-encode",
- "log",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "ferrous-sysmon"
 version = "1.1.6"
 dependencies = [
@@ -2221,6 +2220,17 @@ dependencies = [
  "parking_lot",
  "sysinfo",
  "windows",
+]
+
+[[package]]
+name = "ferrous-templates-ffi"
+version = "1.1.6"
+dependencies = [
+ "dirs",
+ "ferrous-core",
+ "log",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -1,0 +1,23 @@
+[package]
+name = "ferrous-templates-ffi"
+description = "Reusable scene templates and collection merge for the Qt shell, as pure JSON transforms (C ABI; no engine, no network)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "ferrous_templates_ffi"
+# cdylib: the Qt shell loads ferrous_templates_ffi.dll. staticlib/rlib keep the crate linkable from
+# Rust tests and from a future fully static shell.
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+# Collections and templates are handled as JSON values, so a source kind or a filter this build does
+# not know is carried through untouched instead of being dropped by a typed round trip.
+# ferrous-core supplies the settings folder and the atomic writer, and in the tests it proves that
+# what this crate writes still loads as a real `SceneCollection`.
+[dependencies]
+dirs.workspace = true
+ferrous-core.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
