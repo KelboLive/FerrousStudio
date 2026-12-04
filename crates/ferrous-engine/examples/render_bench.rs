@@ -26,6 +26,24 @@
 //!        `pipe/frame` then shows the program's passes plus one preview compose every second
 //!        frame; compare against `light` for the added cost and against `light` with the render
 //!        half reverted for the "studio off" numbers.
+//! projector1/2/3: N projectors, each showing a scene distinct from the program, at 30 fps.
+//!        A scene projector is one scene compose at canvas size into its own ring, only while a
+//!        consumer holds it — exactly the shape of studio mode's preview target, which is what
+//!        this row uses **until the `scene:{name}` target lands**. Only the first projector can be
+//!        modelled today (there is one extra distinct-scene target: `preview`); the row prints
+//!        `modeled=m unavailable=n` so a partial run is never read as the cost of N. Replace the
+//!        `Preview` target in the projector setup block when the projector FFI lands; the rows keep
+//!        their meaning (N distinct scene composes at the same rate).
+//! multiview: the grid compose is not in this build either; the row runs the light layout and
+//!        reports `modeled=0 unavailable=1` rather than faking a compose.
+//! projector-idle: the projector set is configured but **no consumer holds it**, and no ring is
+//!        requested (a shell with no projector window open must not request one: `any_shared_wanted`
+//!        forces the program compose to the base size). This is the row that must stay flat, so it
+//!        is counter-identical to `light`: work mean, compose passes, copies and read-backs must not
+//!        move. Measure it against `light` from the same invocation (see
+//!        `tools/pipeline-budget.ps1 -Projectors`). `FERROUS_BENCH_PROJECTOR_PREWARM=1` measures the
+//!        eager enabled-but-unheld ring separately (`prewarm=true`); that variant is reported, not
+//!        gated, because the forced base compose is real and is not a projector compose.
 #![allow(clippy::field_reassign_with_default)]
 use std::time::{Duration, Instant};
 
@@ -81,6 +99,83 @@ fn write_identity_lut(path: &std::path::Path) -> std::io::Result<()> {
     std::fs::write(path, text)
 }
 
+/// A projector row: how many projectors it describes, whether the set is configured but unheld,
+/// and whether it is the multiview grid target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProjectorRow {
+    requested: usize,
+    idle: bool,
+    multiview: bool,
+}
+
+fn projector_row(scene: &str) -> Option<ProjectorRow> {
+    match scene {
+        "projector1" => Some(ProjectorRow {
+            requested: 1,
+            idle: false,
+            multiview: false,
+        }),
+        "projector2" => Some(ProjectorRow {
+            requested: 2,
+            idle: false,
+            multiview: false,
+        }),
+        "projector3" => Some(ProjectorRow {
+            requested: 3,
+            idle: false,
+            multiview: false,
+        }),
+        "projector-idle" => Some(ProjectorRow {
+            // The configured set the idle row describes; no consumer holds it either way.
+            requested: std::env::var("FERROUS_BENCH_PROJECTOR_COUNT")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .filter(|v: &usize| *v > 0)
+                .unwrap_or(1),
+            idle: true,
+            multiview: false,
+        }),
+        "multiview" => Some(ProjectorRow {
+            requested: 1,
+            idle: false,
+            multiview: true,
+        }),
+        _ => None,
+    }
+}
+
+/// Samples the preview target's own compose GPU time, once per published slot. The value is the
+/// side render's timestamp (`EngineStatus::preview_gpu_ms`); it only exists while a stats consumer
+/// is collecting, which this bench turns on at startup. Returns empty when no side compose ran.
+fn sample_side_gpu(engine: &Engine, secs: u64) -> Vec<f32> {
+    let mut samples = Vec::new();
+    let start = Instant::now();
+    let mut last_serial = u64::MAX;
+    while start.elapsed() < Duration::from_secs(secs) {
+        if let Some(published) = engine.shared_target(CanvasTarget::Preview) {
+            if published.serial != last_serial {
+                last_serial = published.serial;
+                if let Some(ms) = engine.status().preview_gpu_ms {
+                    samples.push(ms);
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    samples
+}
+
+/// Sum of the shared ring allocations currently reported by the engine (BGRA8, 3 slots each).
+/// This is an allocation size computed from the published metadata, not a measurement of process
+/// VRAM; `tools/gpu-probe.ps1` is the source for the latter.
+fn ring_vram_mb(previews: impl IntoIterator<Item = Option<ferrous_engine::SharedPreview>>) -> f64 {
+    previews
+        .into_iter()
+        .flatten()
+        .map(|p| 3.0 * f64::from(p.width) * f64::from(p.height) * 4.0 / (1024.0 * 1024.0))
+        .sum()
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let secs: u64 = a.get(1).and_then(|s| s.parse().ok()).unwrap_or(10);
@@ -102,6 +197,8 @@ fn main() {
     let encode = scene == "encode";
     // Studio mode's row: the light layout on air, a second scene in the preview pane, held.
     let studio = scene == "studio";
+    // Projector rows: N distinct-scene projectors, the idle shape, or the multiview grid.
+    let projector = projector_row(scene);
     let (base_w, base_h) = if uhd { (3840, 2160) } else { (1920, 1080) };
     let mut settings = Settings::default();
     settings.video = VideoSettings {
@@ -329,6 +426,29 @@ fn main() {
             .collect();
         scenes.scenes.push(preview);
         scenes.current = 0;
+    } else if let Some(row) = projector.filter(|row| !row.multiview) {
+        // One distinct scene per requested projector, each a copy of the program's layer set so
+        // the compose cost is comparable (DESIGN-PROJECTOR §5: one scene compose at canvas size
+        // per projector). Only scene 1 can be composed today (the preview target is the one extra
+        // distinct-scene ring); the rest are configured so the row keeps its shape when the
+        // `scene:{name}` targets land.
+        let program = scenes.current_scene_mut();
+        program.name = "Program".into();
+        let items: Vec<_> = program.items.clone();
+        for index in 0..row.requested {
+            let mut projected = ferrous_core::Scene::new(format!("Projected {}", index + 1));
+            projected.items = items
+                .iter()
+                .map(|item| {
+                    let mut copy = item.clone();
+                    copy.id = item.id.wrapping_add(1000 * (index as u64 + 1));
+                    copy.transform.x += 64.0 * (index as f32 + 1.0);
+                    copy
+                })
+                .collect();
+            scenes.scenes.push(projected);
+        }
+        scenes.current = 0;
     }
     let engine = Engine::start(settings, scenes.clone());
     let _record = record_dir
@@ -410,6 +530,86 @@ fn main() {
     } else {
         None
     };
+    // Projector rows: the distinct-scene projector is modelled by the preview target today. That
+    // is the same compose shape the real target will use (one scene, canvas size, its own ring,
+    // composed only while a consumer holds it), so the numbers survive the FFI landing; only the
+    // target name changes (`scene:{name}`). `multiview` has no target at all and is not faked.
+    //
+    // The idle row is deliberately **not** modelled by an enabled-but-unheld ring: requesting a
+    // ring sets `any_shared_wanted`, which forces the *program* compose to the base size even with
+    // no consumer. That is a P0-6 interaction, not a projector compose, and it would make the
+    // idle row look like it costs 2.25x the 1280x720 `light` compose. A shell with no projector
+    // window open must not request a ring, so the flat row requests none.
+    // `FERROUS_BENCH_PROJECTOR_PREWARM=1` measures the eager-ring shape separately (reported as
+    // `prewarm=true`, not part of the flat gate).
+    let projector_fps: u32 = std::env::var("FERROUS_BENCH_PROJECTOR_FPS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|v: &u32| *v > 0)
+        .unwrap_or(30);
+    let projector_prewarm =
+        std::env::var_os("FERROUS_BENCH_PROJECTOR_PREWARM").is_some_and(|v| v != "0");
+    let mut projector_lease: Option<ferrous_engine::SharedPreview> = None;
+    let mut projector_gpu_samples: Vec<f32> = Vec::new();
+    let mut projector_configured = false;
+    if let Some(row) = projector.filter(|row| !row.multiview) {
+        let request_ring = !row.idle || projector_prewarm;
+        if request_ring {
+            engine.set_shared_target(
+                CanvasTarget::Preview,
+                Some(SharedPreviewConfig {
+                    width: 0,
+                    height: 0,
+                    format: SharedPreviewFormat::Bgra8,
+                    max_fps: projector_fps,
+                    consumers: 1,
+                }),
+            );
+            // The preview target composes `studio_scene`; scene 1 is the first distinct projector
+            // scene (scene 0 is the program).
+            engine.set_studio_scene(Some(1));
+        }
+        let wait = Instant::now();
+        if row.idle {
+            if request_ring {
+                // Eager variant: configured *and* a ring is requested, nothing displayed. The
+                // engine publishes one frame of the generation so a window can acquire it, then
+                // must compose nothing more.
+                while wait.elapsed() < Duration::from_secs(10)
+                    && engine.shared_target(CanvasTarget::Preview).is_none()
+                {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                projector_configured = engine.shared_target(CanvasTarget::Preview).is_some();
+                if !projector_configured {
+                    eprintln!(
+                        "projector bench: the preview-target stand-in did not publish a ring; the \
+                         prewarm row cannot prove the no-compose rule (ring unsupported?)"
+                    );
+                }
+            }
+        } else {
+            while wait.elapsed() < Duration::from_secs(10) {
+                if let Some(preview) = engine.acquire_shared_target(CanvasTarget::Preview) {
+                    println!(
+                        "projector bench: modelled projector target = preview target, generation \
+                         {} at {}x{}, {} fps requested, one consumer",
+                        preview.generation, preview.width, preview.height, projector_fps
+                    );
+                    projector_configured = true;
+                    projector_lease = Some(preview);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if projector_lease.is_none() {
+                eprintln!(
+                    "projector bench: the distinct-scene target did not publish a ring; this row \
+                     measures the program only (shared target unavailable)"
+                );
+            }
+        }
+    }
     let _rx = heavy.then(|| {
         std::thread::sleep(Duration::from_millis(500));
         let port = engine.link_stats().first().map(|l| l.1).unwrap_or(47778);
@@ -435,6 +635,9 @@ fn main() {
             engine.set_scenes(&scenes);
             std::thread::sleep(Duration::from_millis(16));
         }
+    } else if projector_lease.is_some() {
+        // Sample the side compose's own timestamp once per published slot while the run lasts.
+        projector_gpu_samples = sample_side_gpu(&engine, secs);
     } else {
         std::thread::sleep(Duration::from_secs(secs));
     }
@@ -500,6 +703,59 @@ fn main() {
             preview.as_ref().map(ring_mb).unwrap_or(0.0),
             st.preview_gpu_ms,
         );
+    }
+    if let Some(row) = projector {
+        let preview = engine.shared_target(CanvasTarget::Preview);
+        let target_exists = !row.multiview && projector_configured;
+        let modeled = usize::from(target_exists);
+        let unavailable = row.requested.saturating_sub(modeled);
+        let ring_mb = if preview.is_some() {
+            ring_vram_mb([preview.clone()])
+        } else {
+            0.0
+        };
+        let target_text = if row.multiview {
+            "none (multiview grid target not in this build)".to_string()
+        } else if let Some(p) = preview.as_ref() {
+            format!(
+                "{}x{} consumers={} generation={} serial={}",
+                p.width, p.height, p.consumers, p.generation, p.serial
+            )
+        } else {
+            "not published".to_string()
+        };
+        let gpu_text = if projector_gpu_samples.is_empty() {
+            "none (no side compose sampled)".to_string()
+        } else {
+            let mut v = projector_gpu_samples.clone();
+            let m = mean(&v);
+            let p95 = pct(&mut v, 0.95);
+            let max = v.last().copied().unwrap_or(0.0);
+            format!(
+                "mean {m:.3} p95 {p95:.3} max {max:.3} ms over {} composes",
+                projector_gpu_samples.len()
+            )
+        };
+        println!(
+            "    projectors: requested={} modeled={modeled} unavailable={unavailable} idle={} held={} prewarm={} | preview target {target_text} | ring vram {ring_mb:.1} MB | preview compose GPU {gpu_text}",
+            row.requested,
+            row.idle,
+            projector_lease.is_some(),
+            projector_prewarm,
+        );
+        if unavailable > 0 {
+            let reason = if row.multiview {
+                "the multiview grid compose is not in this build"
+            } else if row.idle {
+                "the projector config API is not in this build; the idle row requests no ring, so it must equal light"
+            } else {
+                "the scene:{name} projector target is not in this build (only program and preview exist)"
+            };
+            println!(
+                "    projectors-unavailable: {unavailable} of {} ({reason})",
+                row.requested
+            );
+        }
     }
     if let Some(dir) = record_dir {
         engine.stop_recording();
