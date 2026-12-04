@@ -1,0 +1,25 @@
+[package]
+name = "ferrous-streamservices-ffi"
+description = "Streaming service catalog, server/key validation and bitrate ladder for the Qt Setup wizard (C ABI; no network, no DNS)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "ferrous_streamservices_ffi"
+# cdylib: the Qt shell loads ferrous_streamservices_ffi.dll. staticlib/rlib keep the crate linkable
+# from Rust tests and from a future fully static shell.
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+# Pure data and string logic: no network, no DNS, no engine. The URL parser is hand-rolled so the
+# crate pulls in nothing beyond serde. ferrous-core / ferrous-encode are dev-dependencies only: the
+# tests prove the built JSON deserialises into the real settings types and that the ladder uses the
+# encoder crate's own bitrate formula.
+[dependencies]
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+ferrous-core.workspace = true
+ferrous-encode.workspace = true

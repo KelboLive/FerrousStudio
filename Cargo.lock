@@ -1880,16 +1880,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ferrous-chatrules-ffi"
-version = "1.1.6"
-dependencies = [
- "log",
- "regex",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "ferrous-config-ffi"
 version = "1.1.6"
 dependencies = [
@@ -2209,6 +2199,17 @@ dependencies = [
  "rayon",
  "wgpu",
  "windows",
+]
+
+[[package]]
+name = "ferrous-streamservices-ffi"
+version = "1.1.6"
+dependencies = [
+ "ferrous-core",
+ "ferrous-encode",
+ "log",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
