@@ -51,6 +51,12 @@ struct ItemPatch {
     locked: Option<bool>,
     keep_running: Option<bool>,
     transform: Option<TransformPatch>,
+    /// Replaces the whole video filter chain when present.
+    #[serde(default)]
+    video_filters: Option<ferrous_core::filters::VideoFilters>,
+    /// Replaces the whole audio filter chain when present.
+    #[serde(default)]
+    audio_filters: Option<ferrous_core::filters::AudioFilters>,
 }
 
 /// Optional transform fields. JSON numbers are validated (finite, opacity in `0.0..=1.0`).
@@ -181,8 +187,9 @@ fn build_item(id: u64, patch: ItemPatch, source: SourceConfig) -> Result<SceneIt
         locked: patch.locked.unwrap_or(false),
         keep_running: patch.keep_running.unwrap_or(false),
         transform,
-        video_filters: Default::default(),
-        audio_filters: Default::default(),
+        // `add` accepts the same item JSON as `update`, so a duplicated source keeps its filters.
+        video_filters: patch.video_filters.unwrap_or_default(),
+        audio_filters: patch.audio_filters.unwrap_or_default(),
         audio_tracks: 1,
         audio_monitor: 0,
         audio_volume: 1.0,
@@ -459,7 +466,8 @@ pub unsafe extern "C" fn ferrous_scene_save(handle: *mut FerrousEngine) -> Ferro
 /// `{"name":"Camera","source":{"kind":"color","bgra":[0,0,255,255],"width":640,"height":360},
 /// "visible":true,"transform":{"x":100,"y":50,"opacity":0.8}}`. `source` is required; every
 /// other field is optional (name defaults to the source kind's label, `visible` to true, the
-/// transform to the identity). Unknown fields are ignored. On failure `*out_id` is set to 0.
+/// transform to the identity, both filter chains to empty). Unknown fields are ignored. On
+/// failure `*out_id` is set to 0.
 ///
 /// # Safety
 /// `handle` must be live; `item_json` must be NUL-terminated UTF-8; `out_id` writable or null.
@@ -536,10 +544,12 @@ pub unsafe extern "C" fn ferrous_source_add_json(
 /// The id comes from the `id` argument, not from `item_json`; the item keeps its id, position
 /// and scene. Only the fields present in `item_json` change:
 /// `name`, `source` (a whole `SourceConfig`, e.g. a new display/colour/audio variant), `visible`,
-/// `locked`, `keep_running`, and `transform`. `transform` is itself partial, so
-/// `{"transform":{"crop":[10,20,30,40]}}` or `{"transform":{"opacity":0.5}}` changes only those
-/// fields. Unknown fields are ignored. An unknown id returns `FERROUS_E_INVALID` and changes
-/// nothing.
+/// `locked`, `keep_running`, `video_filters`, `audio_filters`, and `transform`. `transform` is
+/// itself partial, so `{"transform":{"crop":[10,20,30,40]}}` or `{"transform":{"opacity":0.5}}`
+/// changes only those fields. The two filter keys replace the *whole* chain when present (they
+/// are not merged item by item), and omitting them leaves the stored chains untouched. Each
+/// entry is a `ferrous_core::filters::Filter`: `{"kind":..., "enabled":..., <settings>}`.
+/// Unknown fields are ignored. An unknown id returns `FERROUS_E_INVALID` and changes nothing.
 ///
 /// # Safety
 /// `handle` must be live; `item_json` must be NUL-terminated UTF-8.
@@ -583,6 +593,12 @@ pub unsafe extern "C" fn ferrous_source_update_json(
             }
             if let Some(keep_running) = patch.keep_running {
                 item.keep_running = keep_running;
+            }
+            if let Some(video) = patch.video_filters {
+                item.video_filters = video;
+            }
+            if let Some(audio) = patch.audio_filters {
+                item.audio_filters = audio;
             }
             if let Some(transform) = patch.transform {
                 item.transform = transform
@@ -828,4 +844,128 @@ pub unsafe extern "C" fn ferrous_source_retry(handle: *mut FerrousEngine, id: u6
 fn remember_invalid(handle: &FerrousEngine, message: impl Into<String>) -> FerrousCode {
     remember_error(handle, message.into());
     FERROUS_E_INVALID
+}
+
+#[cfg(test)]
+mod tests {
+    use ferrous_core::filters::{AudioFilter, Filter, VideoFilter};
+
+    use super::ItemPatch;
+
+    /// The item JSON the Qt Filters panel sends from `FiltersBridge::apply()`: both chains
+    /// exactly as `ferrous-filters-ffi` serialises them (`kind`, `enabled` and every setting).
+    const QT_PANEL_ITEM: &str = r#"{
+        "video_filters": [
+            {"kind":"chroma_key","enabled":true,"key_rgb":[0,255,0],"similarity":400,"smoothness":80,"spill":100},
+            {"kind":"color_correction","enabled":false,"gamma":0.1,"contrast":0.2,"brightness":0.0,"saturation":1.0,"hue_shift":-20.0,"opacity":0.9},
+            {"kind":"background_removal","enabled":true,"threshold":0.5,"softness":0.12,"smoothing":0.5,"max_fps":20}
+        ],
+        "audio_filters": [
+            {"kind":"noise_suppression","enabled":true},
+            {"kind":"gain","enabled":true,"db":-3.0}
+        ]
+    }"#;
+
+    fn parse(text: &str) -> ItemPatch {
+        serde_json::from_str(text).expect("the panel item JSON must deserialize")
+    }
+
+    #[test]
+    fn item_patch_parses_the_qt_filter_chains() {
+        let patch = parse(QT_PANEL_ITEM);
+        let video = patch.video_filters.expect("video_filters");
+        assert_eq!(
+            video,
+            vec![
+                Filter::new(VideoFilter::ChromaKey {
+                    key_rgb: [0, 255, 0],
+                    similarity: 400,
+                    smoothness: 80,
+                    spill: 100,
+                }),
+                // `enabled` is the switch, not a setting: a disabled filter still parses.
+                Filter {
+                    enabled: false,
+                    filter: VideoFilter::ColorCorrection {
+                        gamma: 0.1,
+                        contrast: 0.2,
+                        brightness: 0.0,
+                        saturation: 1.0,
+                        hue_shift: -20.0,
+                        opacity: 0.9,
+                    },
+                },
+                Filter::new(VideoFilter::BackgroundRemoval {
+                    threshold: 0.5,
+                    softness: 0.12,
+                    smoothing: 0.5,
+                    max_fps: 20,
+                }),
+            ]
+        );
+        assert_eq!(
+            patch.audio_filters.expect("audio_filters"),
+            vec![
+                Filter::new(AudioFilter::NoiseSuppression),
+                Filter::new(AudioFilter::Gain { db: -3.0 }),
+            ]
+        );
+    }
+
+    #[test]
+    fn item_patch_round_trips_the_chain_shape_the_collection_writes() {
+        // Apply -> collection JSON -> Apply must stay stable: `Filter<T>` flattens `enabled` into
+        // the filter object, so the stored chain is the shape the patch accepts again. Compare the
+        // parsed values rather than the raw JSON: f32 settings lose the caller's decimal spelling
+        // (0.2 becomes 0.20000000298), which is not a shape change.
+        let patch = parse(QT_PANEL_ITEM);
+        let baseline = parse(QT_PANEL_ITEM);
+        let written = serde_json::json!({
+            "video_filters": patch.video_filters,
+            "audio_filters": patch.audio_filters,
+        });
+
+        let entries = written["video_filters"].as_array().expect("video chain");
+        assert_eq!(entries.len(), 3);
+        for entry in entries {
+            assert!(entry.get("kind").is_some(), "missing kind: {entry}");
+            assert!(entry.get("enabled").is_some(), "missing enabled: {entry}");
+        }
+        assert_eq!(
+            written["audio_filters"]
+                .as_array()
+                .expect("audio chain")
+                .len(),
+            2
+        );
+
+        let again = parse(&written.to_string());
+        assert_eq!(again.video_filters, baseline.video_filters);
+        assert_eq!(again.audio_filters, baseline.audio_filters);
+    }
+
+    #[test]
+    fn item_patch_without_filter_keys_leaves_the_chains_alone() {
+        let patch = parse(r#"{"name":"Camera","visible":false,"transform":{"opacity":0.5}}"#);
+        assert!(patch.video_filters.is_none());
+        assert!(patch.audio_filters.is_none());
+        assert_eq!(patch.name.as_deref(), Some("Camera"));
+        assert_eq!(patch.visible, Some(false));
+        assert_eq!(
+            patch.transform.and_then(|transform| transform.opacity),
+            Some(0.5)
+        );
+    }
+
+    #[test]
+    fn item_patch_requires_enabled_per_filter() {
+        // `Filter::enabled` has no serde default, so the error names the field instead of
+        // silently storing a chain with different switches than the caller meant.
+        let error = serde_json::from_str::<ItemPatch>(r#"{"video_filters":[{"kind":"scroll"}]}"#)
+            .expect_err("a filter without `enabled` is rejected");
+        assert!(
+            error.to_string().contains("enabled"),
+            "unexpected message: {error}"
+        );
+    }
 }

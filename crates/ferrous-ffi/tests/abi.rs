@@ -6,6 +6,7 @@
 
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
+use std::path::PathBuf;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -13,11 +14,30 @@ use std::time::{Duration, Instant};
 
 use ferrous_ffi::*;
 
+// The engine's log-path export is part of the C ABI (`include/ferrous.h`) but not of this crate's
+// Rust re-export list, which belongs to `src/lib.rs`. Declare the symbol the way Qt sees it; the
+// handle is opaque, hence `c_void`.
+extern "C" {
+    fn ferrous_engine_log_path(handle: *mut std::ffi::c_void, out: *mut *mut c_char) -> i32;
+}
+
 fn engine_lock() -> MutexGuard<'static, ()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The engine installs a file logger on its first start; point it at the temp folder so a test
+/// run never writes into the user's `%LOCALAPPDATA%\Ferrous\logs`.
+fn engine_log_dir() -> PathBuf {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("ferrous-ffi-logs-{}", std::process::id()));
+        std::env::set_var("FERROUS_LOG_DIR", &dir);
+        dir
+    })
+    .clone()
 }
 
 /// Copies a Rust-owned ABI string and frees it.
@@ -91,17 +111,54 @@ fn wait_for_event(
     }
 }
 
+#[test]
+fn the_log_path_export_names_the_engine_log_file() {
+    let _serial = engine_lock();
+    let log_dir = engine_log_dir();
+    // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
+    unsafe {
+        let engine = EngineHandle::create();
+        let handle = engine.ptr();
+        assert!(!handle.is_null(), "engine failed to start");
+        // Creating the engine installs the file logger and creates the file.
+        let expected = log_dir.join("ferrous-studio.log");
+        assert!(
+            expected.is_file(),
+            "the engine should have created {}",
+            expected.display()
+        );
+
+        let mut out: *mut c_char = ptr::null_mut();
+        assert_eq!(ferrous_engine_log_path(handle.cast(), &mut out), FERROUS_OK);
+        let path = take_string(out);
+        assert!(path.ends_with("ferrous-studio.log"), "{path}");
+        let dir_text = log_dir.to_string_lossy();
+        assert!(
+            path.starts_with(dir_text.as_ref()),
+            "the path follows FERROUS_LOG_DIR: {path}"
+        );
+
+        assert_eq!(
+            ferrous_engine_log_path(handle.cast(), ptr::null_mut()),
+            FERROUS_E_INVALID
+        );
+    }
+}
+
 /// Destroys the engine even when an assertion fails, so a failed test never leaves the render and
 /// audio threads behind.
 struct EngineHandle(*mut FerrousEngine);
 
 impl EngineHandle {
     fn create() -> Self {
+        // Set the log folder before the first engine exists: the logger is installed once.
+        engine_log_dir();
         // The create entry point is safe: it takes no pointers and returns an owned handle.
         Self(ferrous_engine_create())
     }
 
     fn start_async() -> Self {
+        engine_log_dir();
         // Safe: no pointer arguments; the handle is owned until Drop.
         Self(ferrous_engine_start_async())
     }
@@ -160,6 +217,10 @@ fn null_handles_and_pointers_are_rejected_without_crashing() {
         );
         assert_eq!(
             ferrous_engine_renderer(ptr::null_mut(), ptr::null_mut()),
+            FERROUS_E_INVALID
+        );
+        assert_eq!(
+            ferrous_engine_log_path(ptr::null_mut(), ptr::null_mut()),
             FERROUS_E_INVALID
         );
 
@@ -1207,6 +1268,127 @@ fn assert_output_schema(output: &serde_json::Value) {
         "error",
     ] {
         assert!(output.get(key).is_some(), "output object is missing {key}");
+    }
+}
+
+#[test]
+fn source_update_persists_filter_chains() {
+    let _serial = engine_lock();
+    // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
+    unsafe {
+        let engine = EngineHandle::create();
+        let handle = engine.ptr();
+        assert!(!handle.is_null(), "engine failed to start");
+
+        let color = CString::new(
+            r#"{"name":"FilterTarget","source":{"kind":"color","bgra":[0,0,0,255],"width":64,"height":36},"visible":true}"#,
+        )
+        .unwrap();
+        let mut id = 0u64;
+        assert_eq!(
+            ferrous_source_add_json(handle, 0, color.as_ptr(), &mut id),
+            FERROUS_OK
+        );
+        assert_ne!(id, 0);
+
+        // The shape the Qt Filters panel sends from `FiltersBridge::apply()`: both chains in one
+        // item, each entry `{kind, enabled, <settings>}` as `ferrous-filters-ffi` serialises them.
+        let patch = CString::new(
+            r#"{"video_filters":[{"kind":"color_correction","enabled":true,"gamma":1.0,"contrast":1.0,"brightness":0.1,"saturation":1.0,"hue_shift":0.0,"opacity":1.0}],"audio_filters":[{"kind":"gain","enabled":true,"db":-3.0}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            ferrous_source_update_json(handle, id, patch.as_ptr()),
+            FERROUS_OK
+        );
+
+        let collection = collection_value(handle);
+        let item = find_item(&collection, id).expect("the added source");
+        assert_eq!(item["video_filters"].as_array().unwrap().len(), 1);
+        assert_eq!(item["video_filters"][0]["kind"], "color_correction");
+        assert_eq!(item["video_filters"][0]["enabled"], true);
+        assert_eq!(item["audio_filters"][0]["kind"], "gain");
+        assert_eq!(item["audio_filters"][0]["enabled"], true);
+
+        // A patch that omits the filter keys (here a rename) leaves both chains untouched.
+        let rename = CString::new(r#"{"name":"Renamed"}"#).unwrap();
+        assert_eq!(
+            ferrous_source_update_json(handle, id, rename.as_ptr()),
+            FERROUS_OK
+        );
+        let collection = collection_value(handle);
+        let item = find_item(&collection, id).expect("the renamed source");
+        assert_eq!(item["name"], "Renamed");
+        assert_eq!(item["video_filters"].as_array().unwrap().len(), 1);
+        assert_eq!(item["video_filters"][0]["kind"], "color_correction");
+        assert_eq!(item["audio_filters"].as_array().unwrap().len(), 1);
+        assert_eq!(item["audio_filters"][0]["kind"], "gain");
+
+        // A present key replaces the whole chain (no item-by-item merge), and `[]` clears it.
+        let replace = CString::new(
+            r#"{"video_filters":[{"kind":"scroll","enabled":false,"speed_x":10.0,"speed_y":0.0},{"kind":"chroma_key","enabled":true,"key_rgb":[0,255,0],"similarity":400,"smoothness":80,"spill":100}],"audio_filters":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            ferrous_source_update_json(handle, id, replace.as_ptr()),
+            FERROUS_OK
+        );
+        let collection = collection_value(handle);
+        let item = find_item(&collection, id).expect("the updated source");
+        let video = item["video_filters"].as_array().expect("video chain");
+        assert_eq!(video.len(), 2);
+        assert_eq!(video[0]["kind"], "scroll");
+        assert_eq!(video[0]["enabled"], false);
+        assert_eq!(video[1]["kind"], "chroma_key");
+        assert_eq!(video[1]["similarity"], 400);
+        assert!(item["audio_filters"].as_array().unwrap().is_empty());
+        let expected_video = video.clone();
+
+        // The written chain is the shape the patch reads back, so re-applying the item's own
+        // collection JSON (a full `SceneItem` object) is accepted and changes nothing.
+        let round_trip = CString::new(item.to_string()).unwrap();
+        assert_eq!(
+            ferrous_source_update_json(handle, id, round_trip.as_ptr()),
+            FERROUS_OK
+        );
+        let collection = collection_value(handle);
+        let item = find_item(&collection, id).expect("the re-applied source");
+        assert_eq!(
+            item["video_filters"],
+            serde_json::Value::Array(expected_video)
+        );
+        assert!(item["audio_filters"].as_array().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn source_add_accepts_the_same_filter_chains() {
+    let _serial = engine_lock();
+    // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
+    unsafe {
+        let engine = EngineHandle::create();
+        let handle = engine.ptr();
+        assert!(!handle.is_null(), "engine failed to start");
+
+        // Adding a copy of a source (duplicate) carries its chains, so add and update accept the
+        // same item JSON.
+        let item = CString::new(
+            r#"{"name":"WithFilters","source":{"kind":"color","bgra":[0,0,255,255],"width":16,"height":9},"video_filters":[{"kind":"scroll","enabled":false,"speed_x":5.0,"speed_y":0.0}],"audio_filters":[{"kind":"limiter","enabled":true,"threshold_db":-6.0,"release_ms":60.0}]}"#,
+        )
+        .unwrap();
+        let mut id = 0u64;
+        assert_eq!(
+            ferrous_source_add_json(handle, 0, item.as_ptr(), &mut id),
+            FERROUS_OK
+        );
+
+        let collection = collection_value(handle);
+        let item = find_item(&collection, id).expect("the added source");
+        assert_eq!(item["video_filters"][0]["kind"], "scroll");
+        assert_eq!(item["video_filters"][0]["enabled"], false);
+        assert_eq!(item["video_filters"][0]["speed_x"], 5.0);
+        assert_eq!(item["audio_filters"][0]["kind"], "limiter");
+        assert_eq!(item["audio_filters"][0]["threshold_db"], -6.0);
     }
 }
 

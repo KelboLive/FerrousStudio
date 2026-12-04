@@ -140,7 +140,7 @@ inside the engine.
 | `ferrous_engine_scene_count(handle)` | Read the scene count. |
 | `ferrous_engine_collection_json(handle, &json)` | Read the whole collection as JSON. |
 | `ferrous_source_add_json(handle, scene, item_json, &id)` | Add a source, returning its stable id. |
-| `ferrous_source_update_json(handle, id, item_json)` | Update name/config/visibility/transform. |
+| `ferrous_source_update_json(handle, id, item_json)` | Update name/config/visibility/transform/filters. |
 | `ferrous_source_remove(handle, id)` | Remove a source and its vertical placement. |
 | `ferrous_source_move(handle, id, scene, index)` | Move/reorder by stable id. |
 | `ferrous_source_set_visible(handle, id, visible)` | Show or hide a source. |
@@ -154,12 +154,20 @@ JSON, a missing `source` object, an invalid opacity (outside `0.0..=1.0`) or a n
 transform number return `FERROUS_E_INVALID` with a precise message, and change nothing.
 
 **`item_json`.** `ferrous_source_add_json` requires `source`; `name`, `visible`, `locked`,
-`keep_running` and `transform` are optional (name defaults to the source kind's label, visible to
-true, transform to identity). `ferrous_source_update_json` only changes the fields present, and
-its `transform` is itself a patch, so `{"transform":{"crop":[1,2,3,4]}}` or
-`{"transform":{"opacity":0.5}}` updates one field without resending the rest. `source` is a whole
+`keep_running`, `video_filters`, `audio_filters` and `transform` are optional (name defaults to the
+source kind's label, visible to true, transform to identity). `ferrous_source_update_json` only
+changes the fields present, and its `transform` is itself a patch, so `{"transform":{"crop":[1,2,3,4]}}`
+or `{"transform":{"opacity":0.5}}` updates one field without resending the rest. `source` is a whole
 `SourceConfig`, covering every serde variant (display, window, game, image, colour, text, scene,
 clone, browser, link, plugin, media, application audio, …).
+
+**Filter chains.** `video_filters` and `audio_filters` carry the `SceneItem`'s filter chains in the
+same JSON `ferrous_engine_collection_json` returns, so the Qt Filters panel can round-trip an item:
+`{"video_filters":[{"kind":"chroma_key","enabled":true,"key_rgb":[0,255,0],"similarity":400,
+"smoothness":80,"spill":100}],"audio_filters":[{"kind":"gain","enabled":true,"db":-3.0}]}`. A key
+that is present replaces the whole chain (no item-by-item merge) and `[]` clears it; a key that is
+omitted leaves the stored chain untouched. Each entry needs `kind` and `enabled` (`Filter<T>` has no
+serde default for `enabled`) plus that variant's settings, exactly as the filter service emits them.
 
 **Synchronous publication.** Every mutation is synchronous: on `FERROUS_OK` the FFI's
 authoritative collection *and* the engine's `Arc<SceneCollection>` already hold the new value.
