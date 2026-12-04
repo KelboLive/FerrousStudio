@@ -13,7 +13,8 @@ The layout is now **KDDockWidgets 2.5.1 (QtQuick frontend)**: the declarative
 docks are Scenes (left), Sources (left, below Scenes), Preview (centre, hosting
 the shared-texture `TextureItem`), Controls (right, four engine outputs),
 Properties (right, below Controls), Mixer (bottom, engine audio channels), Stats +
-Performance (tabbed placeholders in a nested bottom-right split), the
+Performance (live engine statistics and 30 s performance graphs in a nested bottom-right
+split), the
 closed-by-default **Browser** dock (View → Browser) that hosts a live WebView2
 page, the closed-by-default **Soundboard** dock (View → Soundboard) that hosts
 the 4×4 pad grid and inline pad editor, and the closed-by-default **TikTok
@@ -271,8 +272,8 @@ ui-qt\build\ferrous_qt.exe 2> ui-qt\build\stderr.log
 | `properties` | Properties | right, below Controls (300 px) | `PropertiesPanel` (selected source) + `vst3` tab |
 | `vst3` | VST3 | tab in the Properties group | `Vst3Panel` (plugin picker/scan, parameters, programs, state, embedded editor) |
 | `mixer` | Mixer | bottom split | `MixerPanel` (engine channels, faders, meters, master, devices) |
-| `stats` | Stats | tabbed bottom-right | `StatsPanel` placeholder |
-| `performance` | Performance | tabbed bottom-right | `PerformancePanel` placeholder |
+| `stats` | Stats | tabbed bottom-right | `StatsPanel` (grouped engine readouts, progress bars, output/destination table, "Choose stats") |
+| `performance` | Performance | tabbed bottom-right | `PerformancePanel` (30 s CPU/process/GPU/frame/GPU-time graphs, stage costs, encoder card) |
 | `browser` | Browser | **closed** tab in Controls; View → Browser | `BrowserPanel` + WebView2 child |
 | `soundboard` | Soundboard | **closed** tab in the bottom-right group; View → Soundboard | `SoundboardPanel` (4×4 pad grid + `PadEditor`) |
 | `tiktok` | TikTok LIVE | **closed** tab in Controls; View → TikTok LIVE | `TikTokDock` (sign-in, title/category/mature, Go Live) |
@@ -530,6 +531,149 @@ panel load, the replay start/stop transition (including the pending state), the
 invalid-JSON rejection and the fader round-trip (model vs. engine state). It
 does **not** start a recording: that would create a real file on the operator's
 machine, so the transition evidence uses the replay buffer instead.
+
+## Stats and Performance docks (engine statistics)
+
+`statsbridge.{h,cpp}` (context property `statsBridge`) replaces the two static
+placeholders with the data committed in `2a2f5e0`/`07ea8b7`. No Rust change was
+needed; the bridge uses three exports:
+
+| Export | Use |
+|---|---|
+| `ferrous_engine_stats_json` | 250 ms sample: fps, render/worst frame time, GPU time/wait/stalls, lagged frames, frame count, the 34 pipeline counters, per-destination stream state and the `system` block |
+| `ferrous_engine_set_system_monitor` | turns the engine's 1 Hz CPU/GPU/process sampler on with the first dock and off with the last |
+| `ferrous_outputs_get_json` | 1 Hz output snapshot (state, elapsed, frames, skipped, bitrate, speed, bytes, path, link senders) |
+
+Both stats exports are optional at load time; an older DLL logs
+`stats entry points: MISSING` and the panels show "FFI unavailable" instead of
+numbers. `EngineBridge::statsFfiAvailable()` gates the poll.
+
+### Timer and sampling policy (binding)
+
+- **One 250 ms `QTimer`**, owned by `StatsBridge`, and only while at least one of
+  the two panels is effectively visible. `Main.qml` forwards
+  `statsPanel.visible` / `performancePanel.visible` through
+  `statsBridge.setDockVisible(id, visible)`; KDDW hosts dock guests in a
+  `StackLayout`, so a background tab and a closed dock both report
+  `visible: false`. Closing the last of the two stops the timer and sets
+  `sampling`/`monitorActive` to false; the destructor stops the timer and turns
+  the engine sampler off, so no timer outlives the bridge.
+- **System sampler lifecycle.** The first visible dock calls
+  `ferrous_engine_set_system_monitor(true)`; the last one calls it with `false`.
+  `FERROUS_E_BUSY` (a synchronous command owns the engine) is not an error: the
+  bridge marks the request pending, logs it once and retries on the next tick.
+  It never blocks the GUI thread.
+- **`ferrous_outputs_get_json` at 1 Hz** — every fourth tick. The Controls dock
+  keeps its own 4 Hz snapshot; this is the only additional caller.
+- **`"state":"busy"` tolerance.** A busy/starting/applying snapshot keeps the
+  last good sample, sets `stale`, and the panels show a `STALE · <state>` chip.
+  No sample is fabricated and no call waits.
+
+### Ring buffer (30 s)
+
+120 samples at 250 ms, oldest first. Per sample: fps, frame interval
+(`1000 / fps`), `render_ms`, `max_frame_ms`, `gpu_ms` (nullable), `gpu_wait_ms`,
+`gpu_stalls`, `lagged_frames`, system/process CPU, system/process GPU, VRAM
+(system used, process), system memory, disk free, encoder gauges and the
+**per-frame deltas** of compose/filter/NV12 passes, canvas copies, readbacks,
+VP blits, encode submits, frame repeats, skipped frames and encoder
+conversions. A delta is `(counter_now - counter_prev) / (frames_now - frames_prev)`;
+a zero frame delta or a counter that moved backwards (engine restart) yields
+0.0, never a division result. `--verify` logs
+`samples=120 finite=1 negative=0 min=… max=…`.
+
+### Stats readouts
+
+Grouped rows, each with id/label/value/unit/status and an optional progress bar
+(natural ceilings only). `statRows` is a constant `StatGroupModel`; each group
+is one `StatRowModel`, so a 250 ms update is a `dataChanged` on the roles that
+moved and delegates are never rebuilt. The "Choose stats" popup reads the same
+rows and persists hides in QSettings.
+
+| Group | Readouts |
+|---|---|
+| Rendering | frame rate; frame interval; frame time (render) with a bar against the observed interval; worst frame (1 s); frames missed by render; frames skipped (pipeline); compositor; GPU compositing time; GPU wait; GPU stalls |
+| Ferrous Studio | process CPU (bar, note gives % of one core), process GPU, process memory, process VRAM |
+| System | system CPU, system memory, GPU usage, GPU memory used (system-wide), free space on the recordings drive, scene count |
+| Encoder | NVENC sessions, encoder groups, consumers, NV12 conversions/frame, encoder dropped frames, encoder/ NV12/ spare/ total VRAM |
+| Outputs | recording, stream, replay buffer, virtual camera: state, elapsed, bitrate, speed, skipped |
+
+The output table below the grid lists the four outputs, every stream
+destination (`destinations` in the stats JSON: live/reconnecting/kbps/skipped)
+and every Ferrous Link sender (`link` in the outputs snapshot). Rows are updated
+in place; the model resets only when the destination/link set changes.
+
+Layout: `statsBridge.setPanelWidth(width)` derives 1–4 columns
+(`(width + 18) / 300`, clamped), matching the egui dock; hidden rows are
+`visible: false`, which Qt Quick Layouts ignore, so the reflow closes the gap.
+Progress bars only appear where the ceiling is real (frame time vs. observed
+interval, CPU/GPU percentages, memory shares, process memory of system memory).
+
+### Performance dock
+
+- **Graphs** from the ring (`graphSeries`, five 120-point series): system CPU,
+  process CPU (share of all cores), GPU, frame time and GPU time. Two `Canvas`
+  charts — percent and milliseconds — repaint on `graphSeriesChanged` or a
+  resize, never per frame. The ms axis uses a 1/2/5 × 10ⁿ ceiling from the data;
+  the percent axis is a fixed 0–100.
+- **Stage costs** (`stageCosts`, a `StageCostModel`): compose passes, filter
+  passes, NV12 conversions, canvas copies, readbacks, video-processor blits,
+  encode submits, frame repeats and skipped frames, in **passes per frame** — the
+  ABI reports work counters, not milliseconds, so the bars are labelled
+  `/ frame`.
+- **Top stages** (`topStages`): the same rows ranked 1…9 by per-frame work; the
+  model reorders only when the ranking actually changes. The list shows the top
+  five.
+- **Encoder card** (`encoderInfo`): sessions, groups, conversions/frame, drops
+  and pipeline VRAM, from the same sample.
+- **Per-source cost is not exposed by the ABI.** `ferrous_engine_stats_json`
+  carries process and pipeline totals only; the shipping egui shell's per-source
+  CPU/GPU timings and sparklines stay inside `app/src/docks.rs`. The dock shows an
+  explicit "per-source cost is not exposed yet" card instead of estimated
+  numbers. Exposing it needs a per-source array in the stats snapshot (engine +
+  FFI work), not a UI change.
+
+### Known engine-side gaps
+
+- **GPU time is n/a by default.** `gpu_ms` is `null` unless GPU pass timestamps
+  are on, and the C ABI has no `set_gpu_timestamps` entry point (only
+  `ferrous_engine_set_system_monitor`). Run the engine with
+  `FERROUS_GPU_STATS=1` (or `FERROUS_PERF_LOG=1`) to get the number; until then
+  the panel shows `n/a` and says why. No value is invented.
+- **No per-source array** (above).
+- **No frame-time target** in the snapshot: the frame-time bar is measured
+  against the observed frame interval, not a configured fps target.
+- **`system` is present as soon as the engine runs** (the FFI wraps
+  `engine.system()`); its counters stay zero until the 1 Hz sampler has produced
+  a sample. `--verify` therefore waits for `cores > 0`, not just for the key.
+
+### Hidden-stat persistence
+
+`StatsBridge` stores the hidden ids as a `QStringList` under `stats/hidden`
+(QSettings). Normal runs use the app's native settings store; `--verify` and
+`--verify-restore` use `<verify-dir>/stats-settings.ini` so evidence never
+touches an operator profile. `setVisible(id, visible)` writes and syncs;
+`reloadVisibility()` re-reads through a fresh `QSettings` (verify proof);
+`setAllVisible` backs the popup's All/None buttons.
+
+### Offline evidence
+
+`--verify` runs the new cases after Settings:
+
+- `69-stats-graphite.png` — the floating Stats dock (720×540, two columns) with
+  the real readouts.
+- `70-stats-choose-stats.png` — the "Choose stats" popup over the same rows.
+- `71-performance-graphite.png` — graphs, encoder card, stage bars.
+- `72-stats-glass.png`, `73-performance-glass.png` — Studio Glass.
+- `74-stats-broadcast.png`, `75-performance-broadcast.png` — Broadcast.
+
+The run logs `stats bridge: … poll: 250 ms | ring: 120`, the sampled report
+(`available sampling monitor state samples stale system cores gpu json_bytes
+columns series outputs stages hidden fps render_ms`), the delta report, the row
+and visibility reports, the hidden-stat round-trip through the ini file, the
+five graph series with their lengths and axis ceilings, the top three stages,
+the encoder summary, and the sampling gate (closing both docks →
+`sampling: false | monitor: false`; reopening Stats → both true again).
 
 ## Preview paths
 

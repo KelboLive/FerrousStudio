@@ -75,6 +75,8 @@ qt_add_executable(ferrous_qt
     configbridge.cpp
     mixerbridge.h
     mixerbridge.cpp
+    statsbridge.h
+    statsbridge.cpp
     tiktokchatmodel.h
     tiktokchatmodel.cpp
     tiktokbridge.h

@@ -251,6 +251,8 @@ void EngineBridge::reset()
     m_vcamStart = nullptr;
     m_vcamStop = nullptr;
     m_outputsJson = nullptr;
+    m_statsJson = nullptr;
+    m_systemMonitor = nullptr;
     m_audioCount = nullptr;
     m_audioSnapshot = nullptr;
     m_audioSetVolume = nullptr;
@@ -494,6 +496,10 @@ void EngineBridge::probe()
         m_library->resolve("ferrous_vcam_stop"));
     m_outputsJson = reinterpret_cast<OutputsJsonFn>(
         m_library->resolve("ferrous_outputs_get_json"));
+    m_statsJson = reinterpret_cast<StatsJsonFn>(
+        m_library->resolve("ferrous_engine_stats_json"));
+    m_systemMonitor = reinterpret_cast<SystemMonitorFn>(
+        m_library->resolve("ferrous_engine_set_system_monitor"));
     m_audioCount = reinterpret_cast<AudioCountFn>(
         m_library->resolve("ferrous_audio_count"));
     m_audioSnapshot = reinterpret_cast<AudioSnapshotFn>(
@@ -562,6 +568,8 @@ void EngineBridge::probe()
         {"ferrous_vcam_start", m_vcamStart != nullptr, false},
         {"ferrous_vcam_stop", m_vcamStop != nullptr, false},
         {"ferrous_outputs_get_json", m_outputsJson != nullptr, false},
+        {"ferrous_engine_stats_json", m_statsJson != nullptr, false},
+        {"ferrous_engine_set_system_monitor", m_systemMonitor != nullptr, false},
         {"ferrous_audio_count", m_audioCount != nullptr, false},
         {"ferrous_audio_snapshot", m_audioSnapshot != nullptr, false},
         {"ferrous_audio_set_volume", m_audioSetVolume != nullptr, false},
@@ -653,6 +661,10 @@ void EngineBridge::probe()
                       << (audioFfiAvailable()
                               ? "snapshot/state/set_*/devices"
                               : "MISSING (Mixer panel unavailable)");
+    qInfo().noquote() << "[engine] stats entry points:"
+                      << (statsFfiAvailable()
+                              ? "stats_json + set_system_monitor"
+                              : "MISSING (Stats/Performance panels read-only)");
 
     m_state = QStringLiteral("loaded");
     m_statsTimer.start();
@@ -857,6 +869,34 @@ qint32 EngineBridge::outputsJson(QString *json)
     if (raw != nullptr)
         m_stringFree(raw);
     return code;
+}
+
+bool EngineBridge::statsFfiAvailable() const
+{
+    return m_library != nullptr && m_statsJson != nullptr && m_systemMonitor != nullptr
+           && m_stringFree != nullptr;
+}
+
+qint32 EngineBridge::statsJson(QString *json)
+{
+    if (json != nullptr)
+        json->clear();
+    if (m_engine == nullptr || m_statsJson == nullptr || m_stringFree == nullptr)
+        return FERROUS_E_NOT_RUNNING;
+    char *raw = nullptr;
+    const qint32 code = m_statsJson(m_engine, &raw);
+    if (code == FERROUS_OK && raw != nullptr && json != nullptr)
+        *json = QString::fromUtf8(raw);
+    if (raw != nullptr)
+        m_stringFree(raw);
+    return code;
+}
+
+qint32 EngineBridge::setSystemMonitor(bool active)
+{
+    if (m_engine == nullptr || m_systemMonitor == nullptr)
+        return FERROUS_E_NOT_RUNNING;
+    return m_systemMonitor(m_engine, active ? 1 : 0);
 }
 
 bool EngineBridge::audioFfiAvailable() const

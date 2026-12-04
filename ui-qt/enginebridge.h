@@ -203,6 +203,17 @@ public:
     // Last FFI/thread error as text; "no error" when the thread slot is empty.
     QString ffiError() const;
 
+    // ---- Stats / Performance docks ---------------------------------------
+    // `ferrous_engine_stats_json` is a non-blocking `try_lock` snapshot (GPU
+    // time/wait/stalls, lagged frames, pipeline counters, destinations and the
+    // 1 Hz system sample). `ferrous_engine_set_system_monitor` gates the system
+    // sampler and reports FERROUS_E_BUSY while a synchronous command owns the
+    // engine; the caller retries on its next tick. Both are optional exports so
+    // the shell still runs against a pre-stats DLL.
+    bool statsFfiAvailable() const;
+    qint32 statsJson(QString *json);
+    qint32 setSystemMonitor(bool active);
+
     // ---- Audio mixer (single meter consumer lives in MixerBridge) ---------
     // `audioSnapshot` is the only entry point that calls the destructive
     // ferrous_audio_snapshot; use it from one timer. It grows its own strip
@@ -293,6 +304,8 @@ private:
     using VcamStartFn = qint32 (*)(FerrousEngine *);
     using VcamStopFn = void (*)(FerrousEngine *);
     using OutputsJsonFn = qint32 (*)(FerrousEngine *, char **);
+    using StatsJsonFn = qint32 (*)(FerrousEngine *, char **);
+    using SystemMonitorFn = qint32 (*)(FerrousEngine *, quint8);
     using AudioCountFn = quint32 (*)(FerrousEngine *);
     using AudioSnapshotFn = qint32 (*)(FerrousEngine *, FerrousAudioStrip *, quint32,
                                        quint32, quint32 *, FerrousAudioLevels *);
@@ -373,6 +386,8 @@ private:
     VcamStartFn m_vcamStart = nullptr;
     VcamStopFn m_vcamStop = nullptr;
     OutputsJsonFn m_outputsJson = nullptr;
+    StatsJsonFn m_statsJson = nullptr;
+    SystemMonitorFn m_systemMonitor = nullptr;
     AudioCountFn m_audioCount = nullptr;
     AudioSnapshotFn m_audioSnapshot = nullptr;
     AudioSetVolumeFn m_audioSetVolume = nullptr;

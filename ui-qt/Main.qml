@@ -136,6 +136,25 @@ ApplicationWindow {
     // 30 Hz while this window is active and 10 Hz otherwise.
     onActiveChanged: mixerBridge.setWindowActive(active)
 
+    // Stats/Performance sampling follows the panels' effective visibility.
+    // KDDW hosts dock guests in a StackLayout, so a non-current tab and a closed
+    // dock both report `visible: false`; the 250 ms poll and the engine's 1 Hz
+    // system sampler stop when the last of the two is hidden.
+    function updateStatsVisibility() {
+        statsBridge.setDockVisible("stats", statsPanel.visible)
+        statsBridge.setDockVisible("performance", performancePanel.visible)
+    }
+
+    Connections {
+        target: statsPanel
+        function onVisibleChanged() { root.updateStatsVisibility() }
+    }
+
+    Connections {
+        target: performancePanel
+        function onVisibleChanged() { root.updateStatsVisibility() }
+    }
+
     // ---------------------------------------------------------------- default
     // Built once at startup, then captured by the C++ adapter as the fallback
     // layout. Restore failures roll back to this projection.
@@ -595,7 +614,10 @@ ApplicationWindow {
                 title: "Stats"
                 objectName: "dw-stats"
 
-                StatsPanel { }
+                StatsPanel {
+                    id: statsPanel
+                    hostWindow: root
+                }
             }
 
             KDDW.DockWidget {
@@ -604,7 +626,10 @@ ApplicationWindow {
                 title: "Performance"
                 objectName: "dw-performance"
 
-                PerformancePanel { }
+                PerformancePanel {
+                    id: performancePanel
+                    hostWindow: root
+                }
             }
 
             KDDW.DockWidget {
@@ -710,6 +735,9 @@ ApplicationWindow {
         // Seed the meter rate before the first activeChanged (the window may
         // already be active when QML completes).
         mixerBridge.setWindowActive(root.active)
+        // Seed the Stats/Performance gate from the default layout (the panels
+        // become visible on the first layout pass; visibleChanged covers later).
+        root.updateStatsVisibility()
 
         startupLayoutTimer.start()
     }
@@ -2119,10 +2147,167 @@ ApplicationWindow {
                                     "| fields:", configBridge.fieldCount,
                                     "| document:", configBridge.sourceText,
                                     "| presets:", configBridge.presetCount)
-                        verifyTimer.stop()
-                        Qt.quit()
+                        // ---- Stats/Performance: bridge availability first.
+                        console.log("[verify] stats bridge:", statsBridge.available,
+                                    "| poll:", statsBridge.pollMs + " ms",
+                                    "| ring:", statsBridge.capacity,
+                                    "| settings:", statsBridge.settingsPath())
+                        if (!statsBridge.available)
+                            console.log("[verify] stats detail:", statsBridge.detail)
+                        dockLayout.activatePanel("stats")
+                        root.verifyWaitTicks = 0
                     }
                 }
+                break
+            case 127:
+                // First real sample: the engine's system sampler is 1 Hz and only
+                // starts when the dock opens, so wait for a few ticks before the
+                // screenshot ("busy" snapshots keep the last good one and mark it
+                // stale instead of blocking).
+                if ((statsBridge.sampleCount < 4
+                     || statsBridge.verifyReport().indexOf("cores=0") >= 0)
+                        && root.verifyWaitTicks < 12) {
+                    root.verifyWaitTicks += 1
+                    root.verifyStep = 126
+                    console.log("[verify] stats waiting for samples:",
+                                statsBridge.verifyReport())
+                } else if (!statsDw.isFloating) {
+                    // Float at a comfortable size: the 1-4 column reflow and the
+                    // full section list fit (the docked default is 300 px wide).
+                    if (!dockLayout.floatPanel("stats", 720, 820))
+                        console.warn("[verify] float stats failed:", dockLayout.lastError)
+                    root.verifyWaitTicks = 0
+                    root.verifyStep = 126
+                } else {
+                    console.log("[verify] stats sample:", statsBridge.verifyReport())
+                    console.log("[verify] stats deltas:", statsBridge.deltaReport())
+                    console.log("[verify] stats series:", statsBridge.seriesCount(),
+                                "x", statsBridge.seriesLength(),
+                                "| columns:", statsBridge.columns)
+                    console.log("[verify] stats rows:",
+                                statsBridge.visibleStats.length, "visible |",
+                                statsBridge.visibilityReport())
+                    dockLayout.captureFloating(verifyDir + "/69-stats-graphite.png")
+                }
+                break
+            case 128:
+                // Hidden-stat persistence: hide one, read the list back through a
+                // fresh QSettings instance, then restore it.
+                console.log("[verify] stats hide before: isVisible(vram_used) =",
+                            statsBridge.isVisible("vram_used"))
+                statsBridge.setVisible("vram_used", false)
+                statsBridge.reloadVisibility()
+                console.log("[verify] stats hide reloaded: isVisible(vram_used) =",
+                            statsBridge.isVisible("vram_used"),
+                            "|", statsBridge.visibilityReport())
+                statsBridge.setVisible("vram_used", true)
+                statsBridge.reloadVisibility()
+                console.log("[verify] stats hide restored: isVisible(vram_used) =",
+                            statsBridge.isVisible("vram_used"),
+                            "| visible:", statsBridge.visibleStats.length)
+                statsPanel.openChoosePopup()
+                break
+            case 129:
+                dockLayout.captureFloating(verifyDir + "/70-stats-choose-stats.png")
+                statsPanel.closeChoosePopup()
+                if (!dockLayout.dockPanel("stats"))
+                    console.warn("[verify] dock stats failed:", dockLayout.lastError)
+                if (!dockLayout.floatPanel("performance", 720, 860))
+                    console.warn("[verify] float performance failed:", dockLayout.lastError)
+                break
+            case 130:
+                console.log("[verify] performance graph series:",
+                            statsBridge.graphSeries.map(function (s) {
+                                return s.id + ":" + s.values.length + "/max " + s.max
+                            }).join(", "))
+                console.log("[verify] performance stages:", statsBridge.stageReport())
+                console.log("[verify] performance encoder:", statsBridge.encoderInfo.summary)
+                dockLayout.captureFloating(verifyDir + "/71-performance-graphite.png")
+                break
+            case 131:
+                Theme.style = Theme.Style.Glass
+                Theme.glassLevel = 2
+                if (!dockLayout.dockPanel("performance"))
+                    console.warn("[verify] dock performance failed:", dockLayout.lastError)
+                if (!dockLayout.floatPanel("stats", 720, 820))
+                    console.warn("[verify] float stats failed:", dockLayout.lastError)
+                break
+            case 132:
+                dockLayout.captureFloating(verifyDir + "/72-stats-glass.png")
+                break
+            case 133:
+                if (!dockLayout.dockPanel("stats"))
+                    console.warn("[verify] dock stats failed:", dockLayout.lastError)
+                if (!dockLayout.floatPanel("performance", 720, 860))
+                    console.warn("[verify] float performance failed:", dockLayout.lastError)
+                break
+            case 134:
+                dockLayout.captureFloating(verifyDir + "/73-performance-glass.png")
+                break
+            case 135:
+                Theme.style = Theme.Style.Broadcast
+                if (!dockLayout.dockPanel("performance"))
+                    console.warn("[verify] dock performance failed:", dockLayout.lastError)
+                if (!dockLayout.floatPanel("stats", 720, 820))
+                    console.warn("[verify] float stats failed:", dockLayout.lastError)
+                break
+            case 136:
+                dockLayout.captureFloating(verifyDir + "/74-stats-broadcast.png")
+                break
+            case 137:
+                if (!dockLayout.dockPanel("stats"))
+                    console.warn("[verify] dock stats failed:", dockLayout.lastError)
+                if (!dockLayout.floatPanel("performance", 720, 860))
+                    console.warn("[verify] float performance failed:", dockLayout.lastError)
+                break
+            case 138:
+                dockLayout.captureFloating(verifyDir + "/75-performance-broadcast.png")
+                Theme.style = Theme.Style.Graphite
+                break
+            case 139:
+                // Sampling gate: closing the last of the two docks stops the
+                // 250 ms timer and turns the engine's system sampler off.
+                if (!dockLayout.dockPanel("performance"))
+                    console.warn("[verify] dock performance failed:", dockLayout.lastError)
+                if (statsDw.isOpen)
+                    statsDw.close()
+                if (performanceDw.isOpen)
+                    performanceDw.close()
+                console.log("[verify] stats docks closed | stats open:", statsDw.isOpen,
+                            "| performance open:", performanceDw.isOpen,
+                            "| stats visible:", statsPanel.visible,
+                            "| performance visible:", performancePanel.visible,
+                            "| sampling:", statsBridge.sampling,
+                            "| monitor:", statsBridge.monitorActive,
+                            "|", statsBridge.verifyReport())
+                root.verifyWaitTicks = 0
+                break
+            case 140:
+                // Reopen one dock: sampling and the system monitor come back.
+                statsDw.open()
+                dockLayout.activatePanel("stats")
+                console.log("[verify] stats reopened:", statsDw.isOpen,
+                            "| visible:", statsPanel.visible,
+                            "| sampling:", statsBridge.sampling,
+                            "| monitor:", statsBridge.monitorActive)
+                root.verifyWaitTicks = 0
+                break
+            case 141:
+                console.log("[verify] stats sampling after reopen:", statsBridge.sampling,
+                            "| monitor:", statsBridge.monitorActive,
+                            "|", statsBridge.verifyReport())
+                if (statsDw.isOpen)
+                    statsDw.close()
+                // The restore fixture is the one saved in case 89 (before the
+                // Stats/Performance evidence), so closing the docks here does
+                // not overwrite the tabbed Stats+Performance workspace.
+                console.log("[verify] stats/performance evidence done | stats:",
+                            statsBridge.available,
+                            "| samples:", statsBridge.sampleCount,
+                            "| columns:", statsBridge.columns,
+                            "| settings:", statsBridge.settingsPath())
+                verifyTimer.stop()
+                Qt.quit()
                 break
             }
             root.verifyStep += 1

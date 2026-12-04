@@ -1,78 +1,572 @@
 import QtQuick
+import QtQuick.Controls
 import QtQuick.Layouts
 
-// Placeholder Stats dock. Values are visual only until the engine status JSON
-// (renderer/fps/dropped frames) is promoted into a model.
+// Stats dock, engine-backed (ferrous_engine_stats_json + outputs snapshot).
+//
+// Readouts come from StatsBridge's grouped row models, so a 250 ms refresh
+// updates delegate roles in place: the panel is never rebuilt, scroll position
+// survives, and the "Choose stats" checkboxes keep their identity. Hidden rows
+// are `visible: false`, which Qt Quick Layouts ignore, so the 1-4 column
+// reflow closes the gap automatically.
+//
+// Progress bars appear only where a value has a natural ceiling (frame time as
+// a share of the observed frame interval, CPU/GPU 0-100 %, memory shares);
+// counters without a ceiling are plain readouts.
 Rectangle {
     id: root
 
-    color: Theme.panelFill
+    // The ApplicationWindow that hosts the dock. A floating KDDW window has no
+    // shared GlassBackdrop (README), so the panel falls back to the opaque
+    // Theme.panel fill there instead of a translucent film over a white window.
+    property var hostWindow: null
+    readonly property bool detached: hostWindow !== null && root.window !== hostWindow
+
+    color: detached ? Theme.panel : Theme.panelFill
     radius: Theme.radius
     border.width: 1
     border.color: Theme.lineSoft
 
-    readonly property var metrics: [
-        { label: "Render", value: "59.9 fps", good: true },
-        { label: "Present", value: "59.9 fps", good: true },
-        { label: "Dropped", value: "0", good: true },
-        { label: "Encode", value: "8.4 ms", good: true },
-        { label: "Bitrate", value: "7.8 Mbps", good: true }
-    ]
+    function statusColor(status) {
+        if (status === "ok")
+            return Theme.ok
+        if (status === "warn")
+            return Theme.warn
+        if (status === "bad")
+            return Theme.live
+        if (status === "idle")
+            return Theme.muted
+        return Theme.text
+    }
+
+    function outputColor(stateText) {
+        if (stateText === "LIVE")
+            return Theme.ok
+        if (stateText === "FAILED")
+            return Theme.live
+        if (stateText === "RECONNECTING" || stateText === "STARTING"
+                || stateText === "STOPPING" || stateText === "DOWN")
+            return Theme.warn
+        return Theme.faint
+    }
+
+    onWidthChanged: statsBridge.setPanelWidth(width)
+
+    Component.onCompleted: statsBridge.setPanelWidth(width)
+
+    function openChoosePopup() {
+        choosePopup.open()
+    }
+
+    function closeChoosePopup() {
+        choosePopup.close()
+    }
 
     ColumnLayout {
         anchors.fill: parent
         anchors.margins: Theme.pad
         spacing: Theme.gap
 
-        Text {
-            text: "STATS"
-            color: Theme.faint
-            font.family: Theme.uiFont
-            font.pixelSize: 10
-            font.bold: true
-            font.letterSpacing: 1.2
-        }
+        // ------------------------------------------------------------- header
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 8
 
-        Repeater {
-            model: root.metrics
+            Text {
+                text: "STATS"
+                color: Theme.faint
+                font.family: Theme.uiFont
+                font.pixelSize: 10
+                font.bold: true
+                font.letterSpacing: 1.2
+            }
 
-            RowLayout {
-                required property var modelData
-                Layout.fillWidth: true
-                spacing: 8
-
-                Text {
-                    text: modelData.label
-                    color: Theme.muted
-                    font.family: Theme.uiFont
-                    font.pixelSize: 11
-                    Layout.preferredWidth: 72
-                }
-
-                Rectangle {
-                    Layout.fillWidth: true
-                    height: 1
-                    color: Theme.lineSoft
-                }
+            Rectangle {
+                visible: statsBridge.stale
+                implicitWidth: staleLabel.implicitWidth + 12
+                implicitHeight: 16
+                radius: 3
+                color: Qt.rgba(Theme.warn.r, Theme.warn.g, Theme.warn.b, 0.18)
 
                 Text {
-                    text: modelData.value
-                    color: modelData.good ? Theme.ok : Theme.warn
+                    id: staleLabel
+                    anchors.centerIn: parent
+                    text: "STALE · " + statsBridge.sampleState.toUpperCase()
+                    color: Theme.warn
                     font.family: Theme.monoFont
-                    font.pixelSize: 11
+                    font.pixelSize: 8
                 }
+            }
+
+            Item { Layout.fillWidth: true }
+
+            Text {
+                Layout.maximumWidth: 260
+                text: statsBridge.statusText
+                color: Theme.faint
+                font.family: Theme.monoFont
+                font.pixelSize: 9
+                elide: Text.ElideRight
+            }
+
+            FerrousButton {
+                text: "⚙ Choose stats"
+                compact: true
+                implicitHeight: 20
+                onClicked: choosePopup.open()
             }
         }
 
-        Item { Layout.fillHeight: true }
-
-        Text {
+        Rectangle {
             Layout.fillWidth: true
-            text: "Live counters from the engine status poll (1 Hz)."
-            color: Theme.faint
-            font.family: Theme.uiFont
-            font.pixelSize: 10
-            wrapMode: Text.WordWrap
+            height: 1
+            color: Theme.lineSoft
+        }
+
+        ScrollView {
+            id: scroll
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            clip: true
+            contentWidth: availableWidth
+            ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+
+            ColumnLayout {
+                width: scroll.availableWidth
+                spacing: 10
+
+                GridLayout {
+                    Layout.fillWidth: true
+                    columns: statsBridge.columns
+                    columnSpacing: 18
+                    rowSpacing: 10
+
+                    Repeater {
+                        model: statsBridge.statRows
+
+                        delegate: ColumnLayout {
+                            id: groupCell
+
+                            required property string title
+                            required property var rows
+                            required property bool groupShown
+
+                            visible: groupShown
+                            Layout.fillWidth: true
+                            Layout.alignment: Qt.AlignTop
+                            spacing: 2
+
+                            Text {
+                                Layout.fillWidth: true
+                                text: groupCell.title.toUpperCase()
+                                color: Theme.muted
+                                font.family: Theme.uiFont
+                                font.pixelSize: 9
+                                font.bold: true
+                                font.letterSpacing: 0.8
+                            }
+
+                            Repeater {
+                                model: groupCell.rows
+
+                                delegate: ColumnLayout {
+                                    id: rowCell
+
+                                    required property string statId
+                                    required property string label
+                                    required property string value
+                                    required property string unit
+                                    required property string status
+                                    required property string note
+                                    required property real progress
+                                    required property bool shown
+
+                                    visible: shown
+                                    Layout.fillWidth: true
+                                    spacing: 2
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 6
+
+                                        Text {
+                                            Layout.fillWidth: true
+                                            text: rowCell.label
+                                            color: Theme.muted
+                                            font.family: Theme.uiFont
+                                            font.pixelSize: 10
+                                            elide: Text.ElideRight
+                                        }
+
+                                        Text {
+                                            Layout.maximumWidth: Math.max(96, rowCell.width * 0.62)
+                                            text: rowCell.value
+                                            color: root.statusColor(rowCell.status)
+                                            font.family: Theme.monoFont
+                                            font.pixelSize: 10
+                                            horizontalAlignment: Text.AlignRight
+                                            elide: Text.ElideRight
+                                        }
+
+                                        Text {
+                                            visible: rowCell.unit !== ""
+                                            text: rowCell.unit
+                                            color: Theme.faint
+                                            font.family: Theme.monoFont
+                                            font.pixelSize: 8
+                                            Layout.preferredWidth: rowCell.unit !== ""
+                                                                  ? implicitWidth : 0
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        Layout.fillWidth: true
+                                        visible: rowCell.progress >= 0
+                                        height: 3
+                                        radius: 1.5
+                                        color: Theme.track
+
+                                        Rectangle {
+                                            width: parent.width * Math.max(0, Math.min(1,
+                                                                                  rowCell.progress))
+                                            height: parent.height
+                                            radius: parent.radius
+                                            color: root.statusColor(rowCell.status)
+                                        }
+                                    }
+
+                                    Text {
+                                        Layout.fillWidth: true
+                                        visible: rowCell.note !== ""
+                                        text: rowCell.note
+                                        color: Theme.faint
+                                        font.family: Theme.uiFont
+                                        font.pixelSize: 8
+                                        elide: Text.ElideRight
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // --------------------------------------------------- outputs
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 2
+
+                    Text {
+                        Layout.fillWidth: true
+                        text: "OUTPUTS · DESTINATIONS · FERROUS LINK"
+                        color: Theme.muted
+                        font.family: Theme.uiFont
+                        font.pixelSize: 9
+                        font.bold: true
+                        font.letterSpacing: 0.8
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        visible: statsBridge.columns >= 2
+
+                        Text {
+                            Layout.fillWidth: true
+                            text: "Output"
+                            color: Theme.faint
+                            font.family: Theme.uiFont
+                            font.pixelSize: 8
+                            font.letterSpacing: 0.5
+                        }
+                        Text {
+                            Layout.preferredWidth: 84
+                            text: "State"
+                            color: Theme.faint
+                            font.family: Theme.uiFont
+                            font.pixelSize: 8
+                        }
+                        Text {
+                            Layout.preferredWidth: 56
+                            text: "Time"
+                            color: Theme.faint
+                            font.family: Theme.uiFont
+                            font.pixelSize: 8
+                        }
+                        Text {
+                            Layout.preferredWidth: 76
+                            text: "Bitrate"
+                            color: Theme.faint
+                            font.family: Theme.uiFont
+                            font.pixelSize: 8
+                        }
+                        Text {
+                            Layout.preferredWidth: 72
+                            text: "Skipped"
+                            color: Theme.faint
+                            font.family: Theme.uiFont
+                            font.pixelSize: 8
+                        }
+                    }
+
+                    Repeater {
+                        model: statsBridge.outputRows
+
+                        delegate: RowLayout {
+                            id: outputRow
+
+                            required property string rowId
+                            required property string label
+                            required property string kind
+                            required property string stateText
+                            required property string timeText
+                            required property string bitrateText
+                            required property string skippedText
+                            required property string speedText
+                            required property bool active
+                            required property string errorText
+
+                            Layout.fillWidth: true
+                            spacing: 6
+
+                            Rectangle {
+                                Layout.preferredWidth: 4
+                                Layout.preferredHeight: 14
+                                radius: 2
+                                color: root.outputColor(outputRow.stateText)
+                            }
+
+                            Text {
+                                Layout.fillWidth: true
+                                text: outputRow.label
+                                    + (outputRow.kind === "destination" ? "  (destination)"
+                                       : outputRow.kind === "link" ? "  (link)" : "")
+                                color: outputRow.active ? Theme.text : Theme.muted
+                                font.family: Theme.uiFont
+                                font.pixelSize: 10
+                                elide: Text.ElideRight
+                            }
+
+                            Text {
+                                Layout.preferredWidth: 84
+                                text: outputRow.stateText
+                                color: root.outputColor(outputRow.stateText)
+                                font.family: Theme.monoFont
+                                font.pixelSize: 9
+                            }
+
+                            Text {
+                                Layout.preferredWidth: 56
+                                text: outputRow.timeText
+                                color: Theme.muted
+                                font.family: Theme.monoFont
+                                font.pixelSize: 9
+                            }
+
+                            Text {
+                                Layout.preferredWidth: 76
+                                text: outputRow.bitrateText
+                                color: Theme.muted
+                                font.family: Theme.monoFont
+                                font.pixelSize: 9
+                            }
+
+                            Text {
+                                Layout.preferredWidth: 72
+                                text: outputRow.skippedText
+                                color: Theme.muted
+                                font.family: Theme.monoFont
+                                font.pixelSize: 9
+                            }
+
+                            Text {
+                                Layout.fillWidth: true
+                                visible: root.width >= 520
+                                text: outputRow.speedText
+                                color: Theme.faint
+                                font.family: Theme.monoFont
+                                font.pixelSize: 9
+                                elide: Text.ElideRight
+                            }
+
+                            Text {
+                                Layout.fillWidth: true
+                                visible: outputRow.errorText !== ""
+                                text: outputRow.errorText
+                                color: Theme.warn
+                                font.family: Theme.uiFont
+                                font.pixelSize: 9
+                                elide: Text.ElideRight
+                            }
+                        }
+                    }
+                }
+
+                Text {
+                    Layout.fillWidth: true
+                    text: statsBridge.available
+                          ? "250 ms engine sample · the system sampler runs only while this dock "
+                            + "or Performance is open · hidden readouts are saved in QSettings"
+                          : statsBridge.detail
+                    color: Theme.faint
+                    font.family: Theme.uiFont
+                    font.pixelSize: 8
+                    wrapMode: Text.WordWrap
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------- choose stats
+    Popup {
+        id: choosePopup
+        parent: root
+        anchors.centerIn: root
+        width: Math.min(380, root.width - 16)
+        height: Math.min(520, root.height - 24)
+        modal: false
+        padding: 10
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+
+        background: Rectangle {
+            color: Theme.panelFill
+            radius: Theme.radius
+            border.width: 1
+            border.color: Theme.border
+        }
+
+        contentItem: ColumnLayout {
+            spacing: 6
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 6
+
+                Text {
+                    text: "CHOOSE STATS"
+                    color: Theme.faint
+                    font.family: Theme.uiFont
+                    font.pixelSize: 10
+                    font.bold: true
+                    font.letterSpacing: 1.2
+                }
+
+                Item { Layout.fillWidth: true }
+
+                FerrousButton {
+                    text: "All"
+                    compact: true
+                    implicitHeight: 18
+                    onClicked: statsBridge.setAllVisible(true)
+                }
+
+                FerrousButton {
+                    text: "None"
+                    compact: true
+                    implicitHeight: 18
+                    onClicked: statsBridge.setAllVisible(false)
+                }
+            }
+
+            Text {
+                Layout.fillWidth: true
+                text: "Saved in QSettings · hidden rows collapse out of the grid."
+                color: Theme.faint
+                font.family: Theme.uiFont
+                font.pixelSize: 8
+                wrapMode: Text.WordWrap
+            }
+
+            ScrollView {
+                id: chooseScroll
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                clip: true
+                contentWidth: availableWidth
+                ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+
+                ColumnLayout {
+                    width: chooseScroll.availableWidth
+                    spacing: 2
+
+                    Repeater {
+                        model: statsBridge.statRows
+
+                        delegate: ColumnLayout {
+                            id: chooseGroup
+
+                            required property string title
+                            required property var rows
+
+                            Layout.fillWidth: true
+                            spacing: 0
+
+                            Text {
+                                Layout.fillWidth: true
+                                text: chooseGroup.title.toUpperCase()
+                                color: Theme.muted
+                                font.family: Theme.uiFont
+                                font.pixelSize: 9
+                                font.bold: true
+                                topPadding: 6
+                                bottomPadding: 2
+                            }
+
+                            Repeater {
+                                model: chooseGroup.rows
+
+                                delegate: CheckBox {
+                                    id: check
+
+                                    required property string statId
+                                    required property string label
+                                    required property bool shown
+
+                                    Layout.fillWidth: true
+                                    Layout.preferredHeight: 22
+                                    spacing: 6
+                                    text: check.label
+                                    font.family: Theme.uiFont
+                                    font.pixelSize: 10
+                                    palette.windowText: Theme.text
+                                    palette.text: Theme.text
+                                    Component.onCompleted: check.checked = check.shown
+                                    onToggled: statsBridge.setVisible(check.statId, checked)
+
+                                    // Basic's default indicator is a white system
+                                    // square; paint a theme-tinted one instead.
+                                    indicator: Rectangle {
+                                        x: 0
+                                        y: (check.height - height) / 2
+                                        implicitWidth: 14
+                                        implicitHeight: 14
+                                        radius: 3
+                                        color: check.checked ? Theme.accent : "transparent"
+                                        border.width: 1
+                                        border.color: check.checked ? Theme.accent
+                                                                    : Theme.border
+
+                                        Text {
+                                            anchors.centerIn: parent
+                                            visible: check.checked
+                                            text: "✓"
+                                            color: Theme.accentInk
+                                            font.family: Theme.uiFont
+                                            font.pixelSize: 9
+                                            font.bold: true
+                                        }
+                                    }
+
+                                    Connections {
+                                        target: statsBridge
+                                        function onVisibleStatsChanged() {
+                                            check.checked = statsBridge.isVisible(check.statId)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

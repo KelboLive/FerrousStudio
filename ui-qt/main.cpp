@@ -7,6 +7,7 @@
 #include "previewcontroller.h"
 #include "sharedpreviewcontroller.h"
 #include "soundboardstore.h"
+#include "statsbridge.h"
 #include "tiktokbridge.h"
 #include "vst3bridge.h"
 #include "webviewhost.h"
@@ -172,11 +173,21 @@ int main(int argc, char *argv[])
     // engine so they outlive QML teardown; both wrap the same engine handle.
     ControlsBridge controls(&bridge);
     MixerBridge mixer(&bridge);
+    StatsBridge stats(&bridge);
+    if (restoreMode || benchMode) {
+        // Evidence runs keep the hidden-readout list beside the layout fixture,
+        // never in the operator's registry.
+        stats.setStoragePath(QDir(verifyDir).filePath(QStringLiteral("stats-settings.ini")));
+    }
     qInfo().noquote() << "controls bridge:"
                       << (controls.available() ? "available" : "unavailable")
                       << "| poll:" << controls.pollHz() << "Hz";
     qInfo().noquote() << "mixer bridge:" << (mixer.available() ? "available" : "unavailable")
                       << "| meters:" << mixer.meterHz() << "Hz";
+    qInfo().noquote() << "stats bridge:" << (stats.available() ? "available" : "unavailable")
+                      << "| poll:" << stats.pollMs() << "ms"
+                      << "| ring:" << stats.capacity()
+                      << "| settings:" << stats.settingsPath();
 
     if (rescanAfterMs >= 0) {
         QTimer::singleShot(rescanAfterMs, &bridge, [&bridge, rescanAfterMs]() {
@@ -392,6 +403,7 @@ int main(int argc, char *argv[])
     qml.rootContext()->setContextProperty(QStringLiteral("engineBridge"), &bridge);
     qml.rootContext()->setContextProperty(QStringLiteral("controlsBridge"), &controls);
     qml.rootContext()->setContextProperty(QStringLiteral("mixerBridge"), &mixer);
+    qml.rootContext()->setContextProperty(QStringLiteral("statsBridge"), &stats);
     qml.rootContext()->setContextProperty(QStringLiteral("previewBridge"), &preview);
     qml.rootContext()->setContextProperty(QStringLiteral("sharedPreview"), &sharedPreview);
     qml.rootContext()->setContextProperty(QStringLiteral("dockLayout"), &dockLayout);
