@@ -2038,6 +2038,7 @@ name = "ferrous-ffi"
 version = "1.1.6"
 dependencies = [
  "ferrous-audio",
+ "ferrous-capture",
  "ferrous-core",
  "ferrous-engine",
  "log",

@@ -14,7 +14,7 @@ lifecycle, and gives acceptance tests and effort.
 `%APPDATA%\Ferrous\Ferrous Studio Qt Shell` folder, seeded once by the migration wizard; it never
 writes the classic profile/collection store under `%APPDATA%\Ferrous Studio` (the shared preset
 files are the only exception). The settings/scene documents and their apply/read exports are
-complete; **one FFI gap remains: recording a live audio-device switch in the settings document**
+complete. **The one FFI gap found here - recording a live audio-device switch in the settings document - is fixed** (`ferrous_audio_set_device` now writes the snapshot on success)
 (§6.4). Effort: **36-54 agent-hours** for the shell, plus **2-4** for the FFI device fix if it is not
 already in flight.
 
@@ -99,7 +99,7 @@ The migrator is deliberately read-only: it does not call `ferrous_core::paths::c
 | `ferrous_engine_apply_settings_async` | parses now, applies on the worker, reports `FERROUS_EV_SETTINGS_APPLIED` / `..._FAILED` | `ferrous.h:820`; `engine.rs:560` |
 | `ferrous_engine_collection_json` | serialises the FFI's authoritative `SceneCollection` | `engine.rs:739-761` |
 | `ferrous_engine_set_collection` | replaces the collection from whole-document JSON; parses and validates before publishing | `ferrous.h:838`; `engine.rs:632-667` |
-| `ferrous_audio_set_device` | switches Desktop Audio / Mic-Aux **live**; explicitly **does not rewrite the settings snapshot** | `audio.rs:794-796`, `:801-847` |
+| `ferrous_audio_set_device` | switches Desktop Audio / Mic-Aux **live** and records the successful choice in `audio.desktop_device`/`audio.mic_device`, so persisting after a switch keeps it; a failed switch leaves the snapshot untouched |
 | `ferrous_scene_save` | **deliberately unsupported**: returns `FERROUS_E_UNSUPPORTED` because the handle owns no file path; tells the shell to write `ferrous_engine_collection_json` atomically | `scenes.rs:438-462`; `ferrous.h:1305-1314` |
 
 The engine always starts from `Settings::default()` and `SceneCollection::default()`; the FFI
@@ -156,7 +156,7 @@ is no create-with-settings export. That is a startup-order cost, not a correctne
 - **No single-instance guard.** No `QLockFile`, `CreateMutex` or instance check exists in `ui-qt`
   (grep in this tree). Two Qt shells can run and write the same store.
 - **A live device switch is not in the settings snapshot.** `ferrous_audio_set_device` opens the new
-  device but says it "does not rewrite the settings snapshot" (`audio.rs:794-796`); the mixer routes
+device and now records the successful choice in the settings snapshot (the gap this note first found is fixed: `audio.rs` calls `record_selected_device` only on success).
   a switch to it (`mixerbridge.cpp:926` → `enginebridge.cpp:1269`) and never patches
   `Settings.audio.*_device`. So `ferrous_engine_settings_json` still reports the old device after a
   switch, and persisting that document would silently revert the user's choice on restart. This is

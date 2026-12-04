@@ -47,6 +47,12 @@
 //! device at runtime. It blocks while the device thread opens the new stream, so call it from a
 //! worker thread like [`ferrous_audio_devices_json`]. A failed switch keeps the previous device
 //! running and returns `FERROUS_E_ENGINE` with a message naming it.
+//!
+//! A successful switch is also recorded in the engine's settings snapshot
+//! (`audio.desktop_device` / `audio.mic_device`), so [`crate::ferrous_engine_settings_json`] and
+//! the shell's next save carry the device that is actually open; a failed switch leaves both the
+//! live device and the snapshot alone. That is bookkeeping only: nothing is reopened, and a later
+//! apply of the same document no longer sees a device change and does not restart audio.
 
 use std::ffi::c_char;
 use std::sync::Arc;
@@ -781,6 +787,31 @@ pub unsafe extern "C" fn ferrous_audio_set_master_volume(
     })
 }
 
+/// Records a successful live switch in the engine's settings snapshot.
+///
+/// The switch has already happened; this only makes the engine's `Settings` say the same thing,
+/// so [`crate::ferrous_engine_settings_json`] and the shell's next save carry the device the mixer
+/// is using. Nothing is reopened. If the engine is busy with a settings apply, that apply owns the
+/// document and the live switch still stands, so a bookkeeping failure is logged rather than
+/// reported: the call returns `FERROUS_OK`, and the stale thread-local error is cleared so the
+/// caller does not see a failure that did not happen.
+fn record_selected_device(handle: *mut FerrousEngine, kind: DeviceKind, device: Option<&str>) {
+    let recorded = (|| {
+        // SAFETY: `handle` was validated by `mixer_of` in the caller.
+        let handle = unsafe { as_ref(handle) }?;
+        handle.inner.with_running(|engine| {
+            engine.set_audio_device_setting(kind, device.map(str::to_string));
+        })
+    })();
+    if let Err(code) = recorded {
+        log::warn!(
+            "ferrous-ffi: the audio device switched but the settings snapshot was not updated \
+             (code {code})"
+        );
+        begin();
+    }
+}
+
 /// Switches the input (Mic/Aux) or output (Desktop Audio loopback) capture device at runtime.
 ///
 /// `kind` is `FERROUS_AUDIO_DEVICE_INPUT` or `_OUTPUT`; `id` is a label from
@@ -791,9 +822,14 @@ pub unsafe extern "C" fn ferrous_audio_set_master_volume(
 /// does not answer in five seconds is `FERROUS_E_TIMEOUT` (the switch may still complete).
 ///
 /// Opening a device can take hundreds of milliseconds, so call this from a worker thread, not
-/// from the GUI thread's timer. The switch is live only; it does not rewrite the settings
-/// snapshot (a later `ferrous_engine_apply_settings` with a different audio device restarts the
-/// audio engine, as before).
+/// from the GUI thread's timer.
+///
+/// A successful switch is recorded in the settings snapshot (`audio.mic_device` for an input,
+/// `audio.desktop_device` for an output; null for the system default), so
+/// [`crate::ferrous_engine_settings_json`] reports the device that is open and a saved document
+/// keeps it. A failed switch changes neither the live device nor the snapshot. Recording is
+/// bookkeeping only: the audio engine is not restarted, and a later
+/// [`crate::ferrous_engine_apply_settings`] with the same device does not restart it either.
 ///
 /// # Safety
 /// `handle` must be live; `id` null or NUL-terminated UTF-8.
@@ -831,7 +867,10 @@ pub unsafe extern "C" fn ferrous_audio_set_device(
             Err(code) => return code,
         };
         match mixer.set_device(kind, name.as_deref()) {
-            Ok(()) => FERROUS_OK,
+            Ok(()) => {
+                record_selected_device(handle, kind, name.as_deref());
+                FERROUS_OK
+            }
             Err(DeviceSwitchError::NotRunning) => {
                 set_last_error("the audio device thread is not running");
                 FERROUS_E_NOT_RUNNING
@@ -932,8 +971,9 @@ pub unsafe extern "C" fn ferrous_audio_state_json(
                 channels,
                 max_tracks: MAX_TRACKS,
                 master_volume: mixer.master_volume(),
-                // The live selection, so a runtime switch (including `None` = system default)
-                // shows up here without rewriting the settings snapshot.
+                // The live selection, read from the mixer rather than the settings snapshot, so a
+                // runtime switch (including `None` = system default) is reported here as soon as
+                // the device thread took it.
                 selected_devices: SelectedDevices {
                     desktop: live.desktop,
                     mic: live.mic,
@@ -1064,6 +1104,159 @@ mod tests {
             (l.valid, l.peak_l, l.peak_r, l.rms_l, l.rms_r),
             (1, 0.9, 0.8, 0.3, 0.2)
         );
+    }
+
+    // ---- engine-backed: a live device switch is recorded in the settings snapshot.
+
+    /// Copies an ABI string and frees it.
+    unsafe fn take_string(pointer: *mut c_char) -> String {
+        assert!(!pointer.is_null(), "expected a non-null ABI string");
+        // SAFETY: the ABI returns a NUL-terminated string the test owns.
+        let text = unsafe { std::ffi::CStr::from_ptr(pointer) }
+            .to_str()
+            .expect("ABI strings are UTF-8")
+            .to_owned();
+        // SAFETY: not freed yet and came from this ABI.
+        unsafe { crate::ferrous_string_free(pointer) };
+        text
+    }
+
+    /// The engine's settings document (`ferrous_engine_settings_json`) as a value.
+    unsafe fn settings_json(handle: *mut FerrousEngine) -> serde_json::Value {
+        let mut out: *mut c_char = std::ptr::null_mut();
+        // SAFETY: live handle, writable out pointer.
+        assert_eq!(
+            unsafe { crate::ferrous_engine_settings_json(handle, &mut out) },
+            FERROUS_OK
+        );
+        // SAFETY: owned NUL-terminated JSON from the ABI.
+        serde_json::from_str(&unsafe { take_string(out) }).expect("settings JSON")
+    }
+
+    /// A real endpoint label for `kind`, or `None` when the machine reports none.
+    fn first_device(kind: DeviceKind) -> Option<String> {
+        let mut out: *mut c_char = std::ptr::null_mut();
+        // SAFETY: writable out pointer; the call needs no engine.
+        assert_eq!(unsafe { ferrous_audio_devices_json(&mut out) }, FERROUS_OK);
+        // SAFETY: owned NUL-terminated JSON from the ABI.
+        let list: serde_json::Value =
+            serde_json::from_str(&unsafe { take_string(out) }).expect("device list JSON");
+        let key = match kind {
+            DeviceKind::Input => "inputs",
+            DeviceKind::Output => "outputs",
+        };
+        list[key]
+            .as_array()
+            .and_then(|devices| devices.first())
+            .and_then(|device| device.as_str())
+            .map(str::to_owned)
+    }
+
+    #[test]
+    fn a_successful_device_switch_is_recorded_in_the_settings_snapshot() {
+        let _g = engine_lock();
+        let handle = crate::ferrous_engine_create();
+        assert!(!handle.is_null(), "engine failed to start");
+        let cases = [
+            (FERROUS_AUDIO_DEVICE_INPUT, DeviceKind::Input, "mic_device"),
+            (
+                FERROUS_AUDIO_DEVICE_OUTPUT,
+                DeviceKind::Output,
+                "desktop_device",
+            ),
+        ];
+        for (abi_kind, kind, field) in cases {
+            // The engine starts from defaults: no named device for either channel.
+            assert!(
+                // SAFETY: live handle until destroyed below.
+                (unsafe { settings_json(handle) })["audio"][field].is_null(),
+                "{field} should start as the system default"
+            );
+            let Some(device) = first_device(kind) else {
+                eprintln!("no {field} endpoint on this machine; switch test skipped");
+                continue;
+            };
+            let wanted = std::ffi::CString::new(device.clone()).unwrap();
+            // SAFETY: live handle, NUL-terminated id.
+            let switched = unsafe { ferrous_audio_set_device(handle, abi_kind, wanted.as_ptr()) };
+            if switched != FERROUS_OK {
+                // A listed endpoint can still refuse to open (busy or exclusive); that is a
+                // machine configuration, not this bookkeeping, and the failure test covers the
+                // refusal path.
+                eprintln!("could not open \"{device}\" for {field} ({switched}); skipped");
+                // SAFETY: as above.
+                assert!((unsafe { settings_json(handle) })["audio"][field].is_null());
+                continue;
+            }
+            // SAFETY: as above.
+            let after = unsafe { settings_json(handle) };
+            assert_eq!(
+                after["audio"][field].as_str(),
+                Some(device.as_str()),
+                "a successful {field} switch must be recorded in the settings snapshot"
+            );
+
+            // Back to the system default: the snapshot follows to null.
+            // SAFETY: as above; a null id is the documented "system default".
+            assert_eq!(
+                unsafe { ferrous_audio_set_device(handle, abi_kind, std::ptr::null()) },
+                FERROUS_OK
+            );
+            // SAFETY: as above.
+            assert!(
+                (unsafe { settings_json(handle) })["audio"][field].is_null(),
+                "{field} should return to the system default in the snapshot"
+            );
+        }
+        // SAFETY: created above, destroyed once.
+        unsafe { crate::ferrous_engine_destroy(handle) };
+    }
+
+    #[test]
+    fn a_failed_device_switch_leaves_the_settings_snapshot_unchanged() {
+        let _g = engine_lock();
+        let handle = crate::ferrous_engine_create();
+        assert!(!handle.is_null(), "engine failed to start");
+        // SAFETY: live handle until destroyed below.
+        let before = unsafe { settings_json(handle) };
+        // A label no OS reports: the open fails before anything is swapped.
+        let missing = std::ffi::CString::new("ferrous-test-no-such-device").unwrap();
+        for (abi_kind, field) in [
+            (FERROUS_AUDIO_DEVICE_INPUT, "mic_device"),
+            (FERROUS_AUDIO_DEVICE_OUTPUT, "desktop_device"),
+        ] {
+            // SAFETY: live handle, NUL-terminated id.
+            assert_eq!(
+                unsafe { ferrous_audio_set_device(handle, abi_kind, missing.as_ptr()) },
+                FERROUS_E_ENGINE,
+                "{field}: a missing device is an open failure"
+            );
+            let message = crate::error::last_error_message().expect("a reason for the refusal");
+            assert!(
+                message.contains("ferrous-test-no-such-device"),
+                "{field}: the message should name the device: {message}"
+            );
+            // SAFETY: as above.
+            let after = unsafe { settings_json(handle) };
+            assert_eq!(
+                after["audio"][field], before["audio"][field],
+                "{field}: a failed switch must not change the setting"
+            );
+        }
+        // Nothing at all changed, not just the two device fields.
+        // SAFETY: as above.
+        assert_eq!(unsafe { settings_json(handle) }, before);
+
+        // Only input (0) and output (1) exist; an unknown kind changes nothing either.
+        // SAFETY: as above.
+        assert_eq!(
+            unsafe { ferrous_audio_set_device(handle, 2, missing.as_ptr()) },
+            FERROUS_E_INVALID
+        );
+        // SAFETY: as above.
+        assert_eq!(unsafe { settings_json(handle) }, before);
+        // SAFETY: created above, destroyed once.
+        unsafe { crate::ferrous_engine_destroy(handle) };
     }
 
     // ---- engine-backed: a source channel's meters through the single snapshot consumer.

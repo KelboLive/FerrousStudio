@@ -661,9 +661,14 @@ FerrousCode ferrous_audio_set_master_volume(struct FerrousEngine *handle, float 
  * does not answer in five seconds is `FERROUS_E_TIMEOUT` (the switch may still complete).
  *
  * Opening a device can take hundreds of milliseconds, so call this from a worker thread, not
- * from the GUI thread's timer. The switch is live only; it does not rewrite the settings
- * snapshot (a later `ferrous_engine_apply_settings` with a different audio device restarts the
- * audio engine, as before).
+ * from the GUI thread's timer.
+ *
+ * A successful switch is recorded in the settings snapshot (`audio.mic_device` for an input,
+ * `audio.desktop_device` for an output; null for the system default), so
+ * [`crate::ferrous_engine_settings_json`] reports the device that is open and a saved document
+ * keeps it. A failed switch changes neither the live device nor the snapshot. Recording is
+ * bookkeeping only: the audio engine is not restarted, and a later
+ * [`crate::ferrous_engine_apply_settings`] with the same device does not restart it either.
  *
  * # Safety
  * `handle` must be live; `id` null or NUL-terminated UTF-8.

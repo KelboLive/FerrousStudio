@@ -1815,6 +1815,25 @@ impl Engine {
         &self.settings
     }
 
+    /// Records a device that has already been opened live in the settings snapshot.
+    ///
+    /// The FFI's live device switch ([`ferrous_audio::Mixer::set_device`]) opens the new stream
+    /// without restarting anything, so the snapshot must be updated to match or the next save /
+    /// `apply_settings` would revert the user's choice. This is bookkeeping only: no stream is
+    /// reopened, the mixer keeps running and the render pipeline is untouched. Because the
+    /// snapshot and the live devices agree afterwards, applying the same document does not see an
+    /// audio-device change and does not restart the audio engine.
+    pub fn set_audio_device_setting(
+        &mut self,
+        kind: ferrous_audio::DeviceKind,
+        device: Option<String>,
+    ) {
+        match kind {
+            ferrous_audio::DeviceKind::Input => self.settings.audio.mic_device = device,
+            ferrous_audio::DeviceKind::Output => self.settings.audio.desktop_device = device,
+        }
+    }
+
     /// Applies new settings.
     ///
     /// # Output lifetime

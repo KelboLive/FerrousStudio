@@ -555,7 +555,7 @@ which device is still in use (or that the channel is silent because none was ope
 are `FERROUS_E_INVALID`, a missing device thread `FERROUS_E_NOT_RUNNING`, and a driver that does not
 answer within five seconds `FERROUS_E_TIMEOUT` (the switch may still complete). Opening a device can
 take hundreds of ms, so call it from a worker thread like `ferrous_audio_devices_json`. The switch
-is live only: it does not rewrite the settings snapshot, so a later
+is live and records the successful choice in the settings snapshot (audio.desktop_device / audio.mic_device), so a later
 `ferrous_engine_apply_settings` with a different audio device still restarts the audio engine.
 `selected_devices` in the state JSON is the live selection (a successful default switch shows
 `null`).
