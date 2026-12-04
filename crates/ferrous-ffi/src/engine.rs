@@ -366,6 +366,9 @@ fn spawn_handle(
 
 /// Builds a handle around a freshly started engine. Called by [`ferrous_engine_create`].
 fn build_sync() -> Result<*mut FerrousEngine, String> {
+    // The engine owns the process's rotating file log unless a shell installed its own logger
+    // (the egui app's env_logger). `ferrous_engine_log_path` reports where it goes.
+    let _ = ferrous_engine::logging::init();
     // Phase 1 starts from defaults: the shell loads a profile/collection through
     // `ferrous_engine_apply_settings` / `ferrous_engine_set_collection`. Reading the active
     // profile from `%APPDATA%` is deliberately left to the shell so tests never touch user data.
@@ -1127,6 +1130,36 @@ pub unsafe extern "C" fn ferrous_engine_last_error(
     })
 }
 
+/// The path of the engine's rotating log file.
+///
+/// `%LOCALAPPDATA%\Ferrous\logs\ferrous-studio.log`, or `FERROUS_LOG_DIR\ferrous-studio.log`
+/// when that variable is set. The engine installs its own file logger when the process has none
+/// (the Qt shell), so this is the log the diagnostics bundle should carry; when the shell already
+/// installed a logger the engine leaves it alone and the file may not exist. The file is created
+/// by the engine's first start and rotated at 8 MiB, keeping three older files beside it.
+///
+/// Returns `FERROUS_OK` and a Rust-owned string (free it with `ferrous_string_free`).
+/// `FERROUS_E_INVALID` for a null handle or output pointer. Never fails because of the disk.
+///
+/// # Safety
+/// `handle` must be live; `out` must be writable for one `char*`.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_engine_log_path(
+    handle: *mut FerrousEngine,
+    out: *mut *mut c_char,
+) -> FerrousCode {
+    begin();
+    guard(|| {
+        // SAFETY: the caller guarantees the pointer contract.
+        if let Err(code) = unsafe { as_ref(handle) } {
+            return code;
+        }
+        let path = ferrous_engine::logging::log_path();
+        // SAFETY: `out` is writable per the contract.
+        unsafe { write_string(out, &path.to_string_lossy()) }
+    })
+}
+
 /// The engine's best description of itself (`"GPU: <adapter>"` or `"CPU"`). The returned
 /// string is Rust-owned; free it with `ferrous_string_free`.
 ///
@@ -1196,6 +1229,8 @@ fn worker_loop(inner: Arc<EngineInner>, jobs: Receiver<Job>) {
 /// Starts the engine on the worker thread. Panics are contained so the thread stays usable and
 /// the failure reaches C through an event.
 fn run_start(inner: &EngineInner) {
+    // Same file log as the synchronous create; the call is idempotent.
+    let _ = ferrous_engine::logging::init();
     // No collection edits are accepted while Starting, so this snapshot cannot go stale.
     let collection = inner.collection.lock().clone();
     let started = catch_unwind(AssertUnwindSafe(|| {

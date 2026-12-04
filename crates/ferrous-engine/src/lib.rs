@@ -2,6 +2,8 @@
 //! current scene, feeds the preview and every active output, and supervises
 //! outputs (stream auto-reconnect, error reporting).
 
+pub mod logging;
+
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1204,6 +1206,25 @@ const RECONNECT_DELAY: Duration = Duration::from_secs(5);
 
 impl Engine {
     pub fn start(settings: Settings, scenes: SceneCollection) -> Self {
+        log::info!(
+            "engine starting: {}x{} @ {} fps, encoder {}",
+            settings.video.base_width,
+            settings.video.base_height,
+            settings.video.fps,
+            settings.record.encoder.encoder
+        );
+        // Free text can hold a pasted secret, so it goes through `scrub`. That is best-effort:
+        // only the fields above and this summary may be logged, never a whole settings document.
+        log::debug!(
+            "engine settings: {}",
+            logging::scrub(&format!(
+                "stream service {}, record folder {}, {} destination(s), {} link(s)",
+                settings.stream.service,
+                settings.record.folder.display(),
+                settings.destinations.len(),
+                settings.links.len()
+            ))
+        );
         // Bounded: events are tiny and drained every UI frame; if nobody reads them, the newest are dropped.
         let (tx, rx) = crossbeam_channel::bounded(1024);
         // Load plugin DLLs once per process.
@@ -1330,6 +1351,13 @@ impl Engine {
             sync_links(&self.shared, &self.audio, &settings);
         }
         self.settings = settings;
+        log::info!(
+            "engine settings applied: {}x{} @ {} fps, encoder {}",
+            self.settings.video.base_width,
+            self.settings.video.base_height,
+            self.settings.video.fps,
+            self.settings.record.encoder.encoder
+        );
         Ok(())
     }
 
@@ -2721,7 +2749,9 @@ fn render_loop(
             "GPU compositor unavailable, using CPU: {e}"
         )));
     }
-    shared.status.lock().renderer = compositor.describe();
+    let renderer = compositor.describe();
+    log::info!("renderer: {renderer}");
+    shared.status.lock().renderer = renderer;
     let shared_support = match compositor.shared_preview_supported() {
         Ok(()) => SharedPreviewSupport {
             supported: true,

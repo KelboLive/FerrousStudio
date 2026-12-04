@@ -840,6 +840,23 @@ int32_t ferrous_engine_gpu_timestamps(struct FerrousEngine *handle);
 int32_t ferrous_engine_last_error(struct FerrousEngine *handle, char **out);
 
 /**
+ * The path of the engine's rotating log file.
+ *
+ * `%LOCALAPPDATA%\Ferrous\logs\ferrous-studio.log`, or `FERROUS_LOG_DIR\ferrous-studio.log`
+ * when that variable is set. The engine installs its own file logger when the process has none
+ * (the Qt shell), so this is the log the diagnostics bundle should carry; when the shell already
+ * installed a logger the engine leaves it alone and the file may not exist. The file is created
+ * by the engine's first start and rotated at 8 MiB, keeping three older files beside it.
+ *
+ * Returns `FERROUS_OK` and a Rust-owned string (free it with `ferrous_string_free`).
+ * `FERROUS_E_INVALID` for a null handle or output pointer. Never fails because of the disk.
+ *
+ * # Safety
+ * `handle` must be live; `out` must be writable for one `char*`.
+ */
+FerrousCode ferrous_engine_log_path(struct FerrousEngine *handle, char **out);
+
+/**
  * The engine's best description of itself (`"GPU: <adapter>"` or `"CPU"`). The returned
  * string is Rust-owned; free it with `ferrous_string_free`.
  *
