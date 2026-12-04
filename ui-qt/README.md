@@ -1475,7 +1475,7 @@ windowed `ICoreWebView2Controller` over that item. This is a direct port of
    `CreateCoreWebView2Controller(parentHwnd)`. The QML window stays responsive
    during the ~0.2–0.5 s creation.
 3. Normal runs use
-   `%LOCALAPPDATA%\Ferrous\Ferrous Studio Qt Shell\webview2-profile` (via
+   `%APPDATA%\Ferrous\Ferrous Studio Qt Shell\webview2-profile` (via
    `QStandardPaths::AppDataLocation`); `--verify`, `--verify-restore` and
    `--bench` use `<verify-dir>/webview2-profile` so evidence never touches a
    real profile.
@@ -2781,7 +2781,7 @@ success:
 |---|---|
 | `GetStudioModeEnabled` | `{ok:true,data:{studioModeEnabled:false}}` — a true read |
 | `SetStudioModeEnabled` | `205 "studio mode is not available in the Ferrous Qt shell (there is no preview/program scene pair yet), so set_studio_mode cannot be performed"` |
-| `SetCurrentPreviewScene`, `TriggerStudioModeTransition` | same 205 (the dispatcher's 506 studio gate usually answers first) |
+| `SetCurrentPreviewScene`, `TriggerStudioModeTransition` | `506` - the dispatcher's studio gate runs before the host callback, so these never reach the bridge |
 | any other request type | the dispatcher's `204 "<type> isn't supported by Ferrous Studio"` |
 
 The dispatcher owns 300 (missing/wrong field), 400 (invalid), 500 (output
@@ -2793,12 +2793,15 @@ dispatcher's 64 KiB host buffer is reported as an error, never truncated.
 
 `ferrous_remote_tracker_poll` runs once per tick while the server is `RUNNING`.
 Each `{eventType, eventIntent, eventData}` is forwarded through
-`ferrous_remote_emit` with exactly one `EventSubscription` bit. A program-scene
-change therefore emits `CurrentProgramSceneChanged` (Scenes 4); record, stream,
-replay-buffer, virtual-camera, mute, volume and studio-mode changes are emitted
-by the tracker's builders. The first poll after `start` establishes the
-baseline and emits nothing. Events are best-effort per client (a slow client
-drops them), as the transport documents.
+`ferrous_remote_emit` with exactly one `EventSubscription` bit. The tracker
+builds a snapshot for program scene, record, stream, replay-buffer active,
+virtual-camera active and studio mode, so those changes (for example
+`CurrentProgramSceneChanged`, Scenes 4) are emitted. Mute, volume and
+replay-saved have **no** emit site in this bridge: `InputMuteStateChanged`,
+`InputVolumeChanged` and `ReplayBufferSaved` never arrive, and a client that
+needs them must poll the matching request. The first poll after `start`
+establishes the baseline and emits nothing. Events are best-effort per client (a
+slow client drops them), as the transport documents.
 
 ### Offline evidence (`--verify`)
 
@@ -2856,9 +2859,10 @@ staging folder**, and asserts the Qt log names the staged paths.
   or `wss://` listener yet. A client configured for secure WebSocket must be
   pointed at `ws://127.0.0.1:4455` (or the LAN address) until the transport
   grows TLS.
-- **Studio mode.** There is no preview/program pair, so preview-scene and
-  transition requests are refused with 205 and `GetStudioModeEnabled` is
-  always false.
+- **Studio mode.** There is no preview/program pair, so `SetCurrentPreviewScene` and
+  `TriggerStudioModeTransition` are refused with **506** by the dispatcher's studio gate (they never
+  reach the host callback); only `SetStudioModeEnabled(true)` reaches the bridge and returns 205.
+  `GetStudioModeEnabled` is always false.
 - **Virtual-camera requests.** `GetVirtualCamStatus`/`StartVirtualCam` are not
   in the dispatcher's 36-type table; the tracker can still emit
   `VirtualcamStateChanged` when the camera is switched from the Controls dock.
