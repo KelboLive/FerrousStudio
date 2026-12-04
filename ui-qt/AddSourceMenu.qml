@@ -5,10 +5,14 @@ import QtQuick.Layouts
 // The grouped Add Source popup. Every row is a catalog entry: the section is `group_label`, the
 // order is catalog order, the state word comes from `creatable`, and the activation asks for a
 // pick when the default cannot start. No source kind is named in this file.
+//
+// A pick-first kind whose address list this build cannot fill (the native `plugin` kind, whose
+// `plugins` enumeration does not exist yet) stays visible and disabled with the reason, rather
+// than disappearing from the menu with no explanation.
 Popup {
     id: root
 
-    property var hiddenGroups: ["plugins"]
+    property var hiddenGroups: []
 
     signal pickFirst(string kind)
     signal sourceAdded()
@@ -31,12 +35,25 @@ Popup {
         return "ready"
     }
 
+    // The list behind a kind's pick-first field ("" when the kind needs no enumerable pick).
+    function pickSourceFor(kind) {
+        const fields = kind.fields !== undefined ? kind.fields : []
+        const needs = kind.needs_pick !== undefined ? kind.needs_pick : []
+        for (let i = 0; i < fields.length; ++i) {
+            const field = fields[i]
+            if (needs.indexOf(String(field.name)) < 0)
+                continue
+            if (field.source !== undefined && String(field.source) !== "")
+                return String(field.source)
+        }
+        return ""
+    }
+
     function rebuild() {
         const out = []
         const kinds = engineBridge.sourceKinds
         let lastGroup = ""
         const q = root.query.trim().toLowerCase()
-        let pendingSection = null
         for (let i = 0; i < kinds.length; ++i) {
             const kind = kinds[i]
             const group = String(kind.group)
@@ -47,17 +64,22 @@ Popup {
             if (!matches)
                 continue
             if (group !== lastGroup) {
-                pendingSection = { section: true, label: String(kind.group_label), help: "",
-                                   kind: "", pick: false }
-                out.push(pendingSection)
+                out.push({ section: true, label: String(kind.group_label), help: "",
+                           kind: "", pick: false, enabled: false })
                 lastGroup = group
             }
+            const neededList = root.pickSourceFor(kind)
+            const available = neededList === ""
+                              || engineBridge.choiceSourceAvailable(neededList)
             out.push({ section: false,
                        kind: String(kind.kind),
                        label: String(kind.label),
-                       help: String(kind.help),
-                       state: root.stateWord(kind),
-                       pick: kind.creatable === "pick-first" })
+                       help: available ? String(kind.help)
+                                       : "needs the " + neededList + " list, which this build "
+                                         + "cannot fill yet",
+                       state: available ? root.stateWord(kind) : "unavailable",
+                       pick: kind.creatable === "pick-first",
+                       enabled: available })
         }
         root.rows = out
     }
@@ -95,7 +117,7 @@ Popup {
         if (index < 0 || index >= root.rows.length)
             return
         const row = root.rows[index]
-        if (row.section)
+        if (row.section || row.enabled === false)
             return
         root.close()
         if (!engineBridge.loaded) {
@@ -269,15 +291,16 @@ Popup {
                     radius: Theme.radiusSm
                     color: ListView.isCurrentItem ? Theme.accentSoft
                            : (menuHover.hovered ? Theme.hover : "transparent")
-                    opacity: engineBridge.loaded ? 1 : 0.45
+                    opacity: !engineBridge.loaded ? 0.45
+                             : (modelData.enabled === false ? 0.55 : 1)
                 }
 
                 HoverHandler { id: menuHover }
 
                 MouseArea {
                     anchors.fill: parent
-                    enabled: !modelData.section
-                    cursorShape: Qt.PointingHandCursor
+                    enabled: !modelData.section && modelData.enabled !== false
+                    cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
                     onClicked: {
                         list.forceActiveFocus()
                         list.currentIndex = index
@@ -308,7 +331,8 @@ Popup {
 
                         Text {
                             text: !modelData.section ? String(modelData.state) : ""
-                            color: modelData.pick ? Theme.accent : Theme.faint
+                            color: modelData.enabled === false ? Theme.warn
+                                   : (modelData.pick ? Theme.accent : Theme.faint)
                             font.family: Theme.monoFont
                             font.pixelSize: 8
                         }

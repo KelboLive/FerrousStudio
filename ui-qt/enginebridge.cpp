@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <utility>
+#include <cmath>
 #include <cstring>
 
 namespace {
@@ -431,6 +432,17 @@ EngineBridge::EngineBridge(QObject *parent)
     m_mutationTimer.setInterval(120);
     connect(&m_mutationTimer, &QTimer::timeout, this, &EngineBridge::processMutations);
 
+    // One shot after a settings write: the source worker applies a patch within its 250 ms
+    // tick, so a tree read before then would show the old value. Never periodic.
+    m_obsWriteRefreshTimer.setSingleShot(true);
+    m_obsWriteRefreshTimer.setInterval(320);
+    connect(&m_obsWriteRefreshTimer, &QTimer::timeout, this, [this]() {
+        const QSet<qulonglong> ids = m_obsWriteRefresh;
+        m_obsWriteRefresh.clear();
+        for (qulonglong id : ids)
+            requestObsProperties(id);
+    });
+
     // The shell's own store opens before the engine probe, so the first
     // settings apply already has the user's documents.
     m_profileStore = new ProfileStore(this);
@@ -490,6 +502,7 @@ void EngineBridge::reset()
     m_collectionSetRetry.stop();
     m_collectionRefreshTimer.stop();
     m_mutationTimer.stop();
+    m_obsWriteRefreshTimer.stop();
 
     if (m_engine != nullptr && m_destroy != nullptr) {
         QElapsedTimer joinClock;
@@ -549,6 +562,11 @@ void EngineBridge::reset()
     m_monitorsFn = nullptr;
     m_captureWindowsFn = nullptr;
     m_camerasFn = nullptr;
+    m_obsTypesFn = nullptr;
+    m_obsTypesRefreshFn = nullptr;
+    m_obsPropertiesFn = nullptr;
+    m_obsClickFn = nullptr;
+    m_sourceRetryFn = nullptr;
     m_previewSupported = nullptr;
     m_previewEnable = nullptr;
     m_previewDisable = nullptr;
@@ -640,6 +658,15 @@ void EngineBridge::reset()
     m_deviceListsInjected = false;
     m_sourceStates.clear();
     m_unknownKindLogged.clear();
+    m_obsHost.clear();
+    m_obsTypes.clear();
+    m_obsRequests.clear();
+    m_obsSerial = 0;
+    m_obsWriteRefresh.clear();
+    m_obsInjected = false;
+    m_obsTreeFixture.clear();
+    m_obsClickFixture.clear();
+    m_obsVerifyDelayMs = 0;
     m_eventLog.clear();
     m_lastEvent.clear();
     m_lastEventKind.clear();
@@ -829,6 +856,18 @@ void EngineBridge::probe()
         m_library->resolve("ferrous_capture_windows_json"));
     m_camerasFn = reinterpret_cast<CaptureListJsonFn>(
         m_library->resolve("ferrous_capture_cameras_json"));
+    // Optional: the OBS plugin source surface (docs/PLAN-OBS-PLUGIN-HOST.md). An older DLL
+    // leaves these null and the shell says which call is missing instead of an empty list.
+    m_obsTypesFn = reinterpret_cast<ObsTypesJsonFn>(
+        m_library->resolve("ferrous_obs_source_types_json"));
+    m_obsTypesRefreshFn = reinterpret_cast<ObsTypesRefreshFn>(
+        m_library->resolve("ferrous_obs_source_types_refresh"));
+    m_obsPropertiesFn = reinterpret_cast<ObsPropertiesJsonFn>(
+        m_library->resolve("ferrous_obs_properties_json"));
+    m_obsClickFn = reinterpret_cast<ObsClickPropertyFn>(
+        m_library->resolve("ferrous_obs_click_property"));
+    m_sourceRetryFn = reinterpret_cast<SourceRetryFn>(
+        m_library->resolve("ferrous_source_retry"));
     m_previewSupported = reinterpret_cast<PreviewSharedSupportedFn>(
         m_library->resolve("ferrous_preview_shared_supported"));
     m_previewEnable = reinterpret_cast<PreviewSharedEnableFn>(
@@ -2665,7 +2704,8 @@ void EngineBridge::refreshDeviceLists(const QStringList &names)
     if (m_deviceListsInjected)
         return;
     const QSet<QString> known { QStringLiteral("monitors"), QStringLiteral("windows"),
-                                QStringLiteral("cameras"), QStringLiteral("audio") };
+                                QStringLiteral("cameras"), QStringLiteral("audio"),
+                                QStringLiteral("obs_plugins") };
     for (const QString &name : names) {
         if (!known.contains(name))
             continue;
@@ -2678,6 +2718,12 @@ void EngineBridge::refreshDeviceLists(const QStringList &names)
             m_deviceListStates.insert(name, QStringLiteral("loading"));
             emit deviceListsChanged();
             requestAudioDevices();
+            continue;
+        }
+        if (name == QLatin1String("obs_plugins")) {
+            // Its own worker: the scan starts a host (up to 30 s + 10 s), so a second caller
+            // while one runs would only be told `starting` by the ABI. Dropped, not queued.
+            refreshObsTypes(false);
             continue;
         }
         if (m_deviceListsPending.contains(name))
@@ -2758,6 +2804,593 @@ void EngineBridge::onDeviceListLoaded(const QString &name, const QString &json,
     emit deviceListsChanged();
 }
 
+// --------------------------------------------------------------------------------------------
+// OBS plugin sources (docs/PLAN-OBS-PLUGIN-HOST.md)
+//
+// Two ABI surfaces: the type list for Add Source, and one item's property tree plus its buttons
+// for the Source tab. Every call that can block runs on the existing thread pool, serialised
+// against reset() by m_engineCallMutex, exactly like the capture enumeration and the audio device
+// switch. The GUI thread only ever parses an answer.
+// --------------------------------------------------------------------------------------------
+
+bool EngineBridge::choiceSourceExists(const QString &source) const
+{
+    if (source.isEmpty())
+        return true; // an inline `options` choice needs no enumeration
+    if (source == QLatin1String("monitors"))
+        return m_monitorsFn != nullptr;
+    if (source == QLatin1String("windows") || source == QLatin1String("windows.process_name"))
+        return m_captureWindowsFn != nullptr;
+    if (source == QLatin1String("cameras"))
+        return m_camerasFn != nullptr;
+    if (source == QLatin1String("audio_inputs") || source == QLatin1String("audio_outputs"))
+        return m_audioDevicesJson != nullptr;
+    if (source == QLatin1String("obs_plugins"))
+        return m_obsTypesFn != nullptr;
+    if (source == QLatin1String("plugins"))
+        return false; // ferrous_plugin_sources_json still does not exist
+    // scenes/collection_items come from the collection; `files` is a Qt file dialog.
+    return true;
+}
+
+bool EngineBridge::choiceSourceAvailable(const QString &source) const
+{
+    return choiceSourceExists(source);
+}
+
+QVariantList EngineBridge::obsChoiceRows() const
+{
+    QVariantList out;
+    bool videoSection = false;
+    bool audioSection = false;
+    const auto section = [](const QString &title) {
+        return QVariantMap {
+            { QStringLiteral("section"), true },
+            { QStringLiteral("key"), QString() },
+            { QStringLiteral("label"), title },
+            { QStringLiteral("detail"), QString() },
+            { QStringLiteral("value"), QString() },
+            { QStringLiteral("sourceText"), QString() },
+        };
+    };
+    for (const QVariant &value : m_obsTypes) {
+        const QVariantMap type = value.toMap();
+        const QString id = type.value(QStringLiteral("id")).toString();
+        if (id.isEmpty())
+            continue;
+        const QString name = type.value(QStringLiteral("name")).toString();
+        const bool video = type.value(QStringLiteral("video")).toBool();
+        const bool audio = type.value(QStringLiteral("audio")).toBool();
+        // The ABI reports no plugin/category field, so the only honest grouping axis is what it
+        // does report: a video source versus an audio-only one.
+        if (video && !videoSection) {
+            out.append(section(QStringLiteral("Video sources")));
+            videoSection = true;
+        } else if (!video && !audioSection) {
+            out.append(section(QStringLiteral("Audio sources")));
+            audioSection = true;
+        }
+        QString label = name.isEmpty() ? id : name;
+        if (type.value(QStringLiteral("duplicate_name")).toBool())
+            label += QStringLiteral(" (%1)").arg(id);
+        QString detail = id;
+        if (video)
+            detail += QStringLiteral(" · video");
+        if (audio)
+            detail += QStringLiteral(" · audio");
+        // The ready `source` document: settings is a JSON *string* in the model
+        // (SourceConfig::ObsPlugin), so a picked row creates an item that already parses.
+        const QString sourceText =
+            QStringLiteral("{\"kind\":\"obs_plugin\",\"type_id\":%1,\"name\":%2,\"settings\":\"{}\"}")
+                .arg(jsonStringLiteral(id), jsonStringLiteral(name.isEmpty() ? id : name));
+        out.append(QVariantMap {
+            { QStringLiteral("section"), false },
+            { QStringLiteral("key"), id },
+            { QStringLiteral("label"), label },
+            { QStringLiteral("detail"), detail },
+            { QStringLiteral("value"), id },
+            { QStringLiteral("sourceText"), sourceText },
+        });
+    }
+    return out;
+}
+
+void EngineBridge::applyObsTypesSnapshot(const QString &json)
+{
+    QJsonParseError parseError {};
+    const QJsonDocument document = QJsonDocument::fromJson(json.toUtf8(), &parseError);
+    QVariantMap state;
+    if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
+        state.insert(QStringLiteral("state"), QStringLiteral("error"));
+        state.insert(QStringLiteral("reason"), QStringLiteral("parse_error"));
+        state.insert(QStringLiteral("message"),
+                     QStringLiteral("the OBS type list is not JSON: %1")
+                         .arg(parseError.errorString()));
+        m_obsHost = state;
+        m_obsTypes.clear();
+        return;
+    }
+    const QJsonObject root = document.object();
+    const QJsonObject host = root.value(QStringLiteral("host")).toObject();
+    const QJsonObject obs = root.value(QStringLiteral("obs")).toObject();
+    state.insert(QStringLiteral("state"), root.value(QStringLiteral("state")).toString());
+    state.insert(QStringLiteral("reason"), root.value(QStringLiteral("reason")).toString());
+    state.insert(QStringLiteral("message"), root.value(QStringLiteral("message")).toString());
+    state.insert(QStringLiteral("version"), obs.value(QStringLiteral("version")).toString());
+    state.insert(QStringLiteral("obsDir"), obs.value(QStringLiteral("dir")).toString());
+    state.insert(QStringLiteral("obsFound"), obs.value(QStringLiteral("found")).toBool());
+    state.insert(QStringLiteral("hostPath"), host.value(QStringLiteral("path")).toString());
+    state.insert(QStringLiteral("hostPresent"), host.value(QStringLiteral("present")).toBool());
+    state.insert(QStringLiteral("count"), root.value(QStringLiteral("count")).toInt());
+    state.insert(QStringLiteral("limit"), root.value(QStringLiteral("limit")).toInt());
+    state.insert(QStringLiteral("truncated"), root.value(QStringLiteral("truncated")).toBool());
+    state.insert(QStringLiteral("ageMs"), root.value(QStringLiteral("age_ms")).toDouble());
+    m_obsHost = state;
+    m_obsTypes.clear();
+    for (const QJsonValue &value : root.value(QStringLiteral("types")).toArray())
+        m_obsTypes.append(value.toObject().toVariantMap());
+}
+
+bool EngineBridge::obsTypesBlocking(bool rescan, QString *json, QString *error)
+{
+    if (json == nullptr)
+        return false;
+    json->clear();
+    QMutexLocker callLock(&m_engineCallMutex);
+    if (m_engine == nullptr || m_obsTypesFn == nullptr) {
+        if (error != nullptr)
+            *error = QStringLiteral("ferrous_obs_source_types_json is not available");
+        return false;
+    }
+    if (rescan && m_obsTypesRefreshFn != nullptr)
+        m_obsTypesRefreshFn(m_engine); // cheap: forgets the cache, starts nothing
+    char *raw = nullptr;
+    const qint32 code = m_obsTypesFn(m_engine, &raw);
+    if (raw != nullptr) {
+        *json = QString::fromUtf8(raw);
+        if (m_stringFree != nullptr)
+            m_stringFree(raw);
+    }
+    if (code != FERROUS_OK) {
+        if (error != nullptr) {
+            const QString message = threadError();
+            *error = message.isEmpty() ? codeName(code) : message;
+        }
+        return false;
+    }
+    return true;
+}
+
+void EngineBridge::refreshObsTypes(bool rescan)
+{
+    if (m_deviceListsInjected || m_obsInjected)
+        return; // a verify fixture is the environment for the run
+    if (m_deviceListsPending.contains(QStringLiteral("obs_plugins")))
+        return; // one host at a time; the ABI would answer `starting` for a second caller
+    m_deviceListStates.insert(QStringLiteral("obs_plugins"), QStringLiteral("loading"));
+    if (m_obsTypesFn == nullptr) {
+        m_obsHost = QVariantMap {
+            { QStringLiteral("state"), QStringLiteral("error") },
+            { QStringLiteral("reason"), QStringLiteral("missing_export") },
+            { QStringLiteral("message"),
+              QStringLiteral("ferrous_obs_source_types_json is not exported by this "
+                             "ferrous_ffi.dll") },
+        };
+        m_obsTypes.clear();
+        m_deviceListStates.insert(QStringLiteral("obs_plugins"), QStringLiteral("error"));
+        emit deviceListsChanged();
+        return;
+    }
+    m_deviceListsPending.insert(QStringLiteral("obs_plugins"));
+    emit deviceListsChanged();
+
+    const QPointer<EngineBridge> guard(this);
+    struct ObsTypesTask final : public QRunnable {
+        QPointer<EngineBridge> guard;
+        bool rescan = false;
+        void run() override
+        {
+            QString json;
+            QString error;
+            if (guard)
+                guard->obsTypesBlocking(rescan, &json, &error);
+            QCoreApplication *app = QCoreApplication::instance();
+            if (app == nullptr)
+                return;
+            QMetaObject::invokeMethod(
+                app,
+                [guard = guard, json, error]() {
+                    if (guard)
+                        guard->onObsTypesLoaded(json, error);
+                },
+                Qt::QueuedConnection);
+        }
+    };
+    auto *task = new ObsTypesTask;
+    task->guard = guard;
+    task->rescan = rescan;
+    QThreadPool::globalInstance()->start(task);
+}
+
+void EngineBridge::onObsTypesLoaded(const QString &json, const QString &error)
+{
+    m_deviceListsPending.remove(QStringLiteral("obs_plugins"));
+    if (!error.isEmpty() || json.isEmpty()) {
+        m_obsHost = QVariantMap {
+            { QStringLiteral("state"), QStringLiteral("error") },
+            { QStringLiteral("reason"), QStringLiteral("call_failed") },
+            { QStringLiteral("message"),
+              error.isEmpty() ? QStringLiteral("the OBS type call returned nothing") : error },
+        };
+        m_obsTypes.clear();
+        m_deviceListStates.insert(QStringLiteral("obs_plugins"), QStringLiteral("error"));
+        qWarning().noquote() << "[obs] type scan failed:" << error;
+        emit deviceListsChanged();
+        return;
+    }
+    applyObsTypesSnapshot(json);
+    const QString state = m_obsHost.value(QStringLiteral("state")).toString();
+    // `starting` still carries the previous list (or none); the picker shows the state word.
+    const bool failed = state == QLatin1String("error") || state == QLatin1String("not_found");
+    m_deviceListStates.insert(QStringLiteral("obs_plugins"),
+                              failed ? QStringLiteral("error") : QStringLiteral("ready"));
+    qInfo().noquote() << "[obs] types:" << m_obsTypes.size() << "| state:" << state
+                      << "| reason:" << m_obsHost.value(QStringLiteral("reason")).toString()
+                      << "| version:" << m_obsHost.value(QStringLiteral("version")).toString()
+                      << "| host:" << (m_obsHost.value(QStringLiteral("hostPresent")).toBool()
+                                           ? "present" : "missing");
+    emit deviceListsChanged();
+}
+
+// ---- one item's property tree -----------------------------------------------------------------
+
+void EngineBridge::requestObsProperties(qulonglong id)
+{
+    if (id == 0)
+        return;
+    ObsRequest &request = m_obsRequests[id];
+    const quint64 serial = ++m_obsSerial;
+    request.want = serial;
+    request.wantIsClick = false;
+    request.wantName.clear();
+    if (request.inFlight != 0) {
+        // Supersede: the reply in flight may predate the edit, so it is dropped and one fresh
+        // request follows when it lands. Nothing stale ever reaches the form.
+        request.pending = true;
+        return;
+    }
+    request.pending = false;
+    startObsRequest(id, serial, false, QString());
+}
+
+void EngineBridge::clickObsProperty(qulonglong id, const QString &name)
+{
+    if (id == 0 || name.trimmed().isEmpty())
+        return;
+    ObsRequest &request = m_obsRequests[id];
+    const quint64 serial = ++m_obsSerial;
+    request.want = serial;
+    request.wantIsClick = true;
+    request.wantName = name;
+    if (request.inFlight != 0) {
+        request.pending = true;
+        return;
+    }
+    request.pending = false;
+    startObsRequest(id, serial, true, name);
+}
+
+void EngineBridge::startObsRequest(qulonglong id, quint64 serial, bool click, const QString &name)
+{
+    ObsRequest &request = m_obsRequests[id];
+    request.inFlight = serial;
+    request.requests += 1;
+    if (click) {
+        request.clicks += 1;
+        request.clickNames.append(name);
+    }
+
+    // The verify fixtures are read here, on the GUI thread, and handed to the worker as data so
+    // a fixture swap cannot race a running task.
+    const bool useFixture = m_obsInjected;
+    const QString fixture = click ? m_obsClickFixture.value(id, m_obsTreeFixture.value(id))
+                                  : m_obsTreeFixture.value(id);
+    const int delayMs = m_obsVerifyDelayMs;
+
+    const QPointer<EngineBridge> guard(this);
+    struct ObsTask final : public QRunnable {
+        QPointer<EngineBridge> guard;
+        qulonglong id = 0;
+        quint64 serial = 0;
+        bool click = false;
+        bool useFixture = false;
+        int delayMs = 0;
+        QString fixture;
+        QString name;
+        void run() override
+        {
+            QString json;
+            if (guard)
+                json = guard->obsPropertiesBlocking(id, useFixture, fixture, click, name);
+            QCoreApplication *app = QCoreApplication::instance();
+            if (app == nullptr)
+                return;
+            QMetaObject::invokeMethod(
+                app,
+                [guard = guard, id = id, serial = serial, click = click, json,
+                 delayMs = delayMs]() {
+                    if (!guard)
+                        return;
+                    if (delayMs > 0) {
+                        // Verify only: delay the delivery so a superseding request can be
+                        // proven. A one-shot, never a timer with a rate.
+                        QTimer::singleShot(delayMs, guard.data(),
+                                           [guard, id, serial, click, json]() {
+                                               if (guard)
+                                                   guard->onObsReplyArrived(id, serial, json,
+                                                                            click);
+                                           });
+                        return;
+                    }
+                    guard->onObsReplyArrived(id, serial, json, click);
+                },
+                Qt::QueuedConnection);
+        }
+    };
+    auto *task = new ObsTask;
+    task->guard = guard;
+    task->id = id;
+    task->serial = serial;
+    task->click = click;
+    task->useFixture = useFixture;
+    task->delayMs = delayMs;
+    task->fixture = fixture;
+    task->name = name;
+    QThreadPool::globalInstance()->start(task);
+}
+
+namespace {
+
+QString obsErrorEnvelope(const QString &text, bool timedOut, bool clicked)
+{
+    QString out = QStringLiteral("{\"ok\":false,\"state\":\"error\",\"properties\":[],"
+                                 "\"settings\":{},\"error\":%1,\"timed_out\":%2,"
+                                 "\"host_pid\":null")
+                      .arg(jsonStringLiteral(text), timedOut ? QStringLiteral("true")
+                                                             : QStringLiteral("false"));
+    if (clicked)
+        out += QStringLiteral(",\"updated\":false");
+    out += QLatin1Char('}');
+    return out;
+}
+
+QString obsNotRunningEnvelope(bool clicked)
+{
+    QString out = QStringLiteral("{\"ok\":true,\"state\":\"not_running\",\"properties\":[],"
+                                 "\"settings\":{},\"error\":null,\"timed_out\":false,"
+                                 "\"host_pid\":null");
+    if (clicked)
+        out += QStringLiteral(",\"updated\":false");
+    out += QLatin1Char('}');
+    return out;
+}
+
+} // namespace
+
+QString EngineBridge::obsPropertiesBlocking(qulonglong id, bool useFixture, const QString &fixture,
+                                            bool click, const QString &name)
+{
+    if (useFixture)
+        return fixture.isEmpty() ? obsNotRunningEnvelope(click) : fixture;
+    QMutexLocker callLock(&m_engineCallMutex);
+    if (m_engine == nullptr)
+        return obsErrorEnvelope(QStringLiteral("the engine is not running"), false, click);
+    if (click && m_obsClickFn == nullptr)
+        return obsErrorEnvelope(
+            QStringLiteral("ferrous_obs_click_property is not exported by this ferrous_ffi.dll"),
+            false, click);
+    if (!click && m_obsPropertiesFn == nullptr)
+        return obsErrorEnvelope(
+            QStringLiteral("ferrous_obs_properties_json is not exported by this ferrous_ffi.dll"),
+            false, click);
+    char *raw = nullptr;
+    qint32 code = FERROUS_OK;
+    if (click) {
+        const QByteArray utf8 = name.toUtf8();
+        code = m_obsClickFn(m_engine, quint64(id), utf8.constData(), &raw);
+    } else {
+        code = m_obsPropertiesFn(m_engine, quint64(id), &raw);
+    }
+    QString json;
+    if (raw != nullptr) {
+        json = QString::fromUtf8(raw);
+        if (m_stringFree != nullptr)
+            m_stringFree(raw);
+    }
+    if (code != FERROUS_OK) {
+        const QString message = threadError();
+        return obsErrorEnvelope(message.isEmpty() ? codeName(code) : message, false, click);
+    }
+    if (json.isEmpty())
+        return obsErrorEnvelope(QStringLiteral("the OBS call returned no document"), false, click);
+    return json;
+}
+
+void EngineBridge::onObsReplyArrived(qulonglong id, quint64 serial, const QString &json,
+                                     bool click)
+{
+    auto it = m_obsRequests.find(id);
+    if (it == m_obsRequests.end())
+        return;
+    ObsRequest &request = it.value();
+    if (serial != request.want) {
+        request.inFlight = 0;
+        request.superseded += 1;
+        request.pending = false;
+        const quint64 want = request.want;
+        if (want != 0)
+            startObsRequest(id, want, request.wantIsClick, request.wantName);
+        return;
+    }
+    request.inFlight = 0;
+    request.pending = false;
+    request.applied += 1;
+    request.lastTree = json;
+    emit obsPropertiesLoaded(id, json, click);
+}
+
+bool EngineBridge::writeObsSetting(qulonglong id, const QString &name, const QVariant &value)
+{
+    if (id == 0 || name.isEmpty())
+        return false;
+    const QString sourceText = sourceConfig(id);
+    if (sourceText.isEmpty() || sourceText == QLatin1String("{}"))
+        return false;
+    QString kind;
+    for (const QVariant &row : m_sources) {
+        const QVariantMap map = row.toMap();
+        if (map.value(QStringLiteral("id")).toULongLong() == id) {
+            kind = map.value(QStringLiteral("kind")).toString();
+            break;
+        }
+    }
+    if (kind.isEmpty())
+        return false;
+    QJsonValue converted = QJsonValue::fromVariant(value);
+    // A JS number arrives as a double; an integral one (an OBS colour, an int list value) must
+    // stay an integer in the patch or the host's integer read fails.
+    if (converted.isDouble()) {
+        const double number = converted.toDouble();
+        if (number >= -9007199254740992.0 && number <= 9007199254740992.0
+            && number == std::floor(number))
+            converted = QJsonValue(static_cast<qint64>(number));
+    }
+    QJsonObject patch;
+    patch.insert(name, converted);
+    const QString patchText =
+        QString::fromUtf8(QJsonDocument(patch).toJson(QJsonDocument::Compact));
+    // One key only: the OBS source merges a patch onto the settings it holds, so a value the form
+    // does not show (a hidden property) is never overwritten by this write.
+    const QString next = editSourceField(sourceText, kind, QStringLiteral("settings"), patchText);
+    if (next.isEmpty() || next == sourceText)
+        return false;
+    m_obsRequests[id].lastPatch = patchText;
+    if (!applySourceConfig(id, next))
+        return false;
+    // The source worker applies a patch within its 250 ms tick; reading the tree before that
+    // would answer with the old value. One short single shot, never a repeating timer.
+    m_obsWriteRefresh.insert(id);
+    m_obsWriteRefreshTimer.start();
+    return true;
+}
+
+QString EngineBridge::lastObsPatch(qulonglong id) const
+{
+    return m_obsRequests.value(id).lastPatch;
+}
+
+qint32 EngineBridge::retrySource(qulonglong id)
+{
+    if (id == 0)
+        return FERROUS_E_INVALID;
+    if (m_sourceRetryFn == nullptr)
+        return FERROUS_E_UNSUPPORTED;
+    if (m_engine == nullptr)
+        return FERROUS_E_NOT_RUNNING;
+    const qint32 code = m_sourceRetryFn(m_engine, quint64(id));
+    qInfo().noquote() << "[obs] retry source" << id << "->" << codeName(code)
+                      << threadError();
+    return code;
+}
+
+void EngineBridge::rescanChoices(const QString &source)
+{
+    if (source == QLatin1String("obs_plugins")) {
+        refreshObsTypes(true);
+        return;
+    }
+    refreshChoices(source);
+}
+
+bool EngineBridge::injectObsTypesForVerify(const QString &json)
+{
+    QJsonParseError parseError {};
+    const QJsonDocument document = QJsonDocument::fromJson(json.toUtf8(), &parseError);
+    if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
+        qWarning() << "[verify] injected OBS types parse error:" << parseError.errorString();
+        return false;
+    }
+    m_obsInjected = true;
+    applyObsTypesSnapshot(json);
+    const QString state = m_obsHost.value(QStringLiteral("state")).toString();
+    const bool failed = state == QLatin1String("error") || state == QLatin1String("not_found");
+    m_deviceListStates.insert(QStringLiteral("obs_plugins"),
+                              failed ? QStringLiteral("error") : QStringLiteral("ready"));
+    emit deviceListsChanged();
+    return true;
+}
+
+bool EngineBridge::injectObsPropertiesForVerify(qulonglong id, const QString &json)
+{
+    QJsonParseError parseError {};
+    const QJsonDocument document = QJsonDocument::fromJson(json.toUtf8(), &parseError);
+    if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
+        qWarning() << "[verify] injected OBS properties parse error:" << parseError.errorString();
+        return false;
+    }
+    m_obsInjected = true;
+    m_obsTreeFixture.insert(id, json);
+    return true;
+}
+
+bool EngineBridge::injectObsClickReplyForVerify(qulonglong id, const QString &json)
+{
+    QJsonParseError parseError {};
+    const QJsonDocument document = QJsonDocument::fromJson(json.toUtf8(), &parseError);
+    if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
+        qWarning() << "[verify] injected OBS click reply parse error:"
+                   << parseError.errorString();
+        return false;
+    }
+    m_obsInjected = true;
+    m_obsClickFixture.insert(id, json);
+    return true;
+}
+
+void EngineBridge::setObsVerifyDelay(int ms)
+{
+    m_obsVerifyDelayMs = qMax(0, ms);
+}
+
+void EngineBridge::clearObsVerifyFixtures()
+{
+    m_obsInjected = false;
+    m_obsTreeFixture.clear();
+    m_obsClickFixture.clear();
+    m_obsVerifyDelayMs = 0;
+    m_obsRequests.clear();
+}
+
+QString EngineBridge::obsReport(qulonglong id) const
+{
+    const ObsRequest request = m_obsRequests.value(id);
+    const QJsonObject object {
+        { QStringLiteral("requests"), request.requests },
+        { QStringLiteral("clicks"), request.clicks },
+        { QStringLiteral("clickNames"), QJsonArray::fromStringList(request.clickNames) },
+        { QStringLiteral("applied"), request.applied },
+        { QStringLiteral("superseded"), request.superseded },
+        { QStringLiteral("inFlight"), request.inFlight != 0 },
+        { QStringLiteral("lastPatch"), request.lastPatch },
+    };
+    return QString::fromUtf8(QJsonDocument(object).toJson(QJsonDocument::Compact));
+}
+
+QString EngineBridge::lastObsTree(qulonglong id) const
+{
+    return m_obsRequests.value(id).lastTree;
+}
+
 bool EngineBridge::injectDeviceListsForVerify(const QString &json)
 {
     QJsonParseError parseError {};
@@ -2806,11 +3439,30 @@ bool EngineBridge::injectDeviceListsForVerify(const QString &json)
     return true;
 }
 
+// The M1 status text is what `ferrous_source_info` returns *in place of* an error for a plugin
+// source (docs/PLAN-OBS-PLUGIN-HOST.md §2.4). The prefixes are the contract with
+// crates/ferrous-capture/src/obs.rs and the verify case pins them.
+static QString pluginStatusKind(const QString &text)
+{    if (text.contains(QLatin1String("host failed")))
+        return QStringLiteral("failed");
+    if (text.contains(QLatin1String("host restarting")))
+        return QStringLiteral("restarting");
+    if (text.startsWith(QLatin1String("OBS plugin host starting")))
+        return QStringLiteral("starting");
+    if (text.startsWith(QLatin1String("OBS plugin host is running but has sent no picture"))
+        || text.startsWith(
+            QLatin1String("OBS plugin host is running but has not produced a picture yet")))
+        return QStringLiteral("silent");
+    return QStringLiteral("start_error");
+}
+
 QVariantMap EngineBridge::sourceStateFor(qulonglong id, const QString &kind) const
 {
     QVariantMap state {
         { QStringLiteral("id"), QVariant::fromValue<qulonglong>(id) },
         { QStringLiteral("state"), QStringLiteral("unknown") },
+        { QStringLiteral("statusKind"), QString() },
+        { QStringLiteral("canRetry"), false },
         { QStringLiteral("width"), 0 },
         { QStringLiteral("height"), 0 },
         { QStringLiteral("error"), QString() },
@@ -2835,6 +3487,14 @@ QVariantMap EngineBridge::sourceStateFor(qulonglong id, const QString &kind) con
     state.insert(QStringLiteral("width"), static_cast<int>(width));
     state.insert(QStringLiteral("height"), static_cast<int>(height));
     state.insert(QStringLiteral("error"), error);
+    // Only the plugin kinds carry an M1 status; a Retry exists only for a gave-up budget.
+    const bool pluginKind = kind == QLatin1String("obs_plugin") || kind == QLatin1String("plugin");
+    if (pluginKind && !error.isEmpty()) {
+        const QString statusKind = pluginStatusKind(error);
+        state.insert(QStringLiteral("statusKind"), statusKind);
+        state.insert(QStringLiteral("canRetry"), statusKind == QLatin1String("failed")
+                                                     && m_sourceRetryFn != nullptr);
+    }
     if (!error.isEmpty())
         state.insert(QStringLiteral("state"), QStringLiteral("error"));
     else if (width > 0 && height > 0)
@@ -2959,6 +3619,9 @@ QVariantList EngineBridge::choicesFor(const QString &source) const
                 { QStringLiteral("sourceText"), QString() },
             });
         }
+    } else if (source == QLatin1String("obs_plugins")) {
+        // The OBS type picker: grouped rows, each carrying the ready `source` document.
+        out = obsChoiceRows();
     } else if (source == QLatin1String("windows.process_name")) {
         QStringList seen;
         for (const QVariant &value : m_windows) {
@@ -2991,6 +3654,8 @@ void EngineBridge::refreshChoices(const QString &source)
         lists << QStringLiteral("cameras");
     else if (source == QLatin1String("audio_inputs") || source == QLatin1String("audio_outputs"))
         lists << QStringLiteral("audio");
+    else if (source == QLatin1String("obs_plugins"))
+        lists << QStringLiteral("obs_plugins");
     // scenes/collection_items come from the collection, which is already current.
     if (!lists.isEmpty())
         refreshDeviceLists(lists);

@@ -3773,6 +3773,98 @@ The panels never read or write `collections/*.json` or the user profile. A
 `--verify` run builds its fixture entirely through the FFI and saves the
 resulting document to `<verify-dir>/collection.json`.
 
+## OBS plugin sources (Add Source, settings form, host state)
+
+`docs/PLAN-OBS-PLUGIN-HOST.md` is the plan; this is the slice that landed in the shell
+(`feat/obs-ui`). Two ABI calls drive it, both of which **block** — 10 s for the tree, up to 20 s
+for a click, up to the host's 30 s start plus 10 s for the first type scan — so both run on the
+existing `QThreadPool` worker, serialised against `EngineBridge::reset()` by `m_engineCallMutex`
+(the same guard the capture enumeration and the audio device switch use). Nothing is fetched at
+launch and there is no new repeating timer.
+
+| Call | Used for | Shape |
+|---|---|---|
+| `ferrous_obs_source_types_json` / `..._refresh` | the Add Source type picker | `{state,reason,message,host:{path,present},obs:{dir,found,version},count,limit,truncated,types:[{id,name,video,audio,output_flags,duplicate_name}],age_ms}` |
+| `ferrous_obs_properties_json(handle,id,&out)` | the Source tab form | `{ok,state:"running"\|"not_running"\|"error",properties:[…],settings:{},error,timed_out,host_pid}` |
+| `ferrous_obs_click_property(handle,id,name,&out)` | a plugin button | the same object plus `updated` |
+| `ferrous_source_retry(handle,id)` | the banner's Retry | a request, not a state change; any known id returns OK |
+
+What the ABI actually reports, and what the shell therefore does:
+
+- **The type list has no plugin/category field.** The ABI reports `video` and `audio` per type, so
+  the picker groups by that (Video sources / Audio sources) and shows `id · video|audio` per row.
+  The plan's "group by category" has no data behind it; nothing is invented.
+- **`duplicate_name`** appends the id to the row label.
+- **`settings` is a JSON string in the model** (`SourceConfig::ObsPlugin { settings: String }`), so
+  the ready document a pick creates is `{"kind":"obs_plugin","type_id":…,"name":…,"settings":"{}"}`.
+  An object there is refused by serde.
+- **`not_running`** means "no live host": still starting, restarting, gave up, hidden, or an id
+  that does not exist. The form shows a banner with the engine's own row text and **Retry**, never
+  an empty form.
+- **`error`** carries the host's text; `timed_out` separates silence (Retry offered) from a
+  refusal.
+
+### Add Source
+
+The `plugins` section is no longer hidden. A pick-first kind whose address list this build cannot
+fill is shown **disabled with the reason** instead of vanishing; that is the native `plugin` kind,
+whose `ferrous_plugin_sources_json` enumeration still does not exist. Choosing *OBS Plugin Source*
+opens the editor in create mode and immediately opens the type picker; picking a type writes that
+row's ready document into the draft (`type_id` + display name), and **Create** adds the item. A
+second picker open while a scan runs is answered `starting` by the ABI and never starts a second
+host.
+
+### The settings form (`ObsPropertyForm.qml`)
+
+The Source tab body for an `obs_plugin` item that is not being created. It draws every node of the
+lossless tree and nothing else:
+
+| `kind` | Widget |
+|---|---|
+| `bool` | checkbox |
+| `int`/`float` | `TransformRow` (slider + scrub chip) when `range` is present, a validated field otherwise; `suffix` shown |
+| `text` | field; `multiline` → `TextArea`; `password` → masked; `info` → a label (the ABI marks it `readonly`) |
+| `path` | field + **Browse…** (Qt `FileDialog`, `filter`/`save` honoured) |
+| `list` | `ComboBox` over `items` (string, number and `null` values kept) |
+| `color` | swatch + picker; libobs `0xAABBGGRR` ↔ Qt ARGB converted once |
+| `button` | a button that calls `ferrous_obs_click_property` |
+| `group` | a section header, children indented by depth |
+| `font` | the setting and its OBS type, read-only: the ABI reports no family/size/style |
+| `other` | `obs_type N` and the value, read-only |
+
+`visible:false` is not drawn; `enabled:false` and `readonly` disable the control; `description` is
+the second line. Writes go through `ferrous_source_update_json` with **one changed key** as the
+`settings` patch — the OBS source merges a patch onto the settings it holds, so a hidden property
+is never overwritten — and the form then re-renders from the host's next answer (one 320 ms single
+shot after the write, the source worker's own tick), never from a guess.
+
+One request in flight per item: a second request (or a click) while one runs **supersedes** the
+first — its reply is dropped and exactly one fresh request follows — so an edit can never paint a
+tree that predates it.
+
+### Status
+
+| State | Row chip | Form banner |
+|---|---|---|
+| host missing / OBS missing | `error` | the engine's text + Retry |
+| OBS outside 30–32 | `failed` after one start (M1) | the host's text + Retry (it starts the budget over) |
+| restarting | `restarting N/5` | the engine's text |
+| host alive, silent | `silent` | the engine's text |
+| gave up | `failed` | the engine's text + Retry |
+| `not_running` from the tree | its own chip | "the OBS plugin host is not running" + Retry |
+
+The classification is the prefix table in `docs/PLAN-OBS-PLUGIN-HOST.md` §2.4, applied in
+`EngineBridge::sourceStateFor`; the verify case pins those literal strings.
+
+### Not done in this slice
+
+- There is no push from the host: plugin-driven `visible`/`enabled` changes appear on the next
+  tree the shell asks for (which is why the click answer carries one).
+- A `font` property cannot be edited; the ABI has no font shape.
+- The native `plugin` kind stays disabled (no enumeration).
+- Patch-only writes mean the *stored* `settings` string holds the last patch, not the merged
+  object; the live host merges it, so hidden keys survive while the source runs (`KI-32`).
+
 ## Verification (this run)
 
 Built with MSVC 19.52 (VS 18) / Qt 6.8.3 / CMake 4.5.1 / Ninja at Release; the

@@ -28,8 +28,35 @@ Item {
     property bool pendingApply: false
     property bool dirty: false
 
+    // A kind whose pick field is filled by the OBS plugin type list: its settings come from the
+    // plugin (ObsPropertyForm), not from the catalog. Keyed on the catalog data so no kind name
+    // is written here.
+    readonly property bool pluginSettings: {
+        for (let i = 0; i < fields.length; ++i) {
+            if (String(fields[i].source) === "obs_plugins")
+                return true
+        }
+        return false
+    }
+
+    // Create mode still needs the type pick and the instance name; the `settings` JSON string is
+    // owned by the plugin form (a hand edit of it would bypass the host's merge).
+    readonly property var editFields: {
+        if (!pluginSettings)
+            return fields
+        const out = []
+        for (let i = 0; i < fields.length; ++i) {
+            if (String(fields[i].name) !== "settings")
+                out.push(fields[i])
+        }
+        return out
+    }
+
     signal created()
     signal cancelled()
+
+    // --verify reads the OBS property form through this alias.
+    property alias pluginForm: pluginForm
 
     function rowForId(id) {
         const rows = engineBridge.sources
@@ -107,6 +134,12 @@ Item {
             return
         draftText = String(text)
         parseDraft(draftText)
+        if (createMode) {
+            // An OBS type pick carries its display name; the new item is named for it.
+            const pickedName = draftValues["name"]
+            if (pickedName !== undefined && String(pickedName).trim() !== "")
+                createName = String(pickedName)
+        }
         dirty = draftText !== storedText
         if (sourceId > 0) {
             // Re-pick: rewrite id + mirror on the same item, never delete and re-add.
@@ -198,6 +231,10 @@ Item {
     function beginCreate(kind) {
         createKind = kind
         reload()
+        // The OBS kind's only address is a plugin type; pick it first so Create is never blocked
+        // by an empty form the user cannot fill from the catalog alone.
+        if (pluginSettings)
+            openPicker()
     }
 
     function cancelCreate() {
@@ -390,6 +427,7 @@ Item {
                     spacing: 4
 
                     FerrousButton {
+                        visible: !root.pluginSettings
                         text: "Re-pick…"
                         compact: true
                         onClicked: root.openPicker()
@@ -411,11 +449,23 @@ Item {
             wrapMode: Text.WordWrap
         }
 
+        // OBS plugin sources: the plugin's own property tree, not the catalog's field list.
+        ObsPropertyForm {
+            id: pluginForm
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            visible: root.kindName !== "" && root.pluginSettings && !root.createMode
+            sourceId: root.sourceId
+            typeId: root.draftValues["type_id"] !== undefined
+                    ? String(root.draftValues["type_id"]) : ""
+        }
+
         ScrollView {
             Layout.fillWidth: true
             Layout.fillHeight: true
             clip: true
-            visible: root.kindName !== "" && root.fields.length > 0
+            visible: root.kindName !== "" && root.editFields.length > 0
+                     && !(root.pluginSettings && !root.createMode)
             ScrollBar.vertical.policy: ScrollBar.AsNeeded
 
             ColumnLayout {
@@ -423,7 +473,7 @@ Item {
                 spacing: 8
 
                 Repeater {
-                    model: root.fields
+                    model: root.editFields
                     delegate: SourceField {
                         Layout.fillWidth: true
                         field: modelData

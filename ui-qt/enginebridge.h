@@ -2,6 +2,7 @@
 
 #include <QByteArray>
 #include <QElapsedTimer>
+#include <QHash>
 #include <QLibrary>
 #include <QMutex>
 #include <QObject>
@@ -114,6 +115,15 @@ class EngineBridge final : public QObject
     Q_PROPERTY(QVariantMap deviceListStates READ deviceListStates NOTIFY deviceListsChanged)
     Q_PROPERTY(QVariantList sourceStates READ sourceStates NOTIFY sourceStatesChanged)
 
+    // ---- OBS plugin sources (docs/PLAN-OBS-PLUGIN-HOST.md) ------------------
+    // `obsHost` is the last ferrous_obs_source_types_json() snapshot's envelope, flattened:
+    // {state, reason, message, version, hostPath, hostPresent, obsDir, obsFound, count, limit,
+    //  truncated, ageMs}. `state` is the ABI's word for the type scan (not_found / starting /
+    // ready / error), never a UI guess. `obsTypes` is its `types` array; the picker rows come
+    // from choicesFor("obs_plugins").
+    Q_PROPERTY(QVariantMap obsHost READ obsHost NOTIFY deviceListsChanged)
+    Q_PROPERTY(QVariantList obsTypes READ obsTypes NOTIFY deviceListsChanged)
+
 public:
     explicit EngineBridge(QObject *parent = nullptr);
     ~EngineBridge() override;
@@ -168,6 +178,8 @@ public:
     QVariantList audioOutputs() const { return m_audioOutputs; }
     QVariantMap deviceListStates() const { return m_deviceListStates; }
     QVariantList sourceStates() const { return m_sourceStates; }
+    QVariantMap obsHost() const { return m_obsHost; }
+    QVariantList obsTypes() const { return m_obsTypes; }
 
     bool gpuAvailable() const { return m_gpuAvailable; }
     quint64 gpuEpoch() const { return m_gpuEpoch; }
@@ -226,9 +238,15 @@ public:
                                         const QString &field, const QVariant &value) const;
     // Re-parses the catalog. Cheap and pure; called when the engine becomes ready.
     Q_INVOKABLE bool refreshSourceCatalog();
-    // Asks a worker to enumerate the named lists (`monitors`, `windows`, `cameras`, `audio`).
-    // Call when a picker opens or the user presses Refresh, never at launch.
+    // Asks a worker to enumerate the named lists (`monitors`, `windows`, `cameras`, `audio`,
+    // `obs_plugins`). Call when a picker opens or the user presses Refresh, never at launch.
     Q_INVOKABLE void refreshDeviceLists(const QStringList &names);
+    // The explicit Refresh: drops the list's cache first where the ABI has one (the OBS plugin
+    // type scan). Every other list behaves exactly like refreshDeviceLists.
+    Q_INVOKABLE void rescanChoices(const QString &source);
+    // Whether the enumeration behind a field's `source` exists in this build. Add Source marks a
+    // kind whose pick field cannot be filled `unavailable` instead of opening an empty picker.
+    Q_INVOKABLE bool choiceSourceAvailable(const QString &source) const;
     // The rows a field's `source` names (`monitors`, `windows`, `cameras`, `audio_inputs`,
     // `audio_outputs`, `scenes`, `collection_items`, `windows.process_name`) as
     // {key,label,detail,value,sourceText}. Display keys live here, not in QML.
@@ -241,6 +259,43 @@ public:
     // a two-monitor/two-camera machine can be proven without one. Never called by the normal shell.
     Q_INVOKABLE bool injectSourceCatalogForVerify(const QString &json);
     Q_INVOKABLE bool injectDeviceListsForVerify(const QString &json);
+
+    // ---- OBS plugin property form -------------------------------------------
+    // Both ABI calls block (10 s / up to 20 s), so they run on the existing thread-pool worker,
+    // serialised against reset() by m_engineCallMutex. One request in flight per item; a request
+    // issued while one is in flight supersedes it, its reply is dropped, and exactly one fresh
+    // request follows — a second edit never applies a stale tree.
+    //
+    // The reply is the ABI envelope, unchanged:
+    // {"ok","state":"running"|"not_running"|"error","properties":[...],"settings":{},
+    //  "error":null|"text","timed_out":bool,"host_pid":null|N} (+ "updated" for a click).
+    Q_INVOKABLE void requestObsProperties(qulonglong id);
+    Q_INVOKABLE void clickObsProperty(qulonglong id, const QString &name);
+    // Writes ONE changed setting through the existing source update. `settings` is a JSON string
+    // in the model, so the patch is `{name: value}` as a string: the OBS host merges it onto the
+    // settings the source already holds (hidden keys keep their values). Then asks for a fresh
+    // tree once the source worker has had time to apply it.
+    Q_INVOKABLE bool writeObsSetting(qulonglong id, const QString &name, const QVariant &value);
+    // The JSON object the last writeObsSetting sent for `id` ("" before the first write).
+    Q_INVOKABLE QString lastObsPatch(qulonglong id) const;
+    // ferrous_source_retry: the M1 request, not a state change. Any known id returns OK.
+    Q_INVOKABLE qint32 retrySource(qulonglong id);
+    // Requests the OBS plugin source types. `rescan` drops the ABI cache first (the picker's
+    // Refresh); a plain request answers a cached ready list and never starts a second host.
+    Q_INVOKABLE void refreshObsTypes(bool rescan = false);
+
+    // --verify only: fixtures instead of a host. `injectObsTypesForVerify` feeds the type list,
+    // `injectObsPropertiesForVerify` the tree a request answers, `injectObsClickReplyForVerify`
+    // the click reply (recorded as a click and delivered with its `updated` flag), and
+    // `setObsVerifyDelay` holds delivery so a superseding request can be proven. `obsReport` is
+    // the per-item tally: {requests, clicks, clickNames, applied, superseded, lastPatch}.
+    Q_INVOKABLE bool injectObsTypesForVerify(const QString &json);
+    Q_INVOKABLE bool injectObsPropertiesForVerify(qulonglong id, const QString &json);
+    Q_INVOKABLE bool injectObsClickReplyForVerify(qulonglong id, const QString &json);
+    Q_INVOKABLE void setObsVerifyDelay(int ms);
+    Q_INVOKABLE void clearObsVerifyFixtures();
+    Q_INVOKABLE QString obsReport(qulonglong id) const;
+    Q_INVOKABLE QString lastObsTree(qulonglong id) const;
 
     // ferrous_source_info() as JSON: {id, ok, code, width, height, error}.
     Q_INVOKABLE QString sourceInfo(qulonglong id);
@@ -428,6 +483,9 @@ signals:
     void sourceCatalogChanged();
     void deviceListsChanged();
     void sourceStatesChanged();
+    // One OBS plugin property tree. `clicked` is true for a ferrous_obs_click_property reply
+    // (whose JSON carries `updated`); the tree is the host's own, never a shell guess.
+    void obsPropertiesLoaded(qulonglong id, const QString &json, bool clicked);
     // The folded `gpu` state moved (epoch, recovering, cpu_fallback, reason).
     void gpuChanged();
     void eventLogged(const QString &kind, const QString &message, bool error);
@@ -508,6 +566,11 @@ private:
     using AudioDevicesJsonFn = qint32 (*)(char **);
     using SourceKindsJsonFn = qint32 (*)(FerrousEngine *, char **);
     using CaptureListJsonFn = qint32 (*)(FerrousEngine *, char **);
+    using ObsTypesJsonFn = qint32 (*)(FerrousEngine *, char **);
+    using ObsTypesRefreshFn = qint32 (*)(FerrousEngine *);
+    using ObsPropertiesJsonFn = qint32 (*)(FerrousEngine *, quint64, char **);
+    using ObsClickPropertyFn = qint32 (*)(FerrousEngine *, quint64, const char *, char **);
+    using SourceRetryFn = qint32 (*)(FerrousEngine *, quint64);
     using AudioSetDeviceFn = qint32 (*)(FerrousEngine *, quint8, const char *);
     using AudioSetSoloFn = qint32 (*)(FerrousEngine *, const char *, quint8);
     using AudioSetMasterVolumeFn = qint32 (*)(FerrousEngine *, float);
@@ -536,6 +599,23 @@ private:
     // Worker-thread only: serialised against reset()'s destroy, like audioSetDeviceBlocking.
     // `which`: 0 monitors, 1 windows, 2 cameras.
     bool captureListBlocking(int which, QString *json, QString *error);
+    // Worker-thread only: the OBS type scan (blocks up to the host start + 10 s).
+    bool obsTypesBlocking(bool rescan, QString *json, QString *error);
+    // Worker-thread result of refreshObsTypes().
+    void onObsTypesLoaded(const QString &json, const QString &error);
+    // Worker-thread only: one plugin property / click request (blocks 10 s / 20 s).
+    QString obsPropertiesBlocking(qulonglong id, bool useFixture, const QString &fixture,
+                                  bool click, const QString &name);
+    // Parses a type-list snapshot into obsHost/obsTypes.
+    void applyObsTypesSnapshot(const QString &json);
+    // Starts the one in-flight request for an id and its mode.
+    void startObsRequest(qulonglong id, quint64 serial, bool click, const QString &name);
+    // GUI-thread arrival of one reply (drops it when a newer request superseded it).
+    void onObsReplyArrived(qulonglong id, quint64 serial, const QString &json, bool click);
+    // The rows choicesFor("obs_plugins") builds from obsTypes.
+    QVariantList obsChoiceRows() const;
+    // True while `source` names a list the loaded DLL can fill.
+    bool choiceSourceExists(const QString &source) const;
     // One row's state: size/error from ferrous_source_info plus the kind's synthetic flag.
     QVariantMap sourceStateFor(qulonglong id, const QString &kind) const;
     void appendEventLog(const QString &kind, const QString &message, bool error);
@@ -589,6 +669,11 @@ private:
     CaptureListJsonFn m_monitorsFn = nullptr;
     CaptureListJsonFn m_captureWindowsFn = nullptr;
     CaptureListJsonFn m_camerasFn = nullptr;
+    ObsTypesJsonFn m_obsTypesFn = nullptr;
+    ObsTypesRefreshFn m_obsTypesRefreshFn = nullptr;
+    ObsPropertiesJsonFn m_obsPropertiesFn = nullptr;
+    ObsClickPropertyFn m_obsClickFn = nullptr;
+    SourceRetryFn m_sourceRetryFn = nullptr;
     PreviewSharedSupportedFn m_previewSupported = nullptr;
     PreviewSharedEnableFn m_previewEnable = nullptr;
     PreviewSharedDisableFn m_previewDisable = nullptr;
@@ -654,6 +739,7 @@ private:
     QTimer m_collectionSetRetry;
     QTimer m_collectionRefreshTimer;
     QTimer m_mutationTimer;
+    QTimer m_obsWriteRefreshTimer;
 
     QString m_status;
     QString m_detail;
@@ -706,6 +792,32 @@ private:
     bool m_deviceListsInjected = false;
     QVariantList m_sourceStates;
     QSet<QString> m_unknownKindLogged;
+
+    // OBS plugin sources: the last type-list snapshot and one request slot per item.
+    QVariantMap m_obsHost;
+    QVariantList m_obsTypes;
+    struct ObsRequest {
+        quint64 inFlight = 0; // serial the worker is answering (0 = none)
+        quint64 want = 0;     // serial the UI is waiting for
+        bool wantIsClick = false;
+        QString wantName;
+        bool pending = false; // another request arrived while one was in flight
+        int requests = 0;     // worker requests started
+        int clicks = 0;       // clicks sent
+        QStringList clickNames;
+        int applied = 0;      // replies handed to the UI
+        int superseded = 0;   // replies dropped because a newer request arrived
+        QString lastPatch;
+        QString lastTree;
+    };
+    QHash<qulonglong, ObsRequest> m_obsRequests;
+    quint64 m_obsSerial = 0;
+    // Settings written but not yet visible to a fresh tree: one short single-shot re-read.
+    QSet<qulonglong> m_obsWriteRefresh;
+    bool m_obsInjected = false;
+    QHash<qulonglong, QString> m_obsTreeFixture;
+    QHash<qulonglong, QString> m_obsClickFixture;
+    int m_obsVerifyDelayMs = 0;
 
     QStringList m_eventLog;
     QString m_lastEvent;

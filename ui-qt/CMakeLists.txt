@@ -137,6 +137,7 @@ set(FERROUS_QML_FILES
     SourceEditor.qml
     SourceField.qml
     SourcePicker.qml
+    ObsPropertyForm.qml
     PropertiesPanel.qml
     TransformRow.qml
     RenameDialog.qml

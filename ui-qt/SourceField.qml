@@ -76,7 +76,14 @@ ColumnLayout {
     function rebuildEntries() {
         let list = []
         if (root.sourceName !== "") {
-            list = engineBridge.choicesFor(root.sourceName)
+            // A grouped list (the OBS type list) carries section rows: the popup shows them, a
+            // ComboBox must not.
+            const choices = engineBridge.choicesFor(root.sourceName)
+            for (let i = 0; i < choices.length; ++i) {
+                if (choices[i].section === true)
+                    continue
+                list.push(choices[i])
+            }
         } else if (root.field.options !== undefined) {
             for (let i = 0; i < root.field.options.length; ++i) {
                 list.push({ key: root.field.options[i], label: String(root.field.options[i]),
