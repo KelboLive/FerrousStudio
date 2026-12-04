@@ -19,8 +19,12 @@ Rectangle {
     // Keyboard surface: the ListView owns focus and arrow navigation. Also
     // read by the --verify a11y cases.
     property alias listView: sources
+    // --verify reaches the grouped Add Source popup through this alias.
+    property alias addMenu: addMenu
 
     signal sourceSelected(real sourceId)
+    // A catalog kind whose default cannot start: the shell opens the editor in create mode.
+    signal createSourceRequested(string kind)
 
     // Up/Down are handled here (and accepted) for the same reason as the Scenes
     // list: a collection rebuild resets ListView.currentIndex, so selection is
@@ -97,9 +101,68 @@ Rectangle {
 
     function addSourceKind(kind) {
         const before = engineBridge.sources.length
-        engineBridge.addSource(kind)
+        engineBridge.addSourceKind(kind)
         if (engineBridge.sources.length > before)
             root.selectIndex(engineBridge.sources.length - 1)
+    }
+
+    function openAddMenu() {
+        addMenu.rebuild()
+        // The popup is parented to this panel, so its x/y are panel-relative; decide the room
+        // above/below in window coordinates and place it wholly on screen. It may extend to the
+        // right of a narrow dock (the rail only has room for icons).
+        const point = rail.mapToItem(addMenu.parent, 0, rail.height + 2)
+        const sceneY = addMenu.parent.mapToItem(null, 0, point.y).y
+        const winHeight = Window.window ? Window.window.height : 900
+        const winWidth = Window.window ? Window.window.width : 1456
+        const below = winHeight - sceneY - 12
+        const above = sceneY - rail.height - 12
+        const openUp = below < 420 && above > below
+        addMenu.width = Math.max(240, Math.min(340, winWidth - 24))
+        addMenu.maxHeight = Math.min(500, Math.max(220, openUp ? above : below))
+        addMenu.x = Theme.space3
+        addMenu.y = openUp ? point.y - rail.height - addMenu.height - 4 : point.y
+        addMenu.open()
+    }
+
+    // The per-row state chip: the engine's own error text wins, then the size.
+    function stateFor(id) {
+        const states = engineBridge.sourceStates
+        for (let i = 0; i < states.length; ++i) {
+            if (Number(states[i].id) === Number(id))
+                return states[i]
+        }
+        return null
+    }
+
+    function stateText(id, synthetic) {
+        const state = root.stateFor(id)
+        if (synthetic === true)
+            return "TEST"
+        if (state === null)
+            return ""
+        if (state.state === "error")
+            return String(state.error).indexOf("not found") >= 0 ? "device not found" : "error"
+        if (state.state === "live")
+            return ""
+        if (state.state === "opening")
+            return "opening"
+        return ""
+    }
+
+    function stateTone(id, synthetic) {
+        if (synthetic === true)
+            return "synthetic"
+        const state = root.stateFor(id)
+        return state === null ? "" : String(state.state)
+    }
+
+    // One poll for every row's size/error. Visible only: an idle dock does no work.
+    Timer {
+        interval: 1000
+        repeat: true
+        running: root.visible && engineBridge.ready
+        onTriggered: engineBridge.refreshSourceStates()
     }
 
     function removeSelected() {
@@ -136,15 +199,6 @@ Rectangle {
 
     // Add menu under the rail, clamped to the dock so a narrow panel never
     // overhangs (the old point.x - 150 put it off the right edge).
-    function openAddMenu() {
-        const menuWidth = Math.max(140, Math.min(200, root.width - Theme.space3 * 2))
-        addMenu.width = menuWidth
-        addMenu.x = Math.max(Theme.space3, Math.min(root.width - menuWidth - Theme.space3,
-                                                    root.width - menuWidth - Theme.space3))
-        addMenu.y = Theme.railHeight + Theme.space2
-        addMenu.open()
-    }
-
     color: Theme.panelFill
     radius: Theme.radius
     border.width: 1
@@ -155,6 +209,7 @@ Rectangle {
         spacing: 0
 
         DockRail {
+            id: rail
             Layout.fillWidth: true
             active: root.dockActive
             label: engineBridge.sources.length === 1
@@ -215,6 +270,12 @@ Rectangle {
                     keyboardCurrent: ListView.isCurrentItem && sources.activeFocus
                     rowIndex: index
                     rowCount: engineBridge.sources.length
+                    stateText: root.stateText(Number(modelData.id), modelData.synthetic === true)
+                    stateTone: root.stateTone(Number(modelData.id), modelData.synthetic === true)
+                    stateDetail: {
+                        const state = root.stateFor(Number(modelData.id))
+                        return state !== null && state.error !== undefined ? String(state.error) : ""
+                    }
                     onClicked: {
                         sources.forceActiveFocus()
                         root.selectIndex(index)
@@ -268,14 +329,13 @@ Rectangle {
         }
     }
 
-    Menu {
+    AddSourceMenu {
         id: addMenu
-        width: 190
-        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
-        MenuItem { text: "Color"; onTriggered: root.addSourceKind("color") }
-        MenuItem { text: "Test Pattern"; onTriggered: root.addSourceKind("test_pattern") }
-        MenuItem { text: "Display Capture"; onTriggered: root.addSourceKind("display_capture") }
-        MenuItem { text: "Application Audio"; onTriggered: root.addSourceKind("application_audio") }
+        onPickFirst: function (kind) { root.createSourceRequested(kind) }
+        onSourceAdded: {
+            if (engineBridge.sources.length > 0)
+                root.selectIndex(engineBridge.sources.length - 1)
+        }
     }
 
     RenameDialog {

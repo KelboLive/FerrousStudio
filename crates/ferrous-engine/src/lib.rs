@@ -6585,7 +6585,7 @@ fn sync_sources(
                 Ok(res) => {
                     let p = entry.starting.take().expect("checked above");
                     if p.config == *config {
-                        finish_start(entry, item, res, p.channel);
+                        finish_start(entry, item, res, p.channel, &env.events);
                     }
                 }
                 Err(crossbeam_channel::TryRecvError::Empty) => {}
@@ -6618,7 +6618,7 @@ fn sync_sources(
             };
             if starts_instantly(config) {
                 let res = ferrous_capture::create_source(config, &ctx);
-                finish_start(entry, item, res, channel);
+                finish_start(entry, item, res, channel, &env.events);
             } else {
                 let (tx, rx) = crossbeam_channel::bounded::<StartResult>(1);
                 let cfg = config.clone();
@@ -6636,7 +6636,7 @@ fn sync_sources(
                             rx,
                         })
                     }
-                    Err(e) => finish_start(entry, item, Err(e.into()), channel),
+                    Err(e) => finish_start(entry, item, Err(e.into()), channel, &env.events),
                 }
             }
         }
@@ -6676,6 +6676,7 @@ fn finish_start(
     item: &ferrous_core::SceneItem,
     res: StartResult,
     channel: Option<Arc<ferrous_audio::AudioChannel>>,
+    events: &Sender<EngineEvent>,
 ) {
     match res {
         Ok(s) => {
@@ -6691,10 +6692,23 @@ fn finish_start(
             entry.audio_applied = None;
         }
         Err(e) => {
-            if entry.error.as_deref() != Some(&e.to_string()) {
+            let text = e.to_string();
+            // Only a change of text is reported: the 2 s retry of a missing device must not raise
+            // one event per attempt. The text stays `ferrous_source_info`'s, prefixed with the
+            // source name so a toast says which one. Plugin hosts already report "attempt N/5"
+            // through their own notice channel, so a failing plugin is not duplicated here.
+            if entry.error.as_deref() != Some(text.as_str()) {
                 log::warn!("source {}: {e}", item.id);
+                let plugin = matches!(
+                    item.source,
+                    ferrous_core::SourceConfig::Plugin { .. }
+                        | ferrous_core::SourceConfig::ObsPlugin { .. }
+                );
+                if !plugin {
+                    let _ = events.try_send(EngineEvent::Error(format!("{}: {text}", item.name)));
+                }
             }
-            entry.error = Some(e.to_string());
+            entry.error = Some(text);
         }
     }
 }

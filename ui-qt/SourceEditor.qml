@@ -1,0 +1,528 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+
+// The generated Source tab. Every row comes from the catalog entry's `fields`: no kind is named
+// here. Edits go to a draft (never to the engine); Apply writes the whole `source` once, and the
+// editor re-reads the collection to show what was stored. A picker pick hands back the ready
+// `source` object, so the stable id and the legacy mirror are written together.
+Item {
+    id: root
+
+    property real sourceId: -1
+    property string createKind: ""
+    property bool createMode: createKind !== ""
+    // The selected row's kind (from the collection) or the staged create kind.
+    property string kindName: ""
+    property var kindData: ({})
+    property var fields: []
+    property var needsPick: []
+    property var draftValues: ({})
+    property string draftText: ""
+    property string storedText: ""
+    property string statusText: ""
+    property string engineError: ""
+    property int nativeWidth: 0
+    property int nativeHeight: 0
+    property string createName: ""
+    property bool pendingApply: false
+    property bool dirty: false
+
+    signal created()
+    signal cancelled()
+
+    function rowForId(id) {
+        const rows = engineBridge.sources
+        for (let i = 0; i < rows.length; ++i) {
+            if (Number(rows[i].id) === Number(id))
+                return rows[i]
+        }
+        return null
+    }
+
+    function parseDraft(text) {
+        try {
+            const parsed = JSON.parse(text)
+            root.draftValues = (parsed !== null && typeof parsed === "object") ? parsed : ({})
+        } catch (error) {
+            root.draftValues = ({})
+        }
+    }
+
+    function reload() {
+        statusText = ""
+        engineError = ""
+        nativeWidth = 0
+        nativeHeight = 0
+        if (createMode) {
+            kindName = createKind
+            kindData = engineBridge.kindInfo(kindName)
+            storedText = ""
+        } else {
+            const row = rowForId(sourceId)
+            if (row === null) {
+                kindName = ""
+                kindData = ({})
+                fields = []
+                needsPick = []
+                draftText = ""
+                draftValues = ({})
+                return
+            }
+            kindName = String(row.kind)
+            kindData = engineBridge.kindInfo(kindName)
+            storedText = engineBridge.sourceConfig(Number(row.id))
+        }
+        fields = kindData.fields !== undefined ? kindData.fields : []
+        needsPick = kindData.needs_pick !== undefined ? kindData.needs_pick : []
+        if (createMode) {
+            draftText = engineBridge.sourceDefaultJson(kindName)
+            createName = kindData.label !== undefined ? String(kindData.label) : kindName
+        } else {
+            draftText = storedText
+        }
+        parseDraft(draftText)
+        dirty = createMode
+        refreshInfo()
+    }
+
+    function refreshInfo() {
+        if (sourceId <= 0)
+            return
+        const info = JSON.parse(engineBridge.sourceInfo(Number(sourceId)))
+        nativeWidth = info.width !== undefined ? Number(info.width) : 0
+        nativeHeight = info.height !== undefined ? Number(info.height) : 0
+        engineError = info.error !== undefined ? String(info.error) : ""
+    }
+
+    function setField(name, value) {
+        draftText = engineBridge.editSourceField(draftText, kindName, name, value)
+        parseDraft(draftText)
+        dirty = draftText !== storedText
+        statusText = ""
+    }
+
+    function applyPickedSource(text) {
+        if (text === undefined || text === null || String(text) === "")
+            return
+        draftText = String(text)
+        parseDraft(draftText)
+        dirty = draftText !== storedText
+        if (sourceId > 0) {
+            // Re-pick: rewrite id + mirror on the same item, never delete and re-add.
+            pendingApply = true
+            engineBridge.applySourceConfig(Number(sourceId), draftText)
+        }
+    }
+
+    function missingRequired() {
+        const out = []
+        for (let i = 0; i < needsPick.length; ++i) {
+            const name = String(needsPick[i])
+            const value = draftValues[name]
+            let empty = value === undefined || value === null || String(value).trim() === ""
+            if (!empty && (value === 0 || value === "0"))
+                empty = true
+            if (empty) {
+                let label = name
+                for (let f = 0; f < fields.length; ++f) {
+                    if (String(fields[f].name) === name)
+                        label = String(fields[f].label)
+                }
+                out.push(label)
+            }
+        }
+        return out
+    }
+
+    function canApply() {
+        return !createMode && dirty && missingRequired().length === 0 && rowForId(sourceId) !== null
+    }
+
+    function canCreate() {
+        return createMode && missingRequired().length === 0
+    }
+
+    function apply() {
+        if (!canApply())
+            return
+        pendingApply = true
+        if (!engineBridge.applySourceConfig(Number(sourceId), draftText)) {
+            pendingApply = false
+            statusText = "Apply failed: " + engineBridge.collectionStatus
+        }
+    }
+
+    function revert() {
+        reload()
+    }
+
+    function create() {
+        if (!canCreate())
+            return
+        if (!engineBridge.addSourceFromSource(kindName, draftText, createName)) {
+            statusText = "Create failed: " + engineBridge.collectionStatus
+            return
+        }
+        statusText = "Created"
+        createKind = ""
+        root.created()
+    }
+
+    function firstPickField() {
+        for (let i = 0; i < fields.length; ++i) {
+            const f = fields[i]
+            if (f.source !== undefined && String(f.source) !== "" && f.address === true)
+                return f
+        }
+        for (let i = 0; i < fields.length; ++i) {
+            const f = fields[i]
+            if (f.source !== undefined && String(f.source) !== "")
+                return f
+        }
+        return null
+    }
+
+    function openPicker() {
+        const f = firstPickField()
+        if (f === null)
+            return
+        repickPicker.sourceName = String(f.source)
+        repickPicker.subject = String(f.label)
+        repickPicker.currentValue = draftValues[String(f.name)]
+        repickPicker.open()
+    }
+
+    // Stages a pick-first kind synchronously: the caller (Add Source) has just chosen it, so the
+    // form must be on screen before the next tick, not after a binding round trip.
+    function beginCreate(kind) {
+        createKind = kind
+        reload()
+    }
+
+    function cancelCreate() {
+        createKind = ""
+        cancelled()
+    }
+
+    onSourceIdChanged: reload()
+    onCreateKindChanged: reload()
+
+    Connections {
+        target: engineBridge
+        function onCollectionChanged() {
+            if (root.createMode)
+                return
+            if (root.sourceId <= 0) {
+                root.reload()
+                return
+            }
+            const row = root.rowForId(root.sourceId)
+            if (row === null) {
+                root.reload()
+                return
+            }
+            const fresh = engineBridge.sourceConfig(Number(root.sourceId))
+            if (root.pendingApply) {
+                root.pendingApply = false
+                root.storedText = fresh
+                root.draftText = fresh
+                root.parseDraft(fresh)
+                root.dirty = false
+                root.statusText = "Applied — the engine stored this config"
+                root.refreshInfo()
+            } else if (!root.dirty && fresh !== root.storedText) {
+                root.reload()
+            }
+        }
+    }
+
+    Timer {
+        interval: 1000
+        repeat: true
+        running: root.visible && root.sourceId > 0
+        onTriggered: root.refreshInfo()
+    }
+
+    ColumnLayout {
+        anchors.fill: parent
+        anchors.margins: Theme.pad
+        spacing: 6
+
+        // Empty state.
+        Text {
+            Layout.fillWidth: true
+            visible: root.kindName === "" && !root.createMode
+            text: "Select a source in the Sources dock to edit its settings."
+            color: Theme.faint
+            font.family: Theme.uiFont
+            font.pixelSize: 11
+            wrapMode: Text.WordWrap
+        }
+
+        RowLayout {
+            Layout.fillWidth: true
+            visible: root.kindName !== ""
+                     && (root.createMode || root.nativeWidth > 0
+                         || root.kindData.synthetic === true)
+            spacing: 6
+
+            Text {
+                Layout.fillWidth: true
+                text: root.createMode
+                      ? "Add " + (root.kindData.label !== undefined ? String(root.kindData.label)
+                                                                    : root.kindName)
+                      : (root.kindData.label !== undefined ? String(root.kindData.label)
+                                                         : root.kindName)
+                color: Theme.text
+                font.family: Theme.uiFont
+                font.pixelSize: 12
+                font.weight: Font.DemiBold
+                elide: Text.ElideRight
+            }
+
+            Rectangle {
+                visible: root.kindData.synthetic === true
+                implicitWidth: 34
+                height: 16
+                radius: Theme.radiusSm
+                color: Theme.surface
+                border.width: 1
+                border.color: Theme.accentDim
+
+                Text {
+                    anchors.centerIn: parent
+                    text: "TEST"
+                    color: Theme.accent
+                    font.family: Theme.monoFont
+                    font.pixelSize: 8
+                    font.bold: true
+                }
+            }
+
+            Rectangle {
+                visible: root.nativeWidth > 0 && root.nativeHeight > 0
+                implicitWidth: nativeText.implicitWidth + 10
+                height: 16
+                radius: Theme.radiusSm
+                color: Theme.surface
+                border.width: 1
+                border.color: Theme.border
+
+                Text {
+                    id: nativeText
+                    anchors.centerIn: parent
+                    text: root.nativeWidth + " × " + root.nativeHeight
+                    color: Theme.faint
+                    font.family: Theme.monoFont
+                    font.pixelSize: 8
+                }
+            }
+        }
+
+        Text {
+            Layout.fillWidth: true
+            visible: root.kindData.help !== undefined && String(root.kindData.help) !== ""
+            text: root.kindData.help !== undefined ? String(root.kindData.help) : ""
+            color: Theme.faint
+            font.family: Theme.uiFont
+            font.pixelSize: 10
+            wrapMode: Text.WordWrap
+        }
+
+        TextField {
+            Layout.fillWidth: true
+            visible: root.createMode
+            text: root.createName
+            placeholderText: "Source name"
+            color: Theme.text
+            placeholderTextColor: Theme.faint
+            font.family: Theme.uiFont
+            font.pixelSize: 11
+            onTextEdited: root.createName = text
+            background: Rectangle {
+                color: Theme.panelFill
+                radius: Theme.radiusSm
+                border.width: 1
+                border.color: Theme.border
+            }
+        }
+
+        // The engine's error, verbatim. The stored config is never cleared or substituted.
+        Rectangle {
+            Layout.fillWidth: true
+            Layout.maximumHeight: 68
+            visible: root.engineError !== ""
+            implicitHeight: Math.min(68, errorColumn.implicitHeight + 12)
+            radius: Theme.radiusSm
+            color: Qt.rgba(Theme.warn.r, Theme.warn.g, Theme.warn.b, 0.12)
+            border.width: 1
+            border.color: Qt.rgba(Theme.warn.r, Theme.warn.g, Theme.warn.b, 0.5)
+
+            ColumnLayout {
+                id: errorColumn
+                anchors.fill: parent
+                anchors.margins: 6
+                spacing: 2
+
+                Text {
+                    Layout.fillWidth: true
+                    text: "The engine reports:"
+                    color: Theme.warn
+                    font.family: Theme.uiFont
+                    font.pixelSize: 9
+                    font.bold: true
+                }
+
+                Text {
+                    Layout.fillWidth: true
+                    text: root.engineError
+                    color: Theme.text
+                    font.family: Theme.monoFont
+                    font.pixelSize: 9
+                    wrapMode: Text.WordWrap
+                    maximumLineCount: 2
+                    elide: Text.ElideRight
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 4
+
+                    FerrousButton {
+                        text: "Re-pick…"
+                        compact: true
+                        onClicked: root.openPicker()
+                    }
+
+                    Item { Layout.fillWidth: true }
+                }
+            }
+        }
+
+        // Unknown kind: a collection from a newer build. Show the raw config; never rewrite it.
+        Text {
+            Layout.fillWidth: true
+            visible: root.kindName !== "" && root.fields.length === 0
+            text: "This build cannot edit " + root.kindName + "; its stored config is shown as-is."
+            color: Theme.warn
+            font.family: Theme.uiFont
+            font.pixelSize: 10
+            wrapMode: Text.WordWrap
+        }
+
+        ScrollView {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            clip: true
+            visible: root.kindName !== "" && root.fields.length > 0
+            ScrollBar.vertical.policy: ScrollBar.AsNeeded
+
+            ColumnLayout {
+                width: parent.width - 8
+                spacing: 8
+
+                Repeater {
+                    model: root.fields
+                    delegate: SourceField {
+                        Layout.fillWidth: true
+                        field: modelData
+                        value: root.draftValues[String(modelData.name)]
+                        onEdited: function (name, value) { root.setField(name, value) }
+                        onPickedSource: function (text) { root.applyPickedSource(text) }
+                    }
+                }
+            }
+        }
+
+        TextArea {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            visible: root.kindName !== "" && root.fields.length === 0
+            readOnly: true
+            text: root.draftText
+            color: Theme.muted
+            font.family: Theme.monoFont
+            font.pixelSize: 9
+            wrapMode: TextEdit.Wrap
+            background: Rectangle {
+                color: Theme.panelFill
+                radius: Theme.radiusSm
+                border.width: 1
+                border.color: Theme.border
+            }
+        }
+
+        Text {
+            Layout.fillWidth: true
+            visible: root.missingRequired().length > 0 && root.kindName !== ""
+            text: "Fill in: " + root.missingRequired().join(", ")
+            color: Theme.warn
+            font.family: Theme.uiFont
+            font.pixelSize: 9
+            wrapMode: Text.WordWrap
+        }
+
+        RowLayout {
+            Layout.fillWidth: true
+            visible: root.kindName !== ""
+            spacing: 6
+
+            FerrousButton {
+                Layout.fillWidth: true
+                visible: root.createMode
+                text: "Cancel"
+                compact: true
+                onClicked: root.cancelCreate()
+            }
+
+            FerrousButton {
+                Layout.fillWidth: true
+                visible: !root.createMode
+                text: "Revert"
+                compact: true
+                enabled: root.dirty
+                onClicked: root.revert()
+            }
+
+            FerrousButton {
+                Layout.fillWidth: true
+                visible: root.createMode
+                text: "Create"
+                compact: true
+                accent: true
+                enabled: root.canCreate()
+                onClicked: root.create()
+            }
+
+            FerrousButton {
+                Layout.fillWidth: true
+                visible: !root.createMode
+                text: root.dirty ? "Apply" : "Applied"
+                compact: true
+                accent: true
+                enabled: root.canApply()
+                onClicked: root.apply()
+
+                ToolTip.visible: hovered
+                ToolTip.text: root.dirty
+                               ? "Writes the whole source once. Changing an address re-opens the capture."
+                               : "No edit to apply"
+            }
+        }
+
+        Text {
+            Layout.fillWidth: true
+            text: root.statusText !== "" ? root.statusText : engineBridge.collectionStatus
+            color: Theme.faint
+            font.family: Theme.monoFont
+            font.pixelSize: 8
+            elide: Text.ElideRight
+        }
+    }
+
+    SourcePicker {
+        id: repickPicker
+        onPicked: function (entry) { root.applyPickedSource(entry.sourceText) }
+    }
+}

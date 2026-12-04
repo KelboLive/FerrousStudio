@@ -2,11 +2,10 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 
-// Properties dock for the source selected in SourcesPanel. Name, kind,
-// visibility and the basic transform come from EngineBridge.sources (parsed
-// collection JSON); edits go back through ferrous_source_update_json (name /
-// transform) and ferrous_source_set_visible. Native size/error comes from
-// ferrous_source_info.
+// Properties dock for the source selected in SourcesPanel. The Source tab is generated from the
+// catalog (SourceEditor): every kind the engine describes is editable without a QML change. The
+// Transform tab keeps the four transform fields and their 140 ms debounce. Native size and error
+// come from ferrous_source_info; the Source tab also surfaces the engine's error with a Re-pick.
 Rectangle {
     id: root
 
@@ -16,11 +15,19 @@ Rectangle {
     property real tscale: 1
     property real topacity: 1
     property string infoText: ""
+    // 0 = Source, 1 = Transform.
+    property int tab: 0
+    // A pick-first kind staged by Add Source: the Source tab opens in create mode.
+    property string createKind: ""
+    // --verify drives the generated editor through this alias.
+    property alias sourceEditor: sourceEditor
 
     // "Filters…" switches the Properties group to the Filters tab (KDDW).
     signal filtersRequested()
     // Empty-state "Add source" jumps to the Sources dock's add menu.
     signal addSourceRequested()
+    // A staged pick-first source was created; the shell selects the new row.
+    signal sourceCreated()
 
     // Dock chrome (C03).
     property bool dockActive: false
@@ -84,6 +91,13 @@ Rectangle {
         root.commitTransform()
     }
 
+    // Add Source asked for a pick-first kind: stage it and show the Source tab.
+    function beginCreate(kind) {
+        root.createKind = kind
+        root.tab = 0
+        sourceEditor.beginCreate(kind)
+    }
+
     function toggleVisibility() {
         const source = root.sourceData
         if (source.valid)
@@ -100,6 +114,8 @@ Rectangle {
             root.syncFromSource()
         else
             root.infoText = ""
+        if (root.selectedSourceId > 0)
+            root.createKind = ""
     }
 
     Timer {
@@ -153,7 +169,7 @@ Rectangle {
         FerrousEmptyState {
             Layout.fillWidth: true
             Layout.fillHeight: true
-            visible: !root.sourceData.valid
+            visible: !root.sourceData.valid && root.createKind === ""
             glyph: "\uE8B7"
             title: qsTr("Nothing selected")
             body: qsTr("Select a source to edit its transform, or add one.")
@@ -161,19 +177,60 @@ Rectangle {
             onPrimaryClicked: root.addSourceRequested()
         }
 
+        // Source / Transform tabs. The Source body is generated from the catalog.
+        RowLayout {
+            Layout.fillWidth: true
+            Layout.leftMargin: Theme.space4
+            Layout.rightMargin: Theme.space3
+            Layout.topMargin: Theme.space2
+            visible: root.sourceData.valid || root.createKind !== ""
+            spacing: Theme.space2
+
+            FerrousButton {
+                Layout.fillWidth: true
+                text: qsTr("Source")
+                compact: true
+                checkable: true
+                checked: root.tab === 0
+                onClicked: root.tab = 0
+            }
+
+            FerrousButton {
+                Layout.fillWidth: true
+                text: qsTr("Transform")
+                compact: true
+                checkable: true
+                checked: root.tab === 1
+                onClicked: root.tab = 1
+            }
+        }
+
+        SourceEditor {
+            id: sourceEditor
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            Layout.leftMargin: Theme.space4
+            Layout.rightMargin: Theme.space3
+            visible: root.tab === 0 && (root.sourceData.valid || root.createKind !== "")
+            sourceId: root.selectedSourceId
+            onCreated: {
+                root.createKind = ""
+                root.sourceCreated()
+            }
+            onCancelled: root.createKind = ""
+        }
+
         ScrollView {
             id: propsScroll
             Layout.fillWidth: true
             Layout.fillHeight: true
-            visible: root.sourceData.valid
+            visible: root.tab === 1 && root.sourceData.valid
             clip: true
             ScrollBar.vertical.policy: ScrollBar.AsNeeded
 
             ColumnLayout {
                 width: propsScroll.availableWidth
                 spacing: Theme.space4
-
-                SectionHeader { title: qsTr("Source") }
 
                 Text {
                     Layout.fillWidth: true
@@ -324,7 +381,7 @@ Rectangle {
         // accent fill in the panel, Reset is secondary.
         Rectangle {
             Layout.fillWidth: true
-            visible: root.sourceData.valid
+            visible: root.sourceData.valid && root.tab === 1
             height: Theme.dividerWidth
             color: Theme.lineSoft
         }
@@ -335,7 +392,7 @@ Rectangle {
             Layout.rightMargin: Theme.space3
             Layout.topMargin: Theme.space2
             Layout.bottomMargin: Theme.space3
-            visible: root.sourceData.valid
+            visible: root.sourceData.valid && root.tab === 1
             spacing: Theme.space3
 
             Text {
