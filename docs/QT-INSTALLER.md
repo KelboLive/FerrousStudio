@@ -44,8 +44,11 @@ run, so nothing was installed or registered on this machine.
 
 ## What it installs
 
-Default directory: `{autopf}\Ferrous Studio Qt Preview`
-(`C:\Program Files\Ferrous Studio Qt Preview` on a normal x64 system).
+Default directory: `{autopf}\Ferrous Studio Qt Preview`. The installer is
+`PrivilegesRequired=lowest`, so a normal install is **per-user** under
+`%LOCALAPPDATA%\Programs\Ferrous Studio Qt Preview` with no elevation;
+`/ALLUSERS` (or `PrivilegesRequiredOverridesAllowed=commandline`) elevates and
+installs to `C:\Program Files\Ferrous Studio Qt Preview` instead.
 
 Everything is app-local under `{app}`; no Qt DLL is placed in `System32` or a
 machine-wide Qt location.
@@ -167,7 +170,8 @@ Not done here, and required before this can be a published preview:
    separate policy step); never hash-lock or anti-tamper them. Publish SHA-256
    for the installer and zip rather than signing the zip itself.
 3. **Clean-machine install test:** verify the Start menu/desktop shortcuts,
-   launch from `Program Files`, Add/Remove entry, and uninstall both with and
+   launch from the per-user install directory (or `Program Files` with
+   `/ALLUSERS`), Add/Remove entry, and uninstall both with and
    without `/CLEAN=1`. This local run only compiled the installer.
 4. **Coexistence test:** install both shells, run both, then uninstall each in
    turn and confirm the other is unaffected (including the `%APPDATA%\Ferrous`
