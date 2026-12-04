@@ -5,27 +5,29 @@ The shipping build is still the egui app (`Ferrous Studio.exe`, 1.1.x); its guid
 [GUIDE.md](GUIDE.md). Install, do a first recording, go live, edit scenes and filters, read the
 mixer and docks, run the setup dialogs, and fix the common failures.
 
-The beta is deliberately partial. It is a real shell over the real engine, but several panels and
-the whole settings/scene persistence path are still missing. Read the next section before you plan
-a stream around it.
+The beta is deliberately partial. It is a real shell over the real engine, but engine settings and
+the scene collection are not persisted, and some panels are still missing. Read the next section
+before you plan a stream around it.
 
 ## What this beta does and does not do
 
 Working: engine lifecycle, the program preview, Scenes/Sources/Properties, Controls (record,
-stream, replay, virtual camera), Mixer, Stats, Performance, the Filters tab, the VST3 tab, the
-Browser dock, the Soundboard dock (no audio yet), the TikTok LIVE docks, Setup & Benchmark,
-Pre-flight, Import from OBS, Save diagnostics and Settings.
+stream, replay, virtual camera), Mixer (solo, master gain, live device switching, per-track
+loudness), Stats, Performance, the Filters tab, the VST3 tab, the Browser dock, the Soundboard dock
+(no audio yet), the TikTok LIVE docks, the Multiview dock (configuration only), the Vertical canvas
+dock (schematic preview), global hotkeys, the obs-websocket remote server, first-run migration,
+Setup & Benchmark, Pre-flight, Import from OBS, Save diagnostics and Settings.
 
 Not in this build — plainly:
 
 | Missing | What happens today |
 |---|---|
-| Settings and scene persistence | Engine settings and scenes are not saved between runs. The engine starts from defaults every launch; applied settings last until you exit (save a Settings **preset** to keep them); scenes and sources are gone after a restart. The dock layout, TikTok settings, VST3 state and presets do persist. |
-| Migration from the egui profile | Opt-in: the first launch offers **Migrate from the classic app…** (settings + scene collection); the dock layout is reported but not applied. |
+| Settings and scene persistence | Engine settings and scenes are not saved between runs. The engine starts from defaults every launch; applied settings last until you exit (save a Settings **preset** to keep them); scenes and sources are gone after a restart. The dock layout, TikTok settings, VST3 state, Soundboard pads and presets do persist. |
 | Window / game / camera / media / text / browser sources | Add Source offers Color, Test Pattern, Display Capture and Application Audio only. |
 | Canvas editing | The preview is output only. Move and scale a source from Properties, not by dragging in the preview. |
-| Templates, scene doctor, loudness meter, watchdog incidents, stream-key validation, bitrate ladder, update check | The Rust libraries exist; none of them has a panel in this shell. |
+| Templates, scene doctor, watchdog incidents, stream-key validation, bitrate ladder, update check | The Rust libraries exist; none of them has a panel in this shell. |
 | Per-source cost in Performance | The engine does not publish it; the dock says so instead of guessing. |
+| Ferrous Link receiver quality | The outputs snapshot carries receiver jitter, loss and decode timing, but no dock shows it and there is no reset button. |
 | Multiview / projector output | The Multiview dock edits and previews the configuration only. The renderer that draws it is not built (P1-6). |
 | HDR / 10-bit | Out of scope. Everything is SDR 8-bit; a `RGBA16F` preview request is refused by the engine. |
 | GPU device-loss recovery (M2) | Not implemented. A GPU reset means restarting the app. |
@@ -37,7 +39,7 @@ Not in this build — plainly:
 | | Installer | Portable zip |
 |---|---|---|
 | File | `FerrousStudio-Qt-<version>-Setup.exe` | `FerrousStudio-Qt-<version>-win64.zip` |
-| Installs to | `C:\Program Files\Ferrous Studio Qt Preview` | wherever you extract it |
+| Installs to | `%LOCALAPPDATA%\Programs\Ferrous Studio Qt Preview` (per user; `/ALLUSERS` uses `C:\Program Files\Ferrous Studio Qt Preview`) | wherever you extract it |
 | Start menu / Add or Remove | `Ferrous Studio Qt Preview … (Preview Build)` | none |
 | Uninstall | own uninstaller; asks whether to remove user data | delete the folder |
 | Runs beside the egui app | yes, separate files and registration | yes |
@@ -52,15 +54,17 @@ firewall rule, a service, a file association, or a machine-wide Qt runtime.
    `ferrous_qt.exe`. Copying only the exe gives `module "com.kdab.dockwidgets" is not installed`.
 3. Start `ferrous_qt.exe`. The window is 1440 × 860 (minimum 1100 × 700).
 
-The installer can install **Visual C++ 2015–2022 x64 runtime** if it is missing (interactive
-installs only, and it is a visible task). Silent installs never run the redistributable; install it
-yourself first.
+The installer can install the **Visual C++ 2015–2022 x64 runtime** when it is missing. The runtime
+task appears only in an interactive, all-users install; a per-user install cannot run the
+redistributable and instead keeps a copy in `redist\` under the install folder, with a note on the
+Ready page. Silent installs never run the redistributable; install it yourself first.
 
 Uninstall either shell without touching the other, with one exception: the **egui** uninstaller's
 "remove user data" step deletes all of `%APPDATA%\Ferrous`, which includes this shell's
 `Ferrous Studio Qt Shell` folder (dock layout, TikTok settings, VST3 state, browser profile).
-Uninstalling the Qt preview removes only its own folders and leaves egui data alone, and it never
-deletes anything under your Videos folder.
+The Qt uninstaller removes only its own program files and the data you tick; its presets box is
+explicitly the shared preset store, so ticking it also affects the egui app. It never deletes
+anything under your Videos folder.
 
 ### FFmpeg is not bundled
 
@@ -87,10 +91,29 @@ in one of these places, checked in this order:
 4. **Pick a theme** with the toolbar buttons or the `1`, `2`, `3` keys: Graphite, Studio Glass,
    Broadcast. Studio Glass also has `S`, `L`, `F` buttons for glass level (solid, frosted, full).
 5. **Save the layout** (`LAYOUT → Save`) once the docks are where you want them.
+6. **Check the hotkeys** in `View → Settings… → Hotkeys`. While the settings document has no
+   recording binding, the shell registers the built-in `Ctrl+Alt+Shift+F12 → toggle_recording`
+   (shown as `Ctrl+Shift+Alt+F12`). See §10.
 
 ### Migration from the egui profile
 
-The first launch offers a one-time **Migrate from the classic app…** dialog (also in `View → Settings…`): it reads the egui profile, imports the settings and/or the scene collection you tick, lists the fields it drops, the unsupported sources and the dock layout it found (the layout is reported only — the dock-arrangement mapping is not implemented yet), and never changes anything until you press Import.
+The first launch offers the migration dialog when a classic egui profile is found; `View →
+Settings… → Migrate from the classic app…` opens it at any other time. It reads the profile and
+lists the values it will apply (settings and scene collection, both ticked by default), the fields
+it drops by path, the unsupported and skipped sources, the secret count (never the values), and the
+dock layout it found. The layout is **reported only** — the dock-arrangement mapping is not
+implemented, so the Qt workspace is not rearranged. Nothing is written or changed until you press
+**Import**.
+
+Import applies the settings through the normal apply path and waits for the engine to confirm, then
+writes the scene collection and waits for the engine's scene list to show it. If the engine already
+has scenes beyond the default, the dialog requires **Replace the scene collection already open in
+this Qt profile** before Import. A failed settings apply or a refused collection shows the engine's
+reason and records nothing. **Skip for now** is remembered, so the dialog is not offered again at
+launch; it is not permanent, because Settings reopens the same dialog.
+
+The dock layout finding is real data from the classic profile, but it is not applied: use
+**LAYOUT** in the toolbar to reproduce it by hand.
 
 The only files the two shells share are the preset stores in `%APPDATA%\Ferrous Studio`:
 `settings-presets.json` and `filter-presets.json`. A preset saved in one shell appears in the
@@ -103,9 +126,9 @@ want to reproduce here.
 ### Where settings, scenes and logs live
 
 See §9 for the full table. In short: the dock layout, TikTok settings, VST3 state and the browser
-profile are under `%APPDATA%\Ferrous\Ferrous Studio Qt Shell`; the engine log is under
-`%LOCALAPPDATA%\Ferrous\logs`; the live settings document is dumped to `%TEMP%`; recordings go to
-your Videos folder by default. Scenes exist only in memory.
+profile are under `%APPDATA%\Ferrous\Ferrous Studio Qt Shell`; Soundboard pads are a JSON file in
+`%TEMP%`; the engine log is under `%LOCALAPPDATA%\Ferrous\logs`; the live settings document is
+dumped to `%TEMP%`; recordings go to your Videos folder by default. Scenes exist only in memory.
 
 ## 2. Recording
 
@@ -158,7 +181,8 @@ Output state chips mean the same thing on all four cards:
 
 1. `Settings → Recording → Replay buffer`: **Keep the last** N seconds (5–600, default 30) and
    **Replay format** (default MP4). **Also save a vertical (9:16) clip** needs the vertical canvas
-   and does nothing without it.
+   (`Settings → Video → Vertical canvas`); Settings warns while the canvas is off, and no vertical
+   clip is written then.
 2. Press `Start` on the **REPLAY** card. The buffer then holds the last N seconds in memory.
 3. Press **Save** while the card is `RUNNING`. The clip is written to the recording folder as
    `Replay <timestamp>.<ext>` (and `Replay <timestamp> (vertical).<ext>` when the vertical option is
@@ -352,7 +376,8 @@ Behaviour worth knowing:
 
 Not in this build. The template library can save a scene (sources, transforms, filters, nested
 scenes) to `ferrous.template/1`, apply it with fresh ids, and merge a whole collection; the shell
-has no panel for any of it. **Import from OBS** (§7) is the only way to bring a collection in.
+has no panel for any of it. **Import from OBS** (§7) and the first-run migration (§1) are the ways
+to bring a collection in.
 
 ### Scene doctor
 
@@ -377,24 +402,25 @@ you name:
 ### The mixer
 
 The **Mixer** dock shows the engine's real channels (for example `DESKTOP`, `MIC`, `SOUNDBOARD`),
-with a stereo peak meter, an RMS fill and the engine's decaying peak-hold mark.
+with a stereo peak meter, an RMS fill, the engine's decaying peak-hold mark and the channel's
+integrated loudness.
 
 1. Drag a fader: −60 dB to +6 dB. The value under the fader reads in dB, or `muted`.
-2. `M` mutes the channel. `MON` cycles monitoring: `OFF → ONLY → MON+OUT` (the tooltip spells it
+2. `M` mutes the channel. `S` solos it. Solo is global: every channel that is not soloed is silent
+   in all track sends and in the monitor mix, mute still wins, and clearing the last solo restores
+   the previous audible set. A strip dimmed by another channel's solo says so in its tooltip.
+3. `MON` cycles monitoring: `OFF → ONLY → MON+OUT` (the tooltip spells it
    `Off → monitor only → monitor + output`).
-3. Right-click a strip for **Mute channel**, **Mix tracks → Track 1…6**, **Delay −10 ms / +10 ms /
-   Reset delay**. Delay is 0–5000 ms.
-4. The **MASTER** strip (labelled `track 1`) is meter-only in this shell: the mixer bridge has no
-   master fader control, so the strip shows peak, RMS, the selected device names and no fader. (The
-   audio ABI does have a master gain; the panel does not call it yet.)
-5. **Devices** opens a read-only list of `OUTPUTS (LOOPBACK / MONITOR)` and
-   `INPUTS (MIC / EXTRA CHANNELS)`. The list only enumerates: the bridge does not call the ABI's
-   device setter, so you cannot select a device here. Use `Settings → Audio` instead.
+4. Right-click a strip for **Mute channel**, **Solo channel**, **Mix tracks → Track 1…6**,
+   **Delay −10 ms / +10 ms / Reset delay**. Delay is 0–5000 ms.
+5. The **MASTER** strip is the post-mix gain for every track and the monitor mix: a fader, a
+   peak/RMS/peak-hold meter, and EBU R128 integrated, true peak and LRA. **RESET** clears the
+   loudness windows.
+6. **Devices** opens the live device list; see below.
 
-There is **no solo** button in this shell. The strip's right-click menu still says
-`Solo is not implemented in the audio engine`, which is out of date: the engine has a global,
-per-channel solo and the ABI exposes `ferrous_audio_set_solo`, but the mixer bridge does not call
-it. Mute is the only per-channel switch here.
+Solo, master gain and a device switched from **Devices** are runtime state: they are not in the
+settings document, and because settings are not persisted they are lost on restart (KNOWN-ISSUES
+KI-12). Set the device fields in `Settings → Audio` if you need a repeatable device.
 
 The meter timer runs at 30 Hz while the window is focused and 10 Hz when it is not, so a background
 window meters at a lower rate instead of drawing at full speed.
@@ -411,14 +437,20 @@ the one track that is streamed.
 `Settings → Audio → Devices` has **Desktop audio** and **Microphone** enable switches, plus
 **Desktop audio device**, **Microphone device** and **Monitoring device**. The three devices are
 editable text fields, not pickers, because the config service cannot enumerate devices yet; the
-engine matches the name. This is the only place to change a device in this shell.
+engine matches the name.
+
+For a live switch, open **Mixer → Devices**. It lists `OUTPUTS (LOOPBACK → DESKTOP)` and `INPUTS`;
+clicking a row (or **System default**) switches the engine device on a worker thread. The rows are
+disabled while the switch is pending; a failure keeps the previous device and shows the engine's
+message. A switch made there is not saved.
 
 ### VST3
 
 The **VST3** tab is the second tab of the Properties group. It scans the standard VST3 folders plus
 `<exe>\vst3-plugins` and `FERROUS_VST3_PATHS` on a worker thread, loads one plugin, shows its
 parameters and programs, saves/restores its state and embeds the plugin's own editor in a native
-child window.
+child window. An unchanged bundle is taken from a versioned scan cache, so a rescan after the first
+one is fast.
 
 What it is not yet: an insert. The plugin is loaded and editable, but no audio is routed through it
 and there is no picker to add a VST3 filter to a source chain. Treat the tab as a plugin test bench.
@@ -428,16 +460,21 @@ the plugin (the ABI has no separate set-state call).
 
 ### Loudness
 
-Not in this build. The loudness library measures EBU R 128 / BS.1770-4 integrated loudness, LRA and
-true peak, and returns gain advice against a target and a ceiling (−14 LUFS for streaming, −16 for
-podcasts, −23 for broadcast; −1 dBTP ceiling). It never applies the gain: reaching the target can
-need a limiter, which the library does not provide. Nothing in this shell calls it yet.
+The mixer shows EBU R 128 loudness: each strip shows the integrated LUFS of the lowest track it
+feeds, and the MASTER strip shows integrated loudness, true peak and LRA. An unset value or a
+reading older than 5 s is dimmed and shown at the −70.0 floor, never `-inf`; **RESET** clears the
+windows.
+
+Loudness is per track, not per channel, so two channels on the same track show the same number
+(KNOWN-ISSUES KI-11). The loudness library's gain advice and target comparison (−14 LUFS for
+streaming, −16 for podcasts, −23 for broadcast; −1 dBTP ceiling) have no panel in this shell, and
+nothing applies gain automatically.
 
 ## 6. Preview and docks
 
 ### The dock set
 
-Fifteen docks. Everything except the last five is in the default layout:
+Sixteen docks. Everything except the last six is in the default layout:
 
 | Dock | Default position | Closed by default |
 |---|---|---|
@@ -456,10 +493,11 @@ Fifteen docks. Everything except the last five is in the default layout:
 | TikTok LIVE | tab in the Controls group | yes |
 | TikTok LIVE Chat | tab in the bottom-right group | yes |
 | Multiview | tab in the bottom-right group | yes |
+| Vertical | tab in the bottom-right group | yes |
 
 Open a closed dock with **View** (the toolbar menu): `Browser dock`, `Soundboard dock`,
 `TikTok LIVE dock`, `TikTok LIVE Chat dock`, `VST3 plugin dock`, `Filters dock`,
-`Multiview / projectors dock`.
+`Multiview / projectors dock`, `Vertical canvas dock`.
 
 ### Move, float, tab, re-dock
 
@@ -467,7 +505,7 @@ Drag a dock by its title bar. Drop it on another dock to tab them, on an edge to
 from the window to float it into a real native window. Drag a tab back to re-dock it. The tab
 close button closes the dock.
 
-**View** lists the five closed docks and the VST3 and Filters tabs. The other eight docks in the
+**View** lists the six closed docks and the VST3 and Filters tabs. The other eight docks in the
 default layout (Scenes, Sources, Preview, Controls, Properties, Mixer, Stats, Performance) have no
 menu entry: if you close one, press **Reset**, or **Restore** a saved layout that still has it.
 
@@ -548,7 +586,7 @@ Apply is refused while a sweep is running, without a result, or when the engine 
 (`Refused: the engine is not running`). The sweep needs FFmpeg, so run pre-flight first. Closing the
 dialog cancels a run in flight but keeps the last result readable.
 
-There is no benchmark tab, no first-run wizard and no platform-selection step in this build.
+There is no benchmark tab and no platform-selection step in this build.
 
 ### Pre-flight checks
 
@@ -611,7 +649,8 @@ folder:
 4. Attach the file to your report yourself.
 
 Members: `manifest.json`, `README.txt`, `settings.redacted.json`, `state.redacted.json`,
-`env.json`, `notes.txt` (when given) and `logs\…tail.txt` (when a log was given).
+`env.json`, `notes.txt` (when given) and `logs\ferrous-studio.log.tail.txt` (a bounded tail of the
+engine log, §9).
 
 What is **never** in the bundle:
 
@@ -627,9 +666,8 @@ Two limits: values shorter than 6 characters are not searched for in free text (
 hidden in the settings but could survive in a log line), and paths, device names and log lines can
 contain your Windows user name. Open the `.zip` before sharing it.
 
-**No log tail in this beta.** The shell does not pass a log path, so the bundle carries the warning
-`no log file was given, so there is no log tail in this bundle` instead of inventing one. The
-engine's own log (§9) is not included yet.
+The shell passes the engine log path, so the bundle carries a bounded tail of the rotating engine
+log. If no log can be read, the bundle says so instead of inventing one.
 
 ## 8. Troubleshooting
 
@@ -667,6 +705,8 @@ else is the engine's or FFmpeg's own text, which the shell shows verbatim.
 | Filters Apply says `not saved: the collection kept the previous filter chains` | The engine refused the write, or the loaded DLL predates filter persistence | Update the DLL. The local chain is kept, so nothing is lost. |
 | `schema defaults (engine not running)` in Settings | Settings opened without a live engine document | Restart the engine; the window is showing schema defaults, not your values. |
 | Settings changes vanish after a restart | No settings persistence in this build | Save a **preset** (footer) and load it next time. |
+| A hotkey row shows `UNAVAILABLE` with `1409: Hot key is already registered.` | Another application already holds that chord | Use **Record** to pick another chord, or close the other application. The remaining rows stay registered. |
+| A remote client cannot connect | The server is off (it is not persisted), or the client uses `wss://`, or a LAN client is blocked by the firewall | Enable it in `Settings → Remote control`, use `ws://<address>:<port>`, and allow the port for LAN clients. See §10 and KNOWN-ISSUES KI-17. |
 | `Refused: fix 1 error first` (or more) in Settings | The document is invalid | Click the error chip to jump to the field, fix it, then Apply. |
 | Something is broken and you want help | — | `View → Save diagnostics…`, add a note and attach the zip. |
 
@@ -674,11 +714,12 @@ else is the engine's or FFmpeg's own text, which the shell shows verbatim.
 
 | What | Path |
 |---|---|
-| Dock layout (schema v9) | `%APPDATA%\Ferrous\Ferrous Studio Qt Shell\dock-layout.json` |
+| Dock layout (schema v10) | `%APPDATA%\Ferrous\Ferrous Studio Qt Shell\dock-layout.json` |
 | TikTok settings / session file | `%APPDATA%\Ferrous\Ferrous Studio Qt Shell\tiktok.json`, `tiktok.session` |
 | TikTok token | Windows Credential Manager (not a file) |
 | VST3 plugin state | `%APPDATA%\Ferrous\Ferrous Studio Qt Shell\vst3-state.json` |
 | Browser profile (WebView2) | `%APPDATA%\Ferrous\Ferrous Studio Qt Shell\webview2-profile` |
+| Migration answer (`imported`/`skipped`) | Registry, `HKEY_CURRENT_USER\Software\Ferrous\Ferrous Studio Qt Shell`, `migration/*` |
 | Stats hidden rows | Registry, `HKEY_CURRENT_USER\Software\Ferrous\Ferrous Studio Qt Shell` |
 | Engine log (rotating) | `%LOCALAPPDATA%\Ferrous\logs\ferrous-studio.log`, `.1.log` … `.3.log` (8 MiB each) |
 | Live settings document (read-only dump) | `%TEMP%\ferrous-qt-shell-settings.json` |
@@ -693,8 +734,8 @@ else is the engine's or FFmpeg's own text, which the shell shows verbatim.
 
 The engine log is written by the Rust engine through `ferrous_ffi.dll`, so it appears even though
 the Qt shell has no logger of its own. The shell's own lines (`[engine]`, `[layout]`, `[vst3]`,
-`[browser]`, and every `qml:` line) go to **stderr**. The exe is a GUI-subsystem program, so to see
-them:
+`[filters]`, `[hotkeys]`, `[browser]`, and every `qml:` line) go to **stderr**. The exe is a
+GUI-subsystem program, so to see them:
 
 ```bat
 set QT_ASSUME_STDERR_HAS_CONSOLE=1
@@ -716,7 +757,7 @@ Set them before starting the app. All are read at startup.
 | `FERROUS_LOG_DIR=<folder>` | Move the rotating engine log out of `%LOCALAPPDATA%\Ferrous\logs`. |
 | `FERROUS_CONFIG_DIR=<folder>` | Move the config service's folder (presets). Useful for a portable copy. |
 | `FERROUS_FFI_DLL=<file or folder>` | Load `ferrous_ffi.dll` from an explicit path. |
-| `FERROUS_*_DLL` (`TIKTOK`, `VST3`, `FILTERS`, `MULTIVIEW`, `AUTOTUNE`, `CONFIG`, `OBSIMPORT`, `PREFLIGHT`, `DIAGNOSTICS`) | Per-bridge DLL override, same shape. |
+| `FERROUS_*_DLL` (`TIKTOK`, `VST3`, `FILTERS`, `MULTIVIEW`, `VERTICAL`, `AUTOTUNE`, `CONFIG`, `OBSIMPORT`, `PREFLIGHT`, `DIAGNOSTICS`, `MIGRATE`, `HOTKEYS`, `REMOTE`, `REMOTE_DISPATCH`) | Per-bridge DLL override, same shape. |
 | `QT_ASSUME_STDERR_HAS_CONSOLE=1` | Print Qt/QML diagnostics from the GUI-subsystem exe to stderr. |
 | `QT_SCALE_FACTOR=<n>` | Force a device-pixel ratio (for example `1.25`). Useful when testing docking, the browser and the VST3 editor at 125 %. |
 
@@ -735,34 +776,98 @@ whether they were set, never their contents.
 | `Space` | Hold the selected Soundboard pad (dock has focus) |
 | `Esc` | Close the open dialog |
 
+Global hotkeys are separate and registered with Windows; see §10. Keyboard and screen-reader
+coverage is incomplete: focus rings are missing on most custom controls, dock title buttons are
+mouse-only, the scene/source and device lists have limited arrow-key support, most icon-only
+buttons have no accessible name, and nothing has been tested with NVDA. KNOWN-ISSUES KI-26 is the
+authoritative statement.
+
+## 10. Global hotkeys and remote control
+
+### Global hotkeys
+
+`View → Settings… → Hotkeys` lists the bindings from the engine's settings document. Below the list
+is a read-only **Registration & conflicts** panel showing what was parsed, validated,
+conflict-checked and registered, including the Soundboard pads' chords.
+
+1. **Record** captures the next chord from the keyboard. Modifier-only presses are ignored and
+   capture keeps listening; `Esc`, a mouse press or the window losing focus cancels.
+2. **Clear** removes the row. The config schema requires a chord on every hotkey row, so clearing
+   a binding deletes it rather than leaving an empty chord. **Delete** does the same.
+3. **+ Add binding** opens the action list with its parameter pickers (scene, source, mixer
+   channel, Soundboard pad) and its own **Record** button; a new row is only added with a recorded
+   chord.
+4. A chord another row or a pad already holds is refused inline with the library's message before
+   anything is stored.
+5. **Apply** writes the whole list to the engine. Registration happens when the engine reports the
+   applied document; the previous ids are unregistered first.
+
+The built-in default is `Ctrl+Alt+Shift+F12 → toggle_recording` when the document has no recording
+binding; the list shows the canonical `Ctrl+Shift+Alt+F12`. If another application already holds a
+chord, that row shows `UNAVAILABLE` with `1409: Hot key is already registered.` and the other rows
+stay registered.
+
+The action list covers record, stream, replay buffer, save replay, scene switch, source visibility,
+mute, transition, Soundboard play and stop-all. Two of them do nothing yet: `toggle_mute` and
+`transition` report `not run` because the shell has no path for them. There is no virtual-camera
+action, and a Soundboard **Hold** pad bound to a global hotkey fires once because `RegisterHotKey`
+has no key-up; use the on-screen pad for a true hold. These limits are KI-22.
+
+Bindings live in the engine settings document, which this build does not persist, so they are gone
+after a restart (KI-07).
+
+### Remote control (obs-websocket v5)
+
+`View → Settings… → Remote control` hosts an obs-websocket v5 server in the shell.
+
+1. **Enable remote control server** starts or stops it immediately. **Port** defaults to 4455
+   (1024–65535). **Restart server** and **Stop server** are explicit.
+2. **Password** is never pre-filled: type one and press **Set**; **Clear** removes it (refused while
+   network access is on). **Let other PCs on my network connect** is refused without a password, and
+   the checkbox snaps back.
+3. The status line names the state, the bound port, the client count and the last error.
+
+Point a client at `ws://127.0.0.1:4455` (or the LAN address when network access is on). There is no
+`wss://` listener; network mode listens on every IPv4 interface in plain HTTP/WS and the installer
+adds no firewall rule (KI-17). At most 8 clients; each request waits at most 5 s for the shell.
+
+The server answers 36 request types. Studio Mode has no preview/program pair, so preview-scene and
+transition requests answer 205 and `GetStudioModeEnabled` is false; virtual camera, hotkeys,
+filters, transforms, media transport and scene-item order are not request types (KI-18). Some
+replies are compatibility constants rather than measurements; KNOWN-ISSUES §3 lists them.
+
+Remote settings are part of the engine settings document, so the server is off after a restart
+until you enable it again.
+
 ## Appendix: features described elsewhere that are not in this shell
 
 Useful when a document, a commit message or the egui guide mentions something you cannot find.
-Each row names the library that exists and the panel that does not.
+Detail and workarounds are in [KNOWN-ISSUES.md](KNOWN-ISSUES.md); this table only says what to look
+for.
 
 | Area | State |
 |---|---|
-| Profile/collection persistence, profiles, named layouts | Not implemented. Layout only. |
-| First-run migration (`ferrous-migrate-ffi`) | Opt-in first-run wizard (settings + scene collection); the dock layout is reported only. |
-| OBS import extras | One collection per pass; no encoder choice from the profile; no multi-collection pass. |
+| Profile/collection persistence, profiles, named layouts | Not implemented. Scenes and settings are not persisted (KI-07); only the dock layout, TikTok/VST3/browser state, Soundboard pads and the preset files survive. |
+| OBS import extras | One collection per pass; no encoder choice from the profile; no multi-collection pass (KI-10). |
 | Scene templates and collection merge (`ferrous-templates-ffi`) | Library only. |
 | Scene doctor (`ferrous-scenecheck-ffi`) | Library only. |
-| Loudness meter and gain advice (`ferrous-loudness-ffi`) | Library only. |
+| Loudness gain advice and targets (`ferrous-loudness-ffi`) | The mixer shows per-track and master loudness (KI-11); targets, advice and automatic gain have no UI. |
 | Chat rules, commands, gift triggers (`ferrous-chatrules-ffi`) | Library only; no chat moderation UI. |
-| Stream services catalog, key validation, bitrate ladder (`ferrous-streamservices-ffi`) | Library only. Settings has a six-entry Service list that fills the server. |
-| Watchdog incidents (`ferrous-watchdog-ffi`) | Library only; §3 lists the incidents the ABI defines. |
+| Stream services catalog, key validation, bitrate ladder (`ferrous-streamservices-ffi`) | Library only. Settings has a six-entry Service list that fills the server (KI-16). |
+| Watchdog incidents (`ferrous-watchdog-ffi`) | Library only; §3 lists the incidents the ABI defines (KI-09). |
 | Signed update check (`ferrous-update-ffi`) | Library only. `Settings → General → Check for updates at startup` has no effect here, and there is no update check at all. |
 | Settings `ui.preflight` ("Check for problems before recording or streaming") | Has no effect: pre-flight is manual only. |
 | Settings `ui.theme`, `ui.glass`, `ui.ui_scale`, `ui.high_contrast`, `ui.meter_patterns`, `ui.max_fps` | Cosmetic settings for the egui shell. The Qt shell has its own theme buttons, OS scaling and dock timers; applying these changes nothing here. |
-| Vertical canvas editor | `Settings → Video → Vertical canvas` sets the size, but there is no Vertical dock or per-scene vertical placement editor. |
-| Studio Mode, transitions, projector, multiview output | Not implemented. The Multiview dock is configuration only. |
-| Remote control (obs-websocket) | Settings fields exist; the server is not started by this shell. |
-| Hotkeys | The Hotkeys tab records chords (Record/Clear/Add binding), validates and conflict-checks them, and registers them with Windows; Hold-pad release still needs a low-level hook. |
-| Soundboard audio | Pads log and persist but play nothing; no file picker, no global hotkeys. |
+| Vertical canvas live preview | The Vertical dock plans, validates and applies placements, but draws a schematic (boxes and safe-area bands), and the program preview shows the horizontal canvas only (KI-02). |
+| Studio Mode, transitions, projector, multiview output | Not implemented. The Multiview dock is configuration only (KI-01, KI-03). |
+| Remote control limits | Plain `ws://` only, 36 request types, no Studio Mode; network mode has no TLS or firewall rule (KI-17, KI-18). |
+| Hotkey actions without a shell path | `toggle_mute` and `transition` report `not run`; there is no virtual-camera action, and a global Hold pad is one-shot (KI-22). |
+| Soundboard audio | Pads log and persist but play nothing; no file picker. Hotkeys are registered from the engine's Soundboard settings while the Qt dock keeps its own pad file, so a pad triggers only when the ids match; a Hold pad is one-shot globally (KI-14). |
 | VST3 as an insert | Plugin hosting and editing only; no audio routing, no filter picker. |
-| Audio solo | The engine has a global solo and the ABI exposes it; the mixer bridge and strip do not call it (the strip menu text is stale). |
-| Audio device pickers | The ABI can switch devices; the Settings fields are free text and the Devices list is read-only. |
-| Per-source cost, GPU engine breakdown | Not exposed by the stats ABI. |
+| Audio device fields | The Settings device fields are free text, not pickers; **Mixer → Devices** switches a device live but does not save it (KI-12, KI-23). |
+| Ferrous Link receiver quality | The engine and the outputs snapshot expose receiver jitter, loss and decode timing, but no dock shows it and there is no reset button. |
+| Per-source cost, GPU engine breakdown | Not exposed by the stats ABI (KI-24). |
 | Projector/multiview window, browser page→host JS bridge, browser downloads/context menus/new windows | Not implemented. |
-| HDR / 10-bit | Out of scope; SDR 8-bit only. |
-| GPU device-loss recovery | Not implemented; restart. |
+| HDR / 10-bit | Out of scope; SDR 8-bit only (KI-04). |
+| GPU device-loss recovery | Not implemented; restart (KI-05). |
+| Keyboard and screen-reader coverage | Incomplete: focus rings, dock title buttons, list arrow keys and accessible names are missing in places, and nothing is tested with NVDA (KI-26). |
