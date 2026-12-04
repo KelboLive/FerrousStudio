@@ -6,8 +6,10 @@ what to do when a build is bad. It does not replace the deep documents it cites.
 
 Companions: [QT-PACKAGING.md](QT-PACKAGING.md) (payload), [QT-INSTALLER.md](QT-INSTALLER.md)
 (installer), [VALIDATION.md](VALIDATION.md) (validation day), [QT-CI.md](QT-CI.md) (the CI job),
-[USER-GUIDE.md](USER-GUIDE.md) (what users read), [QT-LICENSING.md](QT-LICENSING.md) (licence
-obligations). The shipping egui release is a different pipeline: [RELEASING.md](RELEASING.md).
+[KNOWN-ISSUES.md](KNOWN-ISSUES.md) (the page testers read and quote), [USER-GUIDE.md](USER-GUIDE.md)
+(what users read), [QT-LICENSING.md](QT-LICENSING.md) (licence obligations),
+[FFMPEG-STRATEGY.md](FFMPEG-STRATEGY.md) (the accepted FFmpeg decision and its measured sizes). The
+shipping egui release is a different pipeline: [RELEASING.md](RELEASING.md).
 
 Branch: `ui/modern-shell`. The Qt shell is **not** the `dist` payload; the egui app is still what
 a normal user downloads.
@@ -16,16 +18,20 @@ a normal user downloads.
 
 ### 1.1 What the beta includes
 
-Verified against `ui-qt/**` on 2026-12-03. "Working tree" means the feature is wired in the
-source tree but **not yet committed**; it only ships if that work lands before the freeze.
+Verified against `ui-qt/**` on 2026-12-04 at HEAD `0e4821e`, plus the uncommitted `ui-qt/**` edits in
+the tree that day. Every row below is committed at that HEAD; "working tree" would mean wired but
+not yet committed, and only ships if that work lands before the freeze. The tree still carries
+uncommitted `ui-qt/**` and `crates/**` work from other tasks, so freeze a commit you can name rather
+than shipping a half-committed tree (§8.5).
 
 | Area | In the beta | State |
 |---|---|---|
 | Engine lifecycle, event pump, shared-texture preview | real engine (`ferrous_ffi.dll`), async start, 60 fps preview, LUID check | committed |
 | Scenes / Sources / Properties | engine-backed lists and CRUD, four source kinds (Color, Test Pattern, Display Capture, Application Audio), X/Y/Scale/Opacity | committed |
+| Vertical canvas | 9:16 placement editor per scene over the placement ABI; the panel is a schematic and there is no live vertical preview (KI-02) | committed |
 | Controls | record, stream (saved or custom credentials), replay buffer, virtual camera; queued start/stop with real completion | committed |
 | Mixer | channels, faders, mute, tracks, monitor, delay; read-only device list | committed |
-| Mixer solo, master fader, master loudness meter, live device switching | engine ABI wired into the dock | working tree |
+| Mixer solo, master fader, master loudness meter, live device switching | engine ABI wired into the dock | committed (`6bcce9b`) |
 | Stats / Performance | engine stats, per-destination table, 30 s graphs, system sampler, GPU pass timings | committed |
 | Filters | schema-generated chain editor, Apply/Revert, shared presets | committed |
 | VST3 | scan, parameters, programs, state, embedded plugin editor (hosting only, not an insert) | committed |
@@ -33,13 +39,16 @@ source tree but **not yet committed**; it only ships if that work lands before t
 | Soundboard | pads, editor, persistence; **plays no audio** | committed |
 | TikTok LIVE + chat | managed room hand-off, no key ever shown or stored; read-only chat feed | committed |
 | Setup & Benchmark, Pre-flight, Import from OBS, Save diagnostics | all four dialogs over their ABIs | committed |
-| Diagnostics log tail | engine log path passed to the bundle | working tree |
+| First-run migration | imports settings and the scene collection from the classic app; the classic dock layout is listed only, not applied (KI-08) | committed |
+| Global hotkeys | Settings records chords; `RegisterHotKey`/`WM_HOTKEY` dispatch; a Soundboard Hold pad is one-shot (KI-22) | committed |
+| Remote control | obs-websocket-compatible server started from Settings (`ws://` only, 36 request types, no Studio Mode; KI-17/KI-18) | committed |
+| Diagnostics log tail | engine log path passed to the bundle; the zip carries the engine tail (F-07) | committed (`6bcce9b`) |
 | Settings | 8 tabs generated from `ferrous.config.schema/1`, search, validation, presets, masked secrets | committed |
 | Docks and themes | 15 docks, save/restore/reset layout, three themes | committed |
 
-The known gaps inside those working areas (no settings or scene persistence, four source kinds
+The known gaps inside those areas (no settings or scene persistence, four source kinds
 only, output-only preview, KDDW tab-order and side-bar limits) are user-visible and belong in
-the release note; see §6.
+the release note and on [KNOWN-ISSUES.md](KNOWN-ISSUES.md); see §6.
 
 ### 1.2 What is explicitly not in the beta
 
@@ -50,17 +59,14 @@ Each row was checked against the tree. None of these may be claimed in the relea
 | Multiview / projector **output** (P1-6) | `MultiviewPanel.qml` + `multiviewbridge` edit and preview the `ferrous.multiview/1` geometry only; `Main.qml` states the renderer does not exist | No auxiliary renderer or projector window |
 | GPU device-loss recovery (M2) | `enginebridge.cpp` reports `FERROUS_EV_DEVICE_LOST` as `GPU device lost`; nothing rebuilds | A GPU reset means restart the app |
 | HDR / 10-bit (P2-3) | Preview is BGRA8; `enginepreviewsource.cpp` notes `RGBA16F` is reserved for a future HDR canvas and refused | Product decision still open in `REBUILD-PROGRESS.md` |
-| Templates | No panel; `ferrous-templates-ffi` is not in the staged DLL list (`QT-CI.md`) | Library only |
+| Templates | No panel; `ferrous-templates-ffi` is not among the fifteen staged in `tools/package-qt.ps1` | Library only |
 | Scene doctor | No panel; `ferrous-scenecheck-ffi` not staged | Library only |
 | Watchdog incidents | No panel; `ferrous-watchdog-ffi` not staged; nothing acts on incidents | Library only |
-| Loudness gain advice / targets | The meter is in the mixer (working tree); the loudness crate's advice and the `-14/-16/-23 LUFS` targets have no panel | Library only |
+| Loudness gain advice / targets | The meter is in the mixer (committed); the loudness crate's advice and the `-14/-16/-23 LUFS` targets have no panel (KI-11) | Library only |
 | Automation | No panel; `ferrous-automation-ffi` not staged | Library only |
 | Chat rules / commands / gifts | Chat dock is a read-only feed; `ferrous-chatrules-ffi` not staged | Library only |
-| Stream services (key validation, bitrate ladder, platform catalog) | `Settings → Stream → Service` fills a server; no validation call; crate not staged | Library only |
-| Vertical canvas | `Settings → Video → Vertical canvas` sets a size; no editor and no per-scene placement; the vertical replay clip needs it | ABI only |
-| Scene and engine-settings persistence, migration from egui | Nothing is read or written; the only shared files are the two preset stores. `ferrous-migrate-ffi` has no panel and is not staged | Deliberate beta cut |
-| Global hotkeys | Settings has a hotkey list editor; `ui-qt` never calls `RegisterHotKey` | Not wired |
-| Remote control (obs-websocket) | Settings fields exist; no server is started; `ferrous-remote-ffi` not staged | Not wired |
+| Stream services (key validation, bitrate ladder, platform catalog) | `Settings → Stream → Service` fills a server; no validation call; crate not staged (KI-16) | Library only |
+| Scene and engine-settings persistence | The engine starts from defaults and nothing writes settings or scenes back; only the dock layout, TikTok settings, VST3 state, browser profile and the two shared preset stores persist (KI-07) | Deliberate beta cut |
 | Signed update check | No update call; `ferrous-update-ffi` not staged | Not wired |
 | Studio Mode, transitions, projector, browser JS bridge | Absent | Roadmap |
 
@@ -77,34 +83,66 @@ named commit. A release candidate built from a dirty tree cannot be reproduced o
 
 | # | Step | Command | Pass criterion | Artifact |
 |---|---|---|---|---|
-| 1 | Workspace tests | `cargo test --workspace` | exit 0, no failures; the hardware-only `#[ignore]` tests do not count as run | terminal log |
+| 1 | Workspace tests | `pwsh -File tools/test-workspace.ps1` | exit 0; `summary.csv` shows 0 failed and 0 `TIMEOUT` (it runs the same tests as `cargo test --workspace`, one package at a time) | `%TEMP%\ferrous-workspace-sweep\summary.csv` + per-package logs |
 | 2 | Lints | `cargo clippy --workspace --all-targets -- -D warnings` | exit 0, zero warnings | terminal log |
 | 3 | Formatting | `cargo fmt --all -- --check` | exit 0 | terminal log |
-| 4 | Staged FFI DLLs | see the ten-crate build below | all ten DLLs newer than the sources in `target\release` | `target\release\*.dll` |
-| 5 | Payload + zip | `pwsh -File tools/package-qt.ps1` | staging summary printed, built-in 6 s launch passes, zip written | `target\qt-package\` |
-| 6 | Installer | `ISCC /DAppVersion=<version> installer/FerrousQt.iss` | `Successful compile`; payload assertion did not throw | `target\qt-package\FerrousStudio-Qt-<version>-Setup.exe` |
+| 4 | Staged FFI DLLs + FFmpeg | see the fifteen-crate build below | all fifteen DLLs newer than the sources in `target\release`; `ffmpeg.exe` present from the pinned build | `target\release\*.dll`, staged `ffmpeg.exe` |
+| 4a | Payload parity | `pwsh -NoProfile -File tools/check-payload-parity.ps1` | exit 0 and the summary reads `bundled: ffmpeg.exe (staged + asserted + guarded)` and `15 staged, 15 asserted … cmake: 15 … iss: 15 … ci build: 15, ci test: 15` | terminal log |
+| 4b | Pipeline budget | `pwsh -File tools/pipeline-budget.ps1` | exit 0 against `tools\pipeline-budget-baseline.json`; all six scenes measured (`light, heavy, 4k, static, filters, encode`); exit 2 is a regression | terminal log; optional `-Csv` rows |
+| 5 | Payload + zip | `pwsh -File tools/package-qt.ps1` | staging summary printed, staged `ffmpeg -version` matches the pin, built-in 6 s launch passes, zip written | `target\qt-package\` |
+| 6 | Installer | `ISCC /DAppVersion=<version> installer/FerrousQt.iss` | `Successful compile`; the compile-time guard for `ffmpeg.exe` and all fifteen DLLs did not throw | `target\qt-package\FerrousStudio-Qt-<version>-Setup.exe` |
 | 7 | Hardware report | `pwsh -File tools/hardware-report.ps1` | verdict read and `ATTENTION:` list resolved (see note) | `%TEMP%\hardware-report-<host>-<date>.md`/`.json` |
-| 8 | A/V soak | `pwsh -File tools/soak-av.ps1 -Minutes 30` | **blocked for Qt** (no global hotkey); run for engine evidence, then the manual substitute below | `<output>.mkv.report.txt` |
+| 8 | A/V soak | `pwsh -File tools/soak-av.ps1 -Shell qt -Exe target\qt-package\FerrousStudio-Qt\ferrous_qt.exe -Minutes 30` | report: duration within 2 s, \|video−audio\| < 0.5 s, missing frames < 0.1 % (Qt defaults; records, does not stream) | `<output>.mkv.report.txt` |
 | 9 | Validation day | blocks 1–8 of `VALIDATION.md` | no block failed; a skip is recorded, not counted | diagnostics zip, screenshots, CSVs |
 | 10 | Qt CI | Actions → **Qt shell packaging** → Run workflow | `qt-deploy-check` passed and the job is green (GPU-less allowances below) | `ferrous-qt-package-win64` (7 days) |
 | 11 | Hashes | `Get-ChildItem target\qt-package -File` + `Get-FileHash` (see §3) | `SHA256SUMS` lists zip and Setup with lowercase hex | `target\qt-package\SHA256SUMS` |
 
-### Step 4: the ten staged DLLs
+### Step 4: the fifteen staged DLLs and `ffmpeg.exe`
 
 `package-qt.ps1` asserts every one of these in `target\release` and later asserts that the staged
-process loaded it from the staged folder. Build the exact set, `--locked`, in one invocation (this
-is the CI command):
+process loaded it from the staged folder. The same fifteen names are copied next to the exe by
+`ui-qt/CMakeLists.txt`, guarded at compile time by `installer/FerrousQt.iss`, and built and tested
+by `.github/workflows/qt.yml`. Build the exact set, `--locked`, in one invocation (this is the CI
+command):
 
 ```powershell
 cargo build --release --locked `
   -p ferrous-ffi -p ferrous-tiktok-ffi -p ferrous-vst3-ffi `
   -p ferrous-autotune-ffi -p ferrous-config-ffi -p ferrous-obsimport-ffi `
   -p ferrous-preflight-ffi -p ferrous-diagnostics-ffi `
-  -p ferrous-filters-ffi -p ferrous-multiview-ffi
+  -p ferrous-filters-ffi -p ferrous-multiview-ffi `
+  -p ferrous-migrate-ffi -p ferrous-vertical-ffi `
+  -p ferrous-hotkeys-ffi -p ferrous-remote-ffi -p ferrous-remote-dispatch-ffi
 ```
 
-`cargo build --release -p ferrous-ffi` alone is **not** enough: the shell loads nine optional
-bridges beside it, and packaging fails by name if one is missing.
+`cargo build --release -p ferrous-ffi` alone is **not** enough: the shell loads fourteen feature
+bridges beside it (`ferrous_ffi.dll` plus fourteen), and packaging fails by name if one is missing.
+
+`ffmpeg.exe` is not a crate. `package-qt.ps1` resolves it (`-FfmpegPath`, `FFMPEG_BIN`,
+`dist\ffmpeg.exe`, then `PATH`), stages it beside `ferrous_qt.exe`, stages
+`licenses/ffmpeg-LICENSE.txt`, asserts the binary and runs the staged copy with `-version`. It is
+there because the owner accepted option A ([FFMPEG-STRATEGY.md](FFMPEG-STRATEGY.md)); without it a
+clean machine can record nothing.
+
+### Step 4a: payload parity
+
+`tools/check-payload-parity.ps1` extracts the staged and asserted names from
+`tools/package-qt.ps1`, the copy destinations in `ui-qt/CMakeLists.txt`, the compile-time
+`FileExists` guard in `installer/FerrousQt.iss`, and the `-p` crate lists in
+`.github/workflows/qt.yml` — six lists — maps crate names to DLL names, and exits 1 with the
+missing names and `file:line` when they disagree (2 if a list cannot be parsed). It separately
+checks that the staged, asserted and installer-guard references to `ffmpeg.exe` agree. CI runs it
+immediately after checkout. A new FFI DLL must be added in all four files, and a change to the
+FFmpeg staging must reach all three references, or the gate fails.
+
+### Step 4b: pipeline budget
+
+`tools/pipeline-budget.ps1` runs `render_bench` for the six scenes (`light`, `heavy`, `4k`,
+`static`, `filters`, `encode`) and compares work, compose GPU, passes, copies and readbacks with
+`tools/pipeline-budget-baseline.json`. The baseline is machine-specific: regenerate it with
+`-Update` only after a GPU, driver, OS/power or bench-scene change, never to hide a regression.
+`-DryRun` validates the configuration without touching the GPU. `GPU-BUDGET.md` is binding: a
+performance claim in the release note needs a clean run here (or the measured before/after in §8.6).
 
 ### Step 5: packaging notes
 
@@ -112,11 +150,49 @@ bridges beside it, and packaging fails by name if one is missing.
   commit.
 - The script refuses an output directory inside `dist/`, `dist-redist/` or `release/`. Leave the
   default `-OutputDir target\qt-package`.
-- Read `target\qt-package\verify\launch-summary.txt`: it must show `kddockwidgets-qt62.dll` and
-  `ferrous_ffi.dll` loaded from the **staged** folder. On this development machine the compile-time
-  fallback `D:/build/kddw` can also satisfy the QML module; a clean machine has no fallback.
-- The payload contains **no `ffmpeg.exe`**. Unless the owner decides to bundle it (§8), record and
-  stream fail until FFmpeg is installed. Say so before the RC, not after.
+- Read `target\qt-package\verify\launch-summary.txt`: it must show `kddockwidgets-qt62.dll`,
+  `ferrous_ffi.dll` and the fourteen feature DLLs loaded from the **staged** folder. On this
+  development machine the compile-time fallback `D:/build/kddw` can also satisfy the QML module; a
+  clean machine has no fallback.
+- The payload now ships **`ffmpeg.exe`** beside `ferrous_qt.exe` (option A accepted 2026-12-04;
+  [FFMPEG-STRATEGY.md](FFMPEG-STRATEGY.md)). The binary is 165.0 MiB; the staged payload is
+  369.9 MiB, the zip 168.3 MB (from 98.5 MB) and the installer 106.6 MB (from 61.2 MB).
+  `ffprobe.exe` is not shipped. **Still open and not fixed:** pre-flight never runs at launch and
+  Start is not gated, so a missing or quarantined binary is discovered only after Record or Stream
+  is pressed. Say so before the RC, not after.
+
+### Step 5a: the bundled FFmpeg
+
+Run this against the staged payload after `package-qt.ps1`:
+
+```powershell
+& target\qt-package\FerrousStudio-Qt\ffmpeg.exe -version | Select-Object -First 1
+Get-FileHash target\qt-package\FerrousStudio-Qt\ffmpeg.exe -Algorithm SHA256
+Test-Path target\qt-package\FerrousStudio-Qt\licenses\ffmpeg-LICENSE.txt
+```
+
+- Pass: the first line names the pinned build, `N-129398-gbfce5ca571` (CI downloads
+  `ffmpeg-N-129398-gbfce5ca571-win64-gpl.zip` and checks the asset zip's pinned SHA-256), and
+  `licenses/ffmpeg-LICENSE.txt` exists.
+- Also record the exe hash. The measured pinned `ffmpeg.exe` is
+  `2b2e9be5267f086cbf3922d2aba9e53c116515d915b4f9f0af395feadedf67de`; the CI `4908ee18…` value is
+  the asset zip, not the exe. A mismatch means a different build got staged (the script falls back
+  to `dist\ffmpeg.exe` and then `PATH`, and warns when it uses `PATH`).
+- `package-qt.ps1` warns rather than fails when it cannot find the licence text, so this check is
+  what makes it a blocker. `ffprobe.exe` is not staged and is not needed at runtime.
+
+### Step 6: the installer and its defaults
+
+`installer/FerrousQt.iss` is `PrivilegesRequired=lowest`, so a normal run installs **per user** to
+`%LOCALAPPDATA%\Programs\Ferrous Studio Qt Preview` with no elevation and no `Program Files`
+assumption. `/ALLUSERS` overrides that, elevates, and installs under `Program Files`; only that mode
+can run the optional VC++ redistributable task during setup. A per-user install leaves the
+redistributable in `{app}\redist` and says so on the Ready page. The installer refuses to start
+while either shell is running, and the uninstaller applies the same guard. The compile-time guard
+also refuses a payload without `ffmpeg.exe`. The exact install, uninstall and silent-mode steps are
+in [QT-INSTALLER.md](QT-INSTALLER.md). The last recorded compile was local and the installer was
+**not run** (`QT-INSTALLER.md`); clean-VM install, uninstall and coexistence are the §5.2 checks,
+not a claim made here.
 
 ### Step 7: reading the hardware report
 
@@ -124,33 +200,46 @@ The script is read-only and **exits 0 even when a check fails**. The verdict is 
 `## 8. Verdict` table (`ok` / `ATTENTION` per row) plus the `ATTENTION:` list.
 
 - Required: `FFmpeg found`, `Log present`, `Packaged executable`, and `NVENC available` if the
-  beta claims hardware encoding.
+  beta claims hardware encoding. With the bundled build the report should find `ffmpeg.exe` beside
+  the exe; a failure here means the binary is missing or quarantined, which is the remaining KI-15
+  gap (it only surfaces after Start), not a licence to claim FFmpeg works.
 - Informational and allowed to fail: `HDR present`, `Mixed DPI`, `Refresh >= 144 Hz`. A no to any
   of them removes a validation block; record which block is now unmeasurable.
 - The report is also the record of the exe/DLL hashes and the `FERROUS_*` flags for the day.
 
-### Step 8: the soak is blocked for the Qt shell
+### Step 8: the soak, and its limits
 
-`tools/soak-av.ps1` starts and stops recording through **the app's own global hotkey**. The Qt
-shell never registers one (§1.2), and the script writes an egui-style profile
-(`%APPDATA%\Ferrous Studio\settings.json`) that the Qt shell does not read. Pointed at
-`ferrous_qt.exe`, the soak launches the app, presses the hotkey, and records nothing; it fails as
-"recording never appeared".
+`tools/soak-av.ps1` supports the Qt shell: `-Shell qt` is auto-detected when the exe name contains
+`ferrous_qt`. It launches the shell, starts and stops recording through the shell's global
+`toggle_recording` hotkey (registered by `ferrous-hotkeys-ffi`), then probes the file with
+`ffprobe`. Run it against the packaged build:
 
-Do this instead:
+```powershell
+pwsh -File tools/soak-av.ps1 -Shell qt `
+  -Exe target\qt-package\FerrousStudio-Qt\ferrous_qt.exe -Minutes 30
+```
 
-1. Run the soak against the egui release build as the **engine** evidence:
-   `pwsh -File tools/soak-av.ps1 -Minutes 30` (or add
-   `-Exe "dist\Ferrous Studio.exe"` if `target\release\ferrous.exe` is not built). Keep its report.
-2. On the Qt shell, do the manual equivalent inside validation block 8: start record and stream
-   from the **Controls** cards, run 30 minutes with the preview open, stop, and wait for both
-   chips to reach `IDLE`. Check the file with `dist\ffprobe.exe`: duration matches the wall-clock
-   window within 2 s, video and audio stream lengths differ by less than 0.5 s, and the frame
-   count is `duration × fps` within 0.1 %.
-3. Record it as "manual soak" in the evidence. Do not report the automated soak as passed.
+What it does and does not cover:
 
-> `VALIDATION.md` block 8 currently shows `tools/soak-av.ps1 -Seconds 1800`; the script has no
-> `-Seconds` parameter and the flag would fail. Use `-Minutes 30`.
+- It reads no profile. The Qt shell starts from engine defaults (1920×1080@60, libx264, MKV, the
+  Videos folder), so the run measures those defaults, not the shell's Settings. `-RecordFolder`
+  only tells the script where to poll.
+- `ffprobe` is not in the payload; the soak finds it on `PATH` or in `dist\`. Only `ffmpeg.exe` is
+  bundled.
+- The packaged payload now carries `ffmpeg.exe` beside the exe, so this run uses the bundled
+  encoder. A dev build pointed at by `-Exe` (for example `ui-qt\build\ferrous_qt.exe`) does not,
+  and still needs an FFmpeg on `PATH` or a Settings path.
+- It **records**; it does not start a stream. The stream half of validation block 8 stays manual:
+  start the stream from the Controls card, leave it and the recording running for the window, stop
+  both, and wait for both chips to reach `IDLE`.
+- The hotkey must be free. A `RegisterHotKey` conflict fails the start; the script stops with the
+  shell's hotkey line instead of reporting a pass. `-SelfTest` checks the exe, the chord,
+  `ferrous_ffi.dll`, `ferrous_hotkeys_ffi.dll` and the record folder before launching.
+- `-Minutes` is the duration flag (there is no `-Seconds`); the default is 30.
+
+Pass: the report shows the file duration within 2 s of the measured window, |video−audio| < 0.5 s,
+and missing frames < 0.1 %. Record the report as the automated soak; the stream half is the manual
+note above. A skip is not a pass.
 
 ### Step 9: validation day
 
@@ -166,17 +255,20 @@ One session at the PC, against the **packaged** build, exe SHA-256 recorded. The
 | 5. Display and DPI changes | no crash or hang; HDR output is a finding, not a regression | screenshots |
 | 6. Sleep/wake and device loss | no crash or hang; M2 is absent, so record exactly what happens | notes, log |
 | 7. Plugin host kill (M1) | last frame holds up to 5 s, new host within 5 s, outputs keep advancing, no orphan hosts | event log |
-| 8. Soak (30 min) | as the manual substitute above | report, numbers, recording |
+| 8. Soak (30 min) | Qt soak recording passes the report thresholds; the stream half is the manual run above | report, numbers, recording |
 
 A skip is not a pass; the release note must name the block that could not be run and why.
 
 ### Step 10: the CI run
 
-`gh workflow run "Qt shell packaging"` (or the Actions tab). The job builds the same ten DLLs,
-runs their suites on `--profile ci-test`, builds `ui-qt`, stages, runs `--verify` and
-`--verify-restore`, and uploads `ferrous-qt-package-win64` for 7 days.
+`gh workflow run "Qt shell packaging"` (or the Actions tab). After checkout the job runs
+`tools/check-payload-parity.ps1`, restores the pinned FFmpeg action (`FFMPEG_TAG`, `ASSET`,
+`SHA256`), builds the same fifteen DLLs, runs their suites on `--profile ci-test`, builds `ui-qt`,
+stages, runs `--verify` and, when that left its layout fixture, `--verify-restore`, and uploads
+`ferrous-qt-package-win64` for 7 days. It does not compile the installer.
 
-- Fails on a missing payload file or a GPL-only Qt module: that is a real failure.
+- Fails on a payload-parity drift, a missing payload file or a GPL-only Qt module: that is a real
+  failure.
 - On a GPU-less runner, `PACKAGE_LAUNCH_FAILED=1`, a skipped `--verify` or a software-renderer
   smoke pass are expected and do not fail the job. Do not read a skipped verify as visual evidence.
 - CI never signs, tags or publishes. It cannot test hardware capture, encoders, real plugins,
@@ -212,6 +304,7 @@ notes and installer references. Decide the version scheme before the RC (§8).
 | Runnable folder `FerrousStudio-Qt\` | `tools/package-qt.ps1` | `target\qt-package\FerrousStudio-Qt\` |
 | Portable zip `FerrousStudio-Qt-<version>-win64.zip` | same | `target\qt-package\` |
 | Setup `FerrousStudio-Qt-<version>-Setup.exe` | `ISCC ... installer/FerrousQt.iss` | `target\qt-package\` |
+| Bundled FFmpeg | `tools/package-qt.ps1` (pinned build) | `target\qt-package\FerrousStudio-Qt\ffmpeg.exe`, `licenses\ffmpeg-LICENSE.txt` |
 | Launch evidence | packaging smoke test | `target\qt-package\verify\launch-summary.txt`, `launch-stderr.log` |
 | Deploy log | `windeployqt` | `target\qt-package\windeployqt.log` |
 | Scripted evidence (`--verify`) | optional local run, always in CI | `target\qt-package\verify\shell\` (screenshots, layout fixtures, logs) |
@@ -255,10 +348,11 @@ Never without the owner's written approval:
 
 ## 4. Signing and SmartScreen
 
-**Status: blocked.** Nothing in the tree signs: `package-qt.ps1` says it does not sign,
-`installer/FerrousQt.iss` installs only, `qt.yml` has `contents: read` and no signing step, and no
-certificate, timestamp URL or thumbprint is configured. Every box below is blocked until a code
-signing certificate and an approved signing step exist.
+**Status: blocked.** Nothing in the tree signs: `package-qt.ps1` has no signing step (it stages,
+launches and zips unsigned binaries), `installer/FerrousQt.iss` installs only, `qt.yml` has
+`contents: read` and no signing step, and no certificate, timestamp URL or thumbprint is
+configured. Every box below is blocked until a code signing certificate and an approved signing
+step exist.
 
 ### 4.1 Checklist (blocked items marked)
 
@@ -270,25 +364,34 @@ signing certificate and an approved signing step exist.
       signed, so the zip it writes holds unsigned binaries. Add a post-stage signing step to the
       script (preferred), or sign the staged folder and recreate the zip with `Compress-Archive`.
 - [ ] Sign the payload **before** compiling the installer, so the copies inside Setup are signed:
-      the exe and all ten `ferrous*_ffi.dll` files. Leave Qt, KDDockWidgets and
-      `WebView2Loader.dll` alone.
+      the exe, `ffmpeg.exe` (if the owner chooses to sign the third-party binary, below) and all
+      fifteen `ferrous*_ffi.dll` files. Leave Qt, KDDockWidgets and `WebView2Loader.dll` alone.
       ```powershell
       signtool sign /sha1 <THUMBPRINT> /fd SHA256 /tr <TIMESTAMP_URL> /td SHA256 `
         target\qt-package\FerrousStudio-Qt\ferrous_qt.exe `
-        target\qt-package\FerrousStudio-Qt\ferrous*.dll
+        target\qt-package\FerrousStudio-Qt\ferrous*.dll `
+        target\qt-package\FerrousStudio-Qt\ffmpeg.exe
       ```
+- [ ] **OPEN — decide whether `ffmpeg.exe` is signed with the payload.** It is a third-party GPLv3
+      binary: signing it with the Ferrous certificate is allowed and does not change its licence or
+      make it first-party, and leaving it unsigned does not affect the shell's signature. Sign it
+      (drop the last line above if not), publish its SHA-256 either way, and record the choice in
+      the release note. Only a payload signed **before** ISCC puts a signed `ffmpeg.exe` inside
+      Setup.
 - [ ] Recreate the portable zip after signing, then confirm the exe inside it verifies.
 - [ ] Compile the installer, then sign it:
       ```powershell
       signtool sign /sha1 <THUMBPRINT> /fd SHA256 /tr <TIMESTAMP_URL> /td SHA256 `
         target\qt-package\FerrousStudio-Qt-<version>-Setup.exe
       ```
-- [ ] Do **not** sign the zip; publish its SHA-256 and the hash of the signed exe instead.
+- [ ] Do **not** sign the zip; publish its SHA-256 and the hashes of the signed exe (and of
+      `ffmpeg.exe`, signed or not) instead.
 - [ ] Leave Qt and KDDockWidgets DLLs as shipped. Never hash-lock, anti-tamper or block replacing
       them — that breaks the LGPLv3 obligation (`QT-LICENSING.md` §5).
 - [ ] Verify every signed file:
       ```powershell
       signtool verify /pa /v target\qt-package\FerrousStudio-Qt\ferrous_qt.exe
+      signtool verify /pa /v target\qt-package\FerrousStudio-Qt\ffmpeg.exe   # only if signed
       signtool verify /pa /v target\qt-package\FerrousStudio-Qt-<version>-Setup.exe
       ```
       Pass: `Successfully verified` and a timestamp is shown. Repeat on a clean machine after
@@ -315,8 +418,9 @@ over weeks. Never tell users to disable SmartScreen or add an exclusion.
 
 The RC is a **commit**, not a folder. After it is cut:
 
-- only these may change: a blocker fix (with its own commit and a re-run of §2 steps 1–6),
-  documentation that is wrong about the build, the version string, and the hashes;
+- only these may change: a blocker fix (with its own commit and a re-run of §2 steps 1–6,
+  including 4a payload parity, 4b pipeline budget and 5a bundled FFmpeg), documentation that is
+  wrong about the build, the version string, and the hashes;
 - no dependency bumps, no Qt/KDDW/WebView2 version changes, no refactors, no new panels, no
   performance work, no doc restructuring;
 - every artifact is rebuilt from the frozen commit and re-hashed; a previously built zip is never
@@ -330,17 +434,27 @@ If the freeze cannot hold, cut a new RC and re-run the checklist. Do not patch t
 All must be yes. The owner signs this list before anything is uploaded.
 
 - [ ] Tree clean at the frozen commit; every artifact built from it.
-- [ ] Steps 1–6 green; the installer compiled from the final payload.
+- [ ] Steps 1–6 green, including 4a payload parity and 4b pipeline budget (six scenes); the
+      installer compiled from the final payload.
 - [ ] Hardware report read; every `ATTENTION` either fixed or written down as a known limit.
-- [ ] Validation day: blocks 1–7 no failures, block 8 done manually (or its skip recorded).
-- [ ] Qt CI green with `qt-deploy-check` passed.
-- [ ] Install / launch / uninstall on a clean VM: shortcuts, Add/Remove entry, running guard,
-      defaults keep user data, `/CLEAN=1` removes only the listed paths, recordings untouched.
+- [ ] Validation day: blocks 1–7 no failures, block 8's recording half passed by the Qt soak and its
+      stream half run manually (or the skip recorded).
+- [ ] Qt CI green with payload parity and `qt-deploy-check` passed.
+- [ ] Install / launch / uninstall on a clean VM, **per user by default** (no elevation,
+      `%LOCALAPPDATA%\Programs\...`; repeat with `/ALLUSERS` for the all-users path): shortcuts,
+      Add/Remove entry, running guard, defaults keep user data, `/CLEAN=1` removes only the listed
+      paths, recordings untouched. The full acceptance script is in `QT-INSTALLER.md`.
 - [ ] Coexistence: install both shells, run both, uninstall each; the other still works.
 - [ ] `SHA256SUMS` matches the uploaded files; the note quotes the same hashes.
-- [ ] Licence payload present: `licenses/` (Qt LGPL/GPL, KDDW), `THIRD-PARTY-NOTICES.md`,
-      `LICENSE`; no GPL-only Qt module staged; corresponding source / source offer decided.
-- [ ] §6 blurb reviewed and the known limits match §1.2.
+- [ ] Licence payload present: `licenses/` (Qt LGPL/GPL, KDDW, `ffmpeg-LICENSE.txt`),
+      `THIRD-PARTY-NOTICES.md`, `LICENSE`; no GPL-only Qt module staged; corresponding source /
+      source offer decided, including the FFmpeg GPL source offer.
+- [ ] §6 blurb reviewed; its limits match §1.2 and `KNOWN-ISSUES.md`, and no bullet claims a §1.2
+      item.
+- [ ] Bundled FFmpeg verified (Step 5a): staged `ffmpeg -version` names
+      `N-129398-gbfce5ca571`, its SHA-256 is recorded, and `licenses/ffmpeg-LICENSE.txt` is
+      present. The signing choice for `ffmpeg.exe` is recorded (§4.1). The launch/Start gap is still
+      listed as KI-15, not claimed fixed.
 - [ ] Signing decision recorded: shipped signed, or shipped unsigned with the warning text (§4.2).
 - [ ] Rollback artifacts from the previous build kept and hashed.
 - [ ] Owner approval recorded for the exact file list being published.
@@ -367,8 +481,8 @@ Then, if the new build must be withdrawn:
 Ask for all of these in one message, not a screenshot:
 
 - **View → Save diagnostics…** output (`diagnostics-YYYYMMDD-HHMMSS.zip`). It contains redacted
-  settings/state, the env allow-list and a manifest; the log tail appears only after the log-path
-  change is committed. It never uploads; ask the user to attach it.
+  settings/state, the env allow-list, a manifest and the engine log tail (`logs\<name>.tail.txt`,
+  since `6bcce9b`). It never uploads; ask the user to attach it.
 - The engine log and rotations: `%LOCALAPPDATA%\Ferrous\logs\ferrous-studio.log`, `.1.log`,
   `.2.log`, `.3.log`.
 - Crash files if present: `%APPDATA%\Ferrous Studio\native-crash.txt` and `crash-*.txt`.
@@ -395,30 +509,34 @@ find it. Replace `<version>`, `<date>` and the link.
 > - Scenes and engine settings are not saved between runs. Settings last until you exit; save a
 >   Settings preset if you need to reproduce them. The dock layout, TikTok settings, VST3 state and
 >   presets do persist.
-> - Nothing is migrated from the old app.
+> - The first run can import settings and the scene collection from the old app. The old dock
+>   layout is listed but not applied, so the Qt workspace stays as it was.
 > - Add Source offers Color, Test Pattern, Display Capture and Application Audio only. There is no
 >   Window, Game, Camera, Media, Text or Browser source.
 > - The preview is output only: move and scale a source from Properties, not by dragging.
+> - The vertical canvas is a schematic placement editor; there is no live vertical preview.
 > - VST3 plugins are hosted and editable, but no audio is routed through them.
 > - Multiview and projectors are configuration and preview only; there is no multiview output.
 > - No templates, scene doctor, loudness advice, watchdog incidents, stream-key validation,
 >   automation, chat rules or update check. The libraries exist; the panels do not.
 > - HDR and 10-bit are out of scope. Everything is SDR 8-bit.
 > - A GPU reset or driver update is not recovered automatically; restart the app.
-> - FFmpeg is not bundled: install it and add it to PATH (or set Settings → Advanced → FFmpeg
->   path) before recording or streaming.
+> - FFmpeg ships with this build (a pinned GPL build; `ffprobe` is not included). If the binary is
+>   missing or quarantined, Record and Stream still fail only after you press Start: run View →
+>   Pre-flight checks before recording.
 > - The dock library cannot reorder tabs or use side bars, and a floating dock has its own scene
 >   graph.
-> - The shell does not register global hotkeys, does not start the remote-control server, and the
->   Soundboard plays no audio.
-> - Diagnostics bundles carry no log tail in this build (once the log-path change lands, they will).
+> - Global hotkeys cannot implement key-up, so a Soundboard Hold pad fires once; remote control is
+>   plain `ws://` without Studio Mode; the Soundboard plays no audio.
 > - Windows may warn on first run because the build is new; check the published SHA-256 before
 >   running it.
 >
 > Report a problem with **View → Save diagnostics…** and attach the zip. Never post a stream key.
+> The known-issues page names each limit and how to work around it; quote its ID when you report.
 
-When the working-tree items in §1.1 land, delete the matching bullet (mixer solo/master/loudness
-and the diagnostics log tail) rather than leaving the note out of date.
+Point testers at [KNOWN-ISSUES.md](KNOWN-ISSUES.md): it is the page they read and quote (`F-01`,
+`KI-15`, …), and §5 there is the hotfix rule below. Keep the note and that page in step: if a limit
+changes there, change it here in the same commit, and never add a capability that is not in §1.1.
 
 ## 7. Post-release: the first 48 hours
 
@@ -427,8 +545,8 @@ and the diagnostics log tail) rather than leaving the note out of date.
 | Crash and error review | +4 h, +24 h, +48 h | `%LOCALAPPDATA%\Ferrous\logs\ferrous-studio.log` + rotations; `native-crash.txt`, `crash-*.txt` | isolated errors tied to a plugin or a driver | any crash on launch, a repeat crash with the same last log line, a crash after a clean start with the default layout |
 | Real-stream health (watchdog substitute) | after each report | user's Stats/Performance numbers and the log's `perf:`/`pipe/frame` lines | fps near target, zero encoder drops, no reconnect beyond a network blip | fps below 90 % of target for 3 s, more than 5 encoder drops/min, repeated GPU stalls, render overrun, unexplained `skipped_frames` |
 | A/V and recording integrity | first reports | recordings + `ffprobe` numbers | duration matches the session, A/V delta < 0.5 s, missing frames < 0.1 % | a file that does not finalise after `IDLE`, missing audio, drift beyond the threshold |
-| Install / uninstall | first 20 reports | user reports, installer log | SmartScreen "More info → Run anyway"; a WebView2 notice; a VC++ task on a clean Win10 | setup refuses with files missing, uninstall deletes anything outside the published list, recordings or classic-app data lost, uninstall leaves the app registered |
-| Licence / payload | +48 h | packaged folder on a user machine | `licenses/`, notices and `LICENSE` present | missing licence text, a GPL-only Qt module, a Qt DLL replaced by policy rather than by the user |
+| Install / uninstall | first 20 reports | user reports, installer log | SmartScreen "More info → Run anyway"; a WebView2 notice; a VC++ redistributable note (per-user) or task (all-users) on a clean Win10 | setup refuses with files missing, uninstall deletes anything outside the published list, recordings or classic-app data lost, uninstall leaves the app registered |
+| Licence / payload | +48 h | packaged folder on a user machine | `licenses/` (including `ffmpeg-LICENSE.txt`), notices and `LICENSE` present | missing licence text, a GPL-only Qt module, an FFmpeg section or source offer missing from the notices, a Qt DLL replaced by policy rather than by the user |
 
 **Force a hotfix** (same branch, same checklist, new version, no new features) for any of:
 
@@ -444,6 +562,10 @@ and the diagnostics log tail) rather than leaving the note out of date.
 Do **not** hotfix: cosmetic docking, a missing post-beta panel, KDDW tab order or side bars, a
 missing per-source cost, or any §1.2 item. Document those and keep the version stable.
 
+This is the same rule as [KNOWN-ISSUES.md](KNOWN-ISSUES.md) §5, which is the tester-facing copy; if
+the two disagree, fix both in the same commit. A report that matches a fixed row in
+`KNOWN-ISSUES.md` §1 is a retest request on the current build, not a hotfix.
+
 ## 8. Decisions the owner must make before an RC
 
 1. **Version scheme.** The workspace version is currently 1.1.6 and is shared with the egui
@@ -454,14 +576,20 @@ missing per-source cost, or any §1.2 item. Document those and keep the version 
    whether a Qt release workflow is written before the beta or the upload stays manual.
 3. **Certificate.** Signing is fully blocked (§4). Buy/borrow a certificate and a timestamp URL, or
    ship unsigned with the §4.2 wording. This decides what the download page says.
-4. **FFmpeg.** The payload has none, so record/stream fail out of the box. Bundle a build (as the
-   egui installer does), link to one, or make "install FFmpeg" a first-run blocker. Pre-flight
-   already reports it; that is not the same as shipping it.
-5. **Scope of the freeze.** The mixer solo/master/device-switch/loudness work and the diagnostics
-   log tail are wired but uncommitted. Ship them (commit, retest, update `USER-GUIDE.md`, which
-   still says they are absent) or hold them for the next beta. Do not ship a half-committed tree.
+4. **FFmpeg — decided; one open sub-choice.** The owner accepted option A on 2026-12-04: bundle
+   the pinned `ffmpeg.exe` from [FFMPEG-STRATEGY.md](FFMPEG-STRATEGY.md). Packaging, the installer
+   guard, the licence staging and the parity check implement it; the binary is 165.0 MiB, the zip
+   98.5 → 168.3 MB and the installer 61.2 → 106.6 MB. **The gap is separate and still open:**
+   pre-flight never runs at launch and Start is not gated, so a missing or quarantined binary
+   surfaces only after Record or Stream is pressed (`FFMPEG-STRATEGY.md` §4). That is a code change,
+   not a packaging decision, and it is not fixed here. Open sub-choice: sign the third-party binary
+   with the payload or publish its hash unsigned (§4.1).
+5. **Scope of the freeze.** The tree is not clean at the time of writing: it carries uncommitted
+   `ui-qt/**` and `crates/**` work from other tasks. Name the commit to ship, decide what lands
+   before it, and commit it. Do not ship a half-committed tree.
 6. **GPU budget.** `GPU-BUDGET.md` is binding and still lists "needs proof" items; if the release
    note makes any performance claim, it needs a measured before/after from `render_bench`,
-   `pipeline-budget.ps1` or `gpu-probe.ps1`.
-7. **Licence source offer.** Decide the corresponding-source location for this exact tag and Qt
-   pin before publishing (`QT-LICENSING.md` §5), not after a request arrives.
+   `pipeline-budget.ps1` (the six-scene gate, §2 step 4b) or `gpu-probe.ps1`.
+7. **Licence source offer.** Decide the corresponding-source location for this exact tag, Qt pin
+   and FFmpeg build before publishing (`QT-LICENSING.md` §5, `FFMPEG_SOURCE.md`), not after a
+   request arrives.
