@@ -5211,9 +5211,118 @@ ApplicationWindow {
                         console.warn("[verify] gpu older engine quiet FAILED")
                     // Hand the state back to the live 1 Hz fold for the teardown.
                     sharedPreview.verifyReleaseGpuHold()
-                    verifyTimer.stop()
-                    Qt.quit()
                 }
+                break
+            case 265:
+                // ---- UI-REFRESH Phase 2: Settings Video (scene transitions) --
+                Theme.style = Theme.Style.Graphite
+                Theme.glassLevel = 2
+                settingsDialog.openDialog()
+                settingsDialog.selectTab("video")
+                break
+            case 266:
+                dockLayout.captureRoot(verifyDir + "/261-settings-video-graphite.png")
+                console.log("[verify] settings video graphite: open:", settingsDialog.visible,
+                            "| tab:", settingsDialog.activeTabId,
+                            "| collection transition:",
+                            JSON.stringify(settingsDialog.collectionTransition))
+                Theme.style = Theme.Style.Glass
+                break
+            case 267:
+                dockLayout.captureRoot(verifyDir + "/262-settings-video-glass.png")
+                Theme.style = Theme.Style.Broadcast
+                break
+            case 268:
+                dockLayout.captureRoot(verifyDir + "/263-settings-video-broadcast.png")
+                settingsDialog.closeDialog()
+                Theme.style = Theme.Style.Graphite
+                Theme.glassLevel = 2
+                settingsDialog.openDialog()
+                settingsDialog.selectTab("advanced")
+                break
+            case 269:
+                dockLayout.captureRoot(verifyDir + "/270-settings-advanced-graphite.png")
+                settingsDialog.closeDialog()
+                // ---- per-scene override dialog (collection default shown) ----
+                scenesPanel.openSceneTransition(scenesPanel.selectedIndex)
+                break
+            case 270:
+                dockLayout.captureRoot(verifyDir + "/264-scene-transition-graphite.png")
+                Theme.style = Theme.Style.Glass
+                break
+            case 271:
+                dockLayout.captureRoot(verifyDir + "/265-scene-transition-glass.png")
+                Theme.style = Theme.Style.Broadcast
+                break
+            case 272:
+                dockLayout.captureRoot(verifyDir + "/266-scene-transition-broadcast.png")
+                Theme.style = Theme.Style.Graphite
+                Theme.glassLevel = 2
+                scenesPanel.closeSceneTransition()
+                // Collection transition: write Fade/450 and read it back.
+                console.log("[verify] transition collection write:",
+                            settingsDialog.setCollectionTransitionForVerify(
+                                { "kind": { "kind": "fade" }, "duration_ms": 450 }))
+                engineBridge.refreshCollection()
+                {
+                    const doc = JSON.parse(engineBridge.collectionJson)
+                    console.log("[verify] transition collection persisted:",
+                                JSON.stringify(doc.transition),
+                                "| status:", engineBridge.collectionStatus)
+                }
+                // Per-scene override wins over the default...
+                console.log("[verify] transition scene write:",
+                            scenesPanel.openSceneTransitionForVerify(
+                                scenesPanel.selectedIndex,
+                                { "kind": { "kind": "swipe", "direction": "Left" },
+                                  "duration_ms": 200 }))
+                engineBridge.refreshCollection()
+                {
+                    const doc = JSON.parse(engineBridge.collectionJson)
+                    const scene = doc.scenes[scenesPanel.selectedIndex]
+                    console.log("[verify] transition scene persisted:",
+                                scene !== undefined ? JSON.stringify(scene.transition) : "-",
+                                "| default:", JSON.stringify(doc.transition))
+                }
+                break
+            case 273:
+                // ...and "Use collection default" clears it again.
+                console.log("[verify] transition scene clear:",
+                            scenesPanel.applySceneTransitionForVerify(
+                                scenesPanel.selectedIndex, true, null))
+                engineBridge.refreshCollection()
+                {
+                    const doc = JSON.parse(engineBridge.collectionJson)
+                    const scene = doc.scenes[scenesPanel.selectedIndex]
+                    console.log("[verify] transition scene cleared:",
+                                scene !== undefined && scene.transition === undefined,
+                                "| keys:", scene !== undefined
+                                          ? Object.keys(scene).join(",") : "-",
+                                "| default:", JSON.stringify(doc.transition))
+                }
+                scenesPanel.closeSceneTransition()
+                scenesPanel.beginRenameSelected()
+                break
+            case 274:
+                dockLayout.captureRoot(verifyDir + "/267-rename-graphite.png")
+                Theme.style = Theme.Style.Glass
+                break
+            case 275:
+                dockLayout.captureRoot(verifyDir + "/268-rename-glass.png")
+                Theme.style = Theme.Style.Broadcast
+                break
+            case 276:
+                dockLayout.captureRoot(verifyDir + "/269-rename-broadcast.png")
+                scenesPanel.closeRename()
+                Theme.style = Theme.Style.Graphite
+                Theme.glassLevel = 2
+                break
+            case 277:
+                console.log("[verify] verify done (phase 2) | settings:",
+                            settingsDialog.visible,
+                            "| scene transition dialog:", scenesPanel.transitionDialogOpen)
+                verifyTimer.stop()
+                Qt.quit()
                 break
             }
             root.verifyStep += 1

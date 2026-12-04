@@ -26,7 +26,7 @@ Item {
     signal committed(real value)
 
     implicitWidth: 168
-    implicitHeight: 26
+    implicitHeight: Theme.controlMd
     readonly property real stepScale: Math.max(1, Math.round(6 / Math.max(1, step)))
 
     function textFor(v) {
@@ -82,6 +82,14 @@ Item {
             field.text = textFor(value)
     }
 
+    Rectangle {
+        anchors.fill: parent
+        radius: Theme.radiusControl
+        color: Theme.surface
+        border.width: field.activeFocus ? Theme.focusWidth : Theme.borderWidth
+        border.color: field.activeFocus ? Theme.accent : Theme.border
+    }
+
     RowLayout {
         anchors.fill: parent
         spacing: 0
@@ -90,8 +98,7 @@ Item {
         Rectangle {
             Layout.preferredWidth: 14
             Layout.fillHeight: true
-            color: gripHover.hovered ? Theme.hoverSurface : Theme.surface
-            radius: Theme.radiusSm
+            color: gripHover.hovered ? Theme.hoverSurface : "transparent"
             opacity: root.readOnly ? 0.4 : 1
 
             HoverHandler {
@@ -140,9 +147,9 @@ Item {
         }
 
         Rectangle {
-            Layout.preferredWidth: 1
+            Layout.preferredWidth: Theme.dividerWidth
             Layout.fillHeight: true
-            color: Theme.border
+            color: Theme.lineSoft
         }
 
         TextField {
@@ -153,7 +160,7 @@ Item {
             selectByMouse: true
             horizontalAlignment: Text.AlignRight
             font.family: Theme.monoFont
-            font.pixelSize: Theme.fontMeta
+            font.pixelSize: Theme.fontTable
             color: Theme.text
             leftPadding: 6
             rightPadding: 4
@@ -195,8 +202,7 @@ Item {
             Rectangle {
                 width: parent.width
                 height: parent.height / 2
-                color: upHover.hovered ? Theme.hoverSurface : Theme.surface
-                radius: Theme.radiusSm
+                color: upHover.hovered ? Theme.hoverSurface : "transparent"
 
                 Text {
                     anchors.centerIn: parent
@@ -213,8 +219,7 @@ Item {
             Rectangle {
                 width: parent.width
                 height: parent.height / 2
-                color: downHover.hovered ? Theme.hoverSurface : Theme.surface
-                radius: Theme.radiusSm
+                color: downHover.hovered ? Theme.hoverSurface : "transparent"
 
                 Text {
                     anchors.centerIn: parent

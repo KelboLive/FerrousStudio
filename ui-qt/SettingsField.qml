@@ -316,20 +316,22 @@ Item {
     Column {
         id: content
         width: parent.width
+        topPadding: Theme.space2
+        bottomPadding: Theme.space2
         spacing: Theme.space2
 
         RowLayout {
             width: parent.width
-            spacing: Theme.space3
+            spacing: Theme.space4
 
             Text {
-                Layout.preferredWidth: root.wideKind ? 0 : 196
+                Layout.preferredWidth: root.wideKind ? 0 : 200
                 visible: !root.wideKind
                 Layout.alignment: Qt.AlignVCenter
                 text: root.field.label !== undefined ? root.field.label : root.field.path
                 color: Theme.muted
                 font.family: Theme.uiFont
-                font.pixelSize: Theme.fontMeta
+                font.pixelSize: Theme.fontBody
                 wrapMode: Text.WordWrap
                 elide: Text.ElideRight
                 maximumLineCount: 2
@@ -337,14 +339,14 @@ Item {
 
             Rectangle {
                 visible: root.field.affects === "restart" && !root.wideKind
-                Layout.preferredWidth: 48
-                Layout.preferredHeight: 12
-                radius: 3
+                Layout.preferredWidth: 54
+                Layout.preferredHeight: 18
+                radius: Theme.radiusBadge
                 color: Theme.accentSoft
 
                 Text {
                     anchors.centerIn: parent
-                    text: "RESTART"
+                    text: qsTr("RESTART")
                     color: Theme.accent
                     font.family: Theme.monoFont
                     font.pixelSize: Theme.fontMicro
@@ -353,13 +355,11 @@ Item {
             }
 
             // ---------------------------------------------------- bool
-            CheckBox {
+            FerrousCheck {
                 id: boolCheck
                 visible: root.field.kind === "bool"
                 Layout.fillWidth: true
-                font.family: Theme.uiFont
-                font.pixelSize: Theme.fontMeta
-                text: checked ? "On" : "Off"
+                text: checked ? qsTr("On") : qsTr("Off")
                 enabled: !root.loading
                 onToggled: root.writeValue(checked)
             }
@@ -369,6 +369,7 @@ Item {
                 id: numberSpin
                 visible: root.field.kind === "int" || root.field.kind === "float"
                 Layout.preferredWidth: 172
+                implicitHeight: Theme.controlMd
                 unit: root.unit
                 onCommitted: function (value) { root.writeValue(value) }
             }
@@ -379,26 +380,11 @@ Item {
                 Layout.fillWidth: true
                 spacing: Theme.space3
 
-                TextField {
+                FerrousField {
                     id: textField
                     Layout.fillWidth: true
-                    implicitHeight: 26
-                    selectByMouse: true
                     echoMode: root.isSecret ? TextInput.Password : TextInput.Normal
-                    placeholderText: root.isSecret ? "Secret value" : ""
-                    font.family: Theme.uiFont
-                    font.pixelSize: Theme.fontMeta
-                    color: Theme.text
-                    leftPadding: 8
-                    rightPadding: 8
-                    topPadding: 0
-                    bottomPadding: 0
-                    background: Rectangle {
-                        color: Theme.surface
-                        radius: Theme.radiusSm
-                        border.width: 1
-                        border.color: textField.activeFocus ? Theme.accent : Theme.border
-                    }
+                    placeholderText: root.isSecret ? qsTr("Secret value") : ""
                     onEditingFinished: {
                         if (!root.loading)
                             root.writeValue(text)
@@ -407,23 +393,23 @@ Item {
 
                 FerrousButton {
                     visible: root.field.kind === "path"
-                    text: "Browse…"
+                    text: qsTr("Browse…")
                     compact: true
                     onClicked: root.browsePath()
                 }
 
                 Rectangle {
                     visible: root.isSecret
-                    width: 30
+                    width: 34
                     height: 20
-                    radius: 4
+                    radius: Theme.radiusBadge
                     color: Theme.accentSoft
-                    border.width: 1
+                    border.width: Theme.borderWidth
                     border.color: Theme.accentDim
 
                     Text {
                         anchors.centerIn: parent
-                        text: "KEY"
+                        text: qsTr("KEY")
                         color: Theme.accent
                         font.family: Theme.monoFont
                         font.pixelSize: Theme.fontMicro
@@ -432,33 +418,15 @@ Item {
             }
 
             // ---------------------------------------------------- enum
-            ComboBox {
+            FerrousCombo {
                 id: enumCombo
                 visible: root.field.kind === "enum" && root.hasOptions
                 Layout.fillWidth: true
-                implicitHeight: 26
-                leftPadding: 8
-                rightPadding: 8
-                font.family: Theme.uiFont
-                font.pixelSize: Theme.fontMeta
                 model: {
                     var names = []
                     for (var i = 0; i < root.options.length; ++i)
                         names.push(root.options[i].name)
                     return names
-                }
-                background: Rectangle {
-                    color: Theme.surface
-                    radius: Theme.radiusSm
-                    border.width: 1
-                    border.color: enumCombo.activeFocus ? Theme.accent : Theme.border
-                }
-                contentItem: Text {
-                    text: enumCombo.displayText
-                    color: Theme.text
-                    font: enumCombo.font
-                    elide: Text.ElideRight
-                    verticalAlignment: Text.AlignVCenter
                 }
                 onActivated: function (index) {
                     if (!root.loading)
@@ -470,23 +438,12 @@ Item {
             // The schema names the source but the config service does not
             // enumerate it, so this is an editable field rather than an
             // invented list.
-            ComboBox {
+            FerrousCombo {
                 id: sourceCombo
                 visible: root.field.kind === "enum" && !root.hasOptions
                 Layout.fillWidth: true
-                implicitHeight: 26
                 editable: true
-                leftPadding: 8
-                rightPadding: 8
-                font.family: Theme.uiFont
-                font.pixelSize: Theme.fontMeta
                 model: [""]
-                background: Rectangle {
-                    color: Theme.surface
-                    radius: Theme.radiusSm
-                    border.width: 1
-                    border.color: sourceCombo.activeFocus ? Theme.accent : Theme.border
-                }
                 onAccepted: {
                     if (!root.loading)
                         root.writeValue(sourceCombo.editText)
@@ -513,13 +470,11 @@ Item {
                     property int mask: 0
                     model: root.options
 
-                    CheckBox {
+                    FerrousCheck {
                         required property var modelData
                         text: modelData.name
                         checked: (maskRepeater.mask & Number(modelData.value)) !== 0
                         enabled: !root.loading
-                        font.family: Theme.uiFont
-                        font.pixelSize: Theme.fontMeta
                         onToggled: root.toggleMask(Number(modelData.value), checked)
                     }
                 }
@@ -531,17 +486,16 @@ Item {
                 Layout.fillWidth: true
                 spacing: Theme.space3
 
-                CheckBox {
+                FerrousCheck {
                     id: sizeSwitch
-                    text: "Enabled"
-                    font.family: Theme.uiFont
-                    font.pixelSize: Theme.fontMeta
+                    text: qsTr("Enabled")
                     onToggled: root.commitSize()
                 }
 
                 SettingsDragSpin {
                     id: sizeWidth
                     Layout.preferredWidth: 130
+                    implicitHeight: Theme.controlMd
                     visible: sizeSwitch.checked
                     onCommitted: root.commitSize()
                 }
@@ -557,6 +511,7 @@ Item {
                 SettingsDragSpin {
                     id: sizeHeight
                     Layout.preferredWidth: 130
+                    implicitHeight: Theme.controlMd
                     visible: sizeSwitch.checked
                     onCommitted: root.commitSize()
                 }
@@ -570,13 +525,13 @@ Item {
 
                 Rectangle {
                     width: 42
-                    height: 24
-                    radius: Theme.radiusSm
+                    height: Theme.controlMd
+                    radius: Theme.radiusControl
                     color: {
                         root.tick
                         return root.rawValue() ? ("" + root.rawValue()) : "transparent"
                     }
-                    border.width: 1
+                    border.width: Theme.borderWidth
                     border.color: Theme.border
 
                     MouseArea {
@@ -586,27 +541,18 @@ Item {
                 }
 
                 FerrousButton {
-                    text: "Pick…"
+                    text: qsTr("Pick…")
                     compact: true
                     onClicked: colorDialog.open()
                 }
 
-                TextField {
+                FerrousField {
                     Layout.fillWidth: true
-                    implicitHeight: 24
                     text: {
                         root.tick
                         return root.rawValue() ? ("" + root.rawValue()) : ""
                     }
                     font.family: Theme.monoFont
-                    font.pixelSize: Theme.fontMeta
-                    color: Theme.text
-                    background: Rectangle {
-                        color: Theme.surface
-                        radius: Theme.radiusSm
-                        border.width: 1
-                        border.color: Theme.border
-                    }
                     onEditingFinished: root.writeValue(text)
                 }
             }
@@ -634,16 +580,16 @@ Item {
                     text: root.field.label !== undefined ? root.field.label : root.field.path
                     color: Theme.text
                     font.family: Theme.uiFont
-                    font.pixelSize: Theme.fontMeta
-                    font.bold: true
+                    font.pixelSize: Theme.fontBody
+                    font.weight: Font.DemiBold
                     wrapMode: Text.WordWrap
                 }
 
                 Rectangle {
                     visible: root.field.affects === "restart"
-                    Layout.preferredWidth: 48
-                    Layout.preferredHeight: 12
-                    radius: 3
+                    Layout.preferredWidth: 54
+                    Layout.preferredHeight: 18
+                    radius: Theme.radiusBadge
                     color: Theme.accentSoft
 
                     Text {
@@ -701,12 +647,12 @@ Item {
                     selectByMouse: true
                     wrapMode: TextEdit.Wrap
                     font.family: Theme.monoFont
-                    font.pixelSize: Theme.fontMicro
+                    font.pixelSize: Theme.fontMeta
                     color: Theme.text
                     background: Rectangle {
                         color: Theme.surface
-                        radius: Theme.radiusSm
-                        border.width: 1
+                        radius: Theme.radiusControl
+                        border.width: Theme.borderWidth
                         border.color: Theme.border
                     }
                 }
@@ -735,8 +681,8 @@ Item {
                         Layout.fillWidth: true
                         text: root.field.help !== undefined ? root.field.help : ""
                         color: Theme.faint
-                        font.family: Theme.monoFont
-                        font.pixelSize: Theme.fontMicro
+                        font.family: Theme.uiFont
+                        font.pixelSize: Theme.fontMeta
                         wrapMode: Text.WordWrap
                     }
                 }
@@ -752,7 +698,9 @@ Item {
             text: root.field.help
             color: Theme.faint
             font.family: Theme.uiFont
-            font.pixelSize: Theme.fontMicro
+            font.pixelSize: Theme.fontMeta
+            lineHeight: 14
+            lineHeightMode: Text.FixedHeight
             wrapMode: Text.WordWrap
         }
 
@@ -762,7 +710,7 @@ Item {
             text: root.errorText()
             color: Theme.warn
             font.family: Theme.uiFont
-            font.pixelSize: Theme.fontMicro
+            font.pixelSize: Theme.fontMeta
             wrapMode: Text.WordWrap
         }
 
@@ -772,15 +720,14 @@ Item {
             text: root.warningText()
             color: Theme.muted
             font.family: Theme.uiFont
-            font.pixelSize: Theme.fontMicro
+            font.pixelSize: Theme.fontMeta
             wrapMode: Text.WordWrap
         }
 
         Rectangle {
             width: parent.width
-            height: 1
+            height: Theme.dividerWidth
             color: Theme.lineSoft
-            opacity: 0.5
         }
     }
 

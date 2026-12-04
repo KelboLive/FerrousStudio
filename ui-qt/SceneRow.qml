@@ -34,6 +34,7 @@ Item {
 
     signal clicked()
     signal doubleClicked()
+    signal contextRequested(real x, real y)
     signal dragCommitted(int from, int to)
 
     HoverHandler { id: hover }
@@ -176,7 +177,18 @@ Item {
         anchors.fill: parent
         anchors.leftMargin: 20
         cursorShape: Qt.PointingHandCursor
-        onClicked: row.clicked()
-        onDoubleClicked: row.doubleClicked()
+        acceptedButtons: Qt.LeftButton | Qt.RightButton
+        onClicked: function (mouse) {
+            if (mouse.button === Qt.LeftButton)
+                row.clicked()
+        }
+        onDoubleClicked: function (mouse) {
+            if (mouse.button === Qt.LeftButton)
+                row.doubleClicked()
+        }
+        onPressed: function (mouse) {
+            if (mouse.button === Qt.RightButton)
+                row.contextRequested(mouse.x + 20, mouse.y)
+        }
     }
 }

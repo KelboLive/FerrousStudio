@@ -17,18 +17,14 @@ import QtQuick.Layouts
 // and the dialog says so.
 //
 // Integer font.pixelSize only (Qt 6.8.3 qml.exe rejects fractional sizes).
-Popup {
+FerrousDialog {
     id: firstRunDialog
 
-    parent: Overlay.overlay
-    anchors.centerIn: parent
-    width: Math.max(560, Math.min(900, (parent ? parent.width : 900) - 48))
-    height: Math.max(420, Math.min(700, (parent ? parent.height : 700) - 48))
-    modal: true
-    dim: true
-    focus: true
-    padding: 0
-    closePolicy: Popup.CloseOnEscape
+    implicitWidth: 900
+    implicitHeight: 700
+    title: qsTr("Migrate from the classic Ferrous Studio app")
+    subtitle: qsTr("One-time import of your egui profile. Nothing is changed until you "
+                   + "press Import.")
     objectName: "firstRunDialog"
 
     readonly property bool applying: migrateBridge.importState === "converting"
@@ -77,17 +73,20 @@ Popup {
     }
 
     component SectionLabel: Text {
-        color: Theme.faint
+        color: Theme.text
         font.family: Theme.uiFont
-        font.pixelSize: Theme.fontMicro
-        font.letterSpacing: 1
+        font.pixelSize: Theme.fontMeta
+        font.weight: Font.DemiBold
+        font.letterSpacing: Theme.uppercaseHeaders ? 1.2 : 0
     }
 
     component Body: Text {
         width: parent ? parent.width : 0
         color: Theme.muted
         font.family: Theme.uiFont
-        font.pixelSize: Theme.fontMeta
+        font.pixelSize: Theme.fontBody
+        lineHeight: 16
+        lineHeightMode: Text.FixedHeight
         wrapMode: Text.WordWrap
     }
 
@@ -95,116 +94,74 @@ Popup {
         width: parent ? parent.width : 0
         color: Theme.faint
         font.family: Theme.monoFont
-        font.pixelSize: Theme.fontMicro
+        font.pixelSize: Theme.fontMeta
         elide: Text.ElideMiddle
     }
 
-    component Chip: Rectangle {
-        id: chip
-        property string label: ""
-        property color ink: Theme.muted
-        implicitWidth: chipText.implicitWidth + 14
-        implicitHeight: 20
-        radius: Theme.radiusSm
-        color: Theme.panelFill
-        border.width: 1
-        border.color: Theme.border
-
-        Text {
-            id: chipText
-            anchors.centerIn: parent
-            text: chip.label
-            color: chip.ink
-            font.family: Theme.monoFont
-            font.pixelSize: Theme.fontMicro
+    headerActions: [
+        FerrousButton {
+            text: qsTr("Close")
+            compact: true
+            onClicked: firstRunDialog.closeDialog()
         }
-    }
+    ]
 
-    background: Rectangle {
-        color: Theme.surface
-        radius: Theme.radius
-        border.width: 1
-        border.color: Theme.border
-    }
+    footerText: migrateBridge.importText !== ""
+                ? migrateBridge.importText
+                : firstRunDialog.applying
+                  ? qsTr("Working… this can take a few seconds.")
+                  : qsTr("Nothing is changed until you press Import. Skip is remembered.")
+    footerTextWarn: migrateBridge.importState === "failed"
 
-    contentItem: Item {
-        implicitWidth: 900
-        implicitHeight: 700
-
-        Column {
-            anchors.fill: parent
-            spacing: 0
-
-            // ------------------------------------------------------------ header
-            Item {
-                width: parent.width
-                height: 62
-
-                Column {
-                    anchors.left: parent.left
-                    anchors.leftMargin: 20
-                    anchors.verticalCenter: parent.verticalCenter
-                    spacing: Theme.space1
-
-                    Text {
-                        text: "Migrate from the classic Ferrous Studio app"
-                        color: Theme.text
-                        font.family: Theme.displayFont
-                        font.pixelSize: Theme.fontHeading
-                        font.bold: true
-                    }
-
-                    Text {
-                        text: "One-time import of your egui profile. Nothing is changed until you press Import."
-                        color: Theme.muted
-                        font.family: Theme.uiFont
-                        font.pixelSize: Theme.fontMeta
-                    }
-                }
-
-                Row {
-                    anchors.right: parent.right
-                    anchors.rightMargin: 16
-                    anchors.verticalCenter: parent.verticalCenter
-                    spacing: Theme.space3
-
-                    Chip {
-                        label: migrateBridge.available
-                               ? "migrate " + migrateBridge.abiVersion
-                               : "migration unavailable"
-                        ink: migrateBridge.available ? Theme.muted : Theme.warn
-                    }
-
-                    FerrousButton {
-                        text: "Close"
-                        compact: true
-                        onClicked: firstRunDialog.closeDialog()
-                    }
-                }
+    footerActions: [
+        FerrousButton {
+            text: qsTr("Skip for now")
+            compact: true
+            enabled: migrateBridge.available && !firstRunDialog.applying
+            onClicked: {
+                migrateBridge.skipNow()
+                firstRunDialog.closeDialog()
             }
+        },
+        FerrousButton {
+            visible: !firstRunDialog.finished
+            text: migrateBridge.importState === "converting"
+                  || migrateBridge.importState === "settings"
+                  || migrateBridge.importState === "collection"
+                  ? qsTr("Importing…") : qsTr("Import")
+            accent: true
+            implicitHeight: Theme.controlMd
+            enabled: migrateBridge.canImport
+            onClicked: migrateBridge.importNow()
+        },
+        FerrousButton {
+            visible: firstRunDialog.finished
+            text: qsTr("Close")
+            accent: migrateBridge.importState === "applied"
+            implicitHeight: Theme.controlMd
+            onClicked: firstRunDialog.closeDialog()
+        }
+    ]
 
-            Rectangle { width: parent.width; height: 1; color: Theme.lineSoft }
+    // -------------------------------------------------------------- body
+    ScrollView {
+        id: scroll
+        anchors.fill: parent
+        clip: true
+        contentWidth: availableWidth
+        ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
 
-            // -------------------------------------------------------------- body
-            ScrollView {
-                id: scroll
-                width: parent.width
-                height: parent.height - 62 - 1 - 78 - 1
-                clip: true
-                contentWidth: availableWidth
-                ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+        Item {
+            id: bodyHost
+            width: scroll.availableWidth
+            height: bodyColumn.height + 26
 
-                Item {
-                    id: bodyHost
-                    width: scroll.availableWidth
-                    height: bodyColumn.height + 26
-
-                    Column {
-                    id: bodyColumn
-                    x: 20
-                    y: 13
-                    width: parent.width - 40
-                    spacing: Theme.space3
+            Column {
+                id: bodyColumn
+                x: 20
+                y: 13
+                width: parent.width - 40
+                spacing: Theme.space3
 
                     // Unavailable note.
                     Rectangle {
@@ -460,13 +417,12 @@ Popup {
                             width: parent.width
                             spacing: Theme.space3
 
-                            CheckBox {
+                            FerrousCheck {
                                 id: settingsCheck
                                 checked: migrateBridge.wantSettings
                                 enabled: migrateBridge.settingsState === "ok"
                                          && !firstRunDialog.applying
-                                font.family: Theme.uiFont
-                                font.pixelSize: Theme.fontMeta
+                                font.pixelSize: Theme.fontBody
                                 text: "Settings"
                                 onToggled: migrateBridge.wantSettings = checked
                             }
@@ -493,13 +449,12 @@ Popup {
                             width: parent.width
                             spacing: Theme.space3
 
-                            CheckBox {
+                            FerrousCheck {
                                 id: collectionCheck
                                 checked: migrateBridge.wantCollection
                                 enabled: migrateBridge.collectionState === "ok"
                                          && !firstRunDialog.applying
-                                font.family: Theme.uiFont
-                                font.pixelSize: Theme.fontMeta
+                                font.pixelSize: Theme.fontBody
                                 text: "Scene collection"
                                 onToggled: migrateBridge.wantCollection = checked
                             }
@@ -548,7 +503,7 @@ Popup {
                                 width: parent.width - 20
                                 spacing: Theme.space1
 
-                                CheckBox {
+                                FerrousCheck {
                                     id: overwriteCheck
                                     checked: migrateBridge.overwriteConfirmed
                                     enabled: !firstRunDialog.applying
@@ -844,85 +799,5 @@ Popup {
                 }
             }
 
-            Rectangle { width: parent.width; height: 1; color: Theme.lineSoft }
-
-            // ------------------------------------------------------------ footer
-            Item {
-                width: parent.width
-                height: 78
-
-                Column {
-                    anchors.left: parent.left
-                    anchors.leftMargin: 20
-                    anchors.right: importRow.left
-                    anchors.rightMargin: 12
-                    anchors.verticalCenter: parent.verticalCenter
-                    spacing: Theme.space1
-
-                    Text {
-                        width: parent.width
-                        text: migrateBridge.importText !== ""
-                              ? migrateBridge.importText
-                              : firstRunDialog.applying
-                                ? "Working… this can take a few seconds."
-                                : "Nothing is changed until you press Import. Skip is remembered."
-                        color: migrateBridge.importState === "failed" ? Theme.rec
-                              : migrateBridge.importState === "applied" ? Theme.ok
-                                                                        : Theme.faint
-                        font.family: Theme.uiFont
-                        font.pixelSize: Theme.fontMicro
-                        wrapMode: Text.WordWrap
-                        maximumLineCount: 2
-                        elide: Text.ElideRight
-                    }
-
-                    Text {
-                        width: parent.width
-                        text: "The classic files are only read; the plan is redacted."
-                        color: Theme.faint
-                        font.family: Theme.monoFont
-                        font.pixelSize: Theme.fontMicro
-                        elide: Text.ElideRight
-                    }
-                }
-
-                Row {
-                    id: importRow
-                    anchors.right: parent.right
-                    anchors.rightMargin: 20
-                    anchors.verticalCenter: parent.verticalCenter
-                    spacing: Theme.space3
-
-                    FerrousButton {
-                        text: "Skip for now"
-                        compact: true
-                        enabled: migrateBridge.available && !firstRunDialog.applying
-                        onClicked: {
-                            migrateBridge.skipNow()
-                            firstRunDialog.closeDialog()
-                        }
-                    }
-
-                    FerrousButton {
-                        visible: !firstRunDialog.finished
-                        text: migrateBridge.importState === "converting"
-                              || migrateBridge.importState === "settings"
-                              || migrateBridge.importState === "collection"
-                              ? "Importing…" : "Import"
-                        accent: true
-                        enabled: migrateBridge.canImport
-                        opacity: enabled ? 1.0 : 0.45
-                        onClicked: migrateBridge.importNow()
-                    }
-
-                    FerrousButton {
-                        visible: firstRunDialog.finished
-                        text: "Close"
-                        accent: migrateBridge.importState === "applied"
-                        onClicked: firstRunDialog.closeDialog()
-                    }
-                }
-            }
-        }
-    }
 }
+

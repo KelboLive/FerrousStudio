@@ -13,7 +13,7 @@ import QtQuick.Layouts
 //
 // Type sizes are integers on purpose: Qt 6.8.3 qml.exe rejects fractional
 // font.pixelSize at load time.
-Popup {
+FerrousDialog {
     id: settingsDialog
 
     // Settings → "Migrate from the classic app…": the shell opens the first-run
@@ -34,16 +34,40 @@ Popup {
     readonly property int activeTabFieldCount: fieldCountForTab(activeTab)
     readonly property int activeAdvancedCount: advancedCountForTab(activeTab)
     readonly property bool searching: configBridge.searchQuery.trim() !== ""
+    // Task A: the scene collection's transition is engine data (SceneCollection),
+    // not part of ferrous.config.schema/1. It is read from collectionJson and
+    // written back through engineBridge.setCollectionJson (the Scenes/Sources
+    // path), so ProfileStore persists it like any other collection edit.
+    property var collectionTransition: ({ "kind": { "kind": "fade" },
+                                          "duration_ms": 300 })
 
-    parent: Overlay.overlay
-    anchors.centerIn: parent
-    width: Math.max(560, Math.min(720, (parent ? parent.width : 720) - 48))
-    height: Math.max(420, Math.min(590, (parent ? parent.height : 590) - 48))
-    modal: true
-    dim: true
-    focus: true
-    padding: 0
-    closePolicy: Popup.CloseOnEscape
+    function refreshCollectionTransition() {
+        try {
+            var doc = JSON.parse(engineBridge.collectionJson)
+            if (doc !== null && doc.transition !== undefined && doc.transition !== null)
+                collectionTransition = doc.transition
+        } catch (error) {
+            // Leave the last known value; the card shows the fallback summary.
+        }
+    }
+
+    // --verify: write the collection transition through the same editor path
+    // the Video card uses.
+    function setCollectionTransitionForVerify(value) {
+        return collectionTransitionEditor.applyCollection(value)
+    }
+
+    onAccepted: {
+        if (configBridge.canApply)
+            configBridge.apply()
+    }
+
+    // The shared modal surface (C13) owns the scrim, shadow, header and footer.
+    implicitWidth: 760
+    implicitHeight: 620
+    title: qsTr("Settings")
+    subtitle: configBridge.documentLive ? qsTr("Changes apply live.")
+                                        : qsTr("Showing schema defaults — the engine is not running.")
     objectName: "settingsDialog"
 
     onClosed: {
@@ -62,6 +86,7 @@ Popup {
         configBridge.searchQuery = ""
         searchField.text = ""
         configBridge.refreshPresets()
+        refreshCollectionTransition()
         open()
         forceActiveFocus()
     }
@@ -282,246 +307,334 @@ Popup {
         }
     }
 
-    background: Rectangle {
-        color: Theme.modalFill
-        radius: Theme.radius
-        border.width: 1
-        border.color: Theme.border
+    // A collection edit from elsewhere (Scenes/Sources, OBS import, the scene
+    // dialog) keeps the Video card's summary in step with the engine.
+    Connections {
+        target: engineBridge
+        function onCollectionChanged() {
+            settingsDialog.refreshCollectionTransition()
+        }
     }
 
-    contentItem: Item {
-        implicitWidth: 720
-        implicitHeight: 590
+    // Build metadata is a tooltip, not a header chip (C15).
+    headerActions: [
+        FerrousButton {
+            iconOnly: true
+            glyph: "\uE946"
+            Accessible.name: qsTr("Settings schema")
+            ToolTip.visible: hovered
+            ToolTip.text: "ferrous.config.schema/1 · config "
+                          + (configBridge.abiVersion !== "" ? configBridge.abiVersion
+                                                           : "unavailable")
+                          + " · " + configBridge.tabCount + " tabs · "
+                          + configBridge.fieldCount + " fields"
+            ToolTip.delay: 300
+        },
+        FerrousButton {
+            iconOnly: true
+            glyph: "\uE711"
+            Accessible.name: qsTr("Close Settings")
+            ToolTip.visible: hovered
+            ToolTip.text: qsTr("Close")
+            ToolTip.delay: 300
+            onClicked: settingsDialog.closeDialog()
+        }
+    ]
 
-        Column {
-            anchors.fill: parent
+    // Footer: the error summary stays clickable (it jumps to the field), then the
+    // three document actions; Apply is the only accent fill.
+    footerLead: [
+        Text {
+            visible: configBridge.errorCount > 0
+            text: configBridge.errorCount + " error"
+                  + (configBridge.errorCount === 1 ? "" : "s")
+            color: Theme.warn
+            font.family: Theme.uiFont
+            font.pixelSize: Theme.fontMeta
+            font.weight: Font.DemiBold
+        },
+        Row {
+            spacing: Theme.space3
+
+            Repeater {
+                model: configBridge.errors
+
+                Text {
+                    id: errorPath
+                    required property var modelData
+                    required property int index
+
+                    visible: index < 3
+                    text: modelData.path !== "" ? modelData.path : "document"
+                    color: Theme.warn
+                    font.family: Theme.monoFont
+                    font.pixelSize: Theme.fontMeta
+                    elide: Text.ElideRight
+                    width: Math.min(implicitWidth, 150)
+
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: settingsDialog.jumpToPath(errorPath.modelData.path)
+                    }
+                }
+            }
+        }
+    ]
+
+    footerActions: [
+        FerrousButton {
+            text: qsTr("Restore defaults")
+            implicitHeight: Theme.controlMd
+            enabled: !configBridge.busy
+            onClicked: {
+                configBridge.resetDefaults()
+                settingsDialog.lastActionText = "document reset to schema defaults"
+            }
+        },
+        FerrousButton {
+            text: qsTr("Revert")
+            implicitHeight: Theme.controlMd
+            enabled: configBridge.dirty && !configBridge.busy
+            onClicked: {
+                configBridge.revert()
+                settingsDialog.lastActionText = "edits reverted"
+            }
+        },
+        FerrousButton {
+            text: configBridge.applyState === "applying" ? qsTr("Applying…") : qsTr("Apply")
+            accent: true
+            implicitHeight: Theme.controlMd
+            enabled: configBridge.canApply
+            onClicked: {
+                settingsDialog.lastActionText = ""
+                configBridge.apply()
+            }
+        }
+    ]
+
+    footerText: settingsDialog.lastActionText !== ""
+                ? settingsDialog.lastActionText
+                : configBridge.applyText !== ""
+                  ? configBridge.applyText
+                  : configBridge.restartNotice !== ""
+                    ? configBridge.restartNotice
+                    : configBridge.errorCount === 0
+                      ? (configBridge.valid ? qsTr("All values valid · ") + configBridge.sourceText
+                                            : qsTr("Checking…"))
+                      : ""
+    footerTextWarn: configBridge.applyState === "failed"
+                    || configBridge.applyState === "refused"
+
+    ColumnLayout {
+        anchors.fill: parent
+        spacing: 0
+
+        // ------------------------------------------------------------ search
+        Item {
+            Layout.fillWidth: true
+            Layout.preferredHeight: 44
+
+            RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: Theme.space6
+                anchors.rightMargin: Theme.space6
+                spacing: Theme.space3
+
+                FerrousField {
+                    id: searchField
+                    Layout.fillWidth: true
+                    implicitHeight: Theme.controlMd
+                    placeholderText: qsTr("Search every tab — label, help, keywords or path")
+                    font.pixelSize: Theme.fontBody
+                    onTextChanged: {
+                        if (configBridge.searchQuery !== text)
+                            configBridge.searchQuery = text
+                    }
+                }
+
+                Text {
+                    visible: settingsDialog.searching
+                    text: configBridge.filteredFields.length + " match"
+                          + (configBridge.filteredFields.length === 1 ? "" : "es")
+                    color: Theme.muted
+                    font.family: Theme.monoFont
+                    font.pixelSize: Theme.fontMeta
+                }
+
+                FerrousButton {
+                    text: qsTr("Clear")
+                    compact: true
+                    enabled: searchField.text !== ""
+                    onClicked: {
+                        searchField.text = ""
+                        configBridge.searchQuery = ""
+                    }
+                }
+            }
+
+            Connections {
+                target: configBridge
+                function onSearchChanged() {
+                    if (configBridge.searchQuery === "" && searchField.text !== "")
+                        searchField.text = ""
+                }
+            }
+        }
+
+        Rectangle {
+            Layout.fillWidth: true
+            Layout.preferredHeight: Theme.dividerWidth
+            color: Theme.lineSoft
+        }
+
+        // -------------------------------------------------------------- body
+        RowLayout {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
             spacing: 0
+            enabled: !configBridge.busy
 
-            // ------------------------------------------------------------ header
-            Item {
-                width: parent.width
-                height: 50
+            // Tab rail: rows are tabs, not bordered buttons (C11). Selection is
+            // an 8 % accent fill plus a 2 px left bar; keyboard focus is a 2 px
+            // text ring inside the row, so both stay visible at once.
+            Rectangle {
+                Layout.preferredWidth: 148
+                Layout.fillHeight: true
+                color: Theme.chrome
 
                 Column {
                     anchors.left: parent.left
-                    anchors.leftMargin: 18
-                    anchors.verticalCenter: parent.verticalCenter
-                    spacing: Theme.space1
-
-                    Text {
-                        text: "Settings"
-                        color: Theme.text
-                        font.family: Theme.displayFont
-                        font.pixelSize: Theme.fontHeading
-                        font.bold: true
-                    }
-
-                    Text {
-                        text: "Generated from ferrous.config.schema/1  ·  "
-                              + configBridge.tabCount + " tabs  ·  "
-                              + configBridge.fieldCount + " fields"
-                        color: Theme.muted
-                        font.family: Theme.uiFont
-                        font.pixelSize: Theme.fontMicro
-                    }
-                }
-
-                Row {
                     anchors.right: parent.right
-                    anchors.rightMargin: 16
-                    anchors.verticalCenter: parent.verticalCenter
-                    spacing: Theme.space3
+                    anchors.top: parent.top
+                    anchors.topMargin: Theme.space3
+                    spacing: 0
 
-                    Rectangle {
-                        width: abiText.implicitWidth + 16
-                        height: 22
-                        radius: Theme.radiusSm
-                        color: Theme.panelFill
-                        border.width: 1
-                        border.color: Theme.border
+                    Repeater {
+                        id: railRepeater
+                        model: configBridge.tabs
 
-                        Text {
-                            id: abiText
-                            anchors.centerIn: parent
-                            text: "config " + (configBridge.abiVersion !== ""
-                                               ? configBridge.abiVersion : "unavailable")
-                            color: configBridge.available ? Theme.muted : Theme.warn
-                            font.family: Theme.monoFont
-                            font.pixelSize: Theme.fontMicro
-                        }
-                    }
+                        FerrousButton {
+                            required property var modelData
 
-                    FerrousButton {
-                        text: "Close"
-                        compact: true
-                        onClicked: settingsDialog.closeDialog()
-                    }
-                }
-            }
+                            width: parent.width
+                            height: 36
+                            text: modelData.label
+                            compact: true
+                            selected: settingsDialog.activeTabId === modelData.id
+                            activeFocusOnTab: true
+                            // NVDA: the rail is a tab list, and the current
+                            // tab is reported as selected.
+                            Accessible.role: Accessible.PageTab
+                            Accessible.name: modelData.label
+                            Accessible.selected: settingsDialog.activeTabId === modelData.id
+                            onClicked: settingsDialog.selectTab(modelData.id)
 
-            Rectangle {
-                width: parent.width
-                height: 1
-                color: Theme.lineSoft
-            }
-
-            // ------------------------------------------------------------ search
-            Item {
-                width: parent.width
-                height: 38
-
-                RowLayout {
-                    anchors.fill: parent
-                    anchors.leftMargin: 18
-                    anchors.rightMargin: 18
-                    spacing: Theme.space3
-
-                    TextField {
-                        id: searchField
-                        Layout.fillWidth: true
-                        implicitHeight: 26
-                        selectByMouse: true
-                        placeholderText: "Search every tab — label, help, keywords or path"
-                        font.family: Theme.uiFont
-                        font.pixelSize: Theme.fontMeta
-                        color: Theme.text
-                        leftPadding: 8
-                        rightPadding: 8
-                        topPadding: 0
-                        bottomPadding: 0
-                        background: Rectangle {
-                            color: Theme.panelFill
-                            radius: Theme.radiusSm
-                            border.width: 1
-                            border.color: searchField.activeFocus ? Theme.accent : Theme.border
-                        }
-                        onTextChanged: {
-                            if (configBridge.searchQuery !== text)
-                                configBridge.searchQuery = text
-                        }
-                    }
-
-                    Text {
-                        visible: settingsDialog.searching
-                        text: configBridge.filteredFields.length + " match"
-                              + (configBridge.filteredFields.length === 1 ? "" : "es")
-                        color: Theme.muted
-                        font.family: Theme.monoFont
-                        font.pixelSize: Theme.fontMicro
-                    }
-
-                    FerrousButton {
-                        text: "Clear"
-                        compact: true
-                        enabled: searchField.text !== ""
-                        onClicked: {
-                            searchField.text = ""
-                            configBridge.searchQuery = ""
-                        }
-                    }
-                }
-
-                Connections {
-                    target: configBridge
-                    function onSearchChanged() {
-                        if (configBridge.searchQuery === "" && searchField.text !== "")
-                            searchField.text = ""
-                    }
-                }
-            }
-
-            Rectangle {
-                width: parent.width
-                height: 1
-                color: Theme.lineSoft
-            }
-
-            // -------------------------------------------------------------- body
-            RowLayout {
-                width: parent.width
-                height: 375
-                spacing: 0
-                enabled: !configBridge.busy
-
-                // Tab rail: one button per schema tab.
-                Rectangle {
-                    Layout.preferredWidth: 138
-                    Layout.fillHeight: true
-                    color: Theme.chrome
-
-                    Column {
-                        anchors.left: parent.left
-                        anchors.right: parent.right
-                        anchors.top: parent.top
-                        anchors.margins: 8
-                        spacing: Theme.space1
-
-                        Repeater {
-                            id: railRepeater
-                            model: configBridge.tabs
-
-                            FerrousButton {
-                                required property var modelData
-
-                                width: parent.width
-                                height: 32
+                            contentItem: Text {
                                 text: modelData.label
-                                compact: true
-                                selected: settingsDialog.activeTabId === modelData.id
-                                // NVDA: the rail is a tab list, and the current
-                                // tab is reported as selected.
-                                Accessible.role: Accessible.PageTab
-                                Accessible.name: modelData.label
-                                Accessible.selected: settingsDialog.activeTabId === modelData.id
-                                onClicked: settingsDialog.selectTab(modelData.id)
+                                color: parent.selected || parent.hovered ? Theme.text
+                                                                        : Theme.muted
+                                font.family: Theme.uiFont
+                                font.pixelSize: Theme.fontBody
+                                font.weight: parent.selected ? Font.DemiBold : Font.Normal
+                                leftPadding: Theme.space4
+                                verticalAlignment: Text.AlignVCenter
+                                elide: Text.ElideRight
+                            }
+
+                            background: Rectangle {
+                                radius: Theme.radiusXs
+                                color: parent.selected
+                                       ? Qt.rgba(Theme.accent.r, Theme.accent.g,
+                                                 Theme.accent.b, 0.08)
+                                       : parent.hovered ? Theme.hover : "transparent"
+                                border.width: parent.visualFocus ? Theme.focusWidth : 0
+                                border.color: Theme.text
+
+                                Rectangle {
+                                    width: Theme.focusWidth
+                                    height: parent.height - Theme.space3
+                                    anchors.left: parent.left
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    radius: 1
+                                    color: Theme.accent
+                                    visible: parent.parent.selected
+                                }
                             }
                         }
+                    }
 
-                        // Remote control is not a schema tab: it has a live
-                        // server state and a masked password field the generic
-                        // SettingsField renderer cannot express.
-                        FerrousButton {
-                            id: remoteRailButton
-                            width: parent.width
-                            height: 32
-                            text: "Remote control"
-                            compact: true
-                            selected: settingsDialog.remoteTab
-                            Accessible.role: Accessible.PageTab
-                            Accessible.name: qsTr("Remote control")
-                            Accessible.selected: settingsDialog.remoteTab
-                            onClicked: settingsDialog.selectTab("remote")
+                    // Remote control is not a schema tab: it has a live server
+                    // state and a masked password field the generic
+                    // SettingsField renderer cannot express.
+                    FerrousButton {
+                        id: remoteRailButton
+                        width: parent.width
+                        height: 36
+                        text: qsTr("Remote control")
+                        compact: true
+                        selected: settingsDialog.remoteTab
+                        activeFocusOnTab: true
+                        Accessible.role: Accessible.PageTab
+                        Accessible.name: qsTr("Remote control")
+                        Accessible.selected: settingsDialog.remoteTab
+                        onClicked: settingsDialog.selectTab("remote")
+
+                        contentItem: Text {
+                            text: qsTr("Remote control")
+                            color: parent.selected || parent.hovered ? Theme.text
+                                                                    : Theme.muted
+                            font.family: Theme.uiFont
+                            font.pixelSize: Theme.fontBody
+                            font.weight: parent.selected ? Font.DemiBold : Font.Normal
+                            leftPadding: Theme.space4
+                            verticalAlignment: Text.AlignVCenter
+                            elide: Text.ElideRight
+                        }
+
+                        background: Rectangle {
+                            radius: Theme.radiusXs
+                            color: parent.selected
+                                   ? Qt.rgba(Theme.accent.r, Theme.accent.g,
+                                             Theme.accent.b, 0.08)
+                                   : parent.hovered ? Theme.hover : "transparent"
+                            border.width: parent.visualFocus ? Theme.focusWidth : 0
+                            border.color: Theme.text
+
+                            Rectangle {
+                                width: Theme.focusWidth
+                                height: parent.height - Theme.space3
+                                anchors.left: parent.left
+                                anchors.verticalCenter: parent.verticalCenter
+                                radius: 1
+                                color: Theme.accent
+                                visible: parent.parent.selected
+                            }
                         }
                     }
-
-                    Rectangle {
-                        anchors.left: parent.left
-                        anchors.right: parent.right
-                        anchors.bottom: parent.bottom
-                        anchors.margins: 12
-                        height: 1
-                        color: Theme.lineSoft
-                    }
-
-                    Text {
-                        anchors.left: parent.left
-                        anchors.right: parent.right
-                        anchors.bottom: parent.bottom
-                        anchors.margins: 10
-                        text: configBridge.documentLive ? "live engine document"
-                                                         : "defaults (engine not running)"
-                        color: configBridge.documentLive ? Theme.faint : Theme.warn
-                        font.family: Theme.monoFont
-                        font.pixelSize: Theme.fontMicro
-                        wrapMode: Text.WordWrap
-                    }
                 }
 
-                Rectangle {
-                    Layout.preferredWidth: 1
-                    Layout.fillHeight: true
-                    color: Theme.lineSoft
+                Text {
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.bottom: parent.bottom
+                    anchors.leftMargin: Theme.space4
+                    anchors.rightMargin: Theme.space3
+                    anchors.bottomMargin: Theme.space3
+                    text: configBridge.documentLive ? qsTr("Live engine document")
+                                                    : qsTr("Schema defaults — engine not running")
+                    color: configBridge.documentLive ? Theme.faint : Theme.warn
+                    font.family: Theme.uiFont
+                    font.pixelSize: Theme.fontMeta
+                    wrapMode: Text.WordWrap
                 }
+            }
+
+            Rectangle {
+                Layout.preferredWidth: Theme.dividerWidth
+                Layout.fillHeight: true
+                color: Theme.lineSoft
+            }
 
                 // Tab content or cross-tab search results.
                 ScrollView {
@@ -615,25 +728,25 @@ Popup {
 
                             Item {
                                 width: parent.width
-                                height: 34
+                                height: 32
 
                                 Text {
                                     anchors.left: parent.left
-                                    anchors.leftMargin: 14
+                                    anchors.leftMargin: Theme.space4
                                     anchors.verticalCenter: parent.verticalCenter
-                                    text: settingsDialog.hotkeysTab ? "Hotkeys"
-                                          : settingsDialog.remoteTab ? "Remote control"
+                                    text: settingsDialog.hotkeysTab ? qsTr("Hotkeys")
+                                          : settingsDialog.remoteTab ? qsTr("Remote control")
                                           : settingsDialog.activeTab !== null
                                             ? settingsDialog.activeTab.label : ""
                                     color: Theme.text
                                     font.family: Theme.displayFont
                                     font.pixelSize: Theme.fontTitle
-                                    font.bold: true
+                                    font.weight: Font.DemiBold
                                 }
 
                                 Row {
                                     anchors.right: parent.right
-                                    anchors.rightMargin: 14
+                                    anchors.rightMargin: Theme.space4
                                     anchors.verticalCenter: parent.verticalCenter
                                     spacing: Theme.space3
 
@@ -645,22 +758,92 @@ Popup {
                                                 + (settingsDialog.activeTabFieldCount === 1 ? "" : "s")
                                         color: Theme.faint
                                         font.family: Theme.monoFont
-                                        font.pixelSize: Theme.fontMicro
+                                        font.pixelSize: Theme.fontMeta
                                     }
 
                                     FerrousButton {
                                         visible: !settingsDialog.hotkeysTab
                                                  && settingsDialog.activeAdvancedCount > 0
                                         text: settingsDialog.advancedOpen
-                                              ? "Hide advanced"
-                                              : "Show " + settingsDialog.activeAdvancedCount
-                                                + " advanced"
+                                              ? qsTr("Hide advanced")
+                                              : qsTr("Show %1 advanced").arg(
+                                                    settingsDialog.activeAdvancedCount)
                                         compact: true
                                         selected: settingsDialog.advancedOpen
                                         onClicked: settingsDialog.advancedOpen =
                                                    !settingsDialog.advancedOpen
                                     }
                                 }
+                            }
+
+                            // ---- Scene transitions (Video) ------------------
+                            // The collection transition is engine collection
+                            // data, not a schema field: it is written through the
+                            // same collection apply path as Scenes/Sources, and
+                            // ProfileStore persists it. See TransitionEditor.qml.
+                            Column {
+                                width: parent.width
+                                visible: settingsDialog.activeTabId === "video"
+                                spacing: 0
+
+                                Item {
+                                    width: parent.width
+                                    height: 32
+
+                                    Text {
+                                        anchors.left: parent.left
+                                        anchors.leftMargin: Theme.space4
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        text: Theme.uppercaseHeaders
+                                              ? qsTr("SCENE TRANSITIONS")
+                                              : qsTr("Scene transitions")
+                                        color: Theme.text
+                                        font.family: Theme.uiFont
+                                        font.pixelSize: Theme.fontBody
+                                        font.weight: Font.DemiBold
+                                        font.letterSpacing: Theme.uppercaseHeaders ? 1.2 : 0
+                                    }
+
+                                    Rectangle {
+                                        anchors.left: parent.left
+                                        anchors.right: parent.right
+                                        anchors.bottom: parent.bottom
+                                        height: 1
+                                        color: Theme.lineSoft
+                                    }
+                                }
+
+                                Column {
+                                    width: parent.width - Theme.space6 * 2
+                                    x: Theme.space6
+                                    topPadding: Theme.space3
+                                    spacing: Theme.space3
+
+                                    Text {
+                                        width: parent.width
+                                        text: qsTr("Used whenever the program scene changes. A scene can override it "
+                                                   + "from its context menu.")
+                                        color: Theme.faint
+                                        font.family: Theme.uiFont
+                                        font.pixelSize: Theme.fontMeta
+                                        lineHeight: 14
+                                        lineHeightMode: Text.FixedHeight
+                                        wrapMode: Text.WordWrap
+                                    }
+
+                                    TransitionEditor {
+                                        id: collectionTransitionEditor
+                                        width: parent.width
+                                        transition: settingsDialog.collectionTransition
+                                        onEdited: function (value) {
+                                            collectionTransitionEditor.applyCollection(value)
+                                            settingsDialog.lastActionText =
+                                                "scene transition: " + collectionTransitionEditor.statusText
+                                        }
+                                    }
+                                }
+
+                                Item { width: 1; height: Theme.space4 }
                             }
 
                             // ---- Remote control (live server) ----------
@@ -777,13 +960,11 @@ Popup {
                                         anchors.verticalCenter: parent.verticalCenter
                                         spacing: Theme.space1
 
-                                        CheckBox {
+                                        FerrousCheck {
                                             id: remoteEnableBox
-                                            text: "Enable remote control server"
+                                            text: qsTr("Enable remote control server")
                                             checked: remoteBridge.enabled
                                             enabled: remoteBridge.available
-                                            font.family: Theme.uiFont
-                                            font.pixelSize: Theme.fontTable
                                             onClicked: {
                                                 if (!remoteBridge.setEnabled(checked))
                                                     checked = remoteBridge.enabled
@@ -810,39 +991,25 @@ Popup {
 
                                     Text {
                                         anchors.left: parent.left
-                                        anchors.leftMargin: 14
+                                        anchors.leftMargin: Theme.space6
                                         anchors.verticalCenter: parent.verticalCenter
-                                        text: "Port"
+                                        text: qsTr("Port")
                                         color: Theme.muted
                                         font.family: Theme.uiFont
-                                        font.pixelSize: Theme.fontMeta
+                                        font.pixelSize: Theme.fontBody
                                     }
 
-                                    TextField {
+                                    FerrousField {
                                         id: remotePortField
                                         anchors.left: parent.left
-                                        anchors.leftMargin: 118
+                                        anchors.leftMargin: 130
                                         anchors.verticalCenter: parent.verticalCenter
-                                        width: 88
-                                        implicitHeight: 24
-                                        selectByMouse: true
+                                        width: 96
                                         text: remoteBridge.port
                                         enabled: remoteBridge.available
                                         validator: IntValidator { bottom: 1024; top: 65535 }
                                         font.family: Theme.monoFont
-                                        font.pixelSize: Theme.fontMeta
-                                        color: Theme.text
-                                        leftPadding: 6
-                                        rightPadding: 6
-                                        topPadding: 0
-                                        bottomPadding: 0
-                                        background: Rectangle {
-                                            color: Theme.panelFill
-                                            radius: Theme.radiusSm
-                                            border.width: 1
-                                            border.color: remotePortField.activeFocus
-                                                          ? Theme.accent : Theme.border
-                                        }
+                                        horizontalAlignment: Text.AlignRight
                                         onEditingFinished: {
                                             remoteBridge.setPort(parseInt(text))
                                             text = remoteBridge.port
@@ -852,15 +1019,15 @@ Popup {
 
                                     Text {
                                         anchors.left: remotePortField.right
-                                        anchors.leftMargin: 10
+                                        anchors.leftMargin: Theme.space3
                                         anchors.right: parent.right
-                                        anchors.rightMargin: 14
+                                        anchors.rightMargin: Theme.space6
                                         anchors.verticalCenter: parent.verticalCenter
-                                        text: "4455 is the obs-websocket default. 1024–65535; "
-                                              + "0 lets the OS pick a free port (not saved)."
+                                        text: qsTr("4455 is the obs-websocket default. 1024–65535; "
+                                                   + "0 lets the OS pick a free port (not saved).")
                                         color: Theme.faint
                                         font.family: Theme.uiFont
-                                        font.pixelSize: Theme.fontMicro
+                                        font.pixelSize: Theme.fontMeta
                                         wrapMode: Text.WordWrap
                                     }
 
@@ -880,49 +1047,34 @@ Popup {
 
                                     Text {
                                         anchors.left: parent.left
-                                        anchors.leftMargin: 14
+                                        anchors.leftMargin: Theme.space6
                                         anchors.verticalCenter: parent.verticalCenter
-                                        text: "Password"
+                                        text: qsTr("Password")
                                         color: Theme.muted
                                         font.family: Theme.uiFont
-                                        font.pixelSize: Theme.fontMeta
+                                        font.pixelSize: Theme.fontBody
                                     }
 
-                                    TextField {
+                                    FerrousField {
                                         id: remotePasswordField
                                         anchors.left: parent.left
-                                        anchors.leftMargin: 118
+                                        anchors.leftMargin: 130
                                         anchors.verticalCenter: parent.verticalCenter
                                         width: 210
-                                        implicitHeight: 24
-                                        selectByMouse: true
                                         echoMode: TextInput.Password
                                         enabled: remoteBridge.available
                                         placeholderText: remoteBridge.hasPassword
-                                                         ? "set — type to replace"
-                                                         : "no password"
+                                                         ? qsTr("set — type to replace")
+                                                         : qsTr("no password")
                                         font.family: Theme.monoFont
-                                        font.pixelSize: Theme.fontMeta
-                                        color: Theme.text
-                                        leftPadding: 6
-                                        rightPadding: 6
-                                        topPadding: 0
-                                        bottomPadding: 0
-                                        background: Rectangle {
-                                            color: Theme.panelFill
-                                            radius: Theme.radiusSm
-                                            border.width: 1
-                                            border.color: remotePasswordField.activeFocus
-                                                          ? Theme.accent : Theme.border
-                                        }
                                         onAccepted: remoteSection.commitPassword()
                                     }
 
                                     FerrousButton {
                                         anchors.left: remotePasswordField.right
-                                        anchors.leftMargin: 8
+                                        anchors.leftMargin: Theme.space3
                                         anchors.verticalCenter: parent.verticalCenter
-                                        text: "Set"
+                                        text: qsTr("Set")
                                         compact: true
                                         enabled: remoteBridge.available
                                                  && remotePasswordField.text.length > 0
@@ -931,9 +1083,9 @@ Popup {
 
                                     FerrousButton {
                                         anchors.left: remotePasswordField.right
-                                        anchors.leftMargin: 58
+                                        anchors.leftMargin: 64
                                         anchors.verticalCenter: parent.verticalCenter
-                                        text: "Clear"
+                                        text: qsTr("Clear")
                                         compact: true
                                         danger: true
                                         visible: remoteBridge.hasPassword
@@ -947,32 +1099,30 @@ Popup {
 
                                     Text {
                                         anchors.left: parent.left
-                                        anchors.leftMargin: 118
+                                        anchors.leftMargin: 130
                                         anchors.top: remotePasswordField.bottom
-                                        anchors.topMargin: 2
+                                        anchors.topMargin: Theme.space1
                                         text: remoteBridge.hasPassword
-                                              ? "a password is set (masked · never logged)"
-                                              : "no password — this PC only"
+                                              ? qsTr("A password is set (masked · never logged).")
+                                              : qsTr("No password — this PC only.")
                                         color: remoteBridge.hasPassword ? Theme.faint : Theme.warn
                                         font.family: Theme.uiFont
-                                        font.pixelSize: Theme.fontMicro
+                                        font.pixelSize: Theme.fontMeta
                                     }
                                 }
 
                                 // Network access (needs the password above).
                                 Item {
                                     width: parent.width
-                                    height: 34
+                                    height: 36
 
-                                    CheckBox {
+                                    FerrousCheck {
                                         id: remoteNetworkBox
-                                        x: 14
+                                        x: Theme.space6
                                         anchors.verticalCenter: parent.verticalCenter
-                                        text: "Let other PCs on my network connect"
+                                        text: qsTr("Let other PCs on my network connect")
                                         checked: remoteBridge.allowNetwork
                                         enabled: remoteBridge.available
-                                        font.family: Theme.uiFont
-                                        font.pixelSize: Theme.fontTable
                                         onClicked: {
                                             if (!remoteBridge.setAllowNetwork(checked)) {
                                                 checked = remoteBridge.allowNetwork
@@ -1114,33 +1264,33 @@ Popup {
 
                                     Item {
                                         width: parent.width
-                                        height: 30
+                                        height: 32
 
                                         Text {
                                             anchors.left: parent.left
-                                            anchors.leftMargin: 14
+                                            anchors.leftMargin: Theme.space4
                                             anchors.bottom: parent.bottom
-                                            anchors.bottomMargin: 3
+                                            anchors.bottomMargin: Theme.space1
                                             text: Theme.uppercaseHeaders
                                                   ? groupSection.modelData.label.toUpperCase()
                                                   : groupSection.modelData.label
-                                            color: Theme.faint
+                                            color: Theme.text
                                             font.family: Theme.uiFont
-                                            font.pixelSize: Theme.fontMicro
-                                            font.letterSpacing: 1
+                                            font.pixelSize: Theme.fontBody
+                                            font.weight: Font.DemiBold
+                                            font.letterSpacing: Theme.uppercaseHeaders ? 1.2 : 0
                                         }
 
                                         Rectangle {
                                             anchors.left: parent.left
                                             anchors.right: parent.right
                                             anchors.bottom: parent.bottom
-                                            anchors.leftMargin: 14
-                                            anchors.rightMargin: 14
                                             height: 1
                                             color: Theme.lineSoft
-                                            opacity: 0.6
                                         }
                                     }
+
+                                    Item { width: 1; height: Theme.space2 }
 
                                     Repeater {
                                         model: settingsDialog.visibleFieldsForGroup(groupSection.modelData)
@@ -1163,6 +1313,171 @@ Popup {
                             }
 
                             Item { width: 1; height: 8 }
+
+                            // ---- Advanced: migration + presets ---------------
+                            Column {
+                                width: parent.width
+                                visible: settingsDialog.activeTabId === "advanced"
+                                spacing: 0
+
+                                Item {
+                                    width: parent.width
+                                    height: 32
+
+                                    Text {
+                                        anchors.left: parent.left
+                                        anchors.leftMargin: Theme.space4
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        text: qsTr("Classic app")
+                                        color: Theme.text
+                                        font.family: Theme.uiFont
+                                        font.pixelSize: Theme.fontBody
+                                        font.weight: Font.DemiBold
+                                    }
+
+                                    Rectangle {
+                                        anchors.left: parent.left
+                                        anchors.right: parent.right
+                                        anchors.bottom: parent.bottom
+                                        height: 1
+                                        color: Theme.lineSoft
+                                    }
+                                }
+
+                                RowLayout {
+                                    width: parent.width
+                                    height: Theme.rowForm + Theme.space2
+                                    anchors.leftMargin: Theme.space6
+                                    anchors.rightMargin: Theme.space6
+                                    spacing: Theme.space3
+
+                                    Item { Layout.preferredWidth: Theme.space2 }
+
+                                    FerrousButton {
+                                        text: qsTr("Migrate from the classic app…")
+                                        implicitHeight: Theme.controlMd
+                                        enabled: !configBridge.busy
+                                        onClicked: settingsDialog.migrateRequested()
+                                    }
+
+                                    Text {
+                                        Layout.fillWidth: true
+                                        text: qsTr("Re-run the import wizard for settings and the scene collection.")
+                                        color: Theme.faint
+                                        font.family: Theme.uiFont
+                                        font.pixelSize: Theme.fontMeta
+                                        elide: Text.ElideRight
+                                    }
+                                }
+
+                                Item { width: 1; height: Theme.space4 }
+
+                                Item {
+                                    width: parent.width
+                                    height: 32
+
+                                    Text {
+                                        anchors.left: parent.left
+                                        anchors.leftMargin: Theme.space4
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        text: qsTr("Presets")
+                                        color: Theme.text
+                                        font.family: Theme.uiFont
+                                        font.pixelSize: Theme.fontBody
+                                        font.weight: Font.DemiBold
+                                    }
+
+                                    Rectangle {
+                                        anchors.left: parent.left
+                                        anchors.right: parent.right
+                                        anchors.bottom: parent.bottom
+                                        height: 1
+                                        color: Theme.lineSoft
+                                    }
+                                }
+
+                                // Presets: full settings documents, never applied
+                                // on load.
+                                RowLayout {
+                                    width: parent.width - Theme.space6 * 2
+                                    x: Theme.space6
+                                    height: Theme.rowForm + Theme.space2
+                                    spacing: Theme.space2
+
+                                    FerrousCombo {
+                                        id: presetCombo
+                                        Layout.preferredWidth: 200
+                                        model: {
+                                            var names = []
+                                            for (var i = 0; i < configBridge.presets.length; ++i)
+                                                names.push(configBridge.presets[i].name)
+                                            return names
+                                        }
+                                        currentIndex: count > 0 ? 0 : -1
+                                    }
+
+                                    FerrousButton {
+                                        text: qsTr("Load")
+                                        compact: true
+                                        enabled: configBridge.presetCount > 0 && !configBridge.presetBusy
+                                                 && !configBridge.busy
+                                        onClicked: settingsDialog.applyPresetToName()
+                                    }
+
+                                    FerrousButton {
+                                        text: qsTr("Save as…")
+                                        compact: true
+                                        enabled: !configBridge.presetBusy && !configBridge.busy
+                                        onClicked: {
+                                            settingsDialog.presetName =
+                                                    "Preset " + (configBridge.presetCount + 1)
+                                            saveAsPopup.open()
+                                        }
+                                    }
+
+                                    FerrousButton {
+                                        text: qsTr("Delete")
+                                        compact: true
+                                        enabled: configBridge.presetCount > 0 && !configBridge.presetBusy
+                                                 && !configBridge.busy
+                                        onClicked: {
+                                            var name = settingsDialog.presetNameAt(
+                                                       presetCombo.currentIndex)
+                                            if (name !== "")
+                                                configBridge.deletePreset(name)
+                                        }
+                                    }
+
+                                    FerrousButton {
+                                        text: qsTr("Import…")
+                                        compact: true
+                                        enabled: !configBridge.presetBusy && !configBridge.busy
+                                        onClicked: importDialog.open()
+                                    }
+
+                                    FerrousButton {
+                                        text: qsTr("Export…")
+                                        compact: true
+                                        enabled: configBridge.presetCount > 0 && !configBridge.presetBusy
+                                                 && !configBridge.busy
+                                        onClicked: exportDialog.open()
+                                    }
+                                }
+
+                                Text {
+                                    width: parent.width - Theme.space6 * 2
+                                    x: Theme.space6
+                                    topPadding: Theme.space1
+                                    text: configBridge.presetStatus
+                                    color: configBridge.presetStatus.indexOf("failed") >= 0
+                                           ? Theme.warn : Theme.faint
+                                    font.family: Theme.uiFont
+                                    font.pixelSize: Theme.fontMeta
+                                    elide: Text.ElideRight
+                                }
+
+                                Item { width: 1; height: Theme.space4 }
+                            }
                         }
 
                         // ---- Registration & conflicts (read-only, bridge) ----
@@ -1372,343 +1687,60 @@ Popup {
                 }
             }
 
-            Rectangle {
-                width: parent.width
-                height: 1
-                color: Theme.lineSoft
-            }
-
-            // ------------------------------------------------------------ footer
-            Item {
-                width: parent.width
-                height: 124
-
-                Column {
-                    anchors.fill: parent
-                    anchors.leftMargin: 18
-                    anchors.rightMargin: 18
-                    anchors.topMargin: 6
-                    anchors.bottomMargin: 6
-                    spacing: Theme.space2
-
-                    // Migration is not a schema field: it is a separate, one-time
-                    // consent that reads the classic egui profile. Settings only
-                    // asks for it; the wizard owns the decision.
-                    RowLayout {
-                        width: parent.width
-                        height: 26
-                        spacing: Theme.space3
-
-                        Text {
-                            text: "CLASSIC APP"
-                            color: Theme.faint
-                            font.family: Theme.uiFont
-                            font.pixelSize: Theme.fontMicro
-                            font.letterSpacing: 1
-                        }
-
-                        FerrousButton {
-                            text: "Migrate from the classic app…"
-                            compact: true
-                            enabled: !configBridge.busy
-                            onClicked: settingsDialog.migrateRequested()
-                        }
-
-                        Text {
-                            Layout.fillWidth: true
-                            text: "Re-run the first-run import wizard. Settings and the scene "
-                                  + "collection are offered; the dock layout is reported only."
-                            color: Theme.faint
-                            font.family: Theme.uiFont
-                            font.pixelSize: Theme.fontMicro
-                            elide: Text.ElideRight
-                        }
-                    }
-
-                    Rectangle { width: parent.width; height: 1; color: Theme.lineSoft }
-
-                    // Error summary + document actions.
-                    RowLayout {
-                        width: parent.width
-                        height: 28
-                        spacing: Theme.space3
-
-                        Text {
-                            visible: configBridge.errorCount > 0
-                            text: configBridge.errorCount + " error"
-                                  + (configBridge.errorCount === 1 ? "" : "s") + ":"
-                            color: Theme.warn
-                            font.family: Theme.uiFont
-                            font.pixelSize: Theme.fontMicro
-                            font.bold: true
-                        }
-
-                        Row {
-                            Layout.fillWidth: true
-                            spacing: Theme.space3
-                            clip: true
-
-                            Repeater {
-                                model: configBridge.errors
-
-                                Text {
-                                    id: errorPath
-                                    required property var modelData
-                                    required property int index
-
-                                    visible: index < 3
-                                    text: modelData.path !== "" ? modelData.path : "document"
-                                    color: Theme.warn
-                                    font.family: Theme.monoFont
-                                    font.pixelSize: Theme.fontMicro
-                                    elide: Text.ElideRight
-                                    width: Math.min(implicitWidth, 150)
-
-                                    MouseArea {
-                                        anchors.fill: parent
-                                        cursorShape: Qt.PointingHandCursor
-                                        onClicked: settingsDialog.jumpToPath(errorPath.modelData.path)
-                                    }
-                                }
-                            }
-                        }
-
-                        Text {
-                            visible: configBridge.errorCount === 0
-                            Layout.fillWidth: true
-                            text: configBridge.restartNotice !== ""
-                                  ? configBridge.restartNotice
-                                  : configBridge.valid
-                                    ? "All values valid"
-                                    : "Checking…"
-                            color: configBridge.restartNotice !== "" ? Theme.accent : Theme.faint
-                            font.family: Theme.uiFont
-                            font.pixelSize: Theme.fontMicro
-                            elide: Text.ElideRight
-                        }
-
-                        FerrousButton {
-                            text: "Restore defaults"
-                            compact: true
-                            enabled: !configBridge.busy
-                            onClicked: {
-                                configBridge.resetDefaults()
-                                settingsDialog.lastActionText = "document reset to schema defaults"
-                            }
-                        }
-
-                        FerrousButton {
-                            text: "Revert"
-                            compact: true
-                            enabled: configBridge.dirty && !configBridge.busy
-                            onClicked: {
-                                configBridge.revert()
-                                settingsDialog.lastActionText = "edits reverted"
-                            }
-                        }
-
-                        FerrousButton {
-                            text: configBridge.applyState === "applying" ? "Applying…" : "Apply"
-                            accent: true
-                            enabled: configBridge.canApply
-                            opacity: enabled ? 1.0 : 0.45
-                            onClicked: {
-                                settingsDialog.lastActionText = ""
-                                configBridge.apply()
-                            }
-                        }
-                    }
-
-                    Rectangle { width: parent.width; height: 1; color: Theme.lineSoft }
-
-                    // Presets: full settings documents, never applied on load.
-                    RowLayout {
-                        width: parent.width
-                        height: 26
-                        spacing: Theme.space3
-
-                        Text {
-                            text: "PRESET"
-                            color: Theme.faint
-                            font.family: Theme.uiFont
-                            font.pixelSize: Theme.fontMicro
-                            font.letterSpacing: 1
-                        }
-
-                        ComboBox {
-                            id: presetCombo
-                            Layout.preferredWidth: 168
-                            implicitHeight: 24
-                            leftPadding: 8
-                            font.family: Theme.uiFont
-                            font.pixelSize: Theme.fontMicro
-                            model: {
-                                var names = []
-                                for (var i = 0; i < configBridge.presets.length; ++i)
-                                    names.push(configBridge.presets[i].name)
-                                return names
-                            }
-                            currentIndex: count > 0 ? 0 : -1
-                            background: Rectangle {
-                                color: Theme.panelFill
-                                radius: Theme.radiusSm
-                                border.width: 1
-                                border.color: presetCombo.activeFocus ? Theme.accent
-                                                                      : Theme.border
-                            }
-                            contentItem: Text {
-                                text: presetCombo.displayText !== ""
-                                      ? presetCombo.displayText : "No presets"
-                                color: Theme.text
-                                font: presetCombo.font
-                                elide: Text.ElideRight
-                                verticalAlignment: Text.AlignVCenter
-                            }
-                        }
-
-                        FerrousButton {
-                            text: "Load"
-                            compact: true
-                            enabled: configBridge.presetCount > 0 && !configBridge.presetBusy && !configBridge.busy
-                            onClicked: settingsDialog.applyPresetToName()
-                        }
-
-                        FerrousButton {
-                            text: "Save as…"
-                            compact: true
-                            enabled: !configBridge.presetBusy && !configBridge.busy
-                            onClicked: {
-                                settingsDialog.presetName =
-                                        "Preset " + (configBridge.presetCount + 1)
-                                saveAsPopup.open()
-                            }
-                        }
-
-                        FerrousButton {
-                            text: "Delete"
-                            compact: true
-                            enabled: configBridge.presetCount > 0 && !configBridge.presetBusy && !configBridge.busy
-                            onClicked: {
-                                var name = settingsDialog.presetNameAt(presetCombo.currentIndex)
-                                if (name !== "")
-                                    configBridge.deletePreset(name)
-                            }
-                        }
-
-                        FerrousButton {
-                            text: "Import…"
-                            compact: true
-                            enabled: !configBridge.presetBusy && !configBridge.busy
-                            onClicked: importDialog.open()
-                        }
-
-                        FerrousButton {
-                            text: "Export…"
-                            compact: true
-                            enabled: configBridge.presetCount > 0 && !configBridge.presetBusy && !configBridge.busy
-                            onClicked: exportDialog.open()
-                        }
-
-                        Text {
-                            Layout.fillWidth: true
-                            text: configBridge.presetStatus
-                            color: configBridge.presetStatus.indexOf("failed") >= 0
-                                   ? Theme.warn : Theme.faint
-                            font.family: Theme.uiFont
-                            font.pixelSize: Theme.fontMicro
-                            elide: Text.ElideRight
-                        }
-                    }
-
-                    Text {
-                        width: parent.width
-                        text: settingsDialog.lastActionText !== ""
-                              ? settingsDialog.lastActionText
-                              : configBridge.applyText !== ""
-                                ? configBridge.applyText
-                                : configBridge.sourceText
-                        color: configBridge.applyState === "failed"
-                               || configBridge.applyState === "refused"
-                               ? Theme.warn : Theme.faint
-                        font.family: Theme.uiFont
-                        font.pixelSize: Theme.fontMicro
-                        elide: Text.ElideRight
-                    }
-                }
-            }
-        }
     }
 
     // ---------------------------------------------------------------- save as
-    Popup {
+    FerrousDialog {
         id: saveAsPopup
 
-        parent: Overlay.overlay
-        anchors.centerIn: parent
-        width: 320
-        height: 132
-        modal: true
-        dim: true
-        focus: true
-        padding: 0
-        closePolicy: Popup.CloseOnEscape
+        implicitWidth: 380
+        implicitHeight: 210
+        title: qsTr("Save preset")
+        subtitle: qsTr("The current settings document, saved as a preset.")
 
-        background: Rectangle {
-            color: Theme.surface
-            radius: Theme.radiusSm
-            border.width: 1
-            border.color: Theme.border
+        function saveCurrent() {
+            if (settingsDialog.presetName.trim() !== "")
+                configBridge.savePreset(settingsDialog.presetName)
+            close()
         }
 
-        contentItem: Column {
+        onAccepted: saveCurrent()
+
+        footerActions: [
+            FerrousButton {
+                text: qsTr("Cancel")
+                compact: true
+                onClicked: saveAsPopup.close()
+            },
+            FerrousButton {
+                text: qsTr("Save")
+                accent: true
+                implicitHeight: Theme.controlMd
+                enabled: settingsDialog.presetName.trim() !== ""
+                onClicked: saveAsPopup.saveCurrent()
+            }
+        ]
+
+        Column {
             anchors.fill: parent
-            anchors.margins: 14
+            anchors.leftMargin: Theme.space6
+            anchors.rightMargin: Theme.space6
+            anchors.topMargin: Theme.space5
             spacing: Theme.space3
 
             Text {
-                text: "Save the current settings as a preset"
-                color: Theme.text
+                width: parent.width
+                text: qsTr("Preset name")
+                color: Theme.muted
                 font.family: Theme.uiFont
-                font.pixelSize: Theme.fontTable
+                font.pixelSize: Theme.fontBody
             }
 
-            TextField {
+            FerrousField {
                 id: presetNameField
                 width: parent.width
-                implicitHeight: 26
-                font.family: Theme.uiFont
-                font.pixelSize: Theme.fontMeta
-                color: Theme.text
-                selectByMouse: true
-                background: Rectangle {
-                    color: Theme.panelFill
-                    radius: Theme.radiusSm
-                    border.width: 1
-                    border.color: presetNameField.activeFocus ? Theme.accent : Theme.border
-                }
                 onTextChanged: settingsDialog.presetName = text
-            }
-
-            Row {
-                spacing: Theme.space3
-                anchors.right: parent.right
-
-                FerrousButton {
-                    text: "Cancel"
-                    compact: true
-                    onClicked: saveAsPopup.close()
-                }
-
-                FerrousButton {
-                    text: "Save"
-                    compact: true
-                    accent: true
-                    onClicked: {
-                        if (settingsDialog.presetName.trim() !== "")
-                            configBridge.savePreset(settingsDialog.presetName)
-                        saveAsPopup.close()
-                    }
-                }
+                onAccepted: saveAsPopup.saveCurrent()
             }
         }
 

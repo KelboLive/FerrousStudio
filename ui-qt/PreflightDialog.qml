@@ -9,22 +9,21 @@ import QtQuick.Layouts
 // are safe only: open Settings on the relevant tab / focus the field, or show
 // the recording folder. Nothing here deletes, moves or creates anything.
 //
-// A Popup in the overlay layer: no dock, no native child HWND.
-Popup {
+// A Popup in the overlay layer: no dock, no native child HWND. Chrome is the
+// shared FerrousDialog surface (C13): scrim, 56 px header/footer, modalFill.
+FerrousDialog {
     id: preflightDialog
 
     property string lastAction: ""
 
-    parent: Overlay.overlay
-    anchors.centerIn: parent
-    width: Math.max(560, Math.min(900, (parent ? parent.width : 900) - 48))
-    height: Math.max(420, Math.min(620, (parent ? parent.height : 620) - 48))
-    modal: true
-    dim: true
-    focus: true
-    padding: 0
-    closePolicy: Popup.CloseOnEscape
+    implicitWidth: 900
+    implicitHeight: 620
+    title: qsTr("Pre-flight checks")
+    subtitle: qsTr("FFmpeg, encoders, ingest reachability, recording folder and the "
+                   + "OBS plugin host")
     objectName: "preflightDialog"
+    footerText: preflightDialog.summaryLine()
+    footerTextWarn: preflightBridge.verdict === "fail"
 
     function openDialog() {
         open()
@@ -45,6 +44,10 @@ Popup {
     }
 
     onClosed: preflightBridge.stop()
+    onAccepted: {
+        if (preflightBridge.available && preflightBridge.state !== "running")
+            preflightBridge.start()
+    }
 
     function statusColor(status) {
         if (status === "ok")
@@ -81,317 +84,264 @@ Popup {
                 + (fail === undefined ? 0 : fail) + " failed"
     }
 
+    function summaryLine() {
+        if (!preflightBridge.available)
+            return qsTr("Pre-flight bridge unavailable")
+        if (preflightBridge.state === "running")
+            return qsTr("Running %1 checks…").arg(preflightBridge.rows.length)
+        return preflightDialog.summaryText() + "  -  " + preflightBridge.elapsedMs + " ms"
+    }
+
     component Pill: Rectangle {
         id: pill
         property string label: ""
         property color ink: Theme.muted
         implicitWidth: pillText.implicitWidth + 18
-        implicitHeight: 22
-        radius: Theme.radiusSm
-        color: Theme.panelFill
-        border.width: 1
-        border.color: Theme.border
+        implicitHeight: 20
+        radius: Theme.pill(height)
+        color: Qt.rgba(pill.ink.r, pill.ink.g, pill.ink.b, 0.14)
 
         Text {
             id: pillText
             anchors.centerIn: parent
             text: pill.label
             color: pill.ink
-            font.family: Theme.monoFont
+            font.family: Theme.uiFont
             font.pixelSize: Theme.fontMicro
+            font.weight: Font.DemiBold
         }
     }
 
-    background: Rectangle {
-        color: Theme.surface
-        radius: Theme.radius
-        border.width: 1
-        border.color: Theme.border
-    }
+    headerActions: [
+        Pill {
+            label: preflightDialog.verdictText()
+            ink: preflightDialog.statusColor(preflightBridge.verdict)
+        },
+        FerrousButton {
+            text: qsTr("Close")
+            compact: true
+            onClicked: preflightDialog.closeDialog()
+        }
+    ]
 
-    contentItem: Item {
-        implicitWidth: 900
-        implicitHeight: 620
+    footerActions: [
+        FerrousButton {
+            text: preflightBridge.state === "running" ? qsTr("Checking…") : qsTr("Re-run")
+            implicitHeight: Theme.controlMd
+            accent: true
+            enabled: preflightBridge.available && preflightBridge.state !== "running"
+            onClicked: preflightBridge.start()
+        },
+        FerrousButton {
+            text: qsTr("Close")
+            implicitHeight: Theme.controlMd
+            onClicked: preflightDialog.closeDialog()
+        }
+    ]
 
-        Column {
-            anchors.fill: parent
-            spacing: 0
+    ColumnLayout {
+        anchors.fill: parent
+        spacing: 0
 
-            // ---------------------------------------------------------- header
-            Item {
-                width: parent.width
-                height: 58
+        // -------------------------------------------------------- summary
+        Item {
+            Layout.fillWidth: true
+            Layout.preferredHeight: 56
 
-                Column {
-                    anchors.left: parent.left
-                    anchors.leftMargin: 20
-                    anchors.verticalCenter: parent.verticalCenter
-                    spacing: Theme.space1
+            Column {
+                anchors.left: parent.left
+                anchors.leftMargin: Theme.space6
+                anchors.right: parent.right
+                anchors.rightMargin: Theme.space6
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: Theme.space1
 
-                    Text {
-                        text: "Pre-flight checks"
-                        color: Theme.text
-                        font.family: Theme.uiFont
-                        font.pixelSize: Theme.fontHeading
-                        font.bold: true
-                    }
-
-                    Text {
-                        text: "FFmpeg, encoders, ingest reachability, recording folder and "
-                              + "the OBS plugin host"
-                        color: Theme.muted
-                        font.family: Theme.uiFont
-                        font.pixelSize: Theme.fontTable
-                    }
-                }
-
-                Row {
-                    anchors.right: parent.right
-                    anchors.rightMargin: 18
-                    anchors.verticalCenter: parent.verticalCenter
-                    spacing: Theme.space3
-
-                    Pill {
-                        label: preflightDialog.verdictText()
-                        ink: preflightDialog.statusColor(preflightBridge.verdict)
-                    }
-
-                    Pill {
-                        label: "ABI " + (preflightBridge.abiVersion !== ""
-                                           ? preflightBridge.abiVersion : "unavailable")
-                    }
-
-                    FerrousButton {
-                        text: "Close"
-                        compact: true
-                        onClicked: preflightDialog.closeDialog()
-                    }
-                }
-            }
-
-            Rectangle {
-                width: parent.width
-                height: 1
-                color: Theme.lineSoft
-            }
-
-            // -------------------------------------------------------- summary
-            Item {
-                width: parent.width
-                height: 62
-
-                Column {
-                    anchors.left: parent.left
-                    anchors.leftMargin: 20
-                    anchors.right: parent.right
-                    anchors.rightMargin: 20
-                    anchors.verticalCenter: parent.verticalCenter
-                    spacing: Theme.space2
-
-                    Text {
-                        width: parent.width
-                        text: preflightBridge.available
-                              ? (preflightBridge.state === "running"
-                                 ? "Running " + preflightBridge.rows.length + " checks..."
-                                 : preflightDialog.summaryText()
-                                   + "  -  " + preflightBridge.elapsedMs + " ms")
-                              : "Pre-flight bridge unavailable"
-                        color: preflightBridge.available ? Theme.text : Theme.warn
-                        font.family: Theme.uiFont
-                        font.pixelSize: Theme.fontTable
-                        elide: Text.ElideRight
-                    }
-
-                    Text {
-                        width: parent.width
-                        text: "config: " + (preflightBridge.configSummary !== ""
-                                            ? preflightBridge.configSummary : "-")
-                        color: Theme.faint
-                        font.family: Theme.monoFont
-                        font.pixelSize: Theme.fontMicro
-                        elide: Text.ElideMiddle
-                    }
-
-                    Text {
-                        width: parent.width
-                        visible: preflightBridge.errorText !== ""
-                        text: "error: " + preflightBridge.errorText
-                        color: Theme.warn
-                        font.family: Theme.uiFont
-                        font.pixelSize: Theme.fontMicro
-                        elide: Text.ElideRight
-                    }
-                }
-            }
-
-            Rectangle {
-                width: parent.width
-                height: 1
-                color: Theme.lineSoft
-            }
-
-            // ----------------------------------------------------------- rows
-            ScrollView {
-                width: parent.width
-                height: parent.height - 58 - 1 - 62 - 1 - 62
-                clip: true
-                ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
-                contentWidth: availableWidth
-
-                Column {
+                Text {
                     width: parent.width
-                    spacing: 0
+                    text: preflightBridge.available
+                          ? (preflightBridge.state === "running"
+                             ? qsTr("Running %1 checks…").arg(preflightBridge.rows.length)
+                             : preflightDialog.summaryText()
+                               + "  -  " + preflightBridge.elapsedMs + " ms")
+                          : qsTr("Pre-flight bridge unavailable")
+                    color: preflightBridge.available ? Theme.text : Theme.warn
+                    font.family: Theme.uiFont
+                    font.pixelSize: Theme.fontBody
+                    elide: Text.ElideRight
+                }
 
-                    Repeater {
-                        model: preflightBridge.rows
+                Text {
+                    width: parent.width
+                    text: qsTr("config: ") + (preflightBridge.configSummary !== ""
+                                              ? preflightBridge.configSummary : "-")
+                    color: Theme.faint
+                    font.family: Theme.monoFont
+                    font.pixelSize: Theme.fontMeta
+                    elide: Text.ElideMiddle
+                }
 
-                        delegate: Rectangle {
-                            width: parent.width
-                            height: 62
-                            color: index % 2 === 0 ? Theme.panelFill : "transparent"
+                Text {
+                    width: parent.width
+                    visible: preflightBridge.errorText !== ""
+                    text: qsTr("error: ") + preflightBridge.errorText
+                    color: Theme.warn
+                    font.family: Theme.uiFont
+                    font.pixelSize: Theme.fontMeta
+                    elide: Text.ElideRight
+                }
+            }
+        }
 
-                            Row {
-                                anchors.left: parent.left
-                                anchors.leftMargin: 20
-                                anchors.right: parent.right
-                                anchors.rightMargin: 20
+        Rectangle {
+            Layout.fillWidth: true
+            Layout.preferredHeight: Theme.dividerWidth
+            color: Theme.lineSoft
+        }
+
+        // ----------------------------------------------------------- rows
+        ScrollView {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            clip: true
+            ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+            contentWidth: availableWidth
+
+            Column {
+                width: parent.width
+                spacing: 0
+
+                Repeater {
+                    model: preflightBridge.rows
+
+                    delegate: Rectangle {
+                        width: parent.width
+                        height: 56
+                        color: index % 2 === 0 ? Theme.panelFill : "transparent"
+
+                        Rectangle {
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.bottom: parent.bottom
+                            height: Theme.dividerWidth
+                            color: Theme.lineSoft
+                            visible: index < preflightBridge.rows.length - 1
+                        }
+
+                        Row {
+                            anchors.left: parent.left
+                            anchors.leftMargin: Theme.space6
+                            anchors.right: parent.right
+                            anchors.rightMargin: Theme.space6
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: Theme.space4
+
+                            Rectangle {
+                                width: 8
+                                height: 8
+                                radius: 4
+                                color: modelData.status === "pending"
+                                       ? Theme.faint
+                                       : preflightDialog.statusColor(modelData.status)
                                 anchors.verticalCenter: parent.verticalCenter
-                                spacing: Theme.space4
+                            }
 
-                                Rectangle {
-                                    width: 8
-                                    height: 8
-                                    radius: 4
-                                    color: modelData.status === "pending"
-                                           ? Theme.faint
-                                           : preflightDialog.statusColor(modelData.status)
-                                    anchors.verticalCenter: parent.verticalCenter
-                                }
+                            Column {
+                                width: parent.width - 300
+                                spacing: Theme.space1
 
-                                Column {
-                                    width: parent.width - 300
-                                    spacing: Theme.space2
+                                Row {
+                                    spacing: Theme.space3
 
-                                    Row {
-                                        spacing: Theme.space3
-
-                                        Text {
-                                            text: modelData.label
-                                            color: Theme.text
-                                            font.family: Theme.uiFont
-                                            font.pixelSize: Theme.fontTable
-                                            font.bold: true
-                                        }
-
-                                        Text {
-                                            text: modelData.status.toUpperCase()
-                                            color: modelData.status === "pending"
-                                                   ? Theme.faint
-                                                   : preflightDialog.statusColor(
-                                                         modelData.status)
-                                            font.family: Theme.monoFont
-                                            font.pixelSize: Theme.fontMicro
-                                        }
+                                    Text {
+                                        text: modelData.label
+                                        color: Theme.text
+                                        font.family: Theme.uiFont
+                                        font.pixelSize: Theme.fontBody
+                                        font.weight: Font.DemiBold
                                     }
 
                                     Text {
-                                        width: parent.width
-                                        text: modelData.detail
-                                        color: Theme.muted
-                                        font.family: Theme.uiFont
-                                        font.pixelSize: Theme.fontMeta
-                                        elide: Text.ElideRight
+                                        text: modelData.status.toUpperCase()
+                                        color: modelData.status === "pending"
+                                               ? Theme.faint
+                                               : preflightDialog.statusColor(
+                                                     modelData.status)
+                                        font.family: Theme.monoFont
+                                        font.pixelSize: Theme.fontMicro
                                     }
                                 }
 
-                                Row {
-                                    width: 260
-                                    spacing: Theme.space3
-                                    anchors.verticalCenter: parent.verticalCenter
+                                Text {
+                                    width: parent.width
+                                    text: modelData.detail
+                                    color: Theme.muted
+                                    font.family: Theme.uiFont
+                                    font.pixelSize: Theme.fontMeta
+                                    elide: Text.ElideRight
+                                }
+                            }
 
-                                    FerrousButton {
-                                        text: modelData.fix !== undefined
-                                              && modelData.fix !== null
-                                              && modelData.fix !== ""
-                                              ? modelData.fix : "Open Settings"
-                                        compact: true
-                                        visible: modelData.status === "warn"
-                                                 || modelData.status === "fail"
-                                                 || modelData.id === "disk"
-                                                 || modelData.id === "ingest"
-                                        enabled: preflightBridge.available
-                                        onClicked: {
-                                            if (!preflightBridge.applyFix(index))
-                                                preflightDialog.lastAction = "No fix for "
-                                                        + modelData.id
-                                        }
-                                    }
+                            Row {
+                                width: 260
+                                spacing: Theme.space3
+                                anchors.verticalCenter: parent.verticalCenter
 
-                                    FerrousButton {
-                                        text: "Open folder"
-                                        compact: true
-                                        visible: modelData.id === "disk"
-                                                 && modelData.folder !== undefined
-                                                 && modelData.folder !== ""
-                                        enabled: preflightBridge.available
-                                        onClicked: preflightBridge.openFolderForRow(index)
+                                FerrousButton {
+                                    text: modelData.fix !== undefined
+                                          && modelData.fix !== null
+                                          && modelData.fix !== ""
+                                          ? modelData.fix : qsTr("Open Settings")
+                                    compact: true
+                                    visible: modelData.status === "warn"
+                                             || modelData.status === "fail"
+                                             || modelData.id === "disk"
+                                             || modelData.id === "ingest"
+                                    enabled: preflightBridge.available
+                                    onClicked: {
+                                        if (!preflightBridge.applyFix(index))
+                                            preflightDialog.lastAction = "No fix for "
+                                                    + modelData.id
                                     }
+                                }
+
+                                FerrousButton {
+                                    text: qsTr("Open folder")
+                                    compact: true
+                                    visible: modelData.id === "disk"
+                                             && modelData.folder !== undefined
+                                             && modelData.folder !== ""
+                                    enabled: preflightBridge.available
+                                    onClicked: preflightBridge.openFolderForRow(index)
                                 }
                             }
                         }
                     }
                 }
             }
+        }
 
-            Rectangle {
-                width: parent.width
-                height: 1
-                color: Theme.lineSoft
-            }
+        Rectangle {
+            Layout.fillWidth: true
+            Layout.preferredHeight: Theme.dividerWidth
+            color: Theme.lineSoft
+        }
 
-            // ---------------------------------------------------------- footer
-            Item {
-                width: parent.width
-                height: 62
-
-                Text {
-                    anchors.left: parent.left
-                    anchors.leftMargin: 20
-                    anchors.right: parent.right
-                    anchors.rightMargin: 240
-                    anchors.verticalCenter: parent.verticalCenter
-                    text: "The run only reads. Fix buttons open Settings, focus a field, or "
-                          + "show the folder; the one write the service does is creating a "
-                          + "missing recording folder."
-                    color: Theme.faint
-                    font.family: Theme.uiFont
-                    font.pixelSize: Theme.fontMicro
-                    wrapMode: Text.WordWrap
-                    maximumLineCount: 3
-                }
-
-                Row {
-                    anchors.right: parent.right
-                    anchors.rightMargin: 18
-                    anchors.verticalCenter: parent.verticalCenter
-                    spacing: Theme.space3
-
-                    FerrousButton {
-                        text: preflightBridge.state === "running" ? "Checking..." : "Re-run"
-                        compact: false
-                        accent: true
-                        enabled: preflightBridge.available
-                                 && preflightBridge.state !== "running"
-                        onClicked: preflightBridge.start()
-                    }
-
-                    FerrousButton {
-                        text: "Close"
-                        compact: false
-                        onClicked: preflightDialog.closeDialog()
-                    }
-                }
-            }
+        // The run is read-only: say so once, at 10 px, instead of in the footer.
+        Text {
+            Layout.fillWidth: true
+            Layout.leftMargin: Theme.space6
+            Layout.rightMargin: Theme.space6
+            Layout.topMargin: Theme.space2
+            Layout.bottomMargin: Theme.space2
+            text: qsTr("The run only reads. Fix buttons open Settings, focus a field, or show "
+                       + "the folder; the one write the service does is creating a missing "
+                       + "recording folder.")
+            color: Theme.faint
+            font.family: Theme.uiFont
+            font.pixelSize: Theme.fontMeta
+            lineHeight: 14
+            lineHeightMode: Text.FixedHeight
+            wrapMode: Text.WordWrap
         }
     }
 }

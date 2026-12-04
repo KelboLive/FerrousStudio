@@ -11,6 +11,8 @@ Rectangle {
 
     property int selectedIndex: 0
     property string selectedScene: ""
+    // Row that opened the scene context menu.
+    property int contextIndex: -1
 
     // Dock chrome (C03): the KDDW title bar already names the panel, so the
     // guest draws only the 28 px action rail. `dockActive` is the current-tab
@@ -114,6 +116,61 @@ Rectangle {
         root.beginRenameSelected()
     }
 
+    // ----------------------------------------------------- scene transition
+    // Task A: the collection default and per-scene override both live in the
+    // engine's scene collection JSON, not in the settings schema.
+    function collectionDocument() {
+        try {
+            return JSON.parse(engineBridge.collectionJson)
+        } catch (error) {
+            return null
+        }
+    }
+
+    function collectionTransitionValue() {
+        var doc = collectionDocument()
+        if (doc !== null && doc.transition !== undefined && doc.transition !== null)
+            return doc.transition
+        return ({ "kind": { "kind": "fade" }, "duration_ms": 300 })
+    }
+
+    function sceneTransitionAt(index) {
+        var doc = collectionDocument()
+        if (doc === null || doc.scenes === undefined || !doc.scenes[index])
+            return null
+        var value = doc.scenes[index].transition
+        return value === undefined || value === null ? null : value
+    }
+
+    function openSceneTransition(index) {
+        if (index < 0 || index >= engineBridge.scenes.length)
+            return
+        root.selectScene(index)
+        transitionDialog.openFor(index, engineBridge.scenes[index].name,
+                                 root.sceneTransitionAt(index),
+                                 root.collectionTransitionValue())
+    }
+
+    // --verify helpers: drive the same entry points the UI uses.
+    function closeSceneTransition() {
+        transitionDialog.close()
+    }
+
+    function closeRename() {
+        renameDialog.close()
+    }
+
+    readonly property bool transitionDialogOpen: transitionDialog.visible
+
+    function openSceneTransitionForVerify(index, value) {
+        openSceneTransition(index)
+        return transitionDialog.setForVerify(false, value)
+    }
+
+    function applySceneTransitionForVerify(index, useDefault, value) {
+        return transitionDialog.setForVerify(useDefault, value)
+    }
+
     function applyRename(name) {
         engineBridge.renameScene(root.selectedIndex, name)
         if (root.selectedIndex < engineBridge.scenes.length) {
@@ -199,6 +256,13 @@ Rectangle {
                         root.selectScene(index)
                     }
                     onDoubleClicked: root.beginRenameAt(index)
+                    onContextRequested: function (x, y) {
+                        root.contextIndex = index
+                        const p = mapToItem(root, x, y)
+                        sceneMenu.x = Math.max(0, Math.min(p.x, root.width - sceneMenu.width))
+                        sceneMenu.y = Math.max(0, Math.min(p.y, root.height - sceneMenu.height))
+                        sceneMenu.open()
+                    }
                     onDragCommitted: function (from, to) {
                         engineBridge.moveScene(from, to)
                         root.selectedIndex = engineBridge.activeScene
@@ -229,6 +293,48 @@ Rectangle {
                 onSecondaryClicked: root.dockCommand("diagnostics")
             }
         }
+    }
+
+    // Scene context menu: rename, the per-scene transition override, remove.
+    Menu {
+        id: sceneMenu
+        width: 220
+
+        background: Rectangle {
+            color: Theme.popupFill
+            radius: Theme.radiusSm
+            border.width: Theme.borderWidth
+            border.color: Theme.border
+        }
+
+        MenuItem {
+            text: qsTr("Rename scene")
+            enabled: root.contextIndex >= 0
+            onTriggered: root.beginRenameAt(root.contextIndex)
+        }
+
+        MenuItem {
+            text: qsTr("Scene transition…")
+            enabled: root.contextIndex >= 0
+            onTriggered: root.openSceneTransition(root.contextIndex)
+        }
+
+        MenuSeparator { }
+
+        MenuItem {
+            text: qsTr("Remove scene")
+            enabled: root.contextIndex >= 0 && engineBridge.scenes.length > 1
+            onTriggered: {
+                if (root.contextIndex >= 0) {
+                    root.selectScene(root.contextIndex)
+                    root.removeSelected()
+                }
+            }
+        }
+    }
+
+    SceneTransitionDialog {
+        id: transitionDialog
     }
 
     RenameDialog {

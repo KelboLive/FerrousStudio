@@ -1028,4 +1028,121 @@ Phase 1 was implemented on `ui/modern-shell` against this document, tokens first
   `101/103/105`; dock rail in every one of those (the KDDW title is the only title, and the rail's
   `⋯` menu carries Float/Close).
 
+---
+
+## 10. Phase 2 implementation status (2026-12-04, second pass)
+
+Implemented on `ui/modern-shell` on top of `b47f2af`. Scope stayed `ui-qt/**` plus this status
+section; `crates/**`, `tools/**`, `installer/**` and the other docs were not edited.
+
+### 10.1 Scene transition picker (Task A)
+
+The engine already plays `SceneCollection.transition` (Fade / 300 ms by default) and the live scene's
+`Scene.transition` override (`crates/ferrous-core/src/scene.rs`). `ferrous-render/src/transitions.rs`
+implements **all eight** `TransitionKind`s: `cut`, `fade`, `fade_to_color`, `swipe`, `slide`,
+`stinger`, `track matte`, `luma wipe`. The UI therefore offers all eight, with exactly the parameters
+each kind needs (colour for fade-to-colour; direction for swipe/slide; video + cut point for stinger;
+video + layout + invert for matte; wipe/image/softness/invert for luma). Nothing slide/stinger is
+listed that the renderer does not implement.
+
+- New `TransitionEditor.qml`: the picker, kind-specific rows, duration (0–5000 ms), `Use collection
+  default` mode, and the JSON read/write helpers. New `SceneTransitionDialog.qml`: the per-scene
+  override dialog.
+- **Where it lives.** The transition is part of the **scene collection**, not of
+  `ferrous.config.schema/1`; adding a schema field would have required
+  `crates/ferrous-config-ffi`, which is outside this pass. Settings → **Video** therefore gets a
+  "Scene transitions" card at the top of the tab, and it writes through
+  `engineBridge.setCollectionJson()` — the same collection apply path Scenes/Sources use, persisted
+  by `ProfileStore::noteCollectionChanged` (2 s debounce). The card applies immediately and says so;
+  the Settings footer's Apply still owns the config document.
+- **Per scene.** Right-click a scene row → "Scene transition…" (the new scene context menu also
+  carries Rename and Remove). The dialog starts on the collection default; unticking
+  "Use collection default" reveals the picker; ticking it writes no `transition` key, which is
+  exactly how the engine models "no override".
+- **Verified** through the real apply path in `--verify`:
+  - collection `fade/300` → write `fade/450` → re-read `{"kind":{"kind":"fade"},"duration_ms":450}`
+    (`[verify] transition collection persisted`);
+  - per-scene write → re-read `{"kind":{"kind":"swipe","direction":"Left"},"duration_ms":200}` while
+    the default stayed `fade/450` (the override wins);
+  - "Use collection default" → the scene has no `transition` key again
+    (`[verify] transition scene cleared: true | keys: name,items`);
+  - the saved evidence profile on disk ends with `collection.transition = fade/450` and no scene
+    override, matching the clear step.
+
+### 10.2 C11 Settings
+
+- Rail: 148 px, 36 px rows, **no borders**, 12 px labels; selected = 8 % accent fill + 2 px left
+  accent bar; hover = 8 % white; keyboard focus = 2 px `text` ring **inside** the row. `PageTab`
+  semantics (`Accessible.role`, `Accessible.selected`) and the `--verify` `focusRailButton()` entry
+  point are unchanged. The schema/ABI chip became an info-glyph tooltip in the header; the
+  "Generated from …" line is gone (subtitle is "Changes apply live.").
+- Body: `Layout.fillHeight` replaces the fixed 375 px; dialog is 760×620 (clamped, min 560×480).
+- Form: `SettingsField` keeps its schema logic; the label column is 200 px at 12 px, fields are 28 px,
+  help is 10/14, section headers are 12/600 with a full-width rule, and rows have a 1 px rule.
+- New `FerrousCheck.qml` (18 px rounded box, accent fill + `accentInk` check, 2 px focus ring),
+  `FerrousField.qml` (28 px text field) and `FerrousCombo.qml` (same surface, tokenised popup).
+  They replace every stock checkbox/combo/text field in Settings (including the Remote control
+  card) and the transition picker.
+- Footer: one 56 px bar with the error summary (clickable paths) + Restore defaults / Revert / Apply;
+  the "Classic app" migration row and the preset bar moved to the **Advanced** tab (one row each),
+  so the three-line explainer is gone.
+
+### 10.3 C13 dialogs
+
+New `FerrousDialog.qml`: opaque `modalFill`, `radiusPanel`, 1 px border, a stacked-quad shadow (no
+blur pass), `Theme.scrim` via `Overlay.modal`, 56 px header (16/600 title + 11/16 subtitle + action
+slot), 56 px footer (1 px rule, status/secondary left, actions right), Escape closes, Return accepts,
+and a `FocusScope` body so Tab cycles inside the dialog. Applied to:
+
+| Dialog | Header | Footer |
+|---|---|---|
+| Settings | title/subtitle + schema tooltip + close | error summary + Restore/Revert/Apply |
+| Rename | title "Rename scene/source" + hint as a 10 px description | Cancel / Rename (field = FerrousField) |
+| Pre-flight | verdict pill + Close (ABI chip removed) | Re-run / Close |
+| Diagnostics | Close (ABI chip removed) | status line + Refresh/Show in folder/Save bundle |
+| OBS import | Close (ABI chip removed) | status + Clear preview / Import collection |
+| Setup | Close (ABI chip removed) | status + Apply / Discard |
+| First-run | Close (chip removed) | status + Skip / Import / Close; checkboxes are `FerrousCheck` |
+
+`FiltersPanel` is a **dock**, not a dialog; it was not wrapped in `FerrousDialog` (it already has the
+Phase-1 rail and tokenised type). Its stock combo/fields are the remaining C02/C11-style cleanup.
+
+### 10.4 C12 remainder
+
+Performance: the chart now has 12 px plot padding, a 1 px baseline, 12 px inset axis labels (9 px
+tokens), and no 8 px canvas font. Stage rows are 22 px: label 11, value mono 11 right-aligned in a
+96 px column, share bar 48×4 **after** the value (no full-width accent underline). Top-stage rows use
+the same 22 px/96 px grid.
+
+### 10.5 Evidence
+
+- `--verify` exit 0, `--verify-restore` exit 0 (`[verify-restore] status: restored layout v258`,
+  `open: 9 floating: 0 tabbed: 4`).
+- Zero QML warnings/errors in the evidence logs (grep for `\.qml:[0-9]+:`, `TypeError`,
+  `ReferenceError`, `Cannot assign`, `is not a type`, `SyntaxError` → 0). The build is `/W4 /WX`
+  clean and the token lint reports 0 fractional `font.pixelSize`.
+- New evidence screenshots: `261/262/263-settings-video-*`, `264/265/266-scene-transition-*`,
+  `267/268/269-rename-*`, `270-settings-advanced-graphite`; the existing per-theme sets were
+  regenerated (`57–60` Setup, `61–63` Settings, `71/73/75` Performance, `76–78` OBS import,
+  `79–81` Pre-flight, `82–84` Diagnostics, `97–99` migration).
+- Snapshots: `-Label phase2-before` (159 images, before edits) and `-Label phase2-after`
+  (169 images). Diff `target/ui-snapshots/diff-phase2-before-phase2-after/`:
+  `pairs: 169 (colour 30, identical 1, layout 128, missing/extra 10)`. The 10 missing/extra are the
+  10 new screenshots above. Per-screen verdicts for the screens this pass intends to change (all
+  `layout` except one; the percentages include the new scrim covering the workspace and the larger
+  dialog): rename `23` 92.1 %, Settings `61/62/63` 79.0/79.6/79.1 %, Performance `71/73/75`
+  12.7/12.7/12.6 %, OBS `76/77/78` 57.2/68.1/58.3 %, Pre-flight `79/80/81` 93.2/99.5/93.6 %,
+  Diagnostics `82/83/84` 96.2/99.8 (`colour`)/96.3 %, migration `97/98/99` 93.4/99.9/93.3 %,
+  Setup `57–60` 99.0/96.9/99.3/90.1 %.
+- Caveat: the evidence fixture is not seeded. The before set was captured from the previous pass's
+  `build/verify/profile` (5 scenes, 6 sources at Settings time); the after run starts from the
+  profile that the previous run saved (3 scenes). Screens that show the workspace therefore differ
+  for fixture reasons as well as design reasons (`01/53/54/107` ≈ 30 %; `69` is `colour` 0.36 %),
+  so the per-screen review of the new captures is the authoritative evidence, not the percentage.
+- One early evidence run was launched with a mis-quoted absolute `--verify-dir` (the path contains
+  spaces); it wrote 158 PNGs and its profile into `D:\Kelbo`. Those PNGs were deleted and the run was
+  repeated with a relative `--verify-dir ui-qt\build\verify`. No repository file was affected; the
+  app did write its usual verify profile/config under `D:\Kelbo\profile` and `D:\Kelbo\config`,
+  which is outside the tree.
+
 

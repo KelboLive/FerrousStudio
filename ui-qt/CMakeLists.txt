@@ -167,6 +167,12 @@ set(FERROUS_QML_FILES
     FerrousButton.qml
     FerrousSegmented.qml
     FerrousEmptyState.qml
+    FerrousField.qml
+    FerrousCheck.qml
+    FerrousCombo.qml
+    FerrousDialog.qml
+    TransitionEditor.qml
+    SceneTransitionDialog.qml
     DockRail.qml
     TabBtn.qml
     ParamRow.qml

@@ -91,14 +91,14 @@ Rectangle {
         if (w < 24 || h < 24)
             return
 
-        const left = 2
-        const right = w - 38
-        const top = 6
-        const bottom = h - 14
+        const left = Theme.space4
+        const right = w - 42
+        const top = Theme.space4
+        const bottom = h - 18
         ctx.fillStyle = String(Theme.bg)
         ctx.fillRect(left, top, right - left, bottom - top)
 
-        const monoFont = "8px '" + Theme.monoFont + "'"
+        const monoFont = Theme.fontMicro + "px '" + Theme.monoFont + "'"
         ctx.font = monoFont
         ctx.lineWidth = 1
         for (let i = 0; i <= 2; ++i) {
@@ -113,8 +113,15 @@ Rectangle {
             ctx.textBaseline = "middle"
             const value = axisMax * (1 - i / 2)
             ctx.fillText((value >= 10 ? Math.round(value) : value.toFixed(1)) + unit,
-                         right + 4, y)
+                         right + Theme.space2, y)
         }
+
+        // 1 px baseline: the plot now has an axis edge instead of floating lines.
+        ctx.strokeStyle = String(Theme.border)
+        ctx.beginPath()
+        ctx.moveTo(left, bottom)
+        ctx.lineTo(right, bottom)
+        ctx.stroke()
 
         let hasData = false
         for (let s = 0; s < series.length; ++s) {
@@ -148,7 +155,7 @@ Rectangle {
 
         if (!hasData) {
             ctx.fillStyle = String(Theme.faint)
-            ctx.font = "9px '" + Theme.uiFont + "'"
+            ctx.font = Theme.fontMicro + "px '" + Theme.uiFont + "'"
             ctx.textAlign = "center"
             ctx.textBaseline = "middle"
             ctx.fillText("waiting for engine samples", (left + right) / 2, (top + bottom) / 2)
@@ -158,9 +165,9 @@ Rectangle {
         ctx.font = monoFont
         ctx.textBaseline = "alphabetic"
         ctx.textAlign = "left"
-        ctx.fillText("30 s ago", left, h - 2)
+        ctx.fillText("30 s ago", left, h - 3)
         ctx.textAlign = "right"
-        ctx.fillText("now", right, h - 2)
+        ctx.fillText("now", right, h - 3)
     }
 
     onWidthChanged: statsBridge.setPanelWidth(width)
@@ -416,7 +423,7 @@ Rectangle {
                     Repeater {
                         model: statsBridge.stageCosts
 
-                        delegate: ColumnLayout {
+                        delegate: RowLayout {
                             id: stageRow
 
                             required property string label
@@ -425,33 +432,34 @@ Rectangle {
                             required property string text
 
                             Layout.fillWidth: true
-                            spacing: Theme.space1
+                            Layout.preferredHeight: Theme.rowTable
+                            spacing: Theme.space3
 
-                            RowLayout {
+                            Text {
                                 Layout.fillWidth: true
-                                spacing: Theme.space3
-
-                                Text {
-                                    Layout.fillWidth: true
-                                    text: stageRow.label
-                                    color: Theme.muted
-                                    font.family: Theme.uiFont
-                                    font.pixelSize: Theme.fontMeta
-                                    elide: Text.ElideRight
-                                }
-
-                                Text {
-                                    text: stageRow.text + " / frame"
-                                    color: stageRow.perFrame > 0 ? Theme.text : Theme.faint
-                                    font.family: Theme.monoFont
-                                    font.pixelSize: Theme.fontMicro
-                                }
+                                text: stageRow.label
+                                color: Theme.muted
+                                font.family: Theme.uiFont
+                                font.pixelSize: Theme.fontTable
+                                elide: Text.ElideRight
                             }
 
+                            Text {
+                                Layout.preferredWidth: 96
+                                horizontalAlignment: Text.AlignRight
+                                text: stageRow.text + " / frame"
+                                color: stageRow.perFrame > 0 ? Theme.text : Theme.faint
+                                font.family: Theme.monoFont
+                                font.pixelSize: Theme.fontTable
+                                elide: Text.ElideRight
+                            }
+
+                            // The share is a value after the number, not a
+                            // full-width underline on the row.
                             Rectangle {
-                                Layout.fillWidth: true
-                                height: 3
-                                radius: 1.5
+                                Layout.preferredWidth: 48
+                                Layout.preferredHeight: 4
+                                radius: 2
                                 color: Theme.track
 
                                 Rectangle {
@@ -494,6 +502,7 @@ Rectangle {
 
                             visible: topRow.rank <= 5 && topRow.perFrame > 0
                             Layout.fillWidth: true
+                            Layout.preferredHeight: Theme.rowTable
                             spacing: Theme.space3
 
                             Text {
@@ -501,7 +510,7 @@ Rectangle {
                                 text: topRow.rank + "."
                                 color: Theme.faint
                                 font.family: Theme.monoFont
-                                font.pixelSize: Theme.fontMicro
+                                font.pixelSize: Theme.fontTable
                             }
 
                             Text {
@@ -509,15 +518,18 @@ Rectangle {
                                 text: topRow.label
                                 color: Theme.text
                                 font.family: Theme.uiFont
-                                font.pixelSize: Theme.fontMeta
+                                font.pixelSize: Theme.fontTable
                                 elide: Text.ElideRight
                             }
 
                             Text {
+                                Layout.preferredWidth: 96
+                                horizontalAlignment: Text.AlignRight
                                 text: topRow.text + " / frame"
                                 color: Theme.muted
                                 font.family: Theme.monoFont
-                                font.pixelSize: Theme.fontMicro
+                                font.pixelSize: Theme.fontTable
+                                elide: Text.ElideRight
                             }
                         }
                     }

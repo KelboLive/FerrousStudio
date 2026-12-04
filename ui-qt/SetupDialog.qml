@@ -11,7 +11,7 @@ import QtQuick.Layouts
 //
 // Type sizes are integers on purpose: Qt 6.8.3 qml.exe rejects fractional
 // font.pixelSize at load time.
-Popup {
+FerrousDialog {
     id: setupDialog
 
     // --verify drives the dialog through these helpers; normal runs use the
@@ -19,15 +19,10 @@ Popup {
     property bool advancedOpen: false
     property string lastActionText: ""
 
-    parent: Overlay.overlay
-    anchors.centerIn: parent
-    width: Math.max(560, Math.min(820, (parent ? parent.width : 820) - 48))
-    height: Math.max(420, Math.min(664, (parent ? parent.height : 664) - 48))
-    modal: true
-    dim: true
-    focus: true
-    padding: 0
-    closePolicy: Popup.CloseOnEscape
+    implicitWidth: 820
+    implicitHeight: 664
+    title: qsTr("Setup & Benchmark")
+    subtitle: qsTr("Auto-tune this PC — pick an encoder your machine can sustain")
     objectName: "setupDialog"
 
     readonly property bool busy: autotuneBridge.running
@@ -105,27 +100,9 @@ Popup {
         verticalAlignment: Text.AlignVCenter
     }
 
-    component TinyCombo: ComboBox {
+    component TinyCombo: FerrousCombo {
         id: combo
-        implicitHeight: 24
-        leftPadding: 8
-        font.family: Theme.uiFont
-        font.pixelSize: Theme.fontMeta
-
-        background: Rectangle {
-            color: Theme.surface
-            radius: Theme.radiusSm
-            border.width: 1
-            border.color: combo.activeFocus ? Theme.accent : Theme.border
-        }
-
-        contentItem: Text {
-            text: combo.displayText
-            color: Theme.text
-            font: combo.font
-            elide: Text.ElideRight
-            verticalAlignment: Text.AlignVCenter
-        }
+        implicitHeight: Theme.controlMd
     }
 
     component FlatSlider: Slider {
@@ -163,80 +140,38 @@ Popup {
         }
     }
 
-    background: Rectangle {
-        color: Theme.surface
-        radius: Theme.radius
-        border.width: 1
-        border.color: Theme.border
-    }
+    headerActions: [
+        FerrousButton {
+            text: qsTr("Close")
+            compact: true
+            onClicked: setupDialog.closeDialog()
+        }
+    ]
 
-    contentItem: Item {
-        implicitWidth: 820
-        implicitHeight: 664
+    footerText: autotuneBridge.running
+                ? qsTr("The sweep runs on its own thread; the UI stays responsive. "
+                       + "Cancel stops it after the step in flight.")
+                : qsTr("Recommendations are measured on this machine — nothing is applied "
+                       + "until you press Apply.")
+    footerActions: [
+        FerrousButton {
+            text: qsTr("Apply")
+            accent: true
+            implicitHeight: Theme.controlMd
+            enabled: autotuneBridge.canApply
+            onClicked: autotuneBridge.applyRecommended()
+        },
+        FerrousButton {
+            text: qsTr("Discard")
+            compact: true
+            enabled: setupDialog.hasResult && !setupDialog.busy
+            onClicked: autotuneBridge.discardResult()
+        }
+    ]
 
-        Column {
-            anchors.fill: parent
-            spacing: 0
-
-            // ------------------------------------------------------------ header
-            Item {
-                width: parent.width
-                height: 58
-
-                Column {
-                    anchors.left: parent.left
-                    anchors.leftMargin: 20
-                    anchors.verticalCenter: parent.verticalCenter
-                    spacing: Theme.space1
-
-                    Text {
-                        text: "Setup & Benchmark"
-                        color: Theme.text
-                        font.family: Theme.uiFont
-                        font.pixelSize: Theme.fontHeading
-                        font.bold: true
-                    }
-
-                    Text {
-                        text: "Auto-tune this PC - pick an encoder your machine can sustain"
-                        color: Theme.muted
-                        font.family: Theme.uiFont
-                        font.pixelSize: Theme.fontTable
-                    }
-                }
-
-                Row {
-                    anchors.right: parent.right
-                    anchors.rightMargin: 18
-                    anchors.verticalCenter: parent.verticalCenter
-                    spacing: Theme.space3
-
-                    Rectangle {
-                        width: abiText.implicitWidth + 16
-                        height: 22
-                        radius: Theme.radiusSm
-                        color: Theme.panelFill
-                        border.width: 1
-                        border.color: Theme.border
-
-                        Text {
-                            id: abiText
-                            anchors.centerIn: parent
-                            text: "ABI " + (autotuneBridge.abiVersion !== ""
-                                            ? autotuneBridge.abiVersion : "unavailable")
-                            color: Theme.muted
-                            font.family: Theme.monoFont
-                            font.pixelSize: Theme.fontMicro
-                        }
-                    }
-
-                    FerrousButton {
-                        text: "Close"
-                        compact: true
-                        onClicked: setupDialog.closeDialog()
-                    }
-                }
-            }
+    Column {
+        anchors.fill: parent
+        spacing: 0
 
             Rectangle {
                 width: parent.width
@@ -888,64 +823,5 @@ Popup {
                 }
             }
 
-            Rectangle {
-                width: parent.width
-                height: 1
-                color: Theme.lineSoft
-            }
-
-            // ---------------------------------------------------------- footer
-            Item {
-                width: parent.width
-                height: 52
-
-                Text {
-                    anchors.left: parent.left
-                    anchors.leftMargin: 20
-                    anchors.verticalCenter: parent.verticalCenter
-                    text: autotuneBridge.running
-                          ? "The sweep runs on its own thread; the UI stays responsive. "
-                            + "Cancel stops it after the step in flight."
-                          : "Recommendations are measured on this machine - nothing is "
-                            + "applied until you press Apply."
-                    color: Theme.faint
-                    font.family: Theme.uiFont
-                    font.pixelSize: Theme.fontMeta
-                }
-
-                Row {
-                    anchors.right: parent.right
-                    anchors.rightMargin: 18
-                    anchors.verticalCenter: parent.verticalCenter
-                    spacing: Theme.space3
-
-                    Text {
-                        anchors.verticalCenter: parent.verticalCenter
-                        text: autotuneBridge.running ? "running"
-                              : autotuneBridge.phase === "IDLE" ? "idle"
-                                                                : autotuneBridge.phase.toLowerCase()
-                        color: autotuneBridge.running ? Theme.accent : Theme.faint
-                        font.family: Theme.monoFont
-                        font.pixelSize: Theme.fontMeta
-                    }
-
-                    FerrousButton {
-                        text: "Apply"
-                        accent: true
-                        enabled: autotuneBridge.canApply
-                        opacity: enabled ? 1.0 : 0.45
-                        onClicked: autotuneBridge.applyRecommended()
-                    }
-
-                    FerrousButton {
-                        text: "Discard"
-                        compact: true
-                        enabled: setupDialog.hasResult && !setupDialog.busy
-                        opacity: enabled ? 1.0 : 0.45
-                        onClicked: autotuneBridge.discardResult()
-                    }
-                }
-            }
         }
-    }
 }

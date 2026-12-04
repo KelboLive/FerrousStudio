@@ -14,21 +14,17 @@ import QtQuick.Dialogs
 //
 // A Popup in the window's overlay layer: no KDDW dock, no schema bump, no
 // native child HWND. Integer font.pixelSize only (Qt 6.8.3 qml.exe).
-Popup {
+FerrousDialog {
     id: obsDialog
 
     property int selectedProfile: obsImportBridge.profiles.length > 0 ? 0 : -1
     property bool showSkipped: false
 
-    parent: Overlay.overlay
-    anchors.centerIn: parent
-    width: Math.max(560, Math.min(940, (parent ? parent.width : 940) - 48))
-    height: Math.max(420, Math.min(720, (parent ? parent.height : 720) - 48))
-    modal: true
-    dim: true
-    focus: true
-    padding: 0
-    closePolicy: Popup.CloseOnEscape
+    implicitWidth: 940
+    implicitHeight: 640
+    title: qsTr("Import from OBS")
+    subtitle: qsTr("Preview a scene collection and review what will not map. "
+                   + "Nothing changes until you press Import.")
     objectName: "obsImportDialog"
 
     function openDialog() {
@@ -98,13 +94,6 @@ Popup {
         font.letterSpacing: 1
     }
 
-    background: Rectangle {
-        color: Theme.modalFill
-        radius: Theme.radius
-        border.width: 1
-        border.color: Theme.border
-    }
-
     // Detection fills the list asynchronously; select the first profile so the
     // separate Apply button is usable without an extra click.
     Connections {
@@ -123,60 +112,46 @@ Popup {
         }
     }
 
-    contentItem: Item {
-        implicitWidth: 940
-        implicitHeight: 720
+    headerActions: [
+        FerrousButton {
+            text: qsTr("Close")
+            compact: true
+            onClicked: obsDialog.closeDialog()
+        }
+    ]
 
-        Column {
-            anchors.fill: parent
-            spacing: 0
+    footerText: obsImportBridge.importText !== ""
+                ? obsImportBridge.importText
+                : obsImportBridge.hasReport
+                  ? qsTr("Confirm to replace the live collection. Review the unsupported "
+                         + "rows and warnings above.")
+                  : qsTr("Preview is mandatory: the live collection is untouched until "
+                         + "Import collection is pressed.")
+    footerTextWarn: obsImportBridge.importState === "failed"
 
-            // ---------------------------------------------------------- header
-            Item {
-                width: parent.width
-                height: 58
+    footerActions: [
+        FerrousButton {
+            text: qsTr("Clear preview")
+            compact: true
+            enabled: obsImportBridge.hasReport && !obsImportBridge.busy
+            onClicked: obsImportBridge.clearPreview()
+        },
+        FerrousButton {
+            text: obsImportBridge.importState === "imported"
+                  ? qsTr("Imported") : qsTr("Import collection")
+            accent: obsImportBridge.importState !== "imported"
+            implicitHeight: Theme.controlMd
+            enabled: obsImportBridge.available
+                     && obsImportBridge.hasReport
+                     && !obsImportBridge.busy
+                     && obsImportBridge.importState !== "imported"
+            onClicked: obsImportBridge.confirmImport()
+        }
+    ]
 
-                Column {
-                    anchors.left: parent.left
-                    anchors.leftMargin: 20
-                    anchors.verticalCenter: parent.verticalCenter
-                    spacing: Theme.space1
-
-                    Text {
-                        text: "Import from OBS"
-                        color: Theme.text
-                        font.family: Theme.uiFont
-                        font.pixelSize: Theme.fontHeading
-                        font.bold: true
-                    }
-
-                    Text {
-                        text: "Preview a scene collection and review what will not map. "
-                              + "Nothing changes until you press Import."
-                        color: Theme.muted
-                        font.family: Theme.uiFont
-                        font.pixelSize: Theme.fontTable
-                    }
-                }
-
-                Row {
-                    anchors.right: parent.right
-                    anchors.rightMargin: 18
-                    anchors.verticalCenter: parent.verticalCenter
-                    spacing: Theme.space3
-
-                    Chip {
-                        label: "ABI " + (obsImportBridge.abiVersion !== ""
-                                           ? obsImportBridge.abiVersion : "unavailable")
-                    }
-
-                    FerrousButton {
-                        text: "Close"
-                        compact: true
-                        onClicked: obsDialog.closeDialog()
-                    }
-                }
-            }
+    Column {
+        anchors.fill: parent
+        spacing: 0
 
             Rectangle {
                 width: parent.width
@@ -750,84 +725,7 @@ Popup {
                 }
             }
 
-            Rectangle {
-                width: parent.width
-                height: 1
-                color: Theme.lineSoft
-            }
-
-            // ---------------------------------------------------------- footer
-            Item {
-                width: parent.width
-                height: 66
-
-                Column {
-                    anchors.left: parent.left
-                    anchors.leftMargin: 20
-                    anchors.right: parent.right
-                    anchors.rightMargin: 20
-                    anchors.verticalCenter: parent.verticalCenter
-                    spacing: Theme.space2
-
-                    Text {
-                        width: parent.width
-                        text: obsImportBridge.importText !== ""
-                              ? obsImportBridge.importText
-                              : obsImportBridge.hasReport
-                                ? "Confirm to replace the live collection. Review the "
-                                  + "unsupported rows and warnings above."
-                                : "Preview is mandatory: the live collection is untouched "
-                                  + "until Import collection is pressed."
-                        color: obsImportBridge.importState === "failed" ? Theme.warn
-                              : obsImportBridge.importState === "imported" ? Theme.ok
-                                                                           : Theme.muted
-                        font.family: Theme.uiFont
-                        font.pixelSize: Theme.fontMeta
-                        elide: Text.ElideRight
-                    }
-
-                    Text {
-                        width: parent.width
-                        text: "Unsupported items are listed with their reason. \"Runs in OBS\" "
-                              + "items keep working only while OBS Studio (and the plugin) is "
-                              + "installed."
-                        color: Theme.faint
-                        font.family: Theme.uiFont
-                        font.pixelSize: Theme.fontMicro
-                        elide: Text.ElideRight
-                    }
-                }
-
-                Row {
-                    anchors.right: parent.right
-                    anchors.rightMargin: 18
-                    anchors.verticalCenter: parent.verticalCenter
-                    spacing: Theme.space3
-
-                    FerrousButton {
-                        text: "Clear preview"
-                        compact: true
-                        enabled: obsImportBridge.hasReport && !obsImportBridge.busy
-                        onClicked: {
-                            obsImportBridge.clearPreview()
-                        }
-                    }
-
-                    FerrousButton {
-                        text: obsImportBridge.importState === "imported"
-                              ? "Imported" : "Import collection"
-                        accent: obsImportBridge.importState !== "imported"
-                        compact: false
-                        enabled: obsImportBridge.available
-                                 && obsImportBridge.hasReport
-                                 && !obsImportBridge.busy
-                                 && obsImportBridge.importState !== "imported"
-                        onClicked: obsImportBridge.confirmImport()
-                    }
-                }
-            }
         }
-    }
 
     FileDialog {
         id: collectionDialog
