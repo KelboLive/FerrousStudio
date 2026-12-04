@@ -123,6 +123,13 @@ cost, and never turn on automatically.
 5. If any engine or VRAM rises at the same fps and scene, revert or redesign.
 6. Put the before/after table in the PR and in the task's Result line.
 
+For projector work (N projectors, the multiview grid), the repeatable harness is
+`pwsh -File tools/pipeline-budget.ps1 -Projectors`; see
+[`MEASURE-PROJECTORS.md`](MEASURE-PROJECTORS.md) for the rows, the numbers and the stop condition. A
+projector is a new consumer of pictures, so it is **needs proof**: the configured-but-unheld row
+(`projector-idle`) must stay flat against `light`, and any open projector's added cost is a product
+decision recorded with the table below.
+
 For startup tasks, also record:
 
 - window visible, first frame, engine started, first preview;

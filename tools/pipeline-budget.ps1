@@ -11,9 +11,24 @@
 #   pwsh -File tools/pipeline-budget.ps1 -Exe target\release\examples\render_bench.exe
 #   pwsh -File tools/pipeline-budget.ps1 -DryRun -Scenes light
 #   pwsh -File tools/pipeline-budget.ps1 -Update
+#   pwsh -File tools/pipeline-budget.ps1 -Projectors
+#   pwsh -File tools/pipeline-budget.ps1 -Projectors -Scenes light,projector1
 #   pwsh -File tools/pipeline-budget.ps1 -Help
 #
-# Scenes: light, heavy, 4k, static, filters, encode (render_bench's full set).
+# Scenes: light, heavy, 4k, static, filters, encode (render_bench's full set),
+# plus the projector rows added by -Projectors:
+#   projector-idle  projector set configured, no consumer holding it (must equal
+#                   light: no compose, no copies, no read-backs)
+#   projector1      1 projector on a scene distinct from the program
+#   projector2      2 such projectors (only 1 is expressible before the
+#                   scene:{name} target lands; reported as modeled/unavailable)
+#   projector3      3 such projectors
+#   multiview       the grid compose (unavailable in this build)
+#
+# -Projectors runs the projector rows *and* the six existing scenes (the
+# regression check) unless -Scenes names an explicit list. projector rows are
+# feature measurements, not baseline rows: they are never written by -Update and
+# are gated only by the flat projector-idle-vs-light rule.
 #
 # A baseline scene may be marked "pending": true while it has no measured row.
 # The gate refuses to compare a requested scene that is pending or absent and
@@ -102,6 +117,10 @@ param(
     # Re-measure and replace the baseline instead of comparing.
     [switch]$Update,
 
+    # Also run the projector feature rows and gate projector-idle against light.
+    # Without -Scenes this adds the projector rows to the six-scene regression run.
+    [switch]$Projectors,
+
     # Compare even if the baseline names another GPU/driver (rough check only).
     [switch]$SkipHardwareCheck,
 
@@ -119,7 +138,9 @@ $ErrorActionPreference = 'Stop'
 
 # `pwsh -File tools/pipeline-budget.ps1 -Scenes light,heavy` passes the whole list as one
 # token, so split it before validating (see the [string[]]$Scenes comment above).
-$KnownScenes = @('light', 'heavy', '4k', 'static', 'filters', 'encode')
+$ProjectorKnownScenes = @('projector-idle', 'projector1', 'projector2', 'projector3', 'multiview')
+$KnownScenes = @('light', 'heavy', '4k', 'static', 'filters', 'encode') + $ProjectorKnownScenes
+$ScenesExplicit = $PSBoundParameters.ContainsKey('Scenes')
 $Scenes = @($Scenes |
     ForEach-Object { "$_" -split ',' } |
     ForEach-Object { $_.Trim() } |
@@ -129,6 +150,22 @@ if ($UnknownScenes.Count -gt 0) {
     throw ("Unknown scene(s): " + ($UnknownScenes -join ', ') +
         ". Known scenes: " + ($KnownScenes -join ', ') + '.')
 }
+if ($Projectors -and -not $ScenesExplicit) {
+    $Scenes = @($Scenes) + $ProjectorKnownScenes
+}
+$ProjectorRequested = @($Scenes | Where-Object { $_ -in $ProjectorKnownScenes })
+if ($ProjectorRequested.Count -gt 0 -and -not $Projectors) {
+    throw ("projector row(s) " + ($ProjectorRequested -join ', ') +
+        " need -Projectors: they model a projector consumer and report availability separately from the six-scene gate.")
+}
+if ($Update -and $ProjectorRequested.Count -gt 0) {
+    throw ('projector rows are feature measurements, not non-regression baseline rows; run -Projectors without -Update.')
+}
+if (($ProjectorRequested -contains 'projector-idle') -and ($Scenes -notcontains 'light')) {
+    $Scenes = @('light') + $Scenes
+    Write-Host "  note: adding light to the run; projector-idle is gated against it." -ForegroundColor Yellow
+}
+$Scenes = @($Scenes | Select-Object -Unique)
 $inv = [Globalization.CultureInfo]::InvariantCulture
 [Threading.Thread]::CurrentThread.CurrentCulture = $inv
 [Threading.Thread]::CurrentThread.CurrentUICulture = $inv
@@ -339,6 +376,33 @@ function ConvertFrom-BenchOutput {
     $vramNv12MB = To-Double $m.Groups[4].Value
     $vramSpareMB = To-Double $m.Groups[5].Value
 
+    # Projector rows print one extra line. The fields are null for the six existing scenes.
+    $projectorRequested = $null
+    $projectorModeled = $null
+    $projectorUnavailable = $null
+    $projectorIdle = $null
+    $projectorHeld = $null
+    $projectorPrewarm = $null
+    $projectorRingMB = $null
+    $projectorComposeMeanMs = $null
+    $projectorLine = @($Lines | Where-Object { $_ -match 'projectors: requested=' }) | Select-Object -First 1
+    if ($projectorLine) {
+        $m = [regex]::Match($projectorLine,
+            'requested=(\d+)\s+modeled=(\d+)\s+unavailable=(\d+)\s+idle=(true|false)\s+held=(true|false)\s+prewarm=(true|false)')
+        if (-not $m.Success) { throw "render_bench ${Scene}: could not parse the projectors line" }
+        $projectorRequested = [int]$m.Groups[1].Value
+        $projectorModeled = [int]$m.Groups[2].Value
+        $projectorUnavailable = [int]$m.Groups[3].Value
+        $projectorIdle = ($m.Groups[4].Value -eq 'true')
+        $projectorHeld = ($m.Groups[5].Value -eq 'true')
+        $projectorPrewarm = ($m.Groups[6].Value -eq 'true')
+        $ring = [regex]::Match($projectorLine, 'ring vram\s+([0-9.]+)\s+MB')
+        if ($ring.Success) { $projectorRingMB = To-Double $ring.Groups[1].Value }
+        $side = [regex]::Match($projectorLine,
+            'preview compose GPU\s+mean\s+([0-9.]+)\s+p95\s+([0-9.]+)\s+max\s+([0-9.]+)\s+ms')
+        if ($side.Success) { $projectorComposeMeanMs = To-Double $side.Groups[1].Value }
+    }
+
     return [pscustomobject]@{
         Scene                       = $Scene
         Run                         = 1
@@ -385,6 +449,14 @@ function ConvertFrom-BenchOutput {
         VramEncoderMB               = $vramEncoderMB
         VramNv12MB                  = $vramNv12MB
         VramSpareMB                 = $vramSpareMB
+        ProjectorRequested          = $projectorRequested
+        ProjectorModeled            = $projectorModeled
+        ProjectorUnavailable        = $projectorUnavailable
+        ProjectorIdle               = $projectorIdle
+        ProjectorHeld               = $projectorHeld
+        ProjectorPrewarm            = $projectorPrewarm
+        ProjectorRingMB             = $projectorRingMB
+        ProjectorComposeMeanMs      = $projectorComposeMeanMs
     }
 }
 
@@ -626,6 +698,116 @@ function New-Check {
     }
 }
 
+# A projector row is a feature measurement, not a baseline row. The one gate it
+# carries is the flat idle rule: with the projector set configured and no
+# consumer holding a target, per-frame work and counters must equal `light`.
+function Test-ProjectorRow {
+    param(
+        $Row,
+        $Rows,
+        $Failures,
+        [double]$WorkTolerance,
+        [double]$ComposeToleranceMs,
+        [double]$CopyTolerance,
+        [int]$MaxCpuLoad
+    )
+
+    Write-Host ""
+    Write-Host ("{0} (projector row)" -f $Row.Scene)
+    Write-Host ("  projectors: requested {0}, modeled {1}, unavailable {2}, idle {3}, held {4}, prewarm {5}, ring VRAM {6} MB" -f `
+        $Row.ProjectorRequested, $Row.ProjectorModeled, $Row.ProjectorUnavailable,
+        $Row.ProjectorIdle, $Row.ProjectorHeld, $Row.ProjectorPrewarm,
+        (Format-Metric ([double]$Row.ProjectorRingMB) '0.0'))
+    $previewGpu = if ($null -eq $Row.ProjectorComposeMeanMs) {
+        'n/a (no side compose sampled)'
+    } else {
+        (Format-Metric $Row.ProjectorComposeMeanMs '0.000') + ' ms'
+    }
+    Write-Host ("  cost: work mean {0} p95 {1} ms | program compose GPU {2} ms | preview compose GPU {3} | compose passes {4}/frame | layer draws {5}/frame | canvas copies {6}/frame | read-backs {7}/frame | lagged {8}" -f `
+        (Format-Metric $Row.WorkMeanMs '0.00'),
+        (Format-Metric $Row.WorkP95Ms '0.00'),
+        (Format-Metric $Row.ComposeGpuMeanMs '0.00'),
+        $previewGpu,
+        (Format-Metric $Row.ComposePassesPerFrame '0.00'),
+        (Format-Metric $Row.LayerDrawsPerFrame '0.00'),
+        (Format-Metric $Row.CanvasCopiesPerFrame '0.00'),
+        (Format-Metric $Row.ReadbacksPerFrame '0.00'),
+        $Row.LaggedFrames)
+    if ($Row.ProjectorUnavailable -gt 0 -and -not $Row.ProjectorIdle) {
+        Write-Host ("  unavailable: {0} of {1} projector(s) have no target in this build; this row is a partial model, not the cost of {1}." -f `
+            $Row.ProjectorUnavailable, $Row.ProjectorRequested) -ForegroundColor Yellow
+    }
+    if (-not $Row.ProjectorIdle) {
+        Write-Host "  note: feature row, not gated; compare it with light and with the same row after the projector targets land."
+        return
+    }
+
+    $light = @($Rows | Where-Object { $_.Scene -eq 'light' }) | Select-Object -First 1
+    if (-not $light) {
+        $Failures.Add('projector-idle: no light row was measured in this run; cannot prove the flat gate (add light to -Scenes)')
+        return
+    }
+    if ($Row.ProjectorPrewarm) {
+        Write-Host ("  note: prewarm=true requests a ring with no consumer. Requesting a ring sets any_shared_wanted, " +
+            "which forces the program compose to the base size and studio's BGRA read-back, so this variant is not " +
+            "comparable to light and is reported, not gated. The flat gate is the prewarm=false row.") -ForegroundColor Yellow
+        return
+    }
+
+    $workApplicable = $true
+    if ($null -ne $Row.SystemCpuLoadPercent -and [double]$Row.SystemCpuLoadPercent -gt $MaxCpuLoad) {
+        $workApplicable = $false
+    }
+    $workLimitText = '+{0:N0}% of light' -f ($WorkTolerance * 100.0)
+    $checks = [System.Collections.Generic.List[object]]::new()
+    $checks.Add((New-Check 'work mean vs light (ms)' ([double]$light.WorkMeanMs) $Row.WorkMeanMs `
+        ([double]$light.WorkMeanMs * (1.0 + $WorkTolerance)) $workLimitText '0.00' $true $workApplicable))
+    $checks.Add((New-Check 'work p95 vs light (ms)' ([double]$light.WorkP95Ms) $Row.WorkP95Ms `
+        ([double]$light.WorkP95Ms * (1.0 + $WorkTolerance)) $workLimitText '0.00' $false))
+    $checks.Add((New-Check 'compose GPU mean vs light (ms)' ([double]$light.ComposeGpuMeanMs) $Row.ComposeGpuMeanMs `
+        ([double]$light.ComposeGpuMeanMs + $ComposeToleranceMs) ('+' + (Format-Metric $ComposeToleranceMs '0.00') + ' ms') '0.00' $true $workApplicable))
+    # The engine publishes one frame of a generation so a window can acquire it.
+    # In a 10 s / 600 frame run that is one or two frames; 0.01 passes/frame is
+    # six frames, and a real per-frame compose would show as +0.5 or more.
+    $checks.Add((New-Check 'compose passes/frame vs light' ([double]$light.ComposePassesPerFrame) $Row.ComposePassesPerFrame `
+        ([double]$light.ComposePassesPerFrame + 0.01) 'light + 0.01' '0.000'))
+    $checks.Add((New-Check 'canvas copies/frame vs light' ([double]$light.CanvasCopiesPerFrame) $Row.CanvasCopiesPerFrame `
+        ([double]$light.CanvasCopiesPerFrame + $CopyTolerance) (Format-Delta $CopyTolerance '/frame')))
+    $checks.Add((New-Check 'read-backs/frame vs light' ([double]$light.ReadbacksPerFrame) $Row.ReadbacksPerFrame `
+        ([double]$light.ReadbacksPerFrame + $CopyTolerance) (Format-Delta $CopyTolerance '/frame')))
+    $checks.Add((New-Check 'VP blits/frame vs light' ([double]$light.VpBlitsPerFrame) $Row.VpBlitsPerFrame `
+        ([double]$light.VpBlitsPerFrame + $CopyTolerance) (Format-Delta $CopyTolerance '/frame')))
+
+    foreach ($check in $checks) {
+        $status = if (-not $check.Gate) {
+            'info'
+        } elseif (-not $check.Applicable) {
+            'n/a'
+        } elseif ($check.Ok) {
+            'ok'
+        } else {
+            'REGRESSION'
+        }
+        Write-Host ("  {0,-30} light {1,9}  idle {2,9}  limit {3,-16} {4}" -f `
+            $check.Name,
+            (Format-Metric $check.Baseline $check.Format),
+            (Format-Metric $check.Current $check.Format),
+            $check.LimitText,
+            $status)
+        if ($check.Gate -and $check.Applicable -and -not $check.Ok) {
+            $Failures.Add(("projector-idle: {0} = {1} (limit {2}, light {3})" -f `
+                $check.Name,
+                (Format-Metric $check.Current $check.Format),
+                $check.LimitText,
+                (Format-Metric $check.Baseline $check.Format)))
+        }
+    }
+    if (-not $workApplicable) {
+        Write-Host ("  note: work/compose timing checks skipped; host CPU load {0:N0}% > {1}% (counters still gated)." -f `
+            $Row.SystemCpuLoadPercent, $MaxCpuLoad) -ForegroundColor Yellow
+    }
+}
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
@@ -644,6 +826,13 @@ Scenes (default: all six):
   filters static layout + colour correction, chroma key and LUT on the box
   encode  static layout + in-process NVENC recording (session, slot copies, submits)
 
+Projector rows (-Projectors):
+  projector-idle configured, no consumer holding it; must equal light (flat gate)
+  projector1     1 projector on a scene distinct from the program
+  projector2     2 such projectors (modeled/unavailable reported per row)
+  projector3     3 such projectors
+  multiview      the grid compose (unavailable in this build)
+
 Options:
   -Seconds <1..600>        measured seconds per scene (default 10)
   -Runs <1..5>             runs per scene, median work mean kept (default 3)
@@ -660,9 +849,16 @@ Options:
   -Retries <0..3>          retry a crashed run (default 1; timeouts are not retried)
   -TimeoutSeconds <30..3600> per-run timeout (default 600)
   -SkipHardwareCheck       compare across GPU/driver (rough check only)
+  -Projectors              run the projector rows and the flat idle gate
   -Update                  re-measure and rewrite the baseline
   -DryRun                  validate config/baseline and print the plan; run no bench
   -Help, -h                this text
+
+-Projectors without -Scenes runs the six existing scenes (the regression check)
+and the projector rows. Projector rows are never written by -Update: they are
+feature measurements. The only projector gate is projector-idle vs light:
+one generation-publish frame is allowed, anything else is a regression.
+See docs/MEASURE-PROJECTORS.md.
 
 A baseline scene marked "pending": true has no measured row yet. The gate exits 1
 for a pending or absent requested scene and prints the exact -Update command that
@@ -698,6 +894,9 @@ try {
 
     $sceneList = @($Scenes | Select-Object -Unique)
     if ($sceneList.Count -eq 0) { throw 'no scenes selected' }
+    # Projector rows are feature measurements, not baseline rows: they never
+    # participate in baseline coverage or the -Update document.
+    $baselineSceneList = @($sceneList | Where-Object { $_ -notin $ProjectorKnownScenes })
 
     $baselineFull = [IO.Path]::GetFullPath($BaselinePath)
     $baseline = $null
@@ -723,7 +922,7 @@ try {
         Write-Host "  mode:     compare"
     }
 
-    if (-not $Update) {
+    if (-not $Update -and $baselineSceneList.Count -gt 0) {
         if (-not (Test-Path -LiteralPath $baselineFull)) {
             throw "baseline not found: $baselineFull (run with -Update to create it)"
         }
@@ -772,23 +971,23 @@ try {
     # -Update. The baseline's bench.scenes is the authoritative list it measured;
     # an unrecorded scene is refused (and the update command preserves the rows
     # that already exist), while a deliberate subset of recorded scenes is allowed.
-    if (-not $Update) {
+    if (-not $Update -and $baselineSceneList.Count -gt 0) {
         $recordedScenes = @()
         if ($baseline.bench -and $baseline.bench.PSObject.Properties['scenes']) {
             $recordedScenes = @($baseline.bench.scenes | Where-Object { $_ })
         }
-        $pendingScenes = @($sceneList | Where-Object {
+        $pendingScenes = @($baselineSceneList | Where-Object {
                 $p = $baseline.scenes.PSObject.Properties[$_]
                 $p -and $p.Value.PSObject.Properties['pending'] -and $p.Value.pending
             })
         $missingScenes = if ($recordedScenes.Count -gt 0) {
-            @($sceneList | Where-Object { $recordedScenes -notcontains $_ })
+            @($baselineSceneList | Where-Object { $recordedScenes -notcontains $_ })
         } else {
-            @($sceneList | Where-Object { -not $baseline.scenes.PSObject.Properties[$_] })
+            @($baselineSceneList | Where-Object { -not $baseline.scenes.PSObject.Properties[$_] })
         }
 
-        $updateScenes = @(($recordedScenes + @($baseline.scenes.PSObject.Properties.Name) + $sceneList) | Select-Object -Unique)
-        if ($updateScenes.Count -eq 0) { $updateScenes = $sceneList }
+        $updateScenes = @(($recordedScenes + @($baseline.scenes.PSObject.Properties.Name) + $baselineSceneList) | Select-Object -Unique)
+        if ($updateScenes.Count -eq 0) { $updateScenes = $baselineSceneList }
         $updateCommand = Get-UpdateCommand -SceneNames $updateScenes -BaselineFull $baselineFull `
             -Seconds $Seconds -Runs $Runs -PriorityClass $PriorityClass -BenchExe $benchExeFull
 
@@ -798,15 +997,15 @@ try {
                 " (marked pending: $($pendingScenes -join ', '))"
             } else { '' }
             throw ("baseline was recorded with a different scene list: recorded [{0}], requested [{1}]; no measured row for [{2}]{3}.`n  regenerate with: {4}" -f `
-                $recordedText, ($sceneList -join ', '), ($missingScenes -join ', '), $pendingText, $updateCommand)
+                $recordedText, ($baselineSceneList -join ', '), ($missingScenes -join ', '), $pendingText, $updateCommand)
         }
 
-        $extraScenes = @($recordedScenes | Where-Object { $sceneList -notcontains $_ })
+        $extraScenes = @($recordedScenes | Where-Object { $baselineSceneList -notcontains $_ })
         if ($extraScenes.Count -gt 0) {
             Write-Host ("  note: baseline also records {0}; comparing the requested subset only." -f ($extraScenes -join ', ')) -ForegroundColor Yellow
         }
 
-        foreach ($scene in $sceneList) {
+        foreach ($scene in $baselineSceneList) {
             $sceneProp = $baseline.scenes.PSObject.Properties[$scene]
             if (-not $sceneProp) {
                 throw "baseline has no scene '$scene'; run: $updateCommand"
@@ -829,8 +1028,11 @@ try {
         if ($Update) {
             Write-Host ("Dry run: -Update would rewrite {0} with {1} scene(s); no file was written." -f `
                 $baselineFull, $sceneList.Count)
+        } elseif ($baselineSceneList.Count -gt 0) {
+            Write-Host ("  baseline: valid; all {0} requested baseline scene(s) have a measured row ({1} projector row(s) are feature measurements)." -f `
+                $baselineSceneList.Count, ($sceneList.Count - $baselineSceneList.Count))
         } else {
-            Write-Host ("  baseline: valid; all {0} requested scene(s) have a measured row." -f $sceneList.Count)
+            Write-Host "  baseline: not consulted; every requested scene is a projector feature row."
         }
         foreach ($scene in $sceneList) {
             Write-Host ("  plan: {0}" -f (Get-PlannedBenchCommand $scene $Seconds $benchExeFull))
@@ -893,7 +1095,10 @@ try {
             'PrefixHitsPerFrame', 'PrefixLayers', 'PrefixMissesPerFrame', 'PrefixBuildsPerFrame',
             'DamageTilesPerFrame', 'DamageTileFrames', 'DamageTilesPercent',
             'DamageCanvasTiles', 'DamageFullFallbacksPerFrame',
-            'EncoderSessions', 'VramMB', 'VramEncoderMB', 'VramNv12MB', 'VramSpareMB'
+            'EncoderSessions', 'VramMB', 'VramEncoderMB', 'VramNv12MB', 'VramSpareMB',
+            'ProjectorRequested', 'ProjectorModeled', 'ProjectorUnavailable',
+            'ProjectorIdle', 'ProjectorHeld', 'ProjectorPrewarm',
+            'ProjectorRingMB', 'ProjectorComposeMeanMs'
         )
         $allRows | Select-Object -Property $columns |
             Export-Csv -LiteralPath $csvPath -Encoding utf8
@@ -920,7 +1125,7 @@ try {
             'cargo run --quiet --release -p ferrous-engine --example render_bench -- <seconds> gpu <scene>'
         }
         $document = New-BaselineDocument -Rows $rows -HostInfo $hostInfo -Gpu $gpu -Backend $backend `
-            -Seconds $Seconds -Scenes $sceneList -BenchCommand $benchCommand -Prebuilt ([bool]$benchExeFull) `
+            -Seconds $Seconds -Scenes $baselineSceneList -BenchCommand $benchCommand -Prebuilt ([bool]$benchExeFull) `
             -Runs $Runs -PriorityClass $PriorityClass -Retries $Retries -MaxCpuLoad $MaxCpuLoad
         Write-Baseline -Path $baselineFull -Document $document
 
@@ -953,6 +1158,12 @@ try {
         $failures = [System.Collections.Generic.List[string]]::new()
 
         foreach ($row in $rows) {
+            if ($row.Scene -in $ProjectorKnownScenes) {
+                Test-ProjectorRow -Row $row -Rows $rows -Failures $failures `
+                    -WorkTolerance $WorkTolerance -ComposeToleranceMs $ComposeToleranceMs `
+                    -CopyTolerance $CopyTolerance -MaxCpuLoad $MaxCpuLoad
+                continue
+            }
             $sceneProp = $baseline.scenes.PSObject.Properties[$row.Scene]
             if (-not $sceneProp) {
                 throw "baseline has no scene '$($row.Scene)'; run -Update to add it"
@@ -1105,6 +1316,29 @@ try {
                 (Format-Metric $row.LayerDrawsPerFrame '0.00'),
                 (Format-Metric $row.EncodeSubmitsPerFrame '0.00'),
                 $loadText)
+        }
+
+        $projectorRows = @($rows | Where-Object { $_.Scene -in $ProjectorKnownScenes })
+        if ($projectorRows.Count -gt 0) {
+            Write-Host ""
+            Write-Host "Projector rows (N distinct-scene projectors; docs/MEASURE-PROJECTORS.md)"
+            Write-Host ("  {0,-15} {1,3} {2,3} {3,4} {4,4} {5,9} {6,9} {7,9} {8,9} {9,10} {10,7} {11,6}" -f `
+                'row', 'req', 'mod', 'unav', 'idle', 'work mean', 'work p95', 'compose/f', 'prog GPU', 'preview GPU', 'ring MB', 'lagged')
+            foreach ($row in $projectorRows) {
+                $previewGpu = if ($null -eq $row.ProjectorComposeMeanMs) { 'n/a' } else { Format-Metric $row.ProjectorComposeMeanMs '0.000' }
+                $ringMB = if ($null -eq $row.ProjectorRingMB) { 'n/a' } else { Format-Metric $row.ProjectorRingMB '0.0' }
+                $idle = if ($row.ProjectorIdle) { 'yes' } else { 'no' }
+                Write-Host ("  {0,-15} {1,3} {2,3} {3,4} {4,4} {5,9} {6,9} {7,9} {8,9} {9,10} {10,7} {11,6}" -f `
+                    $row.Scene, $row.ProjectorRequested, $row.ProjectorModeled, $row.ProjectorUnavailable,
+                    $idle,
+                    (Format-Metric $row.WorkMeanMs '0.00'), (Format-Metric $row.WorkP95Ms '0.00'),
+                    (Format-Metric $row.ComposePassesPerFrame '0.00'), (Format-Metric $row.ComposeGpuMeanMs '0.00'),
+                    $previewGpu, $ringMB, $row.LaggedFrames)
+            }
+            Write-Host "  ring MB is the engine's ring allocation computed from published metadata (structural), not process VRAM; use tools/gpu-probe.ps1 for the process counters."
+            if (@($projectorRows | Where-Object { $_.ProjectorUnavailable -gt 0 }).Count -gt 0) {
+                Write-Host "  Rows with unav > 0 are partial models: the scene:{name}/multiview targets are not in this build. Do not read them as the cost of N projectors." -ForegroundColor Yellow
+            }
         }
 
         Write-Host ""

@@ -49,7 +49,27 @@ pwsh -File tools/pipeline-budget.ps1 -Update
 
 # If the workspace is mid-build, run the already-built current example directly.
 pwsh -File tools/pipeline-budget.ps1 -Exe target\release\examples\render_bench.exe
+
+# Projector feature rows plus the six-scene regression check (see below).
+pwsh -File tools/pipeline-budget.ps1 -Projectors
+
+# Just the projector rows, faster (light is added automatically for the idle gate).
+pwsh -File tools/pipeline-budget.ps1 -Projectors -Scenes projector-idle,projector1 -Runs 1
 ```
+
+### Projector rows
+
+`-Projectors` adds `projector-idle`, `projector1`, `projector2`, `projector3` and `multiview` to the
+run. Without `-Scenes` the six existing scenes still run and are still gated against the baseline;
+an explicit `-Scenes` list replaces the selection. Projector rows are **feature measurements**: they
+are never written by `-Update` and they are not compared with the baseline. The one projector gate
+is `projector-idle` against `light` measured in the same invocation — per-frame work, compose
+passes, copies and read-backs must not move (one generation-publish frame is allowed).
+
+`projector1/2/3` report `modeled`/`unavailable`: `scene:{name}` targets do not exist yet, so only the
+first distinct-scene projector can be modelled (via the preview target) and the rest are reported as
+unavailable rather than faked. `multiview` reports `unavailable`. Read
+[`MEASURE-PROJECTORS.md`](MEASURE-PROJECTORS.md) for what each number means and the stop condition.
 
 The default command is `cargo run --release -p ferrous-engine --example render_bench -- 10 gpu
 <scene>` for each scene. `-Exe` only changes how the binary is started; it does not bypass the
