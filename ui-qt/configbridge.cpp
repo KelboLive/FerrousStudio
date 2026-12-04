@@ -935,8 +935,14 @@ void ConfigBridge::onEngineStatusChanged()
 void ConfigBridge::onEngineEvent(const QString &kind, const QString &message, bool error)
 {
     if (kind == QLatin1String("settings_applied")) {
-        if (!m_busy)
+        if (!m_busy) {
+            // A startup or migration apply we did not drive: re-read the
+            // engine's document so the Settings window shows the persisted
+            // values, not the defaults it captured while the engine started.
+            if (!m_dirty)
+                refreshDocument(true);
             return;
+        }
         m_busy = false;
         m_applyTimeout.stop();
         m_baseDocument = m_document;

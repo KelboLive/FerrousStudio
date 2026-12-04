@@ -51,6 +51,8 @@ qt_add_executable(ferrous_qt
     main.cpp
     enginebridge.h
     enginebridge.cpp
+    profilestore.h
+    profilestore.cpp
     hotkeysbridge.h
     hotkeysbridge.cpp
     docklayoutcontroller.h

@@ -16,6 +16,8 @@
 
 #include <functional>
 
+class ProfileStore;
+
 // Runtime bridge to the Rust engine FFI (ferrous_ffi.dll).
 //
 // The shell must run without the DLL, so EngineBridge only loads it when it is
@@ -116,6 +118,10 @@ public:
     bool loaded() const { return m_library != nullptr; }
     bool ready() const { return m_ready; }
     bool running() const { return m_engine != nullptr; }
+
+    // The shell's own settings/scene store (null before the constructor opens
+    // it, never null afterwards). MigrateBridge reaches it through this.
+    ProfileStore *profileStore() const { return m_profileStore; }
 
     int eventCount() const { return m_eventCount; }
     int droppedEvents() const { return m_droppedEvents; }
@@ -435,6 +441,8 @@ private:
     void startEngine();
     void beginSettingsApply();
     void applyDefaultCollection();
+    void applyStartupCollection();
+    void noteCollectionCurrent();
     bool applyPendingCollectionSet();
     QString prepareSettingsDocument(bool *needsRetry = nullptr);
     void refreshStatus();
@@ -541,6 +549,10 @@ private:
     mutable QMutex m_engineMutex;
     quint64 m_engineEpoch = 0;
 
+    // Declared before the engine handle: the store flushes before probe() can
+    // destroy the engine that produced the pending documents.
+    ProfileStore *m_profileStore = nullptr;
+
     FerrousEngine *m_engine = nullptr;
     QTimer m_statsTimer;
     QTimer m_pollTimer;
@@ -570,6 +582,8 @@ private:
     bool m_ready = false;
     bool m_asyncStart = false;
     bool m_settingsPending = false;
+    bool m_startupSettingsApply = true;
+    bool m_startupCollectionPending = false;
     int m_settingsRetryCount = 0;
     int m_collectionRetryCount = 0;
     int m_collectionSetRetryCount = 0;

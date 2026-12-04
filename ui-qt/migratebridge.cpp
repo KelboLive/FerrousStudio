@@ -1,6 +1,7 @@
 #include "migratebridge.h"
 
 #include "enginebridge.h"
+#include "profilestore.h"
 
 #include <QCoreApplication>
 #include <QDateTime>
@@ -428,6 +429,17 @@ bool MigrateBridge::startAutoPrompt()
     if (m_done) {
         qInfo().noquote() << "[migrate] first-run check skipped: migration already answered ("
                           << m_doneReason << ")";
+        return false;
+    }
+    // A store that already records "migrated" means the previous run finished
+    // adopt() but died before the QSettings done flag. Record it now instead of
+    // importing a second time.
+    if (m_engine && m_engine->profileStore()
+        && m_engine->profileStore()->origin() == QLatin1String("migrated")) {
+        qInfo().noquote()
+            << "[migrate] the profile store is already migrated; recording the done flag "
+               "without re-importing";
+        markDone(QStringLiteral("adopted"));
         return false;
     }
     refresh(true);
@@ -972,6 +984,12 @@ void MigrateBridge::handlePrepared(qint32 settingsCode, qint32 collectionCode,
                                    const QString &settingsJson,
                                    const QString &collectionJson, const QString &error)
 {
+    // The converted documents are about to be applied under the classic active
+    // names. Hold the debounced profile writes until adopt() commits them, so a
+    // settings save cannot land under the old name first.
+    if (m_engine && m_engine->profileStore())
+        m_engine->profileStore()->beginAdoption();
+
     // The conversion documents contain secrets. They stay in this function and
     // in m_pending*; they are never printed, never exposed and cleared by
     // clearImportResult().
@@ -1116,6 +1134,36 @@ void MigrateBridge::finishImport()
                        "was changed.")
             .arg(parts.join(QStringLiteral(" and ")));
 
+    // Save the applied documents under the classic active names before the done
+    // flag, so "imported" never means an empty store. The engine's serialisation
+    // is what the session actually holds, not the pre-apply conversion.
+    ProfileStore *store = (m_engine != nullptr) ? m_engine->profileStore() : nullptr;
+    if (store != nullptr) {
+        const QString profileName = m_activeProfile.trimmed().isEmpty()
+                                        ? QStringLiteral("Default")
+                                        : m_activeProfile;
+        const QString collectionName = m_activeCollection.trimmed().isEmpty()
+                                           ? QStringLiteral("Default")
+                                           : m_activeCollection;
+        const QString appliedSettings =
+            m_applySettings && m_engine != nullptr ? m_engine->settingsJson() : QString();
+        const QString appliedCollection =
+            m_applyCollection && m_engine != nullptr ? m_engine->collectionJson() : QString();
+        bool saved = store->adopt(profileName, collectionName, appliedSettings,
+                                  appliedCollection);
+        if (saved) {
+            QString writeError;
+            saved = store->flush(&writeError);
+            if (!saved)
+                qWarning().noquote() << "[migrate] profile store flush failed:" << writeError;
+        }
+        if (!saved) {
+            failImport(QStringLiteral("The converted profile could not be written to %1.")
+                           .arg(QDir::toNativeSeparators(store->root())));
+            return;
+        }
+    }
+
     // Drop the secret-bearing documents; the engine has them now.
     m_pendingSettingsJson.clear();
     m_pendingCollectionJson.clear();
@@ -1133,6 +1181,8 @@ void MigrateBridge::failImport(const QString &message)
 {
     m_applyTimeout.stop();
     m_collectionTimer.stop();
+    if (m_engine && m_engine->profileStore())
+        m_engine->profileStore()->cancelAdoption();
     m_pendingSettingsJson.clear();
     m_pendingCollectionJson.clear();
     setImportState(QStringLiteral("failed"), message);

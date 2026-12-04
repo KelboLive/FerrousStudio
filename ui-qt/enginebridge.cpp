@@ -1,4 +1,5 @@
 #include "enginebridge.h"
+#include "profilestore.h"
 
 #include <QCoreApplication>
 #include <QDebug>
@@ -152,6 +153,27 @@ EngineBridge::EngineBridge(QObject *parent)
     m_mutationTimer.setSingleShot(true);
     m_mutationTimer.setInterval(120);
     connect(&m_mutationTimer, &QTimer::timeout, this, &EngineBridge::processMutations);
+
+    // The shell's own store opens before the engine probe, so the first
+    // settings apply already has the user's documents.
+    m_profileStore = new ProfileStore(this);
+    connect(m_profileStore, &ProfileStore::warningRaised, this,
+            [this](const QString &text) {
+                // Queued: a startup warning is raised while the QML engine is
+                // still loading, so emit it after Main.qml has connected (the
+                // toast slot would otherwise miss the first one).
+                QMetaObject::invokeMethod(
+                    this,
+                    [this, text]() {
+                        appendEventLog(QStringLiteral("persistence"), text, true);
+                    },
+                    Qt::QueuedConnection);
+            });
+    m_profileStore->open();
+    qInfo().noquote() << "[profile] settings path:"
+                      << QDir::toNativeSeparators(m_profileStore->settingsPath())
+                      << "| collection:"
+                      << QDir::toNativeSeparators(m_profileStore->collectionPath());
 
     probe();
 }
@@ -377,6 +399,12 @@ QString EngineBridge::engineError() const
 
 void EngineBridge::probe()
 {
+    // Pending writes describe the engine that is about to be destroyed.
+    if (m_profileStore != nullptr && !m_profileStore->readOnly()) {
+        QString error;
+        if (!m_profileStore->flush(&error) && !error.isEmpty())
+            qWarning().noquote() << "[profile] flush before re-scan:" << error;
+    }
     reset();
     emit statusChanged();
 
@@ -702,6 +730,12 @@ void EngineBridge::probe()
     m_engineVersion = m_versionString != nullptr
                           ? QString::fromUtf8(m_versionString()).trimmed()
                           : QStringLiteral("Ferrous engine (ABI %1)").arg(m_abiVersionText);
+    if (m_profileStore != nullptr) {
+        m_profileStore->setEngineVersion(m_engineVersion);
+        m_profileStore->beginStartupApply();
+    }
+    m_startupSettingsApply = true;
+    m_startupCollectionPending = false;
 
     qInfo().noquote() << "[engine] loaded" << m_libraryPath;
     qInfo().noquote() << "[engine] version:" << m_engineVersion
@@ -1494,16 +1528,29 @@ void EngineBridge::startEngine()
         m_settingsApplyResult = codeText(code) + QStringLiteral(" (sync fallback)");
         if (code == FERROUS_OK) {
             qInfo() << "[engine] apply_settings -> OK";
+            if (m_profileStore != nullptr) {
+                m_profileStore->rebaseSettings(settingsJson());
+                m_profileStore->endStartupApply();
+            }
+            m_startupSettingsApply = false;
         } else {
             m_lastError = engineError();
             qWarning().noquote() << "[engine] apply_settings failed:" << codeText(code)
                                  << m_lastError;
+            if (m_profileStore != nullptr)
+                m_profileStore->endStartupApply();
+            m_startupSettingsApply = false;
         }
     } else {
         m_settingsApplyResult = QStringLiteral("not resolved");
+        if (m_profileStore != nullptr)
+            m_profileStore->endStartupApply();
+        m_startupSettingsApply = false;
     }
 
-    applyDefaultCollection();
+    // Sync create already blocked, so there is no flash to hide: settings
+    // first, then the saved collection.
+    applyStartupCollection();
 
     if (m_sceneCountFn != nullptr)
         m_sceneCount = static_cast<int>(m_sceneCountFn(m_engine));
@@ -1516,6 +1563,18 @@ QString EngineBridge::prepareSettingsDocument(bool *needsRetry)
 {
     if (needsRetry != nullptr)
         *needsRetry = false;
+
+    // The shell's store is authoritative once it holds a document; the engine
+    // is only read when there is nothing saved yet (first run, no profile).
+    if (m_profileStore != nullptr && m_profileStore->hasSettingsDocument()) {
+        const QString saved = m_profileStore->settingsDocument();
+        if (!saved.trimmed().isEmpty()) {
+            m_settingsPath = m_profileStore->settingsPath();
+            qInfo().noquote() << "[engine] settings document from the profile store:"
+                              << native(m_settingsPath) << saved.size() << "bytes";
+            return saved;
+        }
+    }
 
     QString settingsDocument;
     if (m_settingsJson != nullptr && m_engine != nullptr) {
@@ -1546,19 +1605,9 @@ QString EngineBridge::prepareSettingsDocument(bool *needsRetry)
         qWarning() << "[engine] using the built-in default settings document";
     }
 
-    const QString tempDir = QStandardPaths::writableLocation(QStandardPaths::TempLocation);
-    m_settingsPath = QDir(tempDir).filePath(QStringLiteral("ferrous-qt-shell-settings.json"));
-    QFile settingsFile(m_settingsPath);
-    if (settingsFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        settingsFile.write(settingsDocument.toUtf8());
-        settingsFile.close();
-        qInfo().noquote() << "[engine] settings document:" << native(m_settingsPath)
-                          << settingsDocument.size() << "bytes";
-    } else {
-        qWarning().noquote() << "[engine] could not write" << native(m_settingsPath)
-                             << settingsFile.errorString();
-    }
-
+    m_settingsPath = m_profileStore != nullptr
+                         ? m_profileStore->settingsPath()
+                         : QStringLiteral("built-in defaults");
     return settingsDocument;
 }
 
@@ -1616,7 +1665,9 @@ void EngineBridge::beginSettingsApply()
                 qWarning() << "[engine] apply_settings_async stayed busy; giving up";
                 m_pendingSettingsDocument.clear();
                 m_lastError = threadError();
-                applyDefaultCollection();
+                m_startupSettingsApply = false;
+                if (m_profileStore != nullptr)
+                    m_profileStore->endStartupApply();
             }
             updateStatus();
             emit statusChanged();
@@ -1628,7 +1679,9 @@ void EngineBridge::beginSettingsApply()
         m_lastError = engineError();
         qWarning().noquote() << "[engine] apply_settings_async failed:" << codeText(code)
                              << m_lastError;
-        applyDefaultCollection();
+        m_startupSettingsApply = false;
+        if (m_profileStore != nullptr)
+            m_profileStore->endStartupApply();
         updateStatus();
         emit statusChanged();
         return;
@@ -1644,12 +1697,23 @@ void EngineBridge::beginSettingsApply()
         m_pendingSettingsDocument.clear();
         if (code == FERROUS_OK) {
             qInfo() << "[engine] apply_settings -> OK";
+            if (m_profileStore != nullptr) {
+                if (m_startupSettingsApply) {
+                    m_profileStore->rebaseSettings(settingsJson());
+                    m_profileStore->endStartupApply();
+                } else {
+                    m_profileStore->noteSettingsApplied(settingsJson());
+                }
+            }
+            m_startupSettingsApply = false;
         } else {
             m_lastError = engineError();
             qWarning().noquote() << "[engine] apply_settings failed:" << codeText(code)
                                  << m_lastError;
+            m_startupSettingsApply = false;
+            if (m_profileStore != nullptr)
+                m_profileStore->endStartupApply();
         }
-        applyDefaultCollection();
         updateStatus();
         emit statusChanged();
     }
@@ -1735,6 +1799,54 @@ void EngineBridge::applyDefaultCollection()
     refreshCollection();
 }
 
+void EngineBridge::applyStartupCollection()
+{
+    if (m_engine == nullptr || !m_ready)
+        return;
+
+    const QString saved = m_profileStore != nullptr ? m_profileStore->collectionDocument()
+                                                    : QString();
+    if (saved.trimmed().isEmpty()) {
+        // First run or a corrupt/absent collection: the engine keeps its own
+        // default and that becomes the baseline (no file is created).
+        applyDefaultCollection();
+        if (m_profileStore != nullptr)
+            m_profileStore->rebaseCollection(collectionJson());
+        qInfo() << "[profile] no saved collection; the engine default is the baseline";
+        return;
+    }
+
+    m_startupCollectionPending = true;
+    if (!setCollectionJson(saved)) {
+        m_startupCollectionPending = false;
+        qWarning().noquote()
+            << "[profile] the saved collection was refused by the engine; keeping the "
+               "engine default collection";
+        applyDefaultCollection();
+        if (m_profileStore != nullptr)
+            m_profileStore->rebaseCollection(collectionJson());
+        return;
+    }
+
+    if (!m_pendingCollectionSetDocument.isEmpty()) {
+        // Busy: the 150 ms retry applies it; the note then rebases instead of
+        // scheduling a write (startup establishes the baseline only).
+        qInfo() << "[profile] saved collection queued for retry";
+        return;
+    }
+
+    m_startupCollectionPending = false;
+    if (m_profileStore != nullptr)
+        m_profileStore->rebaseCollection(collectionJson());
+    qInfo() << "[profile] saved collection applied at startup (baseline only)";
+}
+
+void EngineBridge::noteCollectionCurrent()
+{
+    if (m_profileStore != nullptr && !m_collectionJsonText.isEmpty())
+        m_profileStore->noteCollectionChanged(m_collectionJsonText);
+}
+
 // ---------------------------------------------------------------- collection
 
 bool EngineBridge::setCollectionJson(const QString &json)
@@ -1787,6 +1899,13 @@ bool EngineBridge::applyPendingCollectionSet()
         updateStatus();
         emit statusChanged();
         refreshCollection();
+        if (m_startupCollectionPending) {
+            m_startupCollectionPending = false;
+            if (m_profileStore != nullptr)
+                m_profileStore->rebaseCollection(collectionJson());
+        } else {
+            noteCollectionCurrent();
+        }
         return true;
     }
 
@@ -2009,6 +2128,7 @@ bool EngineBridge::enqueueMutation(const QString &label,
     if (code == FERROUS_OK) {
         m_collectionStatus = label + QStringLiteral(" OK");
         refreshCollection();
+        noteCollectionCurrent();
         return true;
     }
     if (code == FERROUS_E_BUSY || code == FERROUS_E_AGAIN) {
@@ -2037,6 +2157,7 @@ void EngineBridge::processMutations()
             m_pendingMutations.removeFirst();
             m_mutationAttempts = 0;
             refreshCollection();
+            noteCollectionCurrent();
             continue;
         }
         if (code == FERROUS_E_BUSY || code == FERROUS_E_AGAIN) {
@@ -2398,6 +2519,11 @@ void EngineBridge::handleEvent(const FerrousEvent &event, const QString &payload
             message = QStringLiteral("engine started");
         updateStatus();
         emit statusChanged();
+        // Collection first: no flash of the default "Scene" while the async
+        // settings apply runs. Both are baselines, not writes.
+        if (m_profileStore != nullptr)
+            m_profileStore->beginStartupApply();
+        applyStartupCollection();
         beginSettingsApply();
         break;
     }
@@ -2424,7 +2550,18 @@ void EngineBridge::handleEvent(const FerrousEvent &event, const QString &payload
         qInfo() << "[engine] apply_settings_async completed (SETTINGS_APPLIED)";
         updateStatus();
         emit statusChanged();
-        applyDefaultCollection();
+        if (m_profileStore != nullptr) {
+            const QString applied = settingsJson();
+            if (m_startupSettingsApply) {
+                // The startup apply only establishes the baseline; the first
+                // real change after it writes.
+                m_profileStore->rebaseSettings(applied);
+                m_profileStore->endStartupApply();
+            } else {
+                m_profileStore->noteSettingsApplied(applied);
+            }
+        }
+        m_startupSettingsApply = false;
         break;
     }
     case FERROUS_EV_SETTINGS_FAILED: {
@@ -2442,7 +2579,12 @@ void EngineBridge::handleEvent(const FerrousEvent &event, const QString &payload
                              << codeText(event.code) << message;
         updateStatus();
         emit statusChanged();
-        applyDefaultCollection();
+        // Leave the saved document on disk: the engine keeps its previous
+        // settings, and the next start tries the file again. Do not write the
+        // defaults over it.
+        if (m_profileStore != nullptr)
+            m_profileStore->endStartupApply();
+        m_startupSettingsApply = false;
         break;
     }
     case FERROUS_EV_EVENTS_DROPPED: {

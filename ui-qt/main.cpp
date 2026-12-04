@@ -12,6 +12,7 @@
 #include "obsimportbridge.h"
 #include "preflightbridge.h"
 #include "previewcontroller.h"
+#include "profilestore.h"
 #include "remotebridge.h"
 #include "sharedpreviewcontroller.h"
 #include "soundboardstore.h"
@@ -42,6 +43,10 @@
 
 #include <QDebug>
 #include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonValue>
 #include <QTimer>
 
 #include <objbase.h>
@@ -145,8 +150,20 @@ int main(int argc, char *argv[])
     const bool verifyMode = arguments.contains(QStringLiteral("--verify"));
     const bool verifyRestoreMode = arguments.contains(QStringLiteral("--verify-restore"));
     const bool verifyBadMode = arguments.contains(QStringLiteral("--verify-bad"));
-    const bool restoreMode = verifyMode || verifyRestoreMode || verifyBadMode;
+    const bool persistSeedMode = arguments.contains(QStringLiteral("--verify-persist"));
+    const bool persistCheckMode = arguments.contains(QStringLiteral("--verify-persist-check"));
+    const bool persistCrashMode = arguments.contains(QStringLiteral("--verify-persist-crash"));
+    const bool persistMigrateMode = arguments.contains(QStringLiteral("--persist-migrate"));
+    const bool persistMigrateCheckMode =
+        arguments.contains(QStringLiteral("--persist-migrate-check"));
+    const bool restoreMode = verifyMode || verifyRestoreMode || verifyBadMode
+                             || persistSeedMode || persistCheckMode || persistCrashMode
+                             || persistMigrateMode || persistMigrateCheckMode;
     const bool benchMode = arguments.contains(QStringLiteral("--bench"));
+    const int persistArgIndex = arguments.indexOf(QStringLiteral("--expect-fps"));
+    const int persistFps = (persistArgIndex >= 0 && persistArgIndex + 1 < arguments.size())
+                               ? arguments.at(persistArgIndex + 1).toInt()
+                               : 48;
     QString verifyDir = QDir(QCoreApplication::applicationDirPath())
                             .filePath(QStringLiteral("verify"));
     const int verifyDirIndex = arguments.indexOf(QStringLiteral("--verify-dir"));
@@ -176,6 +193,16 @@ int main(int argc, char *argv[])
     if (restoreMode || benchMode) {
         const QString logDir = QDir(verifyDir).filePath(QStringLiteral("logs"));
         qputenv("FERROUS_LOG_DIR", QDir::toNativeSeparators(logDir).toUtf8());
+    }
+
+    // The shell's profile store is separate from the classic egui store and
+    // from FERROUS_CONFIG_DIR (presets). Evidence runs get <verifyDir>/profile
+    // so they never read or write %APPDATA%\Ferrous; ProfileStore reads this
+    // before EngineBridge is constructed.
+    if (restoreMode || benchMode) {
+        const QString profileDir = QDir(verifyDir).filePath(QStringLiteral("profile"));
+        qputenv("FERROUS_QT_PROFILE_DIR", QDir::toNativeSeparators(profileDir).toUtf8());
+        qInfo().noquote() << "profile store:" << QDir::toNativeSeparators(profileDir);
     }
 
     // Probe/start before the QML engine loads so the first binding already has
@@ -635,6 +662,240 @@ int main(int argc, char *argv[])
         qInfo().noquote() << "verify mode: screenshots ->" << QDir::toNativeSeparators(verifyDir);
     if (verifyRestoreMode)
         qInfo().noquote() << "verify-restore mode: layout ->" << QDir::toNativeSeparators(layoutFile);
+    if (persistSeedMode || persistCheckMode || persistCrashMode)
+        qInfo().noquote() << "[persist] mode:"
+                          << (persistSeedMode ? "seed"
+                                              : persistCheckMode ? "check" : "crash")
+                          << "| store:"
+                          << QDir::toNativeSeparators(bridge.profileStore()->root())
+                          << "| expected fps:" << persistFps;
+
+    // Reproducible profile-store evidence:
+    //   --verify-persist            create scenes/sources + change video.fps, exit normally
+    //   --verify-persist-check      restart, assert the same state, screenshot, exit 0/1
+    //   --verify-persist-crash      change video.fps and wait to be killed (atomic-write test)
+    if (persistSeedMode || persistCheckMode || persistCrashMode) {
+        auto *readyWatch = new QTimer(&app);
+        readyWatch->setInterval(100);
+        auto *waitClock = new QElapsedTimer;
+        waitClock->start();
+        QObject::connect(
+            readyWatch, &QTimer::timeout, &app,
+            [&, readyWatch, waitClock]() {
+                if (!bridge.ready()) {
+                    if (waitClock->elapsed() > 20000) {
+                        readyWatch->stop();
+                        qCritical() << "[persist] the engine never became ready; aborting";
+                        QCoreApplication::exit(1);
+                    }
+                    return;
+                }
+                readyWatch->stop();
+                delete waitClock;
+
+                if (persistCrashMode) {
+                    const bool set = config.setValue(QStringLiteral("video.fps"), persistFps);
+                    const bool applied = config.apply();
+                    qInfo().noquote()
+                        << "[persist] crash probe armed | video.fps:" << persistFps
+                        << "| set:" << set << "| apply:" << applied
+                        << "| kill the process now (Stop-Process -Force)";
+                    return;
+                }
+
+                if (persistSeedMode) {
+                    const bool renamed = bridge.renameScene(0, QStringLiteral("Persist Scene"));
+                    const bool source =
+                        bridge.addSource(QStringLiteral("test_pattern"),
+                                         QStringLiteral("Persist Source"));
+                    const bool scene = bridge.addScene(QStringLiteral("Persist Scene 2"));
+                    const bool set = config.setValue(QStringLiteral("video.fps"), persistFps);
+                    const bool applied = config.apply();
+                    qInfo().noquote()
+                        << "[persist] seed mutations | rename:" << renamed
+                        << "| source:" << source << "| scene:" << scene
+                        << "| set fps:" << set << "| apply:" << applied
+                        << "| state:" << config.applyState();
+                    // Settings debounce 1 s + collection debounce 2 s + margin.
+                    QTimer::singleShot(4000, &app, [&]() {
+                        const bool shot = preview.capture(QStringLiteral("30-persist-seed"));
+                        qInfo().noquote()
+                            << "[persist] seed done | scenes:" << bridge.scenes().size()
+                            << "| sources:" << bridge.sources().size()
+                            << "| video.fps:" << config.value(QStringLiteral("video.fps")).toInt()
+                            << "| screenshot:" << shot
+                            << "| settings:"
+                            << QDir::toNativeSeparators(
+                                   bridge.profileStore()->settingsPath())
+                            << "| collection:"
+                            << QDir::toNativeSeparators(
+                                   bridge.profileStore()->collectionPath());
+                        QCoreApplication::exit(0);
+                    });
+                    return;
+                }
+
+                // Check mode: the startup apply (collection first, then the
+                // async settings apply) has completed by now.
+                QTimer::singleShot(3500, &app, [&]() {
+                    const QJsonObject collection =
+                        QJsonDocument::fromJson(bridge.collectionJson().toUtf8()).object();
+                    const QJsonObject settings =
+                        QJsonDocument::fromJson(bridge.settingsJson().toUtf8()).object();
+                    const int fps = settings.value(QStringLiteral("video"))
+                                        .toObject()
+                                        .value(QStringLiteral("fps"))
+                                        .toInt();
+                    QStringList sceneNames;
+                    bool sourceOk = false;
+                    for (const QJsonValue &value :
+                         collection.value(QStringLiteral("scenes")).toArray()) {
+                        const QJsonObject scene = value.toObject();
+                        sceneNames.append(scene.value(QStringLiteral("name")).toString());
+                        for (const QJsonValue &item :
+                             scene.value(QStringLiteral("items")).toArray()) {
+                            if (item.toObject().value(QStringLiteral("name")).toString()
+                                == QLatin1String("Persist Source")) {
+                                sourceOk = true;
+                            }
+                        }
+                    }
+                    const bool scenesOk = sceneNames.contains(QStringLiteral("Persist Scene"))
+                                          && sceneNames.contains(QStringLiteral("Persist Scene 2"));
+                    const bool fpsOk = fps == persistFps;
+                    const bool ok = scenesOk && sourceOk && fpsOk;
+                    const bool shot = preview.capture(QStringLiteral("31-persist-restored"));
+                    qInfo().noquote()
+                        << "[persist] check" << (ok ? "PASS" : "FAIL")
+                        << "| scenes:" << sceneNames.join(QLatin1Char(','))
+                        << "| source present:" << sourceOk
+                        << "| video.fps:" << fps << "(expected" << persistFps << ")"
+                        << "| ui value:" << config.value(QStringLiteral("video.fps")).toInt()
+                        << "| active profile:"
+                        << bridge.profileStore()->activeProfileName()
+                        << "| collection:"
+                        << bridge.profileStore()->activeCollectionName()
+                        << "| origin:" << bridge.profileStore()->origin()
+                        << "| screenshot:" << shot;
+                    QCoreApplication::exit(ok ? 0 : 1);
+                });
+            });
+        readyWatch->start();
+    }
+
+    // First-run migration: import through the wizard's own path (fresh
+    // discovery + consent defaults), then prove the Qt store was seeded once
+    // and a relaunch does not import again.
+    if (persistMigrateMode || persistMigrateCheckMode) {
+        qInfo().noquote() << "[persist] migration mode:"
+                          << (persistMigrateMode ? "import" : "relaunch")
+                          << "| store:"
+                          << QDir::toNativeSeparators(bridge.profileStore()->root())
+                          << "| done store:" << QDir::toNativeSeparators(migrate.storagePath());
+
+        auto *readyWatch = new QTimer(&app);
+        readyWatch->setInterval(100);
+        auto *waitClock = new QElapsedTimer;
+        waitClock->start();
+        QObject::connect(
+            readyWatch, &QTimer::timeout, &app, [&, readyWatch, waitClock]() {
+                if (!bridge.ready()) {
+                    if (waitClock->elapsed() > 20000) {
+                        readyWatch->stop();
+                        qCritical() << "[persist] migration: engine never became ready";
+                        QCoreApplication::exit(1);
+                    }
+                    return;
+                }
+                readyWatch->stop();
+                delete waitClock;
+
+                if (persistMigrateCheckMode) {
+                    QTimer::singleShot(2500, &app, [&]() {
+                        const bool migrated =
+                            bridge.profileStore()->origin() == QLatin1String("migrated");
+                        const bool done = migrate.done();
+                        const bool ok = migrated && done;
+                        const bool shot = preview.capture(QStringLiteral("33-migrate-relaunch"));
+                        qInfo().noquote()
+                            << "[persist] migration relaunch" << (ok ? "PASS" : "FAIL")
+                            << "| origin:" << bridge.profileStore()->origin()
+                            << "| done:" << done
+                            << "| scenes:" << bridge.sceneCount()
+                            << "| active:" << bridge.profileStore()->activeProfileName()
+                            << "/" << bridge.profileStore()->activeCollectionName()
+                            << "| screenshot:" << shot;
+                        QCoreApplication::exit(ok ? 0 : 1);
+                    });
+                    return;
+                }
+
+                auto *tick = new QTimer(&app);
+                tick->setInterval(100);
+                auto *clock = new QElapsedTimer;
+                clock->start();
+                auto *started = new bool(false);
+                // Discovery + plan run on the migrate bridge's worker; the
+                // wizard's own refresh path, just without the prompt.
+                migrate.refresh(false);
+                QObject::connect(tick, &QTimer::timeout, &app, [&, tick, clock, started]() {
+                    if (!*started) {
+                        if (migrate.busy())
+                            return;
+                        if (migrate.canImport()) {
+                            *started = true;
+                            const bool queued = migrate.importNow();
+                            qInfo().noquote()
+                                << "[persist] migration import started | queued:" << queued
+                                << "| plan:" << migrate.planId()
+                                << "| scenes:" << migrate.counts().value(QStringLiteral("scenes")).toInt()
+                                << "| sources:"
+                                << migrate.counts().value(QStringLiteral("sources")).toInt();
+                            return;
+                        }
+                        if (clock->elapsed() > 15000) {
+                            tick->stop();
+                            qCritical().noquote()
+                                << "[persist] migration never became importable | error:"
+                                << migrate.planError();
+                            QCoreApplication::exit(1);
+                        }
+                        return;
+                    }
+
+                    const QString state = migrate.importState();
+                    if (state == QLatin1String("applied")
+                        || state == QLatin1String("failed")) {
+                        tick->stop();
+                        const bool migrated =
+                            bridge.profileStore()->origin() == QLatin1String("migrated");
+                        const bool done = migrate.done();
+                        const bool ok = state == QLatin1String("applied") && migrated && done;
+                        const bool shot = preview.capture(QStringLiteral("32-migrate-imported"));
+                        qInfo().noquote()
+                            << "[persist] migration import" << (ok ? "PASS" : "FAIL")
+                            << "| state:" << state
+                            << "| text:" << migrate.importText()
+                            << "| origin:" << bridge.profileStore()->origin()
+                            << "| done:" << done
+                            << "| active:" << bridge.profileStore()->activeProfileName()
+                            << "/" << bridge.profileStore()->activeCollectionName()
+                            << "| scenes:" << bridge.sceneCount()
+                            << "| screenshot:" << shot;
+                        QCoreApplication::exit(ok ? 0 : 1);
+                        return;
+                    }
+                    if (clock->elapsed() > 60000) {
+                        tick->stop();
+                        qCritical().noquote()
+                            << "[persist] migration timed out in state:" << state;
+                        QCoreApplication::exit(1);
+                    }
+                });
+                tick->start();
+            });
+        readyWatch->start();
+    }
 
     // Normal runs persist the user's workspace on close. Evidence runs save
     // explicitly at the point they want captured, so the saved fixture is not
