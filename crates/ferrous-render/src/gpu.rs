@@ -46,6 +46,9 @@ pub struct PipelineCounters {
     pub repeat_copies: u64,
     /// Picture read-backs queued for the CPU (BGRA, preview, or one NV12 frame).
     pub readbacks: u64,
+    /// The part of [`Self::readbacks`] that is the full BGRA picture. When a fused NV12 pass
+    /// serves every encoder (P1-1) this is zero: no frame is copied back as BGRA at all.
+    pub bgra_readbacks: u64,
     /// Timestamp query resolves (plus the copy into the slot's read buffer) recorded per
     /// composition. Zero unless GPU timestamp collection is on
     /// ([`GpuCompositor::set_timestamp_collection`]).
@@ -139,6 +142,7 @@ impl PipelineCounters {
         self.canvas_copies += other.canvas_copies;
         self.repeat_copies += other.repeat_copies;
         self.readbacks += other.readbacks;
+        self.bgra_readbacks += other.bgra_readbacks;
         self.timestamp_resolves += other.timestamp_resolves;
         self.timestamp_reads += other.timestamp_reads;
         self.video_processor_blits += other.video_processor_blits;
@@ -204,6 +208,7 @@ impl PipelineCounters {
                 .encoder_direct_composes
                 .saturating_sub(before.encoder_direct_composes),
             readbacks: self.readbacks.saturating_sub(before.readbacks),
+            bgra_readbacks: self.bgra_readbacks.saturating_sub(before.bgra_readbacks),
             timestamp_resolves: self
                 .timestamp_resolves
                 .saturating_sub(before.timestamp_resolves),
@@ -246,7 +251,7 @@ impl PipelineCounters {
         format!(
             "compose {}x{}, compose passes {:.2}, layer draws {:.2}, filter passes {:.2}, nv12 passes {:.2}, source nv12 {:.2}, canvas copies {:.2}, \
              slot copies {:.2} ({} groups, {} consumers, {} conversions, {} dropped, {} direct), repeat copies {:.2}, \
-             readbacks {:.2}, ts resolves {:.2}, ts reads {:.2}, vp blits {:.2}, encode submits {:.2}, repeats {:.2}, idle {:.2}, skipped {:.2}, \
+             readbacks {:.2} (bgra {:.2}), ts resolves {:.2}, ts reads {:.2}, vp blits {:.2}, encode submits {:.2}, repeats {:.2}, idle {:.2}, skipped {:.2}, \
              prefix hits {:.2} ({} layers), misses {:.2}, builds {:.2}, \
              damage {:.2} tiles/frame over {} frames ({:.2}% of {} tiles), fallbacks {:.2}, \
              sessions {}, vram {:.0} MB (encoder {:.0} / nv12 {:.0} / spare {:.0})",
@@ -266,6 +271,7 @@ impl PipelineCounters {
             per(self.encoder_direct_composes),
             per(self.repeat_copies),
             per(self.readbacks),
+            per(self.bgra_readbacks),
             per(self.timestamp_resolves),
             per(self.timestamp_reads),
             per(self.video_processor_blits),
@@ -4513,6 +4519,7 @@ impl GpuCompositor {
         if bgra {
             map(&s.bgra);
             self.pipe.readbacks += 1;
+            self.pipe.bgra_readbacks += 1;
         }
         if preview.is_some() {
             if let Some((b, ..)) = &s.preview {

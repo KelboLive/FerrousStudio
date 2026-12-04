@@ -355,8 +355,14 @@ impl Renderer {
         }
     }
 
-    /// Filter for that fused scale (the scene item scaler's choice). `Auto`, `Bilinear` and `Area`
-    /// keep the single bilinear tap; `Bicubic`/`Lanczos`/`Point` ask for the kernel.
+    /// Filter for that fused scale (the output-scale setting, once `VideoSettings` carries one; the
+    /// engine passes `Auto` today). `Auto`, `Bilinear` and `Area` keep the single bilinear tap, so
+    /// the default output is unchanged; `Bicubic`/`Lanczos` ask for the kernel.
+    ///
+    /// Bicubic/Lanczos are not the default on purpose: on the kernel's fixed footprint
+    /// (`gpu.rs` `Nv12Filter`) bicubic raises SSIM at a fixed bitrate (0.9589 -> 0.9924 on a 4K ->
+    /// 1080p text scene) but lowers VMAF slightly (99.14 -> 97.61), because Catmull-Rom rings at a
+    /// fixed kernel size. The footprint must scale with the ratio first (P1-8).
     pub fn set_nv12_filter(&mut self, filter: ferrous_core::ScaleFilter) {
         if self.nv12_filter != filter {
             self.nv12_filter = filter;

@@ -203,15 +203,43 @@ pub fn resolved_conversion(v: &VideoSettings) -> ConversionMode {
     }
 }
 
-/// Whether the GPU compositor can hand this encoder its input directly:
-/// NV12 at the canvas size, converted in Ferrous.
+/// Whether the GPU compositor can hand this encoder its input directly: NV12 at the encoder's
+/// input size, converted in Ferrous.
+///
+/// That is the canvas size (the old path, unchanged) or a smaller, same-aspect output size: P1-1
+/// scales the canvas inside the NV12 conversion, so a 4K canvas -> 1080p output needs one pass over
+/// 1080p instead of a BGRA read-back and a CPU downscale.
+///
+/// Still excluded, because either the compositor cannot serve this encoder or the change would not
+/// remove work:
+/// * a CPU renderer, and an encoder whose layout is I420 (software encoders);
+/// * FFmpeg's own conversion (`ConversionMode::Ffmpeg`), where FFmpeg scales from BGRA itself;
+/// * a different aspect than the canvas (the NV12 pass keeps the canvas picture undistorted, and
+///   the engine composes at the base for those, so they keep the CPU conversion);
+/// * an upscale. The pass would then cover more pixels than the base canvas and add GPU work
+///   where nothing is read back smaller, which `GPU-BUDGET.md` does not allow.
 pub fn gpu_nv12_applies(v: &VideoSettings, es: &ferrous_core::EncoderSettings) -> bool {
+    let base = (v.base_width, v.base_height);
+    let target = encoder_input_size(v);
     v.renderer != ferrous_core::RendererMode::Cpu
         && v.conversion != ConversionMode::Ffmpeg
         && encoder_layout(es) == convert::YuvLayout::Nv12
-        && encoder_input_size(v) == (v.base_width, v.base_height)
-        && v.base_width.is_multiple_of(2)
-        && v.base_height.is_multiple_of(2)
+        && base.0.is_multiple_of(2)
+        && base.1.is_multiple_of(2)
+        && same_aspect(base, target)
+        && target.0 <= base.0
+        && target.1 <= base.1
+}
+
+/// Whether scaling one of these sizes to the other keeps the picture (no stretch): the fused NV12
+/// pass samples the canvas by its target's own grid, so only a proportional target carries the
+/// canvas picture to the encoder.
+pub fn same_aspect(a: (u32, u32), b: (u32, u32)) -> bool {
+    a.0 > 0
+        && a.1 > 0
+        && b.0 > 0
+        && b.1 > 0
+        && u64::from(a.0) * u64::from(b.1) == u64::from(a.1) * u64::from(b.0)
 }
 
 /// Size of the frames Ferrous converts for the encoder (4:2:0 needs even sizes).
@@ -526,7 +554,8 @@ pub struct Output {
     encoded: bool,
     /// See [`PacketSink`].
     video_closed: Arc<AtomicBool>,
-    /// Takes the GPU compositor's NV12 as it is, so frames don't need their BGRA read back.
+    /// Whether this output can take the GPU compositor's NV12 as it is when the pass writes this
+    /// output's frame size, so frames don't need their BGRA read back.
     nv12_input: bool,
     /// The size this output asks the compositor for: the encoder input (output) size.
     frame_size: (u32, u32),
@@ -989,10 +1018,24 @@ impl Output {
         self.stats.failure_class()
     }
 
-    /// Whether frames must carry BGRA pixels: not for a GPU-encoded output, nor for one that takes
-    /// the GPU compositor's NV12 as it is.
-    pub fn needs_bgra(&self) -> bool {
-        !self.encoded && !self.nv12_input
+    /// Whether frames must carry BGRA pixels when the picture comes from a compositor that makes
+    /// no NV12 at all (the vertical canvas, which never fuses): every FFmpeg-encoded output needs
+    /// them; a GPU-encoded output never looks at CPU pixels.
+    ///
+    /// The program picture asks [`Self::needs_bgra_at`] with the size the NV12 pass writes.
+    pub fn needs_bgra_from_cpu(&self) -> bool {
+        !self.encoded
+    }
+
+    /// Whether frames pushed to this output need BGRA pixels when the compositor's NV12 pass is
+    /// writing `nv12` (the size the engine asked for, or the canvas when it did not ask).
+    ///
+    /// A takes-NV12 output is served only at exactly its own encoder input size: P1-1's fused scale
+    /// writes the output size, so one pass serves the program. When the pass writes another size
+    /// (a base-size consumer, another output's size, or no pass at all) this stays true and the
+    /// output converts from the BGRA read-back as before.
+    pub fn needs_bgra_at(&self, nv12: (u32, u32)) -> bool {
+        !self.encoded && !(self.nv12_input && self.frame_size == nv12)
     }
 
     /// Whether this output reads the GPU compositor's (video) NV12.
@@ -1369,6 +1412,78 @@ mod tests {
         assert!(!j.contains("scale="), "{j}");
         let j = build_args(&cfg("h264_nvenc", ConversionMode::Ferrous), &[5000]).join(" ");
         assert!(j.contains("-pix_fmt nv12"), "{j}");
+    }
+
+    fn video_at(base: (u32, u32), out: (u32, u32)) -> VideoSettings {
+        VideoSettings {
+            base_width: base.0,
+            base_height: base.1,
+            output_width: out.0,
+            output_height: out.1,
+            conversion: ConversionMode::Ferrous,
+            ..Default::default()
+        }
+    }
+
+    fn video_encoder(name: &str) -> EncoderSettings {
+        EncoderSettings {
+            encoder: name.into(),
+            ..EncoderSettings::recording_default()
+        }
+    }
+
+    /// P1-1's gate: a scaled output whose encoder takes NV12 is fed by the fused GPU path; every
+    /// case that legitimately keeps the BGRA read-back and CPU conversion stays out.
+    #[test]
+    fn gpu_nv12_gate_selects_scaled_outputs_per_consumer() {
+        let base = (3840, 2160);
+        let nvenc = video_encoder("h264_nvenc");
+        // 4K canvas -> 1080p NV12: the fused pass serves it (this is the change).
+        assert!(gpu_nv12_applies(&video_at(base, (1920, 1080)), &nvenc));
+        // At the canvas size: unchanged, the old path.
+        assert!(gpu_nv12_applies(&video_at(base, base), &nvenc));
+        // A software encoder takes I420, which the NV12 pass does not make.
+        assert!(!gpu_nv12_applies(
+            &video_at(base, (1920, 1080)),
+            &video_encoder("libx264")
+        ));
+        // FFmpeg scales from BGRA itself.
+        let mut ffmpeg_side = video_at(base, (1920, 1080));
+        ffmpeg_side.conversion = ConversionMode::Ffmpeg;
+        assert!(!gpu_nv12_applies(&ffmpeg_side, &nvenc));
+        // A CPU renderer has no GPU pass at all.
+        let mut cpu = video_at(base, (1920, 1080));
+        cpu.renderer = ferrous_core::RendererMode::Cpu;
+        assert!(!gpu_nv12_applies(&cpu, &nvenc));
+        // Cross-aspect (4:3 out of 16:9) keeps the CPU conversion.
+        assert!(!gpu_nv12_applies(&video_at(base, (1440, 1080)), &nvenc));
+        // An upscale would add GPU work over the base canvas, which the GPU budget forbids.
+        assert!(!gpu_nv12_applies(
+            &video_at((1280, 720), (1920, 1080)),
+            &nvenc
+        ));
+        // Even rounding that breaks the aspect (1366x768 out of 1920x1080) also keeps it.
+        assert!(!gpu_nv12_applies(
+            &video_at((1920, 1080), (1366, 768)),
+            &nvenc
+        ));
+        // An odd canvas side can never be an NV12 canvas.
+        assert!(!gpu_nv12_applies(
+            &video_at((1920, 1081), (1280, 720)),
+            &nvenc
+        ));
+    }
+
+    /// The fused pass writes one size; a target of another shape is not served by it, and the
+    /// converter refuses any frame but its own size (see `Converter::ready_made`).
+    #[test]
+    fn same_aspect_is_exact_and_proportional() {
+        assert!(same_aspect((3840, 2160), (1920, 1080)));
+        assert!(same_aspect((1920, 1080), (1280, 720)));
+        assert!(!same_aspect((1920, 1080), (1440, 1080)));
+        // Even rounding of an odd output size moves the aspect just enough.
+        assert!(!same_aspect((1920, 1080), (1366, 768)));
+        assert!(!same_aspect((1920, 1080), (0, 0)));
     }
 
     #[test]

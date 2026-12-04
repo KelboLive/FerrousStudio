@@ -13,7 +13,11 @@
 //! compositor's NV12 pass (`GpuCompositor::set_nv12_size`/`set_nv12_filter`),
 //! which hands this converter a finished picture at the output size and
 //! [`Converter::ready_made`] takes it. This path stays the fallback for a CPU
-//! renderer, a GPU without NV12, and I420 output, and keeps its old pixels.
+//! renderer, a GPU without NV12, and I420 output; for a cross-aspect output, an
+//! upscale (both keep the canvas picture's size rules, see
+//! [`crate::gpu_nv12_applies`]), and for outputs that disagree on the size their
+//! NV12 pass should write (one pass serves one size, see the engine's
+//! `plan_nv12`). It keeps its old pixels.
 
 use rayon::prelude::*;
 
@@ -447,6 +451,46 @@ mod tests {
         assert!(Converter::new((96, 64), (32, 48), YuvLayout::Nv12)
             .ready_made(&fused)
             .is_none());
+    }
+
+    /// P1-1, "no double work": when the fused pass serves the output, the BGRA read-back and the CPU
+    /// conversion must not also run. The pipeline counters are the proof.
+    #[test]
+    fn the_fused_scale_reads_no_bgra_back() {
+        use ferrous_core::{Transform, VideoFrame};
+        use ferrous_render::{GpuCompositor, Layer};
+        let Ok(mut gpu) = GpuCompositor::new(96, 64) else {
+            eprintln!("no GPU adapter; skipping");
+            return;
+        };
+        let src = VideoFrame::solid(96, 64, [10, 20, 30, 255]);
+        let layer = [Layer {
+            frame: &src,
+            transform: Transform::default(),
+            filters: &[],
+        }];
+        // The pre-P1-1 path for a scaled output: BGRA comes back and the converter runs.
+        let _ = gpu.compose_into(&layer, Vec::new(), false);
+        let old = gpu.take_pipeline_counters();
+        assert_eq!(old.bgra_readbacks, 1, "the whole picture was read back");
+        assert_eq!(old.nv12_passes, 0, "no NV12 pass on the old path");
+        // The fused path: one NV12 picture at the output size, no BGRA read-back, no CPU work.
+        gpu.set_want_bgra(false);
+        gpu.set_nv12_size(Some((48, 32)));
+        gpu.set_nv12_filter(ferrous_core::ScaleFilter::Auto);
+        let frame = gpu.compose_into(&layer, Vec::new(), true);
+        let fused = gpu.take_pipeline_counters();
+        assert_eq!(fused.bgra_readbacks, 0, "no BGRA copy for the encoder");
+        assert_eq!(fused.readbacks, 1, "only the NV12 pair comes back");
+        assert_eq!(fused.nv12_passes, 2, "one luma and one chroma pass only");
+        assert_eq!(fused.canvas_copies, 0, "no encoder slot to copy into");
+        // And the converter takes that picture as it is: `convert` never runs for this frame.
+        let out = Converter::new((96, 64), (48, 32), YuvLayout::Nv12);
+        assert!(frame.data.is_empty());
+        assert_eq!(
+            out.ready_made(&frame).map(<[u8]>::len),
+            Some(out.output_bytes())
+        );
     }
 
     use super::*;

@@ -252,6 +252,76 @@ fn compose_size(
     (w, h)
 }
 
+/// What the program's NV12 conversion pass should write this frame (P1-1).
+///
+/// One pass serves one size. The engine asks for the size of the consumers that take the GPU's
+/// NV12 without a BGRA read-back ([`ferrous_output::Output::takes_nv12`]):
+///
+/// * [`Nv12Plan::Scaled`] when every such output wants the same smaller size: the pass scales the
+///   canvas to it, the outputs drop their BGRA read-back and their CPU conversion;
+/// * [`Nv12Plan::Canvas`] when something needs the canvas size (a hardware Program Link, or an
+///   output at the canvas size): the pass writes it exactly as before P1-1. A scaled output in
+///   that situation keeps the BGRA read-back and its CPU conversion, as it always did;
+/// * [`Nv12Plan::Off`] when nobody can be served: nothing takes NV12, or two scaled outputs
+///   disagree on the size. Reading BGRA back only to run the conversion as well would be double
+///   work, so the old path wins and no pass runs.
+///
+/// `fuse` is the `FERROUS_NV12_FUSE=0` A/B switch: false ignores the scaled sizes, which is exactly
+/// the pre-P1-1 behaviour (a scaled output reads BGRA back and converts on the CPU).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Nv12Plan {
+    Off,
+    Canvas,
+    Scaled((u32, u32)),
+}
+
+fn plan_nv12(
+    base: (u32, u32),
+    link_wants_canvas: bool,
+    output_sizes: &[(u32, u32)],
+    fuse: bool,
+) -> Nv12Plan {
+    let mut canvas = link_wants_canvas;
+    let mut scaled: Option<(u32, u32)> = None;
+    let mut conflict = false;
+    for &size in output_sizes {
+        if size == base {
+            canvas = true;
+        } else if fuse {
+            match scaled {
+                None => scaled = Some(size),
+                Some(s) if s == size => {}
+                Some(_) => conflict = true,
+            }
+        }
+    }
+    if canvas {
+        // The canvas pass is needed anyway; a scaled output cannot be served from it.
+        Nv12Plan::Canvas
+    } else if let Some(size) = scaled.filter(|_| !conflict) {
+        Nv12Plan::Scaled(size)
+    } else {
+        Nv12Plan::Off
+    }
+}
+
+/// The filter the NV12 pass uses when it scales the canvas down to an encoder's input size.
+///
+/// `VideoSettings` has no output scale filter yet (it belongs next to the output size in the Qt
+/// Video settings, and adding it to `ferrous_core` without that UI would be a dead setting). Until
+/// then the pass uses `Auto`, which is the exact single bilinear tap it has always used: the
+/// default output is unchanged, and wiring the setting in is this one line.
+///
+/// `Bicubic`/`Lanczos` are deliberately not the default. On the fixed 4x4 / 6x6 kernel footprint
+/// (`gpu.rs` `Nv12Filter`) bicubic raises SSIM at a fixed bitrate (0.9589 -> 0.9924 for a 4K ->
+/// 1080p text scene) but slightly lowers VMAF (99.14 -> 97.61) because Catmull-Rom rings at the
+/// kernel's fixed size; the footprint has to scale with the ratio first (P1-8). `Bilinear`/`Area`
+/// map to the same tap (the pass has no area mode yet), so selecting a setting cannot silently
+/// change pixels.
+fn output_scale_filter(_video: &ferrous_core::VideoSettings) -> ferrous_core::ScaleFilter {
+    ferrous_core::ScaleFilter::Auto
+}
+
 impl PerfLog {
     fn new() -> Self {
         Self {
@@ -757,6 +827,22 @@ struct Outputs {
     record_path: Option<PathBuf>,
     stream: Option<Output>,
     stream_retry: Option<StreamRetry>,
+}
+
+/// The outputs fed by the program picture: record, stream, replay and the non-vertical extra
+/// streams. (The vertical canvas has its own renderer and its own read-back decision.)
+fn program_outputs(o: &Outputs) -> Vec<&Output> {
+    o.record
+        .iter()
+        .chain(o.stream.iter())
+        .chain(o.replay.iter().map(|(x, _)| x))
+        .chain(
+            o.extras
+                .iter()
+                .filter(|e| !e.vertical)
+                .filter_map(|e| e.output.as_ref()),
+        )
+        .collect()
 }
 
 /// The outputs that a restart of the render thread would pull out from under.
@@ -3045,6 +3131,10 @@ fn render_loop(
     // the hot path must not look up environment variables.
     let force_compose_base =
         std::env::var_os("FERROUS_COMPOSE_BASE").is_some_and(|v| !v.is_empty() && v != "0");
+    // `FERROUS_NV12_FUSE=0` keeps the pre-P1-1 output scale: a scaled output reads BGRA back and
+    // converts on the CPU (A/B evidence for the benchmark; read once, like the switch above).
+    let nv12_fuse =
+        !std::env::var_os("FERROUS_NV12_FUSE").is_some_and(|v| !v.is_empty() && v == "0");
     // Whether the program canvas was served from the memo last frame (a still picture).
     let mut program_static_last = false;
     let (mut last_multiview, mut multiview_next) = (Instant::now(), 0usize);
@@ -3298,37 +3388,6 @@ fn render_loop(
                     || ((l.cfg.width & !1), (l.cfg.height & !1))
                         == (video.base_width, video.base_height)
             };
-            let (outputs_nv12, outputs_bgra) = {
-                let o = shared.outputs.lock();
-                let all: Vec<&Output> = o
-                    .record
-                    .iter()
-                    .chain(o.stream.iter())
-                    .chain(o.replay.iter().map(|(x, _)| x))
-                    .chain(
-                        o.extras
-                            .iter()
-                            .filter(|e| !e.vertical)
-                            .filter_map(|e| e.output.as_ref()),
-                    )
-                    .collect();
-                // The virtual camera is handed whole frames at 30 fps, so its BGRA read-back (the
-                // GPU path's biggest per-frame cost) is only needed around its send deadline;
-                // other frames reuse the last picture.
-                let vcam_bgra = o.vcam.as_ref().is_some_and(|v| {
-                    vcam_wants_bgra(
-                        v.last_sent.elapsed(),
-                        vcam_interval,
-                        period,
-                        program_pipelined,
-                        last_program_bgra,
-                    )
-                });
-                (
-                    all.iter().any(|x| x.takes_nv12()),
-                    vcam_bgra || all.iter().any(|x| x.needs_bgra()),
-                )
-            };
             let (links_nv12, jpeg_yuv_links, links_bgra) = {
                 let ls = shared.links.lock();
                 // A Link nobody is connected to encodes nothing, so it needs no read-back either.
@@ -3364,10 +3423,57 @@ fn render_loop(
                         .any(|l| hw_frames(&l) && !canvas_size(l)),
                 )
             };
-            let video_nv12 = outputs_nv12 || links_nv12;
+            let (plan, outputs_bgra) = {
+                let o = shared.outputs.lock();
+                let all = program_outputs(&o);
+                let sizes: Vec<(u32, u32)> = all
+                    .iter()
+                    .filter(|x| x.takes_nv12())
+                    .map(|x| x.frame_size())
+                    .collect();
+                let plan = plan_nv12(
+                    (video.base_width, video.base_height),
+                    links_nv12,
+                    &sizes,
+                    // A transition blends `to` on the CPU (and the outputs get the blended canvas,
+                    // not `to`), so a fused pass on `to` would be one nobody reads: keep the old
+                    // canvas path while one plays.
+                    nv12_fuse && transition.is_none(),
+                );
+                // The size the pass writes: the fused output size, or the canvas.
+                let served = match plan {
+                    Nv12Plan::Scaled(size) => size,
+                    _ => (video.base_width, video.base_height),
+                };
+                // The virtual camera is handed whole frames at 30 fps, so its BGRA read-back (the
+                // GPU path's biggest per-frame cost) is only needed around its send deadline;
+                // other frames reuse the last picture.
+                let vcam_bgra = o.vcam.as_ref().is_some_and(|v| {
+                    vcam_wants_bgra(
+                        v.last_sent.elapsed(),
+                        vcam_interval,
+                        period,
+                        program_pipelined,
+                        last_program_bgra,
+                    )
+                });
+                (
+                    plan,
+                    vcam_bgra || all.iter().any(|x| x.needs_bgra_at(served)),
+                )
+            };
+            let video_nv12 = plan != Nv12Plan::Off;
             let jfif = jpeg_yuv_links && !video_nv12;
             compositor.set_nv12(video_nv12 || jfif);
             compositor.set_nv12_jfif(jfif);
+            // P1-1: the encoders' input is a smaller size than the canvas, so the NV12 pass writes
+            // it directly and the BGRA read-back above stays off. Otherwise (Canvas) it converts at
+            // the canvas size exactly as before.
+            compositor.set_nv12_size(match plan {
+                Nv12Plan::Scaled(size) => Some(size),
+                _ => None,
+            });
+            compositor.set_nv12_filter(output_scale_filter(&video));
             let jpeg_needs_bgra = jpeg_yuv_links && !jfif;
             // The preview is drawn at its own size on the GPU and read back on its own (a quarter of
             // the bytes or less, no CPU downscale), so it doesn't need the full picture.
@@ -3456,17 +3562,7 @@ fn render_loop(
             let mut sizes = Vec::new();
             let mut need_base = false;
             let mut encoded = false;
-            let outs = o
-                .record
-                .iter()
-                .chain(o.stream.iter())
-                .chain(o.replay.iter().map(|(x, _)| x))
-                .chain(
-                    o.extras
-                        .iter()
-                        .filter(|e| !e.vertical)
-                        .filter_map(|e| e.output.as_ref()),
-                );
+            let outs = program_outputs(&o);
             for out in outs {
                 if out.encoded() {
                     encoded = true;
@@ -3743,10 +3839,10 @@ fn render_loop(
                 // BGRA read-back is only for the ones FFmpeg encodes.
                 o.replay_vertical
                     .as_ref()
-                    .is_some_and(|(r, _)| r.needs_bgra())
-                    || o.extras
-                        .iter()
-                        .any(|e| e.vertical && e.output.as_ref().is_some_and(|x| x.needs_bgra())),
+                    .is_some_and(|(r, _)| r.needs_bgra_from_cpu())
+                    || o.extras.iter().any(|e| {
+                        e.vertical && e.output.as_ref().is_some_and(|x| x.needs_bgra_from_cpu())
+                    }),
             )
         };
         let v_preview_soon = on_gpu
@@ -5720,6 +5816,93 @@ mod compose_size_tests {
         assert_eq!(
             compose_size((1920, 1080), false, None, &[(1367, 769)]),
             (1366, 768)
+        );
+    }
+}
+
+#[cfg(test)]
+mod nv12_plan_tests {
+    use super::*;
+
+    /// P1-1: one NV12 pass serves one size. A scaled output is fused when it is the only size the
+    /// encoders need; a base-size consumer keeps the canvas pass and the scaled one keeps BGRA.
+    #[test]
+    fn a_lone_scaled_output_is_fused() {
+        let base = (3840, 2160);
+        assert_eq!(
+            plan_nv12(base, false, &[(1920, 1080)], true),
+            Nv12Plan::Scaled((1920, 1080))
+        );
+        // Whatever the size, as long as it is the only one.
+        assert_eq!(
+            plan_nv12((1920, 1080), false, &[(1600, 900)], true),
+            Nv12Plan::Scaled((1600, 900))
+        );
+        assert_eq!(
+            plan_nv12(base, false, &[(1920, 1080), (1920, 1080)], true),
+            Nv12Plan::Scaled((1920, 1080)),
+            "record and stream at the same size share the one pass"
+        );
+    }
+
+    #[test]
+    fn a_canvas_consumer_keeps_the_old_canvas_pass() {
+        let base = (3840, 2160);
+        // An output at the canvas size needs the canvas's NV12 anyway.
+        assert_eq!(
+            plan_nv12(base, false, &[(3840, 2160), (1920, 1080)], true),
+            Nv12Plan::Canvas
+        );
+        // A hardware Program Link reads the canvas's NV12.
+        assert_eq!(
+            plan_nv12(base, true, &[(1920, 1080)], true),
+            Nv12Plan::Canvas
+        );
+        assert_eq!(plan_nv12(base, true, &[], true), Nv12Plan::Canvas);
+        assert_eq!(
+            plan_nv12(base, false, &[(base.0, base.1)], true),
+            Nv12Plan::Canvas
+        );
+    }
+
+    #[test]
+    fn disagreeing_outputs_fall_back_to_bgra_without_a_pass() {
+        let base = (3840, 2160);
+        // One pass cannot write 1080p and 720p; reading BGRA back *and* converting would be
+        // double work, so neither is fused (both keep the old path).
+        assert_eq!(
+            plan_nv12(base, false, &[(1920, 1080), (1280, 720)], true),
+            Nv12Plan::Off
+        );
+        assert_eq!(plan_nv12(base, false, &[], true), Nv12Plan::Off);
+    }
+
+    /// `FERROUS_NV12_FUSE=0` is exactly the pre-P1-1 gate: only a canvas-size output takes NV12.
+    #[test]
+    fn the_ab_switch_restores_the_old_gate() {
+        let base = (3840, 2160);
+        assert_eq!(
+            plan_nv12(base, false, &[(1920, 1080)], false),
+            Nv12Plan::Off
+        );
+        assert_eq!(
+            plan_nv12(base, false, &[(base.0, base.1)], false),
+            Nv12Plan::Canvas
+        );
+        assert_eq!(
+            plan_nv12(base, true, &[(1920, 1080)], false),
+            Nv12Plan::Canvas
+        );
+    }
+
+    /// The filter the engine passes today: `Auto`, the exact old tap, so an untouched setting
+    /// cannot move a pixel (bicubic's SSIM/VMAF trade-off is documented on
+    /// `Renderer::set_nv12_filter`).
+    #[test]
+    fn the_default_output_filter_keeps_the_old_tap() {
+        assert_eq!(
+            output_scale_filter(&ferrous_core::VideoSettings::default()),
+            ferrous_core::ScaleFilter::Auto
         );
     }
 }
