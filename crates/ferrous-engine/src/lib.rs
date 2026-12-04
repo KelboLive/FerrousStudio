@@ -1280,13 +1280,19 @@ impl Engine {
         );
         // Bounded: events are tiny and drained every UI frame; if nobody reads them, the newest are dropped.
         let (tx, rx) = crossbeam_channel::bounded(1024);
-        // Load plugin DLLs once per process.
-        static PLUGINS: std::sync::Once = std::sync::Once::new();
-        PLUGINS.call_once(|| {
-            for problem in ferrous_plugins::load_dirs(&ferrous_plugins::default_dirs()) {
-                let _ = tx.try_send(EngineEvent::Error(format!("Plugin not loaded: {problem}")));
-            }
-        });
+        // S6: the plugin folders are scanned by one worker *while* the engine starts, never before
+        // it. The registry starts empty and gains entries as the scan publishes them (from the
+        // cache on a warm start, without loading any DLL). A source that needs a plugin waits at
+        // most `ferrous_plugins::PLUGIN_WAIT_BOUND` for it inside `Instance::new`; `sync_sources`
+        // keeps such a source pending for a frame rather than failing while the scan is running.
+        let plugin_events = tx.clone();
+        ferrous_plugins::start_discovery(
+            ferrous_plugins::default_dirs(),
+            Arc::new(move |problem| {
+                let _ = plugin_events
+                    .try_send(EngineEvent::Error(format!("Plugin not loaded: {problem}")));
+            }),
+        );
         let shared = Arc::new(Shared {
             scenes: Mutex::new(Arc::new(scenes)),
             preview: Mutex::new(None),
@@ -4937,6 +4943,14 @@ fn sync_sources(
             SourceConfig::Scene { .. } | SourceConfig::Clone { .. }
         ) {
             continue; // composed by the engine itself
+        }
+        // A plugin the background scan hasn't published yet is *pending*, not broken: leave the
+        // source alone for a frame (the scan publishes as it loads, so this normally lasts no
+        // longer than the first few frames) instead of failing with "isn't installed".
+        if let SourceConfig::Plugin { plugin, .. } = config {
+            if ferrous_plugins::awaiting(plugin) {
+                continue;
+            }
         }
         // A start on a helper thread: take its result once it's there.
         if let Some(p) = &entry.starting {
