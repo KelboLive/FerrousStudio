@@ -1,0 +1,24 @@
+FFmpeg - corresponding source
+=============================
+
+The payload ships ffmpeg.exe from the pinned BtbN win64-gpl build. Ferrous
+Studio never links FFmpeg: it starts the process and writes raw frames to its
+standard input, so FFmpeg is a separate program under the GNU General Public
+License v3.
+
+  BtbN build       autobuild-2026-11-29-12-41
+  FFmpeg version   N-129398-gbfce5ca571
+  Asset            ffmpeg-N-129398-gbfce5ca571-win64-gpl.zip
+  SHA-256          4908ee18e6ec01cc995f5aa33d105dc67522905f7a6ddd59ccf53ade35f220d4
+
+Corresponding source:
+
+  FFmpeg .......... https://github.com/FFmpeg/FFmpeg/tree/bfce5ca571
+  Build scripts ... https://github.com/BtbN/FFmpeg-Builds/tree/autobuild-2026-11-29-12-41
+  Full record ..... docs/FFMPEG_SOURCE.md in the Ferrous Studio repository
+
+The licence text is installed as licenses/ffmpeg-LICENSE.txt.
+
+If you need the corresponding source by another means, open an issue at
+https://github.com/KelboLive/FerrousStudio/issues and KelboLive will provide it
+at no more than the cost of distribution.

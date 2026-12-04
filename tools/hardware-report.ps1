@@ -59,6 +59,17 @@ $repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $started = Get-Date
 $script:attention = [System.Collections.Generic.List[string]]::new()
 
+# The staged payload list is installer/payload.manifest.json; the report must not
+# keep its own (historically nine-of-fifteen) copy. If the manifest cannot be
+# read, fall back to no expected-file check rather than failing the report.
+$script:payloadManifest = $null
+try {
+    . (Join-Path $PSScriptRoot 'payload-manifest.ps1')
+    $script:payloadManifest = Import-PayloadManifest -Path (Get-PayloadManifestPath -RepoRoot $repoRoot)
+} catch {
+    Write-Warning "Payload manifest unavailable: $($_.Exception.Message)"
+}
+
 function Add-Attention([string]$text) {
     if (-not $script:attention.Contains($text)) { $script:attention.Add($text) }
 }
@@ -1083,18 +1094,25 @@ try {
         $app.StagedBytes = ($staged | Measure-Object -Property Length -Sum).Sum
 
         $names = @($app.StagedFiles | ForEach-Object { $_.Name })
-        $core = @('ferrous_ffi.dll', 'kddockwidgets-qt62.dll', 'WebView2Loader.dll')
-        $optional = @('ferrous_tiktok_ffi.dll', 'ferrous_vst3_ffi.dll', 'ferrous_autotune_ffi.dll',
-            'ferrous_config_ffi.dll', 'ferrous_obsimport_ffi.dll', 'ferrous_preflight_ffi.dll',
-            'ferrous_diagnostics_ffi.dll', 'ferrous_filters_ffi.dll', 'ferrous_multiview_ffi.dll')
-        if ($names -contains 'ferrous_qt.exe') {
-            $app.MissingCoreFiles = @($core | Where-Object { $names -notcontains $_ })
-            $app.MissingOptionalFiles = @($optional | Where-Object { $names -notcontains $_ })
-            if ((Test-Path -LiteralPath (Join-Path $app.PackageDir 'platforms\qwindows.dll')) -eq $false) {
-                $app.MissingCoreFiles = @($app.MissingCoreFiles) + 'platforms\qwindows.dll'
+        if ($script:payloadManifest -and
+            ($names -contains [string]$script:payloadManifest.executable)) {
+            # Every DLL/EXE the manifest lists: the FFI bridges, the virtual
+            # camera, the OBS host, WebView2Loader, KDDW, the Qt runtime and the
+            # Qt platform plugin. Optional feature bridges are not optional any
+            # more: the manifest requires them, so a missing one is a finding.
+            $missing = New-Object System.Collections.Generic.List[string]
+            foreach ($entry in @($script:payloadManifest.files)) {
+                if (@('dll', 'exe') -notcontains [string]$entry.kind) { continue }
+                $path = Join-Path $app.PackageDir ([string]$entry.path -replace '/', '\')
+                if (-not (Test-Path -LiteralPath $path)) {
+                    $missing.Add([string]$entry.path)
+                }
             }
+            $app.MissingCoreFiles = @($missing.ToArray())
+            $app.MissingOptionalFiles = @()
             if ($app.MissingCoreFiles.Count -gt 0) {
-                Add-Attention "Staged package is missing $($app.MissingCoreFiles -join ', '); run tools/package-qt.ps1 before the session."
+                Add-Attention ("Staged package is missing $($app.MissingCoreFiles -join ', ') " +
+                    '(installer/payload.manifest.json); run tools/package-qt.ps1 before the session.')
             }
         }
     }

@@ -36,6 +36,7 @@ merged and re-verified; the release must name the commit it was built from.
 | GPU device loss | detection, rebuild, output survival, `gpu` stats, Qt banner and preview re-open | committed (`9b30ab7`..`35a2f1e`) |
 | FFmpeg | pinned GPL build bundled, licence + source offer, pre-flight at launch and Start gate before Record | committed (`eb26560`, `2ff262c`) |
 | Virtual camera and OBS plugin host | `ferrous_vcam.dll` registered as an MF source, `ferrous-obs-host.exe` staged, one-start failure for unsupported OBS | committed (`32b0c39`, `0772d45`) |
+| Packaging payload | one manifest (`installer/payload.manifest.json`) drives staging, the installer guard and the audit; imports, undeclared DLLs and licences are checked mechanically | committed |
 | OBS plugin sources | type list + properties/click ABI, status and Retry UX | branch (`8fadce3`, `feat/obs-properties`) |
 | Remote control | 36 requests, opt-in `wss://`, preview-scene event/fields, clear 506s until studio exists | committed (`cb91799`, `e40c7f9`) |
 | Hotkeys | record-a-chord, conflicts, retry, one-shot global Hold | committed |
@@ -120,10 +121,10 @@ named commit. A release candidate built from a dirty tree cannot be reproduced o
 | 2 | Lints | `cargo clippy --workspace --all-targets -- -D warnings` | exit 0, zero warnings | terminal log |
 | 3 | Formatting | `cargo fmt --all -- --check` | exit 0 | terminal log |
 | 4 | Staged FFI DLLs + FFmpeg | see the fifteen-crate build below | all fifteen DLLs newer than the sources in `target\release`; `ffmpeg.exe` present from the pinned build | `target\release\*.dll`, staged `ffmpeg.exe` |
-| 4a | Payload parity | `pwsh -NoProfile -File tools/check-payload-parity.ps1` | exit 0 and the summary reads `bundled: ffmpeg.exe (staged + asserted + guarded)` and `15 staged, 15 asserted … cmake: 15 … iss: 15 … ci build: 15, ci test: 15` | terminal log |
+| 4a | Payload list parity | `pwsh -NoProfile -File tools/check-payload-parity.ps1` | exit 0 and the summary reads `manifest : 52 files, 15 FFI DLLs, 13 licences` / `derived : installer guard current, cmake 15/15, ci crates 15/15` | terminal log |
 | 4b | Pipeline budget | `pwsh -File tools/pipeline-budget.ps1` | exit 0 against `tools\pipeline-budget-baseline.json`; all six scenes measured (`light, heavy, 4k, static, filters, encode`); exit 2 is a regression | terminal log; optional `-Csv` rows |
-| 5 | Payload + zip | `pwsh -File tools/package-qt.ps1` | staging summary printed, staged `ffmpeg -version` matches the pin, built-in 6 s launch passes, zip written | `target\qt-package\` |
-| 6 | Installer | `ISCC /DAppVersion=<version> installer/FerrousQt.iss` | `Successful compile`; the compile-time guard for `ffmpeg.exe` and all fifteen DLLs did not throw | `target\qt-package\FerrousStudio-Qt-<version>-Setup.exe` |
+| 5 | Payload + zip | `pwsh -File tools/package-qt.ps1` | staging summary printed, payload audit passes (`files`, `DLLs`, `licences`, no undeclared DLL, imports resolved), staged `ffmpeg -version` matches the pin, built-in 6 s launch passes, zip written | `target\qt-package\` |
+| 6 | Installer | `ISCC /DAppVersion=<version> installer/FerrousQt.iss` | `Successful compile`; the generated guard (`installer/payload.files.iss`, from the manifest) did not throw | `target\qt-package\FerrousStudio-Qt-<version>-Setup.exe` |
 | 7 | Hardware report | `pwsh -File tools/hardware-report.ps1` | verdict read and `ATTENTION:` list resolved (see note) | `%TEMP%\hardware-report-<host>-<date>.md`/`.json` |
 | 8 | A/V soak | `pwsh -File tools/soak-av.ps1 -Shell qt -Exe target\qt-package\FerrousStudio-Qt\ferrous_qt.exe -Minutes 30` | report: duration within 2 s, \|video−audio\| < 0.5 s, missing frames < 0.1 % (Qt defaults; records, does not stream) | `<output>.mkv.report.txt` |
 | 9 | Validation day | blocks 1–8 of `VALIDATION.md` | no block failed; a skip is recorded, not counted | diagnostics zip, screenshots, CSVs |
@@ -132,11 +133,13 @@ named commit. A release candidate built from a dirty tree cannot be reproduced o
 
 ### Step 4: the fifteen staged DLLs and `ffmpeg.exe`
 
-`package-qt.ps1` asserts every one of these in `target\release` and later asserts that the staged
-process loaded it from the staged folder. The same fifteen names are copied next to the exe by
-`ui-qt/CMakeLists.txt`, guarded at compile time by `installer/FerrousQt.iss`, and built and tested
-by `.github/workflows/qt.yml`. Build the exact set, `--locked`, in one invocation (this is the CI
-command):
+`installer/payload.manifest.json` lists every one of these; `package-qt.ps1`
+stages the manifest and the audit checks the staged process loaded each FFI DLL
+from the staged folder. The same fifteen names are copied next to the development
+exe by `ui-qt/CMakeLists.txt` (checked for drift by
+`tools/check-payload-parity.ps1`) and guarded at compile time by the generated
+`installer/payload.files.iss`. Build the exact set, `--locked`, in one invocation
+(this is the CI command):
 
 ```powershell
 cargo build --release --locked `
@@ -152,21 +155,48 @@ cargo build --release --locked `
 bridges beside it (`ferrous_ffi.dll` plus fourteen), and packaging fails by name if one is missing.
 
 `ffmpeg.exe` is not a crate. `package-qt.ps1` resolves it (`-FfmpegPath`, `FFMPEG_BIN`,
-`dist\ffmpeg.exe`, then `PATH`), stages it beside `ferrous_qt.exe`, stages
-`licenses/ffmpeg-LICENSE.txt`, asserts the binary and runs the staged copy with `-version`. It is
+`dist\ffmpeg.exe`, then `PATH`), stages it beside `ferrous_qt.exe`, stages the GPL text as
+`licenses/ffmpeg-LICENSE.txt` (required; no longer a warning), stages the source offer as
+`licenses/FFmpeg-SOURCE.txt`, asserts the binary and runs the staged copy with `-version`. It is
 there because the owner accepted option A ([FFMPEG-STRATEGY.md](FFMPEG-STRATEGY.md)); without it a
 clean machine can record nothing.
 
-### Step 4a: payload parity
+### Step 4a: payload list parity and the payload audit
 
-`tools/check-payload-parity.ps1` extracts the staged and asserted names from
-`tools/package-qt.ps1`, the copy destinations in `ui-qt/CMakeLists.txt`, the compile-time
-`FileExists` guard in `installer/FerrousQt.iss`, and the `-p` crate lists in
-`.github/workflows/qt.yml` — six lists — maps crate names to DLL names, and exits 1 with the
-missing names and `file:line` when they disagree (2 if a list cannot be parsed). It separately
-checks that the staged, asserted and installer-guard references to `ffmpeg.exe` agree. CI runs it
-immediately after checkout. A new FFI DLL must be added in all four files, and a change to the
-FFmpeg staging must reach all three references, or the gate fails.
+The payload list has one source of truth: `installer/payload.manifest.json`
+(52 files: the shell, fifteen FFI DLLs, the virtual camera, the OBS host,
+WebView2Loader, KDDockWidgets, FFmpeg, the KDDW QML module, the browser page, the
+test VST3 bundle, the Qt runtime/QML anchors and every licence text).
+
+`tools/check-payload-parity.ps1` loads the manifest, maps its `ffiCrates` to DLL
+names, and fails (exit 1, 2 on a parse error) when:
+
+- `installer/payload.files.iss` — the installer's generated compile-time guard —
+  differs from the manifest (fix: `pwsh -File tools/update-payload-files.ps1`);
+- the fifteen FFI copy destinations in `ui-qt/CMakeLists.txt` disagree;
+- the `-p` crate lists in `.github/workflows/qt.yml` disagree;
+- `tools/package-qt.ps1` stops reading the manifest or reintroduces a hard-coded
+  FFI assertion list;
+- `installer/FerrousQt.iss` reintroduces hand-written `FileExists` guards.
+
+It warns (does not fail) that the workflow's two snapshot `$required` arrays omit
+`ferrous_vcam.dll`, `ferrous-obs-host.exe` and `ffmpeg.exe`; those arrays are
+outside this task's file set and `check-payload.ps1` covers the real payload. CI
+runs the parity script immediately after checkout.
+
+`tools/package-qt.ps1` calls `tools/check-payload.ps1` after windeployqt and
+before the zip. The audit fails a payload that has a missing manifest file, a
+`*.pdb`/`*.lib`/`*.exp`/`*.ilk`, a DLL that is neither in the manifest nor an
+allowed Qt/SDK file, an import that is neither beside the shell nor in
+`System32`, a GPL-only Qt module, or a missing/truncated licence text. Run it
+alone on an existing payload:
+
+```powershell
+pwsh -File tools/check-payload.ps1 -PayloadDir target\qt-package\FerrousStudio-Qt
+```
+
+It prints the file count, total size, every DLL, and what the installer would
+register (`ferrous_vcam.dll -> regsvr32`, machine-wide).
 
 ### Step 4b: pipeline budget
 
@@ -187,9 +217,12 @@ performance claim in the release note needs a clean run here (or the measured be
   `ferrous_ffi.dll` and the fourteen feature DLLs loaded from the **staged** folder. On this
   development machine the compile-time fallback `D:/build/kddw` can also satisfy the QML module; a
   clean machine has no fallback.
+- The packaging log must contain the payload audit summary: file count, total size, DLL count,
+  `install : ferrous_vcam.dll -> regsvr32 (installer, machine-wide)`, the licence count and
+  `payload check passed`. A measured 6.8.3 payload is **1439 files / 377.5 MB / 105 DLLs /
+  13 licences**; the zip is 163.6 MB and the installer 115.3 MB.
 - The payload now ships **`ffmpeg.exe`** beside `ferrous_qt.exe` (option A accepted 2026-12-04;
-  [FFMPEG-STRATEGY.md](FFMPEG-STRATEGY.md)). The binary is 165.0 MiB; the staged payload is
-369.9 MiB, the zip 161.5 MB (from 98.5 MB) and the installer 114.2 MB (from 61.2 MB), all measured from the first packaged build.
+  [FFMPEG-STRATEGY.md](FFMPEG-STRATEGY.md)). The binary is 165.0 MiB.
   `ffprobe.exe` is not shipped. The discovery gap is **fixed** (`2ff262c`): pre-flight runs at
   launch, a banner names the problem, and Record/Stream/Replay are refused before queueing, so a
   missing or quarantined binary never reaches `STARTING`.
@@ -211,8 +244,9 @@ Test-Path target\qt-package\FerrousStudio-Qt\licenses\ffmpeg-LICENSE.txt
   `2b2e9be5267f086cbf3922d2aba9e53c116515d915b4f9f0af395feadedf67de`; the CI `4908ee18…` value is
   the asset zip, not the exe. A mismatch means a different build got staged (the script falls back
   to `dist\ffmpeg.exe` and then `PATH`, and warns when it uses `PATH`).
-- `package-qt.ps1` warns rather than fails when it cannot find the licence text, so this check is
-  what makes it a blocker. `ffprobe.exe` is not staged and is not needed at runtime.
+- `licenses/ffmpeg-LICENSE.txt` is required now (`package-qt.ps1` fails without a GPL text), so
+  this check is a confirmation, not the only blocker. `ffprobe.exe` is not staged and is not needed
+  at runtime.
 
 ### Step 6: the installer and its defaults
 
@@ -221,8 +255,10 @@ Test-Path target\qt-package\FerrousStudio-Qt\licenses\ffmpeg-LICENSE.txt
 assumption. `/ALLUSERS` overrides that, elevates, and installs under `Program Files`; only that mode
 can run the optional VC++ redistributable task during setup. A per-user install leaves the
 redistributable in `{app}\redist` and says so on the Ready page. The installer refuses to start
-while either shell is running, and the uninstaller applies the same guard. The compile-time guard
-also refuses a payload without `ffmpeg.exe`. The exact install, uninstall and silent-mode steps are
+while either shell is running, and the uninstaller applies the same guard. Its compile-time guard
+is generated from `installer/payload.manifest.json` into `installer/payload.files.iss`; it refuses
+a payload missing any manifest file, with the missing name in the `#error` message (measured exit
+code 2). The exact install, uninstall and silent-mode steps are
 in [QT-INSTALLER.md](QT-INSTALLER.md). The last recorded compile was local and the installer was
 **not run** (`QT-INSTALLER.md`); clean-VM install, uninstall and coexistence are the §5.2 checks,
 not a claim made here.
@@ -339,6 +375,7 @@ notes and installer references. Decide the version scheme before the RC (§8).
 | Setup `FerrousStudio-Qt-<version>-Setup.exe` | `ISCC ... installer/FerrousQt.iss` | `target\qt-package\` |
 | Bundled FFmpeg | `tools/package-qt.ps1` (pinned build) | `target\qt-package\FerrousStudio-Qt\ffmpeg.exe`, `licenses\ffmpeg-LICENSE.txt` |
 | Launch evidence | packaging smoke test | `target\qt-package\verify\launch-summary.txt`, `launch-stderr.log` |
+| Payload list + audit | `installer/payload.manifest.json`, `tools/check-payload.ps1` | in the tree; audit output in the packaging log |
 | Deploy log | `windeployqt` | `target\qt-package\windeployqt.log` |
 | Scripted evidence (`--verify`) | optional local run, always in CI | `target\qt-package\verify\shell\` (screenshots, layout fixtures, logs) |
 | CI package + evidence | `Qt shell packaging` workflow | Actions artifact `ferrous-qt-package-win64`, 7 days |
