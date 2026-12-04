@@ -1,4 +1,7 @@
 // Compiled as C++17 by tests/header.rs and tests/header/check.bat.
+#ifdef _WIN32
+#define _CRT_SECURE_NO_WARNINGS
+#endif
 #include <cstdio>
 #include <cstring>
 #include <string>

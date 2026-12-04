@@ -1,5 +1,8 @@
 /* Compiled as C11 by tests/header.rs and tests/header/check.bat: every declaration in
  * include/ferrous_update.h by exact signature, then a real run through the library. */
+#ifdef _WIN32
+#define _CRT_SECURE_NO_WARNINGS
+#endif
 #include <stdio.h>
 #include <string.h>
 
