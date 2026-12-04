@@ -157,9 +157,9 @@ performance claim in the release note needs a clean run here (or the measured be
 - The payload now ships **`ffmpeg.exe`** beside `ferrous_qt.exe` (option A accepted 2026-12-04;
   [FFMPEG-STRATEGY.md](FFMPEG-STRATEGY.md)). The binary is 165.0 MiB; the staged payload is
 369.9 MiB, the zip 161.5 MB (from 98.5 MB) and the installer 114.2 MB (from 61.2 MB), all measured from the first packaged build.
-  `ffprobe.exe` is not shipped. **Still open and not fixed:** pre-flight never runs at launch and
-  Start is not gated, so a missing or quarantined binary is discovered only after Record or Stream
-  is pressed. Say so before the RC, not after.
+  `ffprobe.exe` is not shipped. The discovery gap is **fixed** (`2ff262c`): pre-flight runs at
+  launch, a banner names the problem, and Record/Stream/Replay are refused before queueing, so a
+  missing or quarantined binary never reaches `STARTING`.
 
 ### Step 5a: the bundled FFmpeg
 
@@ -590,11 +590,11 @@ the two disagree, fix both in the same commit. A report that matches a fixed row
 4. **FFmpeg — decided; one open sub-choice.** The owner accepted option A on 2026-12-04: bundle
    the pinned `ffmpeg.exe` from [FFMPEG-STRATEGY.md](FFMPEG-STRATEGY.md). Packaging, the installer
    guard, the licence staging and the parity check implement it; the binary is 165.0 MiB, the zip
-98.5 to 161.5 MB and the installer 61.2 to 114.2 MB (actual). **The gap is separate and still open:**
-   pre-flight never runs at launch and Start is not gated, so a missing or quarantined binary
-   surfaces only after Record or Stream is pressed (`FFMPEG-STRATEGY.md` §4). That is a code change,
-   not a packaging decision, and it is not fixed here. Open sub-choice: sign the third-party binary
-   with the payload or publish its hash unsigned (§4.1).
+   guard, the licence staging and the parity check implement it; the binary is 165.0 MiB, the zip
+   98.5 to 161.5 MB and the installer 61.2 to 114.2 MB (actual). The separate discovery gap is
+   **fixed** (`2ff262c`): pre-flight runs at launch and Start is refused with the message, so a
+   missing or quarantined binary never reaches `STARTING` (`FFMPEG-STRATEGY.md` 4). The binary
+   ships unsigned by decision; publish its SHA-256 (4.1).
 5. **Scope of the freeze.** The tree is not clean at the time of writing: it carries uncommitted
    `ui-qt/**` and `crates/**` work from other tasks. Name the commit to ship, decide what lands
    before it, and commit it. Do not ship a half-committed tree.
