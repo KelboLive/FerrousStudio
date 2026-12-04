@@ -329,6 +329,14 @@ void EngineBridge::reset()
     m_droppedEvents = 0;
     m_asyncStartMs = -1;
     m_asyncStartAtMs = -1;
+    m_gpuAvailable = false;
+    m_gpuEpoch = 0;
+    m_gpuResets = 0;
+    m_gpuRecovering = false;
+    m_gpuCpuFallback = false;
+    m_gpuReason.clear();
+    m_gpuIngestAtMs = -1;
+    m_gpuVerifyHold = false;
 }
 
 void EngineBridge::fail(const QString &status, const QString &detail)
@@ -965,6 +973,107 @@ qint32 EngineBridge::setSystemMonitor(bool active)
     if (m_engine == nullptr || m_systemMonitor == nullptr)
         return FERROUS_E_NOT_RUNNING;
     return m_systemMonitor(m_engine, active ? 1 : 0);
+}
+
+bool EngineBridge::ingestStatsJson(const QString &statsJson)
+{
+    if (m_gpuVerifyHold)
+        return false;
+    return applyStatsGpu(statsJson);
+}
+
+bool EngineBridge::injectStatsJsonForVerify(const QString &statsJson)
+{
+    return applyStatsGpu(statsJson);
+}
+
+void EngineBridge::setGpuStatsVerifyHold(bool hold)
+{
+    m_gpuVerifyHold = hold;
+    qInfo().noquote() << "[gpu] verify hold" << (hold ? "on" : "off");
+}
+
+bool EngineBridge::applyStatsGpu(const QString &statsJson)
+{
+    const qint64 now = m_appClock.isValid() ? m_appClock.elapsed() : 0;
+    m_gpuIngestAtMs = now;
+
+    QJsonParseError parseError{};
+    const QJsonDocument document = QJsonDocument::fromJson(statsJson.toUtf8(), &parseError);
+    if (parseError.error != QJsonParseError::NoError || !document.isObject())
+        return false;
+    const QJsonObject root = document.object();
+
+    const QJsonValue gpuValue = root.value(QStringLiteral("gpu"));
+    if (!gpuValue.isObject()) {
+        // An engine older than the field: no device-loss reporting at all. Stay
+        // quiet (no banner) rather than treating "unknown" as "recovering".
+        bool changed = m_gpuAvailable || m_gpuRecovering;
+        m_gpuAvailable = false;
+        m_gpuRecovering = false;
+        if (changed) {
+            qInfo().noquote() << "[gpu] stats document has no gpu object "
+                                 "(older engine); recovery banner stays hidden";
+            emit gpuChanged();
+        }
+        return false;
+    }
+
+    // While the engine is starting/applying/busy its stats call reports
+    // EngineStatus::default() (epoch 1, not recovering) rather than a live
+    // sample. Folding that would clear a real banner and look like a reset, so
+    // only a running engine's group is authoritative. The last known state is
+    // kept until the next running sample.
+    const QString state = root.value(QStringLiteral("state")).toString();
+    if (state != QLatin1String("running") && !root.value(QStringLiteral("ready")).toBool())
+        return false;
+
+    const QJsonObject gpu = gpuValue.toObject();
+    const quint64 epoch =
+        qMax<quint64>(1, quint64(gpu.value(QStringLiteral("epoch")).toInteger(1)));
+    const int resets = int(gpu.value(QStringLiteral("resets")).toInteger(0));
+    const bool recovering = gpu.value(QStringLiteral("recovering")).toBool(false);
+    const bool cpuFallback = gpu.value(QStringLiteral("cpu_fallback")).toBool(false);
+    const QString reason = gpu.value(QStringLiteral("reason")).toString();
+
+    const bool changed = !m_gpuAvailable || m_gpuEpoch != epoch || m_gpuResets != resets
+                         || m_gpuRecovering != recovering
+                         || m_gpuCpuFallback != cpuFallback || m_gpuReason != reason;
+    m_gpuAvailable = true;
+    m_gpuEpoch = epoch;
+    m_gpuResets = resets;
+    m_gpuRecovering = recovering;
+    m_gpuCpuFallback = cpuFallback;
+    m_gpuReason = reason;
+
+    if (changed) {
+        qInfo().noquote()
+            << QStringLiteral("[gpu] epoch=%1 resets=%2 recovering=%3 cpu_fallback=%4 reason=%5")
+                   .arg(epoch)
+                   .arg(resets)
+                   .arg(recovering ? 1 : 0)
+                   .arg(cpuFallback ? 1 : 0)
+                   .arg(reason.isEmpty() ? QStringLiteral("-") : reason);
+        emit gpuChanged();
+    }
+    return true;
+}
+
+void EngineBridge::pollGpuStats()
+{
+    if (m_engine == nullptr || !statsFfiAvailable())
+        return;
+    // StatsBridge's 250 ms sample already carries this document while a dock is
+    // open (it calls ingestStatsJson). Only fetch one when that sample is older
+    // than the 1 Hz status cadence this method runs on; no new timer, no
+    // duplicate call.
+    const qint64 now = m_appClock.isValid() ? m_appClock.elapsed() : 0;
+    if (m_gpuIngestAtMs >= 0 && now - m_gpuIngestAtMs < 900)
+        return;
+    QString json;
+    if (statsJson(&json) != FERROUS_OK || json.isEmpty())
+        return;
+    ingestStatsJson(json);
 }
 
 bool EngineBridge::gpuTimestampFfiAvailable() const
@@ -2470,6 +2579,10 @@ void EngineBridge::refreshStatus()
     const QString error = engineError();
     if (error != m_lastError)
         m_lastError = error;
+
+    // Same 1 Hz timer, one cheap non-blocking stats read: the device epoch and
+    // recovery flags the preview banner needs, even with no Stats dock open.
+    pollGpuStats();
 
     updateStatus();
     emit statusChanged();

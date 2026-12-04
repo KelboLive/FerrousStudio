@@ -4,9 +4,13 @@
 #include "videoproducer.h"
 
 #include <QDebug>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonValue>
 
 SharedPreviewController::SharedPreviewController(EngineBridge *bridge, QObject *parent)
     : QObject(parent)
+    , m_bridge(bridge)
 {
     m_started.start();
 
@@ -20,6 +24,15 @@ SharedPreviewController::SharedPreviewController(EngineBridge *bridge, QObject *
     // The engine consumer only probes once the FFI reports a ready engine. It
     // owns no D3D objects itself; TextureItem does the import on Qt's device.
     m_engine = new EnginePreviewSource(bridge, this);
+
+    // The device epoch/recovery state (M2 stage 5) arrives on EngineBridge's
+    // existing 1 Hz stats fold. Fold it immediately on change; the preview tick
+    // below also folds, which is what retries a pending ring re-open.
+    if (m_bridge) {
+        connect(m_bridge, &EngineBridge::gpuChanged, this,
+                &SharedPreviewController::foldGpuState);
+    }
+    foldGpuState();
 
     m_statsTimer.setInterval(250);
     connect(&m_statsTimer, &QTimer::timeout, this, &SharedPreviewController::onStatsTick);
@@ -146,10 +159,157 @@ void SharedPreviewController::setFormat(const QString &name)
     emit statsChanged();
 }
 
+void SharedPreviewController::foldGpuState()
+{
+    const bool available = m_bridge != nullptr && m_bridge->gpuAvailable();
+    const quint64 epoch = m_bridge != nullptr ? m_bridge->gpuEpoch() : 0;
+    const int resets = m_bridge != nullptr ? m_bridge->gpuResets() : 0;
+    const bool recovering = m_bridge != nullptr && m_bridge->gpuRecovering();
+    const bool cpuFallback = m_bridge != nullptr && m_bridge->gpuCpuFallback();
+    const QString reason = m_bridge != nullptr ? m_bridge->gpuReason() : QString();
+
+    // The consumer follows the epoch: an epoch change records the generation it
+    // was drawing (dead with the old device) and re-acquires once the rebuild
+    // has published. While recovering it only keeps the last frame.
+    if (m_engine)
+        m_engine->noteGpuState(epoch, recovering);
+
+    const bool reopen = m_engine != nullptr && m_engine->reopenPending();
+    const bool bannerVisible = available && (recovering || reopen);
+    const QString bannerText = recovering
+                                   ? QStringLiteral("GPU reset — recovering")
+                                   : QStringLiteral("GPU reset — re-opening preview");
+
+    QString detail;
+    if (!reason.isEmpty())
+        detail = reason;
+    if (epoch != 0) {
+        if (!detail.isEmpty())
+            detail += QStringLiteral(" · ");
+        detail += QStringLiteral("epoch %1").arg(epoch);
+        if (resets > 0)
+            detail += QStringLiteral(" · %1 reset(s)").arg(resets);
+    }
+
+    const bool changed = available != m_gpuAvailable || epoch != m_gpuEpoch
+                         || resets != m_gpuResets || recovering != m_gpuRecovering
+                         || cpuFallback != m_gpuCpuFallback || reason != m_gpuReason
+                         || bannerVisible != m_gpuBannerVisible
+                         || bannerText != m_gpuBannerText
+                         || detail != m_gpuBannerDetail;
+    m_gpuAvailable = available;
+    m_gpuEpoch = epoch;
+    m_gpuResets = resets;
+    m_gpuRecovering = recovering;
+    m_gpuCpuFallback = cpuFallback;
+    m_gpuReason = reason;
+    m_gpuBannerVisible = bannerVisible;
+    m_gpuBannerText = bannerVisible ? bannerText : QString();
+    m_gpuBannerDetail = bannerVisible ? detail : QString();
+
+    if (changed)
+        emit gpuStateChanged();
+}
+
+bool SharedPreviewController::gpuReopenPending() const
+{
+    return m_engine != nullptr && m_engine->reopenPending();
+}
+
+int SharedPreviewController::gpuReopenCount() const
+{
+    return m_engine != nullptr ? m_engine->reopenCount() : 0;
+}
+
+quint64 SharedPreviewController::gpuOpenGeneration() const
+{
+    if (!m_engine)
+        return 0;
+    // The highest generation the consumer is known to have opened: the probe
+    // acquire after the rebuild, or a frame report from the render thread
+    // (whichever is newer).
+    return qMax(m_engine->reopenedGeneration(), m_engine->generation());
+}
+
+bool SharedPreviewController::verifyInjectGpuStats(int epoch, bool recovering,
+                                                   bool cpuFallback,
+                                                   const QString &reason, int resets)
+{
+    if (m_bridge && !m_verifyGpuHold) {
+        // Keep the live 1 Hz fold from overwriting the injected state between
+        // verify ticks; the run releases it with verifyReleaseGpuHold().
+        m_verifyGpuHold = true;
+        m_bridge->setGpuStatsVerifyHold(true);
+    }
+    QJsonObject gpu;
+    gpu.insert(QStringLiteral("epoch"), qMax(1, epoch));
+    gpu.insert(QStringLiteral("resets"), resets >= 0 ? resets : m_gpuResets);
+    gpu.insert(QStringLiteral("recovering"), recovering);
+    gpu.insert(QStringLiteral("cpu_fallback"), cpuFallback);
+    gpu.insert(QStringLiteral("reason"),
+               reason.isEmpty() ? QJsonValue(QJsonValue::Null) : QJsonValue(reason));
+
+    // A complete stats document, not just the group: the parser also checks
+    // that the engine is running (a busy/starting document carries startup
+    // defaults and must not clear a real banner).
+    QJsonObject root;
+    root.insert(QStringLiteral("state"), QStringLiteral("running"));
+    root.insert(QStringLiteral("ready"), true);
+    root.insert(QStringLiteral("gpu"), gpu);
+    root.insert(QStringLiteral("fps"), 60.0);
+
+    const bool present = m_bridge != nullptr
+                         && m_bridge->injectStatsJsonForVerify(QString::fromUtf8(
+                                QJsonDocument(root).toJson(QJsonDocument::Compact)));
+    foldGpuState();
+    return present;
+}
+
+void SharedPreviewController::verifyReleaseGpuHold()
+{
+    if (!m_bridge || !m_verifyGpuHold)
+        return;
+    m_verifyGpuHold = false;
+    m_bridge->setGpuStatsVerifyHold(false);
+    foldGpuState();
+}
+
+quint64 SharedPreviewController::verifyNoteEngineFrame(quint64 generation)
+{
+    if (!m_engine)
+        return 0;
+    // The same report TextureItem makes on the scene-graph render thread after
+    // it opened the texture of `generation`; only atomics are touched.
+    m_engine->noteFrame(++m_verifySerial, 1920, 1080, 0, generation);
+    foldGpuState();
+    emit statsChanged();
+    return m_engine->generation();
+}
+
+QString SharedPreviewController::gpuReport() const
+{
+    QString text = QStringLiteral("gpu_available=%1 epoch=%2 resets=%3 recovering=%4 "
+                                  "cpu_fallback=%5 banner=%6 reason=%7")
+                       .arg(m_gpuAvailable ? 1 : 0)
+                       .arg(m_gpuEpoch)
+                       .arg(m_gpuResets)
+                       .arg(m_gpuRecovering ? 1 : 0)
+                       .arg(m_gpuCpuFallback ? 1 : 0)
+                       .arg(m_gpuBannerVisible ? 1 : 0)
+                       .arg(m_gpuReason.isEmpty() ? QStringLiteral("-") : m_gpuReason);
+    if (m_engine)
+        text += QStringLiteral(" | %1").arg(m_engine->reopenText());
+    return text;
+}
+
 void SharedPreviewController::onStatsTick()
 {
     if (!m_local)
         return;
+
+    // Device epoch/recovery: fold the last stats sample and retry a pending
+    // ring re-open. Same 250 ms cadence as the rest of these readouts.
+    foldGpuState();
 
     const bool engineActive = m_enabled && m_engine && m_engine->active();
     const bool pathChanged = engineActive != m_enginePath;

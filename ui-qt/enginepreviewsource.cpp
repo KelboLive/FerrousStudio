@@ -77,6 +77,8 @@ void EnginePreviewSource::setEnabled(bool enabled)
         m_reenableAttempts = 0;
         m_fps = 0.0;
         qInfo().noquote() << "[engine-preview] disabled";
+        m_reopenPending = false;
+        m_reopenedGeneration = 0;
     } else {
         // Re-probe against the current engine on the next tick.
         m_epoch = 0;
@@ -90,6 +92,132 @@ void EnginePreviewSource::setEnabled(bool enabled)
     emit statsChanged();
     if (enabled)
         poll();
+}
+
+void EnginePreviewSource::noteGpuState(quint64 epoch, bool recovering)
+{
+    const bool wasRecovering = m_recovering;
+    m_recovering = recovering;
+
+    if (epoch != 0 && epoch != m_gpuEpoch) {
+        const quint64 previous = m_gpuEpoch;
+        m_gpuEpoch = epoch;
+        if (previous != 0) {
+            // The compositor was rebuilt: the generation this consumer drew
+            // was retired with the old device. The render thread released its
+            // per-frame lease in afterFrameEnd; from here the newest ring is
+            // acquired again (below, once the rebuild has published it) and the
+            // scene-graph consumer re-opens the texture with that generation.
+            m_reopenFromGeneration = m_generation.load(std::memory_order_relaxed);
+            m_reopenedGeneration = 0;
+            m_reopenPending = true;
+            m_reopenAttempts = 0;
+            ++m_reopenCount;
+            qWarning().noquote()
+                << "[engine-preview] gpu epoch" << previous << "->" << epoch
+                << "| generation" << m_reopenFromGeneration
+                << "is dead; re-acquiring the newest ring";
+        } else {
+            qInfo().noquote() << "[engine-preview] gpu epoch baseline" << epoch;
+        }
+    }
+
+    if (recovering) {
+        // Keep the last engine texture on screen: the rebuild has not published
+        // the new ring yet, so touching acquire() would only fail.
+        if (!m_reopenPending && m_gpuEpoch != 0 && m_reopenCount > 0) {
+            m_reopenPending = true;
+            m_reopenAttempts = 0;
+        }
+        return;
+    }
+
+    if (m_reopenPending)
+        tryReopenGeneration();
+    else if (wasRecovering)
+        emit statsChanged();
+}
+
+void EnginePreviewSource::tryReopenGeneration()
+{
+    if (!m_bridge || !m_supported || !m_enableRequested || !m_enabled) {
+        // Not on the engine path (disabled or never enabled): there is nothing
+        // to re-open; the controller keeps the local producer.
+        m_reopenPending = false;
+        return;
+    }
+
+    FerrousSharedPreview preview{};
+    preview.struct_size = static_cast<quint32>(sizeof(FerrousSharedPreview));
+    const qint32 code = m_bridge->previewSharedAcquire(&preview);
+    ++m_reopenAttempts;
+
+    if (code == FERROUS_OK) {
+        const quint64 generation = preview.generation;
+        // One balanced probe lease: the render thread owns the lease it draws
+        // from and releases it in afterFrameEnd. Releasing here immediately
+        // leaves the engine's hold count exactly as it was.
+        m_bridge->previewSharedRelease(generation);
+        m_reopenPending = false;
+        m_reopenedGeneration = generation;
+        qInfo().noquote()
+            << "[engine-preview] re-opened generation" << generation
+            << "after gpu epoch" << m_gpuEpoch << "(was" << m_reopenFromGeneration
+            << ")| generations opened:" << m_reopenCount;
+        emit statsChanged();
+        return;
+    }
+
+    if (code == FERROUS_E_UNSUPPORTED) {
+        // The rebuild fell back to the CPU compositor: no ring exists behind
+        // this epoch, so the preview stays on the local producer. The banner
+        // clears; the Preview dock's CPU notice carries the fallback.
+        m_reopenPending = false;
+        m_reopenedGeneration = 0;
+        qWarning().noquote()
+            << "[engine-preview] no shared ring after the gpu reset (CPU compositor);"
+               " staying on the local producer";
+        emit statsChanged();
+        return;
+    }
+
+    if (code == FERROUS_E_AGAIN || code == FERROUS_E_BUSY) {
+        if (m_reopenAttempts == 1 || m_reopenAttempts == 8
+            || (m_reopenAttempts % 40) == 0) {
+            qInfo().noquote()
+                << "[engine-preview] waiting for the new ring generation |"
+                << codeText(code) << "| attempt" << m_reopenAttempts;
+        }
+        // Bounded: 120 ticks of the 250 ms preview stats cadence (30 s). After
+        // that the ordinary stalled-ring re-request path owns recovery.
+        if (m_reopenAttempts < 120)
+            return;
+        m_reopenPending = false;
+        qWarning().noquote()
+            << "[engine-preview] new ring generation did not appear within 30 s;"
+               " leaving it to the stalled-ring re-request";
+        emit statsChanged();
+        return;
+    }
+
+    qWarning().noquote() << "[engine-preview] re-acquire after gpu reset ->"
+                         << codeText(code);
+    m_reopenPending = false;
+    emit statsChanged();
+}
+
+QString EnginePreviewSource::reopenText() const
+{
+    return QStringLiteral("gpu_epoch=%1 recovering=%2 reopen_pending=%3 reopens=%4 "
+                          "from_gen=%5 opened_gen=%6 generation=%7 attempts=%8")
+        .arg(m_gpuEpoch)
+        .arg(m_recovering ? 1 : 0)
+        .arg(m_reopenPending ? 1 : 0)
+        .arg(m_reopenCount)
+        .arg(m_reopenFromGeneration)
+        .arg(m_reopenedGeneration)
+        .arg(m_generation.load(std::memory_order_relaxed))
+        .arg(m_reopenAttempts);
 }
 
 void EnginePreviewSource::probeAndEnable()
@@ -233,7 +361,7 @@ void EnginePreviewSource::poll()
     // compositor restart), ask for it again a couple of times. disable+enable
     // forces the render thread to build a fresh generation; this recovers from
     // a dropped ring without restarting the engine.
-    if (m_supported && m_enableRequested) {
+    if (m_supported && m_enableRequested && !m_recovering) {
         const qint64 now = nowMs();
         const qint64 last = m_lastFrameMs.load();
         const qint64 reference = qMax(m_enableRequestedAtMs, last);
@@ -293,6 +421,10 @@ void EnginePreviewSource::updateStatus()
                    .arg(quint32(m_deviceError.load()), 8, 16, QLatin1Char('0'));
     } else if (m_unsupported) {
         text = QStringLiteral("engine shared unsupported");
+    } else if (m_recovering) {
+        text = QStringLiteral("engine shared: GPU reset — recovering");
+    } else if (m_reopenPending) {
+        text = QStringLiteral("engine shared: GPU reset — re-opening preview");
     } else if (!m_supported) {
         text = QStringLiteral("engine shared: probing");
     } else if (m_frames.load() == 0) {
@@ -328,6 +460,13 @@ void EnginePreviewSource::updateStatus()
                    .arg(quint32(m_deviceError.load()), 8, 16, QLatin1Char('0'))
                    .arg(m_probeFailed ? QStringLiteral("retrying")
                                       : QStringLiteral("stable"));
+
+    if (m_recovering || m_reopenPending || m_reopenCount > 0)
+        m_detail += QStringLiteral(" | gpu_epoch=%1 recovering=%2 reopens=%3 opened_gen=%4")
+                        .arg(m_gpuEpoch)
+                        .arg(m_recovering ? 1 : 0)
+                        .arg(m_reopenCount)
+                        .arg(m_reopenedGeneration);
 }
 
 void EnginePreviewSource::noteFrame(quint64 serial, int width, int height,
@@ -342,6 +481,16 @@ void EnginePreviewSource::noteFrame(quint64 serial, int width, int height,
     m_generation.store(generation, std::memory_order_relaxed);
     m_lastAcquireCode.store(FERROUS_OK, std::memory_order_relaxed);
     m_deviceError.store(0, std::memory_order_relaxed);
+
+    // The scene-graph consumer opened the texture of this generation: a re-open
+    // that was waiting for the rebuilt ring is done once it draws a generation
+    // that differs from the one the reset killed.
+    if (m_reopenPending && generation != m_reopenFromGeneration) {
+        m_reopenPending = false;
+        m_reopenedGeneration = generation;
+        qInfo().noquote() << "[engine-preview] scene-graph consumer opened generation"
+                          << generation << "after gpu epoch" << m_gpuEpoch;
+    }
 }
 
 void EnginePreviewSource::noteAcquireFailure(int code)

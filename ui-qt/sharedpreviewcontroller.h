@@ -36,6 +36,24 @@ class SharedPreviewController : public QObject
     Q_PROPERTY(quint64 generation READ generation NOTIFY statsChanged)
     Q_PROPERTY(int width READ width NOTIFY statsChanged)
     Q_PROPERTY(int height READ height NOTIFY statsChanged)
+
+    // ---- GPU device epoch / reset banner (M2 stage 5) ---------------------
+    // Folded from EngineBridge's `gpu` state (ferrous_engine_stats_json). The
+    // banner is app-level and non-blocking; the preview re-opens the new ring
+    // generation by itself and the banner hides when it has.
+    Q_PROPERTY(bool gpuAvailable READ gpuAvailable NOTIFY gpuStateChanged)
+    Q_PROPERTY(quint64 gpuEpoch READ gpuEpoch NOTIFY gpuStateChanged)
+    Q_PROPERTY(int gpuResets READ gpuResets NOTIFY gpuStateChanged)
+    Q_PROPERTY(bool gpuRecovering READ gpuRecovering NOTIFY gpuStateChanged)
+    Q_PROPERTY(bool gpuCpuFallback READ gpuCpuFallback NOTIFY gpuStateChanged)
+    Q_PROPERTY(QString gpuReason READ gpuReason NOTIFY gpuStateChanged)
+    Q_PROPERTY(bool gpuBannerVisible READ gpuBannerVisible NOTIFY gpuStateChanged)
+    Q_PROPERTY(QString gpuBannerText READ gpuBannerText NOTIFY gpuStateChanged)
+    Q_PROPERTY(QString gpuBannerDetail READ gpuBannerDetail NOTIFY gpuStateChanged)
+    Q_PROPERTY(bool gpuReopenPending READ gpuReopenPending NOTIFY gpuStateChanged)
+    Q_PROPERTY(int gpuReopenCount READ gpuReopenCount NOTIFY gpuStateChanged)
+    Q_PROPERTY(quint64 gpuOpenGeneration READ gpuOpenGeneration NOTIFY gpuStateChanged)
+
     Q_PROPERTY(QObject *producer READ producer NOTIFY producerChanged)
     Q_PROPERTY(QObject *localProducer READ localProducer CONSTANT)
     Q_PROPERTY(QObject *engineProducer READ engineProducer CONSTANT)
@@ -59,6 +77,35 @@ public:
     QObject *localProducer() const;
     QObject *engineProducer() const;
 
+    bool gpuAvailable() const { return m_gpuAvailable; }
+    quint64 gpuEpoch() const { return m_gpuEpoch; }
+    int gpuResets() const { return m_gpuResets; }
+    bool gpuRecovering() const { return m_gpuRecovering; }
+    bool gpuCpuFallback() const { return m_gpuCpuFallback; }
+    QString gpuReason() const { return m_gpuReason; }
+    bool gpuBannerVisible() const { return m_gpuBannerVisible; }
+    QString gpuBannerText() const { return m_gpuBannerText; }
+    QString gpuBannerDetail() const { return m_gpuBannerDetail; }
+    bool gpuReopenPending() const;
+    int gpuReopenCount() const;
+    quint64 gpuOpenGeneration() const;
+
+    // ---- verify-only injection (--verify / --verify-restore) --------------
+    // Feeds a synthetic stats document through EngineBridge's parser (the same
+    // code path the 1 Hz poll and StatsBridge use), then folds it. No engine, no
+    // debug DLL and no FERROUS_FORCE_DEVICE_LOSS needed.
+    Q_INVOKABLE bool verifyInjectGpuStats(int epoch, bool recovering,
+                                          bool cpuFallback = false,
+                                          const QString &reason = QString(),
+                                          int resets = -1);
+    // Ends the verify hold so the live 1 Hz stats fold resumes.
+    Q_INVOKABLE void verifyReleaseGpuHold();
+    // Simulates the scene-graph consumer reporting a frame of `generation` (the
+    // EnginePreviewSource render-thread report), which is what a real re-open
+    // ends with. Returns the generation the source now reports.
+    Q_INVOKABLE quint64 verifyNoteEngineFrame(quint64 generation);
+    Q_INVOKABLE QString gpuReport() const;
+
     EnginePreviewSource *engineSource() const { return m_engine; }
 
     void setEnabled(bool enabled);
@@ -72,14 +119,18 @@ signals:
     void enabledChanged();
     void statsChanged();
     void producerChanged();
+    // The GPU epoch/recovery state or the banner text moved.
+    void gpuStateChanged();
     // Both GPU texture paths are unavailable; Main.qml should show the
     // child-HWND fallback instead of a permanent black rectangle.
     void nativeFallbackRequested();
 
 private slots:
     void onStatsTick();
+    void foldGpuState();
 
 private:
+    EngineBridge *m_bridge = nullptr;
     VideoProducer *m_local = nullptr;
     EnginePreviewSource *m_engine = nullptr;
     QTimer m_statsTimer;
@@ -92,4 +143,16 @@ private:
     double m_fps = 0.0;
     QString m_statusText = QStringLiteral("shared texture starting");
     QString m_producerInfo = QStringLiteral("producer not started");
+
+    bool m_gpuAvailable = false;
+    quint64 m_gpuEpoch = 0;
+    int m_gpuResets = 0;
+    bool m_gpuRecovering = false;
+    bool m_gpuCpuFallback = false;
+    QString m_gpuReason;
+    bool m_gpuBannerVisible = false;
+    QString m_gpuBannerText;
+    QString m_gpuBannerDetail;
+    quint64 m_verifySerial = 0;
+    bool m_verifyGpuHold = false;
 };

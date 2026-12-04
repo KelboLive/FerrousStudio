@@ -1343,6 +1343,96 @@ Key details:
 > acquires a slot and dies without signalling `free_value` can stall the ring
 > once all three slots are held (there is no reclaim timeout yet).
 
+### GPU device reset — banner and preview re-open (M2 stage 5)
+
+The engine's device epoch (`docs/DEVICE-OWNERSHIP.md` §3/§6) is consumed from the
+`gpu` object of `ferrous_engine_stats_json`:
+
+```json
+"gpu": { "epoch": 2, "resets": 1, "recovering": false,
+         "cpu_fallback": false, "reason": "DXGI_ERROR_DEVICE_REMOVED" }
+```
+
+**State.** `EngineBridge::ingestStatsJson()` is the one parser. It is fed by the
+existing 1 Hz `refreshStatus` timer (`pollGpuStats()`; it skips the FFI call when
+StatsBridge's 250 ms sample is younger than ~900 ms) and by StatsBridge's own
+stats document, so there is no new timer and no duplicate call. A document
+without `gpu` (an engine older than the field) clears `gpuAvailable` and the
+recovering flag, so the UI stays quiet instead of showing a permanent banner. A
+`starting`/`applying`/`busy` document reports `EngineStatus::default()`; it is
+ignored so a try_lock miss cannot clear a real banner.
+
+| Object | Properties |
+|---|---|
+| `EngineBridge` | `gpuAvailable`, `gpuEpoch`, `gpuResets`, `gpuRecovering`, `gpuCpuFallback`, `gpuReason` (NOTIFY `gpuChanged`) |
+| `SharedPreviewController` | the same six (forwarded), plus `gpuBannerVisible`, `gpuBannerText`, `gpuBannerDetail`, `gpuReopenPending`, `gpuReopenCount`, `gpuOpenGeneration` (NOTIFY `gpuStateChanged`) |
+
+**Banner.** There is exactly one strip: `mediaBanner` in `Main.qml`, the same
+`Rectangle` the FFmpeg/encoders gate uses. Its second row (`gpuBanner`,
+`objectName: "gpuBanner"`) is visible while `recovering` (or while a re-open is
+still pending) with the tag `GPU`, the text `GPU reset — recovering` and the
+reason/epoch on the right (`DXGI_ERROR_DEVICE_REMOVED · epoch 2`). It is a
+non-blocking layout row: no modal, no focus grab, Start stays enabled (an output
+may keep running through the engine's repeat path), and the preview keeps
+drawing the last engine texture. The rows and the strip height read
+`mediaBanner.mediaShown`/`gpuShown` — a parent `visible` bound to a child's
+`visible` is not re-evaluated reliably and collapsed the strip.
+
+**Re-open.** `SharedPreviewController::foldGpuState()` calls
+`EnginePreviewSource::noteGpuState(epoch, recovering)` on every preview tick and
+on `gpuChanged`:
+
+1. an epoch change records the generation the consumer was drawing (dead with the
+   old device) and marks a re-open pending;
+2. while `recovering` nothing is acquired (the rebuild has not published the
+   ring) and `TextureItem` keeps the last texture for the recovery window (5 s
+   instead of the normal 1.5 s stall window);
+3. once `recovering` is false, the source `acquire()`s the newest generation once
+   and releases that probe lease immediately (the render thread owns the lease it
+   draws from, released in `afterFrameEnd`; an unbalanced release from the GUI
+   thread would corrupt the engine's hold count);
+4. `TextureItem` then opens the new generation's slot (`ensureEngineSlot`), which
+   releases the old generation and reports a frame; that report clears
+   `gpuReopenPending` and sets `gpuOpenGeneration`. The banner hides when
+   `recovering` is false and the new generation has been opened;
+5. `FERROUS_E_AGAIN` is retried at the 250 ms preview cadence for 30 s, then the
+   ordinary stalled-ring re-request owns it. `FERROUS_E_UNSUPPORTED` (a recovery
+   that fell back to the CPU compositor) clears the pending state and stays on the
+   local producer.
+
+`cpu_fallback` after recovery is the existing "using CPU" notice: the Preview
+header chip reads `CPU COMPOSITOR (FALLBACK)` and the footer shows
+`using CPU compositor` (the toolbar/status renderer readout already turns to
+`engine: CPU`), for the rest of the session. The UI never restarts an output
+because of a reset — the engine owns that (M3).
+
+**Evidence.** The Release Qt build compiles out `FERROUS_FORCE_DEVICE_LOSS`, so
+the state machine is driven through a verify-only injection:
+`SharedPreviewController::verifyInjectGpuStats(epoch, recovering, cpuFallback,
+reason, resets)` builds a full synthetic stats document and feeds it through
+`EngineBridge::injectStatsJsonForVerify()`, the same parser as the live fold
+(`setGpuStatsVerifyHold(true)` keeps the live 1 Hz sample from overwriting it
+between verify ticks). `verifyNoteEngineFrame(generation)` makes the report the
+render thread makes after opening a texture (`EnginePreviewSource::noteFrame`).
+`--verify` cases 250–256 log and assert:
+
+```text
+[verify] gpu reset banner: true | visible: true | text: GPU reset — recovering | detail: DXGI_ERROR_DEVICE_REMOVED · epoch 2 | start blocked: false
+[verify] gpu reset cleared: true | banner: false | reopens: 1 | pending: false | generation opened: 5
+[verify] gpu cpu fallback notice: true | cpu_fallback: true | banner: false
+[verify] gpu older engine quiet: true | parsed: false | available: false | banner: false
+```
+
+Screenshots: `117-gpu-reset-graphite.png`, `118-gpu-reset-glass.png`,
+`119-gpu-reset-broadcast.png` (banner over the live last frame in all three
+themes) and `120-gpu-reset-cleared-graphite.png` (banner gone, engine texture
+still live). `--verify-restore` repeats the older-engine and
+raise/clear injection in the fresh process (cases 9–10). The injection cannot
+prove the engine actually rebuilt the device: a real loss (debug engine with
+`FERROUS_FORCE_DEVICE_LOSS`, or a TDR) is still needed to see a *different* ring
+generation arrive through `acquire()`; the injection proves the UI state machine,
+the banner and the release+acquire contract.
+
 ### Local fallback: synthetic D3D11 gradient
 
 `SharedPreviewController` owns the local `VideoProducer` used for first paint and

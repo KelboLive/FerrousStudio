@@ -988,6 +988,10 @@ void StatsBridge::poll()
     const qint32 code = m_engine->statsJson(&json);
     if (code == FERROUS_OK) {
         m_lastJsonBytes = json.size();
+        // The device epoch/recovery state comes from this same document (M2
+        // stage 5): fold it here, with no extra FFI call, so the GPU banner
+        // reacts on this 250 ms cadence while a dock is open.
+        m_engine->ingestStatsJson(json);
         QJsonParseError parseError{};
         const QJsonDocument document = QJsonDocument::fromJson(json.toUtf8(), &parseError);
         if (parseError.error == QJsonParseError::NoError && document.isObject()) {

@@ -66,6 +66,20 @@ class EngineBridge final : public QObject
     Q_PROPERTY(bool lastEventError READ lastEventError NOTIFY eventsChanged)
     Q_PROPERTY(QStringList eventLog READ eventLog NOTIFY eventsChanged)
 
+    // ---- Device epoch / GPU recovery (M2 stage 5) --------------------------
+    // Folded from the `gpu` object of ferrous_engine_stats_json (M2 stage 4):
+    //   "gpu": { "epoch", "resets", "recovering", "cpu_fallback", "reason" }
+    // `gpuAvailable` is false while the document has no `gpu` object (an engine
+    // older than the field): the shell then stays quiet instead of showing a
+    // banner forever. `gpuEpoch` changes only when the compositor was rebuilt,
+    // so it is the "everything you opened from the device is dead" signal.
+    Q_PROPERTY(bool gpuAvailable READ gpuAvailable NOTIFY gpuChanged)
+    Q_PROPERTY(quint64 gpuEpoch READ gpuEpoch NOTIFY gpuChanged)
+    Q_PROPERTY(int gpuResets READ gpuResets NOTIFY gpuChanged)
+    Q_PROPERTY(bool gpuRecovering READ gpuRecovering NOTIFY gpuChanged)
+    Q_PROPERTY(bool gpuCpuFallback READ gpuCpuFallback NOTIFY gpuChanged)
+    Q_PROPERTY(QString gpuReason READ gpuReason NOTIFY gpuChanged)
+
     // Engine scene collection, parsed from ferrous_engine_collection_json().
     // `scenes` is the whole list (each entry carries index/id/name/active/
     // sourceCount); `sources` is the active scene's item list in engine order
@@ -116,6 +130,13 @@ public:
     QString activeSceneName() const { return m_activeSceneName; }
     QString collectionJson() const { return m_collectionJsonText; }
     QString collectionStatus() const { return m_collectionStatus; }
+
+    bool gpuAvailable() const { return m_gpuAvailable; }
+    quint64 gpuEpoch() const { return m_gpuEpoch; }
+    int gpuResets() const { return m_gpuResets; }
+    bool gpuRecovering() const { return m_gpuRecovering; }
+    bool gpuCpuFallback() const { return m_gpuCpuFallback; }
+    QString gpuReason() const { return m_gpuReason; }
 
     // Re-read ferrous_engine_collection_json() and rebuild `scenes`/`sources`.
     // Called on engine events and after every successful mutation; also exposed
@@ -219,6 +240,25 @@ public:
     // the shell still runs against a pre-stats DLL.
     bool statsFfiAvailable() const;
     qint32 statsJson(QString *json);
+
+    // Fold the `gpu` object of a stats document into `gpuAvailable`/`gpuEpoch`/
+    // ... and emit gpuChanged() when something moved. Returns true when the
+    // document carried a `gpu` object. This is the one parser: the 1 Hz status
+    // poll (below), StatsBridge's 250 ms sample and the --verify injection all
+    // call it, so they cannot disagree. A document without `gpu` (older engine)
+    // clears `gpuAvailable` and the recovering flag, which keeps the banner
+    // quiet instead of pinning it on.
+    Q_INVOKABLE bool ingestStatsJson(const QString &statsJson);
+    // Existing 1 Hz EngineBridge cadence: fetch a stats document only when the
+    // Stats dock's own sample is older than ~1 s (it calls ingestStatsJson with
+    // the document it already fetched). No new timer, no second poll rate.
+    void pollGpuStats();
+
+    // --verify only: feed a synthetic document through the same parser while
+    // the live poll is held (so an engine sample cannot overwrite the injected
+    // state between two verify ticks). Never called by the normal shell.
+    Q_INVOKABLE bool injectStatsJsonForVerify(const QString &statsJson);
+    Q_INVOKABLE void setGpuStatsVerifyHold(bool hold);
     qint32 setSystemMonitor(bool active);
     // `ferrous_engine_set_gpu_timestamps` / `ferrous_engine_gpu_timestamps`:
     // GPU pass timestamps are opt-in and cost one resolve/copy/map per composed
@@ -293,6 +333,8 @@ signals:
     void statusChanged();
     void eventsChanged();
     void collectionChanged();
+    // The folded `gpu` state moved (epoch, recovering, cpu_fallback, reason).
+    void gpuChanged();
     void eventLogged(const QString &kind, const QString &message, bool error);
     // FERROUS_EV_OUTPUT_STARTED / _STOPPED / _FAILED with subject_id ==
     // FERROUS_OUTPUT_STREAM.
@@ -391,6 +433,10 @@ private:
     void appendEventLog(const QString &kind, const QString &message, bool error);
     QString engineError() const;
     QString threadError() const;
+
+    // One parser for the stats `gpu` object: ingestStatsJson (live) and
+    // injectStatsJsonForVerify (verify) both end here.
+    bool applyStatsGpu(const QString &statsJson);
 
     // Collection helpers. Mutations that hit FERROUS_E_BUSY/_AGAIN are queued
     // and retried (short 120 ms timer) instead of failing the UI; commands stay
@@ -531,6 +577,16 @@ private:
     bool m_lastEventError = false;
     int m_eventCount = 0;
     int m_droppedEvents = 0;
+
+    // Folded from the stats `gpu` object (see ingestStatsJson).
+    bool m_gpuAvailable = false;
+    quint64 m_gpuEpoch = 0;
+    int m_gpuResets = 0;
+    bool m_gpuRecovering = false;
+    bool m_gpuCpuFallback = false;
+    QString m_gpuReason;
+    qint64 m_gpuIngestAtMs = -1;
+    bool m_gpuVerifyHold = false;
 
     QElapsedTimer m_windowShownClock;
     QElapsedTimer m_appClock;

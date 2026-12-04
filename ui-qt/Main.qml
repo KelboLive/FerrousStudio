@@ -104,6 +104,11 @@ ApplicationWindow {
     // next result must advance past.
     property string verifyMediaBadPath: ""
     property int verifyMediaCheckBefore: 0
+    // --verify GPU reset (M2 stage 5): the epoch the synthetic stats documents
+    // advance from and the generation the consumer is told it re-opened.
+    property int verifyGpuEpoch: 1
+    property var verifyGpuGenerationBefore: 0
+    property int verifyGpuPhase: 0
     // --verify first-run migration: engine scene count and names before the
     // dialog is opened, so "nothing changes until Import" is provable.
     property int verifyMigrateScenesBefore: 0
@@ -845,18 +850,35 @@ ApplicationWindow {
             onFloatDockRequested: root.floatFocusedDock()
         }
 
-        // Non-blocking media gate strip. It appears only after a completed
-        // FFmpeg/encoders check found a blocking problem (a missing binary, a
-        // Settings path that does not exist, or no libx264/AAC). A WARN does
-        // not show it. Dismiss hides it for that check result; the next
-        // completed check (settings applied, Pre-flight opened, Re-scan) gets a
-        // new id and it comes back if the problem is still there.
+        // Non-blocking gate strip. One strip, two rows, same geometry and
+        // styling:
+        //   * FFmpeg/encoders: a completed Pre-flight check found a blocking
+        //     problem (a missing binary, a Settings path that does not exist,
+        //     or no libx264/AAC). A WARN does not show it. Dismiss hides it for
+        //     that check result; the next completed check gets a new id and it
+        //     comes back if the problem is still there.
+        //   * GPU reset (M2 stage 5): "GPU reset — recovering" while the engine
+        //     rebuilds its compositor after a device loss. It keeps the last
+        //     frame on screen, never blocks Start (an output may still run
+        //     through the engine's repeat path) and no modal is involved. It
+        //     hides by itself when recovery has published the new epoch and the
+        //     preview has re-opened the new shared-ring generation.
         Rectangle {
             id: mediaBanner
             objectName: "mediaBanner"
+            // The two rows and the strip's own height all read these, never the
+            // child rows' `visible` (a parent `visible` bound to a child's
+            // `visible` is not re-evaluated reliably and left the strip at zero
+            // height).
+            readonly property bool mediaShown: controlsBridge.mediaBannerVisible
+            readonly property bool gpuShown: sharedPreview.gpuBannerVisible
+            readonly property bool bothShown: mediaShown && gpuShown
             Layout.fillWidth: true
-            Layout.preferredHeight: visible ? 42 : 0
-            visible: controlsBridge.mediaBannerVisible
+            Layout.preferredHeight: visible
+                                    ? (mediaShown ? 42 : 0) + (gpuShown ? 42 : 0)
+                                      + (bothShown ? 1 : 0)
+                                    : 0
+            visible: mediaShown || gpuShown
             color: Theme.panelFill
 
             Rectangle {
@@ -875,64 +897,133 @@ ApplicationWindow {
                 color: Theme.lineSoft
             }
 
-            RowLayout {
+            ColumnLayout {
                 anchors.fill: parent
-                anchors.leftMargin: 14
-                anchors.rightMargin: 10
-                spacing: 10
+                spacing: 0
+
+                RowLayout {
+                    id: mediaRow
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 42
+                    Layout.leftMargin: 14
+                    Layout.rightMargin: 10
+                    spacing: 10
+                    visible: mediaBanner.mediaShown
+
+                    Rectangle {
+                        width: 7
+                        height: 7
+                        radius: 3.5
+                        color: Theme.warn
+                    }
+
+                    Text {
+                        text: "FFMPEG"
+                        color: Theme.warn
+                        font.family: Theme.monoFont
+                        font.pixelSize: 9
+                        font.letterSpacing: 1
+                    }
+
+                    Text {
+                        id: mediaBannerText
+                        Layout.fillWidth: true
+                        text: controlsBridge.mediaProblem
+                        color: Theme.text
+                        font.family: Theme.uiFont
+                        font.pixelSize: 11
+                        elide: Text.ElideRight
+
+                        HoverHandler { id: mediaBannerHover }
+                        ToolTip.visible: mediaBannerHover.hovered
+                                         && controlsBridge.mediaProblem !== ""
+                        ToolTip.text: controlsBridge.mediaProblem
+                                      + (controlsBridge.mediaDetail !== ""
+                                         && controlsBridge.mediaDetail
+                                            !== controlsBridge.mediaProblem
+                                         ? "\n" + controlsBridge.mediaDetail : "")
+                        ToolTip.delay: 400
+                    }
+
+                    FerrousButton {
+                        text: "Pre-flight"
+                        compact: true
+                        onClicked: preflightDialog.openDialog()
+                    }
+
+                    FerrousButton {
+                        text: "Fix"
+                        compact: true
+                        accent: true
+                        onClicked: preflightBridge.applyMediaFix()
+                    }
+
+                    FerrousButton {
+                        text: "Dismiss"
+                        compact: true
+                        onClicked: controlsBridge.dismissMediaBanner()
+                    }
+                }
 
                 Rectangle {
-                    width: 7
-                    height: 7
-                    radius: 3.5
-                    color: Theme.warn
-                }
-
-                Text {
-                    text: "FFMPEG"
-                    color: Theme.warn
-                    font.family: Theme.monoFont
-                    font.pixelSize: 9
-                    font.letterSpacing: 1
-                }
-
-                Text {
-                    id: mediaBannerText
                     Layout.fillWidth: true
-                    text: controlsBridge.mediaProblem
-                    color: Theme.text
-                    font.family: Theme.uiFont
-                    font.pixelSize: 11
-                    elide: Text.ElideRight
-
-                    HoverHandler { id: mediaBannerHover }
-                    ToolTip.visible: mediaBannerHover.hovered
-                                     && controlsBridge.mediaProblem !== ""
-                    ToolTip.text: controlsBridge.mediaProblem
-                                  + (controlsBridge.mediaDetail !== ""
-                                     && controlsBridge.mediaDetail
-                                        !== controlsBridge.mediaProblem
-                                     ? "\n" + controlsBridge.mediaDetail : "")
-                    ToolTip.delay: 400
+                    Layout.preferredHeight: 1
+                    color: Theme.lineSoft
+                    visible: mediaBanner.bothShown
                 }
 
-                FerrousButton {
-                    text: "Pre-flight"
-                    compact: true
-                    onClicked: preflightDialog.openDialog()
-                }
+                // Device-loss recovery row. No buttons: the engine owns the
+                // rebuild and any output restart, and the preview re-opens the
+                // ring by itself.
+                RowLayout {
+                    id: gpuRow
+                    objectName: "gpuBanner"
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 42
+                    Layout.leftMargin: 14
+                    Layout.rightMargin: 10
+                    spacing: 10
+                    visible: mediaBanner.gpuShown
 
-                FerrousButton {
-                    text: "Fix"
-                    compact: true
-                    accent: true
-                    onClicked: preflightBridge.applyMediaFix()
-                }
+                    Rectangle {
+                        width: 7
+                        height: 7
+                        radius: 3.5
+                        color: Theme.warn
+                    }
 
-                FerrousButton {
-                    text: "Dismiss"
-                    compact: true
-                    onClicked: controlsBridge.dismissMediaBanner()
+                    Text {
+                        text: "GPU"
+                        color: Theme.warn
+                        font.family: Theme.monoFont
+                        font.pixelSize: 9
+                        font.letterSpacing: 1
+                    }
+
+                    Text {
+                        id: gpuBannerText
+                        Layout.fillWidth: true
+                        text: sharedPreview.gpuBannerText
+                        color: Theme.text
+                        font.family: Theme.uiFont
+                        font.pixelSize: 11
+                        elide: Text.ElideRight
+
+                        HoverHandler { id: gpuBannerHover }
+                        ToolTip.visible: gpuBannerHover.hovered
+                                         && sharedPreview.gpuBannerDetail !== ""
+                        ToolTip.text: sharedPreview.gpuBannerDetail
+                        ToolTip.delay: 400
+                    }
+
+                    Text {
+                        Layout.maximumWidth: 360
+                        text: sharedPreview.gpuBannerDetail
+                        color: Theme.faint
+                        font.family: Theme.monoFont
+                        font.pixelSize: 10
+                        elide: Text.ElideRight
+                    }
                 }
             }
         }
@@ -4618,7 +4709,9 @@ ApplicationWindow {
                             "|", root.verifyMediaBadPath)
                 root.verifyMediaCheckBefore = controlsBridge.mediaCheckId
                 console.log("[verify] media gate apply:", configBridge.apply(),
-                            "| state:", configBridge.applyState)
+                            "| state:", configBridge.applyState,
+                            "| errors:", JSON.stringify(configBridge.errors),
+                            "| warnings:", JSON.stringify(configBridge.warnings))
                 root.verifyWaitTicks = 0
                 break
             case 242:
@@ -4660,15 +4753,26 @@ ApplicationWindow {
                             && controlsBridge.record.state !== "running"
                             && !controlsBridge.record.pending
                     console.log("[verify] media gate block ok:", blockedOk)
-                    if (!blockedOk)
+                    if (!blockedOk) {
                         console.warn("[verify] media gate block FAILED")
+                        // The fixture must never leave an output running, even
+                        // when the gate failed to block (a stale/older config
+                        // DLL can refuse the apply below).
+                        if (accepted)
+                            console.log("[verify] media gate failure stop queued:",
+                                        controlsBridge.stopRecord())
+                    }
                 }
                 break
             case 243:
                 dockLayout.captureRoot(verifyDir + "/113-media-gate-graphite.png")
                 console.log("[verify] media gate banner graphite: visible:",
                             controlsBridge.mediaBannerVisible,
-                            "| style:", Theme.themeName)
+                            "| style:", Theme.themeName,
+                            "| banner h:", mediaBanner.height,
+                            "| shown:", mediaBanner.visible,
+                            "| media row:", mediaBanner.mediaShown,
+                            "| gpu row:", mediaBanner.gpuShown)
                 Theme.style = Theme.Style.Glass
                 Theme.glassLevel = 2
                 break
@@ -4773,7 +4877,15 @@ ApplicationWindow {
                 // Never leave an output running: wait for the queued stop. The
                 // evidence run may have produced a small file in
                 // <verify-dir>/recordings, never in the operator profile.
-                if (controlsBridge.record.pending && root.verifyWaitTicks < 20) {
+                if ((controlsBridge.record.pending
+                     || controlsBridge.record.state === "running"
+                     || controlsBridge.record.state === "starting")
+                        && root.verifyWaitTicks < 20) {
+                    // A recording the media-gate failure path started has no
+                    // stop yet; queue one here so teardown never joins it.
+                    if (!controlsBridge.record.pending)
+                        console.log("[verify] media gate leftover stop queued:",
+                                    controlsBridge.stopRecord())
                     root.verifyWaitTicks += 1
                     root.verifyStep = 249
                     break
@@ -4786,8 +4898,147 @@ ApplicationWindow {
                             "| outputs:", controlsBridge.snapshotText)
                 dockLayout.captureRoot(verifyDir + "/116-media-gate-cleared-graphite.png")
                 console.log("[verify] media gate final:", controlsBridge.mediaReport())
-                verifyTimer.stop()
-                Qt.quit()
+                // ---- GPU reset banner + preview re-open (M2 stage 5) --------
+                // The debug-only FERROUS_FORCE_DEVICE_LOSS hook is compiled out
+                // of a Release Qt build, so the state machine is driven through
+                // a synthetic stats `gpu` object. It enters through
+                // EngineBridge's one parser, exactly like the 1 Hz stats fold.
+                Theme.style = Theme.Style.Graphite
+                Theme.glassLevel = 2
+                root.verifyGpuEpoch = Math.max(1, sharedPreview.gpuEpoch)
+                root.verifyGpuGenerationBefore = sharedPreview.gpuOpenGeneration
+                console.log("[verify] gpu reset before:", sharedPreview.gpuReport())
+                console.log("[verify] gpu baseline injected:",
+                            sharedPreview.verifyInjectGpuStats(root.verifyGpuEpoch,
+                                                               false, false),
+                            "|", sharedPreview.gpuReport())
+                // A loss is confirmed: the banner must appear and nothing may
+                // block (Start stays a normal command; no modal is involved).
+                const recoveringOk = sharedPreview.verifyInjectGpuStats(
+                            root.verifyGpuEpoch + 1, true, false,
+                            "DXGI_ERROR_DEVICE_REMOVED")
+                const bannerOk = recoveringOk && sharedPreview.gpuRecovering
+                        && sharedPreview.gpuBannerVisible
+                        && sharedPreview.gpuBannerText.indexOf("GPU reset") === 0
+                console.log("[verify] gpu reset banner:", bannerOk,
+                            "| visible:", sharedPreview.gpuBannerVisible,
+                            "| text:", sharedPreview.gpuBannerText,
+                            "| detail:", sharedPreview.gpuBannerDetail,
+                            "| epoch:", sharedPreview.gpuEpoch,
+                            "| reason:", sharedPreview.gpuReason,
+                            "| generation:", root.verifyGpuGenerationBefore,
+                            "| start blocked:", controlsBridge.record.state
+                                               === "starting")
+                if (!bannerOk)
+                    console.warn("[verify] gpu reset banner FAILED")
+                break
+            case 251:
+                dockLayout.captureRoot(verifyDir + "/117-gpu-reset-graphite.png")
+                console.log("[verify] gpu reset graphite: visible:",
+                            sharedPreview.gpuBannerVisible,
+                            "|", sharedPreview.gpuBannerText,
+                            "| style:", Theme.themeName,
+                            "| banner h:", mediaBanner.height,
+                            "| shown:", mediaBanner.visible,
+                            "| gpu row:", mediaBanner.gpuShown)
+                Theme.style = Theme.Style.Glass
+                Theme.glassLevel = 2
+                break
+            case 252:
+                dockLayout.captureRoot(verifyDir + "/118-gpu-reset-glass.png")
+                console.log("[verify] gpu reset glass: visible:",
+                            sharedPreview.gpuBannerVisible,
+                            "| style:", Theme.themeName)
+                Theme.style = Theme.Style.Broadcast
+                break
+            case 253:
+                dockLayout.captureRoot(verifyDir + "/119-gpu-reset-broadcast.png")
+                console.log("[verify] gpu reset broadcast: visible:",
+                            sharedPreview.gpuBannerVisible,
+                            "| style:", Theme.themeName)
+                Theme.style = Theme.Style.Graphite
+                Theme.glassLevel = 2
+                break
+            case 254:
+                {
+                    // The rebuild published the epoch: `recovering` false hides
+                    // the banner by itself. The consumer then opens the new ring
+                    // generation (here reported the way TextureItem reports it),
+                    // which is the re-open the acceptance asks for.
+                    const cleared = sharedPreview.verifyInjectGpuStats(
+                                root.verifyGpuEpoch + 1, false, false,
+                                "DXGI_ERROR_DEVICE_REMOVED")
+                    const reopenedGeneration = sharedPreview.verifyNoteEngineFrame(
+                                root.verifyGpuGenerationBefore + 1)
+                    const reopens = sharedPreview.gpuReopenCount
+                    const afterOk = cleared && !sharedPreview.gpuRecovering
+                            && !sharedPreview.gpuBannerVisible && reopens >= 1
+                            && !sharedPreview.gpuReopenPending
+                            && reopenedGeneration > root.verifyGpuGenerationBefore
+                            && sharedPreview.gpuOpenGeneration === reopenedGeneration
+                    console.log("[verify] gpu reset cleared:", afterOk,
+                                "| banner:", sharedPreview.gpuBannerVisible,
+                                "| recovering:", sharedPreview.gpuRecovering,
+                                "| reopens:", reopens,
+                                "| pending:", sharedPreview.gpuReopenPending,
+                                "| generation before:", root.verifyGpuGenerationBefore,
+                                "| generation opened:", reopenedGeneration,
+                                "|", sharedPreview.gpuReport())
+                    if (!afterOk)
+                        console.warn("[verify] gpu reset clear/re-open FAILED")
+                }
+                break
+            case 255:
+                dockLayout.captureRoot(verifyDir + "/120-gpu-reset-cleared-graphite.png")
+                console.log("[verify] gpu reset cleared screenshot: visible:",
+                            sharedPreview.gpuBannerVisible,
+                            "| preview path:", sharedPreview.pathText,
+                            "|", sharedPreview.statusText)
+                {
+                    // CPU fallback: recovery ended on the CPU compositor. The
+                    // banner is transient and stays hidden; the existing notice
+                    // slots (Preview chip + toolbar/status renderer readout) say
+                    // CPU for the rest of the session.
+                    sharedPreview.verifyInjectGpuStats(root.verifyGpuEpoch + 2,
+                                                       false, true,
+                                                       "compositor creation failed")
+                    const cpuOk = sharedPreview.gpuCpuFallback
+                            && !sharedPreview.gpuBannerVisible
+                    console.log("[verify] gpu cpu fallback notice:", cpuOk,
+                                "| cpu_fallback:", sharedPreview.gpuCpuFallback,
+                                "| banner:", sharedPreview.gpuBannerVisible,
+                                "| renderer:", engineBridge.renderer,
+                                "| preview path:", sharedPreview.pathText)
+                    if (!cpuOk)
+                        console.warn("[verify] gpu cpu fallback notice FAILED")
+                }
+                break
+            case 256:
+                {
+                    // An engine older than the `gpu` field: the stats document
+                    // has no object at all. That must leave the UI quiet, never
+                    // a permanent banner.
+                    const legacy = engineBridge.injectStatsJsonForVerify(
+                                JSON.stringify({ "version": "1.1.6",
+                                                 "state": "running",
+                                                 "ready": true,
+                                                 "fps": 60 }))
+                    const quiet = !legacy && !engineBridge.gpuAvailable
+                            && !sharedPreview.gpuBannerVisible
+                            && !sharedPreview.gpuRecovering
+                    console.log("[verify] gpu older engine quiet:", quiet,
+                                "| parsed:", legacy,
+                                "| available:", engineBridge.gpuAvailable,
+                                "| banner:", sharedPreview.gpuBannerVisible,
+                                "| recovering:", sharedPreview.gpuRecovering,
+                                "|", sharedPreview.gpuReport())
+                    if (!quiet)
+                        console.warn("[verify] gpu older engine quiet FAILED")
+                    // Hand the state back to the live 1 Hz fold for the teardown.
+                    sharedPreview.verifyReleaseGpuHold()
+                    verifyTimer.stop()
+                    Qt.quit()
+                }
                 break
             }
             root.verifyStep += 1
@@ -4965,6 +5216,48 @@ ApplicationWindow {
                                           : "[verify-restore] media gate:",
                             controlsBridge.mediaReport(),
                             "| banner:", controlsBridge.mediaBannerVisible)
+                break
+            case 10:
+                // M2 stage 5: a fresh process folds the `gpu` object too. An
+                // engine without the field must stay quiet, and the injection
+                // (same parser as the 1 Hz fold) must raise and clear the
+                // banner without a relaunch.
+                if (!verifyBadMode) {
+                    const legacy = engineBridge.injectStatsJsonForVerify(
+                                JSON.stringify({ "version": "1.1.6",
+                                                 "state": "running",
+                                                 "ready": true,
+                                                 "fps": 60 }))
+                    const quiet = !legacy && !sharedPreview.gpuBannerVisible
+                            && !sharedPreview.gpuRecovering
+                    console.log("[verify-restore] gpu older engine quiet:", quiet,
+                                "| parsed:", legacy,
+                                "| banner:", sharedPreview.gpuBannerVisible,
+                                "|", sharedPreview.gpuReport())
+                    if (!quiet)
+                        console.warn("[verify-restore] gpu older engine quiet FAILED")
+                    const base = Math.max(1, sharedPreview.gpuEpoch)
+                    sharedPreview.verifyInjectGpuStats(base, false, false)
+                    const raised = sharedPreview.verifyInjectGpuStats(
+                                base + 1, true, false, "restore check")
+                    const raisedOk = raised && sharedPreview.gpuBannerVisible
+                            && sharedPreview.gpuBannerText.indexOf("GPU reset") === 0
+                    console.log("[verify-restore] gpu banner raised:", raisedOk,
+                                "| visible:", sharedPreview.gpuBannerVisible,
+                                "| text:", sharedPreview.gpuBannerText,
+                                "|", sharedPreview.gpuReport())
+                    if (!raisedOk)
+                        console.warn("[verify-restore] gpu banner raised FAILED")
+                    sharedPreview.verifyInjectGpuStats(base + 1, false, false)
+                    const clearOk = !sharedPreview.gpuBannerVisible
+                            && !sharedPreview.gpuRecovering
+                    console.log("[verify-restore] gpu banner cleared:", clearOk,
+                                "| visible:", sharedPreview.gpuBannerVisible,
+                                "| cpu_fallback:", sharedPreview.gpuCpuFallback)
+                    if (!clearOk)
+                        console.warn("[verify-restore] gpu banner clear FAILED")
+                    sharedPreview.verifyReleaseGpuHold()
+                }
                 restoreVerifyTimer.stop()
                 Qt.quit()
                 break

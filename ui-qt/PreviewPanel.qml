@@ -75,19 +75,25 @@ Rectangle {
                 implicitWidth: pathLabel.implicitWidth + 14
                 implicitHeight: 18
                 radius: Theme.radiusSm
-                color: root.nativeFallback
+                color: root.nativeFallback || sharedPreview.gpuCpuFallback
                        ? Qt.rgba(Theme.warn.r, Theme.warn.g, Theme.warn.b, 0.16)
                        : Theme.accentSoft
                 border.width: 1
-                border.color: root.nativeFallback ? Theme.warn : Theme.accentDim
+                border.color: root.nativeFallback || sharedPreview.gpuCpuFallback
+                              ? Theme.warn : Theme.accentDim
 
                 Text {
                     id: pathLabel
                     anchors.centerIn: parent
+                    // M2 stage 5: after a recovery that fell back to the CPU
+                    // compositor, the same notice slot says so (otherwise the
+                    // existing path chip is unchanged).
                     text: root.nativeFallback ? "NATIVE CHILD (FALLBACK)"
+                          : sharedPreview.gpuCpuFallback ? "CPU COMPOSITOR (FALLBACK)"
                           : (sharedPreview.enginePath ? "ENGINE SHARED TEXTURE"
                                                       : "LOCAL GRADIENT (FALLBACK)")
-                    color: root.nativeFallback ? Theme.warn
+                    color: root.nativeFallback || sharedPreview.gpuCpuFallback
+                           ? Theme.warn
                            : (sharedPreview.enginePath ? Theme.accent : Theme.muted)
                     font.family: Theme.uiFont
                     font.pixelSize: 8
@@ -362,6 +368,18 @@ Rectangle {
             }
 
             Item { Layout.fillWidth: true }
+
+            // The "using CPU" notice after a GPU reset that fell back to the
+            // CPU compositor. It persists for the session (the engine does not
+            // return to the GPU) and sits in the same footer row as the path
+            // and compositor readouts.
+            Text {
+                visible: sharedPreview.gpuCpuFallback && !root.nativeFallback
+                text: "using CPU compositor"
+                color: Theme.warn
+                font.family: Theme.monoFont
+                font.pixelSize: 10
+            }
 
             Text {
                 text: root.measuredFps > 0.5

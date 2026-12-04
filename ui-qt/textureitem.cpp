@@ -954,6 +954,10 @@ QSGNode *TextureItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
         && !m_engineSource->luidMismatch()) {
         EngineBridge *bridge = m_engineSource->bridge();
         QRhi *rhi = w->rhi();
+        // While the engine reports a GPU reset the ring has no frames for the
+        // duration of the rebuild; keep the last engine texture on screen for
+        // the recovery window instead of dropping to the local gradient.
+        const qint64 freshWindow = m_engineSource->recovering() ? 5000 : 1500;
         if (bridge && bridge->previewSharedResolved() && rhi
             && rhi->backend() == QRhi::D3D11) {
             QString error;
@@ -973,7 +977,7 @@ QSGNode *TextureItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
                         m_engineSource->noteAcquireFailure(code);
                     // Keep the last engine texture through a short stall or a
                     // generation change; otherwise use the local gradient.
-                    if (node->engineFresh())
+                    if (node->engineFresh(freshWindow))
                         return node;
                 } else if (preview.generation == 0
                            || preview.texture_handle == nullptr
@@ -991,7 +995,7 @@ QSGNode *TextureItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
                                              << error;
                         m_engineSource->noteAcquireFailure(FERROUS_E_ENGINE);
                         bridge->previewSharedRelease(preview.generation);
-                        if (node->engineFresh())
+                        if (node->engineFresh(freshWindow))
                             return node;
                     } else {
                         node->beginEngineFrame(preview, slot);
