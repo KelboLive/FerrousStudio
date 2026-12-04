@@ -244,6 +244,24 @@ These are the reference points for the fixed build, on 2560x1440 @ 240 Hz, 60 fp
 
 A capture source adds its own 3D cost (the matrix's `outside_still`), which is why the matrix compares phases and does not use the empty-scene 1 % figure as its pass line.
 
+### Latest soak on the packaged build (2026-12-04)
+
+Run with `tools/soak-av.ps1 -Shell qt -Exe target\qt-package\FerrousStudio-Qt\ferrous_qt.exe
+-Minutes 30` - the shell with its own Qt runtime and the bundled `ffmpeg.exe` beside it, not a dev
+build. This is the reference result for the beta candidate:
+
+| Measurement | Result |
+|---|---|
+| Duration / fps | 1801.05 s / 60.000 |
+| Frames | 108,063 of 108,063 expected, **0 missing (0.000 %)** |
+| PTS gaps > 1.5 frame | **0** (largest 0.000 s) |
+| A/V duration delta | **-0.101 s** (start offset 0.000 s) |
+| Size | 108.52 MiB |
+| Verdict | **PASS** |
+
+The exe SHA-256 was `FB7C6C9511ACB5FCD70BC9CA3B8379D34855AEE79B8B426F1DFF846CC1EDCBE0`. Keep the
+`.report.txt` beside the release; do not commit the recording.
+
 ## Manual fallback
 
 The pointer phases need a person at the PC when automation cannot run (headless/remote session, UIPI/elevation mismatch, a locked desktop, or no app log). `-Manual` and the script's failure path print the full procedure, including:
