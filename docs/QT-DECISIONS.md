@@ -1,7 +1,7 @@
 # Qt shell decisions (Phase 1)
 
-Status: Phase 1 spikes complete, 2026-12-03. The shipping 1.1.x app stays on egui
-until the Qt shell reaches parity.
+Status: Phase 1 spikes complete, 2026-12-03; decisions added from the shipped shell at HEAD
+`71eb427` (2026-12-04). The shipping 1.1.x app stays on egui until the Qt shell reaches parity.
 
 ## Decisions
 
@@ -54,19 +54,41 @@ keeps the same airspace limits. Requirements: explicit Win32 focus bridge,
 All three palettes and derived tokens match `app/src/theme.rs`; 99 automated
 checks pass. The glass backdrop is a cached Canvas (one RGBA layer), no blur.
 
+**Vertical canvas preview is schematic until the shared-preview ring publishes a second texture.**
+`776cd2a` ships the `vertical` dock as placement boxes, rotation/crop and advisory safe-area bands,
+with Apply writing the real per-scene `Scene::vertical` array. The program preview is the only
+texture the engine publishes through `ferrous_preview_shared_*`; the shell will not fake a second
+renderer or recompose in QML. A live vertical dock needs a second ring/slot (or a vertical
+publication path) in `ferrous-render`; until then the dock is labelled schematic and the engine
+remains the only renderer.
+
+**Remote control answers unsupported studio operations with 205, never a fake success.**
+`2d4deb3`. `GetStudioModeEnabled` is a true `{enabled:false}` because there is no preview/program
+pair; `SetStudioModeEnabled`, `SetCurrentPreviewScene` and `TriggerStudioModeTransition` return 205
+with the reason (the dispatcher's 506 studio gate can answer first), and an unknown request type is
+204. The same rule holds for every other unsupported op: report the limitation instead of returning
+a success that did not happen.
+
 ## Open items
 
-- **Shared texture in the shell:** the QSG path is integrated (default), and
-  wgpu rendering into a shared D3D12 texture is proven. The remaining step is
-  `SharedCanvas` in `ferrous-render` + preview publication through the FFI, then
-  replacing the shell's local producer with engine frames.
-- **FFI:** events, async lifecycle, scene/source CRUD are done; outputs and the
-  shared-preview publish remain.
-- **KDDW:** integrated with the versioned envelope and rollback. Open: tab-order
-  repair (QML `moveTabTo` is a no-op), side bars (2.5.1 crash), and staging the
-  QML module in packaging.
-- **Panels:** Scenes/Sources in progress; then Controls, Mixer, and the rest.
+- **Shared texture in the shell — integrated.** The QSG path is the default and the engine
+  publishes the program canvas through the shared ring (`f49f2c9`, consumer-fence fix
+  `6280c58`); the local producer is now first paint/fallback only. Remaining: a second ring/slot
+  for the vertical canvas (see the decision above).
+- **FFI:** the engine boundary, async lifecycle, scene/source CRUD, outputs, audio,
+  the shared-preview publish and the panel/dialog cdylibs are done
+  (`docs/QT-ENGINE-ABI.md` §2.1).
+- **KDDW:** integrated with the versioned envelope (schema v10), staged QML module and
+  rollback. Open: tab-order repair (QML `moveTabTo` is a no-op) and side bars
+  (2.5.1 crash).
+- **Panels:** Scenes/Sources/Properties, Controls, Mixer, Stats/Performance,
+  Filters, VST3, Soundboard (stub audio), TikTok, browser, multiview (config
+  preview), vertical (schematic), Settings, Remote control and the Setup/import/
+  diagnostics dialogs are in the shell. Open: Link/audio panel, P1-6
+  multiview/projector renderer, hotkey chord capture (working tree), Soundboard
+  audio, accessibility/IME.
 - **Packaging:** Qt/KDDW licenses, `windeployqt` + staged `com/kdab/dockwidgets`,
   Inno Setup (`docs/QT-LICENSING.md`).
-- **Startup budget:** start-up marks and the idle repaint rule are not measured
-  yet (`docs/STARTUP-UI-BUDGET.md`).
+- **Startup budget:** S6 plugin discovery and the log file are done (`041e34a`, `515c6c0`);
+  S1 (GPU preview default on DX12 with a CPU/window fallback) and the rest of
+  `docs/STARTUP-UI-BUDGET.md` remain.

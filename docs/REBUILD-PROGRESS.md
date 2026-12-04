@@ -1,8 +1,9 @@
 # Rebuild progress: Qt shell and pipeline
 
-**Branch:** `ui/modern-shell` · **Since:** `061f0ac` (1.1.6, 2026-12-02) · **Commits:** 78
-**Written:** 2026-12-03. Handoff page, not a release note. Sources: commits below, the
-pipeline/startup status logs and the measurement reports they cite.
+**Branch:** `ui/modern-shell` · **Since:** `061f0ac` (1.1.6, 2026-12-02) · **Commits:** 191
+**Written:** 2026-12-03; **updated 2026-12-04 at HEAD `71eb427`** (rows below carry their own
+commit). Handoff page, not a release note. Sources: commits below, the pipeline/startup status
+logs and the measurement reports they cite.
 
 ## Status
 
@@ -11,15 +12,17 @@ GPU media frames (P0-4), the browser JPEG/dedup interim (P0-5), compose at outpu
 (P0-6), and the encoder fabric (P0-2 session groups plus B1's shared NV12 conversion ring), on
 top of pipeline counters (D8), the static-layer atlas (B4), damage/tile compositing (B3) and
 copy-free static repeats (P1-2). Bench scenes and a pipeline regression gate make the numbers
-repeatable. What remains in the pipeline is P1 (filters, scaling, timestamps), M1 plugin
-recovery and the hardware matrix.
+repeatable. P1-1 scaling, P1-3 filter fusion and P1-4 timestamp gating are done too; what remains
+is the hardware validation matrix, with P1-5/P1-7 deferred by the GPU budget. M1 plugin recovery
+is done (`159ff4a`, `b2af103`).
 
 Qt Phase 2 is well under way: the shell has the real FFI engine, async lifecycle, engine
-shared-texture preview at 60 fps, KDDockWidgets persistence (schema v6), engine-backed
-Scenes/Sources/Properties, a WebView2 browser dock, Soundboard, TikTok + live-chat docks with a
-secure hand-off, and a VST3 dock that embeds the plugin's own editor. The C ABIs landed today
-(outputs, audio mixer, auto-tune) are what the remaining Controls, Mixer and Setup panels
-consume. Shipping 1.1.x stays egui until Qt parity.
+shared-texture preview at 60 fps, KDDockWidgets persistence (**schema v10, 16 dock ids**),
+engine-backed Scenes/Sources/Properties/Controls/Mixer/Stats/Performance/Filters, a WebView2 browser
+dock, Soundboard (stub audio), TikTok + live-chat docks with a secure hand-off, a VST3 dock that
+embeds the plugin's own editor, a schematic vertical canvas editor, obs-websocket remote control,
+global hotkey registration, first-run migration and the Setup/Pre-flight/OBS-import/diagnostics
+dialogs. Shipping 1.1.x stays egui until Qt parity.
 
 **Status-log caveat:** Appendix D and `BEYOND-OBS.md` §8 lag the commits (P1-2, B2 and B12 are
 still marked open); this page follows the commits and code comments.
@@ -68,6 +71,9 @@ still marked open); this page follows the commits and code comments.
 | P2-1 encoder profiles | `b878947` | Record/live/replay profiles applied at construction (look-ahead 8/multipass/12-slot pool for file, 0/off/4-slot for live and replay), replay GOP capped at the segment. Measured: different profiles = one conversion group + two sessions, 20 conversions for 20 frames, 0 drops, shared ring (`Arc::ptr_eq`); identical = one session, byte-identical packets. Defaults' slot/VRAM cost unchanged; replay frees 8 slots (−23.7 MiB at 1080p); a CBR/CQP recording now gets the documented record look-ahead. First packet 24.6→26.9 ms record, 10.7→11.0 ms live (noise). One log line per session. |
 | P1-4 timestamp gating | `36ea7d7` | Query resolve/copy/map/read only while a stats consumer is active; `FERROUS_GPU_STATS`/`FERROUS_PERF_LOG` cached at startup; new `timestamp_resolves`/`timestamp_reads` counters; pending submission older than 250 ms dropped. Measured 0 resolves/reads per frame when off (1–2 per compositor when on), no wall/compose regression. |
 | P1-1 fused NV12 scaling | `3555e10` | Scaled same-aspect outputs take one fused Y/UV pass; BGRA read-back and CPU converter skipped. 4K to 1080p NVENC: compose GPU 7.50/12.0 % to 2.60/3.0 %, engine work 10.27 to 1.15 ms/frame, 60 fps, SSIM 0.999546, +10 MB staging VRAM (S4 reclaims the idle BGRA buffers). Fixed a latent vertical pixel-less-frame stall. Test stability: `1a01840` (phase-aware parity test, serialised test device creation; 10/10 parallel). |
+| P1-3 filter fusion | `71eb427` | Consecutive pointwise filters (colour correction, chroma key, LUT, matte) run as one uber-shader pass driven by an 8-op descriptor; scroll is a fusion barrier and a second LUT/mask starts a new group. Each op quantises to 8-bit like the old intermediate targets, so fusion is byte-identical (0/24576 bytes differ in the parity test); identity/default chains draw zero passes. `render_bench filters`: 3.00 → 1.00 filter passes/frame; direct GPU harness 0.151 → 0.081 ms/frame (−47 %); compose GPU never up. `FERROUS_NO_FILTER_FUSION=1` keeps the per-pass path. |
+| Link receiver quality | `64dce9a`, `2e3a2d8`, `a3bcabd` | Capture publishes a Link source's `ReceiverStats`; the engine resolves a receiver by id or case-insensitive name and `ferrous_outputs_get_json` appends `role:"receiver"` entries with the serialized `LinkQuality` (jitter p95/std, loss/late per mille, decode p50/p95/p99, reorder, samples) while sender entries stay byte-identical. New `ferrous_link_quality_reset` clears one receiver's quality window without touching its lifetime counters or advertised rate. Engine 47, capture 69, FFI 32 + ABI 28 tests. |
+| VST3 scan cache | `b23b901` | Versioned cache keyed by bundle path plus the payload binary size/mtime: unchanged bundles publish without `LoadLibrary`, changed ones reload, removed ones prune, failures are never cached and a warm scan does not rewrite the file. `ferrous_vst3_scan_json` is incremental/cached; `ferrous_vst3_scan_ex_json` adds cache path, progress and between-bundle cancel. 8 bundles 5.1 ms cold → 0.8 ms warm; a real VST3 folder 6.8–11.0 ms → 0.15–0.31 ms. 22 + 21 tests. |
 | Tooling: gate, soak, scenes | `390dde0`, `2f9f51e`, `0a1dcd3` | `pipeline-budget.ps1` regression gate, A/V soak + capture matrix scripts, bench scenes `static`/`filters`/`encode` for the B3/B4 counters. The gate's baseline still needs the new scenes. |
 
 ### Qt shell
@@ -77,22 +83,26 @@ still marked open); this page follows the commits and code comments.
 | Phase 1 decisions/spikes | `125283e`, `781bdf4`, `0979063` | Qt 6.8.3 / C++/QML / D3D11 RHI chosen; QML hover 0.038 ms/pass (0.11 % at 30 fps) vs egui's 0.8 ms full-window pass (2.3 %, 4.2 % peak). Shared-texture and WebView2 spikes recorded. |
 | FFI bridge + async lifecycle | `c07e209`, `145ea3d`, `e9eedd8` | C ABI in `ferrous-ffi`; real event polling; non-blocking start/apply. `start_async` returns in 0 ms; `ENGINE_STARTED` observed 3 ms after window show (238 ms from process); first frame 19 ms after show. |
 | Engine shared preview | `c947d08`, `f49f2c9`, `020d5be` | 3-slot BGRA8 D3D12 ring, shared fence, LUID check, QSG import. `--bench`: 492 frames in 8 s (~61.5 acquires/s, 60 fps), no skips; survives a floating Preview dock and a ring generation change. |
-| KDDW layout/persistence | `d52ac10` | KDDockWidgets 2.5.1 QtQuick, eight docks, versioned `ferrous.dock-layout` envelope, validation + snapshot/rollback, fresh-process `--verify-restore`. Open: tab-order repair (QML `moveTabTo` no-op) and side-bar crash. |
+| KDDW layout/persistence | `d52ac10` | KDDockWidgets 2.5.1 QtQuick dock host with a versioned `ferrous.dock-layout` envelope, validation + snapshot/rollback, fresh-process `--verify-restore`. The manifest has since grown to **16 docks at schema v10** (`776cd2a`). Open: tab-order repair (QML `moveTabTo` no-op) and side-bar crash. |
 | Scenes/Sources/Properties | `c792658`, `e15de1b` | Engine-backed lists and CRUD; `--verify` builds 3 scenes/5 sources through FFI and writes `collection.json`; transforms use partial patches. |
 | Qt packaging | `3110309` | `tools/package-qt.ps1` builds, `windeployqt`s, stages KDDW QML + licences, smoke-tests from a clean profile, and zips to `target/qt-package`. |
-| TikTok service split | `f1ebbd4` | Headless service separated from the egui dock; the Qt panel is not ported. |
-| WebView2 browser dock | `cecc4e6`, `03bcfcb` | `ferrous-webdock` C ABI (18 exports) over wry/WebView2, Qt dock with hide-until-paint and an airspace guard that hides the native child behind root overlays and menus. |
-| Soundboard dock | `a3363b7` | Engine-backed pads with a persisted pad store. |
+| TikTok service split | `f1ebbd4` | Headless service separated from the egui dock; the Qt panel is not part of this commit (it lands in `0e3057c`). |
+| WebView2 browser dock | `cecc4e6`, `03bcfcb` | C++ `WebViewHost` over WebView2 with hide-until-paint and an airspace guard that hides the native child behind root overlays and menus. `ferrous-webdock` (the wry C ABI) exists but is not what `ui-qt` links; `QT-DECISIONS.md` keeps wry as the production target. |
+| Soundboard dock | `a3363b7` | Pad grid + inline editor; pads persist to a local JSON store (`soundboardstore`). No audio backend yet: trigger/release log and update the status bar only. |
 | TikTok + chat docks | `0e3057c`, `3fd7f05` | TikTok C ABI (30 exports) over the headless service; stream key handed off without echoing it; live chat dock. |
 | VST3 C ABI | `108dc7b` | `ferrous-vst3-ffi` (8 exports): scan/load, parameters, programs, state, editor embedding. 8/8 tests, header compiles as C and C++. |
-| VST3 dock + editor | `5377228` | Plugin picker/scan off the GUI thread, bounded models, state save/load, and the plugin's own editor inside a Win32 child HWND clipped to the placeholder (MJUCjr verified; float/re-dock reparents; DPI and focus handled). Dock schema v6. |
+| VST3 dock + editor | `5377228` | Plugin picker/scan off the GUI thread, bounded models, state save/load, and the plugin's own editor inside a Win32 child HWND clipped to the placeholder (MJUCjr verified; float/re-dock reparents; DPI and focus handled). Dock schema v6 at that commit (v10 now). |
 | Output controls ABI | `01aa5e0` | Record, stream, replay and vcam as queued jobs on the handle worker: start returns "accepted", completion arrives as `OUTPUT_STARTED/_STOPPED/_FAILED`; `ferrous_outputs_get_json` snapshot. 13/13 ABI tests. Fixed a real crash: shared-preview enable touched the render thread before support was reported. |
-| Audio mixer ABI | `1cb64a7` | Channels, volume/mute/tracks/monitor/delay, devices (worker thread), destructive one-consumer meters and non-destructive peak hold. 5/5 tests. No solo: the audio engine has no solo concept yet. |
+| Audio mixer ABI | `1cb64a7` | Channels, volume/mute/tracks/monitor/delay, devices (worker thread), destructive one-consumer meters and non-destructive peak hold. 5/5 tests. No solo at this commit; the engine gains global solo, master gain, live device switching and loudness in `6fe952c`/`6bcce9b`. |
 | Auto-tune ABI | `65980b3` | `ferrous-autotune-ffi` over `ferrous_bench::autotune`: worker thread, bounded event queue (`PROBING`…`DONE/{FAILED/CANCELLED}`), cancel/free with a bounded join, `ferrous.autotune/1` result. 36 tests (the real encode stays an ignored hardware probe). |
 | Stats ABI | `07ea8b7` | `ferrous_engine_stats_json`: GPU time/wait/stalls, lagged frames, worst frame time, frame count, per-destination stream state and the full pipeline counters. `try_lock`, so a busy engine reports `state:"busy"` instead of stalling a UI timer. |
 | Applications | `73b229f`, `34c0ad4` | Controls and Mixer panels are real over the output/audio ABIs (pending-state contract, one meter consumer at 30/10 Hz, schema v7), and Setup & Benchmark drives auto-tune end to end (one 30 Hz poll, bounded cancel, apply through `apply_settings_async`). |
 | Config ABI | `42cb817` | `ferrous-config-ffi`: `ferrous.config.schema/1` for the 8-tab Settings window with bidirectional `Settings::default()` parity, validation with field paths, presets (atomic, bounded, traversal-safe), secret redaction, and an uninstall cleanup manifest that keeps recordings protected. 71 tests. |
 | Remote ABI | `11f6bda` | `ferrous-remote-ffi` over the obs-websocket v5 server: worker start/stop, bounded call queue with `call_id`, reply with a 5 s budget so clients never hang, event emit, status without the password. 34 tests including a real handshake. |
+| Qt vertical canvas | `776cd2a` | Schema-v10 `vertical` dock over `ferrous-vertical-ffi`: presets (9:16, 1:1, 4:5), plan for the active scene, schematic boxes + safe-area bands, per-source x/y/scale/rotation/crop/visibility, path-pointed validation, Apply/Revert. Apply replaces the per-scene `Scene::vertical` array and writes once through `set_collection`, then re-reads and compares every placement before reporting saved. Verify 184–192 applied 2 placements to `Vertical Verify` and read them back; three-theme shots, zero QML warnings. The preview stays schematic until a second shared-preview texture exists. |
+| Qt remote control | `2d4deb3` | Settings → Remote control hosts the v5 server through `ferrous_remote_ffi` + `ferrous_remote_dispatch_ffi`; 30 Hz poll, host callback over the real engine FFI (scenes, visibility, mute/volume, record/stream/replay/save, custom events), tracker events with intents. Unsupported types answer 204 and studio ops 205, never a fake success; `ws://` only. Verify 194–203: port 0 bound 50732, stop released and rebound the same port, `GetVersion` ok, scene change emitted `CurrentProgramSceneChanged`; three shots. |
+| Qt first-run migration | `af60515` | `ferrous_migrate_ffi` behind `migratebridge` + `FirstRunDialog.qml`: discovery/plan off the GUI thread, redacted consent plan, settings + collection import with waits, persistent Skip, Settings re-run. The dock-layout plan is **reported, not applied** (KDDW materialisation unimplemented). Verify 204–216: `drop=2 skipped=2 layout=mapped:7 secrets=4, secretLeaks=0`; import applied, scenes `Verify Game/Verify Overlay`, engine read-back fps 30 at 1280×720; 4 shots. |
+| Qt global hotkeys | `ff220f5`, `fa30342` | `hotkeysbridge` loads `settings.hotkeys` + pad chords through `ferrous-hotkeys-ffi`, validates/conflicts them, registers on the main window with `MOD_NOREPEAT` + a 250 ms per-id guard, dispatches `WM_HOTKEY` to record/stream/replay/save, scene switch, source visibility and pads. First-run default `Ctrl+Alt+Shift+F12 → toggle_recording`; a taken chord reports 1409 and leaves the rest registered. Verify: 0 registrations for empty settings, 1 built-in, 2 registered/1 conflict/0 invalid in the document case, repeated WM_HOTKEY ignored after 2 ms. `package-qt.ps1` requires, stages and load-asserts the DLL. Record-a-chord capture is in progress in the working tree at HEAD `71eb427`. |
 | M1 plugin recovery | `159ff4a`, `b2af103` | Per-source worker with `Starting → Running → Backoff → Failed`, 0.5/1/2/4/8 s, max 5, 30 s forgiveness; last frame held 5 s then slate; host epoch rejects late replies; measured restarts 0.71/1.26/2.26 s, stream+record kept advancing, 0 orphan hosts. `ferrous_source_retry` is the manual retry. |
 
 ### egui shell (still shipping)
@@ -107,22 +117,24 @@ still marked open); this page follows the commits and code comments.
 
 | Area | Scope | Uncommitted |
 |---|---|---|
-| Qt setup integration | OBS-import wizard, Pre-flight panel and Diagnostics consent dialog over the three merged ABIs. Agent working. | `ui-qt/**`, `tools/package-qt.ps1`. |
 | Pipeline budget baseline | Add the new `static`/`filters`/`encode` scenes to `pipeline-budget.ps1` and record a baseline now that B1 settled the counters. Runs once the machine is quiet. | `tools/pipeline-budget.ps1`, `docs/PIPELINE-BUDGET.md`. |
-| Qt Filters panel | Generate editors from `ferrous.filters.schema/1`; write the chain back through `ferrous_source_update_json`. ABI ready. | None yet. |
-| Qt remaining panels | Stats/Performance (ABI ready), filters/presets, Link/audio, projector/multiview, vertical canvas, the rest of Setup (benchmark, pre-flight, wizard). | None yet. |
+| Qt hotkey chord capture | Record-a-chord + Clear on Settings → Hotkeys (existing list stays applied through the config schema); uses `HotkeysBridge` capture and `resolveChord`/row transforms. | `ui-qt/hotkeysbridge.{h,cpp}`, `SettingsDialog.qml`, `SettingsField.qml`, `Main.qml`, new `HotkeyListField.qml` (working tree at HEAD `71eb427`). |
+| Qt remaining panels | Link/audio panel (receiver entries and `ferrous_link_quality_reset` have no UI), P1-6 multiview/projector renderer, benchmark tab, accessibility/IME pass. | None yet. |
 
 ## Next queue (dependency order)
-1. **Finish P1.** P1-4 is done (`36ea7d7`), P1-3 filter fusion is done (one pass for a
-   pointwise chain, identity steps free, byte-identical parity); next P1-1 scale+convert,
-   each measured against the pipeline budget gate. P1-5/P1-7 stay deferred by the GPU budget.
+1. **Pipeline remainder.** P1-1 (`3555e10`), P1-2 (`af35c85`), P1-3 (`71eb427`) and
+   P1-4 (`36ea7d7`) are done; P1-5/P1-7 stay deferred by the GPU budget. What remains is the
+   hardware validation matrix, not new pipeline work.
 2. **Output lifecycle follow-ups — closed.** All seven hooks the output ABI used to approximate are
    now resolved; the last two (`Control` lifetime across an apply, and the virtual-camera
    apartment) are in the hooks list below.
-3. **Qt panels still missing:** Filters (schema ready), multiview/projector (geometry ready),
-   vertical canvas, Link/audio, and the rest of Setup (benchmark tab, first-run wizard).
-4. **Remote control wiring:** thin `ferrous_remote_dispatch` C ABI over the portable dispatcher,
-   then the Qt host and Settings toggle.
+3. **Qt panels still missing:** Link/audio (the receiver data and the quality reset are ready),
+   the P1-6 multiview/projector renderer and windows, the benchmark tab, and the accessibility/IME
+   pass. Filters, Stats/Performance and the vertical canvas are done (`9251107`, `d9152ba`,
+   `776cd2a`).
+4. **Remote control gaps:** `wss://`/TLS, Studio Mode (the shell has no preview/program pair, so
+   those requests answer 205), virtual-camera request types, and the request types the dispatcher
+   does not own yet (filters, transforms, media transport, scene-item order).
 5. **M2 device loss.** After the window-device ownership question; M1 and the WinRT apartment pin
    are done.
 6. **Startup budget remainder.** S1 GPU preview default on DX12 (with a CPU/window fallback) and
@@ -189,11 +201,15 @@ Appendix D, `BEYOND-OBS.md` §8, `PERFORMANCE.md`, `QT-DECISIONS.md`, `QT-PACKAG
 
 ## Known gaps that will bite the next person
 
-- **Diagnostics has no log tail yet.** The engine logs to stderr; there is no rotating log file, so `ferrous-diagnostics-ffi` warns instead of including one. Add a file logger before support bundles are promised as complete.
-- The shared ring publishes `free_value == signal_value` in committed code; the consumer-signal
-  fix is uncommitted. Until it lands, Qt skips an equal-value signal and `main.cpp` sets
-  `FERROUS_NO_DAMAGE=1`; do not treat that as the design. P0-3 async stays off until the
-  event-per-buffer lifetime protocol in `ferrous-nvenc/src/encoder.rs` is implemented.
+- **Diagnostics log tail — closed.** `515c6c0` added the rotating 8 MiB × 3 log under
+  `%LOCALAPPDATA%\Ferrous\logs` with `ferrous_engine_log_path`; `6bcce9b` passes it to the
+  diagnostics bundle, so a bundle includes `logs/*.tail.txt`. Nothing is outstanding here.
+- The shared-ring consumer-fence fix landed in `6280c58`: the ring advertises `COPY_DST` and each
+  slot publishes `free_value = signal_value + 1`, so Qt runs with damage enabled and
+  `FERROUS_NO_DAMAGE=1` is gone. The remaining risk is a consumer that acquires a slot and dies
+  without signalling `free_value`: once all three slots are held, the ring has no reclaim timeout.
+  P0-3 async stays off until the event-per-buffer lifetime protocol in
+  `ferrous-nvenc/src/encoder.rs` is implemented.
 - KDDW 2.5.1 QtQuick tab reordering is a no-op and side bars crash; the envelope stores tab
   order but only group membership is verified. Qt `destroy` joins an in-flight async start
   synchronously (up to ~5 s mid-start; 53 ms idle); Re-scan/exit are safe but can pause.

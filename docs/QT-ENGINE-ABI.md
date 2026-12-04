@@ -91,10 +91,8 @@ int32_t ferrous_stream_start(FerrousEngine*, const char* session_json, FerrousEr
 int32_t ferrous_replay_start(FerrousEngine*, FerrousError*);  void ferrous_replay_stop(FerrousEngine*);
 int32_t ferrous_replay_save(FerrousEngine*, char** out_path, FerrousError*);  int32_t ferrous_outputs_get_json(const FerrousEngine*, char** out_json);
 int32_t ferrous_vcam_start(FerrousEngine*, FerrousError*);  void ferrous_vcam_stop(FerrousEngine*);
-/* link: outputs_get_json's `link` array also carries running receivers with role:"receiver",
-   source_id, sender and receiver_quality (jitter/loss/late/decode percentiles). Rates are per
-   mille; samples == 0 means no data, not a perfect link. */
-int32_t ferrous_link_quality_reset(FerrousEngine*, const char* source_id_or_name);
+/* link: outputs_get_json's `link` array also carries running receivers with role:"receiver";
+   see §2.2 for the entry fields and ferrous_link_quality_reset. */
 /* preview: A0 CPU pull, A child-HWND swapchain, B shared texture (phase 2) */
 typedef struct { uint32_t struct_size, width, height; uint8_t main, vertical; uint32_t max_fps, width_px,
   vertical_width_px; } FerrousPreviewConfig;
@@ -150,6 +148,115 @@ are settings-only (`Settings.links`, synced by `apply_settings`) and reported by
 | outputs | start blocks (FFmpeg/GPU); stop finalizes async | worker for start, GUI for stop | returned path freed by Rust |
 | preview | attach/resize sync; copy is a poll | GUI/render thread | caller buffer; NT handle borrowed |
 | audio/status/events | sync, non-blocking | GUI; meters exactly once per frame | value structs |
+
+### 2.1 The cdylibs the shell loads now
+
+The shell loads each library below at startup with `QLibrary::PreventUnloadHint` from an explicit
+bridge; the ABI is checked against the crate's `*_ABI_VERSION` (`0x00010000`) and a missing or
+older DLL disables only its panel. Every one of them is **required, staged and load-asserted by
+`tools/package-qt.ps1`** (present and non-empty, loaded from the staging folder, path named in the
+Qt log). Signatures are the committed headers under `crates/<crate>/include/`; a sketch is not
+needed for these because cbindgen emits them.
+
+| Library | Shell bridge | Added by | Notes |
+|---|---|---|---|
+| `ferrous_hotkeys_ffi.dll` | `HotkeysBridge` (`ui-qt/hotkeysbridge.{h,cpp}`) | `ff220f5`, staged by `fa30342` | chord grammar/validation/conflicts; Win32 registration stays in C++ |
+| `ferrous_vertical_ffi.dll` | `VerticalBridge` (`ui-qt/verticalbridge.*`) | `776cd2a` | presets, plan, defaults, validation; persistence through `ferrous_engine_set_collection` |
+| `ferrous_migrate_ffi.dll` | `MigrateBridge` (`ui-qt/migratebridge.*`) | `af60515` | discover/plan/convert; the layout plan is reported, not applied |
+| `ferrous_remote_ffi.dll` | `RemoteBridge` | `2d4deb3` | listener, calls, replies, events |
+| `ferrous_remote_dispatch_ffi.dll` | `RemoteBridge` | `2d4deb3` | request → reply + change tracker over one host callback |
+| `ferrous_vst3_ffi.dll` | `Vst3Bridge` | `5377228`; cache `b23b901` | the bridge still resolves `ferrous_vst3_scan_json`; that call is itself incremental/cached since `b23b901` |
+| `ferrous_ffi.dll` | `EngineBridge` | `c07e209` | gains `ferrous_link_quality_reset` in `2e3a2d8`; the shell has no Link panel yet, so it does **not** resolve that export |
+
+```c
+/* hotkeys: pure chord library; no Win32, no state (ferrous_hotkeys.h) */
+#define FERROUS_HOTKEYS_ABI_VERSION 0x00010000u
+uint32_t ferrous_hotkeys_abi_version(void);  const char* ferrous_hotkeys_version_string(void);
+const char* ferrous_hotkeys_last_error(void);  void ferrous_hotkeys_string_free(char* s);
+FerrousHotkeysCode ferrous_hotkeys_actions_json(char** out_json);
+FerrousHotkeysCode ferrous_hotkeys_format(const char* chord, char** out_json); /* text or {modifiers,key} */
+FerrousHotkeysCode ferrous_hotkeys_validate(const char* chord, char** out_json);
+FerrousHotkeysCode ferrous_hotkeys_conflicts_json(const char* bindings_json, const char* pads_json, char** out_json);
+FerrousHotkeysCode ferrous_hotkeys_match(const char* event_json, const char* bindings_json, const char* pads_json, char** out_json);
+FerrousHotkeysCode ferrous_hotkeys_defaults_json(char** out_json);
+
+/* vertical: canvas presets + per-scene placements; the engine still renders (ferrous_vertical.h) */
+#define FERROUS_VERTICAL_ABI_VERSION 0x00010000u
+uint32_t ferrous_vertical_abi_version(void);  const char* ferrous_vertical_version_string(void);
+const char* ferrous_vertical_last_error(void);  void ferrous_vertical_string_free(char* s);
+FerrousVerticalCode ferrous_vertical_presets_json(char** out_json);
+FerrousVerticalCode ferrous_vertical_defaults_json(const char* scene_json, uint32_t canvas_width, uint32_t canvas_height, const char* mode, char** out_json);
+FerrousVerticalCode ferrous_vertical_validate_json(const char* scene_json, uint32_t canvas_width, uint32_t canvas_height, char** out_json);
+FerrousVerticalCode ferrous_vertical_plan_json(const char* scene_json, uint32_t canvas_width, uint32_t canvas_height, char** out_json); /* mode comes from the scene envelope */
+
+/* migrate: discovery/plan/conversion; nothing writes or deletes (ferrous_migrate.h) */
+#define FERROUS_MIGRATE_ABI_VERSION 0x00010000u
+uint32_t ferrous_migrate_abi_version(void);  const char* ferrous_migrate_version_string(void);
+const char* ferrous_migrate_last_error(void);  void ferrous_migrate_string_free(char* s);
+FerrousMigrateCode ferrous_migrate_discover_json(char** out_json);
+FerrousMigrateCode ferrous_migrate_plan_json(const char* settings_path, const char* collection_path, char** out_json); /* redacted */
+FerrousMigrateCode ferrous_migrate_settings_json(const char* path, char** out_json);   /* contains secrets */
+FerrousMigrateCode ferrous_migrate_collection_json(const char* path, char** out_json);
+FerrousMigrateCode ferrous_migrate_layout_json(const char* path, char** out_json);     /* ferrous.layout.plan/1 */
+
+/* remote listener: one handle, 8 clients, 5 s reply budget; password never returned (ferrous_remote.h) */
+#define FERROUS_REMOTE_ABI_VERSION 0x00010000u
+typedef void (*FerrousRemoteWakeFn)(void* user); /* server worker thread; post to the GUI thread */
+typedef struct { uint32_t struct_size, reserved; uint64_t call_id; char* request_json; } FerrousRemoteCall;
+uint32_t ferrous_remote_abi_version(void);  const char* ferrous_remote_version_string(void);
+const char* ferrous_remote_last_error(void);  void ferrous_remote_string_free(char* s);
+FerrousRemote* ferrous_remote_start(const char* config_json, FerrousRemoteWakeFn wake, void* user); /* {"port","password","allow_network"} */
+FerrousRemoteCode ferrous_remote_stop(FerrousRemote*);  void ferrous_remote_free(FerrousRemote*);
+int32_t ferrous_remote_poll_state(FerrousRemote*);      /* FERROUS_REMOTE_STATE_* */
+FerrousRemoteCode ferrous_remote_status_json(FerrousRemote*, char** out);
+int32_t ferrous_remote_poll_call(FerrousRemote*, FerrousRemoteCall* out, uint32_t max, uint64_t* dropped);
+FerrousRemoteCode ferrous_remote_reply(FerrousRemote*, uint64_t call_id, const char* response_json);
+FerrousRemoteCode ferrous_remote_emit(FerrousRemote*, const char* event_type, uint64_t intent, const char* data_json);
+
+/* remote dispatcher: {requestType,requestData} -> {ok,data} | {ok:false,code,comment} + change tracker */
+#define FERROUS_DISPATCH_ABI_VERSION 0x00010000u
+#define FERROUS_DISPATCH_HOST_BUFFER (64 * 1024)
+typedef struct { int32_t (*call)(void* user, const char* op, const char* args_json, char* result_json, uint32_t result_capacity); void* user; } FerrousRemoteHostCall;
+uint32_t ferrous_remote_dispatch_ffi_abi_version(void);  const char* ferrous_remote_dispatch_ffi_version_string(void);
+int32_t ferrous_remote_dispatch_json(const char* request_json, const FerrousRemoteHostCall* call, char** out_reply);
+const char* ferrous_remote_dispatch_last_error(void);  void ferrous_remote_dispatch_string_free(char* text);
+FerrousRemoteTracker* ferrous_remote_tracker_new(void);  void ferrous_remote_tracker_free(FerrousRemoteTracker*);
+int32_t ferrous_remote_tracker_poll(FerrousRemoteTracker*, const FerrousRemoteHostCall* call, char** out_events); /* {"events":[...]} */
+void ferrous_remote_tracker_reset(FerrousRemoteTracker*);
+
+/* VST3 scan cache: scan_json is incremental/cached; scan_ex adds cache path, progress and cancel */
+typedef void (*FerrousVst3ScanProgressFn)(void* user, uint32_t scanned, uint32_t total);
+typedef int32_t (*FerrousVst3ScanCancelFn)(void* user);
+FerrousVst3Code ferrous_vst3_scan_json(const char* search_paths_json, char** out);   /* the Qt bridge calls this */
+FerrousVst3Code ferrous_vst3_scan_ex_json(const char* search_paths_json, const char* cache_path, int32_t use_cache,
+    FerrousVst3ScanProgressFn on_progress, void* progress_user, FerrousVst3ScanCancelFn should_cancel, void* cancel_user, char** out);
+```
+
+`FerrousHotkeysCode`/`FerrousVerticalCode`/`FerrousMigrateCode`/`FerrousRemoteCode` are `int32_t`
+enums in their headers; success is 0 and failures are negative. All JSON results are Rust-owned and
+freed with the matching `*_string_free`. The dispatcher host callback writes at most
+`FERROUS_DISPATCH_HOST_BUFFER` bytes including the NUL; a longer reply is an error, never a
+truncation. `ferrous_remote_dispatch_json` turns one request into the exact reply and applies the
+dispatcher's own codes (`204` for an unknown request type, the `506` studio gate, `300`/`400`/
+`500`/`501`/`600`); the Qt host answers a studio operation the shell cannot perform with `205` and
+the reason (`2d4deb3`). Neither path returns a fake success.
+
+### 2.2 Link receiver entries (engine FFI)
+
+`ferrous_outputs_get_json` appends one entry per running Link **receiver** with
+`"role":"receiver"`, `source_id`, `sender` and the serialized `LinkQuality`
+(`jitter_ms_p95`, `jitter_ms_std`, `loss_permille`, `late_permille`, `decode_p50/p95/p99_ms`,
+`reordered`, `window_ms`, `samples`, `displayed`, `decodes`). Sender entries are byte-identical to
+before (`2e3a2d8`). Rates are per mille; `samples == 0` means "no data", not a perfect link.
+
+```c
+/* clears one running receiver's quality window by scene item id ("7") or case-insensitive name;
+   lifetime counters and the advertised frame rate are untouched (ferrous.h) */
+int32_t ferrous_link_quality_reset(FerrousEngine* handle, const char* source_id_or_name);
+```
+
+The Qt shell does not resolve `ferrous_link_quality_reset` yet: there is no Link/audio panel. The
+export ships in the staged `ferrous_ffi.dll`, so a panel can bind it without a payload change.
 
 ## 3. GPU handoff: recommendation
 
@@ -244,7 +351,10 @@ If import-lib linking is awkward, load at runtime with
 `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)` +
 `GetProcAddress`; the header works either way. The DLL must sit next to the Qt exe. Deploy
 `ffmpeg.exe`, `ffprobe.exe`, `ferrous-obs-host.exe`, `ferrous_vcam.dll`, `WebView2Loader.dll`,
-`assets/`, `plugins/` beside it (see `dist/`). Config stays at `%APPDATA%\Ferrous Studio`
+`assets/`, `plugins/` beside it (see `dist/`). `tools/package-qt.ps1` stages the engine DLL plus 14
+panel/dialog DLLs (including `ferrous_hotkeys_ffi.dll`, `ferrous_vertical_ffi.dll`,
+`ferrous_migrate_ffi.dll`, `ferrous_remote_ffi.dll` and `ferrous_remote_dispatch_ffi.dll`) and
+asserts each is loaded from the staging folder. Config stays at `%APPDATA%\Ferrous Studio`
 (`paths.rs:4-20`), so the egui and Qt shells must not run simultaneously on one profile. Call
 `ferrous_log_init` before `engine_create`; it forwards `log` records to C++
 (`qCDebug/qCInfo/qCWarning/qCCritical`). Panics are caught at every entry and reported as
@@ -258,11 +368,15 @@ threads, audio channels/meters. Day 4: A0 CPU preview in a minimal QML scene, th
 preview texture available without the window device, and surface-loss handling - new code in
 `ferrous-render`/`ferrous-engine`.
 
-**Stub initially** (engine already supports them; add later without ABI redesign): OBS import, TikTok,
-remote/web API, VST3 UI, browser docks/WebView2 UI, global hotkeys (C++ `QShortcut` for now),
-soundboard pads, update check, setup wizard, themes, multiview, studio preview, projectors, transition
-editor, filters UI, system/performance docks, crash reporter, virtual-camera and Link UIs. Source
-kinds need no stubs: all 16 variants use the same JSON parser.
+**Stub initially** (as written in the phase-0 plan) was: OBS import, TikTok, remote/web API, VST3
+UI, browser docks/WebView2 UI, global hotkeys, soundboard pads, update check, setup wizard, themes,
+multiview, studio preview, projectors, transition editor, filters UI, system/performance docks,
+crash reporter, virtual-camera and Link UIs. **Status at HEAD `71eb427`:** OBS import, TikTok,
+remote/dispatcher, VST3, browser, hotkeys, setup/auto-tune, themes, filters, Stats/Performance,
+pre-flight, diagnostics and migration have shipped (`ui-qt/README.md`); soundboard **audio**, update
+check, multiview/projector rendering, studio preview/transitions, the crash reporter, the vcam/Link
+UIs and the benchmark tab are still absent. Source kinds need no stubs: all 16 variants use the same
+JSON parser.
 
 **Risks.** (1) `apply_settings` joins the render thread and restarts audio, refusing pipeline changes
 while live (`:866-914`); surface that as a modal. (2) `ferrous_link::discovery::start_listening()` is

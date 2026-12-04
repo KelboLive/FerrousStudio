@@ -1,6 +1,6 @@
 # Qt UI Migration Inventory
 
-Branch `ui/modern-shell` (HEAD `f015908`). Read-only survey of the egui/eframe shell in `app/src` (~29 files, 8,339 lines in `app.rs` alone) to drive a C++/QML Qt Quick Controls shell. Estimates assume one senior Qt dev who knows Rust; engine work is excluded. No existing files were changed for this document.
+Branch `ui/modern-shell` (HEAD `71eb427`, 2026-12-04). The survey of the egui/eframe shell in `app/src` (~29 files, 8,339 lines in `app.rs` alone) below was written to drive a C++/QML Qt Quick Controls shell; it is kept as the source inventory. **§1.1 is the status of what the Qt shell actually contains now** and supersedes the planned component names where they differ. §1–§4 are estimates from the egui tree; §5–§6 have been partly overtaken by the landed shell and say so where they have. Engine work is excluded.
 
 The UI is immediate-mode: every panel paints itself each frame from `FerrousApp` state, and `egui_stack` owns dock geometry. Qt will be retained-mode, so the main work is (a) a model/command boundary to Rust, (b) one QML component per panel, (c) a docking host and persistence layer.
 
@@ -8,7 +8,10 @@ The UI is immediate-mode: every panel paints itself each frame from `FerrousApp`
 
 All docks are `egui_stack` tabs with a 34/36 px header, close button, drag-to-split/float and per-tab persistence (`app/src/app.rs:5209-5256`, `7607-7695`). There are no explicit per-dock minimum sizes: constraints come from preset split ratios, content minimums, and floating defaults (`340x380` for normal docks, `640x380` for "wide" docks: Stats, Performance, Vertical, Soundboard — `app/src/layout.rs:402-421`). Main window: 1440x860, min 960x600 (`app/src/main.rs:76-84`).
 
-| Dock (`layout.rs:19-38`) | Content | Behaviour / size | QML component |
+The table is the **egui source** inventory. The last column is the port target; §1.1 lists which
+component actually exists and what it does.
+
+| Dock (`layout.rs:19-38`) | Content | Behaviour / size | QML component (planned name) |
 |---|---|---|---|
 | `Preview` | Program/preview texture, badges, transform handles, context menu (`app.rs:5450-5527`, `5714-6111`) | Canvas, no scroll; float 340x380; cannot close while it is the only canvas (`layout.rs:341-347`) | `PreviewDock` (Image/TextureItem) + `CanvasEditor` overlay |
 | `Vertical` | 9:16 canvas with own placements (`app.rs:5417-5448`, `5718+`) | Canvas; wide, float 640x380; can replace Preview | `VerticalCanvasDock`, same editor with `vertical=true` |
@@ -34,6 +37,66 @@ Layout mechanics to reproduce:
 - Lock layout disables dragging/closing; Simple mode also locks (`app.rs:5211`, `5234-5235`). Tab context menus, close-all/collapse buttons are disabled (`5233-5238`).
 
 KDDockWidgets mapping: one `DockWidget` per variant with a QML guest item; `MainWindow` hosts the central dock area. Its tab bar needs a style delegate to reproduce the 2 px accent underline and hidden close-all buttons. Its `LayoutSaver` replaces the RON tree, but the Rust `Layout` model should remain the canonical migration/validation layer (see risks 1-2).
+
+### 1.1 Landed Qt shell docks (HEAD `71eb427`)
+
+The Qt shell has **16 KDDW dock ids** (`ui-qt/Main.qml:700-918`) and persists them in the
+`ferrous.dock-layout` envelope at **schema v10** (`ui-qt/docklayoutcontroller.cpp`; v10 added
+`vertical` in `776cd2a`). Ids are the stable strings from §1, so settings and saved layouts map
+1:1. A v9-or-older envelope is refused before restore and the default layout is kept.
+
+| id (schema v10) | Title | Default | State in the tree | Evidence |
+|---|---|---|---|---|
+| `scenes` | Scenes | left split, 250 px | **Engine-backed** list + CRUD; `ScenesPanel` | `c792658`, `e15de1b` |
+| `sources` | Sources | left, below Scenes, 300 px | **Engine-backed** active-scene list, visibility, rename, move; `SourcesPanel`. Add Source offers four kinds only (KI-06) | `c792658`, `e15de1b` |
+| `preview` | Preview | centre | **Live**: engine shared D3D12 preview ring in `TextureItem`, local D3D11 gradient for first paint/fallback, native child-HWND swapchain as the diagnostic last resort; `PreviewPanel` | `f49f2c9`, `6280c58` |
+| `controls` | Controls | right split, 340 px | **Engine-backed** record/stream/replay/vcam with the pending-state contract; `ControlsPanel` | `73b229f`, `34c0ad4` |
+| `properties` | Properties | right, below Controls, 300 px | **Engine-backed** selected-source transform/filters; hosts `vst3` and `filters` as tabs; `PropertiesPanel` | `c792658`, `e15de1b`, `9251107` |
+| `vst3` | VST3 | tab in the Properties group | Plugin picker/scan, parameters, programs, state, plugin-owned editor in a Win32 child HWND; `Vst3Panel` | `5377228`; scan-cache ABI `b23b901` |
+| `filters` | Filters | tab in the Properties group | Schema-generated chain editor with Apply/Revert and presets; `FiltersPanel` | `9251107` (ABI `bb86d17`) |
+| `mixer` | Mixer | bottom split | **Engine-backed** channel strips, meters, global solo, master fader + EBU R128 loudness, live device switch; `MixerPanel`/`ChannelStrip` | `6bcce9b` (audio ABI `1cb64a7`) |
+| `stats` | Stats | tabbed bottom-right | Live engine readouts from a 250 ms sample, output/destination table, "Choose stats"; `StatsPanel` | `d9152ba` (ABI `07ea8b7`) |
+| `performance` | Performance | tabbed bottom-right | 30 s CPU/GPU/frame/GPU-time graphs, stage costs, encoder card; per-source cost is **not exposed** (KI-24); `PerformancePanel` | `d9152ba` |
+| `browser` | Browser | **closed** tab in Controls; View → Browser | WebView2 native child over `BrowserPanel.browserItem`, with the airspace guard | `cecc4e6`, `03bcfcb` |
+| `soundboard` | Soundboard | **closed** tab in the bottom-right group; View → Soundboard | 4x4 pad grid + inline editor, persisted pad JSON. **No audio backend**: trigger/release log only | `a3363b7`; `ui-qt/README.md` "Soundboard dock (stub audio)" |
+| `tiktok` | TikTok LIVE | **closed** tab in Controls; View → TikTok LIVE | Headless service through `ferrous_tiktok_ffi.dll`; stream key handed off without echoing | `0e3057c` |
+| `tiktok-chat` | TikTok LIVE Chat | **closed** tab in the bottom-right group; View → TikTok LIVE Chat | Bounded room feed + live numbers | `3fd7f05` |
+| `multiview` | Multiview | **closed** tab in the bottom-right group; View → Multiview / projectors dock | **Configuration/geometry preview only** — no compositor, no projector window (P1-6 absent); `MultiviewPanel` | `c584267` (ABI `1959504`) |
+| `vertical` | Vertical | **closed** tab beside Multiview; View → Vertical canvas dock | **Schematic** 9:16 canvas: placement boxes + advisory safe areas, per-source x/y/scale/rotation/crop/visibility, Apply/Revert. Apply replaces the scene's `Scene::vertical` array through `set_collection` and re-reads it; per-scene persistence verified | `776cd2a` (ABI `f536e7f`) |
+
+Not in the shell yet (do not describe these as present):
+
+| Item | State | Reference |
+|---|---|---|
+| Preview canvas editing (drag/resize/8 handles/rotate/crop/snapping), Studio Mode, transitions | Absent; transform is numeric/slider through Properties; scenes switch directly | `ui-qt/README.md`; KNOWN-ISSUES KI-03 |
+| Live vertical preview texture | Absent; the shared-preview ring publishes the program canvas only, so `VerticalPanel` stays schematic | `776cd2a`; "What a real vertical render still needs" in `ui-qt/README.md` |
+| Multiview/projector rendering and projector windows | Absent; the panel edits the `ferrous.multiview/1` config and draws the geometry | `c584267`, P1-6 |
+| Hotkey record-a-chord capture | **In progress in the working tree**: `ui-qt/hotkeysbridge.{h,cpp}` plus the Settings/Hotkeys QML (`SettingsDialog.qml`, `SettingsField.qml`, `Main.qml`, new `HotkeyListField.qml`) are modified at HEAD `71eb427` (capture object, `resolveChord`, row transforms). Committed state is the typed Keys field + read-only registration panel | `ff220f5`; `git status ui-qt` |
+| Soundboard audio playback and file picker | Absent (stub store) | `a3363b7` |
+| Tray, update check, crash-reporter UI, OS file drop/drag-out, image clipboard | Absent from `ui-qt` (tree search at HEAD) | §4 rows below |
+
+### 1.2 View menu and toolbar (actual entries)
+
+`ui-qt/Toolbar.qml` is the whole chrome: a read-only SCENE label, the theme/glass buttons, the
+View menu, LAYOUT Save/Restore/Reset, the child-HWND toggle, and Record/Stream buttons bound to
+the Controls slots.
+
+| Entry | Action | State / evidence |
+|---|---|---|
+| Settings… | Opens `SettingsDialog.qml`: 8 schema tabs + Hotkeys (with the registration panel) + Remote control | `42cb817`, `ff220f5`, `2d4deb3` |
+| Setup & Benchmark… | `SetupDialog.qml`: bounded auto-tune sweep, recommendation, Apply | `34c0ad4` (ABI `65980b3`) |
+| Pre-flight checks… | `PreflightDialog.qml`: five checks with safe fixes | `a6ece0a` |
+| Import from OBS… | `ObsImportDialog.qml`: preview, confirm, separate profile apply | `a6ece0a` |
+| Save diagnostics… | `DiagnosticsDialog.qml`: consent preview, one local zip, never uploads | `a6ece0a` |
+| Browser dock / Soundboard dock / TikTok LIVE dock / TikTok LIVE Chat dock / VST3 plugin dock / Filters dock / Multiview / projectors dock / Vertical canvas dock | Open or focus the matching closed dock; the check state follows `isOpen` | `Main.qml:113-123`, `Main.qml:215-241` |
+| Open in external browser | Disabled placeholder in the View menu; **no handler** | `Toolbar.qml:377-380` (`enabled: false`) |
+| LAYOUT Save / Restore / Reset | `DockLayoutController` save, validated restore with rollback, reset to the startup default | `d52ac10`; "Persistence envelope" in `ui-qt/README.md` |
+| Child HWND fallback | Switches the Preview to the native child-HWND swapchain (shared texture paused) | `PreviewController`; `ui-qt/README.md` "Preview paths" |
+| Record / Stop record, Stream / End stream | Same `ControlsBridge` slots as the Controls dock | `73b229f`, `34c0ad4` |
+| Graphite / Studio Glass / Broadcast; S / L / F | Theme and glass-level **buttons** (S/L/F are labels, not keyboard shortcuts) | `Toolbar.qml:202-252`; `1`/`2`/`3` and `Ctrl+,` are the shortcuts |
+
+First-run migration is not a menu entry: `FirstRunDialog.qml` opens once when a legacy profile is
+found, and Settings → "Migrate from the classic app…" re-runs it (`af60515`).
 
 ## 2. Widgets and interactions
 
@@ -102,23 +165,23 @@ QML expression:
 
 ## 4. Platform features
 
-| Feature | Current implementation | Qt plan / risk |
-|---|---|---|
-| WebView2 docks | `wry` child HWND positioned over the dock; z-order handled by `covered()`; hidden when menus/floats overlap; one shared profile (`app/src/webdock.rs:22-43`, `142-238`) | Prefer `QtWebEngine` (composites in-process rather than a WebView2 child HWND; verify on the target Qt) or QtWebView/WebView2 (native child, same z-order problem). Packaging size, sign-in profile, DPI and focus are the risks |
-| Projector window | Immediate egui viewport, double-click fullscreen, cursor hidden, Esc exits (`app.rs:2150-2203`) | QML `Window` on chosen `Screen`, `visibility: FullScreen`; preview texture sharing (risk 3) |
-| Source projector | Same pattern, one source at a time (`app.rs:2340-2409`) | `Window` + `Image`; engine source view already exists (`Engine::source_view`) |
-| Multiview | Separate window, 2-4 column scene grid, click to switch, starts non-live sources (`app.rs:2411-2529`) | `Window` + `GridView` + per-scene textures; expensive (many previews) |
-| VST3 editor | Plugin creates its own native HWND on its own thread (`app/vst3_ui.rs:264-275`; `crates/ferrous-vst3/src/editor.rs:100-180`) | Keep as top-level native window; do not embed in QML; watch focus/z-order/DPI |
-| TikTok LIVE + chat | App wrapper (`app/tiktok.rs:16-31`); panel UI lives inside `ferrous-tiktok` with egui (`dock.rs:601+`) | Rewrite panel/chat UI; keep auth/room service. Split the crate's `egui` feature before deleting it |
-| Remote control | obs-websocket-compatible server (`app/remote.rs:30-90`), UI in Settings (`settings_ui.rs:1436-1470`) | Reuse `ferrous-remote`; reimplement the adapter that calls `FerrousApp` methods (`remote.rs` is UI-coupled) |
-| Global hotkeys | `global-hotkey` manager, press/release events, re-register on change (`app/hotkeys.rs:16-89`) | Reuse manager; replace egui repaint wake with a Qt signal/`invokeMethod`; hold-pad release semantics must survive |
-| Tray | none found | Not a parity item; add `QSystemTrayIcon` only as a new feature |
-| Update check | GitHub API on a thread, result as toast (`app/update.rs:39-140`), Help menu entry (`app.rs:1258-1261`) | Reuse fetch logic; replace toast/presentation |
-| Crash/logging | Panic hook + native crash log, rotated `ferrous-studio.log` (`main.rs:60-90`, `app/crash.rs:9-145`) | Reuse unchanged in the Rust host process |
-| Diagnostics | Zip of log, redacted settings, monitors/encoders (`app/diagnostics.rs:33+`; Help menu `app.rs:1250-1256`) | Reuse; expose via bridge command |
-| Drag-out / drop-in | Not implemented (only dock-tab and in-app canvas/fader drags) | No port; if added, `QDrag`/`DropArea` |
-| Clipboard images | Not implemented; `Event::Copy`/`Paste` only for source/filters (`app.rs:1831-1853`) | Text clipboard via Qt; images are new work |
-| Accessibility / keyboard | eframe `accesskit` feature (root `Cargo.toml:68`); manual `WidgetInfo` for hand-painted rows (`app.rs:1600-1611`), focus rings (`widgets.rs:172-177`), source-list Enter/Space/arrows (`app.rs:1641-1670`), palette/settings shortcuts (`app.rs:7008-7013`) | QML `Accessible.name/role/description`, explicit focus chain, `Keys` handlers on custom items; audit with Narrator. Custom-painted canvas/fader/strip need accessible values |
+| Feature | Current implementation (egui) | Qt plan / risk | Qt shell status (HEAD `71eb427`) |
+|---|---|---|---|
+| WebView2 docks | `wry` child HWND positioned over the dock; z-order handled by `covered()`; hidden when menus/floats overlap; one shared profile (`app/src/webdock.rs:22-43`, `142-238`) | Prefer `QtWebEngine` (composites in-process rather than a WebView2 child HWND; verify on the target Qt) or QtWebView/WebView2 (native child, same z-order problem). Packaging size, sign-in profile, DPI and focus are the risks | **Landed, not as planned:** C++ `WebViewHost` over WebView2 with the airspace guard (`cecc4e6`, `03bcfcb`); `wry` remains the production target (`QT-DECISIONS.md`, `ui-qt/README.md`) |
+| Projector window | Immediate egui viewport, double-click fullscreen, cursor hidden, Esc exits (`app.rs:2150-2203`) | QML `Window` on chosen `Screen`, `visibility: FullScreen`; preview texture sharing (risk 3) | **Absent**; only projector *targets* are edited in the Multiview dock (`c584267`), P1-6 |
+| Source projector | Same pattern, one source at a time (`app.rs:2340-2409`) | `Window` + `Image`; engine source view already exists (`Engine::source_view`) | **Absent** |
+| Multiview | Separate window, 2-4 column scene grid, click to switch, starts non-live sources (`app.rs:2411-2529`) | `Window` + `GridView` + per-scene textures; expensive (many previews) | **Config/geometry preview only** (`c584267`, ABI `1959504`); no compositor, no window (P1-6) |
+| VST3 editor | Plugin creates its own native HWND on its own thread (`app/vst3_ui.rs:264-275`; `crates/ferrous-vst3/src/editor.rs:100-180`) | Keep as top-level native window; do not embed in QML; watch focus/z-order/DPI | **Landed** (`5377228`): plugin-owned editor in a Win32 child HWND clipped to the placeholder, reparented on float; scan-cache ABI `b23b901` is not yet resolved by `vst3bridge.cpp` (it still calls `ferrous_vst3_scan_json`) |
+| TikTok LIVE + chat | App wrapper (`app/tiktok.rs:16-31`); panel UI lives inside `ferrous-tiktok` with egui (`dock.rs:601+`) | Rewrite panel/chat UI; keep auth/room service. Split the crate's `egui` feature before deleting it | **Landed:** service split `f1ebbd4`, docks `0e3057c`, `3fd7f05` |
+| Remote control | obs-websocket-compatible server (`app/remote.rs:30-90`), UI in Settings (`settings_ui.rs:1436-1470`) | Reuse `ferrous-remote`; reimplement the adapter that calls `FerrousApp` methods (`remote.rs` is UI-coupled) | **Landed** (`2d4deb3`): `remotebridge` + dispatcher over the real FFI, Settings → Remote control; `ws://` only, studio ops 205, unknown types 204 |
+| Global hotkeys | `global-hotkey` manager, press/release events, re-register on change (`app/hotkeys.rs:16-89`) | Reuse manager; replace egui repaint wake with a Qt signal/`invokeMethod`; hold-pad release semantics must survive | **Registration/dispatch landed** (`ff220f5`, staged `fa30342`); `RegisterHotKey` has no key-up, so a Hold pad is one-shot. Record-a-chord capture is **in progress in the working tree** |
+| Tray | none found | Not a parity item; add `QSystemTrayIcon` only as a new feature | **Absent** (tree search) |
+| Update check | GitHub API on a thread, result as toast (`app/update.rs:39-140`), Help menu entry (`app.rs:1258-1261`) | Reuse fetch logic; replace toast/presentation | **Absent** from `ui-qt` (tree search); `ferrous-update-ffi` exists but is not staged by `package-qt.ps1` |
+| Crash/logging | Panic hook + native crash log, rotated `ferrous-studio.log` (`main.rs:60-90`, `app/crash.rs:9-145`) | Reuse unchanged in the Rust host process | **Log file landed** (`515c6c0`) and the diagnostics tail is wired (`6bcce9b`); no crash-reporter UI in `ui-qt` |
+| Diagnostics | Zip of log, redacted settings, monitors/encoders (`app/diagnostics.rs:33+`; Help menu `app.rs:1250-1256`) | Reuse; expose via bridge command | **Landed** (`a6ece0a`): consent preview + one local zip, never uploads |
+| Drag-out / drop-in | Not implemented (only dock-tab and in-app canvas/fader drags) | No port; if added, `QDrag`/`DropArea` | **Absent** (no `DropArea` in `ui-qt/*.qml`) |
+| Clipboard images | Not implemented; `Event::Copy`/`Paste` only for source/filters (`app.rs:1831-1853`) | Text clipboard via Qt; images are new work | **Absent** |
+| Accessibility / keyboard | eframe `accesskit` feature (root `Cargo.toml:68`); manual `WidgetInfo` for hand-painted rows (`app.rs:1600-1611`), focus rings (`widgets.rs:172-177`), source-list Enter/Space/arrows (`app.rs:1641-1670`), palette/settings shortcuts (`app.rs:7008-7013`) | QML `Accessible.name/role/description`, explicit focus chain, `Keys` handlers on custom items; audit with Narrator. Custom-painted canvas/fader/strip need accessible values | **Partial:** `Accessible.*` only in `SoundboardPad.qml` (5 uses); no Narrator/keyboard audit. **Unverified** beyond the tree search |
 
 ## 5. Effort and risk
 
@@ -134,17 +197,26 @@ Phases (S ≤ 1 week, M 2-4 weeks, L 6-10 weeks, one dev, excludes engine change
 | 5. Extras | Stats/Performance charts, Soundboard, TikTok + chat rewrite, browser docks, VST3, remote, update, diagnostics, accessibility pass | M-L |
 | 6. Polish/cutover | Glass shader/shadows, DPI/zoom, IME, table/list performance, parity QA, packaging, feature flag | M |
 
+**Phase status at HEAD `71eb427`:** 0 and 1 are done (`c07e209` FFI, `d52ac10` dock host + versioned
+persistence, now schema v10); 2 is done for Scenes/Sources/Controls/Mixer/Properties (`c792658`,
+`73b229f`, `6bcce9b`); 3 is **partial** — Preview is live, but canvas editing/Studio Mode/projectors
+are absent and Vertical is schematic (`776cd2a`); 4 is done for Settings, Add Source, Filters,
+Pre-flight, Setup/auto-tune, OBS import, migration and hotkey list (hotkey *capture* is in
+progress); 5 is done for Stats/Performance, VST3, TikTok, browser, remote, diagnostics, with
+Soundboard audio and accessibility still open; 6 is partial — the parity theme/GlassBackdrop and
+packaging exist (`3110309`), while DPI/IME, the accessibility pass and parity QA remain.
+
 Top 10 risks:
 
-1. **No Rust↔C++ boundary exists.** No `cdylib`/C ABI in the app or engine (only plugin ABI in `ferrous-plugin-api`); `Engine::start` owns threads and `FerrousApp` owns `Settings`/state. Decide opaque-handle C ABI vs local IPC in Phase 0; otherwise everything slips.
+1. **Rust↔C++ boundary (resolved).** The original risk was that no `cdylib`/C ABI existed. `crates/ferrous-ffi` now exposes it and the Qt shell loads the DLL (`c07e209`); 14 further panel/dialog cdylibs are staged by `package-qt.ps1` (`docs/QT-ENGINE-ABI.md`). The remaining boundary work is a Link/audio panel and the P1-6 renderer, not the ABI.
 2. **Dock persistence/migration.** RON tree + anchors + named layouts + `layout_rev` + `advanced_layout` (`layout.rs:180-258`) do not map directly to KDDockWidgets JSON. Dropping saved user layouts is a visible regression; write converters and golden tests.
-3. **Preview texture interop.** Engine gives CPU RGBA (`PreviewFrame`, `ferrous-engine/src/lib.rs:260-265`) or a wgpu `WindowPreview` texture (`249-258`; registration `app.rs:8264-8289`). Qt RHI needs a D3D11/12 shared handle or CPU copy; 1080p/1440p readback at 60 fps is costly, and projector + multiview multiply surfaces.
+3. **Preview texture interop (resolved for the program canvas).** The shell imports the engine's shared D3D12 preview ring into the Qt D3D11 RHI (`f49f2c9`, consumer-fence fix `6280c58`); CPU readback is no longer the production path. A second ring/slot for vertical, projector and multiview is still open (risk 3's multiplication problem moved there, not away).
 4. **List/table performance and live models.** Scenes/sources/stats/perf were immediate-mode lists; QML delegates must not rebuild models per frame. Use fixed-height virtualised views, role-based updates, and throttle stats/perf to 4 Hz/250 ms as today.
 5. **Mixer painting/animation.** Meters, gradients, hatching and ballistics (`mixer.rs:191-510`, `928-982`) at 30 fps. QML `Canvas` will not hold up; use a custom `QQuickItem`/`QSGGeometryNode` or cached `QQuickPaintedItem`.
-6. **WebView2/WebEngine z-order and packaging.** The current code exists solely to hide a native child window behind egui layers (`webdock.rs:1-7`). QtWebEngine generally composites in-process rather than using a WebView2 child HWND (verify on the target Qt) but adds Chromium size/security surface; QtWebView brings the same z-order work plus a WebView2 runtime dependency.
-7. **VST3 native editors.** Plugins create top-level HWNDs on their own threads; Qt parenting/focus/DPI can break them. Keep them owned by the plugin, outside the Qt window tree, and test open/close/focus loops.
+6. **WebView2/WebEngine z-order and packaging (decided).** The shell kept a native child HWND and implemented a C++ `WebViewHost` over WebView2 (`cecc4e6`, `03bcfcb`); `QT-DECISIONS.md` keeps `wry` as the production target. The airspace rule still holds: no QML overlay, tooltip or in-scene popup can cover the page, and the page is hidden behind root overlays.
+7. **VST3 native editors (landed).** The plugin's editor is a Win32 child HWND clipped to the placeholder, reparented on float, with DPI/focus handled (`5377228`). It remains outside the Qt scene graph, so the documented clipping/focus limits stay.
 8. **Menus, tooltips, popups across floating docks.** 94 tooltips, 25 menu buttons, 11 context menus; QML popups need the right transient parent and must close when a dock floats or a window loses focus. KDDockWidgets' window stack complicates this.
-9. **IME, shortcuts and accessibility.** Global hotkeys plus text entry (search, keys, JSON, stream key), CJK IME and custom-painted rows. egui's AccessKit integration disappears; QML accessibility/focus must be designed in, not bolted on.
+9. **IME, shortcuts and accessibility.** Global hotkeys registered and dispatched (`ff220f5`), with record-a-chord capture in progress in the working tree; `RegisterHotKey` has no key-up, so Soundboard Hold pads are one-shot. Text entry (search, keys, JSON, stream key), CJK IME and QML accessibility remain a design pass, not a port.
 10. **Theme fidelity vs GPU cost.** Full-screen backdrop + translucent panels + shadows + gradients + 3 shells + zoom 0.85-2.0. Recursive blur/shadows can be slower than the egui meshes; cache the static backdrop, limit effects, and test at 125/150/200% DPI.
 
 ## 6. Reuse vs rewrite
@@ -163,5 +235,14 @@ Rewrite in QML/C++:
 - `icons.rs`: port the 13 vector glyphs to SVG or a `QQuickPaintedItem`; emoji labels need replacement or font coverage.
 - `ferrous-tiktok`: split service/auth/room logic from `dock.rs` UI; rewrite `TikTokDock::ui` and `LiveChat::ui`.
 - `layout::serialize/parse` RON: either keep a small Rust helper exposed over the bridge or port the schema; do not silently discard existing layouts.
+
+**What actually happened:** the Rust reuse held (the engine crates and settings schema are unchanged); the
+"rewrite" list is now mostly written — Scenes/Sources/Controls/Mixer/Properties/Stats/Performance,
+VST3 (native editor rather than a QML body), TikTok, browser, Settings, Filters, Setup/auto-tune,
+pre-flight, OBS import, diagnostics, migration, remote and hotkeys all exist in `ui-qt`. Still
+unwritten from the list: canvas editing/Studio Mode, projector/source-projector/multiview windows,
+Soundboard audio, and the accessibility/IME pass. `layout::serialize/parse` was replaced by the
+KDDW envelope (`d52ac10`) with the migration plan reporting the old layout rather than applying it
+(`af60515`).
 
 Suggested port order for parity: shell/theme → Scenes/Sources/Controls → Mixer → Canvas → Properties + source windows → Settings → Stats/Performance → Soundboard → dialogs/wizards → browser docks → TikTok → accessibility/IME polish.
