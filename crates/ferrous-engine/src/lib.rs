@@ -986,10 +986,29 @@ const QUEUED_SAVE_SETTLE: Duration = Duration::from_millis(1500 * REPLAY_SEGMENT
 struct QueuedReplaySave {
     /// Set when the restarted ring first exists: the save runs after it has filled for a moment.
     not_before: Option<Instant>,
+    /// When to stop waiting for the restarted ring's first segment and report a real error.
+    give_up_at: Option<Instant>,
     /// Writes the clip(s) from the restarted ring (and the vertical ring, when there is one).
     run: Box<dyn FnOnce(PathBuf, Option<PathBuf>) + Send>,
     /// Reports that the save will never run (the buffer was stopped or could not come back).
     cancel: Box<dyn FnOnce(String) + Send>,
+}
+
+/// How long a queued Save keeps waiting for the restarted ring's first segment before it reports
+/// that no clip could be written. Longer than a segment plus the encoder's start, short enough that
+/// the UI's completion is not left hanging.
+const QUEUED_SAVE_GIVE_UP: Duration = Duration::from_secs(25);
+
+/// Whether the ring has written a segment: `save_replay` concatenates `.ts` files, so this is the
+/// exact condition for a clip to exist.
+fn ring_has_segment(dir: &std::path::Path) -> bool {
+    std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .filter_map(|e| e.ok())
+                .any(|e| e.path().extension().is_some_and(|x| x == "ts"))
+        })
+        .unwrap_or(false)
 }
 
 /// What the supervisor does with a queued Save on this pass.
@@ -1018,20 +1037,47 @@ fn take_due_replay_save(o: &mut Outputs, now: Instant) -> QueuedSaveStep {
         return QueuedSaveStep::Wait;
     }
     let vdir = o.replay_vertical.as_ref().map(|(_, d)| d.clone());
-    let Some(queued) = o.replay_queued_save.as_mut() else {
-        return QueuedSaveStep::Wait;
-    };
-    match queued.not_before {
-        None => {
-            queued.not_before = Some(now + QUEUED_SAVE_SETTLE);
-            QueuedSaveStep::Wait
+
+    // Decide with a short borrow, so taking the queued save afterwards does not fight it.
+    let decision = {
+        let Some(queued) = o.replay_queued_save.as_mut() else {
+            return QueuedSaveStep::Wait;
+        };
+        match queued.not_before {
+            None => {
+                queued.not_before = Some(now + QUEUED_SAVE_SETTLE);
+                queued.give_up_at = Some(now + QUEUED_SAVE_GIVE_UP);
+                QueuedSaveStep::Wait
+            }
+            Some(due) if now < due => QueuedSaveStep::Wait,
+            Some(_) => {
+                // The restart's encoder writes its first `.ts` a moment after the output starts;
+                // `save_replay` concatenates those files, so "no file yet" would make the clip
+                // fail with "the replay buffer is empty". Wait for the first segment instead.
+                let has_clip =
+                    ring_has_segment(&dir) && vdir.as_ref().is_none_or(|d| ring_has_segment(d));
+                if has_clip {
+                    QueuedSaveStep::Run(
+                        o.replay_queued_save
+                            .take()
+                            .expect("checked above that a save is queued"),
+                        dir,
+                        vdir,
+                    )
+                } else if queued.give_up_at.is_some_and(|at| now >= at) {
+                    QueuedSaveStep::Cancel(
+                        o.replay_queued_save
+                            .take()
+                            .expect("checked above that a save is queued"),
+                    )
+                } else {
+                    queued.not_before = Some(now + Duration::from_millis(250));
+                    QueuedSaveStep::Wait
+                }
+            }
         }
-        Some(due) if now < due => QueuedSaveStep::Wait,
-        Some(_) => match o.replay_queued_save.take() {
-            Some(queued) => QueuedSaveStep::Run(queued, dir, vdir),
-            None => QueuedSaveStep::Wait,
-        },
-    }
+    };
+    decision
 }
 
 /// Everything a replay save needs besides the ring directories, so it can run now or later.
@@ -2864,6 +2910,7 @@ impl Control {
                 let cancel_events = events.clone();
                 o.replay_queued_save = Some(QueuedReplaySave {
                     not_before: None,
+                    give_up_at: None,
                     run: Box::new(move |dir, vdir| spawn_replay_save(job, dir, vdir)),
                     cancel: Box::new(move |why| {
                         let _ = cancel_events
@@ -6169,7 +6216,7 @@ fn supervise(shared: &Arc<Shared>, audio: &Arc<AudioEngine>) {
         QueuedSaveStep::Wait => {}
         QueuedSaveStep::Run(queued, dir, vdir) => (queued.run)(dir, vdir),
         QueuedSaveStep::Cancel(queued) => {
-            (queued.cancel)("the replay buffer could not be restarted".into())
+            (queued.cancel)("the replay buffer did not produce a clip after restarting".into())
         }
     }
     let mut starts: Vec<Restart> = Vec::new();
@@ -6790,6 +6837,7 @@ mod queued_save_tests {
         (
             QueuedReplaySave {
                 not_before: None,
+                give_up_at: None,
                 run: Box::new(|_, _| {}),
                 cancel: Box::new(move |_| flag.store(true, Ordering::Relaxed)),
             },

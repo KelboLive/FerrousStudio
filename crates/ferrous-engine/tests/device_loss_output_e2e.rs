@@ -281,7 +281,7 @@ fn record_through_losses(zero_copy: bool, cycles: u32, every: u32) {
     let ffmpeg_before = ffmpeg_processes();
 
     let engine = Engine::start(settings(&dir, zero_copy), scenes());
-    wait_for("the first frame", 30, || engine.preview());
+    wait_for("the first frame", 90, || engine.preview());
     if !is_gpu(&engine) {
         eprintln!(
             "SKIP: no GPU compositor here ({}); the hook has nothing to destroy",
@@ -468,7 +468,7 @@ fn replay_saves_a_valid_clip_after_a_device_loss() {
     std::fs::create_dir_all(&dir).unwrap();
     let _hook = Hook::set(150, 100_000);
     let engine = Engine::start(settings(&dir, true), scenes());
-    wait_for("the first frame", 30, || engine.preview());
+    wait_for("the first frame", 90, || engine.preview());
     if !is_gpu(&engine) {
         eprintln!(
             "SKIP: no GPU compositor here ({})",

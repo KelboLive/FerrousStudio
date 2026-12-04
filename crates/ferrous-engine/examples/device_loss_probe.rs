@@ -65,7 +65,7 @@ fn announce(label: &str, secs: u64, engine: &ferrous_engine::Engine) {
 
 /// What this process holds: kernel handles and dedicated video memory, in the same units the
 /// acceptance uses (`Get-Process`.HandleCount; the GPU process-memory counter).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Usage {
     handles: u32,
     threads: u32,
@@ -173,7 +173,33 @@ fn main() {
         }
     }
     announce("PROBE-BASELINE", hold_secs, &engine);
-    let baseline = sample();
+    // A compositor allocates its caches, the preview ring and the capture path lazily over the
+    // first seconds; a baseline read then is cold and makes every rebuild look like it leaked
+    // (the rebuild path is what touches those resources). Wait until the process stops moving
+    // (three identical readings a second apart, at most 30 s) so the baseline is the steady
+    // state the rebuilds return to.
+    let mut prev = sample();
+    let mut stable = 0;
+    let settled = Instant::now();
+    while stable < 3 && settled.elapsed() < Duration::from_secs(30) {
+        std::thread::sleep(Duration::from_secs(1));
+        let now = sample();
+        if now.is_some() && now == prev {
+            stable += 1;
+        } else {
+            stable = 0;
+            prev = now;
+        }
+    }
+    if let Some(p) = prev {
+        println!(
+            "PROBE-WARM steady state: handles={} threads={} vram={:.1} MB",
+            p.handles,
+            p.threads,
+            p.mb()
+        );
+    }
+    let baseline = prev;
     if let Some(b) = baseline {
         println!(
             "PROBE-RESOURCES baseline: handles={} threads={} vram={:.1} MB",
