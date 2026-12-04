@@ -270,6 +270,11 @@ A skip is not a pass. If the matrix reports a source unavailable, the release no
 - **Pointer injection is synthetic.** It uses relative `SendInput`, not a physical mouse; some protected/elevated apps ignore it. If the cursor does not move, the script stops and prints the manual steps.
 - **A debug build does not write `ferrous-studio.log`.** Use a release build, or `-RedirectStderr` with the matrix. Never redirect stderr over a release build's own log.
 - **A/V delta is a duration check, not a lip-sync check.** For perceptual sync, play the file at a known marker and confirm the tone/visual alignment; the soak's generated 440 Hz tone is there for that follow-up.
+
+## Keeping the machine healthy
+
+`pwsh -File tools/clean.ps1` is a dry run that lists `target\debug`/`ci-test`, WER crash dumps, stale `target\qt-package-*` and `%TEMP%\ferrous-*`/`opencode-*` scratch older than `-OlderThanDays` (default 1) — `-Apply` deletes them, it never touches `release/`, `dist/` or any repo path outside `target/`, and on 2026-12-04 it reclaimed 2.20 GB on C: (21.41 → 23.61 GB free).
+
 ## Beta hardware validation day (Qt shell)
 
 One session at the PC; none of this can be automated. Run it against the **packaged** build
