@@ -1,0 +1,19 @@
+[package]
+name = "ferrous-preflight-ffi"
+description = "C ABI for the Qt Setup wizard's pre-flight checks (FFmpeg, encoders, ingest, disk, OBS host)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "ferrous_preflight_ffi"
+# cdylib: the Qt shell loads ferrous_preflight_ffi.dll. staticlib/rlib keep the crate linkable from
+# Rust tests and from a future fully static shell.
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+# Standard library only for networking, files and processes: no engine, GPU or Windows API of its own.
+[dependencies]
+anyhow.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true

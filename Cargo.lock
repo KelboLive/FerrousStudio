@@ -2048,6 +2048,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrous-preflight-ffi"
+version = "1.1.6"
+dependencies = [
+ "anyhow",
+ "log",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ferrous-remote"
 version = "1.1.6"
 dependencies = [
