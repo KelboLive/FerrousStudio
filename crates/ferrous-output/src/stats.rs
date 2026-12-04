@@ -155,7 +155,10 @@ impl OutputStats {
         self.fail_classified(FailureClass::Unknown, why);
     }
 
-    /// Records the first failure. A non-`Unknown` `class` wins over the message heuristic.
+    /// Records the first failure. `class` is a hint from the call site (a full queue means disk for
+    /// a file and network for a stream); a precise cause in FFmpeg's own message wins over it, so a
+    /// file output that died because the encoder is missing is reported as `Encoder`, not `Disk`.
+    /// The hint is used only when the message says nothing recognisable.
     pub fn fail_classified(&self, class: FailureClass, why: &str) {
         let mut error = self.error.lock();
         if error.is_none() {
@@ -165,10 +168,11 @@ impl OutputStats {
             } else {
                 format!("{why}: {detail}")
             };
-            let class = if class == FailureClass::Unknown {
-                classify_failure(&message)
-            } else {
+            let detected = classify_failure(&message);
+            let class = if detected == FailureClass::Unknown {
                 class
+            } else {
+                detected
             };
             *self.failure_class.lock() = Some(class);
             *error = Some(message);
@@ -292,8 +296,10 @@ impl OutputStats {
 
 /// Classifies an FFmpeg or output error message into the four retry-relevant buckets.
 ///
-/// The order matters: device/GPU errors mention "encoder" too, and an output *URL* can contain a
-/// disk-looking path, so the most specific family is checked first.
+/// The order matters: device/GPU errors mention "encoder" too, and a message that fails to open
+/// the *output* may be an encoder error ("Error opening output files: Encoder not found") just as
+/// often as a disk one, so the encoder's own markers are checked before the broad output-path
+/// ones. The most specific family wins.
 pub fn classify_failure(message: &str) -> FailureClass {
     const DEVICE: &[&str] = &[
         "device not found",
@@ -417,10 +423,10 @@ pub fn classify_failure(message: &str) -> FailureClass {
         FailureClass::Device
     } else if has(NETWORK) {
         FailureClass::Network
-    } else if has(DISK) {
-        FailureClass::Disk
     } else if has(ENCODER) {
         FailureClass::Encoder
+    } else if has(DISK) {
+        FailureClass::Disk
     } else {
         FailureClass::Unknown
     }
@@ -521,7 +527,23 @@ mod tests {
             classify_failure("Error initializing output stream 0:0 -- Conversion failed!"),
             FailureClass::Encoder
         );
+        // FFmpeg reports a missing encoder while "opening the output": the encoder, not the disk.
+        assert_eq!(
+            classify_failure("Error opening output files: Encoder not found"),
+            FailureClass::Encoder
+        );
         assert_eq!(classify_failure("something odd"), FailureClass::Unknown);
+    }
+
+    /// The call-site hint (a stalled file pipe means "disk") must not mask a precise cause in
+    /// FFmpeg's message: a recording that died because the encoder is missing is `Encoder`.
+    #[test]
+    fn a_precise_message_beats_the_stall_hint() {
+        let s = OutputStats::default();
+        s.ingest_line("Error opening output files: Encoder not found");
+        s.fail_classified(FailureClass::Disk, "FFmpeg stopped accepting video");
+        assert_eq!(s.failure_class(), Some(FailureClass::Encoder));
+        assert!(s.failure().unwrap().message.contains("Encoder not found"));
     }
 
     #[test]

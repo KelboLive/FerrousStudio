@@ -91,6 +91,55 @@ change, so the epoch is only checked against hosts that echo it.
   for surviving FFmpeg outputs (today only a compile-time `-force_key_frames`).
 - Decision needed: recording segments on recovery vs ≤keyint wait.
 
+**M3 result (2026-12-04, uncommitted).** The owner's decision is implemented: a recoverable failure
+restarts into a **new segment**, never an append or overwrite.
+
+- **Record.** The failed output is retired off the render thread and its file is not touched again.
+  Restarts use the existing 1/2/4/8 s backoff (bounded: 5 attempts), reset after 30 s healthy.
+  Each attempt writes `… (recovered).mkv`, then `… (recovered 2).mkv`, …; the name comes from the
+  originally configured path (`ferrous_output::recovered_recording_path` skips anything already on
+  disk, including a partial file from a failed start). `EngineStatus.recording_path` and the event
+  carry the real path. File recordings now pass `-flush_packets 1`, so a hard-killed FFmpeg leaves
+  the packets it already produced instead of an empty buffer.
+- **Replay.** A restart opens a fresh generation directory (`replay-<pid>-r2`, …) and removes the
+  old ring only after its FFmpeg exited: a new segment is inherent to a ring, and no old segment is
+  reused. `save_replay` during the gap reports "restarting" instead of a stale clip.
+- **Stream.** Unchanged reconnect logic; a restarted zero-copy output calls
+  `Output::request_keyframe()` after it is live. The zero-copy path now installs a
+  `KeyframeControl` built from `Consumer::keyframe_handle()`, so the request reaches the shared
+  session's `SessionControl::force_keyframe` (`NV_ENC_PIC_FLAG_FORCEIDR`, already wrapped in
+  `ferrous-nvenc`; no new binding was needed). The FFmpeg-process path needs none: its new process
+  starts on an IDR.
+- **Classification.** The event reuses `FailureClass` (device/network/disk/encoder/unknown). The
+  call-site "stalled pipe" hint now loses to a precise FFmpeg message (a missing encoder named in
+  "Error opening output files: Encoder not found" is `Encoder`, not `Disk`), and a file pipe that
+  dies without a message is `Unknown` rather than `Disk`. `is_recoverable` stops once for bad paths,
+  full disks and unsupported codecs; unknown/device/network/transient-disk/re-init encoder failures
+  retry, bounded.
+
+Measured by `cargo test -p ferrous-engine --test output_recovery_e2e` (real engine + real FFmpeg,
+failure = `taskkill /F` of that output's process, serial run):
+
+| What | Measured |
+|---|---|
+| Record failure → recovery | 1.46 s for attempt 1 (1 s step), 2.57 s for attempt 2 (2 s step); names `… (recovered).mkv` / `… (recovered 2).mkv`; events name both paths |
+| Failed file preserved | snapshot taken after the failure is byte-identical after both recoveries; `-flush_packets 1` left 789 bytes in the hard-killed segment |
+| Recovered segment valid | `ffprobe -count_frames`: 66 frames, 2.25 s, no parse error (stopped gracefully) |
+| Replay restart | one event with the class; new ring clip saved and probed: 120 frames, 4.02 s |
+| Non-recoverable | unknown encoder: exactly one `Recording stopped (encoder) … not restarting`, no process, no recovered file, no retry after 4 s |
+| IDR | `Output::request_keyframe` forwards to the installed encoder control (1 call, counter 1); `Consumer::keyframe_handle` reaches `force_keyframe` after the consumer moved to its drain thread |
+
+No GPU measurement: M3 adds no pass, texture or read-back. The recovery path only runs after a
+failure; in steady state it is the same push/queue code. §7 holds: restarts run off the render
+thread, the outputs lock is never held across a start, queues/attempts are bounded, and the failed
+file is never read back or copied.
+
+Deferred: joining recovered segments into one file (FFmpeg concat), a UI banner for "recovering"
+beyond `OutputStatus.reconnecting`/`recording_path`, retrying a **stopped-by-policy** recording from
+the UI, and the real NVENC hardware run of the forced IDR (the encoder-side
+`force_keyframe`/FORCEIDR path is asserted without a GPU, and the next hardware session will show
+the first packet after a restart is an IDR).
+
 ### M4 — shared-texture plugin frames
 
 - Host owns a shareable D3D11 texture + shared fence; libobs textures are not shareable, so
@@ -104,7 +153,8 @@ change, so the epoch is only checked against hosts that echo it.
 
 - Render thread: heartbeat atomic per loop; panic/`is_finished` detection; stop+join with timeout;
   respawn max 3/60 s with 1/2/4 s backoff.
-- Outputs: stream already reconnects (5 s); add record/replay with backoff.
+- Outputs: stream reconnects (5 s); record/replay restart with 1/2/4/8 s backoff into a new
+  segment/ring (M3, done).
 - Plugin host: M1 backoff; reset after 30 s healthy.
 - Never block the render thread; bounded queues; fences not sleeps.
 

@@ -451,6 +451,19 @@ impl Consumer {
         self.hub.request_keyframe();
     }
 
+    /// A cloneable handle to this session for keyframe requests from the output's control path.
+    ///
+    /// The [`Consumer`] itself is moved into the output's drain thread, where it cannot be reached
+    /// when a recording/stream is restarted; the handle keeps only the session hub, so a restarted
+    /// output can force an IDR immediately instead of waiting for the next natural keyframe. It is
+    /// cheap to clone and safe to hold after the consumer detached (the request then finds no
+    /// session and does nothing).
+    pub fn keyframe_handle(&self) -> KeyframeHandle {
+        KeyframeHandle {
+            hub: Arc::clone(&self.hub),
+        }
+    }
+
     /// Leave the session. The last consumer to detach stops and closes it.
     pub fn detach(mut self) {
         self.detached = true;
@@ -463,6 +476,32 @@ impl Drop for Consumer {
         if !self.detached {
             self.hub.detach(self.slot.id);
         }
+    }
+}
+
+/// A cloneable handle to a shared session's keyframe control, for an output's restart path.
+///
+/// Obtained from [`Consumer::keyframe_handle`] before the consumer moves to the drain thread.
+/// Requests go through the hub to the encoder's `force_keyframe` (NVENC `FORCEIDR`), so the next
+/// encoded picture is an IDR. A session that has already closed ignores it.
+#[derive(Clone)]
+pub struct KeyframeHandle {
+    hub: Arc<ConsumerHub>,
+}
+
+impl KeyframeHandle {
+    /// Makes the next encoded picture of the session an IDR.
+    pub fn request_keyframe(&self) {
+        self.hub.request_keyframe();
+    }
+}
+
+impl fmt::Debug for KeyframeHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeyframeHandle")
+            .field("hash", &self.hub.hash)
+            .field("closed", &self.hub.is_closed())
+            .finish()
     }
 }
 
@@ -673,6 +712,11 @@ impl ConsumerHub {
     }
 
     fn request_keyframe(&self) {
+        // A closed session has no encoder left to ask (its last consumer detached and the session
+        // is stopping). Checking keeps a late restart from poking a stopped encoder.
+        if self.state.lock().closed {
+            return;
+        }
         if let Some(control) = self.control.lock().as_ref().and_then(Weak::upgrade) {
             control.force_keyframe();
         }
@@ -1139,6 +1183,42 @@ mod tests {
         let c = hub.attach(&base(), AttachOptions::new()).unwrap();
         c.request_keyframe();
         assert_eq!(control.keys.load(Ordering::Relaxed), 1);
+    }
+
+    /// A restarted output keeps only this handle: the consumer itself lives in the old drain
+    /// thread. The request must still reach the session's encoder (`force_keyframe` → FORCEIDR).
+    #[test]
+    fn keyframe_handle_reaches_the_session_after_the_consumer_is_moved() {
+        use std::sync::mpsc;
+
+        let control = MockControl::new();
+        let hub = hub_with(&control, base(), None);
+        let consumer = hub.attach(&base(), AttachOptions::new()).unwrap();
+        let handle = consumer.keyframe_handle();
+        // The output's drain thread owns the consumer; the output's control path owns the handle.
+        let (moved_tx, moved_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let drain = std::thread::spawn(move || {
+            let _consumer = consumer;
+            moved_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+        moved_rx.recv().unwrap();
+
+        handle.request_keyframe();
+        assert_eq!(control.keys.load(Ordering::Relaxed), 1);
+        // The clone is independent of the consumer's lifetime.
+        let second = handle.clone();
+        second.request_keyframe();
+        assert_eq!(control.keys.load(Ordering::Relaxed), 2);
+        // The session is still attached to the moved consumer, so requests were not dropped.
+        assert_eq!(hub.consumer_count(), 1);
+
+        let _ = release_tx.send(());
+        drain.join().unwrap();
+        // After the last consumer detached, a request is a no-op instead of a use-after-free.
+        handle.request_keyframe();
+        assert_eq!(control.keys.load(Ordering::Relaxed), 2);
     }
 
     #[test]

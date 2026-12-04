@@ -852,6 +852,48 @@ struct ExtraStream {
     starting: bool,
 }
 
+/// A record or replay output that failed and may be restarted (M3).
+///
+/// The failed output is gone (dropped on a helper thread, its file left exactly as FFmpeg closed
+/// it); this keeps what a restart needs. Record restarts write a **new** segment named
+/// `… (recovered).mkv` (then ` (recovered 2)`); a replay restart opens a fresh ring directory.
+/// The policy is bounded: `1/2/4/8` s delays, [`ferrous_output::MAX_OUTPUT_RECOVERIES`] attempts,
+/// and non-recoverable failures (bad path, full disk, unsupported codec) never schedule one.
+struct OutputRecovery {
+    /// The configuration of the output that failed, with its **original** target. Each restart
+    /// derives a new path/directory from it, so the failed file is never appended to or replaced.
+    cfg: OutputConfig,
+    /// Replay ring generation the next restart will use (2 = the first restart; the original
+    /// buffer is generation 1).
+    generation: u32,
+    /// Recovery attempts started so far.
+    attempts: u32,
+    /// When the next attempt may run.
+    at: Instant,
+    /// A restart is running on a helper thread.
+    starting: bool,
+    /// Set when a restarted output is live: if it survives until then, its next failure starts the
+    /// backoff at 1 s again instead of continuing the previous streak.
+    healthy_at: Option<Instant>,
+    /// The failure that took the output down (class + message, the existing taxonomy).
+    failure: ferrous_output::OutputFailure,
+}
+
+/// What an [`OutputRecovery`] belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OutputKind {
+    Record,
+    Replay,
+    ReplayVertical,
+}
+
+/// A stopped output being dropped off the render thread, plus a replay directory to remove once
+/// its FFmpeg has exited (a new ring generation never writes into the old one).
+struct Retired {
+    out: Output,
+    dir: Option<PathBuf>,
+}
+
 /// The virtual camera while it's on: frames go to a worker that converts
 /// them to the camera's NV12 format and writes the shared region.
 ///
@@ -898,6 +940,17 @@ struct Outputs {
     record_path: Option<PathBuf>,
     stream: Option<Output>,
     stream_retry: Option<StreamRetry>,
+    /// The configuration of the running record output, for an M3 restart.
+    record_cfg: Option<OutputConfig>,
+    /// The configurations of the running replay buffers (main and vertical), for an M3 restart.
+    replay_cfg: Option<OutputConfig>,
+    replay_vertical_cfg: Option<OutputConfig>,
+    /// A failed record/replay output waiting for (or making) a bounded restart. Kept while the
+    /// output is down so `is_recording()`/`is_replay_active()` stay true and the status reports
+    /// `reconnecting`.
+    record_retry: Option<OutputRecovery>,
+    replay_retry: Option<OutputRecovery>,
+    replay_vertical_retry: Option<OutputRecovery>,
 }
 
 /// The outputs fed by the program picture: record, stream, replay and the non-vertical extra
@@ -962,9 +1015,12 @@ impl Outputs {
     /// replay and its vertical twin, virtual camera).
     fn live(&self) -> LiveOutputs {
         LiveOutputs {
-            record: self.record.is_some(),
+            record: self.record.is_some() || self.record_retry.is_some(),
             stream: self.stream.is_some() || self.stream_retry.is_some() || !self.extras.is_empty(),
-            replay: self.replay.is_some() || self.replay_vertical.is_some(),
+            replay: self.replay.is_some()
+                || self.replay_vertical.is_some()
+                || self.replay_retry.is_some()
+                || self.replay_vertical_retry.is_some(),
             vcam: self.vcam.is_some(),
         }
     }
@@ -1349,6 +1405,12 @@ fn start_zero_copy(
     };
     // The drain starts before the muxer: its packets are held in `SinkState::Waiting` (the first is
     // the keyframe everything depends on) until FFmpeg is up.
+    // A restarted output needs an IDR at its first packet rather than waiting for the session's
+    // natural keyframe: this handle reaches the in-process NVENC session (M3).
+    let keyframes: Arc<dyn ferrous_output::KeyframeControl> = {
+        let handle = attachment.consumer.keyframe_handle();
+        Arc::new(move || handle.request_keyframe())
+    };
     let stop = spawn_packet_drain(
         attachment,
         sink,
@@ -1366,7 +1428,12 @@ fn start_zero_copy(
         drop(lease);
         anyhow::bail!("the start was cancelled");
     }
-    match Output::start_encoded(cfg.clone(), subscribe_all(audio, cfg), format) {
+    match Output::start_encoded_with_keyframe(
+        cfg.clone(),
+        subscribe_all(audio, cfg),
+        format,
+        Some(keyframes),
+    ) {
         Ok((out, packets)) => {
             let mut st = state.lock();
             if let SinkState::Waiting(early) = std::mem::replace(&mut *st, SinkState::Cancelled) {
@@ -1897,10 +1964,16 @@ impl Engine {
     pub fn status(&self) -> EngineStatus {
         let mut st = self.shared.status.lock().clone();
         let outs = self.shared.outputs.lock();
-        st.recording = output_status(outs.record.as_ref(), false);
+        st.recording = output_status(
+            outs.record.as_ref(),
+            outs.record.is_none() && outs.record_retry.is_some(),
+        );
         st.recording_path = outs.record_path.clone();
         st.streaming = output_status(outs.stream.as_ref(), outs.stream_retry.is_some());
-        st.replay = output_status(outs.replay.as_ref().map(|(out, _)| out), false);
+        st.replay = output_status(
+            outs.replay.as_ref().map(|(out, _)| out),
+            outs.replay.is_none() && outs.replay_retry.is_some(),
+        );
         st.vcam = vcam_output_status(outs.vcam.as_ref());
         st
     }
@@ -1918,7 +1991,8 @@ impl Engine {
     }
 
     pub fn is_recording(&self) -> bool {
-        self.shared.outputs.lock().record.is_some()
+        let o = self.shared.outputs.lock();
+        o.record.is_some() || o.record_retry.is_some()
     }
 
     pub fn is_streaming(&self) -> bool {
@@ -2016,7 +2090,8 @@ impl Engine {
         })
     }
     pub fn is_replay_active(&self) -> bool {
-        self.shared.outputs.lock().replay.is_some()
+        let o = self.shared.outputs.lock();
+        o.replay.is_some() || o.replay_retry.is_some()
     }
     pub fn start_replay(&self) -> anyhow::Result<()> {
         self.control().start_replay()
@@ -2137,8 +2212,12 @@ impl Control {
             audio_bitrate_kbps: s.record.audio_bitrate_kbps,
             audio_tracks: ferrous_output::tracks_from_mask(s.record.audio_tracks),
         };
-        let out = start_output(&self.shared, &self.audio, cfg, cancel)?;
+        let out = start_output(&self.shared, &self.audio, cfg.clone(), cancel)?;
         let mut o = self.shared.outputs.lock();
+        // A start replaces any recovery a previous failure left behind (the caller saw
+        // `is_recording()` false only after the engine had given up).
+        o.record_retry = None;
+        o.record_cfg = Some(cfg);
         o.record = Some(out);
         o.record_path = Some(path.clone());
         Ok(path)
@@ -2155,6 +2234,9 @@ impl Control {
         self.shared.release_encoder_leases(EncoderKind::Record);
         let (out, path) = {
             let mut o = self.shared.outputs.lock();
+            // A stop during a recovery gap cancels the pending restart.
+            o.record_retry = None;
+            o.record_cfg = None;
             (o.record.take(), o.record_path.take())
         };
         let Some(out) = out else {
@@ -2436,7 +2518,8 @@ impl Control {
     }
 
     pub fn is_replay_active(&self) -> bool {
-        self.shared.outputs.lock().replay.is_some()
+        let o = self.shared.outputs.lock();
+        o.replay.is_some() || o.replay_retry.is_some()
     }
 
     /// Starts keeping the last `settings.replay.seconds` in rolling segments.
@@ -2469,7 +2552,12 @@ impl Control {
             audio_tracks: ferrous_output::tracks_from_mask(s.record.audio_tracks),
         };
         let out = start_output(&self.shared, &self.audio, cfg.clone(), cancel)?;
-        self.shared.outputs.lock().replay = Some((out, dir.clone()));
+        {
+            let mut o = self.shared.outputs.lock();
+            o.replay_retry = None;
+            o.replay_cfg = Some(cfg.clone());
+            o.replay = Some((out, dir.clone()));
+        }
         if let (true, Some((vw, vh))) = (s.replay.vertical_too, s.video.vertical) {
             if cancel.is_cancelled() {
                 // The main buffer is live; the caller's stop path tears it down.
@@ -2494,7 +2582,10 @@ impl Control {
                 ..cfg
             };
             let vout = start_output_on(&self.shared, &self.audio, vcfg.clone(), true, cancel)?;
-            self.shared.outputs.lock().replay_vertical = Some((vout, vdir));
+            let mut o = self.shared.outputs.lock();
+            o.replay_vertical_retry = None;
+            o.replay_vertical_cfg = Some(vcfg);
+            o.replay_vertical = Some((vout, vdir));
         }
         Ok(())
     }
@@ -2505,6 +2596,11 @@ impl Control {
         self.shared.release_encoder_leases(EncoderKind::Replay);
         let (vertical, main) = {
             let mut o = self.shared.outputs.lock();
+            // A stop during a recovery gap cancels the pending restart and forgets its configs.
+            o.replay_retry = None;
+            o.replay_vertical_retry = None;
+            o.replay_cfg = None;
+            o.replay_vertical_cfg = None;
             (o.replay_vertical.take(), o.replay.take())
         };
         let pending = usize::from(vertical.is_some()) + usize::from(main.is_some());
@@ -2542,6 +2638,11 @@ impl Control {
                     dir.clone(),
                     o.replay_vertical.as_ref().map(|(_, d)| d.clone()),
                 ),
+                None if o.replay_retry.is_some() || o.replay_vertical_retry.is_some() => {
+                    anyhow::bail!(
+                        "the replay buffer is restarting after an error; try again in a moment"
+                    )
+                }
                 None => anyhow::bail!("the replay buffer isn't running"),
             }
         };
@@ -2660,6 +2761,14 @@ impl Control {
 
 impl Drop for Engine {
     fn drop(&mut self) {
+        // A pending M3 restart must not spawn an output while the engine is going away; a restart
+        // thread already running sees the cleared recovery and drops what it started.
+        {
+            let mut o = self.shared.outputs.lock();
+            o.record_retry = None;
+            o.replay_retry = None;
+            o.replay_vertical_retry = None;
+        }
         self.stop_streaming();
         if let Some((r, dir)) = self.shared.outputs.lock().replay_vertical.take() {
             let _ = r.stop();
@@ -5349,6 +5458,74 @@ fn finish_start(
     }
 }
 
+/// The failure an output recorded, with the existing class taxonomy, and a fallback message when
+/// FFmpeg exited without saying anything.
+fn output_failure(out: &Output, fallback: &str) -> ferrous_output::OutputFailure {
+    out.failure().unwrap_or(ferrous_output::OutputFailure {
+        class: ferrous_output::FailureClass::Unknown,
+        message: out.stats.error().unwrap_or_else(|| fallback.to_string()),
+    })
+}
+
+fn output_kind_label(kind: OutputKind) -> &'static str {
+    match kind {
+        OutputKind::Record => "Recording",
+        OutputKind::Replay => "Replay buffer",
+        OutputKind::ReplayVertical => "Vertical replay buffer",
+    }
+}
+
+/// Decides whether a failed record/replay output gets a bounded restart, and sends the one event
+/// that explains the decision. `previous` is the recovery the failed output came from, when it was
+/// itself a restart (attempts then continue and the replay generation advances).
+fn plan_recovery(
+    shared: &Shared,
+    previous: Option<OutputRecovery>,
+    kind: OutputKind,
+    cfg: OutputConfig,
+    failure: ferrous_output::OutputFailure,
+    now: Instant,
+) -> Option<OutputRecovery> {
+    let label = output_kind_label(kind);
+    // A recovered output that survived its healthy window starts a fresh streak.
+    let prior = previous.filter(|p| p.healthy_at.is_none_or(|t| now < t));
+    let attempts = prior.as_ref().map_or(0, |p| p.attempts);
+    if !ferrous_output::is_recoverable(&failure) {
+        let _ = shared.events.try_send(EngineEvent::Error(format!(
+            "{label} stopped ({}): {} — not restarting",
+            failure.class, failure.message
+        )));
+        return None;
+    }
+    if attempts >= ferrous_output::MAX_OUTPUT_RECOVERIES {
+        let _ = shared.events.try_send(EngineEvent::Error(format!(
+            "{label} stopped ({}): {} — gave up after {attempts} recovery attempts",
+            failure.class, failure.message
+        )));
+        return None;
+    }
+    let delay = ferrous_output::recovery_delay(attempts + 1);
+    let _ = shared.events.try_send(EngineEvent::Error(format!(
+        "{label} stopped ({}): {} — restarting in {:.0} s (attempt {}/{})",
+        failure.class,
+        failure.message,
+        delay.as_secs_f64(),
+        attempts + 1,
+        ferrous_output::MAX_OUTPUT_RECOVERIES
+    )));
+    Some(OutputRecovery {
+        cfg,
+        // The generation the failed output used was 1 for the original buffer; the restart writes
+        // into the next one.
+        generation: prior.as_ref().map_or(2, |p| p.generation + 1),
+        attempts,
+        at: now + delay,
+        starting: false,
+        healthy_at: None,
+        failure,
+    })
+}
+
 /// Notices outputs that stopped and schedules reconnects. Runs on the render thread, so it only looks
 /// at state: starting FFmpeg (and, for zero-copy, asking this very thread for a GPU encoder) happens on
 /// a helper thread, and the outputs lock is never held while something starts.
@@ -5356,7 +5533,8 @@ fn supervise(shared: &Arc<Shared>, audio: &Arc<AudioEngine>) {
     let mut starts: Vec<Restart> = Vec::new();
     // Failed outputs are stopped off the render thread: dropping one waits for its FFmpeg
     // process/threads (up to the 15 s stop grace), which would freeze every output and the UI.
-    let mut retired = Vec::new();
+    let mut retired: Vec<Retired> = Vec::new();
+    let now = Instant::now();
     {
         let mut o = shared.outputs.lock();
         // Extra destinations: report drops and reconnect (up to MAX_RECONNECTS).
@@ -5371,11 +5549,10 @@ fn supervise(shared: &Arc<Shared>, audio: &Arc<AudioEngine>) {
                     "{} disconnected: {err}",
                     e.name
                 )));
-                e.retry_at = Some(Instant::now() + RECONNECT_DELAY);
-                retired.push(out);
+                e.retry_at = Some(now + RECONNECT_DELAY);
+                retired.push(Retired { out, dir: None });
             }
-            if e.output.is_none() && !e.starting && e.retry_at.is_some_and(|t| Instant::now() >= t)
-            {
+            if e.output.is_none() && !e.starting && e.retry_at.is_some_and(|t| now >= t) {
                 e.attempts += 1;
                 e.starting = true;
                 starts.push(Restart::Extra {
@@ -5388,22 +5565,77 @@ fn supervise(shared: &Arc<Shared>, audio: &Arc<AudioEngine>) {
         }
         o.extras
             .retain(|e| e.output.is_some() || e.retry_at.is_some() || e.starting);
-        if o.replay.as_ref().is_some_and(|(r, _)| !r.is_running()) {
-            let (r, _) = o.replay.take().unwrap();
-            let err = r.stats.error().unwrap_or_else(|| "FFmpeg exited".into());
-            let _ = shared
-                .events
-                .try_send(EngineEvent::Error(format!("Replay buffer stopped: {err}")));
-            retired.push(r);
+        // Replay (main and vertical): a ring is rebuilt from scratch in a new generation directory,
+        // so no segment is ever appended to, overwritten or reused.
+        if o.replay_vertical
+            .as_ref()
+            .is_some_and(|(r, _)| !r.is_running())
+        {
+            let (r, dir) = o.replay_vertical.take().unwrap();
+            let failure = output_failure(&r, "FFmpeg exited");
+            let previous = o.replay_vertical_retry.take();
+            o.replay_vertical_retry = match o.replay_vertical_cfg.take() {
+                Some(cfg) => plan_recovery(
+                    shared,
+                    previous,
+                    OutputKind::ReplayVertical,
+                    cfg,
+                    failure,
+                    now,
+                ),
+                None => {
+                    let _ = shared.events.try_send(EngineEvent::Error(
+                        "Vertical replay buffer stopped: its configuration is unavailable".into(),
+                    ));
+                    None
+                }
+            };
+            retired.push(Retired {
+                out: r,
+                dir: Some(dir),
+            });
         }
+        if o.replay.as_ref().is_some_and(|(r, _)| !r.is_running()) {
+            let (r, dir) = o.replay.take().unwrap();
+            let failure = output_failure(&r, "FFmpeg exited");
+            let previous = o.replay_retry.take();
+            o.replay_retry = match o.replay_cfg.take() {
+                Some(cfg) => plan_recovery(shared, previous, OutputKind::Replay, cfg, failure, now),
+                None => {
+                    let _ = shared.events.try_send(EngineEvent::Error(
+                        "Replay buffer stopped: its configuration is unavailable".into(),
+                    ));
+                    None
+                }
+            };
+            retired.push(Retired {
+                out: r,
+                dir: Some(dir),
+            });
+        }
+        // Recording: the same bounded restart, but each attempt is a **new** segment next to the
+        // failed file (which stays exactly as it was).
         if o.record.as_ref().is_some_and(|r| !r.is_running()) {
             let rec = o.record.take().unwrap();
-            let err = rec.stats.error().unwrap_or_else(|| "FFmpeg exited".into());
-            let _ = shared
-                .events
-                .try_send(EngineEvent::Error(format!("Recording stopped: {err}")));
-            retired.push(rec);
-            o.record_path = None;
+            let failure = output_failure(&rec, "FFmpeg exited");
+            let previous = o.record_retry.take();
+            o.record_retry = match o.record_cfg.take() {
+                Some(cfg) => plan_recovery(shared, previous, OutputKind::Record, cfg, failure, now),
+                None => {
+                    let _ = shared.events.try_send(EngineEvent::Error(
+                        "Recording stopped: its configuration is unavailable".into(),
+                    ));
+                    None
+                }
+            };
+            if o.record_retry.is_none() {
+                // It stopped for good (non-recoverable or out of attempts): no path to report.
+                o.record_path = None;
+            }
+            retired.push(Retired {
+                out: rec,
+                dir: None,
+            });
         }
         if o.stream.as_ref().is_some_and(|s| !s.is_running()) {
             let stream = o.stream.take().unwrap();
@@ -5414,25 +5646,82 @@ fn supervise(shared: &Arc<Shared>, audio: &Arc<AudioEngine>) {
             let _ = shared
                 .events
                 .try_send(EngineEvent::Error(format!("Stream disconnected: {err}")));
-            retired.push(stream);
+            retired.push(Retired {
+                out: stream,
+                dir: None,
+            });
             let cfg = shared.stream_config.lock().clone();
             match (cfg, o.stream_retry.as_mut()) {
                 // Died again during a reconnect's probation: keep counting.
-                (Some(_), Some(r)) => r.at = Instant::now() + RECONNECT_DELAY,
+                (Some(_), Some(r)) => r.at = now + RECONNECT_DELAY,
                 (Some(config), None) => {
                     o.stream_retry = Some(StreamRetry {
                         config,
                         attempts: 0,
-                        at: Instant::now() + RECONNECT_DELAY,
+                        at: now + RECONNECT_DELAY,
                         starting: false,
                     })
                 }
                 (None, _) => o.stream_retry = None,
             }
         }
+        // A record/replay restart on its backoff schedule (1/2/4/8 s). The attempt itself runs on
+        // the helper thread below, like a stream reconnect.
+        if o.record.is_none() {
+            if let Some(r) = o.record_retry.as_mut() {
+                if !r.starting && now >= r.at {
+                    r.attempts += 1;
+                    r.starting = true;
+                    starts.push(Restart::Record {
+                        cfg: r.cfg.clone(),
+                        attempt: r.attempts,
+                    });
+                }
+            }
+        } else if o
+            .record_retry
+            .as_ref()
+            .is_some_and(|r| r.healthy_at.is_some_and(|t| now >= t))
+        {
+            // The recovered recording survived its probation: a later failure starts at 1 s again.
+            o.record_retry = None;
+            let _ = shared.events.try_send(EngineEvent::Info(
+                "Recording is stable again after recovering".into(),
+            ));
+        }
+        // Replay restarts (main, then vertical), same backoff as record.
+        for vertical in [false, true] {
+            let (slot_empty, retry) = if vertical {
+                (o.replay_vertical.is_none(), &mut o.replay_vertical_retry)
+            } else {
+                (o.replay.is_none(), &mut o.replay_retry)
+            };
+            if slot_empty {
+                if let Some(r) = retry.as_mut() {
+                    if !r.starting && now >= r.at {
+                        r.attempts += 1;
+                        r.starting = true;
+                        starts.push(Restart::Replay {
+                            cfg: r.cfg.clone(),
+                            generation: r.generation,
+                            vertical,
+                            attempt: r.attempts,
+                        });
+                    }
+                }
+            } else if retry
+                .as_ref()
+                .is_some_and(|r| r.healthy_at.is_some_and(|t| now >= t))
+            {
+                *retry = None;
+                let _ = shared.events.try_send(EngineEvent::Info(
+                    "Replay buffer is stable again after recovering".into(),
+                ));
+            }
+        }
         if o.stream.is_none() {
             if let Some(retry) = o.stream_retry.as_mut() {
-                if !retry.starting && Instant::now() >= retry.at {
+                if !retry.starting && now >= retry.at {
                     retry.attempts += 1;
                     retry.starting = true;
                     starts.push(Restart::Stream {
@@ -5443,7 +5732,7 @@ fn supervise(shared: &Arc<Shared>, audio: &Arc<AudioEngine>) {
             }
         } else if let Some(r) = &o.stream_retry {
             // Reconnected stream has been stable past its probation window.
-            if !r.starting && Instant::now() >= r.at {
+            if !r.starting && now >= r.at {
                 o.stream_retry = None;
                 let _ = shared
                     .events
@@ -5452,11 +5741,18 @@ fn supervise(shared: &Arc<Shared>, audio: &Arc<AudioEngine>) {
         }
     }
     if !retired.is_empty() {
-        for out in retired {
-            // Dropping waits for FFmpeg/threads; do it away from the render loop.
+        for retired in retired {
+            // Dropping waits for FFmpeg/threads; do it away from the render loop. A replay
+            // directory is removed only after its FFmpeg has exited.
             let _ = thread::Builder::new()
                 .name("output-stop".into())
-                .spawn(move || drop(out));
+                .spawn(move || {
+                    let Retired { out, dir } = retired;
+                    drop(out);
+                    if let Some(dir) = dir {
+                        let _ = std::fs::remove_dir_all(dir);
+                    }
+                });
         }
     }
     if starts.is_empty() {
@@ -5487,7 +5783,20 @@ enum Restart {
         cfg: OutputConfig,
         attempt: u32,
     },
+    Record {
+        cfg: OutputConfig,
+        attempt: u32,
+    },
+    Replay {
+        cfg: OutputConfig,
+        generation: u32,
+        vertical: bool,
+        attempt: u32,
+    },
 }
+
+/// How long a recovered output must survive before its next failure starts the backoff at 1 s.
+const RECOVERY_PROBATION: Duration = Duration::from_secs(30);
 
 fn restart(shared: &Shared, audio: &AudioEngine, r: Restart) {
     match r {
@@ -5502,6 +5811,13 @@ fn restart(shared: &Shared, audio: &AudioEngine, r: Restart) {
             retry.starting = false;
             match started {
                 Ok(out) if o.stream.is_none() => {
+                    // A restarting zero-copy stream is a new muxer fed by a session that may be
+                    // mid-GOP (it can share the encoder with a recording): ask for an IDR now
+                    // rather than waiting for the natural one. An FFmpeg-process output starts a
+                    // fresh encoder, so its first picture is an IDR already.
+                    if out.encoded() {
+                        let _ = out.request_keyframe();
+                    }
                     let _ = shared.events.try_send(EngineEvent::Info(format!(
                         "Reconnecting (attempt {attempt})…"
                     )));
@@ -5542,6 +5858,9 @@ fn restart(shared: &Shared, audio: &AudioEngine, r: Restart) {
             e.starting = false;
             match started {
                 Ok(out) => {
+                    if out.encoded() {
+                        let _ = out.request_keyframe();
+                    }
                     e.output = Some(out);
                     e.retry_at = None;
                     let _ = shared.events.try_send(EngineEvent::Info(format!(
@@ -5556,6 +5875,152 @@ fn restart(shared: &Shared, audio: &AudioEngine, r: Restart) {
                     let _ = shared.events.try_send(EngineEvent::Error(format!(
                         "{name}: gave up reconnecting: {err}"
                     )));
+                }
+            }
+        }
+        Restart::Record { cfg, attempt } => {
+            // The configured (original) target, kept for the next failure's name.
+            let configured = cfg.clone();
+            // A new segment beside the failed file: derived from the configured target, never from
+            // the file being written, and `recovered_recording_path` skips anything already there.
+            let Target::File { path, format } = &cfg.target else {
+                return;
+            };
+            let path = ferrous_output::recovered_recording_path(path);
+            let cfg = OutputConfig {
+                target: Target::File {
+                    path: path.clone(),
+                    format: *format,
+                },
+                ..cfg
+            };
+            let started = start_output(shared, audio, cfg, &StartCancel::new());
+            let mut o = shared.outputs.lock();
+            let record_free = o.record.is_none();
+            let Some(retry) = o.record_retry.as_mut() else {
+                return; // stopped meanwhile: a new output is dropped here
+            };
+            retry.starting = false;
+            match started {
+                Ok(out) if record_free => {
+                    if out.encoded() {
+                        let _ = out.request_keyframe();
+                    }
+                    let class = retry.failure.class;
+                    retry.healthy_at = Some(Instant::now() + RECOVERY_PROBATION);
+                    o.record = Some(out);
+                    o.record_path = Some(path.clone());
+                    o.record_cfg = Some(configured);
+                    let _ = shared.events.try_send(EngineEvent::Info(format!(
+                        "Recording recovered ({class}) as {} (attempt {attempt}/{})",
+                        path.display(),
+                        ferrous_output::MAX_OUTPUT_RECOVERIES
+                    )));
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    let _ = shared.events.try_send(EngineEvent::Error(format!(
+                        "Recording recovery failed (attempt {attempt}/{}): {e}",
+                        ferrous_output::MAX_OUTPUT_RECOVERIES
+                    )));
+                    if attempt >= ferrous_output::MAX_OUTPUT_RECOVERIES {
+                        o.record_retry = None;
+                    } else if let Some(r) = o.record_retry.as_mut() {
+                        r.at = Instant::now() + ferrous_output::recovery_delay(attempt + 1);
+                    }
+                }
+            }
+        }
+        Restart::Replay {
+            cfg,
+            generation,
+            vertical,
+            attempt,
+        } => {
+            // The configured (original) target, kept for the next restart's generation directory.
+            let configured = cfg.clone();
+            // A fresh generation directory: the failed ring's segments are left for their output's
+            // drop thread to remove, and the new buffer starts empty (it is a ring, so a new
+            // segment is inherent).
+            let Target::Replay {
+                dir,
+                segment_secs,
+                count,
+            } = &cfg.target
+            else {
+                return;
+            };
+            let dir = ferrous_output::replay_generation_dir(dir, generation);
+            if let Err(e) = std::fs::create_dir_all(&dir) {
+                // Without a writable directory there is nothing to retry: report once and stop.
+                let mut o = shared.outputs.lock();
+                if vertical {
+                    o.replay_vertical_retry = None;
+                } else {
+                    o.replay_retry = None;
+                }
+                let _ = shared.events.try_send(EngineEvent::Error(format!(
+                    "Replay buffer stopped: {e} — not restarting"
+                )));
+                return;
+            }
+            let cfg = OutputConfig {
+                target: Target::Replay {
+                    dir: dir.clone(),
+                    segment_secs: *segment_secs,
+                    count: *count,
+                },
+                ..cfg
+            };
+            let started = if vertical {
+                start_output_on(shared, audio, cfg, true, &StartCancel::new())
+            } else {
+                start_output(shared, audio, cfg, &StartCancel::new())
+            };
+            let mut o = shared.outputs.lock();
+            let retry = if vertical {
+                o.replay_vertical_retry.as_mut()
+            } else {
+                o.replay_retry.as_mut()
+            };
+            let Some(retry) = retry else {
+                return; // stopped meanwhile
+            };
+            retry.starting = false;
+            match started {
+                Ok(out) => {
+                    if out.encoded() {
+                        let _ = out.request_keyframe();
+                    }
+                    let class = retry.failure.class;
+                    retry.generation = generation;
+                    retry.healthy_at = Some(Instant::now() + RECOVERY_PROBATION);
+                    if vertical {
+                        o.replay_vertical = Some((out, dir));
+                        o.replay_vertical_cfg = Some(configured);
+                    } else {
+                        o.replay = Some((out, dir));
+                        o.replay_cfg = Some(configured);
+                    }
+                    let _ = shared.events.try_send(EngineEvent::Info(format!(
+                        "Replay buffer restarted ({class}); the ring was cleared and starts again (attempt {attempt}/{})",
+                        ferrous_output::MAX_OUTPUT_RECOVERIES
+                    )));
+                }
+                Err(e) => {
+                    let _ = shared.events.try_send(EngineEvent::Error(format!(
+                        "Replay buffer restart failed (attempt {attempt}/{}): {e}",
+                        ferrous_output::MAX_OUTPUT_RECOVERIES
+                    )));
+                    if attempt >= ferrous_output::MAX_OUTPUT_RECOVERIES {
+                        if vertical {
+                            o.replay_vertical_retry = None;
+                        } else {
+                            o.replay_retry = None;
+                        }
+                    } else {
+                        retry.at = Instant::now() + ferrous_output::recovery_delay(attempt + 1);
+                    }
                 }
             }
         }

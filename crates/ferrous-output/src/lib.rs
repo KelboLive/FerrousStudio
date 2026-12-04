@@ -7,6 +7,7 @@
 pub mod convert;
 pub mod es_mux;
 mod keyframe;
+pub mod recovery;
 mod stats;
 
 use std::io::{BufRead, BufReader, Write};
@@ -26,6 +27,10 @@ use ferrous_encode::{args, ffmpeg};
 use parking_lot::Mutex;
 
 pub use keyframe::{KeyframeControl, KeyframeOutcome};
+pub use recovery::{
+    is_recoverable, recovered_recording_path, recovery_delay, replay_generation_dir,
+    MAX_OUTPUT_RECOVERIES, RECOVERY_DELAYS_SECS,
+};
 pub use stats::{classify_failure, FailureClass, OutputFailure, OutputStats};
 
 pub type AudioChunk = Arc<Vec<f32>>;
@@ -418,6 +423,10 @@ pub fn build_args_for(
         Target::File { path, format } => {
             a.extend(args::audio_args(cfg.audio_codec, cfg.audio_bitrate_kbps));
             let mut push = |items: &[&str]| a.extend(items.iter().map(|s| s.to_string()));
+            // A recording is written as it is produced, not held in FFmpeg's 32 KiB AVIO buffer:
+            // if the encoder or device dies, the file already holds every packet up to that point
+            // (M3's "leave the failed file as it was" must not mean "leave it empty").
+            push(&["-flush_packets", "1"]);
             push(&["-max_muxing_queue_size", "4096"]);
             match format {
                 RecordingFormat::Mp4 | RecordingFormat::Mov => push(&["-movflags", "+faststart"]),
@@ -608,7 +617,11 @@ impl Output {
         let stalled = if live {
             FailureClass::Network
         } else {
-            FailureClass::Disk
+            // A file output that stops accepting video is not necessarily a disk problem: the
+            // encoder may have died. FFmpeg's own last message names a real disk error (full,
+            // permission denied) and wins in `OutputStats::fail_classified`; without one this
+            // stays Unknown, which M3 may retry.
+            FailureClass::Unknown
         };
         let out = Self::start_with(cfg, audio, Some(format))?;
         if let Some(keyframe) = keyframe {
@@ -679,11 +692,12 @@ impl Output {
         // Compressed live streams get a small queue: a multi-second backlog makes the stream
         // permanently late after any muxer/network hiccup. Files and replay segments can buffer more.
         let live = matches!(cfg.target, Target::Stream { .. });
-        // A full pipe means the network for a stream, but the disk for a recording/replay.
+        // A full pipe means the network for a stream; for a file the cause is whatever FFmpeg says
+        // (a disk error) or Unknown when it said nothing (a dead encoder).
         let stalled = if live {
             FailureClass::Network
         } else {
-            FailureClass::Disk
+            FailureClass::Unknown
         };
         // Per-output B11 logging is opt-in and does not allocate on the packet path.
         let perf_log =
@@ -1396,6 +1410,20 @@ mod tests {
         assert!(j.contains("tcp://127.0.0.1:5000?listen=1"));
         assert!(j.contains("scale=1280:720:flags=lanczos"));
         assert!(j.ends_with("-f matroska out.mkv"));
+    }
+
+    /// A recorded file is flushed as it is written (M3: a killed encoder must leave the packets it
+    /// already produced), while a live stream keeps FFmpeg's default buffering.
+    #[test]
+    fn file_recordings_flush_packets() {
+        let j = build_args(&cfg("libx264", ConversionMode::Ferrous), &[5000]).join(" ");
+        assert!(j.contains("-flush_packets 1"), "{j}");
+        let mut c = cfg("libx264", ConversionMode::Ferrous);
+        c.target = Target::Stream {
+            url: "srt://host:9000".into(),
+        };
+        let j = build_args(&c, &[5000]).join(" ");
+        assert!(!j.contains("-flush_packets"), "{j}");
     }
 
     #[test]

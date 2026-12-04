@@ -14,7 +14,9 @@ top of pipeline counters (D8), the static-layer atlas (B4), damage/tile composit
 copy-free static repeats (P1-2). Bench scenes and a pipeline regression gate make the numbers
 repeatable. P1-1 scaling, P1-3 filter fusion and P1-4 timestamp gating are done too; what remains
 is the hardware validation matrix, with P1-5/P1-7 deferred by the GPU budget. M1 plugin recovery
-is done (`159ff4a`, `b2af103`).
+is done (`159ff4a`, `b2af103`). M3 output recovery (record/replay restart with a new segment,
+bounded backoff, classified events and a forced IDR for zero-copy) is implemented and measured in
+the working tree (uncommitted).
 
 Qt Phase 2 is well under way: the shell has the real FFI engine, async lifecycle, engine
 shared-texture preview at 60 fps, KDDockWidgets persistence (**schema v10, 16 dock ids**),
@@ -118,6 +120,7 @@ still marked open); this page follows the commits and code comments.
 
 | Area | Scope | Uncommitted |
 |---|---|---|
+| M3 output recovery | A recoverable record/replay failure restarts with the bounded 1/2/4/8 s backoff (5 attempts, 30 s forgiveness). Record restarts write a new segment (`… (recovered).mkv`, `… (recovered 2).mkv`) and never touch the failed file; replay opens a new ring generation directory. Events carry the existing class (device/network/disk/encoder/unknown), permanent failures stop once, and zero-copy restarts force an IDR through `Consumer::keyframe_handle` → `force_keyframe` (existing FORCEIDR binding). `-flush_packets 1` on file recordings keeps the packets a killed encoder produced. Test: `cargo test -p ferrous-engine --test output_recovery_e2e` (attempts 1.46/2.57 s, failed file byte-identical, recovered 66 frames/2.25 s, replay 120 frames/4.02 s). | `crates/ferrous-output/src/{recovery.rs,lib.rs,stats.rs}`, `crates/ferrous-engine/src/lib.rs` (supervise/restart and the output lifecycle calls only), `crates/ferrous-engine/tests/output_recovery_e2e.rs`, `crates/ferrous-nvenc/src/share.rs`, docs M3 rows. |
 | Qt hotkey chord capture | Record-a-chord + Clear on Settings → Hotkeys (existing list stays applied through the config schema); uses `HotkeysBridge` capture and `resolveChord`/row transforms. | `ui-qt/hotkeysbridge.{h,cpp}`, `SettingsDialog.qml`, `SettingsField.qml`, `Main.qml`, new `HotkeyListField.qml` (working tree at HEAD `71eb427`). |
 | Qt remaining panels | Link/audio panel (receiver entries and `ferrous_link_quality_reset` have no UI), P1-6 multiview/projector renderer, benchmark tab, accessibility/IME pass. | None yet. |
 
@@ -138,7 +141,8 @@ still marked open); this page follows the commits and code comments.
 5. **M2 device loss.** Stage 0 done: `docs/DEVICE-OWNERSHIP.md` (ownership, epoch = shared-preview
    generation, detection, rebuild sequence, five staged steps). Finding: `WINDOW_DEVICE` is lent only
    by the egui shell; Qt/FFI never share it. Stage 1 (detection, hook, status fields) is next; stage 5
-   (Qt banner/re-open) waits on the `ui-qt` lock. M1 and the WinRT apartment pin are done.
+   (Qt banner/re-open) waits on the `ui-qt` lock. M1, M3 (output recovery) and the WinRT apartment
+   pin are done.
 6. **Startup budget remainder.** S1 GPU preview default on DX12 (with a CPU/window fallback) and
    the rest of `docs/STARTUP-UI-BUDGET.md`; S6 plugin discovery and the log file are done.
 7. **Validation / hardware matrix.** The runbook is in `docs/VALIDATION.md`; P0-3 async and
