@@ -33,6 +33,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod audio;
+mod capture;
 mod engine;
 mod error;
 mod events;
@@ -53,6 +54,10 @@ pub use audio::{
     FERROUS_AUDIO_KIND_DESKTOP, FERROUS_AUDIO_KIND_DEVICE, FERROUS_AUDIO_KIND_MIC,
     FERROUS_AUDIO_KIND_SOUNDBOARD, FERROUS_AUDIO_KIND_SOURCE, FERROUS_AUDIO_MONITOR_AND_OUTPUT,
     FERROUS_AUDIO_MONITOR_OFF, FERROUS_AUDIO_MONITOR_ONLY, FERROUS_AUDIO_NAME_LEN,
+};
+pub use capture::{
+    ferrous_capture_cameras_json, ferrous_capture_monitors_json, ferrous_capture_windows_json,
+    ferrous_source_kinds_json, MAX_CAPTURE_CAMERAS,
 };
 pub use engine::{
     ferrous_engine_apply_settings, ferrous_engine_apply_settings_async,

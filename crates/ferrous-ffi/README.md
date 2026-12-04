@@ -134,14 +134,14 @@ inside the engine.
 |---|---|
 | `ferrous_scene_add(handle, name, &index)` | Append a scene, returning its index. |
 | `ferrous_scene_remove(handle, index)` | Remove a scene, keeping at least one. |
-| `ferrous_scene_rename(handle, index, name)` | Rename a scene. |
+| `ferrous_scene_rename(handle, index, name)` | Rename a scene, retargeting every nested-scene reference; a name another scene uses is refused. |
 | `ferrous_scene_move(handle, from, to)` | Move a scene to a final index. |
 | `ferrous_scene_set_current(handle, index)` | Make a scene the program/live scene. |
 | `ferrous_engine_scene_count(handle)` | Read the scene count. |
 | `ferrous_engine_collection_json(handle, &json)` | Read the whole collection as JSON. |
 | `ferrous_source_add_json(handle, scene, item_json, &id)` | Add a source, returning its stable id. |
 | `ferrous_source_update_json(handle, id, item_json)` | Update name/config/visibility/transform/filters. |
-| `ferrous_source_remove(handle, id)` | Remove a source and its vertical placement. |
+| `ferrous_source_remove(handle, id)` | Remove a source and its vertical placement. A clone of it keeps the id and draws nothing. |
 | `ferrous_source_move(handle, id, scene, index)` | Move/reorder by stable id. |
 | `ferrous_source_set_visible(handle, id, visible)` | Show or hide a source. |
 | `ferrous_source_info(handle, id, &w, &h, &error)` | Read native size and last source error. |
@@ -182,6 +182,63 @@ does not cause spurious busy errors.
 `ferrous_scene_save` remains unsupported: the FFI does not know the shell's active collection
 path. Write the string from `ferrous_engine_collection_json` atomically (and keep a backup) in
 the shell, where `collections/*.json` and `active.json` already live.
+
+## Capture probe and the source catalog
+
+Four JSON calls let a shell populate an editor from the machine instead of a hard-coded list.
+They read no engine state; the handle is validated only, so they work while the engine is still
+starting. Monitor/window/camera enumeration touches Win32 (cameras start Media Foundation), so
+call them from a worker thread, not the GUI thread.
+
+| Call | JSON | Notes |
+|---|---|---|
+| `ferrous_capture_monitors_json(handle, &out)` | `{"monitors":[…],"count":N}` | One entry per display: `index` (the `monitor_index` value), stable `id`/`device_name`, `friendly_name`, `x`/`y`/`width`/`height`, `dpi`/`scale`, `primary`, `refresh_hz`, and a ready `source`. |
+| `ferrous_capture_windows_json(handle, &out)` | `{"windows":[…],"count":N,"limit":400,"truncated":bool}` | Capturable top-level windows only (visible, titled, not tool/child/cloaked/minimized/zero-area), z-order, capped at 400. Each has `hwnd` (hex string), `title`, `class`, `process_id`, `process_name`, `capturable`, rect and a `window_capture` `source`. |
+| `ferrous_capture_cameras_json(handle, &out)` | `{"cameras":[…],"count":N,"limit":64,"truncated":bool}` | Media Foundation video devices; `id` is the friendly name `VideoDevice.device` expects. May legitimately be empty. |
+| `ferrous_source_kinds_json(handle, &out)` | `{"kinds":[…],"count":N}` | Every `SourceConfig` variant the engine can create on this platform, with `label`, a complete `default` config and `fields`. |
+
+Samples (truncated):
+
+```json
+{"monitors":[{"index":0,"id":"\\\\.\\DISPLAY1","device_name":"\\\\.\\DISPLAY1",
+  "friendly_name":"DELL U2720Q","x":0,"y":0,"width":3840,"height":2160,"dpi":144,
+  "scale":1.5,"primary":true,"refresh_hz":60,
+  "source":{"kind":"display_capture","monitor_index":0,"capture_cursor":true,"max_fps":0}}],
+ "count":1}
+```
+
+```json
+{"windows":[{"hwnd":"0x1A2B3C","title":"Notepad","class":"Notepad","process_id":4242,
+  "process_name":"notepad.exe","capturable":true,"x":80,"y":60,"width":800,"height":600,
+  "source":{"kind":"window_capture","title_contains":"Notepad","capture_cursor":true,
+  "max_fps":0}}],"count":1,"limit":400,"truncated":false}
+```
+
+```json
+{"kinds":[{"kind":"display_capture","label":"Display Capture",
+  "default":{"kind":"display_capture","monitor_index":0,"capture_cursor":true,"max_fps":0},
+  "engine_owned":false,
+  "fields":[
+    {"name":"monitor_index","label":"Monitor","type":"choice","source":"monitors","default":0},
+    {"name":"capture_cursor","label":"Capture cursor","type":"bool","default":true},
+    {"name":"max_fps","label":"Max FPS","type":"int","min":0,"max":240,"step":1,
+     "default":0,"note":"0 = automatic"}]}],"count":17}
+```
+
+`fields[].type` is `string`, `text`, `path`, `bool`, `int`, `float`, `color`, `choice`, `size`,
+`json`, `outline` or `id`; `source` names the list that fills a choice: `monitors`, `windows`,
+`cameras`, `audio_inputs`, `audio_outputs`, `scenes`, `collection_items`,
+`windows.process_name`, `files`, `plugins`, `obs_plugins`. A field may be `optional`, and
+`min`/`max`/`step`/`options`/`default` bound the editor. Kinds the platform cannot run
+(display/window/game/application-audio off Windows) are absent, not disabled. `scene` and
+`clone` are marked `engine_owned`: the engine composes them, but they are still valid
+`SourceConfig` values to add. Text's `outline` is one `outline` field carrying `bgra` and
+`width` (the model's pair), so the editor does not have to invent a key.
+
+The catalog is generated from `ferrous_core::SourceConfig` in `src/capture.rs`: the macro pairs
+one representative value with each variant and matches every variant exhaustively, so adding a
+variant without an editor entry fails the build. The unit tests deserialize each `default` back
+into `SourceConfig`.
 
 ## Ownership
 

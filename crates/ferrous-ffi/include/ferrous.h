@@ -70,6 +70,11 @@
 #define FERROUS_AUDIO_NAME_LEN 128
 
 /**
+ * Most cameras one call reports. A machine with more is truncated and says so.
+ */
+#define MAX_CAPTURE_CAMERAS 64
+
+/**
  * ABI generation. Bumped on incompatible layout or signature changes.
  *
  * Encoding: `major << 16 | minor`. The shell refuses to load a handle whose
@@ -686,6 +691,66 @@ FerrousCode ferrous_audio_state_json(struct FerrousEngine *handle, char **out);
 FerrousCode ferrous_audio_devices_json(char **out);
 
 /**
+ * Every display, as `{"monitors":[...],"count":N}`.
+ *
+ * `index` is what a display-capture `SourceConfig` stores; `id`/`device_name` are stable across
+ * reordering. Coordinates are physical pixels, so a negative `x` is a monitor left of the
+ * primary one. `source` is a complete `SourceConfig` (`kind: "display_capture"`) the shell can
+ * pass straight to `ferrous_source_add_json`.
+ *
+ * # Safety
+ * `handle` must be null or live; `out` must be null or writable for one `char*`.
+ */
+FerrousCode ferrous_capture_monitors_json(struct FerrousEngine *handle, char **out);
+
+/**
+ * Capturable top-level windows, as
+ * `{"windows":[...],"count":N,"limit":400,"truncated":false}`.
+ *
+ * Only windows Windows Graphics Capture can take are listed: visible, titled, not a tool or
+ * child window, not DWM-cloaked (another virtual desktop/session), not minimized and not
+ * zero-area. At most [`ferrous_capture::MAX_CAPTURE_WINDOWS`] (400) entries are returned, in
+ * z-order; `truncated` says whether more existed. `source.title_contains` is the window title,
+ * which is how `SourceConfig::WindowCapture` finds it again.
+ *
+ * # Safety
+ * `handle` must be null or live; `out` must be null or writable for one `char*`.
+ */
+FerrousCode ferrous_capture_windows_json(struct FerrousEngine *handle, char **out);
+
+/**
+ * Video capture devices, as
+ * `{"cameras":[...],"count":N,"limit":64,"truncated":false}`. May legitimately be empty (a
+ * machine without a webcam); callers should treat `count: 0` as "none", not as an error.
+ *
+ * `id` is the friendly name the engine's Media Foundation/FFmpeg path matches
+ * case-insensitively; `source` is a complete `SourceConfig` (`kind: "video_device"`).
+ *
+ * Enumerating devices starts Media Foundation, so call it from a worker thread.
+ *
+ * # Safety
+ * `handle` must be null or live; `out` must be null or writable for one `char*`.
+ */
+FerrousCode ferrous_capture_cameras_json(struct FerrousEngine *handle, char **out);
+
+/**
+ * Every source kind the engine can create on this platform, as
+ * `{"kinds":[{"kind","label","default","engine_owned","fields":[...]}],"count":N}`.
+ *
+ * The list is derived from `ferrous_core::SourceConfig` (the macro is an exhaustive match), so
+ * a variant the engine cannot run on this platform (display/window/game/application audio off
+ * Windows) is absent rather than offered and then refused. `default` is a complete, valid
+ * `SourceConfig`; `fields` carries `name`, `label`, `type`, optional `min`/`max`/`step`,
+ * `default`, `options` and `source` so a shell can generate an editor without a second table.
+ *
+ * This call reads no engine state and is cheap; it only validates the handle.
+ *
+ * # Safety
+ * `handle` must be null or live; `out` must be null or writable for one `char*`.
+ */
+FerrousCode ferrous_source_kinds_json(struct FerrousEngine *handle, char **out);
+
+/**
  * Creates the engine with default settings and a default one-scene collection.
  *
  * Blocks for roughly a second: audio devices, the render thread and Link start here. Call it
@@ -1199,7 +1264,13 @@ FerrousCode ferrous_scene_add(struct FerrousEngine *handle, const char *name, ui
 FerrousCode ferrous_scene_remove(struct FerrousEngine *handle, uint32_t index);
 
 /**
- * Renames the scene at `index`.
+ * Renames the scene at `index` and rewrites every nested-scene item that referred to it.
+ *
+ * Nested scenes are referenced by **name** (`SourceConfig::Scene`), so the rename also retargets
+ * every reference to the old name; clone references are item ids and are untouched. Renaming to
+ * the name of another scene is refused (`FERROUS_E_INVALID`, message through
+ * `ferrous_engine_last_error`) because two scenes with one name would make the references
+ * ambiguous. An out-of-range index is refused the same way. A rejected rename changes nothing.
  *
  * # Safety
  * `handle` must be live; `name` must be NUL-terminated UTF-8.
@@ -1252,6 +1323,10 @@ FerrousCode ferrous_scene_save(struct FerrousEngine *handle);
  * transform to the identity, both filter chains to empty). Unknown fields are ignored. On
  * failure `*out_id` is set to 0.
  *
+ * A `Scene` source is accepted when it would not close a nesting cycle. A cycle (including a
+ * scene nesting itself) returns `FERROUS_E_INVALID`, the message through
+ * `ferrous_engine_last_error` names the scenes and the path, and nothing changes.
+ *
  * # Safety
  * `handle` must be live; `item_json` must be NUL-terminated UTF-8; `out_id` writable or null.
  */
@@ -1269,6 +1344,8 @@ FerrousCode ferrous_source_add_json(struct FerrousEngine *handle, uint32_t scene
  * are not merged item by item), and omitting them leaves the stored chains untouched. Each
  * entry is a `ferrous_core::filters::Filter`: `{"kind":..., "enabled":..., <settings>}`.
  * Unknown fields are ignored. An unknown id returns `FERROUS_E_INVALID` and changes nothing.
+ * Replacing `source` with a `Scene` that would close a nesting cycle is refused the same way,
+ * and the message names the path.
  *
  * # Safety
  * `handle` must be live; `item_json` must be NUL-terminated UTF-8.
@@ -1278,9 +1355,11 @@ FerrousCode ferrous_source_update_json(struct FerrousEngine *handle, uint64_t id
 /**
  * Removes a source by its stable item id.
  *
- * Its vertical-canvas placement is removed with it. Other sources are untouched (a `Clone` that
- * pointed at the removed id will report a source error instead of silently retargeting). An
- * unknown id returns `FERROUS_E_INVALID` and changes nothing.
+ * Its vertical-canvas placement is removed with it. Other sources are untouched: a `Clone` that
+ * pointed at the removed id keeps that id and is **not** retargeted or cleared. The engine draws
+ * nothing for such a clone (there is no error channel for one layer; no source error is set), so
+ * the shell should flag the row; the scene doctor reports it as `clone_source_missing`. An unknown
+ * id returns `FERROUS_E_INVALID` and changes nothing.
  *
  * # Safety
  * `handle` must be live.

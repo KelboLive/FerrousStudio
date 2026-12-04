@@ -13,6 +13,7 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 
 [dependencies]
 ferrous-audio.workspace = true
+ferrous-capture.workspace = true
 ferrous-core.workspace = true
 ferrous-engine.workspace = true
 log.workspace = true

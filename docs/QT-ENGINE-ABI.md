@@ -276,6 +276,148 @@ restart; `reason` is the last loss text or null. The object is always present - 
 cannot be read (async start/apply, `try_lock` miss) it reports `epoch: 1, resets: 0, recovering:
 false, cpu_fallback: false, reason: null` rather than inventing a loss.
 
+### 2.4 Capture probe and the source catalog (S-03/S-04)
+
+The Qt Add Source dialog and the per-source Properties body used to be hand-written and could
+offer only four kinds with no way to choose a monitor, window, camera or process. Four additive
+JSON calls close the ABI half; the shell editor remains:
+
+```c
+/* Every display. index is the value DisplayCapture.monitor_index stores; id/device_name are
+   stable across reordering; source is a complete SourceConfig. Free with ferrous_string_free. */
+FerrousCode ferrous_capture_monitors_json(FerrousEngine *handle, char **out);
+/* Capturable top-level windows (visible, titled, not tool/child/cloaked/minimized/zero-area),
+   z-order, at most 400. hwnd is a hex string; source is a complete window_capture SourceConfig
+   matched by title. */
+FerrousCode ferrous_capture_windows_json(FerrousEngine *handle, char **out);
+/* Media Foundation video capture devices; id is the friendly name VideoDevice.device expects.
+   May legitimately be empty. */
+FerrousCode ferrous_capture_cameras_json(FerrousEngine *handle, char **out);
+/* Every SourceConfig variant this platform can create, derived from ferrous-core, with fields. */
+FerrousCode ferrous_source_kinds_json(FerrousEngine *handle, char **out);
+```
+
+All four validate the handle (a null handle is `FERROUS_E_INVALID`) but read no engine state, so
+they work while an async start or settings apply is in flight and never return `FERROUS_E_AGAIN`.
+A null `out` is `FERROUS_E_INVALID` and allocates nothing. Enumeration calls Win32 and should run
+on a worker; cameras start Media Foundation.
+
+```json
+{"monitors":[{"index":0,"id":"\\\\.\\DISPLAY1","device_name":"\\\\.\\DISPLAY1",
+  "friendly_name":"DELL U2720Q","x":0,"y":0,"width":3840,"height":2160,"dpi":144,
+  "scale":1.5,"primary":true,"refresh_hz":60,
+  "source":{"kind":"display_capture","monitor_index":0,"capture_cursor":true,"max_fps":0}}],
+ "count":1}
+```
+
+```json
+{"windows":[{"hwnd":"0x1A2B3C","title":"Notepad","class":"Notepad","process_id":4242,
+  "process_name":"notepad.exe","capturable":true,"x":80,"y":60,"width":800,"height":600,
+  "source":{"kind":"window_capture","title_contains":"Notepad","capture_cursor":true,
+  "max_fps":0}}],"count":1,"limit":400,"truncated":false}
+```
+
+```json
+{"cameras":[{"id":"Logitech BRIO","name":"Logitech BRIO",
+  "device_path":"\\\\?\\usb#vid_046d&pid_085e...","source":{"kind":"video_device",
+  "device":"Logitech BRIO","resolution":null,"fps":null,"audio_device":null}}],
+ "count":1,"limit":64,"truncated":false}
+```
+
+```json
+{"kinds":[{"kind":"display_capture","label":"Display Capture",
+  "default":{"kind":"display_capture","monitor_index":0,"capture_cursor":true,"max_fps":0},
+  "engine_owned":false,
+  "fields":[
+    {"name":"monitor_index","label":"Monitor","type":"choice","source":"monitors","default":0},
+    {"name":"capture_cursor","label":"Capture cursor","type":"bool","default":true},
+    {"name":"max_fps","label":"Max FPS","type":"int","min":0,"max":240,"step":1,
+     "default":0,"note":"0 = automatic"}]}],"count":17}
+```
+
+`fields[].type` is `string`, `text`, `path`, `bool`, `int`, `float`, `color`, `choice`, `size`,
+`json`, `outline` or `id`. `source` names the list that fills a choice: `monitors`, `windows`,
+`cameras`, `audio_inputs`, `audio_outputs`, `scenes`, `collection_items`,
+`windows.process_name`, `files`, `plugins`, `obs_plugins`. `optional`, `min`/`max`/`step`,
+`options` and `default` complete the schema, so a `Loader` per `kind` needs no second table in
+QML. A kind the platform cannot run (display/window/game/application audio off Windows) is
+absent. `scene` and `clone` carry `"engine_owned": true`: the engine composes them rather than
+`ferrous-capture`, but both are valid `SourceConfig` values. Text's `outline` is one `outline`
+field carrying `bgra` and `width`, matching the model's `(colour, width)` pair instead of
+exposing two keys the JSON does not have.
+
+The catalog is derived in `crates/ferrous-ffi/src/capture.rs` from `ferrous_core::SourceConfig`
+with an exhaustive match (17 variants), not from a hand-written UI list. `MAX_CAPTURE_WINDOWS`
+(400) and `MAX_CAPTURE_CAMERAS` (64) are the documented bounds; `truncated` says whether more
+existed. A test deserializes every `default` back into `SourceConfig`.
+
+**What the Qt editor still needs:** bind these calls into `EngineBridge`; build the Add Source
+catalog from `ferrous_source_kinds_json`; build choice widgets from `fields[].source`; keep the
+Properties body using `ferrous_source_update_json` with a whole `source` object and verify by
+read-back. The ABI still has no system-font list, no audio *process* list beyond the image names
+in the window list, and no camera mode/resolution list; those fields remain free text or derive
+from the window list for now.
+
+### 2.5 Multiview and projector config (`ferrous.multiview/2`, config only)
+
+The multiview grid and projector *config* live in a separate `cdylib`, `ferrous-multiview-ffi`
+(`include/ferrous_multiview.h`), already staged by `tools/package-qt.ps1`. It is pure data and
+integer geometry: it does not open a window, compose a picture or publish a texture. `ferrous-ffi`
+has no `ferrous_multiview_*`/`ferrous_projector_*` entry points yet.
+
+**Version negotiation.** `ferrous_multiview_validate_json` and `ferrous_multiview_geometry_json`
+take either version; the document's `schema` decides:
+
+- `ferrous.multiview/1` (or no `schema`) — the v1 grid and the v1 projector model
+  `{id, target, scene, display: "string-id", fullscreen, window}`. Unchanged, so a v1-only client
+  keeps working.
+- `ferrous.multiview/2` — the same grid and tiles plus `output`
+  `{width, height, fps, background}` for the flattened grid, and projectors that show tiles on a
+  display: `{display: <index>, fullscreen, label: "…"|null, tiles: [<index>…]}`.
+- Any other string is `schema` / `unsupported_schema` naming both supported versions.
+
+The stated version is the one validated: a v1 document is not silently upgraded. A v2-only field
+on a v1 document (`output`, or `tiles`/`label` on a v1 projector) is `schema_too_old` with a
+message that says it needs `ferrous.multiview/2`; a v1 projector field in a v2 document (`id`,
+`target`, `scene`, `window`) is `unknown_field` naming the v2 shape. `ferrous_multiview_upgrade_json`
+is the explicit migration: same grid and tiles, `projectors: []`, default `output`. A v2 document
+is returned unchanged; an invalid one is refused.
+
+```json
+{
+  "schema": "ferrous.multiview/2",
+  "auto_grid": true, "columns": 0, "rows": 0, "gap_px": 4, "margin_px": 8,
+  "background": "#101014",
+  "labels": { "enabled": true, "position": "bottom-left", "max_chars": 24 },
+  "safe_area": false,
+  "output": { "width": 1920, "height": 1080, "fps": 30, "background": null },
+  "tiles": [ { "index": 0, "scene": "Game", "label_override": null, "fit": "contain", "muted": false },
+             { "index": 1, "scene": "Chat", "label_override": "Chat", "fit": "cover", "muted": true } ],
+  "projectors": [ { "display": 0, "fullscreen": true, "label": "Multiview", "tiles": [0, 1] },
+                  { "display": 1, "fullscreen": true, "label": null, "tiles": [0] } ]
+}
+```
+
+| call | result |
+| --- | --- |
+| `ferrous_multiview_config_v2_json(&out)` | the default v2 document (validates) |
+| `ferrous_multiview_validate_json(cfg, &out)` | `{ok, schema, errors[{path, code, message}]}` |
+| `ferrous_multiview_validate_displays_json(cfg, screenCount, &out)` | the same plus `displays: [0..n-1]`; v2 `display` must exist |
+| `ferrous_multiview_upgrade_json(cfg, &out)` | a v2 document; v1 projectors are dropped |
+| `ferrous_multiview_geometry_json(cfg, w, h, &out)` | the same geometry document as v1; for v2 pass `output.width/height` |
+
+Hard limits: 36 tiles, **8 projector windows**, one projector per display, unique tile indexes
+per projector, every referenced tile present in `tiles[]`, `output` 64x36..16384x16384 at
+1..240 fps, display index 0..=15. Errors name the path (`projectors[0].display`,
+`projectors[0].tiles[1]`, `output.fps`). Unknown fields are errors in both versions.
+
+**Still missing (renderer, not ABI-shaped yet).** There is no grid compose, no projector window,
+no per-target ring, and no `ferrous_projector_config_json/set_config/state_json` or
+target-aware `ferrous_preview_shared_*` from `DESIGN-PROJECTOR.md` §6. The v2 projector has no
+`program`/`scene` target; that is deferred to the renderer work (a later schema bump if needed).
+The display count passed to `validate_displays_json` is the shell's `screenCount` at validation
+time; a display removed later is the shell's fallback case, not a config mutation.
+
 ## 3. GPU handoff: recommendation
 
 | Option | Mechanism | Qt 6.8 risk | HDR | Resize | Vsync | Device loss |

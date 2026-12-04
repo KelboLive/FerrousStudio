@@ -655,6 +655,168 @@ fn scene_crud_validates_and_preserves_the_active_scene() {
     }
 }
 
+/// Nested scenes are keyed by name: a rename must retarget every item that nests the old name,
+/// and a rename that would make two scenes share a name is refused (references would be
+/// ambiguous).
+#[test]
+fn scene_rename_retargets_nested_items_and_refuses_a_duplicate_name() {
+    let _serial = engine_lock();
+    // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
+    unsafe {
+        let engine = EngineHandle::create();
+        let handle = engine.ptr();
+        assert!(!handle.is_null(), "engine failed to start");
+        let mut index = 0u32;
+        for name in ["B", "C"] {
+            let name = CString::new(name).unwrap();
+            assert_eq!(
+                ferrous_scene_add(handle, name.as_ptr(), &mut index),
+                FERROUS_OK
+            );
+        }
+        let item = CString::new(r#"{"source":{"kind":"scene","name":"B"}}"#).unwrap();
+        let mut id = 0u64;
+        assert_eq!(
+            ferrous_source_add_json(handle, 0, item.as_ptr(), &mut id),
+            FERROUS_OK
+        );
+
+        let renamed = CString::new("B renamed").unwrap();
+        assert_eq!(
+            ferrous_scene_rename(handle, 1, renamed.as_ptr()),
+            FERROUS_OK
+        );
+        let collection = collection_value(handle);
+        assert_eq!(
+            find_item(&collection, id).unwrap()["source"]["name"],
+            "B renamed",
+            "the nested reference follows the scene"
+        );
+        assert_eq!(scene_names(&collection), vec!["Scene", "B renamed", "C"]);
+
+        // Renaming onto another scene's name is refused and changes nothing.
+        let duplicate = CString::new("C").unwrap();
+        let before = collection_value(handle);
+        assert_eq!(
+            ferrous_scene_rename(handle, 1, duplicate.as_ptr()),
+            FERROUS_E_INVALID
+        );
+        let message = handle_error(handle);
+        assert!(message.contains("already named \"C\""), "{message}");
+        assert_eq!(collection_value(handle), before);
+    }
+}
+
+/// A cycle is refused when it is created, through both `add_json` and `update_json`, with a
+/// message naming the path; the collection is unchanged. A hand-edited cycle still loads and
+/// renders (the engine's depth cap), and the scene doctor reports `scene_cycle`.
+#[test]
+fn scene_cycles_are_refused_at_creation_and_on_retarget() {
+    let _serial = engine_lock();
+    // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
+    unsafe {
+        let engine = EngineHandle::create();
+        let handle = engine.ptr();
+        assert!(!handle.is_null(), "engine failed to start");
+        let b = CString::new("B").unwrap();
+        let mut b_index = 0u32;
+        assert_eq!(
+            ferrous_scene_add(handle, b.as_ptr(), &mut b_index),
+            FERROUS_OK
+        );
+
+        // A nests B: safe.
+        let nest_b = CString::new(r#"{"source":{"kind":"scene","name":"B"}}"#).unwrap();
+        let mut id = 0u64;
+        assert_eq!(
+            ferrous_source_add_json(handle, 0, nest_b.as_ptr(), &mut id),
+            FERROUS_OK
+        );
+
+        // B nests A: a cycle A -> B -> A, refused.
+        let before = collection_value(handle);
+        let nest_a = CString::new(r#"{"source":{"kind":"scene","name":"Scene"}}"#).unwrap();
+        let mut rejected = 99u64;
+        assert_eq!(
+            ferrous_source_add_json(handle, b_index, nest_a.as_ptr(), &mut rejected),
+            FERROUS_E_INVALID
+        );
+        assert_eq!(rejected, 0, "a rejected add allocates no id");
+        let message = handle_error(handle);
+        for needle in ["\"B\"", "\"Scene\"", "cycle", "->"] {
+            assert!(message.contains(needle), "missing {needle:?}: {message}");
+        }
+        assert_eq!(
+            collection_value(handle),
+            before,
+            "a refused cycle changes nothing"
+        );
+
+        // A nests A: a self-cycle, refused.
+        let self_nest = CString::new(r#"{"source":{"kind":"scene","name":"Scene"}}"#).unwrap();
+        assert_eq!(
+            ferrous_source_add_json(handle, 0, self_nest.as_ptr(), &mut rejected),
+            FERROUS_E_INVALID
+        );
+        assert!(handle_error(handle).contains("cycle"));
+
+        // Retargeting the existing A -> B item to A is the same self-cycle, refused on update.
+        assert_eq!(
+            ferrous_source_update_json(handle, id, self_nest.as_ptr()),
+            FERROUS_E_INVALID
+        );
+        assert!(handle_error(handle).contains("cycle"));
+        assert_eq!(collection_value(handle), before);
+    }
+}
+
+/// Removing an original leaves its clone pointing at the removed id: it is not retargeted, no
+/// error is recorded, and the engine draws nothing for it (the corrected `ferrous_source_remove`
+/// documentation). The scene doctor reports `clone_source_missing`.
+#[test]
+fn removing_an_original_leaves_its_clone_pointing_at_it() {
+    let _serial = engine_lock();
+    // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
+    unsafe {
+        let engine = EngineHandle::create();
+        let handle = engine.ptr();
+        assert!(!handle.is_null(), "engine failed to start");
+        let colour = CString::new(
+            r#"{"source":{"kind":"color","bgra":[10,20,30,255],"width":8,"height":8}}"#,
+        )
+        .unwrap();
+        let mut original = 0u64;
+        assert_eq!(
+            ferrous_source_add_json(handle, 0, colour.as_ptr(), &mut original),
+            FERROUS_OK
+        );
+        let clone_json = CString::new(format!(
+            r#"{{"source":{{"kind":"clone","source":{original}}}}}"#
+        ))
+        .unwrap();
+        let mut clone = 0u64;
+        assert_eq!(
+            ferrous_source_add_json(handle, 0, clone_json.as_ptr(), &mut clone),
+            FERROUS_OK
+        );
+
+        assert_eq!(ferrous_source_remove(handle, original), FERROUS_OK);
+        let collection = collection_value(handle);
+        let kept = find_item(&collection, clone).expect("the clone is untouched");
+        assert_eq!(
+            kept["source"]["source"].as_u64(),
+            Some(original),
+            "the clone keeps the removed id instead of retargeting"
+        );
+        let mut out: *mut c_char = ptr::null_mut();
+        assert_eq!(
+            ferrous_engine_last_error(handle, &mut out),
+            0,
+            "no source error is recorded for the clone"
+        );
+    }
+}
+
 #[test]
 fn source_crud_round_trips_configs_ids_and_collection_json() {
     let _serial = engine_lock();
@@ -2878,5 +3040,172 @@ fn vcam_reports_engine_counters() {
             ferrous_string_free(stopped.payload_json);
         }
         assert_eq!(outputs_value(handle)["vcam"]["state"], "stopped");
+    }
+}
+
+#[test]
+fn capture_probe_rejects_null_handles_and_writes_nothing() {
+    // SAFETY: plain ABI calls with null/valid pointers only.
+    unsafe {
+        for call in [
+            ferrous_capture_monitors_json,
+            ferrous_capture_windows_json,
+            ferrous_capture_cameras_json,
+            ferrous_source_kinds_json,
+        ] {
+            let mut out: *mut c_char = ptr::null_mut();
+            assert_eq!(call(ptr::null_mut(), &mut out), FERROUS_E_INVALID);
+            assert!(out.is_null(), "a rejected call must not allocate");
+        }
+    }
+}
+
+#[test]
+fn capture_probe_and_source_catalog_reach_the_desktop() {
+    let _serial = engine_lock();
+    // SAFETY: the guard creates/destroys the handle exactly once; every out pointer is writable.
+    unsafe {
+        let engine = EngineHandle::create();
+        let handle = engine.ptr();
+        assert!(!handle.is_null(), "engine failed to start");
+
+        // ---- monitors: one entry per display, with geometry, DPI and a ready SourceConfig.
+        let mut out: *mut c_char = ptr::null_mut();
+        assert_eq!(ferrous_capture_monitors_json(handle, &mut out), FERROUS_OK);
+        let monitors: serde_json::Value = serde_json::from_str(&take_string(out)).unwrap();
+        let list = monitors["monitors"].as_array().expect("monitors array");
+        assert_eq!(monitors["count"].as_u64(), Some(list.len() as u64));
+        assert!(!list.is_empty(), "a desktop exists on this machine");
+        for (index, monitor) in list.iter().enumerate() {
+            assert_eq!(monitor["index"].as_u64(), Some(index as u64));
+            assert!(monitor["id"].as_str().is_some_and(|id| !id.is_empty()));
+            assert!(monitor["device_name"].as_str().is_some());
+            assert!(monitor["friendly_name"].as_str().is_some());
+            assert!(monitor["x"].as_i64().is_some());
+            assert!(monitor["y"].as_i64().is_some());
+            assert!(monitor["width"].as_u64().unwrap() > 0);
+            assert!(monitor["height"].as_u64().unwrap() > 0);
+            assert!(monitor["dpi"].as_u64().unwrap() >= 96);
+            assert!(monitor["scale"].as_f64().unwrap() >= 1.0);
+            assert!(monitor["primary"].is_boolean());
+            assert!(monitor["refresh_hz"].as_u64().is_some());
+            assert_eq!(monitor["source"]["kind"], "display_capture");
+            assert_eq!(
+                monitor["source"]["monitor_index"].as_u64(),
+                Some(index as u64)
+            );
+        }
+
+        // ---- windows: bounded, capturable, with a title-based SourceConfig.
+        assert_eq!(ferrous_capture_windows_json(handle, &mut out), FERROUS_OK);
+        let windows: serde_json::Value = serde_json::from_str(&take_string(out)).unwrap();
+        let list = windows["windows"].as_array().expect("windows array");
+        assert_eq!(windows["count"].as_u64(), Some(list.len() as u64));
+        assert_eq!(windows["limit"].as_u64(), Some(400));
+        assert!(list.len() <= 400);
+        assert!(windows["truncated"].is_boolean());
+        assert!(!list.is_empty(), "capturable windows exist on this machine");
+        for window in list {
+            let hwnd = window["hwnd"].as_str().expect("HWND string");
+            assert!(hwnd.starts_with("0x"), "{hwnd}");
+            assert!(!window["title"].as_str().unwrap().trim().is_empty());
+            assert!(window["class"].is_string());
+            assert!(window["process_id"].as_u64().is_some());
+            assert!(window["process_name"].is_string());
+            assert_eq!(window["capturable"], true);
+            assert_eq!(window["source"]["kind"], "window_capture");
+            assert_eq!(
+                window["source"]["title_contains"],
+                window["title"].as_str().unwrap()
+            );
+        }
+
+        // ---- cameras: legitimately empty on many machines; when present, the id is the device.
+        assert_eq!(ferrous_capture_cameras_json(handle, &mut out), FERROUS_OK);
+        let cameras: serde_json::Value = serde_json::from_str(&take_string(out)).unwrap();
+        let list = cameras["cameras"].as_array().expect("cameras array");
+        assert_eq!(cameras["count"].as_u64(), Some(list.len() as u64));
+        assert_eq!(cameras["limit"].as_u64(), Some(64));
+        if list.is_empty() {
+            eprintln!("no video capture devices on this machine; camera shape skipped");
+        }
+        for camera in list {
+            let id = camera["id"].as_str().expect("camera id");
+            assert!(!id.is_empty());
+            assert!(camera["name"].is_string());
+            assert!(camera["device_path"].is_string() || camera["device_path"].is_null());
+            assert_eq!(camera["source"]["kind"], "video_device");
+            assert_eq!(camera["source"]["device"], id);
+            assert!(camera["source"]["resolution"].is_null());
+        }
+
+        // ---- source kinds: every variant the engine can create, with editor fields.
+        assert_eq!(ferrous_source_kinds_json(handle, &mut out), FERROUS_OK);
+        let kinds: serde_json::Value = serde_json::from_str(&take_string(out)).unwrap();
+        let list = kinds["kinds"].as_array().expect("kinds array");
+        assert_eq!(kinds["count"].as_u64(), Some(list.len() as u64));
+        let ids: Vec<&str> = list
+            .iter()
+            .map(|kind| kind["kind"].as_str().expect("kind discriminator"))
+            .collect();
+        for always in [
+            "image",
+            "color",
+            "test_pattern",
+            "video_device",
+            "media",
+            "text",
+            "scene",
+            "clone",
+            "browser",
+            "link_receiver",
+            "plugin",
+            "obs_plugin",
+        ] {
+            assert!(ids.contains(&always), "{always} missing from {ids:?}");
+        }
+        if cfg!(windows) {
+            for windows_only in [
+                "display_capture",
+                "dxgi_display_capture",
+                "window_capture",
+                "game_capture",
+                "application_audio",
+            ] {
+                assert!(
+                    ids.contains(&windows_only),
+                    "{windows_only} missing from {ids:?}"
+                );
+            }
+        }
+        for kind in list {
+            assert!(!kind["label"].as_str().unwrap().is_empty());
+            assert_eq!(kind["default"]["kind"], kind["kind"]);
+            let fields = kind["fields"].as_array().expect("fields array");
+            assert!(!fields.is_empty(), "{} has no fields", kind["kind"]);
+            for field in fields {
+                assert!(field["name"].as_str().is_some());
+                assert!(field["label"].as_str().is_some());
+                assert!(field["type"].as_str().is_some());
+            }
+        }
+
+        // A live handle with no out buffer is invalid, not a panic.
+        assert_eq!(
+            ferrous_capture_monitors_json(handle, ptr::null_mut()),
+            FERROUS_E_INVALID
+        );
+        assert_eq!(
+            ferrous_capture_windows_json(handle, ptr::null_mut()),
+            FERROUS_E_INVALID
+        );
+        assert_eq!(
+            ferrous_capture_cameras_json(handle, ptr::null_mut()),
+            FERROUS_E_INVALID
+        );
+        assert_eq!(
+            ferrous_source_kinds_json(handle, ptr::null_mut()),
+            FERROUS_E_INVALID
+        );
     }
 }
