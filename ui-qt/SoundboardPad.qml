@@ -131,14 +131,14 @@ Rectangle {
         anchors.centerIn: parent
         anchors.horizontalCenterOffset: 0
         width: parent.width - 16
-        spacing: 1
+        spacing: Theme.space1
 
         Text {
             width: parent.width
             text: root.label
             color: root.ink
             font.family: Theme.uiFont
-            font.pixelSize: 12
+            font.pixelSize: Theme.fontBody
             font.weight: Font.DemiBold
             horizontalAlignment: Text.AlignHCenter
             elide: Text.ElideRight
@@ -150,7 +150,7 @@ Rectangle {
             text: root.soundName !== "" ? root.soundName : "no sound set"
             color: root.subInk
             font.family: Theme.uiFont
-            font.pixelSize: 9
+            font.pixelSize: Theme.fontMicro
             horizontalAlignment: Text.AlignHCenter
             elide: Text.ElideRight
         }
@@ -175,7 +175,7 @@ Rectangle {
             text: root.hotkey
             color: "#ffffff"
             font.family: Theme.monoFont
-            font.pixelSize: 8
+            font.pixelSize: Theme.fontMicro
             font.letterSpacing: 0.2
         }
     }
@@ -196,7 +196,7 @@ Rectangle {
             text: "✎"
             color: "#ffffff"
             font.family: Theme.uiFont
-            font.pixelSize: 9
+            font.pixelSize: Theme.fontMicro
         }
     }
 
@@ -206,7 +206,7 @@ Rectangle {
         anchors.right: parent.right
         anchors.bottom: parent.bottom
         anchors.margins: 5
-        spacing: 2
+        spacing: Theme.space1
 
         Repeater {
             model: 3

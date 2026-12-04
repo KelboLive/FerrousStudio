@@ -955,3 +955,77 @@ into C14 above).
 `SettingsDialog.qml` · `SettingsField.qml` · `StatsPanel.qml` · `PerformancePanel.qml` ·
 `RenameDialog.qml` · `PreflightDialog.qml` · `DiagnosticsDialog.qml` · `FiltersPanel.qml` ·
 `main.cpp` (palette + font, `:132-141`).
+
+---
+
+## 9. Phase 1 implementation status (2026-12-04)
+
+Phase 1 was implemented on `ui/modern-shell` against this document, tokens first. Nothing in
+`crates/**`, `tools/**`, `installer/**` or other docs was touched.
+
+### 9.1 Landed
+
+| Item | What changed |
+|---|---|
+| C01 tokens | `Theme.qml`: integer type ramp (`fontMicro` 9 … `fontDisplay` 22, `fontMono` 11), `space1`–`space7`, `rowDock/rowTable/rowForm/rowFormSlider`, `railHeight` 28, `controlSm/Md/Lg`, `iconSm/Md/Lg/Xl`, `focusWidth`, `disabledOpacity`, popup/modal/scrim/shadow tokens, `radiusPanel/Control/Badge` (Glass 14/10, Broadcast 6/4/3), `pill(h)`. `pad`/`gap` are aliases of `space4`/`space3`. Glass `panelFill` is the 88 % violet film and `chrome` 72 %; dialogs use `modalFill`. Every `font.pixelSize` literal in `ui-qt/*.qml` was replaced by a token (0 literals, 0 fractional); spacing literals were mapped onto the scale. |
+| C02 (partial) | `FerrousButton`: real disabled state (40 %, faint text, inert hover), pressed/hover/selected text, 2 px `text` focus ring, `iconOnly` 24×24 with a 16 px Segoe MDL2 `glyph`, computed radius. New `FerrousSegmented` (one outer border, no per-segment borders, `PageTab` semantics) and `FerrousEmptyState`. `FerrousChip`/`FerrousField`/`FerrousCheck` were not added (they belong to C11). |
+| C03 docks | In-panel eyebrow removed from Scenes, Sources, Preview, Controls, Properties, Mixer, Stats, Performance and Filters; replaced by a new 28 px `DockRail` (left fact, `+ − ✎` icon actions, `⋯` menu with Float/Close). The rail draws the 2 px accent line when its dock is focused; the stock KDDW title bar is untouched. Each panel forwards `dockCommand(...)` to `Main.qml`, which owns the KDDW objects. `main.cpp` seeds the application palette with Graphite neutrals (KDDW's `SystemPalette` chrome) and sets the app font to 12 px pixels. |
+| C04 toolbar | Group rules; brand subtitle removed, product name 13/600; theme switch is one `FerrousSegmented` (Glass S/L/F is a second segmented control, Glass only); Save/Restore/Reset collapsed into one "Layout" menu; exactly one status chip (Ready/Starting/No engine, detail in tooltip); FPS chip and the "Child HWND fallback" button removed (fallback now View → Native child preview); Record is the only accent fill. |
+| C05 (partial) | Rows are 30 px with a 12 px leading inset; selected rows are an `accentSoft` fill plus a 2 px left accent bar (no four-sided box); keyboard focus is a 2 px `text` ring. Scenes meta is a 34×16 LIVE pill or "N src"; Sources uses the MDL2 eye in `muted`/`faint`, shows the kind badge only when it differs from the name, and the lock glyph is MDL2. Both panels gained C07 empty states; the 8 px status footers, the duplicate "Add" footer and the 8 px kind/id line are gone; the add menu is clamped to the dock. |
+| C06 | Preview railtitle replaces the eyebrow; the "ENGINE SHARED TEXTURE" chip is gone (only `Native child fallback`/`CPU fallback` when abnormal); the demo ComboBox + Popup and the yellow test card are `verifyMode`-only; PROGRAM is a 20 px badge with a 6 px dot; the footer is three 10 px facts; the empty stage is the C07 block. |
+| C07 | `FerrousEmptyState` used by Scenes (engine off / none), Sources, Properties, Mixer and Preview, each with at least one action. |
+| C08 | Controls cards: 12 px padding, title 12/600 + state at 10, 24 px buttons, only Record accent-filled at rest, running state is `danger`; "4 HZ" chip and the footer status run-on removed; a failed stream start shows "Start failed — open Diagnostics" with the engine message as a tooltip. |
+| C09 mixer | Strip 92 px (gap 8, padding 8), engine casing instead of `toUpperCase()`, label 10/600 elided with the full name in the tooltip; fader 26 px well / 6 px track / 20×10 handle; dB and LUFS at 9 px (the 7 px line is gone); loudness bar 56 px; M/S/MON 22 px at 24+24+40 with 2 px gaps = 92 px exactly; master 176 px, peak 16/600, RESET 24 px; the fader shrinks first so a short dock cannot clip the keys. |
+| C10 (partial) | Properties: rail, SOURCE/TRANSFORM section headers (12/600 + rule), 13/600 name, 20 px kind badge, 10 px second line, 28 px value chips at mono 11, 44 px slider rows with a 10 px handle, and a footer with one accent Apply. |
+| C12 (partial) | Stats: rail, 22 px rows, label 11, value mono 11 in a fixed 96 px column, unit 9 in a 28 px column, 4 px progress bars on a 12 % track. Performance: rail; the "PER-SOURCE COST IS NOT EXPOSED YET" paragraph became a 12 px header with an info-glyph tooltip. |
+| C14 | Status bar is the short product line (state dot, Engine ready/No engine, last error, preview fps, Diagnostics button); the detail run-on is a single eliding line with a full tooltip, only when diagnostics is on (`--verify` forces it; View → Diagnostics overlay / Ctrl+Shift+D toggles). Toast moved to top-centre: 420 px, 44 px, 3 px status edge, icon, two lines, close button; errors persist, successes dismiss at 4 s. |
+| C15 | Every string in the table is gone from a normal run: engine version/scene count (tooltip), fps chip, Child HWND toggle (View), 4 HZ, "3 CH · 38 HZ" ("3 channels"), "FFI ready", config/ABI chips (Settings header keeps its metadata for now — see §9.2), collection/kind/id footers, outputs run-on, stats sampling line (verify only), ENGINE SHARED TEXTURE, Qt shell slice, per-source paragraph, Qt/D3D/theme/window size (diagnostics). |
+
+### 9.2 Not done in this pass (Phase 2 items)
+
+- **C11 Settings**: header subtitle/`config 0x…` chip, the 138 px bordered rail, the fixed 375 px body, the 124 px footer, stock checkboxes/combos/`FerrousCheck`/`FerrousField`. Only the tokens, spacing, `modalFill` and button states reached it.
+- **C13 dialogs**: only the opaque `modalFill` surface; no shared `FerrousDialog`, no scrim on Rename, no 56 px headers/footers.
+- **C12 remainder**: Performance stage rows still use full-width share bars and the 104 px chart has no plot padding/baseline.
+- **C05 detail tooltip**: the `⋯` → Details tooltip for collection/bytes paths was dropped rather than reimplemented.
+- **C02 remainder**: `FerrousChip`, `FerrousField`, `FerrousCheck` and the checkbox/field restyle are not in this pass.
+- A genuinely empty **Scenes** panel needs an engine-off run (the verify fixture always has scenes); the empty **Sources** state is captured instead.
+
+### 9.3 Measured before → after
+
+| Metric | Before | After |
+|---|---|---|
+| Smallest `font.pixelSize` | 7 px | 9 px (`fontMicro`) |
+| Distinct pixel sizes | 11 (7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 26) | 6 used (9, 10, 11, 12, 13, 16); 22 declared for a future hero |
+| Literal `font.pixelSize: N` | 580 | **0** (0 fractional) |
+| Distinct layout `spacing:` values | 13 (0–18) | 7 (0, space1–space5, one computed gap) |
+| In-panel dock header | 12 px pad + 24 px eyebrow row + 8 px gap = **44 px** below the KDDW bar, with the title repeated | **36 px**: 28 px rail + 8 px body inset, one title |
+| Mixer M/S/MON row | 22+20+40 + 3×2 = **88 px inside an 84 px strip** (MON elided) | 24+24+40 + 2×2 = **92 px inside 92 px** (no elide) |
+| Mixer strip label width | 82 − dot/gap ≈ 62 px available, uppercase → "DESKTOP AUD…" | 92 − dot/gap ≈ 76 px, engine casing → "Desktop Audio" |
+| Status bar (1440) | 13 text items + 4 rules + Re-scan, 7 hard width clamps, last item clipped | product line: 5 items, 2 clamps, no clipping at 1100 px; diagnostics detail is one elided line + tooltip |
+
+### 9.4 Evidence
+
+- `--verify` and `--verify-restore` both exit 0, with zero QML warnings/errors in the logs (grep for
+  `qrc:/qt/qml`, `TypeError`, `ReferenceError`, `is not a type`, `Cannot assign` → 0);
+  `cargo`/CMake was not touched beyond `ui-qt`, and the Qt build is `/W4 /WX` clean.
+- Snapshots: `pwsh -File tools\ui-snapshot.ps1 -Label ui-before -From ui-qt\build\verify` before the
+  change and `-Label ui-after` after; diff in `target\ui-snapshots\diff-ui-before-ui-after\`.
+  `pairs: 161 (colour 3, identical 1, layout 149, missing/extra 8)`: 149 `layout` + 3 `colour` are
+  the intended redesign (the same docks, re-typed/re-spaced), 1 is identical, and the 8
+  missing/extra pairs are 6 **new** evidence screenshots (`121`–`126`) plus `20-bad-restore-*`,
+  which only `--verify-bad` writes and which was not part of this pass's required runs.
+- New screenshots added by this pass: `121/122/123-product-status-{graphite,glass,broadcast}.png`
+  (diagnostics off, demo fixtures hidden) and `124/125/126-empty-sources-{graphite,glass,broadcast}.png`.
+- Per-screen verdicts for the screens this pass intended to change (all `layout`, i.e. geometry and
+  type moved as designed, with palette changes where the theme tokens changed):
+  `01-default-texture` 48.4 %, `21-scenes-populated` 45.2 %, `22-source-selected` 45.6 %,
+  `53-controls-panel` 41.4 %, `54-mixer-panel` 41.4 %, `61-settings-graphite` 52.4 %,
+  `69-stats-graphite` 19.2 %, `71-performance-graphite` 30.5 %, `101-a11y-toolbar-focus-graphite`
+  36.7 %, `107-a11y-scene-row-graphite` 21.9 %.
+- Screenshot matrix covered here: main window `121/122/123` (three themes) + `04/05`;
+  Settings `61/62/63`; Mixer `54` (Graphite), `56` (Glass), `91/92/93` (solo, three themes);
+  Stats `69/72/74` and Performance `71/73/75`; empty Sources `124/125/126`; toolbar focus
+  `101/103/105`; dock rail in every one of those (the KDDW title is the only title, and the rail's
+  `⋯` menu carries Float/Close).
+
+

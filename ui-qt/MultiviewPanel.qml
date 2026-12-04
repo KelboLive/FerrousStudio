@@ -68,7 +68,7 @@ Rectangle {
         Layout.fillWidth: true
         color: Theme.faint
         font.family: Theme.uiFont
-        font.pixelSize: 9
+        font.pixelSize: Theme.fontMicro
         font.bold: true
         font.letterSpacing: 1
     }
@@ -90,25 +90,25 @@ Rectangle {
             text: parent.label
             color: Theme.muted
             font.family: Theme.monoFont
-            font.pixelSize: 8
+            font.pixelSize: Theme.fontMicro
         }
     }
 
     ColumnLayout {
         anchors.fill: parent
-        anchors.margins: Theme.pad
-        spacing: 6
+        anchors.margins: Theme.space4
+        spacing: Theme.space3
 
         // --------------------------------------------------------------- header
         RowLayout {
             Layout.fillWidth: true
-            spacing: 6
+            spacing: Theme.space3
 
             Text {
                 text: "MULTIVIEW"
                 color: Theme.faint
                 font.family: Theme.uiFont
-                font.pixelSize: 10
+                font.pixelSize: Theme.fontMeta
                 font.bold: true
                 font.letterSpacing: 1.2
             }
@@ -137,7 +137,7 @@ Rectangle {
                       + multiviewBridge.projectorCount + " projector(s)"
                 color: Theme.muted
                 font.family: Theme.monoFont
-                font.pixelSize: 8
+                font.pixelSize: Theme.fontMicro
             }
         }
 
@@ -161,7 +161,7 @@ Rectangle {
                       + "window or draws a live scene texture."
                 color: Theme.warn
                 font.family: Theme.uiFont
-                font.pixelSize: 9
+                font.pixelSize: Theme.fontMicro
                 wrapMode: Text.WordWrap
             }
         }
@@ -170,7 +170,7 @@ Rectangle {
         RowLayout {
             Layout.fillWidth: true
             Layout.fillHeight: true
-            spacing: 8
+            spacing: Theme.space3
 
             // ------------------------------------------------------ canvas preview
             Rectangle {
@@ -203,7 +203,7 @@ Rectangle {
                               : "Multiview bridge unavailable:\n" + multiviewBridge.detail
                         color: Theme.faint
                         font.family: Theme.uiFont
-                        font.pixelSize: 10
+                        font.pixelSize: Theme.fontMeta
                         wrapMode: Text.WordWrap
                         horizontalAlignment: Text.AlignHCenter
                     }
@@ -238,7 +238,7 @@ Rectangle {
                                 text: "empty " + (modelData.index + 1)
                                 color: Theme.faint
                                 font.family: Theme.monoFont
-                                font.pixelSize: 8
+                                font.pixelSize: Theme.fontMicro
                             }
                         }
                     }
@@ -275,13 +275,13 @@ Rectangle {
 
                                 Column {
                                     anchors.centerIn: parent
-                                    spacing: 2
+                                    spacing: Theme.space1
 
                                     Text {
                                         text: modelData.scene
                                         color: Theme.text
                                         font.family: Theme.uiFont
-                                        font.pixelSize: 11
+                                        font.pixelSize: Theme.fontTable
                                         font.bold: true
                                         elide: Text.ElideRight
                                         width: Math.max(20, tileCell.width - 16)
@@ -292,7 +292,7 @@ Rectangle {
                                         text: modelData.fit + " · P1-6 renders here"
                                         color: Theme.faint
                                         font.family: Theme.monoFont
-                                        font.pixelSize: 8
+                                        font.pixelSize: Theme.fontMicro
                                         elide: Text.ElideRight
                                         width: Math.max(20, tileCell.width - 16)
                                         horizontalAlignment: Text.AlignHCenter
@@ -330,7 +330,7 @@ Rectangle {
                                     text: modelData.labelText
                                     color: Theme.text
                                     font.family: Theme.uiFont
-                                    font.pixelSize: 9
+                                    font.pixelSize: Theme.fontMicro
                                     verticalAlignment: Text.AlignVCenter
                                     elide: Text.ElideRight
                                 }
@@ -342,7 +342,7 @@ Rectangle {
                                 text: (modelData.index + 1)
                                 color: Theme.faint
                                 font.family: Theme.monoFont
-                                font.pixelSize: 8
+                                font.pixelSize: Theme.fontMicro
                             }
                         }
                     }
@@ -362,7 +362,7 @@ Rectangle {
 
                 ColumnLayout {
                     width: controlsScroll.availableWidth
-                    spacing: 5
+                    spacing: Theme.space2
 
                     // ------------------------------------------------------ grid
                     SectionLabel { text: "GRID" }
@@ -372,13 +372,13 @@ Rectangle {
                         text: root.gridText()
                         color: Theme.muted
                         font.family: Theme.monoFont
-                        font.pixelSize: 8
+                        font.pixelSize: Theme.fontMicro
                         wrapMode: Text.WordWrap
                     }
 
                     RowLayout {
                         Layout.fillWidth: true
-                        spacing: 5
+                        spacing: Theme.space2
 
                         FerrousButton {
                             id: autoGridBox
@@ -394,14 +394,14 @@ Rectangle {
 
                     RowLayout {
                         Layout.fillWidth: true
-                        spacing: 5
+                        spacing: Theme.space2
                         visible: !multiviewBridge.autoGrid
 
                         Text {
                             text: "Columns"
                             color: Theme.faint
                             font.family: Theme.uiFont
-                            font.pixelSize: 9
+                            font.pixelSize: Theme.fontMicro
                         }
 
                         SettingsDragSpin {
@@ -418,7 +418,7 @@ Rectangle {
                             text: "Rows"
                             color: Theme.faint
                             font.family: Theme.uiFont
-                            font.pixelSize: 9
+                            font.pixelSize: Theme.fontMicro
                         }
 
                         SettingsDragSpin {
@@ -436,13 +436,13 @@ Rectangle {
 
                     RowLayout {
                         Layout.fillWidth: true
-                        spacing: 5
+                        spacing: Theme.space2
 
                         Text {
                             text: "Gap"
                             color: Theme.faint
                             font.family: Theme.uiFont
-                            font.pixelSize: 9
+                            font.pixelSize: Theme.fontMicro
                         }
 
                         SettingsDragSpin {
@@ -460,7 +460,7 @@ Rectangle {
                             text: "Margin"
                             color: Theme.faint
                             font.family: Theme.uiFont
-                            font.pixelSize: 9
+                            font.pixelSize: Theme.fontMicro
                         }
 
                         SettingsDragSpin {
@@ -484,7 +484,7 @@ Rectangle {
 
                     RowLayout {
                         Layout.fillWidth: true
-                        spacing: 5
+                        spacing: Theme.space2
 
                         FerrousButton {
                             id: labelsBox
@@ -501,7 +501,7 @@ Rectangle {
                             text: "Max"
                             color: Theme.faint
                             font.family: Theme.uiFont
-                            font.pixelSize: 9
+                            font.pixelSize: Theme.fontMicro
                         }
 
                         SettingsDragSpin {
@@ -521,7 +521,7 @@ Rectangle {
                         Layout.fillWidth: true
                         implicitHeight: 24
                         font.family: Theme.uiFont
-                        font.pixelSize: 9
+                        font.pixelSize: Theme.fontMicro
                         model: ["top-left", "top-right", "bottom-left", "bottom-right"]
                         currentIndex: Math.max(0, model.indexOf(multiviewBridge.labelPosition))
                         enabled: multiviewBridge.labelsEnabled
@@ -548,7 +548,7 @@ Rectangle {
                     // ----------------------------------------------------- tiles
                     RowLayout {
                         Layout.fillWidth: true
-                        spacing: 5
+                        spacing: Theme.space2
 
                         SectionLabel {
                             text: "TILES"
@@ -559,7 +559,7 @@ Rectangle {
                             text: multiviewBridge.tileCount + " / 36"
                             color: Theme.muted
                             font.family: Theme.monoFont
-                            font.pixelSize: 8
+                            font.pixelSize: Theme.fontMicro
                         }
 
                         FerrousButton {
@@ -600,17 +600,17 @@ Rectangle {
                                 anchors.verticalCenter: parent.verticalCenter
                                 anchors.leftMargin: 6
                                 anchors.rightMargin: 6
-                                spacing: 3
+                                spacing: Theme.space2
 
                                 RowLayout {
                                     Layout.fillWidth: true
-                                    spacing: 5
+                                    spacing: Theme.space2
 
                                     Text {
                                         text: "TILE " + (modelData.index + 1)
                                         color: Theme.faint
                                         font.family: Theme.monoFont
-                                        font.pixelSize: 8
+                                        font.pixelSize: Theme.fontMicro
                                         Layout.preferredWidth: 44
                                     }
 
@@ -620,7 +620,7 @@ Rectangle {
                                         implicitHeight: 24
                                         editable: true
                                         font.family: Theme.uiFont
-                                        font.pixelSize: 9
+                                        font.pixelSize: Theme.fontMicro
                                         model: root.sceneNames()
                                         Component.onCompleted: editText = modelData.scene
                                         onActivated: multiviewBridge.setTileScene(
@@ -641,7 +641,7 @@ Rectangle {
                                         implicitWidth: 78
                                         implicitHeight: 24
                                         font.family: Theme.uiFont
-                                        font.pixelSize: 9
+                                        font.pixelSize: Theme.fontMicro
                                         model: ["contain", "cover", "stretch"]
                                         currentIndex: Math.max(0, model.indexOf(modelData.fit))
                                         onActivated: multiviewBridge.setTileFit(
@@ -660,13 +660,13 @@ Rectangle {
 
                                 RowLayout {
                                     Layout.fillWidth: true
-                                    spacing: 5
+                                    spacing: Theme.space2
 
                                     Text {
                                         text: "Label"
                                         color: Theme.faint
                                         font.family: Theme.uiFont
-                                        font.pixelSize: 9
+                                        font.pixelSize: Theme.fontMicro
                                     }
 
                                     TextField {
@@ -677,7 +677,7 @@ Rectangle {
                                         placeholderText: "scene name"
                                         selectByMouse: true
                                         font.family: Theme.uiFont
-                                        font.pixelSize: 9
+                                        font.pixelSize: Theme.fontMicro
                                         color: Theme.text
                                         leftPadding: 6
                                         rightPadding: 6
@@ -714,7 +714,7 @@ Rectangle {
                     // ------------------------------------------------- projectors
                     RowLayout {
                         Layout.fillWidth: true
-                        spacing: 5
+                        spacing: Theme.space2
 
                         SectionLabel {
                             text: "PROJECTOR TARGETS"
@@ -736,7 +736,7 @@ Rectangle {
                               + "that shows one target. Configuration only for now."
                         color: Theme.faint
                         font.family: Theme.uiFont
-                        font.pixelSize: 9
+                        font.pixelSize: Theme.fontMicro
                         wrapMode: Text.WordWrap
                     }
 
@@ -760,11 +760,11 @@ Rectangle {
                                 anchors.verticalCenter: parent.verticalCenter
                                 anchors.leftMargin: 6
                                 anchors.rightMargin: 6
-                                spacing: 3
+                                spacing: Theme.space2
 
                                 RowLayout {
                                     Layout.fillWidth: true
-                                    spacing: 5
+                                    spacing: Theme.space2
 
                                     TextField {
                                         id: projectorIdField
@@ -773,7 +773,7 @@ Rectangle {
                                         text: modelData.id
                                         selectByMouse: true
                                         font.family: Theme.monoFont
-                                        font.pixelSize: 8
+                                        font.pixelSize: Theme.fontMicro
                                         color: Theme.text
                                         leftPadding: 5
                                         rightPadding: 5
@@ -795,7 +795,7 @@ Rectangle {
                                         Layout.fillWidth: true
                                         implicitHeight: 24
                                         font.family: Theme.uiFont
-                                        font.pixelSize: 9
+                                        font.pixelSize: Theme.fontMicro
                                         model: ["scene", "program", "multiview"]
                                         currentIndex: Math.max(0,
                                                                model.indexOf(modelData.target))
@@ -819,7 +819,7 @@ Rectangle {
                                     visible: modelData.target === "scene"
                                     editable: true
                                     font.family: Theme.uiFont
-                                    font.pixelSize: 9
+                                    font.pixelSize: Theme.fontMicro
                                     model: root.sceneNames()
                                     Component.onCompleted: editText = modelData.scene
                                     onActivated: multiviewBridge.setProjectorScene(
@@ -833,13 +833,13 @@ Rectangle {
 
                                 RowLayout {
                                     Layout.fillWidth: true
-                                    spacing: 5
+                                    spacing: Theme.space2
 
                                     Text {
                                         text: "Display"
                                         color: Theme.faint
                                         font.family: Theme.uiFont
-                                        font.pixelSize: 9
+                                        font.pixelSize: Theme.fontMicro
                                     }
 
                                     TextField {
@@ -850,7 +850,7 @@ Rectangle {
                                         placeholderText: "default display"
                                         selectByMouse: true
                                         font.family: Theme.uiFont
-                                        font.pixelSize: 9
+                                        font.pixelSize: Theme.fontMicro
                                         color: Theme.text
                                         leftPadding: 5
                                         rightPadding: 5
@@ -884,14 +884,14 @@ Rectangle {
 
                                 RowLayout {
                                     Layout.fillWidth: true
-                                    spacing: 4
+                                    spacing: Theme.space2
                                     visible: !modelData.fullscreen && modelData.hasWindow
 
                                     Text {
                                         text: "x"
                                         color: Theme.faint
                                         font.family: Theme.monoFont
-                                        font.pixelSize: 8
+                                        font.pixelSize: Theme.fontMicro
                                     }
                                     SettingsDragSpin {
                                         Layout.preferredWidth: 62
@@ -909,7 +909,7 @@ Rectangle {
                                         text: "y"
                                         color: Theme.faint
                                         font.family: Theme.monoFont
-                                        font.pixelSize: 8
+                                        font.pixelSize: Theme.fontMicro
                                     }
                                     SettingsDragSpin {
                                         Layout.preferredWidth: 62
@@ -927,7 +927,7 @@ Rectangle {
                                         text: "w"
                                         color: Theme.faint
                                         font.family: Theme.monoFont
-                                        font.pixelSize: 8
+                                        font.pixelSize: Theme.fontMicro
                                     }
                                     SettingsDragSpin {
                                         Layout.preferredWidth: 66
@@ -945,7 +945,7 @@ Rectangle {
                                         text: "h"
                                         color: Theme.faint
                                         font.family: Theme.monoFont
-                                        font.pixelSize: 8
+                                        font.pixelSize: Theme.fontMicro
                                     }
                                     SettingsDragSpin {
                                         Layout.preferredWidth: 66
@@ -969,7 +969,7 @@ Rectangle {
                                              ? " · " + modelData.scene : "")
                                     color: Theme.faint
                                     font.family: Theme.monoFont
-                                    font.pixelSize: 8
+                                    font.pixelSize: Theme.fontMicro
                                     elide: Text.ElideRight
                                 }
                             }
@@ -987,7 +987,7 @@ Rectangle {
                             text: "• " + modelData.message
                             color: Theme.warn
                             font.family: Theme.monoFont
-                            font.pixelSize: 8
+                            font.pixelSize: Theme.fontMicro
                             wrapMode: Text.WordWrap
                         }
                     }
@@ -1002,7 +1002,7 @@ Rectangle {
                                   + modelData.message
                             color: Theme.warn
                             font.family: Theme.monoFont
-                            font.pixelSize: 8
+                            font.pixelSize: Theme.fontMicro
                             wrapMode: Text.WordWrap
                         }
                     }
@@ -1017,14 +1017,14 @@ Rectangle {
                                   + modelData.message
                             color: Theme.warn
                             font.family: Theme.monoFont
-                            font.pixelSize: 8
+                            font.pixelSize: Theme.fontMicro
                             wrapMode: Text.WordWrap
                         }
                     }
 
                     RowLayout {
                         Layout.fillWidth: true
-                        spacing: 5
+                        spacing: Theme.space2
 
                         FerrousButton {
                             text: "Defaults"
@@ -1045,7 +1045,7 @@ Rectangle {
                                                               : multiviewBridge.status
                         color: multiviewBridge.lastError !== "" ? Theme.warn : Theme.faint
                         font.family: Theme.monoFont
-                        font.pixelSize: 8
+                        font.pixelSize: Theme.fontMicro
                         wrapMode: Text.WordWrap
                         maximumLineCount: 4
                         elide: Text.ElideRight

@@ -47,7 +47,7 @@ Rectangle {
         Layout.fillWidth: true
         color: Theme.faint
         font.family: Theme.uiFont
-        font.pixelSize: 9
+        font.pixelSize: Theme.fontMicro
         font.bold: true
         font.letterSpacing: 1
     }
@@ -69,31 +69,31 @@ Rectangle {
             text: parent.label
             color: Theme.muted
             font.family: Theme.monoFont
-            font.pixelSize: 8
+            font.pixelSize: Theme.fontMicro
         }
     }
 
     component FieldLabel: Text {
         color: Theme.faint
         font.family: Theme.uiFont
-        font.pixelSize: 9
+        font.pixelSize: Theme.fontMicro
     }
 
     ColumnLayout {
         anchors.fill: parent
-        anchors.margins: Theme.pad
-        spacing: 6
+        anchors.margins: Theme.space4
+        spacing: Theme.space3
 
         // ---------------------------------------------------------------- header
         RowLayout {
             Layout.fillWidth: true
-            spacing: 6
+            spacing: Theme.space3
 
             Text {
                 text: "VERTICAL CANVAS"
                 color: Theme.faint
                 font.family: Theme.uiFont
-                font.pixelSize: 10
+                font.pixelSize: Theme.fontMeta
                 font.bold: true
                 font.letterSpacing: 1.2
             }
@@ -123,7 +123,7 @@ Rectangle {
                                                       + " placement(s)"
                 color: Theme.muted
                 font.family: Theme.monoFont
-                font.pixelSize: 8
+                font.pixelSize: Theme.fontMicro
                 elide: Text.ElideRight
             }
         }
@@ -148,7 +148,7 @@ Rectangle {
                       + "the same placements; Apply stores them in the scene."
                 color: Theme.warn
                 font.family: Theme.uiFont
-                font.pixelSize: 9
+                font.pixelSize: Theme.fontMicro
                 wrapMode: Text.WordWrap
             }
         }
@@ -157,7 +157,7 @@ Rectangle {
         RowLayout {
             Layout.fillWidth: true
             Layout.fillHeight: true
-            spacing: 8
+            spacing: Theme.space3
 
             // -------------------------------------------------------- canvas
             Rectangle {
@@ -184,7 +184,7 @@ Rectangle {
                              : "No placement to draw. The scene has no source with a picture.")
                     color: Theme.faint
                     font.family: Theme.uiFont
-                    font.pixelSize: 10
+                    font.pixelSize: Theme.fontMeta
                     wrapMode: Text.WordWrap
                     horizontalAlignment: Text.AlignHCenter
                 }
@@ -199,7 +199,7 @@ Rectangle {
                           + " · editor canvas (output size: Settings → Video)"
                     color: Theme.faint
                     font.family: Theme.monoFont
-                    font.pixelSize: 8
+                    font.pixelSize: Theme.fontMicro
                 }
 
                 Item {
@@ -243,7 +243,7 @@ Rectangle {
                             text: "platform chrome · " + verticalBridge.safeTop + " px (advisory)"
                             color: Theme.warn
                             font.family: Theme.monoFont
-                            font.pixelSize: 8
+                            font.pixelSize: Theme.fontMicro
                         }
                     }
 
@@ -261,7 +261,7 @@ Rectangle {
                             text: "platform chrome · " + verticalBridge.safeBottom + " px (advisory)"
                             color: Theme.warn
                             font.family: Theme.monoFont
-                            font.pixelSize: 8
+                            font.pixelSize: Theme.fontMicro
                         }
                     }
 
@@ -346,7 +346,7 @@ Rectangle {
                                 text: modelData.name + (modelData.offCanvas ? " · off canvas" : "")
                                 color: Theme.text
                                 font.family: Theme.uiFont
-                                font.pixelSize: 8
+                                font.pixelSize: Theme.fontMicro
                                 elide: Text.ElideRight
                                 visible: parent.height > 12
                             }
@@ -398,20 +398,20 @@ Rectangle {
                 ColumnLayout {
                     anchors.fill: parent
                     anchors.margins: 8
-                    spacing: 6
+                    spacing: Theme.space3
 
                     SectionLabel { text: "CANVAS" }
 
                     RowLayout {
                         Layout.fillWidth: true
-                        spacing: 5
+                        spacing: Theme.space2
 
                         ComboBox {
                             id: presetBox
                             Layout.fillWidth: true
                             implicitHeight: 24
                             font.family: Theme.uiFont
-                            font.pixelSize: 9
+                            font.pixelSize: Theme.fontMicro
                             model: verticalBridge.canvasPresets
                             textRole: "label"
                             currentIndex: root.presetIndex()
@@ -431,7 +431,7 @@ Rectangle {
                             Layout.preferredWidth: 96
                             implicitHeight: 24
                             font.family: Theme.uiFont
-                            font.pixelSize: 9
+                            font.pixelSize: Theme.fontMicro
                             model: ["fit", "fill", "stretch", "centre"]
                             currentIndex: root.modeIndex()
                             enabled: verticalBridge.available
@@ -444,7 +444,7 @@ Rectangle {
 
                     RowLayout {
                         Layout.fillWidth: true
-                        spacing: 5
+                        spacing: Theme.space2
 
                         Text {
                             text: verticalBridge.canvasWidth + "×" + verticalBridge.canvasHeight
@@ -453,7 +453,7 @@ Rectangle {
                                   + verticalBridge.mainHeight
                             color: Theme.muted
                             font.family: Theme.monoFont
-                            font.pixelSize: 8
+                            font.pixelSize: Theme.fontMicro
                         }
 
                         Item { Layout.fillWidth: true }
@@ -461,7 +461,7 @@ Rectangle {
 
                     RowLayout {
                         Layout.fillWidth: true
-                        spacing: 5
+                        spacing: Theme.space2
 
                         FerrousButton {
                             text: "Safe-area guides"
@@ -481,7 +481,7 @@ Rectangle {
 
                     RowLayout {
                         Layout.fillWidth: true
-                        spacing: 5
+                        spacing: Theme.space2
 
                         SectionLabel {
                             text: "PLACEMENTS"
@@ -512,7 +512,7 @@ Rectangle {
                         ColumnLayout {
                             id: rowsColumn
                             width: placementScroll.width
-                            spacing: 5
+                            spacing: Theme.space2
 
                             Repeater {
                                 model: verticalBridge.placements
@@ -534,18 +534,18 @@ Rectangle {
                                         anchors.verticalCenter: parent.verticalCenter
                                         anchors.leftMargin: 6
                                         anchors.rightMargin: 6
-                                        spacing: 4
+                                        spacing: Theme.space2
 
                                         RowLayout {
                                             Layout.fillWidth: true
-                                            spacing: 5
+                                            spacing: Theme.space2
 
                                             Text {
                                                 Layout.fillWidth: true
                                                 text: modelData.name
                                                 color: Theme.text
                                                 font.family: Theme.uiFont
-                                                font.pixelSize: 10
+                                                font.pixelSize: Theme.fontMeta
                                                 font.bold: true
                                                 elide: Text.ElideRight
                                             }
@@ -579,7 +579,7 @@ Rectangle {
 
                                         RowLayout {
                                             Layout.fillWidth: true
-                                            spacing: 4
+                                            spacing: Theme.space2
 
                                             FieldLabel { text: "x" }
                                             SettingsDragSpin {
@@ -635,7 +635,7 @@ Rectangle {
 
                                         RowLayout {
                                             Layout.fillWidth: true
-                                            spacing: 4
+                                            spacing: Theme.space2
 
                                             FieldLabel { text: "rot" }
                                             SettingsDragSpin {
@@ -749,7 +749,7 @@ Rectangle {
                                             }
                                             color: modelData.offCanvas ? Theme.warn : Theme.faint
                                             font.family: Theme.monoFont
-                                            font.pixelSize: 8
+                                            font.pixelSize: Theme.fontMicro
                                             elide: Text.ElideRight
                                         }
                                     }
@@ -762,7 +762,7 @@ Rectangle {
                                 text: "No placements. Plan a scene with at least one source."
                                 color: Theme.faint
                                 font.family: Theme.uiFont
-                                font.pixelSize: 9
+                                font.pixelSize: Theme.fontMicro
                                 wrapMode: Text.WordWrap
                             }
 
@@ -775,7 +775,7 @@ Rectangle {
                                 }).join("\n")
                                 color: Theme.faint
                                 font.family: Theme.uiFont
-                                font.pixelSize: 8
+                                font.pixelSize: Theme.fontMicro
                                 wrapMode: Text.WordWrap
                             }
                         }
@@ -803,7 +803,7 @@ Rectangle {
                 ColumnLayout {
                     id: resultsColumn
                     width: parent.width
-                    spacing: 2
+                    spacing: Theme.space1
 
                     Repeater {
                         model: verticalBridge.errors
@@ -814,7 +814,7 @@ Rectangle {
                                   + modelData.message
                             color: Theme.rec
                             font.family: Theme.monoFont
-                            font.pixelSize: 8
+                            font.pixelSize: Theme.fontMicro
                             wrapMode: Text.WordWrap
                         }
                     }
@@ -830,7 +830,7 @@ Rectangle {
                                                              : "")
                             color: Theme.warn
                             font.family: Theme.monoFont
-                            font.pixelSize: 8
+                            font.pixelSize: Theme.fontMicro
                             wrapMode: Text.WordWrap
                         }
                     }
@@ -841,7 +841,7 @@ Rectangle {
         // ---------------------------------------------------------------- footer
         RowLayout {
             Layout.fillWidth: true
-            spacing: 6
+            spacing: Theme.space3
 
             Text {
                 Layout.fillWidth: true
@@ -853,7 +853,7 @@ Rectangle {
                                                      : (verticalBridge.applyStatus !== ""
                                                         ? Theme.ok : Theme.muted)
                 font.family: Theme.uiFont
-                font.pixelSize: 9
+                font.pixelSize: Theme.fontMicro
                 elide: Text.ElideRight
             }
 

@@ -58,19 +58,19 @@ Rectangle {
 
     ColumnLayout {
         anchors.fill: parent
-        anchors.margins: Theme.pad
-        spacing: Theme.gap
+        anchors.margins: Theme.space4
+        spacing: Theme.space3
 
         // ------------------------------------------------------------- header
         RowLayout {
             Layout.fillWidth: true
-            spacing: 6
+            spacing: Theme.space3
 
             Text {
                 text: "VST3 PLUGIN"
                 color: Theme.faint
                 font.family: Theme.uiFont
-                font.pixelSize: 10
+                font.pixelSize: Theme.fontMeta
                 font.bold: true
                 font.letterSpacing: 1.2
             }
@@ -89,7 +89,7 @@ Rectangle {
                     text: vst3Bridge.available ? "FFI ready" : "FFI unavailable"
                     color: vst3Bridge.available ? Theme.muted : Theme.warn
                     font.family: Theme.monoFont
-                    font.pixelSize: 8
+                    font.pixelSize: Theme.fontMicro
                 }
             }
 
@@ -99,7 +99,7 @@ Rectangle {
                 text: vst3Bridge.loaded ? "loaded" : "no plugin"
                 color: vst3Bridge.loaded ? Theme.ok : Theme.faint
                 font.family: Theme.monoFont
-                font.pixelSize: 8
+                font.pixelSize: Theme.fontMicro
             }
         }
 
@@ -108,14 +108,14 @@ Rectangle {
         // -------------------------------------------------------- picker row
         RowLayout {
             Layout.fillWidth: true
-            spacing: 6
+            spacing: Theme.space3
 
             ComboBox {
                 id: picker
                 Layout.fillWidth: true
                 implicitHeight: 26
                 font.family: Theme.uiFont
-                font.pixelSize: 10
+                font.pixelSize: Theme.fontMeta
                 model: vst3Bridge.plugins
                 textRole: "label"
                 currentIndex: vst3Bridge.selectedIndex
@@ -146,14 +146,14 @@ Rectangle {
 
         RowLayout {
             Layout.fillWidth: true
-            spacing: 6
+            spacing: Theme.space3
 
             Text {
                 Layout.fillWidth: true
                 text: vst3Bridge.scanStatus
                 color: Theme.faint
                 font.family: Theme.monoFont
-                font.pixelSize: 8
+                font.pixelSize: Theme.fontMicro
                 elide: Text.ElideRight
 
                 ToolTip.visible: scanHover.hovered
@@ -165,19 +165,19 @@ Rectangle {
         // ------------------------------------------------------ loaded plugin
         ColumnLayout {
             Layout.fillWidth: true
-            spacing: 3
+            spacing: Theme.space2
             visible: vst3Bridge.loaded
 
             RowLayout {
                 Layout.fillWidth: true
-                spacing: 6
+                spacing: Theme.space3
 
                 Text {
                     Layout.fillWidth: true
                     text: vst3Bridge.pluginName
                     color: Theme.text
                     font.family: Theme.uiFont
-                    font.pixelSize: 13
+                    font.pixelSize: Theme.fontTitle
                     font.weight: Font.DemiBold
                     elide: Text.ElideRight
                 }
@@ -217,7 +217,7 @@ Rectangle {
                 }
                 color: Theme.faint
                 font.family: Theme.monoFont
-                font.pixelSize: 8
+                font.pixelSize: Theme.fontMicro
                 elide: Text.ElideRight
             }
 
@@ -229,7 +229,7 @@ Rectangle {
                       : "this plugin has no editor"
                 color: Theme.warn
                 font.family: Theme.monoFont
-                font.pixelSize: 8
+                font.pixelSize: Theme.fontMicro
                 wrapMode: Text.WordWrap
             }
         }
@@ -237,14 +237,14 @@ Rectangle {
         // ------------------------------------------------- programs + state
         RowLayout {
             Layout.fillWidth: true
-            spacing: 6
+            spacing: Theme.space3
             visible: vst3Bridge.loaded
 
             Text {
                 text: "PROGRAM"
                 color: Theme.faint
                 font.family: Theme.uiFont
-                font.pixelSize: 9
+                font.pixelSize: Theme.fontMicro
                 font.letterSpacing: 1
             }
 
@@ -252,7 +252,7 @@ Rectangle {
                 Layout.fillWidth: true
                 implicitHeight: 24
                 font.family: Theme.uiFont
-                font.pixelSize: 10
+                font.pixelSize: Theme.fontMeta
                 model: vst3Bridge.programs
                 enabled: vst3Bridge.hasPrograms
                 currentIndex: vst3Bridge.currentProgram
@@ -282,7 +282,7 @@ Rectangle {
         RowLayout {
             Layout.fillWidth: true
             Layout.fillHeight: true
-            spacing: Theme.gap
+            spacing: Theme.space3
 
             // Parameter list. Sliders honour the ABI's step count: 0 is
             // continuous, 1 is a toggle, n snaps to n+1 positions. read_only
@@ -292,17 +292,17 @@ Rectangle {
                 Layout.maximumWidth: 340
                 Layout.minimumWidth: 180
                 Layout.fillHeight: true
-                spacing: 4
+                spacing: Theme.space2
 
                 RowLayout {
                     Layout.fillWidth: true
-                    spacing: 6
+                    spacing: Theme.space3
 
                     Text {
                         text: "PARAMETERS · " + vst3Bridge.paramCount
                         color: Theme.faint
                         font.family: Theme.uiFont
-                        font.pixelSize: 9
+                        font.pixelSize: Theme.fontMicro
                         font.letterSpacing: 1
                     }
 
@@ -333,7 +333,7 @@ Rectangle {
                               : "load a plugin to list its parameters"
                         color: Theme.faint
                         font.family: Theme.uiFont
-                        font.pixelSize: 10
+                        font.pixelSize: Theme.fontMeta
                         wrapMode: Text.WordWrap
                         horizontalAlignment: Text.AlignHCenter
                     }
@@ -343,7 +343,7 @@ Rectangle {
                         anchors.fill: parent
                         anchors.margins: 4
                         clip: true
-                        spacing: 2
+                        spacing: Theme.space1
                         model: vst3Bridge.params
                         boundsBehavior: Flickable.StopAtBounds
                         ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
@@ -377,14 +377,14 @@ Rectangle {
 
                                 RowLayout {
                                     Layout.fillWidth: true
-                                    spacing: 4
+                                    spacing: Theme.space2
 
                                     Text {
                                         Layout.fillWidth: true
                                         text: paramRow.paramName
                                         color: paramRow.readOnly ? Theme.faint : Theme.text
                                         font.family: Theme.uiFont
-                                        font.pixelSize: 10
+                                        font.pixelSize: Theme.fontMeta
                                         elide: Text.ElideRight
                                     }
 
@@ -393,14 +393,14 @@ Rectangle {
                                         text: paramRow.units
                                         color: Theme.faint
                                         font.family: Theme.monoFont
-                                        font.pixelSize: 8
+                                        font.pixelSize: Theme.fontMicro
                                     }
 
                                     Text {
                                         text: root.formatValue(paramRow)
                                         color: paramRow.readOnly ? Theme.faint : Theme.muted
                                         font.family: Theme.monoFont
-                                        font.pixelSize: 9
+                                        font.pixelSize: Theme.fontMicro
                                     }
                                 }
 
@@ -447,7 +447,7 @@ Rectangle {
                 Column {
                     anchors.centerIn: parent
                     width: parent.width - 32
-                    spacing: 6
+                    spacing: Theme.space3
                     visible: !vst3Bridge.editorOpen
 
                     Text {
@@ -459,7 +459,7 @@ Rectangle {
                               : "No plugin loaded"
                         color: Theme.muted
                         font.family: Theme.uiFont
-                        font.pixelSize: 12
+                        font.pixelSize: Theme.fontBody
                         horizontalAlignment: Text.AlignHCenter
                     }
 
@@ -473,7 +473,7 @@ Rectangle {
                               : "Scan and load a VST3 plugin to see its parameters and editor."
                         color: Theme.faint
                         font.family: Theme.monoFont
-                        font.pixelSize: 9
+                        font.pixelSize: Theme.fontMicro
                         wrapMode: Text.WordWrap
                         horizontalAlignment: Text.AlignHCenter
                     }
@@ -487,7 +487,7 @@ Rectangle {
                     text: vst3Bridge.editorMappingText
                     color: Theme.faint
                     font.family: Theme.monoFont
-                    font.pixelSize: 8
+                    font.pixelSize: Theme.fontMicro
                 }
             }
         }
@@ -495,7 +495,7 @@ Rectangle {
         // ------------------------------------------------------------ status
         RowLayout {
             Layout.fillWidth: true
-            spacing: 6
+            spacing: Theme.space3
 
             Text {
                 Layout.fillWidth: true
@@ -504,7 +504,7 @@ Rectangle {
                       : (vst3Bridge.stateStatus + " · " + vst3Bridge.editorStatus)
                 color: vst3Bridge.lastError !== "" ? Theme.warn : Theme.faint
                 font.family: Theme.monoFont
-                font.pixelSize: 8
+                font.pixelSize: Theme.fontMicro
                 elide: Text.ElideRight
             }
 
@@ -513,7 +513,7 @@ Rectangle {
                 text: vst3Bridge.stateStatus
                 color: Theme.faint
                 font.family: Theme.monoFont
-                font.pixelSize: 8
+                font.pixelSize: Theme.fontMicro
                 elide: Text.ElideMiddle
 
                 ToolTip.visible: stateHover.hovered

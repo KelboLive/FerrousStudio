@@ -12,6 +12,10 @@ Rectangle {
     property real selectedSourceId: -1
     property int selectedIndex: -1
 
+    // Dock chrome (C03): KDDW owns the title; the guest draws the 28 px rail.
+    property bool dockActive: false
+    signal dockCommand(string command)
+
     // Keyboard surface: the ListView owns focus and arrow navigation. Also
     // read by the --verify a11y cases.
     property alias listView: sources
@@ -130,199 +134,136 @@ Rectangle {
         engineBridge.setSourceVisible(Number(source.id), !source.visible)
     }
 
+    // Add menu under the rail, clamped to the dock so a narrow panel never
+    // overhangs (the old point.x - 150 put it off the right edge).
+    function openAddMenu() {
+        const menuWidth = Math.max(140, Math.min(200, root.width - Theme.space3 * 2))
+        addMenu.width = menuWidth
+        addMenu.x = Math.max(Theme.space3, Math.min(root.width - menuWidth - Theme.space3,
+                                                    root.width - menuWidth - Theme.space3))
+        addMenu.y = Theme.railHeight + Theme.space2
+        addMenu.open()
+    }
+
     color: Theme.panelFill
     radius: Theme.radius
     border.width: 1
     border.color: Theme.lineSoft
 
-    Rectangle {
-        anchors.left: parent.left
-        anchors.right: parent.right
-        anchors.top: parent.top
-        height: 1
-        color: Qt.rgba(1, 1, 1, 0.05)
-        radius: parent.radius
-    }
-
     ColumnLayout {
         anchors.fill: parent
-        anchors.margins: Theme.pad
-        spacing: Theme.gap
+        spacing: 0
 
-        RowLayout {
+        DockRail {
             Layout.fillWidth: true
-            spacing: 4
-
-            Text {
-                text: "SOURCES"
-                color: Theme.faint
-                font.family: Theme.uiFont
-                font.pixelSize: 10
-                font.bold: true
-                font.letterSpacing: 1.2
-            }
-
-            Rectangle {
-                implicitWidth: activeTag.implicitWidth + 10
-                height: 16
-                radius: Theme.radiusSm
-                color: Theme.surface
-                border.width: 1
-                border.color: Theme.border
-
-                Text {
-                    id: activeTag
-                    anchors.centerIn: parent
-                    text: engineBridge.activeSceneName
-                    color: Theme.muted
-                    font.family: Theme.uiFont
-                    font.pixelSize: 8
-                    elide: Text.ElideRight
-                    width: Math.min(implicitWidth, 90)
-                }
-            }
-
-            Item { Layout.fillWidth: true }
-
-            Text {
-                text: engineBridge.sources.length
-                color: Theme.faint
-                font.family: Theme.monoFont
-                font.pixelSize: 9
-                Layout.rightMargin: 2
-            }
-
-            FerrousButton {
-                id: addButton
-                Layout.preferredWidth: 24
-                text: "+"
-                compact: true
-                Accessible.name: qsTr("Add source")
-                onClicked: {
-                    const point = addButton.mapToItem(root, 0, addButton.height + 2)
-                    addMenu.x = point.x - 150
-                    addMenu.y = point.y
-                    addMenu.open()
-                }
-            }
-
-            FerrousButton {
-                Layout.preferredWidth: 24
-                text: "−"
-                compact: true
-                enabled: engineBridge.sources.length > 0
-                Accessible.name: qsTr("Remove source")
-                onClicked: root.removeSelected()
-            }
-
-            FerrousButton {
-                Layout.preferredWidth: 24
-                text: "✎"
-                compact: true
-                enabled: engineBridge.sources.length > 0
-                Accessible.name: qsTr("Rename source")
-                onClicked: root.beginRenameSelected()
-            }
+            active: root.dockActive
+            label: engineBridge.sources.length === 1
+                   ? qsTr("1 source")
+                   : qsTr("%1 sources").arg(engineBridge.sources.length)
+            detail: engineBridge.activeSceneName
+            showAdd: true
+            showRemove: true
+            showEdit: true
+            addTooltip: qsTr("Add source")
+            removeTooltip: qsTr("Remove source")
+            editTooltip: qsTr("Rename source")
+            removeEnabled: engineBridge.sources.length > 0
+            editEnabled: engineBridge.sources.length > 0
+            onAddRequested: root.openAddMenu()
+            onRemoveRequested: root.removeSelected()
+            onEditRequested: root.beginRenameSelected()
+            onFloatRequested: root.dockCommand("float")
+            onCloseRequested: root.dockCommand("close")
         }
 
-        Rectangle {
-            Layout.fillWidth: true
-            height: 1
-            color: Theme.lineSoft
-        }
-
-        ListView {
-            id: sources
+        ColumnLayout {
             Layout.fillWidth: true
             Layout.fillHeight: true
-            clip: true
-            spacing: 2
-            model: engineBridge.sources
-            boundsBehavior: Flickable.StopAtBounds
+            Layout.leftMargin: Theme.space4
+            Layout.rightMargin: Theme.space3
+            Layout.bottomMargin: Theme.space3
+            Layout.topMargin: Theme.space2
+            spacing: Theme.space2
 
-            // Keyboard: the list is the Tab stop; Up/Down/Home/End select
-            // through root.handleListKey (same path a click uses). No
-            // `focus: true`: the dock must not claim focus at construction.
-            activeFocusOnTab: true
-            keyNavigationEnabled: true
-            Keys.onPressed: function (event) { root.handleListKey(event) }
-            Accessible.role: Accessible.List
-            Accessible.name: qsTr("Sources, %1 items").arg(engineBridge.sources.length)
+            ListView {
+                id: sources
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                visible: engineBridge.sources.length > 0
+                clip: true
+                spacing: Theme.space1
+                model: engineBridge.sources
+                boundsBehavior: Flickable.StopAtBounds
 
-            delegate: SourceRow {
-                width: sources.width
-                sourceId: Number(modelData.id)
-                label: modelData.name !== undefined ? modelData.name : ""
-                kindLabel: modelData.kindLabel !== undefined ? modelData.kindLabel : ""
-                sourceVisible: modelData.visible === true
-                locked: modelData.locked === true
-                selected: Number(modelData.id) === Number(root.selectedSourceId)
-                keyboardCurrent: ListView.isCurrentItem && sources.activeFocus
-                rowIndex: index
-                rowCount: engineBridge.sources.length
-                onClicked: {
-                    sources.forceActiveFocus()
-                    root.selectIndex(index)
-                }
-                onDoubleClicked: {
-                    root.selectIndex(index)
-                    root.beginRenameSelected()
-                }
-                onVisibilityToggled: engineBridge.setSourceVisible(Number(modelData.id),
-                                                                  !modelData.visible)
-                onDragCommitted: function (from, to) {
-                    const id = Number(engineBridge.sources[from].id)
-                    engineBridge.moveSource(id, to)
-                    root.selectedIndex = root.indexOfId(id)
-                    root.sourceSelected(id)
+                // Keyboard: the list is the Tab stop; Up/Down/Home/End select
+                // through root.handleListKey (same path a click uses). No
+                // `focus: true`: the dock must not claim focus at construction.
+                activeFocusOnTab: true
+                keyNavigationEnabled: true
+                Keys.onPressed: function (event) { root.handleListKey(event) }
+                Accessible.role: Accessible.List
+                Accessible.name: qsTr("Sources, %1 items").arg(engineBridge.sources.length)
+
+                delegate: SourceRow {
+                    width: sources.width
+                    sourceId: Number(modelData.id)
+                    label: modelData.name !== undefined ? modelData.name : ""
+                    kindLabel: modelData.kindLabel !== undefined ? modelData.kindLabel : ""
+                    sourceVisible: modelData.visible === true
+                    locked: modelData.locked === true
+                    selected: Number(modelData.id) === Number(root.selectedSourceId)
+                    keyboardCurrent: ListView.isCurrentItem && sources.activeFocus
+                    rowIndex: index
+                    rowCount: engineBridge.sources.length
+                    onClicked: {
+                        sources.forceActiveFocus()
+                        root.selectIndex(index)
+                    }
+                    onDoubleClicked: {
+                        root.selectIndex(index)
+                        root.beginRenameSelected()
+                    }
+                    onVisibilityToggled: engineBridge.setSourceVisible(Number(modelData.id),
+                                                                      !modelData.visible)
+                    onDragCommitted: function (from, to) {
+                        const id = Number(engineBridge.sources[from].id)
+                        engineBridge.moveSource(id, to)
+                        root.selectedIndex = root.indexOfId(id)
+                        root.sourceSelected(id)
+                    }
                 }
             }
 
-            Text {
-                anchors.centerIn: parent
-                width: parent.width - 20
+            // Empty / engine-off state (C07).
+            FerrousEmptyState {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
                 visible: engineBridge.sources.length === 0
-                text: engineBridge.loaded ? "No sources in the active scene"
-                                          : "Engine not running"
-                color: Theme.faint
-                font.family: Theme.uiFont
-                font.pixelSize: 11
-                horizontalAlignment: Text.AlignHCenter
-                wrapMode: Text.WordWrap
+                glyph: "\uE8B7"
+                title: engineBridge.loaded
+                       ? qsTr("No sources in %1").arg(engineBridge.activeSceneName)
+                       : qsTr("The engine is not running")
+                body: engineBridge.loaded
+                      ? qsTr("Add a display, a window or a test pattern to start building this scene.")
+                      : qsTr("Scenes and sources load when ferrous_ffi.dll is available.")
+                primaryText: engineBridge.loaded ? qsTr("Add source") : qsTr("Re-scan")
+                onPrimaryClicked: {
+                    if (engineBridge.loaded)
+                        root.openAddMenu()
+                    else
+                        engineBridge.probe()
+                }
             }
-        }
 
-        Rectangle {
-            Layout.fillWidth: true
-            height: 1
-            color: Theme.lineSoft
-        }
-
-        RowLayout {
-            Layout.fillWidth: true
-            spacing: 6
-
+            // One error line, and only when there is one (C15: no status run-on).
             Text {
                 Layout.fillWidth: true
-                text: (root.selectedIndex >= 0 && root.selectedIndex < engineBridge.sources.length)
-                      ? engineBridge.sources[root.selectedIndex].kind + " · id "
-                        + engineBridge.sources[root.selectedIndex].id
-                      : engineBridge.collectionStatus
-                color: Theme.faint
-                font.family: Theme.monoFont
-                font.pixelSize: 8
+                visible: engineBridge.lastError !== ""
+                text: engineBridge.lastError
+                color: Theme.warn
+                font.family: Theme.uiFont
+                font.pixelSize: Theme.fontMeta
                 elide: Text.ElideRight
-            }
-
-            FerrousButton {
-                text: "+ Add Source"
-                compact: true
-                onClicked: {
-                    const point = addButton.mapToItem(root, 0, addButton.height + 2)
-                    addMenu.x = point.x - 150
-                    addMenu.y = point.y
-                    addMenu.open()
-                }
             }
         }
     }

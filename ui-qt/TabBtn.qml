@@ -15,7 +15,7 @@ TabButton {
     contentItem: Text {
         text: control.text
         font.family: Theme.uiFont
-        font.pixelSize: 11
+        font.pixelSize: Theme.fontTable
         font.weight: control.checked ? Font.DemiBold : Font.Normal
         horizontalAlignment: Text.AlignHCenter
         verticalAlignment: Text.AlignVCenter

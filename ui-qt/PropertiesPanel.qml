@@ -19,6 +19,12 @@ Rectangle {
 
     // "Filters…" switches the Properties group to the Filters tab (KDDW).
     signal filtersRequested()
+    // Empty-state "Add source" jumps to the Sources dock's add menu.
+    signal addSourceRequested()
+
+    // Dock chrome (C03).
+    property bool dockActive: false
+    signal dockCommand(string command)
 
     readonly property var sourceData: {
         const list = engineBridge.sources
@@ -105,226 +111,254 @@ Rectangle {
 
     Component.onCompleted: if (root.sourceData.valid) root.syncFromSource()
 
-    ColumnLayout {
-        anchors.fill: parent
-        anchors.margins: Theme.pad
-        spacing: Theme.gap
+    // One section header for the whole panel (C10): 12/600 label, 1 px rule,
+    // 12 px inset. Sections replaced the undivided stack the audit found.
+    component SectionHeader: ColumnLayout {
+        id: section
 
-        RowLayout {
-            Layout.fillWidth: true
-            spacing: 6
+        property string title: ""
 
-            Text {
-                text: "PROPERTIES"
-                color: Theme.faint
-                font.family: Theme.uiFont
-                font.pixelSize: 10
-                font.bold: true
-                font.letterSpacing: 1.2
-            }
+        Layout.fillWidth: true
+        spacing: Theme.space2
 
-            Item { Layout.fillWidth: true }
-
-            Text {
-                text: root.sourceData.valid ? ("id " + root.sourceData.id) : "no selection"
-                color: Theme.faint
-                font.family: Theme.monoFont
-                font.pixelSize: 8
-                elide: Text.ElideRight
-            }
+        Text {
+            text: section.title
+            color: Theme.text
+            font.family: Theme.uiFont
+            font.pixelSize: Theme.fontBody
+            font.weight: Font.DemiBold
         }
 
         Rectangle {
             Layout.fillWidth: true
-            height: 1
+            height: Theme.dividerWidth
             color: Theme.lineSoft
         }
+    }
 
-        // Empty state.
-        Text {
+    ColumnLayout {
+        anchors.fill: parent
+        spacing: 0
+
+        DockRail {
             Layout.fillWidth: true
-            visible: !root.sourceData.valid
-            text: "Select a source in the Sources dock to edit its transform."
-            color: Theme.faint
-            font.family: Theme.uiFont
-            font.pixelSize: 11
-            wrapMode: Text.WordWrap
+            active: root.dockActive
+            label: root.sourceData.valid ? root.sourceData.kindLabel : qsTr("No selection")
+            detail: root.sourceData.valid ? root.sourceData.name : ""
+            onFloatRequested: root.dockCommand("float")
+            onCloseRequested: root.dockCommand("close")
         }
 
-        ColumnLayout {
+        // Empty state (C07): title, body and an action instead of one 11 px line.
+        FerrousEmptyState {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            visible: !root.sourceData.valid
+            glyph: "\uE8B7"
+            title: qsTr("Nothing selected")
+            body: qsTr("Select a source to edit its transform, or add one.")
+            primaryText: qsTr("Add source")
+            onPrimaryClicked: root.addSourceRequested()
+        }
+
+        ScrollView {
+            id: propsScroll
             Layout.fillWidth: true
             Layout.fillHeight: true
             visible: root.sourceData.valid
-            spacing: 4
+            clip: true
+            ScrollBar.vertical.policy: ScrollBar.AsNeeded
 
-            Text {
-                Layout.fillWidth: true
-                text: root.sourceData.valid ? root.sourceData.name : ""
-                color: Theme.text
-                font.family: Theme.uiFont
-                font.pixelSize: 14
-                font.weight: Font.DemiBold
-                elide: Text.ElideRight
-            }
+            ColumnLayout {
+                width: propsScroll.availableWidth
+                spacing: Theme.space4
 
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: 6
-
-                Rectangle {
-                    implicitWidth: kindText.implicitWidth + 12
-                    height: 18
-                    radius: Theme.radiusSm
-                    color: Theme.surface
-                    border.width: 1
-                    border.color: Theme.border
-
-                    Text {
-                        id: kindText
-                        anchors.centerIn: parent
-                        text: root.sourceData.valid ? root.sourceData.kindLabel : ""
-                        color: Theme.muted
-                        font.family: Theme.uiFont
-                        font.pixelSize: 9
-                    }
-                }
+                SectionHeader { title: qsTr("Source") }
 
                 Text {
                     Layout.fillWidth: true
-                    text: root.sourceData.valid && root.sourceData.locked ? "locked" : ""
-                    visible: text !== ""
+                    text: root.sourceData.valid ? root.sourceData.name : ""
+                    color: Theme.text
+                    font.family: Theme.uiFont
+                    font.pixelSize: Theme.fontTitle
+                    font.weight: Font.DemiBold
+                    elide: Text.ElideRight
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: Theme.space2
+
+                    Rectangle {
+                        implicitWidth: kindText.implicitWidth + Theme.space3
+                        implicitHeight: 20
+                        visible: root.sourceData.valid && root.sourceData.kindLabel !== ""
+                        radius: Theme.radiusBadge
+                        color: Theme.surface
+                        border.width: Theme.borderWidth
+                        border.color: Theme.border
+
+                        Text {
+                            id: kindText
+                            anchors.centerIn: parent
+                            text: root.sourceData.valid ? root.sourceData.kindLabel : ""
+                            color: Theme.muted
+                            font.family: Theme.uiFont
+                            font.pixelSize: Theme.fontMicro
+                        }
+                    }
+
+                    Text {
+                        Layout.fillWidth: true
+                        text: root.sourceData.valid && root.sourceData.locked
+                              ? qsTr("locked") : ""
+                        visible: text !== ""
+                        color: Theme.faint
+                        font.family: Theme.uiFont
+                        font.pixelSize: Theme.fontMeta
+                    }
+
+                    FerrousButton {
+                        text: root.sourceData.valid && root.sourceData.visible
+                              ? qsTr("Visible") : qsTr("Hidden")
+                        compact: true
+                        checkable: true
+                        checked: root.sourceData.valid ? root.sourceData.visible : false
+                        Accessible.name: qsTr("Source visibility")
+                        onClicked: root.toggleVisibility()
+                    }
+
+                    FerrousButton {
+                        text: qsTr("Filters…")
+                        compact: true
+                        enabled: root.sourceData.valid
+                        onClicked: root.filtersRequested()
+
+                        ToolTip.visible: hovered
+                        ToolTip.text: qsTr("Edit this source's video and audio filter chains")
+                    }
+                }
+
+                // The old 8 px "kind · native 1280 × 720" line is now one 10 px
+                // second line under the name.
+                Text {
+                    Layout.fillWidth: true
+                    text: root.sourceData.valid
+                          ? (root.sourceData.kind + " · " + root.infoText)
+                          : ""
                     color: Theme.faint
-                    font.family: Theme.monoFont
-                    font.pixelSize: 8
+                    font.family: Theme.uiFont
+                    font.pixelSize: Theme.fontMeta
+                    elide: Text.ElideRight
                 }
 
-                FerrousButton {
-                    text: root.sourceData.valid && root.sourceData.visible ? "Visible" : "Hidden"
-                    compact: true
-                    selected: root.sourceData.valid ? root.sourceData.visible : false
-                    onClicked: root.toggleVisibility()
+                SectionHeader { title: qsTr("Transform") }
+
+                TransformRow {
+                    Layout.fillWidth: true
+                    label: "X"
+                    from: -1920
+                    to: 1920
+                    step: 1
+                    decimals: 0
+                    suffix: " px"
+                    value: root.tx
+                    onValueEdited: function (v) {
+                        root.tx = v
+                        commitDebounce.restart()
+                    }
+                    onCommitted: root.commitTransform()
                 }
 
-                FerrousButton {
-                    text: "Filters…"
-                    compact: true
-                    enabled: root.sourceData.valid
-                    onClicked: root.filtersRequested()
-
-                    ToolTip.visible: hovered
-                    ToolTip.text: "Edit this source's video and audio filter chains"
+                TransformRow {
+                    Layout.fillWidth: true
+                    label: "Y"
+                    from: -1080
+                    to: 1080
+                    step: 1
+                    decimals: 0
+                    suffix: " px"
+                    value: root.ty
+                    onValueEdited: function (v) {
+                        root.ty = v
+                        commitDebounce.restart()
+                    }
+                    onCommitted: root.commitTransform()
                 }
+
+                TransformRow {
+                    Layout.fillWidth: true
+                    label: "Scale"
+                    from: 0.05
+                    to: 3
+                    step: 0.01
+                    decimals: 2
+                    value: root.tscale
+                    onValueEdited: function (v) {
+                        root.tscale = v
+                        commitDebounce.restart()
+                    }
+                    onCommitted: root.commitTransform()
+                }
+
+                TransformRow {
+                    Layout.fillWidth: true
+                    label: "Opacity"
+                    from: 0
+                    to: 1
+                    step: 0.01
+                    decimals: 2
+                    value: root.topacity
+                    onValueEdited: function (v) {
+                        root.topacity = v
+                        commitDebounce.restart()
+                    }
+                    onCommitted: root.commitTransform()
+                }
+
+                Item { Layout.fillHeight: true }
             }
+        }
+
+        // Footer (C10): a 1 px rule and a 56 px action bar; Apply is the single
+        // accent fill in the panel, Reset is secondary.
+        Rectangle {
+            Layout.fillWidth: true
+            visible: root.sourceData.valid
+            height: Theme.dividerWidth
+            color: Theme.lineSoft
+        }
+
+        RowLayout {
+            Layout.fillWidth: true
+            Layout.leftMargin: Theme.space4
+            Layout.rightMargin: Theme.space3
+            Layout.topMargin: Theme.space2
+            Layout.bottomMargin: Theme.space3
+            visible: root.sourceData.valid
+            spacing: Theme.space3
 
             Text {
                 Layout.fillWidth: true
-                text: root.sourceData.valid
-                      ? (root.sourceData.kind + " · " + root.infoText)
-                      : ""
-                color: Theme.faint
-                font.family: Theme.monoFont
-                font.pixelSize: 8
+                text: engineBridge.lastError
+                visible: engineBridge.lastError !== ""
+                color: Theme.warn
+                font.family: Theme.uiFont
+                font.pixelSize: Theme.fontMeta
                 elide: Text.ElideRight
             }
 
-            Rectangle {
-                Layout.fillWidth: true
-                Layout.topMargin: 4
-                height: 1
-                color: Theme.lineSoft
+            FerrousButton {
+                text: qsTr("Reset")
+                implicitHeight: Theme.controlMd
+                onClicked: root.setTransform(0, 0, 1, 1)
             }
 
-            TransformRow {
-                Layout.fillWidth: true
-                label: "X"
-                from: -1920
-                to: 1920
-                step: 1
-                decimals: 0
-                suffix: " px"
-                value: root.tx
-                onValueEdited: function (v) {
-                    root.tx = v
-                    commitDebounce.restart()
-                }
-                onCommitted: root.commitTransform()
-            }
-
-            TransformRow {
-                Layout.fillWidth: true
-                label: "Y"
-                from: -1080
-                to: 1080
-                step: 1
-                decimals: 0
-                suffix: " px"
-                value: root.ty
-                onValueEdited: function (v) {
-                    root.ty = v
-                    commitDebounce.restart()
-                }
-                onCommitted: root.commitTransform()
-            }
-
-            TransformRow {
-                Layout.fillWidth: true
-                label: "Scale"
-                from: 0.05
-                to: 3
-                step: 0.01
-                decimals: 2
-                value: root.tscale
-                onValueEdited: function (v) {
-                    root.tscale = v
-                    commitDebounce.restart()
-                }
-                onCommitted: root.commitTransform()
-            }
-
-            TransformRow {
-                Layout.fillWidth: true
-                label: "Opacity"
-                from: 0
-                to: 1
-                step: 0.01
-                decimals: 2
-                value: root.topacity
-                onValueEdited: function (v) {
-                    root.topacity = v
-                    commitDebounce.restart()
-                }
-                onCommitted: root.commitTransform()
-            }
-
-            Item { Layout.fillHeight: true }
-
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: 6
-
-                FerrousButton {
-                    Layout.fillWidth: true
-                    text: "Reset"
-                    compact: true
-                    onClicked: root.setTransform(0, 0, 1, 1)
-                }
-
-                FerrousButton {
-                    Layout.fillWidth: true
-                    text: "Apply"
-                    compact: true
-                    accent: true
-                    onClicked: root.commitTransform()
-                }
-            }
-
-            Text {
-                Layout.fillWidth: true
-                text: engineBridge.collectionStatus
-                color: Theme.faint
-                font.family: Theme.monoFont
-                font.pixelSize: 8
-                elide: Text.ElideRight
+            FerrousButton {
+                text: qsTr("Apply")
+                implicitHeight: Theme.controlMd
+                accent: true
+                onClicked: root.commitTransform()
             }
         }
     }

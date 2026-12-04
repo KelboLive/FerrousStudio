@@ -316,11 +316,11 @@ Item {
     Column {
         id: content
         width: parent.width
-        spacing: 3
+        spacing: Theme.space2
 
         RowLayout {
             width: parent.width
-            spacing: 8
+            spacing: Theme.space3
 
             Text {
                 Layout.preferredWidth: root.wideKind ? 0 : 196
@@ -329,7 +329,7 @@ Item {
                 text: root.field.label !== undefined ? root.field.label : root.field.path
                 color: Theme.muted
                 font.family: Theme.uiFont
-                font.pixelSize: 10
+                font.pixelSize: Theme.fontMeta
                 wrapMode: Text.WordWrap
                 elide: Text.ElideRight
                 maximumLineCount: 2
@@ -347,7 +347,7 @@ Item {
                     text: "RESTART"
                     color: Theme.accent
                     font.family: Theme.monoFont
-                    font.pixelSize: 7
+                    font.pixelSize: Theme.fontMicro
                     font.letterSpacing: 0.5
                 }
             }
@@ -358,7 +358,7 @@ Item {
                 visible: root.field.kind === "bool"
                 Layout.fillWidth: true
                 font.family: Theme.uiFont
-                font.pixelSize: 10
+                font.pixelSize: Theme.fontMeta
                 text: checked ? "On" : "Off"
                 enabled: !root.loading
                 onToggled: root.writeValue(checked)
@@ -377,7 +377,7 @@ Item {
             RowLayout {
                 visible: root.field.kind === "text" || root.field.kind === "path"
                 Layout.fillWidth: true
-                spacing: 6
+                spacing: Theme.space3
 
                 TextField {
                     id: textField
@@ -387,7 +387,7 @@ Item {
                     echoMode: root.isSecret ? TextInput.Password : TextInput.Normal
                     placeholderText: root.isSecret ? "Secret value" : ""
                     font.family: Theme.uiFont
-                    font.pixelSize: 10
+                    font.pixelSize: Theme.fontMeta
                     color: Theme.text
                     leftPadding: 8
                     rightPadding: 8
@@ -426,7 +426,7 @@ Item {
                         text: "KEY"
                         color: Theme.accent
                         font.family: Theme.monoFont
-                        font.pixelSize: 8
+                        font.pixelSize: Theme.fontMicro
                     }
                 }
             }
@@ -440,7 +440,7 @@ Item {
                 leftPadding: 8
                 rightPadding: 8
                 font.family: Theme.uiFont
-                font.pixelSize: 10
+                font.pixelSize: Theme.fontMeta
                 model: {
                     var names = []
                     for (var i = 0; i < root.options.length; ++i)
@@ -479,7 +479,7 @@ Item {
                 leftPadding: 8
                 rightPadding: 8
                 font.family: Theme.uiFont
-                font.pixelSize: 10
+                font.pixelSize: Theme.fontMeta
                 model: [""]
                 background: Rectangle {
                     color: Theme.surface
@@ -506,7 +506,7 @@ Item {
                 visible: root.field.kind === "multiselect"
                 Layout.fillWidth: true
                 Layout.preferredHeight: implicitHeight
-                spacing: 10
+                spacing: Theme.space3
 
                 Repeater {
                     id: maskRepeater
@@ -519,7 +519,7 @@ Item {
                         checked: (maskRepeater.mask & Number(modelData.value)) !== 0
                         enabled: !root.loading
                         font.family: Theme.uiFont
-                        font.pixelSize: 10
+                        font.pixelSize: Theme.fontMeta
                         onToggled: root.toggleMask(Number(modelData.value), checked)
                     }
                 }
@@ -529,13 +529,13 @@ Item {
             RowLayout {
                 visible: root.field.kind === "size"
                 Layout.fillWidth: true
-                spacing: 6
+                spacing: Theme.space3
 
                 CheckBox {
                     id: sizeSwitch
                     text: "Enabled"
                     font.family: Theme.uiFont
-                    font.pixelSize: 10
+                    font.pixelSize: Theme.fontMeta
                     onToggled: root.commitSize()
                 }
 
@@ -551,7 +551,7 @@ Item {
                     text: "×"
                     color: Theme.faint
                     font.family: Theme.uiFont
-                    font.pixelSize: 10
+                    font.pixelSize: Theme.fontMeta
                 }
 
                 SettingsDragSpin {
@@ -566,7 +566,7 @@ Item {
             RowLayout {
                 visible: root.field.kind === "color"
                 Layout.fillWidth: true
-                spacing: 8
+                spacing: Theme.space3
 
                 Rectangle {
                     width: 42
@@ -599,7 +599,7 @@ Item {
                         return root.rawValue() ? ("" + root.rawValue()) : ""
                     }
                     font.family: Theme.monoFont
-                    font.pixelSize: 10
+                    font.pixelSize: Theme.fontMeta
                     color: Theme.text
                     background: Rectangle {
                         color: Theme.surface
@@ -623,18 +623,18 @@ Item {
         Column {
             width: parent.width
             visible: root.wideKind
-            spacing: 4
+            spacing: Theme.space2
 
             RowLayout {
                 width: parent.width
-                spacing: 8
+                spacing: Theme.space3
 
                 Text {
                     Layout.fillWidth: true
                     text: root.field.label !== undefined ? root.field.label : root.field.path
                     color: Theme.text
                     font.family: Theme.uiFont
-                    font.pixelSize: 10
+                    font.pixelSize: Theme.fontMeta
                     font.bold: true
                     wrapMode: Text.WordWrap
                 }
@@ -651,7 +651,7 @@ Item {
                         text: "RESTART"
                         color: Theme.accent
                         font.family: Theme.monoFont
-                        font.pixelSize: 7
+                        font.pixelSize: Theme.fontMicro
                         font.letterSpacing: 0.5
                     }
                 }
@@ -692,7 +692,7 @@ Item {
             Column {
                 visible: root.field.kind === "object"
                 width: parent.width
-                spacing: 4
+                spacing: Theme.space2
 
                 TextArea {
                     id: objectArea
@@ -701,7 +701,7 @@ Item {
                     selectByMouse: true
                     wrapMode: TextEdit.Wrap
                     font.family: Theme.monoFont
-                    font.pixelSize: 9
+                    font.pixelSize: Theme.fontMicro
                     color: Theme.text
                     background: Rectangle {
                         color: Theme.surface
@@ -713,7 +713,7 @@ Item {
 
                 RowLayout {
                     width: parent.width
-                    spacing: 8
+                    spacing: Theme.space3
 
                     FerrousButton {
                         text: "Apply JSON"
@@ -736,7 +736,7 @@ Item {
                         text: root.field.help !== undefined ? root.field.help : ""
                         color: Theme.faint
                         font.family: Theme.monoFont
-                        font.pixelSize: 8
+                        font.pixelSize: Theme.fontMicro
                         wrapMode: Text.WordWrap
                     }
                 }
@@ -752,7 +752,7 @@ Item {
             text: root.field.help
             color: Theme.faint
             font.family: Theme.uiFont
-            font.pixelSize: 9
+            font.pixelSize: Theme.fontMicro
             wrapMode: Text.WordWrap
         }
 
@@ -762,7 +762,7 @@ Item {
             text: root.errorText()
             color: Theme.warn
             font.family: Theme.uiFont
-            font.pixelSize: 9
+            font.pixelSize: Theme.fontMicro
             wrapMode: Text.WordWrap
         }
 
@@ -772,7 +772,7 @@ Item {
             text: root.warningText()
             color: Theme.muted
             font.family: Theme.uiFont
-            font.pixelSize: 9
+            font.pixelSize: Theme.fontMicro
             wrapMode: Text.WordWrap
         }
 

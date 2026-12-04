@@ -118,7 +118,7 @@ Rectangle {
     radius: Theme.radiusSm
     border.width: 1
     border.color: Theme.accentDim
-    implicitHeight: content.height + Theme.pad * 2
+    implicitHeight: content.height + Theme.space4 * 2
     height: implicitHeight
 
     palette.window: Theme.surface
@@ -136,19 +136,19 @@ Rectangle {
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.top: parent.top
-        anchors.margins: Theme.pad
-        spacing: 6
+        anchors.margins: Theme.space4
+        spacing: Theme.space3
         height: implicitHeight
 
         RowLayout {
             Layout.fillWidth: true
-            spacing: 6
+            spacing: Theme.space3
 
             Text {
                 text: "EDIT PAD"
                 color: Theme.faint
                 font.family: Theme.uiFont
-                font.pixelSize: 10
+                font.pixelSize: Theme.fontMeta
                 font.bold: true
                 font.letterSpacing: 1.2
             }
@@ -158,7 +158,7 @@ Rectangle {
                 text: root.original && root.original.label ? root.original.label : ""
                 color: Theme.muted
                 font.family: Theme.uiFont
-                font.pixelSize: 10
+                font.pixelSize: Theme.fontMeta
                 elide: Text.ElideRight
             }
 
@@ -189,12 +189,12 @@ Rectangle {
 
             ColumnLayout {
                 Layout.fillWidth: true
-                spacing: 2
+                spacing: Theme.space1
                 Text {
                     text: "Label"
                     color: Theme.muted
                     font.family: Theme.uiFont
-                    font.pixelSize: 10
+                    font.pixelSize: Theme.fontMeta
                     font.letterSpacing: 0.3
                 }
                 TextField {
@@ -205,7 +205,7 @@ Rectangle {
                     placeholderText: "Pad label"
                     placeholderTextColor: Theme.faint
                     font.family: Theme.uiFont
-                    font.pixelSize: 11
+                    font.pixelSize: Theme.fontTable
                     selectByMouse: true
                     leftPadding: 7
                     rightPadding: 7
@@ -221,17 +221,17 @@ Rectangle {
 
             ColumnLayout {
                 Layout.fillWidth: true
-                spacing: 2
+                spacing: Theme.space1
                 Text {
                     text: "Sound name"
                     color: Theme.muted
                     font.family: Theme.uiFont
-                    font.pixelSize: 10
+                    font.pixelSize: Theme.fontMeta
                     font.letterSpacing: 0.3
                 }
                 RowLayout {
                     Layout.fillWidth: true
-                    spacing: 4
+                    spacing: Theme.space2
                     TextField {
                         id: soundField
                         Layout.fillWidth: true
@@ -240,7 +240,7 @@ Rectangle {
                         placeholderText: "e.g. applause.ogg"
                         placeholderTextColor: Theme.faint
                         font.family: Theme.uiFont
-                        font.pixelSize: 11
+                        font.pixelSize: Theme.fontTable
                         selectByMouse: true
                         leftPadding: 7
                         rightPadding: 7
@@ -263,12 +263,12 @@ Rectangle {
 
             ColumnLayout {
                 Layout.fillWidth: true
-                spacing: 2
+                spacing: Theme.space1
                 Text {
                     text: "Hotkey"
                     color: Theme.muted
                     font.family: Theme.uiFont
-                    font.pixelSize: 10
+                    font.pixelSize: Theme.fontMeta
                     font.letterSpacing: 0.3
                 }
                 TextField {
@@ -279,7 +279,7 @@ Rectangle {
                     placeholderText: "Ctrl+Shift+1"
                     placeholderTextColor: Theme.faint
                     font.family: Theme.uiFont
-                    font.pixelSize: 11
+                    font.pixelSize: Theme.fontTable
                     selectByMouse: true
                     leftPadding: 7
                     rightPadding: 7
@@ -294,12 +294,12 @@ Rectangle {
 
             ColumnLayout {
                 Layout.fillWidth: true
-                spacing: 2
+                spacing: Theme.space1
                 Text {
                     text: "Sound slot"
                     color: Theme.muted
                     font.family: Theme.uiFont
-                    font.pixelSize: 10
+                    font.pixelSize: Theme.fontMeta
                     font.letterSpacing: 0.3
                 }
                 ComboBox {
@@ -308,7 +308,7 @@ Rectangle {
                     implicitHeight: 24
                     model: ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16"]
                     font.family: Theme.uiFont
-                    font.pixelSize: 11
+                    font.pixelSize: Theme.fontTable
                     palette.window: Theme.surface
                     palette.windowText: Theme.text
                     palette.base: Theme.panel
@@ -337,24 +337,24 @@ Rectangle {
                         y: (slotBox.height - height) / 2
                         text: "▾"
                         color: Theme.muted
-                        font.pixelSize: 10
+                        font.pixelSize: Theme.fontMeta
                     }
                 }
             }
 
             ColumnLayout {
                 Layout.fillWidth: true
-                spacing: 2
+                spacing: Theme.space1
                 Text {
                     text: "Hold mode"
                     color: Theme.muted
                     font.family: Theme.uiFont
-                    font.pixelSize: 10
+                    font.pixelSize: Theme.fontMeta
                     font.letterSpacing: 0.3
                 }
                 RowLayout {
                     Layout.fillWidth: true
-                    spacing: 3
+                    spacing: Theme.space2
 
                     FerrousButton {
                         Layout.fillWidth: true
@@ -388,12 +388,12 @@ Rectangle {
 
             ColumnLayout {
                 Layout.fillWidth: true
-                spacing: 2
+                spacing: Theme.space1
                 Text {
                     text: "Pressed again"
                     color: Theme.muted
                     font.family: Theme.uiFont
-                    font.pixelSize: 10
+                    font.pixelSize: Theme.fontMeta
                     font.letterSpacing: 0.3
                 }
                 ComboBox {
@@ -403,7 +403,7 @@ Rectangle {
                     enabled: root.holdMode !== "momentary"
                     model: ["Restarts it", "Plays another copy", "Stops it"]
                     font.family: Theme.uiFont
-                    font.pixelSize: 11
+                    font.pixelSize: Theme.fontTable
                     palette.window: Theme.surface
                     palette.windowText: Theme.text
                     palette.base: Theme.panel
@@ -433,7 +433,7 @@ Rectangle {
                         y: (retriggerBox.height - height) / 2
                         text: "▾"
                         color: Theme.muted
-                        font.pixelSize: 10
+                        font.pixelSize: Theme.fontMeta
                     }
                 }
             }
@@ -441,13 +441,13 @@ Rectangle {
 
         RowLayout {
             Layout.fillWidth: true
-            spacing: 6
+            spacing: Theme.space3
             Text {
                 Layout.preferredWidth: 44
                 text: "Volume"
                 color: Theme.muted
                 font.family: Theme.uiFont
-                font.pixelSize: 10
+                font.pixelSize: Theme.fontMeta
             }
             Slider {
                 id: volumeSlider
@@ -488,25 +488,25 @@ Rectangle {
                 text: root.fmtDb(volumeSlider.value)
                 color: Theme.muted
                 font.family: Theme.monoFont
-                font.pixelSize: 9
+                font.pixelSize: Theme.fontMicro
             }
         }
 
         RowLayout {
             Layout.fillWidth: true
-            spacing: 5
+            spacing: Theme.space2
             Text {
                 Layout.preferredWidth: 44
                 text: "Colour"
                 color: Theme.muted
                 font.family: Theme.uiFont
-                font.pixelSize: 10
+                font.pixelSize: Theme.fontMeta
             }
 
             Flow {
                 Layout.fillWidth: true
                 Layout.preferredHeight: 18
-                spacing: 4
+                spacing: Theme.space2
 
                 Repeater {
                     model: root.swatches
@@ -540,7 +540,7 @@ Rectangle {
                 color: Theme.text
                 placeholderTextColor: Theme.faint
                 font.family: Theme.monoFont
-                font.pixelSize: 10
+                font.pixelSize: Theme.fontMeta
                 selectByMouse: true
                 leftPadding: 6
                 rightPadding: 6
@@ -576,7 +576,7 @@ Rectangle {
         RowLayout {
             Layout.fillWidth: true
             Layout.topMargin: 2
-            spacing: 5
+            spacing: Theme.space2
 
             FerrousButton {
                 Layout.preferredWidth: root.confirmRemove ? 104 : 62

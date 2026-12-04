@@ -16,7 +16,7 @@ Dialog {
     modal: true
     closePolicy: Popup.CloseOnEscape
     width: 380
-    padding: Theme.pad
+    padding: Theme.space4
     anchors.centerIn: Overlay.overlay
 
     function openFor(title, text, hint) {
@@ -36,21 +36,21 @@ Dialog {
     }
 
     background: Rectangle {
-        color: Theme.surface
+        color: Theme.modalFill
         radius: Theme.radius
         border.width: 1
         border.color: Theme.accentDim
     }
 
     contentItem: ColumnLayout {
-        spacing: 8
+        spacing: Theme.space3
 
         Text {
             Layout.fillWidth: true
             text: root.heading
             color: Theme.text
             font.family: Theme.uiFont
-            font.pixelSize: 13
+            font.pixelSize: Theme.fontTitle
             font.weight: Font.DemiBold
         }
 
@@ -60,7 +60,7 @@ Dialog {
             visible: text !== ""
             color: Theme.faint
             font.family: Theme.uiFont
-            font.pixelSize: 10
+            font.pixelSize: Theme.fontMeta
             wrapMode: Text.WordWrap
         }
 
@@ -72,7 +72,7 @@ Dialog {
             placeholderText: "Name"
             placeholderTextColor: Theme.faint
             font.family: Theme.uiFont
-            font.pixelSize: 12
+            font.pixelSize: Theme.fontBody
             selectByMouse: true
             background: Rectangle {
                 color: Theme.panel
@@ -86,7 +86,7 @@ Dialog {
         RowLayout {
             Layout.fillWidth: true
             Layout.topMargin: 4
-            spacing: 6
+            spacing: Theme.space3
 
             Item { Layout.fillWidth: true }
 

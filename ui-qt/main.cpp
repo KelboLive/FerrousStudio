@@ -33,6 +33,7 @@
 #include <QFontDatabase>
 #include <QGuiApplication>
 #include <QLibraryInfo>
+#include <QPalette>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickStyle>
@@ -138,9 +139,32 @@ int main(int argc, char *argv[])
     // its own hover/palette behaviour on top of Theme.qml.
     QQuickStyle::setStyle(QStringLiteral("Basic"));
 
+    // KDDW's stock title bars and tabs read SystemPalette / the application
+    // palette, which cannot be restyled from our QML. Seed it once with
+    // Graphite's neutral values so the dock chrome is never the Windows light
+    // palette; the Ferrous panes themselves keep their own Theme colours, and
+    // the rail's 2 px accent line is the current-tab signal.
+    QPalette appPalette;
+    appPalette.setColor(QPalette::Window, QColor(QStringLiteral("#101318")));
+    appPalette.setColor(QPalette::WindowText, QColor(QStringLiteral("#e9edf4")));
+    appPalette.setColor(QPalette::Base, QColor(QStringLiteral("#101318")));
+    appPalette.setColor(QPalette::AlternateBase, QColor(QStringLiteral("#191e26")));
+    appPalette.setColor(QPalette::Text, QColor(QStringLiteral("#e9edf4")));
+    appPalette.setColor(QPalette::Button, QColor(QStringLiteral("#191e26")));
+    appPalette.setColor(QPalette::ButtonText, QColor(QStringLiteral("#e9edf4")));
+    appPalette.setColor(QPalette::Highlight, QColor(QStringLiteral("#6aa7ff")));
+    appPalette.setColor(QPalette::HighlightedText, QColor(QStringLiteral("#07101f")));
+    appPalette.setColor(QPalette::ToolTipBase, QColor(QStringLiteral("#191e26")));
+    appPalette.setColor(QPalette::ToolTipText, QColor(QStringLiteral("#e9edf4")));
+    appPalette.setColor(QPalette::PlaceholderText, QColor(QStringLiteral("#7b8798")));
+    QGuiApplication::setPalette(appPalette);
+
     const QString uiFont = resolveUiFont();
     QFont appFont(uiFont);
-    appFont.setPointSizeF(9.5);
+    // 12 px matches Theme.fontBody (the ramp is integer pixels only; a
+    // fractional point size is legal here but inconsistent with every QML
+    // declaration). This is what KDDW's tab bar and title bar inherit.
+    appFont.setPixelSize(12);
     QGuiApplication::setFont(appFont);
 
     qInfo().noquote() << "font:" << uiFont << "| mono:" << monoFamily();

@@ -27,10 +27,19 @@ Rectangle {
     function openOverlayCombo() { overlayCombo.popup.open() }
     function closeOverlayCombo() { overlayCombo.popup.close() }
 
-    // --verify a11y case: the placeholder's computed pixelSize must be an
-    // integer (Qt 6.8.3 drops fractional sizes silently).
-    function placeholderPixelSize() { return placeholderText.font.pixelSize }
-    function placeholderVisible() { return placeholderText.visible }
+    // --verify a11y case: the placeholder's font size must be an integer
+    // (Qt 6.8.3 drops fractional sizes silently).
+    function placeholderPixelSize() { return previewEmpty.titleItem.font.pixelSize }
+    function placeholderVisible() { return previewEmpty.visible }
+
+    // Dock chrome (C03).
+    property bool dockActive: false
+    signal dockCommand(string command)
+
+    // The overlay ComboBox/Popup are verify fixtures, not product controls
+    // (C15). --verify keeps them for cases 3-6; the product screenshots turn
+    // them off explicitly.
+    property bool verifyFixtures: verifyMode
 
     color: Theme.panelFill
     radius: Theme.radius
@@ -46,69 +55,25 @@ Rectangle {
 
     ColumnLayout {
         anchors.fill: parent
-        anchors.margins: Theme.pad
-        spacing: Theme.gap
+        spacing: 0
 
-        RowLayout {
+        DockRail {
             Layout.fillWidth: true
-            spacing: 8
-
-            Text {
-                text: "PROGRAM PREVIEW"
-                color: Theme.faint
-                font.family: Theme.uiFont
-                font.pixelSize: 10
-                font.bold: true
-                font.letterSpacing: 1.2
-            }
-
-            Rectangle {
-                width: 5
-                height: 5
-                radius: 3
-                color: Theme.live
-            }
-
-            Item { Layout.fillWidth: true }
-
-            Rectangle {
-                implicitWidth: pathLabel.implicitWidth + 14
-                implicitHeight: 18
-                radius: Theme.radiusSm
-                color: root.nativeFallback || sharedPreview.gpuCpuFallback
-                       ? Qt.rgba(Theme.warn.r, Theme.warn.g, Theme.warn.b, 0.16)
-                       : Theme.accentSoft
-                border.width: 1
-                border.color: root.nativeFallback || sharedPreview.gpuCpuFallback
-                              ? Theme.warn : Theme.accentDim
-
-                Text {
-                    id: pathLabel
-                    anchors.centerIn: parent
-                    // M2 stage 5: after a recovery that fell back to the CPU
-                    // compositor, the same notice slot says so (otherwise the
-                    // existing path chip is unchanged).
-                    text: root.nativeFallback ? "NATIVE CHILD (FALLBACK)"
-                          : sharedPreview.gpuCpuFallback ? "CPU COMPOSITOR (FALLBACK)"
-                          : (sharedPreview.enginePath ? "ENGINE SHARED TEXTURE"
-                                                      : "LOCAL GRADIENT (FALLBACK)")
-                    color: root.nativeFallback || sharedPreview.gpuCpuFallback
-                           ? Theme.warn
-                           : (sharedPreview.enginePath ? Theme.accent : Theme.muted)
-                    font.family: Theme.uiFont
-                    font.pixelSize: 8
-                    font.bold: true
-                    font.letterSpacing: 0.8
-                }
-            }
-
-            Text {
-                text: root.sceneName
-                color: Theme.muted
-                font.family: Theme.uiFont
-                font.pixelSize: 11
-            }
+            active: root.dockActive
+            label: root.textureLive ? qsTr("Live") : qsTr("No signal")
+            detail: root.sceneName
+            onFloatRequested: root.dockCommand("float")
+            onCloseRequested: root.dockCommand("close")
         }
+
+        ColumnLayout {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            Layout.leftMargin: Theme.space4
+            Layout.rightMargin: Theme.space4
+            Layout.topMargin: Theme.space2
+            Layout.bottomMargin: Theme.space4
+            spacing: Theme.space3
 
         Item {
             id: stage
@@ -175,58 +140,90 @@ Rectangle {
                     }
                 }
 
-                Text {
-                    id: placeholderText
-                    anchors.centerIn: parent
+                // Empty stage (C07): 24 px icon, 13/600 title, 12/16 body and
+                // one 28 px action, 280 px max, at 40 % height.
+                FerrousEmptyState {
+                    id: previewEmpty
+                    anchors.fill: parent
                     visible: root.nativeFallback ? !previewBridge.active
                                                  : !sharedPreview.active
-                    text: root.nativeFallback ? "Native child preview"
-                                              : sharedPreview.pathText
-                    color: Theme.faint
-                    font.family: Theme.uiFont
-                    // Qt 6.8.3 silently drops fractional `font.pixelSize`; the
-                    // dock width makes this value fractional, so round it (the
-                    // a11y lint in CMakeLists.txt guards the class).
-                    font.pixelSize: Math.round(Math.max(20, Math.min(38,
-                                                                     previewArea.width / 18)))
-                    font.bold: true
-                    font.letterSpacing: 4
-                    opacity: 0.7
+                    glyph: "\uE7B3"
+                    title: qsTr("No preview yet")
+                    body: qsTr("The engine is not publishing frames to the preview.")
+                    primaryText: qsTr("Diagnostics")
+                    onPrimaryClicked: root.dockCommand("diagnostics")
                 }
 
                 Rectangle {
                     anchors.left: parent.left
                     anchors.top: parent.top
-                    anchors.margins: 12
+                    anchors.margins: Theme.space4
                     visible: !root.nativeFallback
-                    width: programLabel.implicitWidth + 14
+                    width: programLabel.implicitWidth + Theme.space3 * 2
                     height: 20
-                    radius: Theme.radiusSm
+                    radius: Theme.radiusBadge
                     color: Qt.rgba(0, 0, 0, 0.55)
-                    border.width: 1
+                    border.width: Theme.borderWidth
                     border.color: Theme.border
 
-                    Text {
-                        id: programLabel
+                    Row {
                         anchors.centerIn: parent
-                        text: "PROGRAM"
-                        color: Theme.live
-                        font.family: Theme.uiFont
-                        font.pixelSize: 9
-                        font.bold: true
-                        font.letterSpacing: 1.1
+                        spacing: Theme.space2
+
+                        Rectangle {
+                            width: 6
+                            height: 6
+                            radius: 3
+                            color: Theme.live
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+
+                        Text {
+                            id: programLabel
+                            text: qsTr("PROGRAM")
+                            color: Theme.live
+                            font.family: Theme.uiFont
+                            font.pixelSize: Theme.fontMeta
+                            font.weight: Font.DemiBold
+                        }
                     }
                 }
 
-                // QML controls over the GPU texture. The ComboBox dropdown is
-                // an in-scene Popup.Item, and the proof popup is a normal QML
-                // Popup, so both paint above the imported texture.
+                // Abnormal transport state only: the normal run says nothing (the
+                // old "ENGINE SHARED TEXTURE" chip was the loudest element here).
+                Rectangle {
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.margins: Theme.space4
+                    visible: root.nativeFallback || sharedPreview.gpuCpuFallback
+                    width: fallbackLabel.implicitWidth + Theme.space3 * 2
+                    height: 20
+                    radius: Theme.radiusBadge
+                    color: Qt.rgba(Theme.warn.r, Theme.warn.g, Theme.warn.b, 0.16)
+                    border.width: Theme.borderWidth
+                    border.color: Theme.warn
+
+                    Text {
+                        id: fallbackLabel
+                        anchors.centerIn: parent
+                        text: root.nativeFallback ? qsTr("Native child fallback")
+                                                  : qsTr("CPU fallback")
+                        color: Theme.warn
+                        font.family: Theme.uiFont
+                        font.pixelSize: Theme.fontMeta
+                        font.weight: Font.DemiBold
+                    }
+                }
+
+                // Demo controls are verify fixtures, not product UI (C15):
+                // they stay in the tree for the --verify popup/combo cases but
+                // never render in a normal run.
                 Row {
                     anchors.top: parent.top
                     anchors.right: parent.right
-                    anchors.margins: 12
-                    spacing: 6
-                    visible: !root.nativeFallback
+                    anchors.margins: Theme.space4
+                    spacing: Theme.space2
+                    visible: root.verifyFixtures && !root.nativeFallback
                     z: 20
 
                     ComboBox {
@@ -234,7 +231,7 @@ Rectangle {
                         width: 168
                         height: 28
                         font.family: Theme.uiFont
-                        font.pixelSize: 10
+                        font.pixelSize: Theme.fontMeta
                         // Basic style reads buttonText for the closed value
                         // and dark for the drop-down arrow. Keep the popup
                         // delegates on the default palette (dark on light).
@@ -293,7 +290,7 @@ Rectangle {
                     }
 
                     contentItem: Column {
-                        spacing: 8
+                        spacing: Theme.space3
                         anchors.fill: parent
                         anchors.margins: 16
 
@@ -301,7 +298,7 @@ Rectangle {
                             text: "QML Popup over shared texture"
                             color: "#111111"
                             font.family: Theme.uiFont
-                            font.pixelSize: 17
+                            font.pixelSize: Theme.fontHeading
                             font.bold: true
                         }
                         Text {
@@ -310,7 +307,7 @@ Rectangle {
                                   + "BGRA8 D3D11 texture. No child-HWND airspace hole."
                             color: "#1b1b1b"
                             font.family: Theme.uiFont
-                            font.pixelSize: 11
+                            font.pixelSize: Theme.fontTable
                             wrapMode: Text.WordWrap
                         }
                         Rectangle {
@@ -323,7 +320,7 @@ Rectangle {
                                 text: "INSIDE QML"
                                 color: "#ffffff"
                                 font.family: Theme.uiFont
-                                font.pixelSize: 10
+                                font.pixelSize: Theme.fontMeta
                                 font.bold: true
                             }
                         }
@@ -334,61 +331,46 @@ Rectangle {
 
         RowLayout {
             Layout.fillWidth: true
-            spacing: 12
+            spacing: Theme.space4
 
             Text {
                 text: "1920 × 1080"
                 color: Theme.muted
-                font.family: Theme.monoFont
-                font.pixelSize: 10
+                font.family: Theme.uiFont
+                font.pixelSize: Theme.fontMeta
             }
 
             Text {
-                text: "60 fps target"
+                text: qsTr("60 fps target")
                 color: Theme.muted
-                font.family: Theme.monoFont
-                font.pixelSize: 10
-            }
-
-            Text {
-                text: root.nativeFallback
-                      ? (previewBridge.active
-                         ? (previewBridge.fps > 0.5
-                            ? "native child · " + previewBridge.fps.toFixed(0) + " fps"
-                            : "native child · live")
-                         : previewBridge.statusText)
-                      : (sharedPreview.active
-                         ? sharedPreview.pathText + " · "
-                           + sharedPreview.fps.toFixed(0) + " fps"
-                         : sharedPreview.pathText + " · " + sharedPreview.statusText)
-                color: (root.nativeFallback ? previewBridge.active : sharedPreview.active)
-                       ? Theme.ok : Theme.faint
-                font.family: Theme.monoFont
-                font.pixelSize: 10
-            }
-
-            Item { Layout.fillWidth: true }
-
-            // The "using CPU" notice after a GPU reset that fell back to the
-            // CPU compositor. It persists for the session (the engine does not
-            // return to the GPU) and sits in the same footer row as the path
-            // and compositor readouts.
-            Text {
-                visible: sharedPreview.gpuCpuFallback && !root.nativeFallback
-                text: "using CPU compositor"
-                color: Theme.warn
-                font.family: Theme.monoFont
-                font.pixelSize: 10
+                font.family: Theme.uiFont
+                font.pixelSize: Theme.fontMeta
             }
 
             Text {
                 text: root.measuredFps > 0.5
                       ? root.measuredFps.toFixed(0) + " fps compositor"
-                      : "compositor idle"
+                      : qsTr("compositor idle")
                 color: Theme.faint
-                font.family: Theme.monoFont
-                font.pixelSize: 10
+                font.family: Theme.uiFont
+                font.pixelSize: Theme.fontMeta
             }
+
+            Item { Layout.fillWidth: true }
+
+            // Right-aligned status only when the transport is abnormal.
+            Text {
+                visible: !(root.nativeFallback ? previewBridge.active
+                                               : sharedPreview.active)
+                text: root.nativeFallback ? previewBridge.statusText
+                                          : sharedPreview.statusText
+                color: Theme.warn
+                font.family: Theme.uiFont
+                font.pixelSize: Theme.fontMeta
+                elide: Text.ElideRight
+                Layout.maximumWidth: 280
+            }
+        }
         }
     }
 }

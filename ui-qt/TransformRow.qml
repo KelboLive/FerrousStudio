@@ -19,7 +19,7 @@ Item {
     signal valueEdited(real value)
     signal committed()
 
-    implicitHeight: 40
+    implicitHeight: Theme.rowFormSlider
 
     // The Slider's own `value: root.value` binding is broken by user input, so
     // mirror external updates (panel sync after a collection refresh) here.
@@ -34,28 +34,28 @@ Item {
 
     ColumnLayout {
         anchors.fill: parent
-        spacing: 1
+        spacing: Theme.space2
 
         RowLayout {
             Layout.fillWidth: true
-            spacing: 6
+            spacing: Theme.space3
 
             Text {
                 Layout.fillWidth: true
                 text: root.label
                 color: Theme.muted
                 font.family: Theme.uiFont
-                font.pixelSize: 10
+                font.pixelSize: Theme.fontBody
                 elide: Text.ElideRight
             }
 
             Rectangle {
                 id: chip
-                implicitWidth: chipText.implicitWidth + 14
-                height: 18
-                radius: Theme.radiusSm
+                implicitWidth: chipText.implicitWidth + Theme.space4
+                implicitHeight: Theme.controlMd
+                radius: Theme.radiusControl
                 color: hover.hovered ? Theme.hover : Theme.surface
-                border.width: 1
+                border.width: Theme.borderWidth
                 border.color: hover.hovered ? Theme.accent : Theme.border
 
                 HoverHandler {
@@ -69,7 +69,7 @@ Item {
                     text: root.display(root.value)
                     color: Theme.text
                     font.family: Theme.monoFont
-                    font.pixelSize: 9
+                    font.pixelSize: Theme.fontTable
                 }
 
                 property real dragStart: 0
@@ -99,6 +99,7 @@ Item {
         Slider {
             id: slider
             Layout.fillWidth: true
+            implicitHeight: 20
             from: root.from
             to: root.to
             stepSize: root.step
@@ -107,21 +108,23 @@ Item {
 
             background: Rectangle {
                 x: 0
-                y: (parent.height - 4) / 2
+                y: (parent.height - 6) / 2
                 width: parent.width
-                height: 4
-                radius: 2
+                height: 6
+                radius: 3
                 color: Theme.track
 
                 Rectangle {
                     width: parent.width * Math.max(0, Math.min(1,
                         (slider.value - slider.from) / Math.max(0.0001, slider.to - slider.from)))
                     height: parent.height
-                    radius: 2
+                    radius: 3
                     color: Theme.accentDim
                 }
             }
 
+            // Form slider language (C10): 10 px round handle; the mixer fader is
+            // the only other slider and it stays a 20x10 audio key.
             handle: Rectangle {
                 x: slider.leftPadding + (slider.availableWidth - width)
                    * Math.max(0, Math.min(1,
@@ -131,7 +134,7 @@ Item {
                 height: 10
                 radius: 5
                 color: slider.pressed ? Theme.accent : Theme.text
-                border.width: 1
+                border.width: Theme.borderWidth
                 border.color: Theme.border
             }
 

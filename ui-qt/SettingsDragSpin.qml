@@ -126,7 +126,7 @@ Item {
 
             Column {
                 anchors.centerIn: parent
-                spacing: 2
+                spacing: Theme.space1
 
                 Repeater {
                     model: 3
@@ -153,7 +153,7 @@ Item {
             selectByMouse: true
             horizontalAlignment: Text.AlignRight
             font.family: Theme.monoFont
-            font.pixelSize: 10
+            font.pixelSize: Theme.fontMeta
             color: Theme.text
             leftPadding: 6
             rightPadding: 4
@@ -183,7 +183,7 @@ Item {
             text: root.unit
             color: Theme.faint
             font.family: Theme.uiFont
-            font.pixelSize: 9
+            font.pixelSize: Theme.fontMicro
         }
 
         Column {
@@ -203,7 +203,7 @@ Item {
                     text: "+"
                     color: Theme.muted
                     font.family: Theme.monoFont
-                    font.pixelSize: 9
+                    font.pixelSize: Theme.fontMicro
                 }
 
                 HoverHandler { id: upHover }
@@ -221,7 +221,7 @@ Item {
                     text: "-"
                     color: Theme.muted
                     font.family: Theme.monoFont
-                    font.pixelSize: 9
+                    font.pixelSize: Theme.fontMicro
                 }
 
                 HoverHandler { id: downHover }

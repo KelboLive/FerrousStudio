@@ -32,7 +32,7 @@ Rectangle {
         color: Theme.text
         placeholderTextColor: Theme.faint
         font.family: Theme.uiFont
-        font.pixelSize: 11
+        font.pixelSize: Theme.fontTable
         selectByMouse: true
         leftPadding: 8
         rightPadding: 8
@@ -60,15 +60,15 @@ Rectangle {
     // ------------------------------------------------------------ unavailable
     ColumnLayout {
         anchors.fill: parent
-        anchors.margins: Theme.pad
-        spacing: Theme.gap
+        anchors.margins: Theme.space4
+        spacing: Theme.space3
         visible: !root.available
 
         Text {
             text: "TIKTOK LIVE"
             color: Theme.faint
             font.family: Theme.uiFont
-            font.pixelSize: 10
+            font.pixelSize: Theme.fontMeta
             font.bold: true
             font.letterSpacing: 1.2
         }
@@ -85,14 +85,14 @@ Rectangle {
                 id: unavailableColumn
                 anchors.fill: parent
                 anchors.margins: 12
-                spacing: 6
+                spacing: Theme.space3
 
                 Text {
                     Layout.fillWidth: true
                     text: "TikTok bridge unavailable"
                     color: Theme.warn
                     font.family: Theme.uiFont
-                    font.pixelSize: 13
+                    font.pixelSize: Theme.fontTitle
                     font.bold: true
                 }
 
@@ -101,7 +101,7 @@ Rectangle {
                     text: "The dock is disabled; the rest of the shell works as usual."
                     color: Theme.muted
                     font.family: Theme.uiFont
-                    font.pixelSize: 11
+                    font.pixelSize: Theme.fontTable
                     wrapMode: Text.WordWrap
                 }
 
@@ -112,7 +112,7 @@ Rectangle {
                           : "ferrous_tiktok_ffi.dll could not be loaded."
                     color: Theme.faint
                     font.family: Theme.monoFont
-                    font.pixelSize: 10
+                    font.pixelSize: Theme.fontMeta
                     wrapMode: Text.WrapAtWordBoundaryOrAnywhere
                     maximumLineCount: 12
                     elide: Text.ElideRight
@@ -126,19 +126,19 @@ Rectangle {
     // --------------------------------------------------------------- available
     ColumnLayout {
         anchors.fill: parent
-        anchors.margins: Theme.pad
-        spacing: Theme.gap
+        anchors.margins: Theme.space4
+        spacing: Theme.space3
         visible: root.available
 
         RowLayout {
             Layout.fillWidth: true
-            spacing: 6
+            spacing: Theme.space3
 
             Text {
                 text: "TIKTOK LIVE"
                 color: Theme.faint
                 font.family: Theme.uiFont
-                font.pixelSize: 10
+                font.pixelSize: Theme.fontMeta
                 font.bold: true
                 font.letterSpacing: 1.2
             }
@@ -157,7 +157,7 @@ Rectangle {
                 Row {
                     id: accountChip
                     anchors.centerIn: parent
-                    spacing: 5
+                    spacing: Theme.space2
 
                     Rectangle {
                         width: 6
@@ -176,7 +176,7 @@ Rectangle {
                               : tiktokBridge.accountStateText
                         color: Theme.muted
                         font.family: Theme.uiFont
-                        font.pixelSize: 10
+                        font.pixelSize: Theme.fontMeta
                         elide: Text.ElideRight
                         width: Math.min(implicitWidth, 200)
                     }
@@ -197,11 +197,11 @@ Rectangle {
                 id: signInColumn
                 anchors.fill: parent
                 anchors.margins: 10
-                spacing: 6
+                spacing: Theme.space3
 
                 RowLayout {
                     Layout.fillWidth: true
-                    spacing: 6
+                    spacing: Theme.space3
 
                     Text {
                         Layout.fillWidth: true
@@ -216,7 +216,7 @@ Rectangle {
                                   : "Sign in with Streamlabs to create the TikTok LIVE room."
                         color: Theme.muted
                         font.family: Theme.uiFont
-                        font.pixelSize: 11
+                        font.pixelSize: Theme.fontTable
                         wrapMode: Text.WordWrap
                     }
 
@@ -247,7 +247,7 @@ Rectangle {
                 RowLayout {
                     Layout.fillWidth: true
                     visible: tiktokBridge.signingIn && tiktokBridge.loginUrl.length > 0
-                    spacing: 6
+                    spacing: Theme.space3
 
                     Field {
                         id: loginField
@@ -255,7 +255,7 @@ Rectangle {
                         text: tiktokBridge.loginUrl
                         color: Theme.faint
                         font.family: Theme.monoFont
-                        font.pixelSize: 10
+                        font.pixelSize: Theme.fontMeta
                         onActiveFocusChanged: cursorPosition = 0
                     }
 
@@ -272,7 +272,7 @@ Rectangle {
                     text: tiktokBridge.accountError
                     color: Theme.warn
                     font.family: Theme.uiFont
-                    font.pixelSize: 10
+                    font.pixelSize: Theme.fontMeta
                     wrapMode: Text.WordWrap
                 }
 
@@ -282,7 +282,7 @@ Rectangle {
                     text: "The stored sign-in was rejected. Sign in again."
                     color: Theme.warn
                     font.family: Theme.uiFont
-                    font.pixelSize: 10
+                    font.pixelSize: Theme.fontMeta
                     wrapMode: Text.WordWrap
                 }
             }
@@ -291,21 +291,21 @@ Rectangle {
         // ----------------------------------------------------------- room setup
         RowLayout {
             Layout.fillWidth: true
-            spacing: 6
+            spacing: Theme.space3
 
             Text {
                 Layout.fillWidth: true
                 text: "Use TikTok for the next stream"
                 color: Theme.text
                 font.family: Theme.uiFont
-                font.pixelSize: 12
+                font.pixelSize: Theme.fontBody
             }
 
             Text {
                 text: "creates the room and fills the key"
                 color: Theme.faint
                 font.family: Theme.uiFont
-                font.pixelSize: 9
+                font.pixelSize: Theme.fontMicro
             }
 
             Toggle {
@@ -335,13 +335,13 @@ Rectangle {
 
         RowLayout {
             Layout.fillWidth: true
-            spacing: 4
+            spacing: Theme.space2
 
             Text {
                 text: "Title"
                 color: Theme.muted
                 font.family: Theme.uiFont
-                font.pixelSize: 10
+                font.pixelSize: Theme.fontMeta
                 Layout.preferredWidth: 52
             }
 
@@ -361,20 +361,20 @@ Rectangle {
                     text: titleField.text.length + " / 120"
                     color: Theme.faint
                     font.family: Theme.uiFont
-                    font.pixelSize: 9
+                    font.pixelSize: Theme.fontMicro
                 }
             }
         }
 
         RowLayout {
             Layout.fillWidth: true
-            spacing: 4
+            spacing: Theme.space2
 
             Text {
                 text: "Category"
                 color: Theme.muted
                 font.family: Theme.uiFont
-                font.pixelSize: 10
+                font.pixelSize: Theme.fontMeta
                 Layout.preferredWidth: 52
             }
 
@@ -410,7 +410,7 @@ Rectangle {
             text: "No category picked: TikTok will use \u201cOther\u201d."
             color: Theme.faint
             font.family: Theme.uiFont
-            font.pixelSize: 9
+            font.pixelSize: Theme.fontMicro
         }
 
         Rectangle {
@@ -448,7 +448,7 @@ Rectangle {
                         color: tiktokBridge.categoryId === modelData.id && modelData.id !== ""
                                ? Theme.accent : Theme.muted
                         font.family: Theme.uiFont
-                        font.pixelSize: 10
+                        font.pixelSize: Theme.fontMeta
                     }
 
                     MouseArea {
@@ -466,14 +466,14 @@ Rectangle {
 
         RowLayout {
             Layout.fillWidth: true
-            spacing: 6
+            spacing: Theme.space3
 
             Text {
                 Layout.fillWidth: true
                 text: "Mature content  ·  18+ viewers only"
                 color: Theme.text
                 font.family: Theme.uiFont
-                font.pixelSize: 11
+                font.pixelSize: Theme.fontTable
             }
 
             Toggle {
@@ -491,7 +491,7 @@ Rectangle {
 
         RowLayout {
             Layout.fillWidth: true
-            spacing: 6
+            spacing: Theme.space3
 
             FerrousButton {
                 text: tiktokBridge.startPending ? "Creating room…" : "Go Live"
@@ -524,7 +524,7 @@ Rectangle {
             color: tiktokBridge.liveStatus === 4 ? Theme.warn
                    : tiktokBridge.live ? Theme.live : Theme.muted
             font.family: Theme.uiFont
-            font.pixelSize: 11
+            font.pixelSize: Theme.fontTable
             font.bold: tiktokBridge.live
         }
 
@@ -537,7 +537,7 @@ Rectangle {
                      : "")
             color: Theme.faint
             font.family: Theme.monoFont
-            font.pixelSize: 10
+            font.pixelSize: Theme.fontMeta
         }
 
         Text {
@@ -546,13 +546,13 @@ Rectangle {
             text: tiktokBridge.liveError
             color: Theme.warn
             font.family: Theme.uiFont
-            font.pixelSize: 10
+            font.pixelSize: Theme.fontMeta
             wrapMode: Text.WordWrap
         }
 
         RowLayout {
             Layout.fillWidth: true
-            spacing: 6
+            spacing: Theme.space3
 
             Rectangle {
                 width: 6
@@ -567,7 +567,7 @@ Rectangle {
                 text: tiktokBridge.outputStatus
                 color: tiktokBridge.outputWired ? Theme.faint : Theme.warn
                 font.family: Theme.uiFont
-                font.pixelSize: 9
+                font.pixelSize: Theme.fontMicro
                 wrapMode: Text.WordWrap
             }
         }
@@ -578,7 +578,7 @@ Rectangle {
             visible: tiktokBridge.lastError.length > 0
             color: Theme.warn
             font.family: Theme.uiFont
-            font.pixelSize: 9
+            font.pixelSize: Theme.fontMicro
             wrapMode: Text.WordWrap
             maximumLineCount: 3
             elide: Text.ElideRight
@@ -591,7 +591,7 @@ Rectangle {
             text: "Streamlabs sign-in · session token in Windows Credential Manager"
             color: Theme.faint
             font.family: Theme.uiFont
-            font.pixelSize: 9
+            font.pixelSize: Theme.fontMicro
             elide: Text.ElideRight
         }
     }

@@ -23,11 +23,11 @@ Item {
 
     ColumnLayout {
         anchors.fill: parent
-        spacing: 1
+        spacing: Theme.space1
 
         RowLayout {
             Layout.fillWidth: true
-            spacing: 4
+            spacing: Theme.space2
 
             Text {
                 Layout.fillWidth: true
@@ -35,7 +35,7 @@ Item {
                 elide: Text.ElideRight
                 color: hover.hovered ? Theme.text : Theme.muted
                 font.family: Theme.uiFont
-                font.pixelSize: 11
+                font.pixelSize: Theme.fontTable
                 Behavior on color { ColorAnimation { duration: Theme.animMs } }
             }
 
@@ -43,7 +43,7 @@ Item {
                 text: root.value.toFixed(root.decimals) + root.suffix
                 color: hover.hovered ? Theme.accent : Theme.muted
                 font.family: Theme.monoFont
-                font.pixelSize: 10
+                font.pixelSize: Theme.fontMeta
                 font.bold: true
                 Behavior on color { ColorAnimation { duration: Theme.animMs } }
             }

@@ -126,11 +126,11 @@ Item {
         id: content
 
         width: parent.width
-        spacing: 1
+        spacing: Theme.space1
 
         RowLayout {
             Layout.fillWidth: true
-            spacing: 4
+            spacing: Theme.space2
 
             Text {
                 id: paramLabel
@@ -138,7 +138,7 @@ Item {
                 text: root.param.label !== undefined ? root.param.label : ""
                 color: root.marked ? Theme.warn : Theme.muted
                 font.family: Theme.uiFont
-                font.pixelSize: 9
+                font.pixelSize: Theme.fontMicro
                 elide: Text.ElideRight
 
                 HoverHandler { id: helpHover }
@@ -149,7 +149,7 @@ Item {
                 text: "ADV"
                 color: Theme.faint
                 font.family: Theme.monoFont
-                font.pixelSize: 7
+                font.pixelSize: Theme.fontMicro
                 font.letterSpacing: 0.6
             }
 
@@ -159,7 +159,7 @@ Item {
                 compact: true
                 implicitWidth: 20
                 implicitHeight: 16
-                font.pixelSize: 9
+                font.pixelSize: Theme.fontMicro
                 onClicked: {
                     if (!root.loading)
                         root.edited(root.paramId, root.defaultNow())
@@ -193,7 +193,7 @@ Item {
         // ------------------------------------------------- text / path/color
         RowLayout {
             Layout.fillWidth: true
-            spacing: 4
+            spacing: Theme.space2
             visible: root.kind === "text" || root.kind === "path" || root.kind === "color"
 
             TextField {
@@ -202,7 +202,7 @@ Item {
                 implicitHeight: 24
                 selectByMouse: true
                 font.family: Theme.monoFont
-                font.pixelSize: 9
+                font.pixelSize: Theme.fontMicro
                 color: Theme.text
                 leftPadding: 6
                 rightPadding: 6
@@ -251,7 +251,7 @@ Item {
             implicitHeight: 22
             text: checked ? "On" : "Off"
             font.family: Theme.uiFont
-            font.pixelSize: 10
+            font.pixelSize: Theme.fontMeta
             onToggled: {
                 if (!root.loading)
                     root.edited(root.paramId, checked)
@@ -267,7 +267,7 @@ Item {
             leftPadding: 8
             rightPadding: 8
             font.family: Theme.uiFont
-            font.pixelSize: 10
+            font.pixelSize: Theme.fontMeta
             model: root.param.options
             textRole: "label"
             onActivated: function (index) {
@@ -279,7 +279,7 @@ Item {
         // ----------------------------------------------------------------- rgb
         RowLayout {
             Layout.fillWidth: true
-            spacing: 3
+            spacing: Theme.space2
             visible: root.kind === "rgb"
 
             Item { Layout.fillWidth: true }
@@ -296,13 +296,13 @@ Item {
                     anchors.fill: parent
                     anchors.leftMargin: 5
                     anchors.rightMargin: 3
-                    spacing: 2
+                    spacing: Theme.space1
 
                     Text {
                         text: "R"
                         color: Theme.faint
                         font.family: Theme.monoFont
-                        font.pixelSize: 8
+                        font.pixelSize: Theme.fontMicro
                     }
 
                     TextField {
@@ -311,7 +311,7 @@ Item {
                         selectByMouse: true
                         horizontalAlignment: Text.AlignRight
                         font.family: Theme.monoFont
-                        font.pixelSize: 9
+                        font.pixelSize: Theme.fontMicro
                         color: Theme.text
                         padding: 0
                         validator: IntValidator { bottom: 0; top: 255 }
@@ -333,13 +333,13 @@ Item {
                     anchors.fill: parent
                     anchors.leftMargin: 5
                     anchors.rightMargin: 3
-                    spacing: 2
+                    spacing: Theme.space1
 
                     Text {
                         text: "G"
                         color: Theme.faint
                         font.family: Theme.monoFont
-                        font.pixelSize: 8
+                        font.pixelSize: Theme.fontMicro
                     }
 
                     TextField {
@@ -348,7 +348,7 @@ Item {
                         selectByMouse: true
                         horizontalAlignment: Text.AlignRight
                         font.family: Theme.monoFont
-                        font.pixelSize: 9
+                        font.pixelSize: Theme.fontMicro
                         color: Theme.text
                         padding: 0
                         validator: IntValidator { bottom: 0; top: 255 }
@@ -370,13 +370,13 @@ Item {
                     anchors.fill: parent
                     anchors.leftMargin: 5
                     anchors.rightMargin: 3
-                    spacing: 2
+                    spacing: Theme.space1
 
                     Text {
                         text: "B"
                         color: Theme.faint
                         font.family: Theme.monoFont
-                        font.pixelSize: 8
+                        font.pixelSize: Theme.fontMicro
                     }
 
                     TextField {
@@ -385,7 +385,7 @@ Item {
                         selectByMouse: true
                         horizontalAlignment: Text.AlignRight
                         font.family: Theme.monoFont
-                        font.pixelSize: 9
+                        font.pixelSize: Theme.fontMicro
                         color: Theme.text
                         padding: 0
                         validator: IntValidator { bottom: 0; top: 255 }
@@ -413,7 +413,7 @@ Item {
             text: root.marked ? root.paramError : ""
             color: Theme.warn
             font.family: Theme.monoFont
-            font.pixelSize: 8
+            font.pixelSize: Theme.fontMicro
             wrapMode: Text.WordWrap
         }
 

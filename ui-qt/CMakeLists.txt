@@ -165,6 +165,9 @@ set(FERROUS_QML_FILES
     ChannelStrip.qml
     StatusBar.qml
     FerrousButton.qml
+    FerrousSegmented.qml
+    FerrousEmptyState.qml
+    DockRail.qml
     TabBtn.qml
     ParamRow.qml
 )

@@ -30,7 +30,7 @@ Rectangle {
             text: parent.value
             color: parent.tint
             font.family: Theme.monoFont
-            font.pixelSize: 13
+            font.pixelSize: Theme.fontTitle
             font.bold: true
         }
 
@@ -38,7 +38,7 @@ Rectangle {
             text: parent.label
             color: Theme.faint
             font.family: Theme.uiFont
-            font.pixelSize: 8
+            font.pixelSize: Theme.fontMicro
             font.letterSpacing: 0.6
         }
     }
@@ -51,7 +51,7 @@ Rectangle {
         color: Theme.text
         placeholderTextColor: Theme.faint
         font.family: Theme.uiFont
-        font.pixelSize: 11
+        font.pixelSize: Theme.fontTable
         selectByMouse: true
         leftPadding: 8
         rightPadding: 8
@@ -91,18 +91,18 @@ Rectangle {
 
     ColumnLayout {
         anchors.fill: parent
-        anchors.margins: Theme.pad
-        spacing: Theme.gap
+        anchors.margins: Theme.space4
+        spacing: Theme.space3
 
         RowLayout {
             Layout.fillWidth: true
-            spacing: 6
+            spacing: Theme.space3
 
             Text {
                 text: "TIKTOK LIVE CHAT"
                 color: Theme.faint
                 font.family: Theme.uiFont
-                font.pixelSize: 10
+                font.pixelSize: Theme.fontMeta
                 font.bold: true
                 font.letterSpacing: 1.2
             }
@@ -121,7 +121,7 @@ Rectangle {
                 Row {
                     id: chatChip
                     anchors.centerIn: parent
-                    spacing: 5
+                    spacing: Theme.space2
 
                     Rectangle {
                         width: 6
@@ -137,7 +137,7 @@ Rectangle {
                         text: tiktokBridge.chatStatusText
                         color: Theme.muted
                         font.family: Theme.uiFont
-                        font.pixelSize: 10
+                        font.pixelSize: Theme.fontMeta
                         elide: Text.ElideRight
                         width: Math.min(implicitWidth, 190)
                     }
@@ -158,7 +158,7 @@ Rectangle {
                 anchors.fill: parent
                 anchors.leftMargin: 10
                 anchors.rightMargin: 10
-                spacing: 4
+                spacing: Theme.space2
 
                 Stat {
                     Layout.fillWidth: true
@@ -202,7 +202,7 @@ Rectangle {
         // ------------------------------------------------------------ connect
         RowLayout {
             Layout.fillWidth: true
-            spacing: 4
+            spacing: Theme.space2
 
             Field {
                 id: handleField
@@ -245,7 +245,7 @@ Rectangle {
                 boundsBehavior: Flickable.StopAtBounds
                 flickableDirection: Flickable.VerticalFlick
                 clip: true
-                spacing: 1
+                spacing: Theme.space1
                 ScrollBar.vertical: ScrollBar { }
 
                 // Newest row at the bottom: follow the feed like a chat overlay.
@@ -276,13 +276,13 @@ Rectangle {
                         anchors.verticalCenter: parent.verticalCenter
                         anchors.leftMargin: 6
                         anchors.rightMargin: 6
-                        spacing: 6
+                        spacing: Theme.space3
 
                         Text {
                             text: root.glyph(kind)
                             color: root.tint(kind)
                             font.family: Theme.uiFont
-                            font.pixelSize: 11
+                            font.pixelSize: Theme.fontTable
                             Layout.alignment: Qt.AlignTop
                         }
 
@@ -293,7 +293,7 @@ Rectangle {
                             color: kind === "system" ? Theme.faint
                                    : kind === "error" ? Theme.warn : Theme.text
                             font.family: Theme.uiFont
-                            font.pixelSize: 11
+                            font.pixelSize: Theme.fontTable
                             wrapMode: Text.WordWrap
                         }
 
@@ -302,7 +302,7 @@ Rectangle {
                             text: "\u25C6 " + (count * diamonds)
                             color: Theme.accent2
                             font.family: Theme.monoFont
-                            font.pixelSize: 9
+                            font.pixelSize: Theme.fontMicro
                         }
                     }
                 }
@@ -311,7 +311,7 @@ Rectangle {
             ColumnLayout {
                 anchors.centerIn: parent
                 width: Math.min(parent.width - 40, 360)
-                spacing: 6
+                spacing: Theme.space3
                 visible: feed.count === 0
 
                 Text {
@@ -321,7 +321,7 @@ Rectangle {
                           : tiktokBridge.chatStatusText
                     color: Theme.muted
                     font.family: Theme.uiFont
-                    font.pixelSize: 12
+                    font.pixelSize: Theme.fontBody
                     horizontalAlignment: Text.AlignHCenter
                     wrapMode: Text.WordWrap
                 }
@@ -332,7 +332,7 @@ Rectangle {
                           + " only reported while the room is live."
                     color: Theme.faint
                     font.family: Theme.uiFont
-                    font.pixelSize: 10
+                    font.pixelSize: Theme.fontMeta
                     horizontalAlignment: Text.AlignHCenter
                     wrapMode: Text.WordWrap
                 }
@@ -346,13 +346,13 @@ Rectangle {
             text: tiktokBridge.chatProblem
             color: Theme.warn
             font.family: Theme.uiFont
-            font.pixelSize: 10
+            font.pixelSize: Theme.fontMeta
             wrapMode: Text.WordWrap
         }
 
         RowLayout {
             Layout.fillWidth: true
-            spacing: 6
+            spacing: Theme.space3
 
             Text {
                 Layout.fillWidth: true
@@ -360,7 +360,7 @@ Rectangle {
                       + tiktokChat.maxRows
                 color: Theme.faint
                 font.family: Theme.uiFont
-                font.pixelSize: 9
+                font.pixelSize: Theme.fontMicro
                 elide: Text.ElideRight
             }
 
@@ -369,7 +369,7 @@ Rectangle {
                 text: tiktokBridge.droppedEvents + " dropped"
                 color: Theme.warn
                 font.family: Theme.uiFont
-                font.pixelSize: 9
+                font.pixelSize: Theme.fontMicro
             }
         }
     }

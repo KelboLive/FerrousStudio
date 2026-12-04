@@ -34,7 +34,7 @@ Rectangle {
                 anchors.fill: parent
                 anchors.leftMargin: 6
                 anchors.rightMargin: 6
-                spacing: 4
+                spacing: Theme.space2
 
                 FerrousButton {
                     text: "Back"
@@ -66,7 +66,7 @@ Rectangle {
                     placeholderTextColor: Theme.faint
                     color: Theme.text
                     font.family: Theme.monoFont
-                    font.pixelSize: 10
+                    font.pixelSize: Theme.fontMeta
                     selectByMouse: true
                     leftPadding: 7
                     rightPadding: 7
@@ -142,7 +142,7 @@ Rectangle {
             ColumnLayout {
                 anchors.centerIn: parent
                 width: Math.min(parent.width - 40, 460)
-                spacing: 8
+                spacing: Theme.space3
                 visible: !browserBridge.pageVisible
 
                 Text {
@@ -150,7 +150,7 @@ Rectangle {
                     text: "BROWSER"
                     color: Theme.faint
                     font.family: Theme.uiFont
-                    font.pixelSize: 9
+                    font.pixelSize: Theme.fontMicro
                     font.letterSpacing: 1.4
                 }
 
@@ -169,7 +169,7 @@ Rectangle {
                     color: browserBridge.status.indexOf("failed") >= 0
                            || browserBridge.floatingBlocked ? Theme.warn : Theme.muted
                     font.family: Theme.uiFont
-                    font.pixelSize: 11
+                    font.pixelSize: Theme.fontTable
                     horizontalAlignment: Text.AlignHCenter
                     wrapMode: Text.WordWrap
                 }
@@ -181,7 +181,7 @@ Rectangle {
                     visible: text !== ""
                     color: Theme.faint
                     font.family: Theme.monoFont
-                    font.pixelSize: 9
+                    font.pixelSize: Theme.fontMicro
                     horizontalAlignment: Text.AlignHCenter
                     elide: Text.ElideMiddle
                 }
@@ -191,7 +191,7 @@ Rectangle {
                     text: "WebView2 " + browserBridge.runtimeVersion
                     color: Theme.faint
                     font.family: Theme.monoFont
-                    font.pixelSize: 9
+                    font.pixelSize: Theme.fontMicro
                 }
 
                 Text {
@@ -200,7 +200,7 @@ Rectangle {
                     text: "Native page · in-scene QML cannot draw over it"
                     color: Theme.faint
                     font.family: Theme.uiFont
-                    font.pixelSize: 9
+                    font.pixelSize: Theme.fontMicro
                 }
             }
         }

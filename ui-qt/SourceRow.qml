@@ -4,6 +4,11 @@ import QtQuick.Layouts
 // One row in the Sources list: visibility toggle, kind badge, name, lock and a
 // drag grip. The eye calls ferrous_source_set_visible; the grip reorders with
 // ferrous_source_move. Clicking selects the source for the Properties panel.
+//
+// The eye is a 16 px Segoe MDL2 glyph in muted/faint, never the accent: in
+// Broadcast six saturated red eyes drowned the tally light (§3.9). The kind
+// badge only prints when it differs from the name, so "Test Pattern  Test
+// Pattern" cannot happen again.
 Item {
     id: row
 
@@ -20,7 +25,7 @@ Item {
     property real dragOffset: 0
     property int rowHeight: 30
 
-    implicitHeight: 28
+    implicitHeight: Theme.rowDock
     z: dragOffset !== 0 ? 100 : 0
 
     Accessible.role: Accessible.ListItem
@@ -43,29 +48,42 @@ Item {
         radius: Theme.radiusSm
         color: row.selected ? Theme.accentSoft
                             : hover.hovered ? Theme.hover : "transparent"
-        border.width: row.keyboardCurrent ? 2 : (row.selected ? 1 : 0)
-        border.color: row.keyboardCurrent ? Theme.text : Theme.accentDim
+        border.width: row.keyboardCurrent ? Theme.focusWidth : 0
+        border.color: Theme.text
         opacity: row.dragOffset !== 0 ? 0.85 : 1
         Behavior on color { ColorAnimation { duration: Theme.animMs } }
+
+        Rectangle {
+            anchors.left: parent.left
+            anchors.top: parent.top
+            anchors.bottom: parent.bottom
+            width: Theme.focusWidth
+            radius: 1
+            visible: row.selected
+            color: Theme.accent
+        }
     }
 
     RowLayout {
         anchors.fill: parent
-        anchors.leftMargin: 6
-        anchors.rightMargin: 8
-        spacing: 6
+        anchors.leftMargin: Theme.space4
+        anchors.rightMargin: Theme.space3
+        spacing: Theme.space2
 
         // Eye / visibility toggle, in its own click target.
         Item {
-            Layout.preferredWidth: 18
+            Layout.preferredWidth: Theme.iconMd
             Layout.fillHeight: true
 
             Text {
                 anchors.centerIn: parent
-                text: row.sourceVisible ? "◉" : "○"
-                color: row.sourceVisible ? Theme.accent : Theme.faint
-                font.family: Theme.uiFont
-                font.pixelSize: 13
+                // E7B3 "View" / E7B4 "Hide" from Segoe MDL2 Assets.
+                text: row.sourceVisible ? "\uE7B3" : "\uE7B4"
+                color: row.sourceVisible ? Theme.muted : Theme.faint
+                font.family: Theme.iconFont
+                font.pixelSize: Theme.iconMd
+                Accessible.name: row.sourceVisible ? qsTr("Hide %1").arg(row.label)
+                                                   : qsTr("Show %1").arg(row.label)
             }
 
             MouseArea {
@@ -78,13 +96,13 @@ Item {
         // Drag grip.
         Item {
             id: grip
-            Layout.preferredWidth: 10
+            Layout.preferredWidth: Theme.iconSm
             Layout.fillHeight: true
             opacity: hover.hovered || row.selected ? 1 : 0.4
 
             Column {
                 anchors.centerIn: parent
-                spacing: 2
+                spacing: Theme.space1
                 Repeater {
                     model: 3
                     Rectangle {
@@ -127,25 +145,40 @@ Item {
                    ? ((row.selected || hover.hovered) ? Theme.text : Theme.muted)
                    : Theme.faint
             font.family: Theme.uiFont
-            font.pixelSize: 11
+            font.pixelSize: Theme.fontBody
             font.weight: row.selected ? Font.DemiBold : Font.Normal
             Behavior on color { ColorAnimation { duration: Theme.animMs } }
         }
 
-        Text {
-            text: row.kindLabel
-            color: Theme.faint
-            font.family: Theme.monoFont
-            font.pixelSize: 8
-            elide: Text.ElideRight
-            Layout.maximumWidth: 86
+        // Kind badge only when it adds information (the name is not the kind).
+        Rectangle {
+            visible: row.kindLabel !== "" && row.kindLabel !== row.label
+            implicitWidth: kindText.implicitWidth + Theme.space3
+            implicitHeight: 16
+            radius: Theme.radiusBadge
+            color: Theme.surface
+            border.width: Theme.borderWidth
+            border.color: Theme.border
+
+            Text {
+                id: kindText
+                anchors.centerIn: parent
+                text: row.kindLabel
+                color: Theme.faint
+                font.family: Theme.uiFont
+                font.pixelSize: Theme.fontMicro
+                elide: Text.ElideRight
+                width: Math.min(implicitWidth, 76)
+            }
         }
 
         Text {
-            text: row.locked ? "🔒" : ""
+            text: row.locked ? "\uE72E" : ""
             visible: text !== ""
-            font.pixelSize: 9
+            font.family: Theme.iconFont
+            font.pixelSize: Theme.iconSm
             color: Theme.faint
+            Accessible.name: qsTr("locked")
         }
     }
 

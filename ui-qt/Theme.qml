@@ -36,15 +36,64 @@ QtObject {
     readonly property string displayFont: "Segoe UI Semibold"
     readonly property string monoFont: "Cascadia Mono"
 
-    // Type scale from theme.rs `apply()`: Small 10.5, Body/Button 12.5,
-    // Heading 16 (display face), Mono 12, display 26, caption 10.5, dock 10.
-    readonly property real fontSmall: 10.5
-    readonly property real fontBody: 12.5
-    readonly property real fontHeading: 16
-    readonly property real fontMono: 12
-    readonly property real fontDisplay: 26
-    readonly property real fontCaption: 10.5
-    readonly property real fontDock: 10
+    // ------------------------------------------------------------ type ramp
+    // One integer ramp for the whole shell (docs/UI-REFRESH.md §3.2). Integer
+    // pixel sizes only: Qt 6.8.3 silently drops a fractional pixelSize.
+    //   9  micro  units, ids, badges, timestamps, mixer keys (never prose)
+    //  10  meta   eyebrows, help text, card meta, status bar, counts
+    //  11  table  table cells, numeric readouts
+    //  12  body   list rows, field labels, buttons
+    //  13  title  panel/tab title, toolbar product name
+    //  16  heading dialog title only
+    //  22  display one hero number per screen
+    readonly property int fontMicro: 9
+    readonly property int fontMeta: 10
+    readonly property int fontTable: 11
+    readonly property int fontBody: 12
+    readonly property int fontTitle: 13
+    readonly property int fontHeading: 16
+    readonly property int fontDisplay: 22
+    readonly property int fontMono: 11
+
+    // ------------------------------------------------------------ spacing
+    // The only layout spacing values. 1 px rules/borders, the 2 px focus ring
+    // and the 90 ms motion are the documented exceptions.
+    readonly property int space1: 2
+    readonly property int space2: 4
+    readonly property int space3: 8
+    readonly property int space4: 12
+    readonly property int space5: 16
+    readonly property int space6: 24
+    readonly property int space7: 32
+
+    // ------------------------------------------------------------ density
+    readonly property int rowDock: 30
+    readonly property int rowTable: 22
+    readonly property int rowForm: 36
+    readonly property int rowFormSlider: 44
+    readonly property int railHeight: 28
+    readonly property int controlSm: 24
+    readonly property int controlMd: 28
+    readonly property int controlLg: 32
+
+    // ------------------------------------------------------------ icons
+    readonly property int iconSm: 12
+    readonly property int iconMd: 16
+    readonly property int iconLg: 20
+    readonly property int iconXl: 24
+    // Segoe MDL2 Assets ships with Windows 10/11; no bundled icon font.
+    readonly property string iconFont: "Segoe MDL2 Assets"
+
+    // ------------------------------------------------------------ rules
+    readonly property int borderWidth: 1
+    readonly property int dividerWidth: 1
+    readonly property int focusWidth: 2
+    readonly property real disabledOpacity: 0.4
+
+    // Pill radius for status chips / LIVE badges: h / 2.
+    function pill(h) {
+        return h / 2
+    }
 
     // ---------------------------------------------------------------- palettes
 
@@ -67,6 +116,7 @@ QtObject {
         readonly property var blobs: []
         readonly property real radius: 12
         readonly property real radiusSm: 8
+        readonly property real radiusXs: 4
         readonly property real tabHeight: 34
         readonly property real pad: 12
         readonly property real gap: 8
@@ -97,8 +147,9 @@ QtObject {
             { x: 0.95, y: 0.05, radius: 0.42, color: Qt.rgba(0x2d / 255, 0xd4 / 255, 0xbf / 255, 1), alpha: 41 },
             { x: 0.70, y: 1.10, radius: 0.56, color: Qt.rgba(0xec / 255, 0x48 / 255, 0x99 / 255, 1), alpha: 36 }
         ]
-        readonly property real radius: 16
-        readonly property real radiusSm: 11
+        readonly property real radius: 14
+        readonly property real radiusSm: 10
+        readonly property real radiusXs: 6
         readonly property real tabHeight: 36
         readonly property real pad: 9
         readonly property real gap: 9
@@ -126,6 +177,7 @@ QtObject {
         readonly property var blobs: []
         readonly property real radius: 6
         readonly property real radiusSm: 4
+        readonly property real radiusXs: 3
         readonly property real tabHeight: 34
         readonly property real pad: 10
         readonly property real gap: 8
@@ -254,12 +306,15 @@ QtObject {
                                       ? border
                                       : (active.glass ? active.border : shade(active.border, 0.6))
 
-    // theme.rs chrome()/panel_fill(): translucent white films on Glass, opaque
-    // palette values on Graphite/Broadcast.
-    readonly property color chrome: glassy ? Qt.rgba(1, 1, 1, 7 / 255) : bg
-    readonly property color panelFill: glassy ? Qt.rgba(1, 1, 1, 10 / 255) : panel
-    readonly property real chromeFillAlpha: glassy ? 7 / 255 : 1
-    readonly property real panelFillAlpha: glassy ? 10 / 255 : 1
+    // theme.rs chrome()/panel_fill(): on Studio Glass the panel is a violet
+    // film at 88 % (§3.5) so text sits on a known background instead of
+    // whatever blob is behind it, and the chrome is a lighter film at 72 % so
+    // the blobs still read through the window edges. Graphite/Broadcast stay
+    // fully opaque.
+    readonly property color chrome: glassy ? Qt.rgba(0x17 / 255, 0x11 / 255, 0x2a / 255, 0.72) : bg
+    readonly property color panelFill: glassy ? Qt.rgba(0x1a / 255, 0x13 / 255, 0x30 / 255, 0.88) : panel
+    readonly property real chromeFillAlpha: glassy ? 0.72 : 1
+    readonly property real panelFillAlpha: glassy ? 0.88 : 1
 
     // Glass body/sheen films from theme.rs:623-688.
     readonly property real glassBodyTopAlpha: 6 / 255
@@ -286,12 +341,32 @@ QtObject {
     readonly property color shadow: Qt.rgba(0, 0, 0, 110 / 255)
 
     // Geometry tokens.
-    readonly property real radius: active.radius
-    readonly property real radiusSm: active.radiusSm
+    readonly property real radius: active.radius          // radiusPanel
+    readonly property real radiusSm: active.radiusSm      // radiusControl
+    readonly property real radiusXs: active.radiusXs      // radiusBadge
+    readonly property real radiusPanel: active.radius
+    readonly property real radiusControl: active.radiusSm
+    readonly property real radiusBadge: active.radiusXs
     readonly property real tabHeight: active.tabHeight
-    readonly property real pad: active.pad
-    readonly property real gap: active.gap
+    // pad/gap stay as aliases for one release (docs/UI-REFRESH.md §3.1): they
+    // now resolve to the spacing scale, not to per-theme values.
+    readonly property real pad: space4
+    readonly property real gap: space3
     readonly property bool uppercaseHeaders: active.uppercaseHeaders
+
+    // ------------------------------------------------------- elevation (§3.5)
+    // Level 0 (docks) never gets a shadow: no extra blended quads in the 60 fps
+    // path. Only popups (level 1) and modals (level 2) carry one.
+    readonly property color shadowPopup: Qt.rgba(0, 0, 0, 0.45)
+    readonly property int shadowPopupY: 8
+    readonly property int shadowPopupBlur: 24
+    readonly property color shadowModal: Qt.rgba(0, 0, 0, 0.55)
+    readonly property int shadowModalY: 18
+    readonly property int shadowModalBlur: 48
+    readonly property color modalFill: glassy ? "#1d1636" : active.panel
+    readonly property color popupFill: glassy ? "#241d42" : active.surface
+    readonly property color scrim: Qt.rgba(0, 0, 0, active.glass ? 0.45 : 0.55)
+    readonly property color disabledText: faint
 
     // Semantic status colours are fixed across shells (theme.rs:354-365).
     readonly property color live: "#e5484d"

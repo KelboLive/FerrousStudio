@@ -17,6 +17,10 @@ import QtQuick.Layouts
 Rectangle {
     id: root
 
+    // Dock chrome (C03).
+    property bool dockActive: false
+    signal dockCommand(string command)
+
     color: Theme.panelFill
     radius: Theme.radius
     border.width: 1
@@ -91,254 +95,176 @@ Rectangle {
 
     ColumnLayout {
         anchors.fill: parent
-        anchors.margins: 8
-        spacing: 5
+        spacing: 0
 
-        RowLayout {
+        DockRail {
             Layout.fillWidth: true
-            spacing: 6
-
-            Text {
-                text: "MIXER"
-                color: Theme.faint
-                font.family: Theme.uiFont
-                font.pixelSize: 10
-                font.bold: true
-                font.letterSpacing: 1.2
+            active: root.dockActive
+            label: !mixerBridge.available
+                   ? qsTr("No audio FFI")
+                   : mixerBridge.channelCount === 1
+                     ? qsTr("1 channel")
+                     : qsTr("%1 channels").arg(mixerBridge.channelCount)
+            detail: mixerBridge.anySolo ? mixerBridge.soloStatus
+                    : (mixerBridge.trackCount > 0
+                       ? qsTr("%1 tracks").arg(mixerBridge.trackCount) : "")
+            showEdit: true
+            editGlyph: "\uE713"
+            editTooltip: qsTr("Audio devices")
+            editAccessibleName: qsTr("Audio devices")
+            onEditRequested: {
+                devicesPopup.open()
+                mixerBridge.refreshDevices()
             }
-
-            Rectangle {
-                implicitWidth: rateChip.implicitWidth + 12
-                height: 18
-                radius: Theme.radiusSm
-                color: Theme.surface
-                border.width: 1
-                border.color: Theme.border
-
-                Row {
-                    id: rateChip
-                    anchors.centerIn: parent
-                    spacing: 5
-
-                    Rectangle {
-                        width: 5
-                        height: 5
-                        radius: 3
-                        anchors.verticalCenter: parent.verticalCenter
-                        color: !mixerBridge.available ? Theme.faint
-                               : mixerBridge.channelCount > 0 ? Theme.ok : Theme.warn
-                    }
-
-                    Text {
-                        text: mixerBridge.available
-                              ? mixerBridge.channelCount + " CH · "
-                                + mixerBridge.meterHz + " HZ"
-                              : "NO AUDIO FFI"
-                        color: Theme.muted
-                        font.family: Theme.monoFont
-                        font.pixelSize: 9
-                    }
-                }
-
-                ToolTip.visible: rateHover.hovered
-                ToolTip.text: mixerBridge.statusText
-                              + (mixerBridge.lastError !== ""
-                                 ? "\n" + mixerBridge.lastError : "")
-                ToolTip.delay: 400
-
-                HoverHandler { id: rateHover }
-            }
-
-            Text {
-                visible: mixerBridge.trackCount > 0
-                text: mixerBridge.trackCount + " tracks"
-                color: Theme.faint
-                font.family: Theme.uiFont
-                font.pixelSize: 9
-            }
-
-            Text {
-                Layout.fillWidth: true
-                Layout.minimumWidth: 0
-                visible: mixerBridge.anySolo
-                text: mixerBridge.soloStatus
-                color: Theme.warn
-                elide: Text.ElideRight
-                font.family: Theme.uiFont
-                font.pixelSize: 9
-
-                ToolTip.visible: soloBarHover.hovered
-                ToolTip.text: "Solo is global: every channel that is not soloed is silent "
-                              + "in all track sends and in the monitor mix.\n"
-                              + "Mute state and the faders are untouched; a muted channel "
-                              + "stays silent even when soloed.\n"
-                              + "Clearing the last solo restores exactly the previous "
-                              + "audible set."
-                ToolTip.delay: 300
-
-                HoverHandler { id: soloBarHover }
-            }
-
-            Item {
-                Layout.fillWidth: !mixerBridge.anySolo
-                Layout.minimumWidth: 0
-            }
-
-            FerrousButton {
-                text: "Devices"
-                compact: true
-                implicitHeight: 20
-                onClicked: {
-                    devicesPopup.open()
-                    mixerBridge.refreshDevices()
-                }
-            }
+            onFloatRequested: root.dockCommand("float")
+            onCloseRequested: root.dockCommand("close")
         }
 
-        Rectangle {
-            Layout.fillWidth: true
-            height: 1
-            color: Theme.lineSoft
-        }
-
-        RowLayout {
+        ColumnLayout {
             Layout.fillWidth: true
             Layout.fillHeight: true
-            spacing: 8
+            Layout.leftMargin: Theme.space4
+            Layout.rightMargin: Theme.space3
+            Layout.topMargin: Theme.space2
+            Layout.bottomMargin: Theme.space3
+            spacing: Theme.space3
 
-            Item {
+            RowLayout {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                Layout.minimumWidth: 140
+                spacing: Theme.space3
 
-                ListView {
-                    id: channelList
-                    anchors.fill: parent
-                    orientation: ListView.Horizontal
-                    spacing: 4
-                    clip: true
-                    boundsBehavior: Flickable.StopAtBounds
-                    model: mixerBridge
-
-                    delegate: ChannelStrip {
-                        width: 82
-                        height: channelList.height
-                        channelId: model.channelId
-                        label: model.name !== "" ? model.name.toUpperCase() : model.channelId
-                        kindLabel: model.kindLabel
-                        volumeDb: model.volumeDb
-                        muted: model.muted
-                        solo: model.solo
-                        silencedBySolo: model.silencedBySolo
-                        active: model.active
-                        monitor: model.monitor
-                        monitorLabel: model.monitorLabel
-                        tracks: model.tracks
-                        tracksLabel: model.tracksLabel
-                        delayMs: model.delayMs
-                        bufferedMs: model.bufferedMs
-                        peak: model.peak
-                        rms: model.rms
-                        held: model.held
-                        integrated: model.integrated
-                        integratedValid: model.integratedValid
-                        integratedText: model.integratedText
-
-                        onVolumeEdited: function (db) {
-                            mixerBridge.setVolumeDb(channelId, db)
-                        }
-                        onVolumeCommitted: mixerBridge.commitVolume(channelId)
-                        onMuteToggled: mixerBridge.setMuted(channelId, !muted)
-                        onSoloToggled: function (value) {
-                            mixerBridge.setSolo(channelId, value)
-                        }
-                        onMonitorCycled: mixerBridge.setMonitor(channelId, (monitor + 1) % 3)
-                        onTrackMaskEdited: function (mask) {
-                            mixerBridge.setTracks(channelId, mask)
-                        }
-                        onDelayChanged: function (ms) {
-                            mixerBridge.setDelayMs(channelId, ms)
-                        }
-                    }
-                }
-
-                Text {
-                    anchors.centerIn: parent
-                    width: parent.width - 16
-                    visible: mixerBridge.channelCount === 0
-                    horizontalAlignment: Text.AlignHCenter
-                    text: mixerBridge.available
-                          ? "Waiting for engine mixer channels…"
-                          : "Audio mixer ABI unavailable"
-                    color: Theme.faint
-                    font.family: Theme.uiFont
-                    font.pixelSize: 10
-                    wrapMode: Text.WordWrap
-                }
-            }
-
-            Rectangle {
-                Layout.fillHeight: true
-                width: 1
-                color: Theme.lineSoft
-            }
-
-            // ------------------------------------------------------- master
-            ColumnLayout {
-                id: masterColumn
-                Layout.preferredWidth: 214
-                Layout.maximumWidth: 240
-                Layout.minimumWidth: 176
-                Layout.fillHeight: true
-                spacing: 3
-
-                RowLayout {
+                Item {
                     Layout.fillWidth: true
-                    spacing: 5
+                    Layout.fillHeight: true
+                    Layout.minimumWidth: 140
 
-                    Text {
-                        text: "MASTER"
-                        color: Theme.faint
-                        font.family: Theme.uiFont
-                        font.pixelSize: 10
-                        font.bold: true
-                        font.letterSpacing: 1.0
+                    ListView {
+                        id: channelList
+                        anchors.fill: parent
+                        orientation: ListView.Horizontal
+                        spacing: Theme.space3
+                        clip: true
+                        boundsBehavior: Flickable.StopAtBounds
+                        model: mixerBridge
+
+                        delegate: ChannelStrip {
+                            width: 92
+                            height: channelList.height
+                            channelId: model.channelId
+                            // Engine casing, single line, elided; the full name
+                            // is in the tooltip. Uppercasing at 10 px with
+                            // tracking is what produced "DESKTOP AUD…" (C09).
+                            label: model.name !== "" ? model.name : model.channelId
+                            kindLabel: model.kindLabel
+                            volumeDb: model.volumeDb
+                            muted: model.muted
+                            solo: model.solo
+                            silencedBySolo: model.silencedBySolo
+                            active: model.active
+                            monitor: model.monitor
+                            monitorLabel: model.monitorLabel
+                            tracks: model.tracks
+                            tracksLabel: model.tracksLabel
+                            delayMs: model.delayMs
+                            bufferedMs: model.bufferedMs
+                            peak: model.peak
+                            rms: model.rms
+                            held: model.held
+                            integrated: model.integrated
+                            integratedValid: model.integratedValid
+                            integratedText: model.integratedText
+
+                            onVolumeEdited: function (db) {
+                                mixerBridge.setVolumeDb(channelId, db)
+                            }
+                            onVolumeCommitted: mixerBridge.commitVolume(channelId)
+                            onMuteToggled: mixerBridge.setMuted(channelId, !muted)
+                            onSoloToggled: function (value) {
+                                mixerBridge.setSolo(channelId, value)
+                            }
+                            onMonitorCycled: mixerBridge.setMonitor(channelId, (monitor + 1) % 3)
+                            onTrackMaskEdited: function (mask) {
+                                mixerBridge.setTracks(channelId, mask)
+                            }
+                            onDelayChanged: function (ms) {
+                                mixerBridge.setDelayMs(channelId, ms)
+                            }
+                        }
                     }
 
-                    Text {
-                        text: "post-mix"
-                        color: Theme.faint
-                        font.family: Theme.monoFont
-                        font.pixelSize: 8
-                    }
-
-                    Item { Layout.fillWidth: true }
-
-                    FerrousButton {
-                        text: "RESET"
-                        compact: true
-                        implicitHeight: 17
-                        implicitWidth: 46
-                        enabled: mixerBridge.loudnessAvailable
-                        onClicked: mixerBridge.resetLoudness()
-                        ToolTip.visible: resetHover.hovered
-                        ToolTip.text: "Reset every loudness window (integrated, short-term, "
-                                      + "true peak, LRA)"
-                        ToolTip.delay: 400
-                        HoverHandler { id: resetHover }
+                    FerrousEmptyState {
+                        anchors.fill: parent
+                        visible: mixerBridge.channelCount === 0
+                        glyph: "\uE8D6"
+                        title: mixerBridge.available ? qsTr("No mixer channels yet")
+                                                     : qsTr("Audio mixer unavailable")
+                        body: mixerBridge.available
+                              ? qsTr("The engine has not published its audio mixer.")
+                              : qsTr("ferrous_ffi.dll has no audio snapshot entry points.")
+                        primaryText: qsTr("Retry")
+                        secondaryText: qsTr("Diagnostics")
+                        onPrimaryClicked: mixerBridge.refreshDevices()
+                        onSecondaryClicked: root.dockCommand("diagnostics")
                     }
                 }
+
+                Rectangle {
+                    Layout.fillHeight: true
+                    width: 1
+                    color: Theme.lineSoft
+                }
+
+                // ------------------------------------------------------- master
+                ColumnLayout {
+                    id: masterColumn
+                    Layout.preferredWidth: 176
+                    Layout.maximumWidth: 200
+                    Layout.minimumWidth: 176
+                    Layout.fillHeight: true
+                    spacing: Theme.space2
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: Theme.space2
+
+                        Text {
+                            text: qsTr("Master")
+                            color: Theme.text
+                            font.family: Theme.uiFont
+                            font.pixelSize: Theme.fontBody
+                            font.weight: Font.DemiBold
+                        }
+
+                        Item { Layout.fillWidth: true }
+
+                        FerrousButton {
+                            text: qsTr("Reset")
+                            compact: true
+                            implicitHeight: Theme.controlSm
+                            implicitWidth: 46
+                            enabled: mixerBridge.loudnessAvailable
+                            onClicked: mixerBridge.resetLoudness()
+                            ToolTip.visible: resetHover.hovered
+                            ToolTip.text: "Reset every loudness window (integrated, short-term, "
+                                          + "true peak, LRA)"
+                            ToolTip.delay: 400
+                            HoverHandler { id: resetHover }
+                        }
+                    }
 
                 RowLayout {
                     Layout.fillWidth: true
                     Layout.fillHeight: true
-                    spacing: 8
+                    spacing: Theme.space3
 
                     // Master fader: ferrous_audio_set_master_volume, the post-mix
                     // gain for every track and the monitor mix.
                     Slider {
                         id: masterFader
                         Layout.fillHeight: true
+                        Layout.minimumHeight: 0
+                        Layout.preferredHeight: 32
                         Layout.preferredWidth: 26
                         orientation: Qt.Vertical
                         hoverEnabled: true
@@ -353,18 +279,18 @@ Rectangle {
                         }
 
                         background: Rectangle {
-                            x: (masterFader.width - 4) / 2
+                            x: (masterFader.width - 6) / 2
                             y: 0
-                            width: 4
+                            width: 6
                             height: masterFader.height
-                            radius: 2
+                            radius: 3
                             color: Theme.track
 
                             Rectangle {
                                 y: (1 - masterFader.visualPosition) * masterFader.height
                                 width: parent.width
                                 height: (1 - masterFader.visualPosition) * masterFader.height
-                                radius: 2
+                                radius: 3
                                 color: !masterFader.enabled ? Theme.faint
                                        : masterFader.pressed ? Theme.accent : Theme.accentDim
                             }
@@ -374,7 +300,7 @@ Rectangle {
                             x: (masterFader.width - width) / 2
                             y: (1 - masterFader.visualPosition) * (masterFader.height - height)
                             width: 20
-                            height: 9
+                            height: 10
                             radius: 3
                             color: masterFader.pressed ? Theme.accent
                                    : masterFader.hovered ? Qt.lighter(Theme.accent, 1.12)
@@ -442,23 +368,24 @@ Rectangle {
                     ColumnLayout {
                         Layout.fillWidth: true
                         Layout.fillHeight: true
-                        spacing: 1
+                        spacing: Theme.space1
 
                         Item { Layout.fillHeight: true }
 
+                        // The one hero number in the master (C09).
                         Text {
                             text: mixerBridge.masterPeakText
                             color: Theme.text
                             font.family: Theme.monoFont
-                            font.pixelSize: 13
-                            font.bold: true
+                            font.pixelSize: Theme.fontHeading
+                            font.weight: Font.DemiBold
                         }
 
                         Text {
                             text: "rms " + mixerBridge.masterRmsText
                             color: Theme.faint
                             font.family: Theme.monoFont
-                            font.pixelSize: 9
+                            font.pixelSize: Theme.fontMeta
                         }
 
                         Text {
@@ -466,7 +393,7 @@ Rectangle {
                             color: mixerBridge.masterVolumeFfiAvailable ? Theme.muted
                                                                        : Theme.faint
                             font.family: Theme.monoFont
-                            font.pixelSize: 9
+                            font.pixelSize: Theme.fontMeta
                         }
 
                         Rectangle {
@@ -488,7 +415,7 @@ Rectangle {
                                      && !mixerBridge.loudnessStale ? 1.0 : 0.55
                             elide: Text.ElideRight
                             font.family: Theme.monoFont
-                            font.pixelSize: 8
+                            font.pixelSize: Theme.fontMeta
                         }
 
                         Text {
@@ -500,7 +427,7 @@ Rectangle {
                                      && !mixerBridge.loudnessStale ? 1.0 : 0.55
                             elide: Text.ElideRight
                             font.family: Theme.monoFont
-                            font.pixelSize: 8
+                            font.pixelSize: Theme.fontMeta
                         }
 
                         Text {
@@ -512,7 +439,7 @@ Rectangle {
                                      && !mixerBridge.loudnessStale ? 1.0 : 0.55
                             elide: Text.ElideRight
                             font.family: Theme.monoFont
-                            font.pixelSize: 8
+                            font.pixelSize: Theme.fontMeta
 
                             ToolTip.visible: loudnessHover.hovered
                             ToolTip.text: mixerBridge.loudnessStatus
@@ -548,9 +475,9 @@ Rectangle {
                         Text {
                             Layout.fillWidth: true
                             text: mixerBridge.selectedDevicesText
-                            color: Theme.faint
+                            color: Theme.muted
                             font.family: Theme.uiFont
-                            font.pixelSize: 8
+                            font.pixelSize: Theme.fontMeta
                             elide: Text.ElideRight
                             ToolTip.visible: masterHover.hovered
                             ToolTip.text: mixerBridge.selectedDevicesText
@@ -565,6 +492,7 @@ Rectangle {
                     }
                 }
             }
+        }
         }
     }
 
@@ -598,7 +526,7 @@ Rectangle {
         }
 
         contentItem: ColumnLayout {
-            spacing: 6
+            spacing: Theme.space3
 
             RowLayout {
                 Layout.fillWidth: true
@@ -607,7 +535,7 @@ Rectangle {
                     text: "AUDIO DEVICES"
                     color: Theme.faint
                     font.family: Theme.uiFont
-                    font.pixelSize: 10
+                    font.pixelSize: Theme.fontMeta
                     font.bold: true
                     font.letterSpacing: 1.2
                 }
@@ -627,7 +555,7 @@ Rectangle {
                 text: mixerBridge.devicesStatus
                 color: Theme.muted
                 font.family: Theme.monoFont
-                font.pixelSize: 9
+                font.pixelSize: Theme.fontMicro
             }
 
             // Switching can take seconds (the driver may block up to 5 s).
@@ -649,7 +577,7 @@ Rectangle {
                     color: Theme.text
                     elide: Text.ElideRight
                     font.family: Theme.monoFont
-                    font.pixelSize: 9
+                    font.pixelSize: Theme.fontMicro
                 }
             }
 
@@ -660,7 +588,7 @@ Rectangle {
                 color: mixerBridge.deviceError !== "" ? Theme.warn : Theme.ok
                 wrapMode: Text.WordWrap
                 font.family: Theme.uiFont
-                font.pixelSize: 9
+                font.pixelSize: Theme.fontMicro
             }
 
             RowLayout {
@@ -670,7 +598,7 @@ Rectangle {
                     text: "OUTPUTS (LOOPBACK → DESKTOP)"
                     color: Theme.faint
                     font.family: Theme.uiFont
-                    font.pixelSize: 9
+                    font.pixelSize: Theme.fontMicro
                     font.letterSpacing: 0.8
                 }
 
@@ -726,7 +654,7 @@ Rectangle {
                                                                               : Theme.text
                         elide: Text.ElideRight
                         font.family: Theme.uiFont
-                        font.pixelSize: 10
+                        font.pixelSize: Theme.fontMeta
                     }
 
                     HoverHandler { id: tap }
@@ -748,7 +676,7 @@ Rectangle {
                     text: "INPUTS (MIC / EXTRA CHANNELS)"
                     color: Theme.faint
                     font.family: Theme.uiFont
-                    font.pixelSize: 9
+                    font.pixelSize: Theme.fontMicro
                     font.letterSpacing: 0.8
                 }
 
@@ -801,7 +729,7 @@ Rectangle {
                                                                           : Theme.text
                         elide: Text.ElideRight
                         font.family: Theme.uiFont
-                        font.pixelSize: 10
+                        font.pixelSize: Theme.fontMeta
                     }
 
                     HoverHandler { id: tap }
@@ -827,7 +755,7 @@ Rectangle {
                         + "ferrous_ffi.dll; the list is read-only."
                 color: Theme.faint
                 font.family: Theme.uiFont
-                font.pixelSize: 9
+                font.pixelSize: Theme.fontMicro
                 wrapMode: Text.WordWrap
             }
         }

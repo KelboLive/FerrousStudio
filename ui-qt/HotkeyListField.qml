@@ -47,7 +47,7 @@ Column {
     property int pendingCaptureRow: -1
 
     width: parent ? parent.width : 480
-    spacing: 8
+    spacing: Theme.space3
 
     function recordFields() {
         return field.item !== undefined && field.item !== null ? field.item : []
@@ -300,17 +300,17 @@ Column {
                 anchors.right: parent.right
                 anchors.top: parent.top
                 anchors.margins: 8
-                spacing: 5
+                spacing: Theme.space2
 
                 RowLayout {
                     width: parent.width
-                    spacing: 8
+                    spacing: Theme.space3
 
                     Text {
                         text: "Binding " + (card.index + 1)
                         color: Theme.text
                         font.family: Theme.uiFont
-                        font.pixelSize: 10
+                        font.pixelSize: Theme.fontMeta
                         font.bold: true
                     }
 
@@ -324,7 +324,7 @@ Column {
                         }
                         color: Theme.muted
                         font.family: Theme.uiFont
-                        font.pixelSize: 9
+                        font.pixelSize: Theme.fontMicro
                         elide: Text.ElideRight
                     }
 
@@ -332,7 +332,7 @@ Column {
                         text: card.rowState.text
                         color: card.rowState.color
                         font.family: Theme.monoFont
-                        font.pixelSize: 8
+                        font.pixelSize: Theme.fontMicro
                         elide: Text.ElideRight
                         Layout.maximumWidth: 180
                     }
@@ -390,7 +390,7 @@ Column {
                                               : (root.keysFor(card.index) !== "" ? Theme.text
                                                                                  : Theme.faint)
                         font.family: Theme.monoFont
-                        font.pixelSize: 10
+                        font.pixelSize: Theme.fontMeta
                         elide: Text.ElideRight
                     }
                 }
@@ -402,7 +402,7 @@ Column {
                     text: root.captureMessage
                     color: Theme.warn
                     font.family: Theme.uiFont
-                    font.pixelSize: 9
+                    font.pixelSize: Theme.fontMicro
                     wrapMode: Text.WordWrap
                 }
 
@@ -422,7 +422,7 @@ Column {
 
                 RowLayout {
                     width: parent.width
-                    spacing: 8
+                    spacing: Theme.space3
                     visible: root.visibilityTick >= 0
                              && card.modelData.action === "play_sound"
 
@@ -430,7 +430,7 @@ Column {
                         text: "Pad"
                         color: Theme.faint
                         font.family: Theme.uiFont
-                        font.pixelSize: 9
+                        font.pixelSize: Theme.fontMicro
                     }
 
                     TextField {
@@ -440,7 +440,7 @@ Column {
                         text: card.modelData.pad !== undefined ? card.modelData.pad : ""
                         placeholderText: "Soundboard pad id"
                         font.family: Theme.monoFont
-                        font.pixelSize: 9
+                        font.pixelSize: Theme.fontMicro
                         color: Theme.text
                         background: Rectangle {
                             color: Theme.surface
@@ -456,7 +456,7 @@ Column {
                         implicitWidth: 140
                         model: root.padChoices()
                         font.family: Theme.uiFont
-                        font.pixelSize: 9
+                        font.pixelSize: Theme.fontMicro
                         onActivated: {
                             padField.text = currentText
                             root.setField(card.index, "pad", currentText)
@@ -469,7 +469,7 @@ Column {
 
     RowLayout {
         width: parent.width
-        spacing: 8
+        spacing: Theme.space3
 
         FerrousButton {
             text: "+ Add binding"
@@ -484,7 +484,7 @@ Column {
                   : "Hotkey FFI unavailable: chords cannot be validated or registered."
             color: hotkeysBridge.available ? Theme.faint : Theme.warn
             font.family: Theme.uiFont
-            font.pixelSize: 9
+            font.pixelSize: Theme.fontMicro
             elide: Text.ElideRight
         }
     }
@@ -628,7 +628,7 @@ Column {
         contentItem: Column {
             id: addColumn
             width: addPopup.width
-            spacing: 8
+            spacing: Theme.space3
 
             Item { width: 1; height: 8 }
 
@@ -638,20 +638,20 @@ Column {
                 text: "Add binding"
                 color: Theme.text
                 font.family: Theme.displayFont
-                font.pixelSize: 13
+                font.pixelSize: Theme.fontTitle
                 font.bold: true
             }
 
             RowLayout {
                 x: 14
                 width: parent.width - 28
-                spacing: 8
+                spacing: Theme.space3
 
                 Text {
                     text: "Action"
                     color: Theme.faint
                     font.family: Theme.uiFont
-                    font.pixelSize: 9
+                    font.pixelSize: Theme.fontMicro
                 }
 
                 ComboBox {
@@ -671,7 +671,7 @@ Column {
                         return out
                     }
                     font.family: Theme.uiFont
-                    font.pixelSize: 9
+                    font.pixelSize: Theme.fontMicro
                     onActivated: addPopup.selectAction(currentValue)
                 }
             }
@@ -684,14 +684,14 @@ Column {
 
                     x: 14
                     width: parent.width - 28
-                    spacing: 8
+                    spacing: Theme.space3
 
                     Text {
                         text: modelData.kind === "mixer_channel" ? "Mixer channel"
                               : modelData.name.charAt(0).toUpperCase() + modelData.name.slice(1)
                         color: Theme.faint
                         font.family: Theme.uiFont
-                        font.pixelSize: 9
+                        font.pixelSize: Theme.fontMicro
                     }
 
                     TextField {
@@ -703,7 +703,7 @@ Column {
                         placeholderText: modelData.kind === "soundboard_pad"
                                          ? "Soundboard pad id" : modelData.name
                         font.family: Theme.monoFont
-                        font.pixelSize: 9
+                        font.pixelSize: Theme.fontMicro
                         color: Theme.text
                         background: Rectangle {
                             color: Theme.surface
@@ -722,7 +722,7 @@ Column {
                         implicitWidth: 120
                         model: root.choicesFor(modelData.kind)
                         font.family: Theme.uiFont
-                        font.pixelSize: 9
+                        font.pixelSize: Theme.fontMicro
                         onActivated: {
                             paramField.text = currentText
                             addPopup.params[modelData.name] = currentText
@@ -734,13 +734,13 @@ Column {
             RowLayout {
                 x: 14
                 width: parent.width - 28
-                spacing: 8
+                spacing: Theme.space3
 
                 Text {
                     text: "Chord"
                     color: Theme.faint
                     font.family: Theme.uiFont
-                    font.pixelSize: 9
+                    font.pixelSize: Theme.fontMicro
                 }
 
                 Rectangle {
@@ -765,7 +765,7 @@ Column {
                                                               : "Not recorded yet")
                         color: addPopup.capturedKeys !== "" ? Theme.text : Theme.faint
                         font.family: Theme.monoFont
-                        font.pixelSize: 9
+                        font.pixelSize: Theme.fontMicro
                         elide: Text.ElideRight
                     }
                 }
@@ -792,14 +792,14 @@ Column {
                 text: addPopup.message
                 color: Theme.warn
                 font.family: Theme.uiFont
-                font.pixelSize: 9
+                font.pixelSize: Theme.fontMicro
                 wrapMode: Text.WordWrap
             }
 
             RowLayout {
                 x: 14
                 width: parent.width - 28
-                spacing: 8
+                spacing: Theme.space3
 
                 FerrousButton {
                     text: "Add"

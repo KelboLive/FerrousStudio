@@ -3,12 +3,20 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import QtQuick.Window
 
-// Bottom status bar: engine lifecycle, version/renderer/scene count, last error,
-// DLL path, preview state, active theme and the real client size.
+// Bottom status bar (docs/UI-REFRESH.md §4 C14).
+//
+// The product line is short: state dot + "Engine ready"/"No engine", the last
+// error (when there is one), the preview fps and a Diagnostics button. The old
+// 13-item run-on (state/events/last event/scene count/soundboard/DLL path/
+// dock status/theme/Qt renderer/window size) only renders when the diagnostics
+// overlay is on (`diagnostics: true`, toggled from View or forced by --verify).
 Rectangle {
     id: root
 
     property bool nativeFallback: false
+    property bool diagnostics: false
+
+    signal diagnosticsRequested()
 
     implicitHeight: 26
     color: Theme.chrome
@@ -23,9 +31,9 @@ Rectangle {
 
     RowLayout {
         anchors.fill: parent
-        anchors.leftMargin: 10
-        anchors.rightMargin: 10
-        spacing: 8
+        anchors.leftMargin: Theme.space4
+        anchors.rightMargin: Theme.space3
+        spacing: Theme.space3
 
         Rectangle {
             width: 6
@@ -39,172 +47,119 @@ Rectangle {
         }
 
         Text {
-            text: engineBridge.status
+            text: engineBridge.ready ? qsTr("Engine ready")
+                  : engineBridge.loaded ? qsTr("Engine starting…")
+                                        : qsTr("No engine")
             color: engineBridge.ready ? Theme.muted : Theme.faint
             font.family: Theme.uiFont
-            font.pixelSize: 10
+            font.pixelSize: Theme.fontMeta
             elide: Text.ElideRight
-            Layout.maximumWidth: 210
+            Layout.maximumWidth: 160
         }
 
+        // Last error: one line, warn, click-through to Diagnostics.
         Text {
-            text: "· state: " + engineBridge.state
-                  + (engineBridge.ready ? " · ready" : "")
-            visible: engineBridge.state !== ""
-            color: engineBridge.ready ? Theme.ok
-                   : engineBridge.state === "failed" ? Theme.warn
-                                                     : Theme.faint
-            font.family: Theme.monoFont
-            font.pixelSize: 9
-            elide: Text.ElideRight
-            Layout.maximumWidth: 170
-        }
-
-        Text {
-            text: "· events: " + engineBridge.eventCount
-                  + (engineBridge.droppedEvents > 0
-                     ? " · dropped: " + engineBridge.droppedEvents : "")
-            visible: engineBridge.eventCount > 0
-            color: engineBridge.droppedEvents > 0 ? Theme.warn : Theme.faint
-            font.family: Theme.monoFont
-            font.pixelSize: 9
-        }
-
-        Text {
-            text: "event: " + engineBridge.lastEventKind + " · " + engineBridge.lastEvent
-            visible: engineBridge.lastEvent !== ""
-            color: engineBridge.lastEventError ? Theme.warn : Theme.muted
-            font.family: Theme.monoFont
-            font.pixelSize: 9
-            elide: Text.ElideRight
-            Layout.maximumWidth: 300
-        }
-
-        Text {
-            text: "· " + engineBridge.sceneCount + (engineBridge.sceneCount === 1 ? " scene" : " scenes")
-            visible: engineBridge.ready
-            color: Theme.faint
-            font.family: Theme.monoFont
-            font.pixelSize: 9
-        }
-
-        // Soundboard stub activity: last padTriggered/padReleased/stopAll. The
-        // audio backend is a follow-up; this line is the visible acknowledgement
-        // while pad edits persist through SoundboardStore.
-        Text {
-            text: "soundboard: " + soundboardStore.lastAction
-            visible: soundboardStore.lastAction !== ""
-            color: Theme.faint
-            font.family: Theme.uiFont
-            font.pixelSize: 10
-            elide: Text.ElideRight
-            Layout.maximumWidth: 190
-            ToolTip.visible: soundboardHover.hovered
-            ToolTip.text: soundboardStore.statusText + "\n" + soundboardStore.storagePath
-
-            HoverHandler { id: soundboardHover }
-        }
-
-        Text {
-            text: "last error: " + engineBridge.lastError
+            Layout.maximumWidth: 380
             visible: engineBridge.lastError !== ""
+            text: engineBridge.lastError
             color: Theme.warn
-            font.family: Theme.monoFont
-            font.pixelSize: 9
+            font.family: Theme.uiFont
+            font.pixelSize: Theme.fontMeta
             elide: Text.ElideRight
-            Layout.maximumWidth: 300
-        }
+            Accessible.role: Accessible.StaticText
+            Accessible.name: qsTr("Last error: %1").arg(engineBridge.lastError)
 
-        Text {
-            text: "· " + engineBridge.libraryPath
-            visible: engineBridge.loaded
-            color: Theme.faint
-            font.family: Theme.monoFont
-            font.pixelSize: 9
-            elide: Text.ElideMiddle
-            Layout.maximumWidth: 280
-        }
-
-        FerrousButton {
-            text: "Re-scan"
-            compact: true
-            implicitHeight: 18
-            onClicked: engineBridge.probe()
+            TapHandler {
+                onTapped: root.diagnosticsRequested()
+            }
         }
 
         Item { Layout.fillWidth: true }
 
+        // ------------------------------------------------- diagnostics detail
+        // One eliding line with the full text in a tooltip. The old design put
+        // 13 separate items with 7 hard width clamps here, which clipped its
+        // own last item at 1440 px; a single elided line cannot clip.
         Text {
-            text: root.nativeFallback
-                  ? (previewBridge.active ? "preview: native child"
-                                          : "preview: " + previewBridge.statusText)
-                  : "preview: " + sharedPreview.pathText
-                    + (sharedPreview.active && sharedPreview.fps > 0.5
-                       ? " · " + sharedPreview.fps.toFixed(0) + " fps" : "")
-            color: (root.nativeFallback ? previewBridge.active : sharedPreview.active)
-                   ? Theme.ok : Theme.faint
+            visible: root.diagnostics
+            Layout.fillWidth: false
+            Layout.maximumWidth: 560
+            text: {
+                const parts = []
+                if (engineBridge.state !== "")
+                    parts.push("state: " + engineBridge.state)
+                if (engineBridge.eventCount > 0)
+                    parts.push("events: " + engineBridge.eventCount
+                               + (engineBridge.droppedEvents > 0
+                                  ? " (dropped " + engineBridge.droppedEvents + ")" : ""))
+                if (engineBridge.lastEvent !== "")
+                    parts.push(engineBridge.lastEventKind + ": " + engineBridge.lastEvent)
+                if (engineBridge.ready)
+                    parts.push(engineBridge.sceneCount + " scenes")
+                if (soundboardStore.lastAction !== "")
+                    parts.push("soundboard: " + soundboardStore.lastAction)
+                if (engineBridge.loaded)
+                    parts.push(engineBridge.libraryPath)
+                parts.push("dock: " + dockLayout.statusText)
+                parts.push(Theme.themeName)
+                parts.push("Qt 6 · Direct3D 11")
+                parts.push(Window.width + " × " + Window.height)
+                return parts.join(" · ")
+            }
+            color: engineBridge.droppedEvents > 0 ? Theme.warn : Theme.faint
             font.family: Theme.uiFont
-            font.pixelSize: 10
-        }
-
-        Rectangle {
-            width: 1
-            height: 12
-            color: Theme.lineSoft
-        }
-
-        Text {
-            text: "dock: " + dockLayout.statusText
-            color: dockLayout.lastError !== "" ? Theme.warn : Theme.faint
-            font.family: Theme.uiFont
-            font.pixelSize: 10
+            font.pixelSize: Theme.fontMeta
             elide: Text.ElideRight
-            Layout.maximumWidth: 240
-            ToolTip.visible: dockStatusHover.hovered
-            ToolTip.text: dockLayout.storagePath
-                         + (dockLayout.lastError !== ""
-                            ? "\\n" + dockLayout.lastError : "")
+            ToolTip.visible: detailHover.hovered && text !== ""
+            ToolTip.text: text
+            ToolTip.delay: 300
 
-            HoverHandler { id: dockStatusHover }
+            HoverHandler { id: detailHover }
         }
 
-        Rectangle {
-            width: 1
-            height: 12
-            color: Theme.lineSoft
+        FerrousButton {
+            visible: root.diagnostics
+            text: qsTr("Re-scan")
+            compact: true
+            implicitHeight: 20
+            onClicked: engineBridge.probe()
+        }
+
+        // ------------------------------------------------------ product line
+        Text {
+            visible: !root.diagnostics
+            text: root.nativeFallback
+                  ? (previewBridge.active ? qsTr("preview: native child")
+                                          : qsTr("preview off"))
+                  : (sharedPreview.active && sharedPreview.fps > 0.5
+                     ? sharedPreview.fps.toFixed(0) + " fps" : "")
+            color: (root.nativeFallback ? previewBridge.active : sharedPreview.active)
+                   ? Theme.muted : Theme.faint
+            font.family: Theme.uiFont
+            font.pixelSize: Theme.fontMeta
         }
 
         Text {
-            text: "theme: " + Theme.themeName
+            visible: root.diagnostics
+            text: Theme.themeName + " · " + Window.width + " × " + Window.height
             color: Theme.faint
             font.family: Theme.uiFont
-            font.pixelSize: 10
+            font.pixelSize: Theme.fontMeta
         }
 
-        Rectangle {
-            width: 1
-            height: 12
-            color: Theme.lineSoft
-        }
+        FerrousButton {
+            iconOnly: true
+            glyph: "\uE946"
+            implicitHeight: 20
+            implicitWidth: 24
+            Accessible.name: qsTr("Diagnostics")
+            ToolTip.visible: diagnosticsHover.hovered
+            ToolTip.text: root.diagnostics ? qsTr("Hide diagnostics")
+                                           : qsTr("Show diagnostics")
+            ToolTip.delay: 400
+            onClicked: root.diagnosticsRequested()
 
-        Text {
-            text: "Qt 6 · Direct3D 11"
-            color: Theme.faint
-            font.family: Theme.uiFont
-            font.pixelSize: 10
-        }
-
-        Rectangle {
-            width: 1
-            height: 12
-            color: Theme.lineSoft
-        }
-
-        Text {
-            text: Window.width + " × " + Window.height
-            color: Theme.faint
-            font.family: Theme.monoFont
-            font.pixelSize: 9
+            HoverHandler { id: diagnosticsHover }
         }
     }
 

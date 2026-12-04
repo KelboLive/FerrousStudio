@@ -1,11 +1,18 @@
 import QtQuick
 import QtQuick.Controls
 
-// Flat Ferrous button with explicit HoverHandler feedback.
+// Flat Ferrous button with the documented state model (docs/UI-REFRESH.md §3.6):
 //
-// Hover/press colours animate over Theme.animMs (90 ms), matching the hover
-// benchmark. The Button's own `hovered` is kept for keyboard/focus cases, but
-// the HoverHandler is what drives the tint here.
+//   rest      surface fill, 1 px border, muted label
+//   hover     hoverSurface + hoverBorder, text label
+//   pressed   pressedSurface, text label (no motion)
+//   focus     2 px text ring (accentInk on an accent/danger fill); the ring lives
+//             on the anchored background, so it never changes the layout
+//   selected  accentSoft fill + accentDim border, full-contrast label
+//   disabled  fill and border at 40 %, faint label, hover ignored
+//
+// The only fill alphas are hover 0.08, pressed 0.14, selected 0.20 and disabled
+// 0.40 — no component invents another one.
 Button {
     id: control
 
@@ -13,24 +20,36 @@ Button {
     property bool danger: false
     property bool compact: false
     property bool selected: false
+    // Icon-only button: 24x24 hit area with a 16 px Segoe MDL2 glyph. Always set
+    // Accessible.name and a ToolTip on the call site.
+    property bool iconOnly: false
+    property string glyph: ""
+    // Corner radius of the fill. Segmented controls pass 0 for inner segments.
+    property real radius: Theme.radiusSm
 
     hoverEnabled: true
-    implicitHeight: compact ? 22 : 30
-    leftPadding: compact ? 8 : 12
-    rightPadding: compact ? 8 : 12
+    implicitHeight: iconOnly ? Theme.controlSm : (compact ? Theme.controlSm : 30)
+    implicitWidth: iconOnly ? Theme.controlSm : implicitContentWidth + leftPadding + rightPadding
+    leftPadding: iconOnly ? 0 : (compact ? Theme.space3 : Theme.space4)
+    rightPadding: iconOnly ? 0 : (compact ? Theme.space3 : Theme.space4)
     font.family: Theme.uiFont
-    font.pixelSize: compact ? 10 : 12
+    font.pixelSize: compact || iconOnly ? Theme.fontTable : Theme.fontBody
     font.weight: (accent || selected) ? Font.DemiBold : Font.Normal
+    opacity: enabled ? 1.0 : Theme.disabledOpacity
 
-    HoverHandler { id: hover }
+    HoverHandler { id: hover; enabled: control.enabled }
 
     contentItem: Text {
-        text: control.text
-        font: control.font
+        text: control.glyph !== "" ? control.glyph : control.text
+        font: control.glyph !== ""
+              ? Qt.font({ family: Theme.iconFont, pixelSize: Theme.iconMd })
+              : control.font
         horizontalAlignment: Text.AlignHCenter
         verticalAlignment: Text.AlignVCenter
         elide: Text.ElideRight
         color: {
+            if (!control.enabled)
+                return Theme.disabledText;
             // Keyboard focus is signalled by the 2 px ring below; the label goes
             // to full text contrast in every non-filled state so the ring never
             // relies on colour alone.
@@ -50,8 +69,13 @@ Button {
     }
 
     background: Rectangle {
-        radius: Theme.radiusSm
+        radius: control.radius
         color: {
+            if (!control.enabled)
+                return Qt.rgba(control.selected ? Theme.accent.r : Theme.surface.r,
+                               control.selected ? Theme.accent.g : Theme.surface.g,
+                               control.selected ? Theme.accent.b : Theme.surface.b,
+                               control.selected ? 0.20 : 0.40);
             if (control.accent) {
                 if (control.down)
                     return Qt.darker(Theme.accent, 1.18);
@@ -76,14 +100,18 @@ Button {
         }
         // 2 px keyboard ring. The background is anchored to the control, so the
         // width change cannot move the layout (no padding change).
-        border.width: control.visualFocus ? 2 : 1
+        border.width: control.visualFocus ? Theme.focusWidth : Theme.borderWidth
         border.color: {
+            if (!control.enabled)
+                return Qt.rgba(Theme.border.r, Theme.border.g, Theme.border.b, 0.40);
             if (control.visualFocus)
                 return (control.accent || control.danger) ? Theme.accentInk : Theme.text;
             if (control.accent || control.danger)
                 return "transparent";
-            if (control.selected || control.checked || hover.hovered)
-                return Theme.accent;
+            if (control.selected || control.checked)
+                return Theme.accentDim;
+            if (hover.hovered)
+                return Theme.hoverBorder;
             return Theme.border;
         }
         Behavior on color { ColorAnimation { duration: Theme.animMs; easing.type: Easing.OutCubic } }

@@ -3,8 +3,13 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import QtQuick.Window
 
-// Top chrome: brand, current scene, theme switch, live FPS/engine chips and
-// the primary record action. All buttons use FerrousButton's 90 ms hover.
+// Top chrome: brand, current scene, the theme switch, View/Layout menus and the
+// two output actions. 54 px stays (docs/UI-REFRESH.md §5 "Do not").
+//
+// Groups are separated by a 1 px rule and the old 9 px "THEME"/"VIEW"/"LAYOUT"
+// eyebrows are gone: the controls say what they are. There is exactly one
+// status chip (Ready / No engine). The engine version, the fps counter and the
+// Child-HWND toggle moved to View → Diagnostics (C04/C15).
 Rectangle {
     id: root
 
@@ -19,8 +24,10 @@ Rectangle {
     property bool filtersOpen: false
     property bool multiviewOpen: false
     property bool verticalOpen: false
+    property bool diagnosticsMode: false
 
     signal nativeFallbackToggled(bool value)
+    signal diagnosticsModeToggled(bool value)
     signal browserToggleRequested()
     signal soundboardToggleRequested()
     signal tiktokToggleRequested()
@@ -58,11 +65,12 @@ Rectangle {
         return viewButton.visualFocus
     }
 
-    // --verify a11y cases: focus a theme button through the keyboard reason and
-    // report the 2 px focus ring. `index`: 0 Graphite, 1 Studio Glass,
-    // 2 Broadcast.
+    // --verify a11y cases: focus a theme segment through the keyboard reason
+    // and report the 2 px focus ring. `index`: 0 Graphite, 1 Studio Glass,
+    // 2 Broadcast. The segments are FerrousButtons inside FerrousSegmented, so
+    // .visualFocus and .background.border.width still answer.
     function themeButtons() {
-        return [graphiteThemeButton, glassThemeButton, broadcastThemeButton]
+        return [themeSwitch.buttonAt(0), themeSwitch.buttonAt(1), themeSwitch.buttonAt(2)]
     }
 
     function focusThemeButton(index) {
@@ -89,6 +97,8 @@ Rectangle {
         color: Theme.lineSoft
     }
 
+    // One status chip: dot + word. Everything it used to spell out (version,
+    // GPU, scene count, detail) is a tooltip and/or the diagnostics overlay.
     component StatusChip: Rectangle {
         id: chip
 
@@ -96,18 +106,18 @@ Rectangle {
         property color dotColor: Theme.faint
         property string tooltip: ""
 
-        implicitWidth: Math.min(220, chipText.implicitWidth + 26)
-        implicitHeight: 22
-        radius: Theme.radiusSm
+        implicitWidth: Math.min(160, chipText.implicitWidth + Theme.space4 + 14)
+        implicitHeight: 24
+        radius: Theme.pill(height)
         color: Theme.surface
-        border.width: 1
+        border.width: Theme.borderWidth
         border.color: Theme.border
 
         HoverHandler { id: chipHover }
 
         Row {
             anchors.centerIn: parent
-            spacing: 6
+            spacing: Theme.space2
 
             Rectangle {
                 width: 6
@@ -122,9 +132,9 @@ Rectangle {
                 text: chip.label
                 color: Theme.muted
                 font.family: Theme.uiFont
-                font.pixelSize: 10
-                elide: Text.ElideMiddle
-                width: Math.min(implicitWidth, 190)
+                font.pixelSize: Theme.fontMeta
+                elide: Text.ElideRight
+                width: Math.min(implicitWidth, 120)
             }
         }
 
@@ -133,84 +143,79 @@ Rectangle {
         ToolTip.delay: 500
     }
 
+    // Group separator: the 1 px rule that makes the groups read as groups.
+    component GroupRule: Rectangle {
+        width: 1
+        height: 22
+        Layout.leftMargin: Theme.space3
+        Layout.rightMargin: Theme.space3
+        color: Theme.lineSoft
+    }
+
     RowLayout {
         anchors.fill: parent
-        anchors.leftMargin: 14
-        anchors.rightMargin: 14
-        spacing: 10
+        anchors.leftMargin: Theme.space4
+        anchors.rightMargin: Theme.space4
+        spacing: Theme.space2
 
         Rectangle {
             width: 28
             height: 28
-            radius: Theme.radiusSm
+            radius: Theme.radiusControl
             color: Theme.accent
 
             Text {
                 anchors.centerIn: parent
                 text: "F"
                 color: Theme.accentInk
-                font.family: Theme.uiFont
-                font.pixelSize: 17
-                font.bold: true
+                font.family: Theme.displayFont
+                font.pixelSize: Theme.fontHeading
+                font.weight: Font.DemiBold
             }
         }
 
-        ColumnLayout {
-            spacing: 0
-
-            Text {
-                text: "Ferrous Studio"
-                color: Theme.text
-                font.family: Theme.uiFont
-                font.pixelSize: 14
-                font.bold: true
-            }
-
-            Text {
-                text: "Qt shell · connected slice"
-                color: Theme.faint
-                font.family: Theme.uiFont
-                font.pixelSize: 9
-                font.letterSpacing: 0.4
-            }
+        Text {
+            text: qsTr("Ferrous Studio")
+            color: Theme.text
+            font.family: Theme.displayFont
+            font.pixelSize: Theme.fontTitle
+            font.weight: Font.DemiBold
         }
 
+        GroupRule { }
+
+        // Current scene: a readout, not a button (the audit called out its
+        // missing affordance; the Scenes dock is the control).
         Rectangle {
-            Layout.leftMargin: 6
-            Layout.rightMargin: 2
-            width: 1
-            height: 22
-            color: Theme.lineSoft
-        }
-
-        // Current scene name, as in the Rust toolbar.
-        Rectangle {
-            implicitWidth: sceneRow.implicitWidth + 18
+            implicitWidth: sceneRow.implicitWidth + Theme.space4
             implicitHeight: 30
-            radius: Theme.radiusSm
+            radius: Theme.radiusControl
             color: Theme.surface
-            border.width: 1
+            border.width: Theme.borderWidth
             border.color: Theme.border
 
             Row {
                 id: sceneRow
                 anchors.centerIn: parent
-                spacing: 8
+                spacing: Theme.space2
 
                 Text {
-                    text: "SCENE"
+                    text: qsTr("Scene")
                     color: Theme.faint
                     font.family: Theme.uiFont
-                    font.pixelSize: 9
-                    font.letterSpacing: 1
+                    font.pixelSize: Theme.fontMeta
+                    anchors.verticalCenter: parent.verticalCenter
                 }
 
                 Text {
                     text: root.sceneName
                     color: Theme.text
                     font.family: Theme.uiFont
-                    font.pixelSize: 11
-                    font.bold: true
+                    font.pixelSize: Theme.fontBody
+                    font.weight: Font.DemiBold
+                    elide: Text.ElideRight
+                    width: Math.min(implicitWidth, 180)
+                    anchors.verticalCenter: parent.verticalCenter
                 }
             }
         }
@@ -218,290 +223,245 @@ Rectangle {
         Item { Layout.fillWidth: true }
 
         RowLayout {
-            spacing: 4
+            spacing: Theme.space2
 
-            Text {
-                text: "THEME"
-                color: Theme.faint
-                font.family: Theme.uiFont
-                font.pixelSize: 9
-                font.letterSpacing: 1
-                Layout.rightMargin: 2
-            }
-
-            FerrousButton {
-                id: graphiteThemeButton
-                text: "Graphite"
-                compact: true
-                selected: Theme.style === Theme.Style.Graphite
-                onClicked: Theme.style = Theme.Style.Graphite
-            }
-            FerrousButton {
-                id: glassThemeButton
-                text: "Studio Glass"
-                compact: true
-                selected: Theme.style === Theme.Style.Glass
-                onClicked: Theme.style = Theme.Style.Glass
-            }
-            FerrousButton {
-                id: broadcastThemeButton
-                text: "Broadcast"
-                compact: true
-                selected: Theme.style === Theme.Style.Broadcast
-                onClicked: Theme.style = Theme.Style.Broadcast
+            FerrousSegmented {
+                id: themeSwitch
+                segmentHeight: Theme.controlSm
+                model: [
+                    { label: qsTr("Graphite"), width: 72,
+                      accessibleName: qsTr("Graphite theme") },
+                    { label: qsTr("Studio Glass"), width: 92,
+                      accessibleName: qsTr("Studio Glass theme") },
+                    { label: qsTr("Broadcast"), width: 78,
+                      accessibleName: qsTr("Broadcast theme") }
+                ]
+                currentIndex: Theme.style === Theme.Style.Glass ? 1
+                              : Theme.style === Theme.Style.Broadcast ? 2 : 0
+                onActivated: function (index) {
+                    Theme.style = index === 0 ? Theme.Style.Graphite
+                                : index === 1 ? Theme.Style.Glass
+                                              : Theme.Style.Broadcast
+                }
             }
 
-            RowLayout {
+            // Glass level (S/L/F) is a second segmented control, shown only in
+            // Studio Glass and only when there is room for it.
+            FerrousSegmented {
                 visible: Theme.style === Theme.Style.Glass && Window.width >= 1240
-                spacing: 2
-                Layout.leftMargin: 2
-
-                Text {
-                    text: "GLASS"
-                    color: Theme.faint
-                    font.family: Theme.uiFont
-                    font.pixelSize: 9
-                    font.letterSpacing: 1
-                }
-
-                FerrousButton {
-                    text: "S"
-                    compact: true
-                    implicitWidth: 22
-                    selected: Theme.glassLevel === 0
-                    Accessible.name: qsTr("Glass: solid panels")
-                    onClicked: Theme.glassLevel = 0
-                }
-                FerrousButton {
-                    text: "L"
-                    compact: true
-                    implicitWidth: 22
-                    selected: Theme.glassLevel === 1
-                    Accessible.name: qsTr("Glass: light")
-                    onClicked: Theme.glassLevel = 1
-                }
-                FerrousButton {
-                    text: "F"
-                    compact: true
-                    implicitWidth: 22
-                    selected: Theme.glassLevel === 2
-                    Accessible.name: qsTr("Glass: full")
-                    onClicked: Theme.glassLevel = 2
-                }
+                segmentHeight: Theme.controlSm
+                model: [
+                    { label: "S", width: 24, accessibleName: qsTr("Glass: solid panels") },
+                    { label: "L", width: 24, accessibleName: qsTr("Glass: light") },
+                    { label: "F", width: 24, accessibleName: qsTr("Glass: full") }
+                ]
+                currentIndex: Theme.glassLevel
+                onActivated: function (index) { Theme.glassLevel = index }
             }
         }
 
-        RowLayout {
-            spacing: 2
+        GroupRule { }
 
-            Text {
-                text: "VIEW"
-                color: Theme.faint
-                font.family: Theme.uiFont
-                font.pixelSize: 9
-                font.letterSpacing: 1
-                Layout.rightMargin: 2
+        FerrousButton {
+            id: viewButton
+            text: qsTr("View")
+            compact: true
+            onClicked: viewMenu.open()
+        }
+
+        Menu {
+            id: viewMenu
+            parent: viewButton
+            x: 0
+            y: viewButton.height + Theme.space1
+            width: 220
+
+            background: Rectangle {
+                color: Theme.popupFill
+                radius: Theme.radiusControl
+                border.width: Theme.borderWidth
+                border.color: Theme.border
             }
 
-            FerrousButton {
-                id: viewButton
-                text: "View"
-                compact: true
-                onClicked: viewMenu.open()
+            MenuItem {
+                text: qsTr("Settings…")
+                onTriggered: root.settingsRequested()
             }
 
-            Menu {
-                id: viewMenu
-                parent: viewButton
-                x: 0
-                y: viewButton.height + 3
-                width: 190
+            MenuItem {
+                text: qsTr("Setup & Benchmark…")
+                onTriggered: root.setupRequested()
+            }
 
-                background: Rectangle {
-                    color: Theme.surface
-                    radius: Theme.radiusSm
-                    border.width: 1
-                    border.color: Theme.border
-                }
+            MenuItem {
+                text: qsTr("Pre-flight checks…")
+                onTriggered: root.preflightRequested()
+            }
 
-                MenuItem {
-                    text: "Settings…"
-                    onTriggered: root.settingsRequested()
-                }
+            MenuItem {
+                text: qsTr("Import from OBS…")
+                onTriggered: root.obsImportRequested()
+            }
 
-                MenuItem {
-                    text: "Setup & Benchmark…"
-                    onTriggered: root.setupRequested()
-                }
+            MenuSeparator { }
 
-                MenuItem {
-                    text: "Pre-flight checks…"
-                    onTriggered: root.preflightRequested()
-                }
+            MenuItem {
+                text: qsTr("Save diagnostics…")
+                onTriggered: root.diagnosticsRequested()
+            }
 
-                MenuItem {
-                    text: "Import from OBS…"
-                    onTriggered: root.obsImportRequested()
-                }
+            MenuItem {
+                text: qsTr("Diagnostics overlay")
+                checkable: true
+                checked: root.diagnosticsMode
+                onTriggered: root.diagnosticsModeToggled(checked)
+            }
 
-                MenuSeparator { }
+            MenuItem {
+                text: qsTr("Native child preview (fallback)")
+                checkable: true
+                checked: root.nativeFallback
+                onTriggered: root.nativeFallbackToggled(checked)
+            }
 
-                MenuItem {
-                    text: "Save diagnostics…"
-                    onTriggered: root.diagnosticsRequested()
-                }
+            MenuSeparator { }
 
-                MenuSeparator { }
+            MenuItem {
+                text: qsTr("Browser dock")
+                checkable: true
+                checked: root.browserOpen
+                onTriggered: root.browserToggleRequested()
+            }
 
-                MenuItem {
-                    text: "Browser dock"
-                    checkable: true
-                    checked: root.browserOpen
-                    onTriggered: root.browserToggleRequested()
-                }
+            MenuItem {
+                text: qsTr("Soundboard dock")
+                checkable: true
+                checked: root.soundboardOpen
+                onTriggered: root.soundboardToggleRequested()
+            }
 
-                MenuItem {
-                    text: "Soundboard dock"
-                    checkable: true
-                    checked: root.soundboardOpen
-                    onTriggered: root.soundboardToggleRequested()
-                }
+            MenuItem {
+                text: qsTr("TikTok LIVE dock")
+                checkable: true
+                checked: root.tiktokOpen
+                onTriggered: root.tiktokToggleRequested()
+            }
 
-                MenuItem {
-                    text: "TikTok LIVE dock"
-                    checkable: true
-                    checked: root.tiktokOpen
-                    onTriggered: root.tiktokToggleRequested()
-                }
+            MenuItem {
+                text: qsTr("TikTok LIVE Chat dock")
+                checkable: true
+                checked: root.tiktokChatOpen
+                onTriggered: root.tiktokChatToggleRequested()
+            }
 
-                MenuItem {
-                    text: "TikTok LIVE Chat dock"
-                    checkable: true
-                    checked: root.tiktokChatOpen
-                    onTriggered: root.tiktokChatToggleRequested()
-                }
+            MenuItem {
+                text: qsTr("VST3 plugin dock")
+                checkable: true
+                checked: root.vst3Open
+                onTriggered: root.vst3ToggleRequested()
+            }
 
-                MenuItem {
-                    text: "VST3 plugin dock"
-                    checkable: true
-                    checked: root.vst3Open
-                    onTriggered: root.vst3ToggleRequested()
-                }
+            MenuItem {
+                text: qsTr("Filters dock")
+                checkable: true
+                checked: root.filtersOpen
+                onTriggered: root.filtersToggleRequested()
+            }
 
-                MenuItem {
-                    text: "Filters dock"
-                    checkable: true
-                    checked: root.filtersOpen
-                    onTriggered: root.filtersToggleRequested()
-                }
+            MenuItem {
+                text: qsTr("Multiview / projectors dock")
+                checkable: true
+                checked: root.multiviewOpen
+                onTriggered: root.multiviewToggleRequested()
+            }
 
-                MenuItem {
-                    text: "Multiview / projectors dock"
-                    checkable: true
-                    checked: root.multiviewOpen
-                    onTriggered: root.multiviewToggleRequested()
-                }
+            MenuItem {
+                text: qsTr("Vertical canvas dock")
+                checkable: true
+                checked: root.verticalOpen
+                onTriggered: root.verticalToggleRequested()
+            }
 
-                MenuItem {
-                    text: "Vertical canvas dock"
-                    checkable: true
-                    checked: root.verticalOpen
-                    onTriggered: root.verticalToggleRequested()
-                }
+            MenuSeparator { }
 
-                MenuSeparator { }
+            // KDDW 2.5.1 title-bar buttons are Rectangle+MouseArea (no Tab
+            // stop), so the dock commands live here and on the shortcuts.
+            MenuItem {
+                text: qsTr("Close focused dock (Ctrl+W)")
+                onTriggered: root.closeDockRequested()
+            }
 
-                // KDDW 2.5.1 title-bar buttons are Rectangle+MouseArea (no Tab
-                // stop), so the dock commands live here and on the shortcuts.
-                MenuItem {
-                    text: "Close focused dock (Ctrl+W)"
-                    onTriggered: root.closeDockRequested()
-                }
+            MenuItem {
+                text: qsTr("Float focused dock (Ctrl+Shift+W)")
+                onTriggered: root.floatDockRequested()
+            }
 
-                MenuItem {
-                    text: "Float focused dock (Ctrl+Shift+W)"
-                    onTriggered: root.floatDockRequested()
-                }
+            onOpened: root.menuOpenChanged(true)
+            onClosed: root.menuOpenChanged(false)
+        }
 
-                MenuSeparator { }
+        // Save/Restore/Reset collapsed into one 96 px menu button (C04).
+        FerrousButton {
+            id: layoutButton
+            text: qsTr("Layout")
+            compact: true
+            implicitWidth: 96
+            onClicked: layoutMenu.open()
+        }
 
-                MenuItem {
-                    text: "Open in external browser"
-                    enabled: false
-                }
+        Menu {
+            id: layoutMenu
+            parent: layoutButton
+            x: 0
+            y: layoutButton.height + Theme.space1
+            width: 190
 
-                onOpened: root.menuOpenChanged(true)
-                onClosed: root.menuOpenChanged(false)
+            background: Rectangle {
+                color: Theme.popupFill
+                radius: Theme.radiusControl
+                border.width: Theme.borderWidth
+                border.color: Theme.border
+            }
+
+            MenuItem {
+                text: qsTr("Save layout")
+                onTriggered: root.saveLayoutRequested()
+            }
+
+            MenuItem {
+                text: qsTr("Restore layout")
+                onTriggered: root.restoreLayoutRequested()
+            }
+
+            MenuItem {
+                text: qsTr("Reset to default")
+                onTriggered: root.resetLayoutRequested()
             }
         }
 
-        RowLayout {
-            spacing: 2
-
-            Text {
-                text: "LAYOUT"
-                color: Theme.faint
-                font.family: Theme.uiFont
-                font.pixelSize: 9
-                font.letterSpacing: 1
-                Layout.rightMargin: 2
-            }
-
-            FerrousButton {
-                text: "Save"
-                compact: true
-                onClicked: root.saveLayoutRequested()
-            }
-            FerrousButton {
-                text: "Restore"
-                compact: true
-                onClicked: root.restoreLayoutRequested()
-            }
-            FerrousButton {
-                text: "Reset"
-                compact: true
-                onClicked: root.resetLayoutRequested()
-            }
-        }
-
-        Rectangle {
-            width: 1
-            height: 22
-            color: Theme.lineSoft
-        }
+        GroupRule { }
 
         StatusChip {
-            label: root.measuredFps > 0.5
-                   ? root.measuredFps.toFixed(0) + " fps"
-                   : "UI idle"
-            dotColor: root.measuredFps >= 30 ? Theme.ok
-                      : root.measuredFps > 0.5 ? Theme.warn
-                                               : Theme.faint
-            tooltip: "Frames presented by the Qt compositor in the last second. "
-                     + "The shell is event-driven, so it reads idle when nothing moves."
-        }
-
-        StatusChip {
-            label: engineBridge.status
+            label: engineBridge.ready ? qsTr("Ready")
+                   : engineBridge.loaded ? qsTr("Starting…")
+                                         : qsTr("No engine")
             dotColor: engineBridge.ready ? Theme.ok
                       : engineBridge.loaded ? Theme.warn
                                             : Theme.faint
-            tooltip: engineBridge.detail
+            tooltip: engineBridge.status
+                     + (engineBridge.detail !== "" ? "\n" + engineBridge.detail : "")
+                     + (engineBridge.ready
+                        ? "\n" + engineBridge.sceneCount
+                          + (engineBridge.sceneCount === 1 ? qsTr(" scene") : qsTr(" scenes"))
+                        : "")
         }
 
         FerrousButton {
-            text: "Child HWND fallback"
+            text: controlsBridge.record.state === "running" ? qsTr("■ Stop")
+                  : controlsBridge.record.pending ? qsTr("Starting…")
+                                                  : qsTr("● Record")
             compact: true
-            checkable: true
-            checked: root.nativeFallback
-            onClicked: root.nativeFallbackToggled(checked)
-        }
-
-        FerrousButton {
-            text: controlsBridge.record.state === "running" ? "■ Stop record"
-                  : controlsBridge.record.pending ? "Starting…"
-                                                  : "● Record"
-            compact: true
+            implicitHeight: Theme.controlMd
             accent: controlsBridge.record.state !== "running"
             danger: controlsBridge.record.state === "running"
             enabled: controlsBridge.available && !controlsBridge.record.pending
@@ -518,10 +478,11 @@ Rectangle {
         }
 
         FerrousButton {
-            text: controlsBridge.stream.state === "running" ? "End stream"
-                  : controlsBridge.stream.pending ? "Starting…"
-                                                  : "Stream"
+            text: controlsBridge.stream.state === "running" ? qsTr("End stream")
+                  : controlsBridge.stream.pending ? qsTr("Starting…")
+                                                  : qsTr("Stream")
             compact: true
+            implicitHeight: Theme.controlMd
             danger: controlsBridge.stream.state === "running"
             enabled: controlsBridge.available && !controlsBridge.stream.pending
             onClicked: controlsBridge.stream.state === "running"

@@ -21,6 +21,10 @@ Rectangle {
     property var hostWindow: null
     readonly property bool detached: hostWindow !== null && root.window !== hostWindow
 
+    // Dock chrome (C03).
+    property bool dockActive: false
+    signal dockCommand(string command)
+
     color: detached ? Theme.panel : Theme.panelFill
     radius: Theme.radius
     border.width: 1
@@ -189,95 +193,61 @@ Rectangle {
 
     ColumnLayout {
         anchors.fill: parent
-        anchors.margins: Theme.pad
-        spacing: Theme.gap
+        spacing: 0
 
-        // ------------------------------------------------------------- header
-        RowLayout {
+        DockRail {
             Layout.fillWidth: true
-            spacing: 8
-
-            Text {
-                text: "PERFORMANCE"
-                color: Theme.faint
-                font.family: Theme.uiFont
-                font.pixelSize: 10
-                font.bold: true
-                font.letterSpacing: 1.2
-            }
-
-            Rectangle {
-                visible: statsBridge.stale
-                implicitWidth: perfStale.implicitWidth + 12
-                implicitHeight: 16
-                radius: 3
-                color: Qt.rgba(Theme.warn.r, Theme.warn.g, Theme.warn.b, 0.18)
-
-                Text {
-                    id: perfStale
-                    anchors.centerIn: parent
-                    text: "STALE · " + statsBridge.sampleState.toUpperCase()
-                    color: Theme.warn
-                    font.family: Theme.monoFont
-                    font.pixelSize: 8
-                }
-            }
-
-            Item { Layout.fillWidth: true }
-
-            Text {
-                Layout.maximumWidth: 260
-                text: statsBridge.statusText
-                color: Theme.faint
-                font.family: Theme.monoFont
-                font.pixelSize: 9
-                elide: Text.ElideRight
-            }
-        }
-
-        Rectangle {
-            Layout.fillWidth: true
-            height: 1
-            color: Theme.lineSoft
+            active: root.dockActive
+            // Not "Performance": that word is already the tab title (C03).
+            label: qsTr("Last 30 s")
+            detail: statsBridge.stale
+                    ? qsTr("Stale · %1").arg(statsBridge.sampleState)
+                    : (verifyMode ? statsBridge.statusText : "")
+            onFloatRequested: root.dockCommand("float")
+            onCloseRequested: root.dockCommand("close")
         }
 
         ScrollView {
             id: perfScroll
             Layout.fillWidth: true
             Layout.fillHeight: true
+            Layout.leftMargin: Theme.space4
+            Layout.rightMargin: Theme.space3
+            Layout.topMargin: Theme.space2
+            Layout.bottomMargin: Theme.space4
             clip: true
             contentWidth: availableWidth
             ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
 
             ColumnLayout {
                 width: perfScroll.availableWidth
-                spacing: 10
+                spacing: Theme.space4
 
                 // --------------------------------------------------- graphs
                 ColumnLayout {
                     Layout.fillWidth: true
-                    spacing: 2
+                    spacing: Theme.space1
 
                     Text {
                         Layout.fillWidth: true
                         text: "UTILISATION · LAST 30 S"
                         color: Theme.muted
                         font.family: Theme.uiFont
-                        font.pixelSize: 9
+                        font.pixelSize: Theme.fontMicro
                         font.bold: true
                         font.letterSpacing: 0.8
                     }
 
                     RowLayout {
                         Layout.fillWidth: true
-                        spacing: 10
+                        spacing: Theme.space3
 
                         Repeater {
                             model: root.percentSeries
 
                             delegate: RowLayout {
                                 required property var modelData
-                                spacing: 4
+                                spacing: Theme.space2
 
                                 Rectangle {
                                     width: 6
@@ -293,7 +263,7 @@ Rectangle {
                                            : "—")
                                     color: Theme.muted
                                     font.family: Theme.monoFont
-                                    font.pixelSize: 8
+                                    font.pixelSize: Theme.fontMicro
                                 }
                             }
                         }
@@ -308,14 +278,14 @@ Rectangle {
 
                     RowLayout {
                         Layout.fillWidth: true
-                        spacing: 10
+                        spacing: Theme.space3
 
                         Repeater {
                             model: root.msSeries
 
                             delegate: RowLayout {
                                 required property var modelData
-                                spacing: 4
+                                spacing: Theme.space2
 
                                 Rectangle {
                                     width: 6
@@ -331,7 +301,7 @@ Rectangle {
                                            : "—")
                                     color: Theme.muted
                                     font.family: Theme.monoFont
-                                    font.pixelSize: 8
+                                    font.pixelSize: Theme.fontMicro
                                 }
                             }
                         }
@@ -350,7 +320,7 @@ Rectangle {
                             + "timestamp toggle, so no number is fabricated."
                         color: Theme.faint
                         font.family: Theme.uiFont
-                        font.pixelSize: 8
+                        font.pixelSize: Theme.fontMicro
                         wrapMode: Text.WordWrap
                     }
                 }
@@ -368,7 +338,7 @@ Rectangle {
                         id: encoderColumn
                         anchors.fill: parent
                         anchors.margins: 8
-                        spacing: 4
+                        spacing: Theme.space2
 
                         RowLayout {
                             Layout.fillWidth: true
@@ -377,7 +347,7 @@ Rectangle {
                                 text: "ENCODER"
                                 color: Theme.faint
                                 font.family: Theme.uiFont
-                                font.pixelSize: 9
+                                font.pixelSize: Theme.fontMicro
                                 font.bold: true
                                 font.letterSpacing: 0.8
                             }
@@ -389,27 +359,27 @@ Rectangle {
                                       ? statsBridge.encoderInfo.summary : "no sample"
                                 color: Theme.muted
                                 font.family: Theme.monoFont
-                                font.pixelSize: 8
+                                font.pixelSize: Theme.fontMicro
                                 elide: Text.ElideRight
                             }
                         }
 
                         RowLayout {
                             Layout.fillWidth: true
-                            spacing: 14
+                            spacing: Theme.space5
 
                             Repeater {
                                 model: root.encoderFields
 
                                 delegate: ColumnLayout {
                                     required property var modelData
-                                    spacing: 1
+                                    spacing: Theme.space1
 
                                     Text {
                                         text: modelData.label
                                         color: Theme.faint
                                         font.family: Theme.uiFont
-                                        font.pixelSize: 8
+                                        font.pixelSize: Theme.fontMicro
                                         font.letterSpacing: 0.5
                                     }
 
@@ -418,7 +388,7 @@ Rectangle {
                                               ? statsBridge.encoderInfo[modelData.key] : "—"
                                         color: Theme.text
                                         font.family: Theme.monoFont
-                                        font.pixelSize: 10
+                                        font.pixelSize: Theme.fontMeta
                                     }
                                 }
                             }
@@ -431,14 +401,14 @@ Rectangle {
                 // ----------------------------------------------- stage costs
                 ColumnLayout {
                     Layout.fillWidth: true
-                    spacing: 3
+                    spacing: Theme.space2
 
                     Text {
                         Layout.fillWidth: true
                         text: "STAGE COST · PER FRAME"
                         color: Theme.muted
                         font.family: Theme.uiFont
-                        font.pixelSize: 9
+                        font.pixelSize: Theme.fontMicro
                         font.bold: true
                         font.letterSpacing: 0.8
                     }
@@ -455,18 +425,18 @@ Rectangle {
                             required property string text
 
                             Layout.fillWidth: true
-                            spacing: 1
+                            spacing: Theme.space1
 
                             RowLayout {
                                 Layout.fillWidth: true
-                                spacing: 6
+                                spacing: Theme.space3
 
                                 Text {
                                     Layout.fillWidth: true
                                     text: stageRow.label
                                     color: Theme.muted
                                     font.family: Theme.uiFont
-                                    font.pixelSize: 10
+                                    font.pixelSize: Theme.fontMeta
                                     elide: Text.ElideRight
                                 }
 
@@ -474,7 +444,7 @@ Rectangle {
                                     text: stageRow.text + " / frame"
                                     color: stageRow.perFrame > 0 ? Theme.text : Theme.faint
                                     font.family: Theme.monoFont
-                                    font.pixelSize: 9
+                                    font.pixelSize: Theme.fontMicro
                                 }
                             }
 
@@ -499,14 +469,14 @@ Rectangle {
                 // -------------------------------------------------- top list
                 ColumnLayout {
                     Layout.fillWidth: true
-                    spacing: 2
+                    spacing: Theme.space1
 
                     Text {
                         Layout.fillWidth: true
                         text: "TOP STAGES BY PER-FRAME COST"
                         color: Theme.muted
                         font.family: Theme.uiFont
-                        font.pixelSize: 9
+                        font.pixelSize: Theme.fontMicro
                         font.bold: true
                         font.letterSpacing: 0.8
                     }
@@ -524,14 +494,14 @@ Rectangle {
 
                             visible: topRow.rank <= 5 && topRow.perFrame > 0
                             Layout.fillWidth: true
-                            spacing: 6
+                            spacing: Theme.space3
 
                             Text {
                                 Layout.preferredWidth: 16
                                 text: topRow.rank + "."
                                 color: Theme.faint
                                 font.family: Theme.monoFont
-                                font.pixelSize: 9
+                                font.pixelSize: Theme.fontMicro
                             }
 
                             Text {
@@ -539,7 +509,7 @@ Rectangle {
                                 text: topRow.label
                                 color: Theme.text
                                 font.family: Theme.uiFont
-                                font.pixelSize: 10
+                                font.pixelSize: Theme.fontMeta
                                 elide: Text.ElideRight
                             }
 
@@ -547,47 +517,52 @@ Rectangle {
                                 text: topRow.text + " / frame"
                                 color: Theme.muted
                                 font.family: Theme.monoFont
-                                font.pixelSize: 9
+                                font.pixelSize: Theme.fontMicro
                             }
                         }
                     }
 
                     Text {
                         Layout.fillWidth: true
-                        text: "No per-frame work recorded yet: the engine's pipeline frame "
-                            + "counter did not advance between samples (idle compositor), so "
-                            + "the deltas are 0."
+                        text: qsTr("No per-frame work recorded yet: the engine's pipeline frame "
+                                   + "counter did not advance between samples (idle compositor), so "
+                                   + "the deltas are 0.")
                         visible: !statsBridge.stageWork
-                        color: Theme.faint
+                        color: Theme.muted
                         font.family: Theme.uiFont
-                        font.pixelSize: 8
+                        font.pixelSize: Theme.fontMeta
                         wrapMode: Text.WordWrap
                     }
                 }
 
-                // ------------------------------------------------- per source
-                Rectangle {
+                // The engineering note is a tooltip on the section header, not a
+                // shipped paragraph (C15 / C12).
+                Row {
                     Layout.fillWidth: true
-                    implicitHeight: sourceNote.implicitHeight + 14
-                    color: Theme.surface
-                    radius: Theme.radiusSm
-                    border.width: 1
-                    border.color: Theme.lineSoft
+                    spacing: Theme.space2
 
                     Text {
-                        id: sourceNote
-                        anchors.fill: parent
-                        anchors.margins: 7
-                        text: "PER-SOURCE COST IS NOT EXPOSED YET\n"
-                            + "ferrous_engine_stats_json carries process and pipeline totals only; "
-                            + "the engine's per-source CPU/GPU timings stay inside the shipping "
-                            + "egui shell. This panel shows what the ABI actually reports and "
-                            + "adds no estimated cards. Per-source sparklines return when the "
-                            + "stats snapshot grows a per-source array."
-                        color: Theme.faint
+                        text: qsTr("Per-source cost")
+                        color: Theme.muted
                         font.family: Theme.uiFont
-                        font.pixelSize: 8
-                        wrapMode: Text.WordWrap
+                        font.pixelSize: Theme.fontBody
+                        font.weight: Font.DemiBold
+                    }
+
+                    Text {
+                        text: "\uE946"
+                        color: Theme.faint
+                        font.family: Theme.iconFont
+                        font.pixelSize: Theme.iconSm
+                        Accessible.name: qsTr("Why there is no per-source cost")
+                        ToolTip.visible: infoHover.hovered
+                        ToolTip.text: qsTr("ferrous_engine_stats_json carries process and "
+                                           + "pipeline totals only; the engine's per-source "
+                                           + "CPU/GPU timings stay inside the shipping egui "
+                                           + "shell. This panel shows what the ABI reports and "
+                                           + "adds no estimated numbers.")
+                        ToolTip.delay: 300
+                        HoverHandler { id: infoHover }
                     }
                 }
             }

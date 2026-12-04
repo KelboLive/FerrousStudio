@@ -87,19 +87,19 @@ Popup {
             text: chip.label
             color: chip.ink
             font.family: Theme.monoFont
-            font.pixelSize: 9
+            font.pixelSize: Theme.fontMicro
         }
     }
 
     component SectionLabel: Text {
         color: Theme.faint
         font.family: Theme.uiFont
-        font.pixelSize: 9
+        font.pixelSize: Theme.fontMicro
         font.letterSpacing: 1
     }
 
     background: Rectangle {
-        color: Theme.surface
+        color: Theme.modalFill
         radius: Theme.radius
         border.width: 1
         border.color: Theme.border
@@ -140,13 +140,13 @@ Popup {
                     anchors.left: parent.left
                     anchors.leftMargin: 20
                     anchors.verticalCenter: parent.verticalCenter
-                    spacing: 2
+                    spacing: Theme.space1
 
                     Text {
                         text: "Import from OBS"
                         color: Theme.text
                         font.family: Theme.uiFont
-                        font.pixelSize: 16
+                        font.pixelSize: Theme.fontHeading
                         font.bold: true
                     }
 
@@ -155,7 +155,7 @@ Popup {
                               + "Nothing changes until you press Import."
                         color: Theme.muted
                         font.family: Theme.uiFont
-                        font.pixelSize: 11
+                        font.pixelSize: Theme.fontTable
                     }
                 }
 
@@ -163,7 +163,7 @@ Popup {
                     anchors.right: parent.right
                     anchors.rightMargin: 18
                     anchors.verticalCenter: parent.verticalCenter
-                    spacing: 6
+                    spacing: Theme.space3
 
                     Chip {
                         label: "ABI " + (obsImportBridge.abiVersion !== ""
@@ -195,7 +195,7 @@ Popup {
                     anchors.right: parent.right
                     anchors.rightMargin: 20
                     anchors.verticalCenter: parent.verticalCenter
-                    spacing: 10
+                    spacing: Theme.space3
 
                     Rectangle {
                         width: 8
@@ -209,7 +209,7 @@ Popup {
 
                     Column {
                         width: parent.width - 330
-                        spacing: 2
+                        spacing: Theme.space1
 
                         Text {
                             width: parent.width
@@ -223,7 +223,7 @@ Popup {
                                         + "collection file."
                             color: obsImportBridge.available ? Theme.muted : Theme.warn
                             font.family: Theme.uiFont
-                            font.pixelSize: 10
+                            font.pixelSize: Theme.fontMeta
                             elide: Text.ElideRight
                         }
 
@@ -233,7 +233,7 @@ Popup {
                                   + "collection is kept in memory until you confirm."
                             color: Theme.faint
                             font.family: Theme.uiFont
-                            font.pixelSize: 9
+                            font.pixelSize: Theme.fontMicro
                             elide: Text.ElideRight
                         }
                     }
@@ -321,14 +321,14 @@ Popup {
                                 anchors.right: parent.right
                                 anchors.rightMargin: 10
                                 anchors.verticalCenter: parent.verticalCenter
-                                spacing: 1
+                                spacing: Theme.space1
 
                                 Text {
                                     width: parent.width
                                     text: modelData.name
                                     color: Theme.text
                                     font.family: Theme.uiFont
-                                    font.pixelSize: 11
+                                    font.pixelSize: Theme.fontTable
                                     font.bold: ListView.isCurrentItem
                                     elide: Text.ElideRight
                                 }
@@ -338,7 +338,7 @@ Popup {
                                     text: modelData.path
                                     color: Theme.faint
                                     font.family: Theme.monoFont
-                                    font.pixelSize: 8
+                                    font.pixelSize: Theme.fontMicro
                                     elide: Text.ElideMiddle
                                 }
                             }
@@ -405,7 +405,7 @@ Popup {
                                 text: modelData.name
                                 color: ListView.isCurrentItem ? Theme.text : Theme.muted
                                 font.family: Theme.uiFont
-                                font.pixelSize: 10
+                                font.pixelSize: Theme.fontMeta
                                 elide: Text.ElideRight
                             }
 
@@ -424,7 +424,7 @@ Popup {
                             text: "No OBS profile found"
                             color: Theme.faint
                             font.family: Theme.uiFont
-                            font.pixelSize: 9
+                            font.pixelSize: Theme.fontMicro
                         }
                     }
 
@@ -437,7 +437,7 @@ Popup {
                             anchors.leftMargin: 12
                             anchors.right: parent.right
                             anchors.rightMargin: 12
-                            spacing: 4
+                            spacing: Theme.space2
 
                             FerrousButton {
                                 width: parent.width
@@ -463,7 +463,7 @@ Popup {
                                 color: obsImportBridge.profileState === "failed" ? Theme.warn
                                                                                  : Theme.faint
                                 font.family: Theme.uiFont
-                                font.pixelSize: 9
+                                font.pixelSize: Theme.fontMicro
                                 wrapMode: Text.WordWrap
                                 maximumLineCount: 4
                                 elide: Text.ElideRight
@@ -495,7 +495,7 @@ Popup {
                             anchors.right: parent.right
                             anchors.rightMargin: 18
                             anchors.verticalCenter: parent.verticalCenter
-                            spacing: 7
+                            spacing: Theme.space3
 
                             Text {
                                 width: parent.width
@@ -510,12 +510,12 @@ Popup {
                                 color: obsImportBridge.reportError !== "" ? Theme.warn
                                                                           : Theme.text
                                 font.family: Theme.uiFont
-                                font.pixelSize: 11
+                                font.pixelSize: Theme.fontTable
                                 elide: Text.ElideRight
                             }
 
                             Row {
-                                spacing: 6
+                                spacing: Theme.space3
 
                                 Chip {
                                     label: count("scenes") + " scenes"
@@ -594,14 +594,14 @@ Popup {
                                 anchors.rightMargin: 8
                                 anchors.top: parent.top
                                 anchors.topMargin: 6
-                                spacing: 8
+                                spacing: Theme.space3
 
                                 Text {
                                     width: 150
                                     text: modelData.scene + " / " + modelData.item
                                     color: Theme.text
                                     font.family: Theme.uiFont
-                                    font.pixelSize: 10
+                                    font.pixelSize: Theme.fontMeta
                                     elide: Text.ElideRight
                                 }
 
@@ -610,7 +610,7 @@ Popup {
                                     text: modelData.obsKind
                                     color: Theme.faint
                                     font.family: Theme.monoFont
-                                    font.pixelSize: 9
+                                    font.pixelSize: Theme.fontMicro
                                     elide: Text.ElideRight
                                 }
 
@@ -622,7 +622,7 @@ Popup {
                                                              ? " (runs in OBS)" : " (not imported)")
                                     color: obsDialog.rowColor(modelData.status)
                                     font.family: Theme.uiFont
-                                    font.pixelSize: 9
+                                    font.pixelSize: Theme.fontMicro
                                     elide: Text.ElideRight
                                 }
 
@@ -631,7 +631,7 @@ Popup {
                                     text: modelData.reason !== undefined ? modelData.reason : ""
                                     color: Theme.muted
                                     font.family: Theme.uiFont
-                                    font.pixelSize: 9
+                                    font.pixelSize: Theme.fontMicro
                                     elide: Text.ElideRight
                                     visible: modelData.reason !== undefined
                                              && modelData.reason !== ""
@@ -660,7 +660,7 @@ Popup {
                                   : "No preview yet."
                             color: Theme.faint
                             font.family: Theme.uiFont
-                            font.pixelSize: 10
+                            font.pixelSize: Theme.fontMeta
                         }
                     }
 
@@ -700,7 +700,7 @@ Popup {
 
                         Column {
                             width: parent.width
-                            spacing: 2
+                            spacing: Theme.space1
 
                             Repeater {
                                 model: obsDialog.showSkipped
@@ -715,7 +715,7 @@ Popup {
                                              ? modelData.reason : modelData.message)
                                     color: Theme.muted
                                     font.family: Theme.uiFont
-                                    font.pixelSize: 9
+                                    font.pixelSize: Theme.fontMicro
                                     wrapMode: Text.WordWrap
                                 }
                             }
@@ -729,7 +729,7 @@ Popup {
                                     text: "! " + modelData
                                     color: Theme.warn
                                     font.family: Theme.uiFont
-                                    font.pixelSize: 9
+                                    font.pixelSize: Theme.fontMicro
                                     wrapMode: Text.WordWrap
                                 }
                             }
@@ -743,7 +743,7 @@ Popup {
                                 text: "Nothing skipped; no warnings."
                                 color: Theme.faint
                                 font.family: Theme.uiFont
-                                font.pixelSize: 9
+                                font.pixelSize: Theme.fontMicro
                             }
                         }
                     }
@@ -767,7 +767,7 @@ Popup {
                     anchors.right: parent.right
                     anchors.rightMargin: 20
                     anchors.verticalCenter: parent.verticalCenter
-                    spacing: 3
+                    spacing: Theme.space2
 
                     Text {
                         width: parent.width
@@ -782,7 +782,7 @@ Popup {
                               : obsImportBridge.importState === "imported" ? Theme.ok
                                                                            : Theme.muted
                         font.family: Theme.uiFont
-                        font.pixelSize: 10
+                        font.pixelSize: Theme.fontMeta
                         elide: Text.ElideRight
                     }
 
@@ -793,7 +793,7 @@ Popup {
                               + "installed."
                         color: Theme.faint
                         font.family: Theme.uiFont
-                        font.pixelSize: 9
+                        font.pixelSize: Theme.fontMicro
                         elide: Text.ElideRight
                     }
                 }
@@ -802,7 +802,7 @@ Popup {
                     anchors.right: parent.right
                     anchors.rightMargin: 18
                     anchors.verticalCenter: parent.verticalCenter
-                    spacing: 8
+                    spacing: Theme.space3
 
                     FerrousButton {
                         text: "Clear preview"

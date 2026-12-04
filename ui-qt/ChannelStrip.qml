@@ -47,12 +47,14 @@ Item {
     signal trackMaskEdited(int mask)
     signal delayChanged(int delayMs)
 
-    implicitWidth: 84
+    implicitWidth: 92
     implicitHeight: 118
+    clip: true
 
     // Solo does not touch the fader or mute: it only silences every channel
-    // that is not soloed. Dim the strip so the state is obvious at a glance.
-    opacity: root.silencedBySolo ? 0.52 : 1.0
+    // that is not soloed. 0.75 keeps the still-clickable keys readable
+    // (0.52 measured 1.75:1 in Graphite, A11Y-AUDIT §4.6).
+    opacity: root.silencedBySolo ? 0.75 : 1.0
     Behavior on opacity { NumberAnimation { duration: Theme.animMs } }
 
     // -60..0 dB maps to 0..1 so the meter has useful resolution where it counts.
@@ -80,11 +82,11 @@ Item {
 
     ColumnLayout {
         anchors.fill: parent
-        spacing: 2
+        spacing: Theme.space1
 
         RowLayout {
             Layout.fillWidth: true
-            spacing: 4
+            spacing: Theme.space2
 
             Text {
                 Layout.fillWidth: true
@@ -93,13 +95,12 @@ Item {
                 color: root.silencedBySolo ? Theme.faint
                        : hover.hovered ? Theme.text : Theme.muted
                 font.family: Theme.uiFont
-                font.pixelSize: 9
-                font.bold: true
-                font.letterSpacing: 0.5
+                font.pixelSize: Theme.fontMeta
+                font.weight: Font.DemiBold
                 Behavior on color { ColorAnimation { duration: Theme.animMs } }
 
                 ToolTip.visible: hover.hovered
-                ToolTip.text: root.kindLabel
+                ToolTip.text: root.label + " · " + root.kindLabel
                               + (root.tracksLabel !== "" ? " · " + root.tracksLabel : "")
                               + (root.totalDelayText)
                               + (root.silencedBySolo ? " · silent: another channel is soloed" : "")
@@ -117,17 +118,25 @@ Item {
         RowLayout {
             Layout.fillWidth: true
             Layout.fillHeight: true
-            spacing: 6
+            spacing: Theme.space3
 
             Slider {
                 id: fader
                 Layout.fillHeight: true
+                // The dock can be short: the fader gives way first so the
+                // readouts and the M/S/MON row never spill past the dock edge.
+                Layout.minimumHeight: 0
+                Layout.preferredHeight: 32
                 Layout.preferredWidth: 26
                 orientation: Qt.Vertical
                 hoverEnabled: true
                 from: -60
                 to: 6
                 value: root.volumeDb
+                Accessible.role: Accessible.Slider
+                Accessible.name: root.label + " volume"
+                Accessible.description: root.volumeDb.toFixed(1)
+                                        + " dB, minus 60 to plus 6"
                 onMoved: root.volumeEdited(value)
                 onPressedChanged: {
                     if (!pressed)
@@ -135,18 +144,18 @@ Item {
                 }
 
                 background: Rectangle {
-                    x: (fader.width - 4) / 2
+                    x: (fader.width - 6) / 2
                     y: 0
-                    width: 4
+                    width: 6
                     height: fader.height
-                    radius: 2
+                    radius: 3
                     color: Theme.track
 
                     Rectangle {
                         y: (1 - fader.visualPosition) * fader.height
                         width: parent.width
                         height: (1 - fader.visualPosition) * fader.height
-                        radius: 2
+                        radius: 3
                         color: root.muted ? Theme.faint
                                           : fader.pressed ? Theme.accent : Theme.accentDim
                         Behavior on color { ColorAnimation { duration: Theme.animMs } }
@@ -157,12 +166,12 @@ Item {
                     x: (fader.width - width) / 2
                     y: (1 - fader.visualPosition) * (fader.height - height)
                     width: 20
-                    height: 9
+                    height: 10
                     radius: 3
                     color: fader.pressed ? Theme.accent
                                          : fader.hovered ? Qt.lighter(Theme.accent, 1.12)
                                                          : Theme.surface
-                    border.width: 1
+                    border.width: Theme.borderWidth
                     border.color: fader.hovered ? Theme.accent : Theme.border
                     Behavior on color { ColorAnimation { duration: Theme.animMs } }
                     Behavior on border.color { ColorAnimation { duration: Theme.animMs } }
@@ -224,11 +233,12 @@ Item {
 
         Text {
             Layout.alignment: Qt.AlignHCenter
-            text: root.muted ? "muted" : root.volumeDb.toFixed(1) + " dB"
+            text: root.muted ? qsTr("muted") : root.volumeDb.toFixed(1) + " dB"
             color: root.muted ? Theme.warn
                    : hover.hovered ? Theme.text : Theme.faint
             font.family: Theme.monoFont
-            font.pixelSize: 8
+            font.pixelSize: Theme.fontMicro
+            font.weight: Font.DemiBold
             Behavior on color { ColorAnimation { duration: Theme.animMs } }
         }
 
@@ -240,7 +250,7 @@ Item {
             color: root.integratedValid ? Theme.muted : Theme.faint
             opacity: root.integratedValid ? 1.0 : 0.55
             font.family: Theme.monoFont
-            font.pixelSize: 7
+            font.pixelSize: Theme.fontMicro
 
             ToolTip.visible: loudnessHover.hovered
             ToolTip.text: "EBU R128 integrated loudness for track " + root.loudnessTrackText
@@ -257,7 +267,7 @@ Item {
         // reading -inf.
         Rectangle {
             Layout.alignment: Qt.AlignHCenter
-            Layout.preferredWidth: 54
+            Layout.preferredWidth: 56
             Layout.preferredHeight: 4
             radius: 2
             color: Theme.track
@@ -271,17 +281,19 @@ Item {
             }
         }
 
+        // M/S/MON: 22 px high, 24 + 24 + 40 + 2 x 2 px = 92 px exactly, so MON
+        // never elides inside the 92 px strip (C09).
         RowLayout {
             Layout.alignment: Qt.AlignHCenter
-            spacing: 3
+            spacing: Theme.space1
 
             FerrousButton {
                 text: "M"
                 compact: true
-                implicitWidth: 22
-                implicitHeight: 17
-                leftPadding: 2
-                rightPadding: 2
+                implicitWidth: 24
+                implicitHeight: 22
+                leftPadding: Theme.space1
+                rightPadding: Theme.space1
                 checkable: false
                 danger: root.muted
                 Accessible.name: root.muted ? qsTr("Unmute %1").arg(root.label)
@@ -296,10 +308,10 @@ Item {
             FerrousButton {
                 text: "S"
                 compact: true
-                implicitWidth: 20
-                implicitHeight: 17
-                leftPadding: 2
-                rightPadding: 2
+                implicitWidth: 24
+                implicitHeight: 22
+                leftPadding: Theme.space1
+                rightPadding: Theme.space1
                 selected: root.solo
                 Accessible.name: root.solo ? qsTr("Un-solo %1").arg(root.label)
                                            : qsTr("Solo %1").arg(root.label)
@@ -318,9 +330,9 @@ Item {
                 text: "MON"
                 compact: true
                 implicitWidth: 40
-                implicitHeight: 17
-                leftPadding: 3
-                rightPadding: 3
+                implicitHeight: 22
+                leftPadding: Theme.space1
+                rightPadding: Theme.space1
                 selected: root.monitor !== 0
                 Accessible.name: qsTr("Monitor %1").arg(root.label)
                 Accessible.description: qsTr("Monitoring: %1. Off, monitor only, monitor and output.")

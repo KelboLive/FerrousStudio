@@ -16,6 +16,10 @@ Rectangle {
     property real selectedSourceId: -1
     property string presetStatus: ""
 
+    // Dock chrome (C03).
+    property bool dockActive: false
+    signal dockCommand(string command)
+
     function syncSelection() {
         const id = Number(root.selectedSourceId)
         filtersBridge.setSourceId(id > 0 ? id : 0)
@@ -77,79 +81,82 @@ Rectangle {
 
     ColumnLayout {
         anchors.fill: parent
-        anchors.margins: Theme.pad
-        spacing: 6
+        spacing: 0
 
-        // ------------------------------------------------------------- header
+        DockRail {
+            Layout.fillWidth: true
+            active: root.dockActive
+            label: filtersBridge.available
+                   ? (filtersBridge.media === "audio" ? qsTr("Audio filters")
+                                                      : qsTr("Video filters"))
+                   : qsTr("Filters unavailable")
+            showMenu: true
+            onFloatRequested: root.dockCommand("float")
+            onCloseRequested: root.dockCommand("close")
+        }
+
+        ColumnLayout {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            Layout.leftMargin: Theme.space4
+            Layout.rightMargin: Theme.space3
+            Layout.topMargin: Theme.space2
+            Layout.bottomMargin: Theme.space3
+            spacing: Theme.space3
+
+        // Media switch stays; the eyebrow and the "FFI ready" chip go (C03/C15).
         RowLayout {
             Layout.fillWidth: true
-            spacing: 6
+            spacing: Theme.space2
+            visible: filtersBridge.hasSource
 
-            Text {
-                text: "FILTERS"
-                color: Theme.faint
-                font.family: Theme.uiFont
-                font.pixelSize: 10
-                font.bold: true
-                font.letterSpacing: 1.2
-            }
-
-            Rectangle {
-                implicitWidth: ffiText.implicitWidth + 12
-                height: 18
-                radius: Theme.radiusSm
-                color: filtersBridge.available ? Theme.surface : Theme.panel
-                border.width: 1
-                border.color: filtersBridge.available ? Theme.border : Theme.warn
-
-                Text {
-                    id: ffiText
-                    anchors.centerIn: parent
-                    text: filtersBridge.available ? "FFI ready" : "FFI unavailable"
-                    color: filtersBridge.available ? Theme.muted : Theme.warn
-                    font.family: Theme.monoFont
-                    font.pixelSize: 8
+            FerrousSegmented {
+                model: [
+                    { label: qsTr("Video"), width: 64 },
+                    { label: qsTr("Audio"), width: 64 }
+                ]
+                currentIndex: filtersBridge.media === "audio" ? 1 : 0
+                onActivated: function (index) {
+                    filtersBridge.setMedia(index === 1 ? "audio" : "video")
                 }
-
-                ToolTip.visible: ffiHover.hovered
-                ToolTip.text: filtersBridge.available
-                             ? (filtersBridge.schemaId + " · " + filtersBridge.versionString)
-                             : filtersBridge.detail
-                HoverHandler { id: ffiHover }
             }
 
             Item { Layout.fillWidth: true }
 
-            RowLayout {
-                spacing: 2
-                visible: filtersBridge.hasSource
+            Rectangle {
+                visible: !filtersBridge.available
+                implicitWidth: ffiText.implicitWidth + Theme.space3
+                implicitHeight: 20
+                radius: Theme.radiusBadge
+                color: Theme.panel
+                border.width: Theme.borderWidth
+                border.color: Theme.warn
 
-                FerrousButton {
-                    text: "Video"
-                    compact: true
-                    selected: filtersBridge.media === "video"
-                    onClicked: filtersBridge.setMedia("video")
+                Text {
+                    id: ffiText
+                    anchors.centerIn: parent
+                    text: qsTr("Filters unavailable")
+                    color: Theme.warn
+                    font.family: Theme.uiFont
+                    font.pixelSize: Theme.fontMeta
                 }
 
-                FerrousButton {
-                    text: "Audio"
-                    compact: true
-                    selected: filtersBridge.media === "audio"
-                    onClicked: filtersBridge.setMedia("audio")
-                }
+                ToolTip.visible: ffiHover.hovered
+                ToolTip.text: filtersBridge.detail
+                HoverHandler { id: ffiHover }
             }
         }
-
-        Rectangle { Layout.fillWidth: true; height: 1; color: Theme.lineSoft }
 
         // -------------------------------------------------------- empty states
         Text {
             Layout.fillWidth: true
             visible: !filtersBridge.available
-            text: "The filter service is not available.\n" + filtersBridge.detail
+            text: qsTr("The filter service is not available.\n") + filtersBridge.detail
             color: Theme.warn
-            font.family: Theme.monoFont
-            font.pixelSize: 9
+            font.family: Theme.uiFont
+            font.pixelSize: Theme.fontBody
+            lineHeight: 16
+            lineHeightMode: Text.FixedHeight
             wrapMode: Text.WordWrap
         }
 
@@ -160,7 +167,7 @@ Rectangle {
                   + "The chain belongs to the selected scene item."
             color: Theme.faint
             font.family: Theme.uiFont
-            font.pixelSize: 11
+            font.pixelSize: Theme.fontTable
             wrapMode: Text.WordWrap
         }
 
@@ -169,18 +176,18 @@ Rectangle {
             Layout.fillWidth: true
             Layout.fillHeight: true
             visible: filtersBridge.available && filtersBridge.hasSource
-            spacing: 5
+            spacing: Theme.space2
 
             RowLayout {
                 Layout.fillWidth: true
-                spacing: 6
+                spacing: Theme.space3
 
                 Text {
                     Layout.fillWidth: true
                     text: filtersBridge.sourceName
                     color: Theme.text
                     font.family: Theme.uiFont
-                    font.pixelSize: 13
+                    font.pixelSize: Theme.fontTitle
                     font.weight: Font.DemiBold
                     elide: Text.ElideRight
                 }
@@ -189,13 +196,13 @@ Rectangle {
                     text: "id " + filtersBridge.sourceId
                     color: Theme.faint
                     font.family: Theme.monoFont
-                    font.pixelSize: 8
+                    font.pixelSize: Theme.fontMicro
                 }
             }
 
             RowLayout {
                 Layout.fillWidth: true
-                spacing: 6
+                spacing: Theme.space3
 
                 Text {
                     Layout.fillWidth: true
@@ -203,7 +210,7 @@ Rectangle {
                           + (filtersBridge.media === "video" ? " video" : " audio")
                     color: Theme.faint
                     font.family: Theme.monoFont
-                    font.pixelSize: 8
+                    font.pixelSize: Theme.fontMicro
                 }
 
                 Text {
@@ -211,7 +218,7 @@ Rectangle {
                     text: "unsaved"
                     color: Theme.warn
                     font.family: Theme.monoFont
-                    font.pixelSize: 8
+                    font.pixelSize: Theme.fontMicro
                 }
 
                 FerrousButton {
@@ -292,14 +299,14 @@ Rectangle {
                           + "the list only offers filters this renderer implements."
                     color: Theme.faint
                     font.family: Theme.uiFont
-                    font.pixelSize: 10
+                    font.pixelSize: Theme.fontMeta
                     wrapMode: Text.WordWrap
                     horizontalAlignment: Text.AlignHCenter
                 }
 
                 ColumnLayout {
                     width: chainScroll.availableWidth
-                    spacing: 5
+                    spacing: Theme.space2
 
                     Repeater {
                         model: filtersBridge.rows
@@ -328,11 +335,11 @@ Rectangle {
                                 anchors.verticalCenter: parent.verticalCenter
                                 anchors.leftMargin: 6
                                 anchors.rightMargin: 6
-                                spacing: 3
+                                spacing: Theme.space2
 
                                 RowLayout {
                                     Layout.fillWidth: true
-                                    spacing: 5
+                                    spacing: Theme.space2
 
                                     FerrousButton {
                                         text: filterRow.row.enabled ? "On" : "Off"
@@ -354,7 +361,7 @@ Rectangle {
                                             color: filterRow.row.enabled ? Theme.text
                                                                          : Theme.faint
                                             font.family: Theme.uiFont
-                                            font.pixelSize: 10
+                                            font.pixelSize: Theme.fontMeta
                                             font.weight: Font.DemiBold
                                             elide: Text.ElideRight
                                         }
@@ -365,7 +372,7 @@ Rectangle {
                                             visible: filterRow.row.summary !== ""
                                             color: Theme.faint
                                             font.family: Theme.monoFont
-                                            font.pixelSize: 8
+                                            font.pixelSize: Theme.fontMicro
                                             elide: Text.ElideRight
                                         }
                                     }
@@ -425,7 +432,7 @@ Rectangle {
 
                                 RowLayout {
                                     Layout.fillWidth: true
-                                    spacing: 5
+                                    spacing: Theme.space2
                                     visible: filterRow.row.hasAdvanced
 
                                     FerrousButton {
@@ -448,7 +455,7 @@ Rectangle {
                                     text: filterRow.row.error
                                     color: Theme.warn
                                     font.family: Theme.monoFont
-                                    font.pixelSize: 8
+                                    font.pixelSize: Theme.fontMicro
                                     wrapMode: Text.WordWrap
                                 }
 
@@ -458,7 +465,7 @@ Rectangle {
                                     text: "incomplete: choose the missing value before Apply"
                                     color: Theme.warn
                                     font.family: Theme.monoFont
-                                    font.pixelSize: 8
+                                    font.pixelSize: Theme.fontMicro
                                     wrapMode: Text.WordWrap
                                 }
                             }
@@ -470,7 +477,7 @@ Rectangle {
             // ------------------------------------------------------ validation
             ColumnLayout {
                 Layout.fillWidth: true
-                spacing: 1
+                spacing: Theme.space1
                 visible: filtersBridge.errors.length > 0 || filtersBridge.warnings.length > 0
 
                 Repeater {
@@ -482,7 +489,7 @@ Rectangle {
                               + modelData.message
                         color: Theme.warn
                         font.family: Theme.monoFont
-                        font.pixelSize: 8
+                        font.pixelSize: Theme.fontMicro
                         wrapMode: Text.WordWrap
                     }
                 }
@@ -496,7 +503,7 @@ Rectangle {
                               + modelData.message
                         color: Theme.muted
                         font.family: Theme.monoFont
-                        font.pixelSize: 8
+                        font.pixelSize: Theme.fontMicro
                         wrapMode: Text.WordWrap
                     }
                 }
@@ -505,7 +512,7 @@ Rectangle {
             // ---------------------------------------------------------- footer
             RowLayout {
                 Layout.fillWidth: true
-                spacing: 5
+                spacing: Theme.space2
 
                 FerrousButton {
                     text: "Revert"
@@ -538,7 +545,7 @@ Rectangle {
                                                      : filtersBridge.status
                 color: filtersBridge.lastError !== "" ? Theme.warn : Theme.faint
                 font.family: Theme.monoFont
-                font.pixelSize: 8
+                font.pixelSize: Theme.fontMicro
                 wrapMode: Text.WordWrap
                 maximumLineCount: 3
                 elide: Text.ElideRight
@@ -549,14 +556,14 @@ Rectangle {
 
             RowLayout {
                 Layout.fillWidth: true
-                spacing: 5
+                spacing: Theme.space2
 
                 ComboBox {
                     id: presetCombo
                     Layout.fillWidth: true
                     implicitHeight: 24
                     font.family: Theme.uiFont
-                    font.pixelSize: 10
+                    font.pixelSize: Theme.fontMeta
                     model: filtersBridge.presets
                     textRole: "label"
                     displayText: filtersBridge.presetCount === 0
@@ -595,7 +602,7 @@ Rectangle {
 
             RowLayout {
                 Layout.fillWidth: true
-                spacing: 5
+                spacing: Theme.space2
 
                 TextField {
                     id: presetNameField
@@ -604,7 +611,7 @@ Rectangle {
                     placeholderText: "Preset name"
                     selectByMouse: true
                     font.family: Theme.uiFont
-                    font.pixelSize: 9
+                    font.pixelSize: Theme.fontMicro
                     color: Theme.text
                     leftPadding: 6
                     rightPadding: 6
@@ -654,9 +661,10 @@ Rectangle {
                 text: root.presetStatus
                 color: Theme.faint
                 font.family: Theme.monoFont
-                font.pixelSize: 8
+                font.pixelSize: Theme.fontMicro
                 elide: Text.ElideRight
             }
+        }
         }
     }
 

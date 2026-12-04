@@ -94,14 +94,14 @@ Popup {
     component FieldLabel: Text {
         color: Theme.faint
         font.family: Theme.uiFont
-        font.pixelSize: 10
+        font.pixelSize: Theme.fontMeta
         verticalAlignment: Text.AlignVCenter
     }
 
     component FieldValue: Text {
         color: Theme.text
         font.family: Theme.monoFont
-        font.pixelSize: 10
+        font.pixelSize: Theme.fontMeta
         verticalAlignment: Text.AlignVCenter
     }
 
@@ -110,7 +110,7 @@ Popup {
         implicitHeight: 24
         leftPadding: 8
         font.family: Theme.uiFont
-        font.pixelSize: 10
+        font.pixelSize: Theme.fontMeta
 
         background: Rectangle {
             color: Theme.surface
@@ -187,13 +187,13 @@ Popup {
                     anchors.left: parent.left
                     anchors.leftMargin: 20
                     anchors.verticalCenter: parent.verticalCenter
-                    spacing: 2
+                    spacing: Theme.space1
 
                     Text {
                         text: "Setup & Benchmark"
                         color: Theme.text
                         font.family: Theme.uiFont
-                        font.pixelSize: 16
+                        font.pixelSize: Theme.fontHeading
                         font.bold: true
                     }
 
@@ -201,7 +201,7 @@ Popup {
                         text: "Auto-tune this PC - pick an encoder your machine can sustain"
                         color: Theme.muted
                         font.family: Theme.uiFont
-                        font.pixelSize: 11
+                        font.pixelSize: Theme.fontTable
                     }
                 }
 
@@ -209,7 +209,7 @@ Popup {
                     anchors.right: parent.right
                     anchors.rightMargin: 18
                     anchors.verticalCenter: parent.verticalCenter
-                    spacing: 6
+                    spacing: Theme.space3
 
                     Rectangle {
                         width: abiText.implicitWidth + 16
@@ -226,7 +226,7 @@ Popup {
                                             ? autotuneBridge.abiVersion : "unavailable")
                             color: Theme.muted
                             font.family: Theme.monoFont
-                            font.pixelSize: 9
+                            font.pixelSize: Theme.fontMicro
                         }
                     }
 
@@ -255,7 +255,7 @@ Popup {
                     anchors.right: parent.right
                     anchors.rightMargin: 20
                     anchors.verticalCenter: parent.verticalCenter
-                    spacing: 3
+                    spacing: Theme.space2
 
                     Text {
                         width: parent.width
@@ -263,7 +263,7 @@ Popup {
                                              ? engineBridge.renderer : "-")
                         color: autotuneBridge.available ? Theme.muted : Theme.warn
                         font.family: Theme.monoFont
-                        font.pixelSize: 10
+                        font.pixelSize: Theme.fontMeta
                         elide: Text.ElideRight
                     }
 
@@ -277,7 +277,7 @@ Popup {
                                               ? "ferrous_autotune_ffi.dll" : "DLL missing")
                         color: autotuneBridge.available ? Theme.faint : Theme.warn
                         font.family: Theme.monoFont
-                        font.pixelSize: 9
+                        font.pixelSize: Theme.fontMicro
                         elide: Text.ElideMiddle
                     }
                 }
@@ -316,11 +316,11 @@ Popup {
                             anchors.rightMargin: 20
                             anchors.top: parent.top
                             anchors.topMargin: 12
-                            spacing: 8
+                            spacing: Theme.space3
 
                             RowLayout {
                                 width: parent.width
-                                spacing: 8
+                                spacing: Theme.space3
 
                                 FieldLabel {
                                     text: "SWEEP"
@@ -332,7 +332,7 @@ Popup {
                                     text: setupDialog.resolutionSummary()
                                     color: Theme.text
                                     font.family: Theme.monoFont
-                                    font.pixelSize: 10
+                                    font.pixelSize: Theme.fontMeta
                                     elide: Text.ElideRight
                                 }
 
@@ -381,7 +381,7 @@ Popup {
                                 FieldLabel { text: "Clip length" }
                                 RowLayout {
                                     Layout.columnSpan: 3
-                                    spacing: 8
+                                    spacing: Theme.space3
                                     FlatSlider {
                                         Layout.fillWidth: true
                                         from: 0.5
@@ -399,7 +399,7 @@ Popup {
                                 FieldLabel { text: "Headroom" }
                                 RowLayout {
                                     Layout.columnSpan: 3
-                                    spacing: 8
+                                    spacing: Theme.space3
                                     FlatSlider {
                                         Layout.fillWidth: true
                                         from: 1.0
@@ -417,7 +417,7 @@ Popup {
                                 FieldLabel { text: "Time budget" }
                                 RowLayout {
                                     Layout.columnSpan: 3
-                                    spacing: 8
+                                    spacing: Theme.space3
                                     FlatSlider {
                                         Layout.fillWidth: true
                                         from: 15
@@ -447,7 +447,7 @@ Popup {
                                 FieldLabel { text: "Quality" }
                                 RowLayout {
                                     Layout.columnSpan: 3
-                                    spacing: 8
+                                    spacing: Theme.space3
                                     FlatSlider {
                                         Layout.fillWidth: true
                                         from: 1
@@ -465,7 +465,7 @@ Popup {
 
                             RowLayout {
                                 width: parent.width
-                                spacing: 8
+                                spacing: Theme.space3
 
                                 FerrousButton {
                                     text: "Start sweep"
@@ -500,7 +500,7 @@ Popup {
                                            || autotuneBridge.applyState === "refused"
                                            ? Theme.warn : Theme.faint
                                     font.family: Theme.uiFont
-                                    font.pixelSize: 10
+                                    font.pixelSize: Theme.fontMeta
                                     elide: Text.ElideRight
                                     Layout.maximumWidth: 240
                                 }
@@ -512,7 +512,7 @@ Popup {
                                 text: autotuneBridge.detail
                                 color: Theme.warn
                                 font.family: Theme.monoFont
-                                font.pixelSize: 10
+                                font.pixelSize: Theme.fontMeta
                                 wrapMode: Text.WordWrap
                             }
                         }
@@ -535,11 +535,11 @@ Popup {
                             anchors.leftMargin: 20
                             anchors.rightMargin: 20
                             anchors.verticalCenter: parent.verticalCenter
-                            spacing: 6
+                            spacing: Theme.space3
 
                             RowLayout {
                                 width: parent.width
-                                spacing: 8
+                                spacing: Theme.space3
 
                                 Rectangle {
                                     width: phaseText.implicitWidth + 14
@@ -557,7 +557,7 @@ Popup {
                                         text: autotuneBridge.phase
                                         color: setupDialog.phaseColor
                                         font.family: Theme.monoFont
-                                        font.pixelSize: 9
+                                        font.pixelSize: Theme.fontMicro
                                         font.letterSpacing: 1
                                     }
                                 }
@@ -567,7 +567,7 @@ Popup {
                                     text: autotuneBridge.statusText
                                     color: Theme.text
                                     font.family: Theme.uiFont
-                                    font.pixelSize: 11
+                                    font.pixelSize: Theme.fontTable
                                     elide: Text.ElideRight
                                 }
 
@@ -633,7 +633,7 @@ Popup {
                                 text: autotuneBridge.errorText
                                 color: Theme.warn
                                 font.family: Theme.monoFont
-                                font.pixelSize: 10
+                                font.pixelSize: Theme.fontMeta
                                 wrapMode: Text.WordWrap
                             }
                         }
@@ -658,7 +658,7 @@ Popup {
                             anchors.rightMargin: 20
                             anchors.top: parent.top
                             anchors.topMargin: 14
-                            spacing: 10
+                            spacing: Theme.space3
 
                             Text {
                                 visible: !setupDialog.hasResult
@@ -667,7 +667,7 @@ Popup {
                                       + "recommendation is applied only when you press Apply."
                                 color: Theme.muted
                                 font.family: Theme.uiFont
-                                font.pixelSize: 11
+                                font.pixelSize: Theme.fontTable
                                 wrapMode: Text.WordWrap
                             }
 
@@ -690,17 +690,17 @@ Popup {
                                     anchors.rightMargin: 12
                                     anchors.top: parent.top
                                     anchors.topMargin: 12
-                                    spacing: 8
+                                    spacing: Theme.space3
 
                                     RowLayout {
                                         width: parent.width
-                                        spacing: 8
+                                        spacing: Theme.space3
 
                                         Text {
                                             text: "RECOMMENDATION"
                                             color: Theme.faint
                                             font.family: Theme.uiFont
-                                            font.pixelSize: 9
+                                            font.pixelSize: Theme.fontMicro
                                             font.letterSpacing: 1
                                         }
 
@@ -711,7 +711,7 @@ Popup {
                                                    : autotuneBridge.result.enabled === false
                                                      ? Theme.muted : Theme.warn
                                             font.family: Theme.uiFont
-                                            font.pixelSize: 13
+                                            font.pixelSize: Theme.fontTitle
                                             font.bold: true
                                             elide: Text.ElideRight
                                         }
@@ -749,7 +749,7 @@ Popup {
                                               ? autotuneBridge.chosen.rationale : ""
                                         color: Theme.muted
                                         font.family: Theme.uiFont
-                                        font.pixelSize: 10
+                                        font.pixelSize: Theme.fontMeta
                                         wrapMode: Text.WordWrap
                                     }
                                 }
@@ -769,7 +769,7 @@ Popup {
                                     Row {
                                         anchors.fill: parent
                                         anchors.leftMargin: 6
-                                        spacing: 6
+                                        spacing: Theme.space3
 
                                         FieldLabel { width: 220; text: "ENCODER" }
                                         FieldLabel { width: 100; text: "RESOLUTION" }
@@ -795,14 +795,14 @@ Popup {
                                         Row {
                                             anchors.fill: parent
                                             anchors.leftMargin: 6
-                                            spacing: 6
+                                            spacing: Theme.space3
 
                                             Text {
                                                 width: 220
                                                 text: modelData.label
                                                 color: Theme.text
                                                 font.family: Theme.monoFont
-                                                font.pixelSize: 10
+                                                font.pixelSize: Theme.fontMeta
                                                 elide: Text.ElideRight
                                                 height: 24
                                                 verticalAlignment: Text.AlignVCenter
@@ -812,7 +812,7 @@ Popup {
                                                 text: modelData.resolution
                                                 color: Theme.muted
                                                 font.family: Theme.monoFont
-                                                font.pixelSize: 10
+                                                font.pixelSize: Theme.fontMeta
                                                 height: 24
                                                 verticalAlignment: Text.AlignVCenter
                                             }
@@ -821,7 +821,7 @@ Popup {
                                                 text: "" + modelData.fps
                                                 color: Theme.muted
                                                 font.family: Theme.monoFont
-                                                font.pixelSize: 10
+                                                font.pixelSize: Theme.fontMeta
                                                 height: 24
                                                 verticalAlignment: Text.AlignVCenter
                                             }
@@ -830,7 +830,7 @@ Popup {
                                                 text: modelData.bitrate
                                                 color: Theme.muted
                                                 font.family: Theme.monoFont
-                                                font.pixelSize: 10
+                                                font.pixelSize: Theme.fontMeta
                                                 height: 24
                                                 verticalAlignment: Text.AlignVCenter
                                             }
@@ -839,7 +839,7 @@ Popup {
                                                 text: modelData.quality
                                                 color: modelData.meets ? Theme.text : Theme.muted
                                                 font.family: Theme.monoFont
-                                                font.pixelSize: 10
+                                                font.pixelSize: Theme.fontMeta
                                                 elide: Text.ElideRight
                                                 height: 24
                                                 verticalAlignment: Text.AlignVCenter
@@ -850,7 +850,7 @@ Popup {
                                                 color: modelData.status === "ok" ? Theme.ok
                                                                                  : Theme.warn
                                                 font.family: Theme.monoFont
-                                                font.pixelSize: 10
+                                                font.pixelSize: Theme.fontMeta
                                                 height: 24
                                                 verticalAlignment: Text.AlignVCenter
                                             }
@@ -863,7 +863,7 @@ Popup {
                             Column {
                                 width: parent.width
                                 visible: autotuneBridge.warnings.length > 0
-                                spacing: 3
+                                spacing: Theme.space2
 
                                 FieldLabel {
                                     text: "NOTES (" + autotuneBridge.warnings.length + ")"
@@ -878,7 +878,7 @@ Popup {
                                         text: "- " + modelData
                                         color: Theme.warn
                                         font.family: Theme.monoFont
-                                        font.pixelSize: 10
+                                        font.pixelSize: Theme.fontMeta
                                         wrapMode: Text.WordWrap
                                     }
                                 }
@@ -910,14 +910,14 @@ Popup {
                             + "applied until you press Apply."
                     color: Theme.faint
                     font.family: Theme.uiFont
-                    font.pixelSize: 10
+                    font.pixelSize: Theme.fontMeta
                 }
 
                 Row {
                     anchors.right: parent.right
                     anchors.rightMargin: 18
                     anchors.verticalCenter: parent.verticalCenter
-                    spacing: 8
+                    spacing: Theme.space3
 
                     Text {
                         anchors.verticalCenter: parent.verticalCenter
@@ -926,7 +926,7 @@ Popup {
                                                                 : autotuneBridge.phase.toLowerCase()
                         color: autotuneBridge.running ? Theme.accent : Theme.faint
                         font.family: Theme.monoFont
-                        font.pixelSize: 10
+                        font.pixelSize: Theme.fontMeta
                     }
 
                     FerrousButton {

@@ -408,19 +408,19 @@ Rectangle {
 
     ColumnLayout {
         anchors.fill: parent
-        anchors.margins: Theme.pad
-        spacing: Theme.gap
+        anchors.margins: Theme.space4
+        spacing: Theme.space3
 
         RowLayout {
             Layout.fillWidth: true
             Layout.preferredHeight: 22
-            spacing: 4
+            spacing: Theme.space2
 
             Text {
                 text: "SOUNDBOARD"
                 color: Theme.faint
                 font.family: Theme.uiFont
-                font.pixelSize: 10
+                font.pixelSize: Theme.fontMeta
                 font.bold: true
                 font.letterSpacing: 1.2
             }
@@ -429,7 +429,7 @@ Rectangle {
                 text: root.padCount
                 color: Theme.faint
                 font.family: Theme.monoFont
-                font.pixelSize: 9
+                font.pixelSize: Theme.fontMicro
                 Layout.leftMargin: 2
             }
 
@@ -437,7 +437,7 @@ Rectangle {
                 text: root.effectiveColumns + " × " + (root.rows > 0 ? root.rows : "auto")
                 color: Theme.faint
                 font.family: Theme.monoFont
-                font.pixelSize: 8
+                font.pixelSize: Theme.fontMicro
                 Layout.leftMargin: 2
             }
 
@@ -553,14 +553,14 @@ Rectangle {
 
                     Column {
                         anchors.centerIn: parent
-                        spacing: 4
+                        spacing: Theme.space2
 
                         Text {
                             anchors.horizontalCenter: parent.horizontalCenter
                             text: "No sounds yet"
                             color: Theme.text
                             font.family: Theme.uiFont
-                            font.pixelSize: 12
+                            font.pixelSize: Theme.fontBody
                             font.weight: Font.DemiBold
                         }
 
@@ -569,7 +569,7 @@ Rectangle {
                             text: "Use + above to add a pad."
                             color: Theme.faint
                             font.family: Theme.uiFont
-                            font.pixelSize: 10
+                            font.pixelSize: Theme.fontMeta
                         }
                     }
                 }
@@ -598,13 +598,13 @@ Rectangle {
         RowLayout {
             Layout.fillWidth: true
             Layout.preferredHeight: 12
-            spacing: 4
+            spacing: Theme.space2
 
             Text {
                 text: root.padCount + " pads · " + root.playingCount + " playing"
                 color: Theme.faint
                 font.family: Theme.monoFont
-                font.pixelSize: 8
+                font.pixelSize: Theme.fontMicro
             }
 
             Item {
@@ -615,7 +615,7 @@ Rectangle {
                 text: root.editMode ? "Edit mode · click a pad to edit" : "Click to play · right-click to edit"
                 color: Theme.faint
                 font.family: Theme.uiFont
-                font.pixelSize: 9
+                font.pixelSize: Theme.fontMicro
                 elide: Text.ElideRight
             }
         }

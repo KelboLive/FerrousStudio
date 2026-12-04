@@ -5,6 +5,10 @@ import QtQuick.Layouts
 // it at another row emits dragCommitted(from, to), and the panel forwards that
 // to ferrous_scene_move. Clicking the row selects it (and makes it live); double
 // click opens the rename dialog.
+//
+// Selection is a fill plus the 2 px left accent bar (docs/UI-REFRESH.md §3.6);
+// the four-sided 1 px box the audit flagged is gone. Keyboard focus adds a 2 px
+// text ring on top without moving the layout.
 Item {
     id: row
 
@@ -20,7 +24,7 @@ Item {
     property real dragOffset: 0
     property int rowHeight: 32
 
-    implicitHeight: 30
+    implicitHeight: Theme.rowDock
     z: dragOffset !== 0 ? 100 : 0
 
     Accessible.role: Accessible.ListItem
@@ -41,28 +45,39 @@ Item {
         radius: Theme.radiusSm
         color: row.selected ? Theme.accentSoft
                             : hover.hovered ? Theme.hover : "transparent"
-        border.width: row.keyboardCurrent ? 2 : (row.selected ? 1 : 0)
-        border.color: row.keyboardCurrent ? Theme.text : Theme.accentDim
+        border.width: row.keyboardCurrent ? Theme.focusWidth : 0
+        border.color: Theme.text
         opacity: row.dragOffset !== 0 ? 0.85 : 1
         Behavior on color { ColorAnimation { duration: Theme.animMs } }
+
+        // Selected (not focus) marker: a 2 px accent bar on the leading edge.
+        Rectangle {
+            anchors.left: parent.left
+            anchors.top: parent.top
+            anchors.bottom: parent.bottom
+            width: Theme.focusWidth
+            radius: 1
+            visible: row.selected
+            color: Theme.accent
+        }
     }
 
     RowLayout {
         anchors.fill: parent
-        anchors.leftMargin: 6
-        anchors.rightMargin: 8
-        spacing: 6
+        anchors.leftMargin: Theme.space4
+        anchors.rightMargin: Theme.space3
+        spacing: Theme.space2
 
         // Drag grip: three short lines, like a reorder handle.
         Item {
             id: grip
-            Layout.preferredWidth: 10
+            Layout.preferredWidth: Theme.iconSm
             Layout.fillHeight: true
             opacity: hover.hovered || row.selected ? 1 : 0.45
 
             Column {
                 anchors.centerIn: parent
-                spacing: 2
+                spacing: Theme.space1
                 Repeater {
                     model: 3
                     Rectangle {
@@ -112,17 +127,47 @@ Item {
             elide: Text.ElideRight
             color: (row.selected || hover.hovered) ? Theme.text : Theme.muted
             font.family: Theme.uiFont
-            font.pixelSize: 12
+            font.pixelSize: Theme.fontBody
             font.weight: row.selected ? Font.DemiBold : Font.Normal
             Behavior on color { ColorAnimation { duration: Theme.animMs } }
         }
 
+        // LIVE is a 34x16 tally pill; otherwise the source count at meta size.
+        Rectangle {
+            visible: row.live
+            implicitWidth: 34
+            implicitHeight: 16
+            radius: Theme.pill(height)
+            color: Qt.rgba(Theme.live.r, Theme.live.g, Theme.live.b, 0.18)
+
+            Row {
+                anchors.centerIn: parent
+                spacing: Theme.space1
+
+                Rectangle {
+                    width: 4
+                    height: 4
+                    radius: 2
+                    color: Theme.live
+                    anchors.verticalCenter: parent.verticalCenter
+                }
+
+                Text {
+                    text: "LIVE"
+                    color: Theme.live
+                    font.family: Theme.uiFont
+                    font.pixelSize: Theme.fontMicro
+                    font.weight: Font.DemiBold
+                }
+            }
+        }
+
         Text {
             text: row.meta
-            visible: text !== ""
-            color: row.live ? Theme.live : Theme.faint
-            font.family: Theme.monoFont
-            font.pixelSize: 9
+            visible: !row.live && text !== ""
+            color: Theme.faint
+            font.family: Theme.uiFont
+            font.pixelSize: Theme.fontMeta
         }
     }
 

@@ -12,6 +12,12 @@ Rectangle {
     property int selectedIndex: 0
     property string selectedScene: ""
 
+    // Dock chrome (C03): the KDDW title bar already names the panel, so the
+    // guest draws only the 28 px action rail. `dockActive` is the current-tab
+    // marker; `dockCommand` forwards Float/Close to Main.qml, which owns KDDW.
+    property bool dockActive: false
+    signal dockCommand(string command)
+
     // Keyboard surface: the ListView owns focus and arrow navigation (see
     // keyNavigationEnabled below). The alias is also read by the --verify a11y
     // cases, which check visualFocus/currentIndex through the same object.
@@ -122,146 +128,106 @@ Rectangle {
     border.width: 1
     border.color: Theme.lineSoft
 
-    Rectangle {
-        anchors.left: parent.left
-        anchors.right: parent.right
-        anchors.top: parent.top
-        height: 1
-        color: Qt.rgba(1, 1, 1, 0.05)
-        radius: parent.radius
-    }
-
     ColumnLayout {
         anchors.fill: parent
-        anchors.margins: Theme.pad
-        spacing: Theme.gap
+        spacing: 0
 
-        RowLayout {
+        DockRail {
             Layout.fillWidth: true
-            spacing: 4
-
-            Text {
-                text: "SCENES"
-                color: Theme.faint
-                font.family: Theme.uiFont
-                font.pixelSize: 10
-                font.bold: true
-                font.letterSpacing: 1.2
-            }
-
-            Item { Layout.fillWidth: true }
-
-            Text {
-                text: engineBridge.scenes.length
-                color: Theme.faint
-                font.family: Theme.monoFont
-                font.pixelSize: 9
-                Layout.rightMargin: 2
-            }
-
-            FerrousButton {
-                Layout.preferredWidth: 24
-                text: "+"
-                compact: true
-                Accessible.name: qsTr("Add scene")
-                onClicked: root.addSceneNow()
-            }
-
-            FerrousButton {
-                Layout.preferredWidth: 24
-                text: "−"
-                compact: true
-                enabled: engineBridge.scenes.length > 1
-                Accessible.name: qsTr("Remove scene")
-                onClicked: root.removeSelected()
-            }
-
-            FerrousButton {
-                Layout.preferredWidth: 24
-                text: "✎"
-                compact: true
-                enabled: engineBridge.scenes.length > 0
-                Accessible.name: qsTr("Rename scene")
-                onClicked: root.beginRenameSelected()
-            }
+            active: root.dockActive
+            label: engineBridge.scenes.length === 1
+                   ? qsTr("1 scene")
+                   : qsTr("%1 scenes").arg(engineBridge.scenes.length)
+            showAdd: true
+            showRemove: true
+            showEdit: true
+            addTooltip: qsTr("Add scene")
+            removeTooltip: qsTr("Remove scene")
+            editTooltip: qsTr("Rename scene")
+            removeEnabled: engineBridge.scenes.length > 1
+            editEnabled: engineBridge.scenes.length > 0
+            onAddRequested: root.addSceneNow()
+            onRemoveRequested: root.removeSelected()
+            onEditRequested: root.beginRenameSelected()
+            onFloatRequested: root.dockCommand("float")
+            onCloseRequested: root.dockCommand("close")
         }
 
-        ListView {
-            id: scenes
+        ColumnLayout {
             Layout.fillWidth: true
             Layout.fillHeight: true
-            clip: true
-            spacing: 2
-            model: engineBridge.scenes
-            boundsBehavior: Flickable.StopAtBounds
+            Layout.leftMargin: Theme.space4
+            Layout.rightMargin: Theme.space3
+            Layout.bottomMargin: Theme.space3
+            Layout.topMargin: Theme.space2
+            spacing: Theme.space2
 
-            // Keyboard: the list is the Tab stop and the selection surface.
-            // Up/Down/Home/End are handled in root.handleListKey (they select),
-            // keyNavigationEnabled covers anything else. The list does not grab
-            // focus at construction (the audit's "four docks claim focus" bug).
-            activeFocusOnTab: true
-            keyNavigationEnabled: true
-            Keys.onPressed: function (event) { root.handleListKey(event) }
-            Accessible.role: Accessible.List
-            Accessible.name: qsTr("Scenes, %1 items").arg(engineBridge.scenes.length)
+            ListView {
+                id: scenes
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                visible: engineBridge.scenes.length > 0
+                clip: true
+                spacing: Theme.space1
+                model: engineBridge.scenes
+                boundsBehavior: Flickable.StopAtBounds
 
-            delegate: SceneRow {
-                width: scenes.width
-                label: modelData.name !== undefined ? modelData.name : ""
-                meta: modelData.active ? "LIVE"
-                                      : ((modelData.sourceCount || 0) + " src")
-                live: modelData.active === true
-                selected: index === root.selectedIndex
-                // 2 px ring only for keyboard focus: a mouse selection keeps
-                // the existing accent border.
-                keyboardCurrent: ListView.isCurrentItem && scenes.activeFocus
-                rowIndex: index
-                rowCount: engineBridge.scenes.length
-                onClicked: {
-                    scenes.forceActiveFocus()
-                    root.selectScene(index)
-                }
-                onDoubleClicked: root.beginRenameAt(index)
-                onDragCommitted: function (from, to) {
-                    engineBridge.moveScene(from, to)
-                    root.selectedIndex = engineBridge.activeScene
-                    root.selectedScene = engineBridge.activeSceneName
+                // Keyboard: the list is the Tab stop and the selection surface.
+                // Up/Down/Home/End are handled in root.handleListKey (they select),
+                // keyNavigationEnabled covers anything else. The list does not grab
+                // focus at construction (the audit's "four docks claim focus" bug).
+                activeFocusOnTab: true
+                keyNavigationEnabled: true
+                Keys.onPressed: function (event) { root.handleListKey(event) }
+                Accessible.role: Accessible.List
+                Accessible.name: qsTr("Scenes, %1 items").arg(engineBridge.scenes.length)
+
+                delegate: SceneRow {
+                    width: scenes.width
+                    label: modelData.name !== undefined ? modelData.name : ""
+                    meta: modelData.active ? "LIVE"
+                                          : ((modelData.sourceCount || 0) + " src")
+                    live: modelData.active === true
+                    selected: index === root.selectedIndex
+                    // 2 px ring only for keyboard focus: a mouse selection keeps
+                    // the fill + left accent bar.
+                    keyboardCurrent: ListView.isCurrentItem && scenes.activeFocus
+                    rowIndex: index
+                    rowCount: engineBridge.scenes.length
+                    onClicked: {
+                        scenes.forceActiveFocus()
+                        root.selectScene(index)
+                    }
+                    onDoubleClicked: root.beginRenameAt(index)
+                    onDragCommitted: function (from, to) {
+                        engineBridge.moveScene(from, to)
+                        root.selectedIndex = engineBridge.activeScene
+                        root.selectedScene = engineBridge.activeSceneName
+                    }
                 }
             }
 
-            Text {
-                anchors.centerIn: parent
-                width: parent.width - 20
+            // Empty / engine-off state (C07): title, body and one real action.
+            FerrousEmptyState {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
                 visible: engineBridge.scenes.length === 0
-                text: engineBridge.loaded ? "No scenes" : "Engine not running"
-                color: Theme.faint
-                font.family: Theme.uiFont
-                font.pixelSize: 11
-                horizontalAlignment: Text.AlignHCenter
-                wrapMode: Text.WordWrap
+                glyph: "\uE8A5"
+                title: engineBridge.loaded ? qsTr("No scenes yet")
+                                           : qsTr("The engine is not running")
+                body: engineBridge.loaded
+                      ? qsTr("Scenes are what you switch live. Start with a blank one.")
+                      : qsTr("Scenes and sources load when ferrous_ffi.dll is available.")
+                primaryText: engineBridge.loaded ? qsTr("New scene") : qsTr("Re-scan")
+                secondaryText: qsTr("Diagnostics")
+                onPrimaryClicked: {
+                    if (engineBridge.loaded)
+                        root.addSceneNow()
+                    else
+                        engineBridge.probe()
+                }
+                onSecondaryClicked: root.dockCommand("diagnostics")
             }
-        }
-
-        Rectangle {
-            Layout.fillWidth: true
-            height: 1
-            color: Theme.lineSoft
-        }
-
-        Text {
-            Layout.fillWidth: true
-            text: engineBridge.collectionStatus
-            color: Theme.faint
-            font.family: Theme.monoFont
-            font.pixelSize: 8
-            elide: Text.ElideRight
-        }
-
-        FerrousButton {
-            Layout.fillWidth: true
-            text: "+ Add Scene"
-            compact: true
-            onClicked: root.addSceneNow()
         }
     }
 

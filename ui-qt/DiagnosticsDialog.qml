@@ -67,7 +67,7 @@ Popup {
     component SectionLabel: Text {
         color: Theme.faint
         font.family: Theme.uiFont
-        font.pixelSize: 9
+        font.pixelSize: Theme.fontMicro
         font.letterSpacing: 1
     }
 
@@ -88,7 +88,7 @@ Popup {
             text: pill.label
             color: pill.ink
             font.family: Theme.monoFont
-            font.pixelSize: 9
+            font.pixelSize: Theme.fontMicro
         }
     }
 
@@ -116,13 +116,13 @@ Popup {
                     anchors.left: parent.left
                     anchors.leftMargin: 20
                     anchors.verticalCenter: parent.verticalCenter
-                    spacing: 2
+                    spacing: Theme.space1
 
                     Text {
                         text: "Save diagnostics"
                         color: Theme.text
                         font.family: Theme.uiFont
-                        font.pixelSize: 16
+                        font.pixelSize: Theme.fontHeading
                         font.bold: true
                     }
 
@@ -130,7 +130,7 @@ Popup {
                         text: "A local support bundle you attach to a bug report yourself"
                         color: Theme.muted
                         font.family: Theme.uiFont
-                        font.pixelSize: 11
+                        font.pixelSize: Theme.fontTable
                     }
                 }
 
@@ -138,7 +138,7 @@ Popup {
                     anchors.right: parent.right
                     anchors.rightMargin: 18
                     anchors.verticalCenter: parent.verticalCenter
-                    spacing: 6
+                    spacing: Theme.space3
 
                     Pill {
                         label: "ABI " + (diagnosticsBridge.abiVersion !== ""
@@ -171,7 +171,7 @@ Popup {
                     anchors.right: parent.right
                     anchors.rightMargin: 20
                     anchors.verticalCenter: parent.verticalCenter
-                    spacing: 10
+                    spacing: Theme.space3
 
                     Rectangle {
                         width: 8
@@ -188,7 +188,7 @@ Popup {
                               + "can contain your Windows user name."
                         color: Theme.text
                         font.family: Theme.uiFont
-                        font.pixelSize: 10
+                        font.pixelSize: Theme.fontMeta
                         wrapMode: Text.WordWrap
                     }
                 }
@@ -243,14 +243,14 @@ Popup {
 
                             Row {
                                 anchors.fill: parent
-                                spacing: 10
+                                spacing: Theme.space3
 
                                 Text {
                                     width: parent.width - 180
                                     text: modelData.path
                                     color: Theme.text
                                     font.family: Theme.monoFont
-                                    font.pixelSize: 10
+                                    font.pixelSize: Theme.fontMeta
                                     elide: Text.ElideMiddle
                                     anchors.verticalCenter: parent.verticalCenter
                                 }
@@ -260,7 +260,7 @@ Popup {
                                     text: modelData.kind
                                     color: Theme.faint
                                     font.family: Theme.uiFont
-                                    font.pixelSize: 9
+                                    font.pixelSize: Theme.fontMicro
                                     anchors.verticalCenter: parent.verticalCenter
                                 }
 
@@ -270,7 +270,7 @@ Popup {
                                     text: modelData.sizeText
                                     color: Theme.muted
                                     font.family: Theme.monoFont
-                                    font.pixelSize: 9
+                                    font.pixelSize: Theme.fontMicro
                                     anchors.verticalCenter: parent.verticalCenter
                                 }
                             }
@@ -291,7 +291,7 @@ Popup {
                                                                : "No preview."
                             color: Theme.faint
                             font.family: Theme.uiFont
-                            font.pixelSize: 10
+                            font.pixelSize: Theme.fontMeta
                         }
                     }
 
@@ -309,7 +309,7 @@ Popup {
                                                      ? diagnosticsBridge.outputPath : "-")
                             color: Theme.faint
                             font.family: Theme.monoFont
-                            font.pixelSize: 9
+                            font.pixelSize: Theme.fontMicro
                             elide: Text.ElideMiddle
                         }
                     }
@@ -348,7 +348,7 @@ Popup {
 
                         Column {
                             width: parent.width
-                            spacing: 2
+                            spacing: Theme.space1
 
                             Repeater {
                                 model: diagnosticsBridge.redacted
@@ -357,7 +357,7 @@ Popup {
                                     text: "- " + modelData
                                     color: Theme.muted
                                     font.family: Theme.monoFont
-                                    font.pixelSize: 9
+                                    font.pixelSize: Theme.fontMicro
                                     elide: Text.ElideRight
                                 }
                             }
@@ -368,7 +368,7 @@ Popup {
                                 text: "Nothing named like a secret was found."
                                 color: Theme.faint
                                 font.family: Theme.uiFont
-                                font.pixelSize: 9
+                                font.pixelSize: Theme.fontMicro
                             }
                         }
                     }
@@ -394,7 +394,7 @@ Popup {
 
                         Column {
                             width: parent.width
-                            spacing: 2
+                            spacing: Theme.space1
 
                             Repeater {
                                 model: diagnosticsBridge.warnings
@@ -403,7 +403,7 @@ Popup {
                                     text: "! " + modelData
                                     color: Theme.warn
                                     font.family: Theme.uiFont
-                                    font.pixelSize: 9
+                                    font.pixelSize: Theme.fontMicro
                                     wrapMode: Text.WordWrap
                                 }
                             }
@@ -414,7 +414,7 @@ Popup {
                                 text: "No warnings."
                                 color: Theme.faint
                                 font.family: Theme.uiFont
-                                font.pixelSize: 9
+                                font.pixelSize: Theme.fontMicro
                             }
                         }
                     }
@@ -450,7 +450,7 @@ Popup {
                                              + "still scrubbed."
                             placeholderTextColor: Theme.faint
                             font.family: Theme.uiFont
-                            font.pixelSize: 10
+                            font.pixelSize: Theme.fontMeta
                             wrapMode: TextArea.Wrap
                             background: null
                             onTextChanged: {
@@ -479,14 +479,14 @@ Popup {
                     anchors.right: parent.right
                     anchors.rightMargin: 380
                     anchors.verticalCenter: parent.verticalCenter
-                    spacing: 3
+                    spacing: Theme.space2
 
                     Text {
                         width: parent.width
                         text: diagnosticsDialog.stateText()
                         color: diagnosticsDialog.stateColor()
                         font.family: Theme.uiFont
-                        font.pixelSize: 10
+                        font.pixelSize: Theme.fontMeta
                         elide: Text.ElideRight
                     }
 
@@ -496,7 +496,7 @@ Popup {
                         text: diagnosticsBridge.writtenPath
                         color: Theme.muted
                         font.family: Theme.monoFont
-                        font.pixelSize: 9
+                        font.pixelSize: Theme.fontMicro
                         elide: Text.ElideMiddle
                     }
                 }
@@ -505,7 +505,7 @@ Popup {
                     anchors.right: parent.right
                     anchors.rightMargin: 18
                     anchors.verticalCenter: parent.verticalCenter
-                    spacing: 8
+                    spacing: Theme.space3
 
                     FerrousButton {
                         text: "Refresh preview"

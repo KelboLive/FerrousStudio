@@ -191,12 +191,12 @@ ApplicationWindow {
             id: mainLayout
             anchors.fill: parent
             anchors.margins: 18
-            spacing: 8
+            spacing: Theme.space3
 
             RowLayout {
                 Layout.fillWidth: true
                 height: 24
-                spacing: 8
+                spacing: Theme.space3
 
                 Rectangle {
                     width: 7
@@ -210,7 +210,7 @@ ApplicationWindow {
                     text: "FERROUS STUDIO"
                     color: Theme.text
                     font.family: Theme.uiFont
-                    font.pixelSize: 12
+                    font.pixelSize: Theme.fontBody
                     font.weight: Font.DemiBold
                     font.letterSpacing: 0.6
                 }
@@ -219,7 +219,7 @@ ApplicationWindow {
                     text: "SOUNDBOARD COMPONENT PREVIEW"
                     color: Theme.faint
                     font.family: Theme.uiFont
-                    font.pixelSize: 9
+                    font.pixelSize: Theme.fontMicro
                     font.letterSpacing: 1.0
                 }
 
@@ -231,7 +231,7 @@ ApplicationWindow {
                     text: "THEME"
                     color: Theme.faint
                     font.family: Theme.uiFont
-                    font.pixelSize: 8
+                    font.pixelSize: Theme.fontMicro
                     font.letterSpacing: 0.8
                 }
 
@@ -258,14 +258,14 @@ ApplicationWindow {
             RowLayout {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                spacing: 10
+                spacing: Theme.space3
 
                 ColumnLayout {
                     Layout.fillHeight: true
                     Layout.fillWidth: true
                     Layout.preferredWidth: 640
                     Layout.minimumWidth: 340
-                    spacing: 4
+                    spacing: Theme.space2
 
                     RowLayout {
                         Layout.fillWidth: true
@@ -274,7 +274,7 @@ ApplicationWindow {
                             text: "SOUNDBOARD DOCK · 640 FLOAT WIDTH (DEFAULT FLOAT 640×380)"
                             color: Theme.faint
                             font.family: Theme.uiFont
-                            font.pixelSize: 8
+                            font.pixelSize: Theme.fontMicro
                             font.letterSpacing: 0.8
                         }
 
@@ -286,7 +286,7 @@ ApplicationWindow {
                             text: root.verifying ? "AUTOMATED VERIFY" : "INTERACTIVE"
                             color: root.verifying ? Theme.warn : Theme.ok
                             font.family: Theme.monoFont
-                            font.pixelSize: 8
+                            font.pixelSize: Theme.fontMicro
                         }
                     }
 
@@ -319,13 +319,13 @@ ApplicationWindow {
                     ColumnLayout {
                         anchors.fill: parent
                         anchors.margins: 12
-                        spacing: 6
+                        spacing: Theme.space3
 
                         Text {
                             text: "DEMO CONTROLS"
                             color: Theme.faint
                             font.family: Theme.uiFont
-                            font.pixelSize: 9
+                            font.pixelSize: Theme.fontMicro
                             font.bold: true
                             font.letterSpacing: 1.1
                         }
@@ -335,7 +335,7 @@ ApplicationWindow {
                             text: "Exercise the same public pad API the audio bridge will call."
                             color: Theme.muted
                             font.family: Theme.uiFont
-                            font.pixelSize: 9
+                            font.pixelSize: Theme.fontMicro
                             wrapMode: Text.WordWrap
                         }
 
@@ -418,7 +418,7 @@ ApplicationWindow {
                             text: "STATE"
                             color: Theme.faint
                             font.family: Theme.uiFont
-                            font.pixelSize: 8
+                            font.pixelSize: Theme.fontMicro
                             font.bold: true
                             font.letterSpacing: 0.9
                         }
@@ -428,28 +428,28 @@ ApplicationWindow {
                             text: "pads      " + board.padCount
                             color: Theme.muted
                             font.family: Theme.monoFont
-                            font.pixelSize: 9
+                            font.pixelSize: Theme.fontMicro
                         }
                         Text {
                             Layout.fillWidth: true
                             text: "playing   " + board.playingCount
                             color: Theme.muted
                             font.family: Theme.monoFont
-                            font.pixelSize: 9
+                            font.pixelSize: Theme.fontMicro
                         }
                         Text {
                             Layout.fillWidth: true
                             text: "editor    " + (board.editorOpen ? board.selectedPadId : "closed")
                             color: Theme.muted
                             font.family: Theme.monoFont
-                            font.pixelSize: 9
+                            font.pixelSize: Theme.fontMicro
                         }
                         Text {
                             Layout.fillWidth: true
                             text: "mode      " + (board.editMode ? "edit" : "play")
                             color: Theme.muted
                             font.family: Theme.monoFont
-                            font.pixelSize: 9
+                            font.pixelSize: Theme.fontMicro
                         }
 
                         Rectangle {
@@ -462,7 +462,7 @@ ApplicationWindow {
                             text: "HOLD MODES"
                             color: Theme.faint
                             font.family: Theme.uiFont
-                            font.pixelSize: 8
+                            font.pixelSize: Theme.fontMicro
                             font.bold: true
                             font.letterSpacing: 0.9
                         }
@@ -471,7 +471,7 @@ ApplicationWindow {
                             text: "Momentary — plays while held\nLatch — one-shot, release ignored\nToggle — loop on/off"
                             color: Theme.muted
                             font.family: Theme.uiFont
-                            font.pixelSize: 9
+                            font.pixelSize: Theme.fontMicro
                             lineHeight: 1.2
                             wrapMode: Text.WordWrap
                         }
@@ -485,7 +485,7 @@ ApplicationWindow {
                             text: root.lastEvent
                             color: Theme.faint
                             font.family: Theme.monoFont
-                            font.pixelSize: 8
+                            font.pixelSize: Theme.fontMicro
                             wrapMode: Text.WordWrap
                             maximumLineCount: 2
                             elide: Text.ElideRight

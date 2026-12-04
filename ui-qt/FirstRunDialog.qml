@@ -79,7 +79,7 @@ Popup {
     component SectionLabel: Text {
         color: Theme.faint
         font.family: Theme.uiFont
-        font.pixelSize: 9
+        font.pixelSize: Theme.fontMicro
         font.letterSpacing: 1
     }
 
@@ -87,7 +87,7 @@ Popup {
         width: parent ? parent.width : 0
         color: Theme.muted
         font.family: Theme.uiFont
-        font.pixelSize: 10
+        font.pixelSize: Theme.fontMeta
         wrapMode: Text.WordWrap
     }
 
@@ -95,7 +95,7 @@ Popup {
         width: parent ? parent.width : 0
         color: Theme.faint
         font.family: Theme.monoFont
-        font.pixelSize: 9
+        font.pixelSize: Theme.fontMicro
         elide: Text.ElideMiddle
     }
 
@@ -116,7 +116,7 @@ Popup {
             text: chip.label
             color: chip.ink
             font.family: Theme.monoFont
-            font.pixelSize: 9
+            font.pixelSize: Theme.fontMicro
         }
     }
 
@@ -144,13 +144,13 @@ Popup {
                     anchors.left: parent.left
                     anchors.leftMargin: 20
                     anchors.verticalCenter: parent.verticalCenter
-                    spacing: 2
+                    spacing: Theme.space1
 
                     Text {
                         text: "Migrate from the classic Ferrous Studio app"
                         color: Theme.text
                         font.family: Theme.displayFont
-                        font.pixelSize: 16
+                        font.pixelSize: Theme.fontHeading
                         font.bold: true
                     }
 
@@ -158,7 +158,7 @@ Popup {
                         text: "One-time import of your egui profile. Nothing is changed until you press Import."
                         color: Theme.muted
                         font.family: Theme.uiFont
-                        font.pixelSize: 10
+                        font.pixelSize: Theme.fontMeta
                     }
                 }
 
@@ -166,7 +166,7 @@ Popup {
                     anchors.right: parent.right
                     anchors.rightMargin: 16
                     anchors.verticalCenter: parent.verticalCenter
-                    spacing: 6
+                    spacing: Theme.space3
 
                     Chip {
                         label: migrateBridge.available
@@ -204,7 +204,7 @@ Popup {
                     x: 20
                     y: 13
                     width: parent.width - 40
-                    spacing: 10
+                    spacing: Theme.space3
 
                     // Unavailable note.
                     Rectangle {
@@ -221,7 +221,7 @@ Popup {
                             x: 10
                             y: 8
                             width: parent.width - 20
-                            spacing: 3
+                            spacing: Theme.space2
 
                             SectionLabel { text: "MIGRATION UNAVAILABLE" }
 
@@ -230,7 +230,7 @@ Popup {
                                 text: migrateBridge.detail
                                 color: Theme.warn
                                 font.family: Theme.monoFont
-                                font.pixelSize: 9
+                                font.pixelSize: Theme.fontMicro
                                 wrapMode: Text.WrapAnywhere
                             }
                         }
@@ -252,7 +252,7 @@ Popup {
                             x: 10
                             y: 8
                             width: parent.width - 20
-                            spacing: 3
+                            spacing: Theme.space2
 
                             SectionLabel { text: "NO CLASSIC PROFILE FOUND" }
 
@@ -261,7 +261,7 @@ Popup {
                                 text: migrateBridge.discoverText
                                 color: Theme.muted
                                 font.family: Theme.uiFont
-                                font.pixelSize: 10
+                                font.pixelSize: Theme.fontMeta
                                 wrapMode: Text.WrapAnywhere
                             }
 
@@ -271,7 +271,7 @@ Popup {
                                 text: migrateBridge.notes.join("\n")
                                 color: Theme.faint
                                 font.family: Theme.monoFont
-                                font.pixelSize: 9
+                                font.pixelSize: Theme.fontMicro
                                 wrapMode: Text.WrapAnywhere
                             }
                         }
@@ -281,7 +281,7 @@ Popup {
                     Column {
                         width: parent.width
                         visible: migrateBridge.found
-                        spacing: 4
+                        spacing: Theme.space2
 
                         SectionLabel { text: "WHAT WAS FOUND" }
 
@@ -290,7 +290,7 @@ Popup {
                             text: migrateBridge.discoverText
                             color: Theme.muted
                             font.family: Theme.uiFont
-                            font.pixelSize: 10
+                            font.pixelSize: Theme.fontMeta
                             wrapMode: Text.WrapAnywhere
                         }
 
@@ -316,24 +316,24 @@ Popup {
                                     x: 8
                                     y: 4
                                     width: parent.width - 16
-                                    spacing: 1
+                                    spacing: Theme.space1
 
                                     Row {
                                         width: parent.width
-                                        spacing: 8
+                                        spacing: Theme.space3
 
                                         Text {
                                             text: "settings  ·  " + modelData.name
                                             color: Theme.text
                                             font.family: Theme.monoFont
-                                            font.pixelSize: 9
+                                            font.pixelSize: Theme.fontMicro
                                         }
 
                                         Text {
                                             text: modelData.active ? "ACTIVE" : modelData.role
                                             color: modelData.active ? Theme.accent : Theme.faint
                                             font.family: Theme.monoFont
-                                            font.pixelSize: 8
+                                            font.pixelSize: Theme.fontMicro
                                         }
 
                                         Text {
@@ -342,7 +342,7 @@ Popup {
                                                  : modelData.parse === "missing" ? Theme.faint
                                                                                  : Theme.warn
                                             font.family: Theme.monoFont
-                                            font.pixelSize: 8
+                                            font.pixelSize: Theme.fontMicro
                                         }
 
                                         Text {
@@ -351,7 +351,7 @@ Popup {
                                                                ? modelData.layout : "—")
                                             color: Theme.faint
                                             font.family: Theme.monoFont
-                                            font.pixelSize: 8
+                                            font.pixelSize: Theme.fontMicro
                                         }
                                     }
 
@@ -360,7 +360,7 @@ Popup {
                                         text: modelData.path
                                         color: Theme.faint
                                         font.family: Theme.monoFont
-                                        font.pixelSize: 8
+                                        font.pixelSize: Theme.fontMicro
                                         elide: Text.ElideMiddle
                                     }
 
@@ -370,7 +370,7 @@ Popup {
                                         text: modelData.detail
                                         color: Theme.warn
                                         font.family: Theme.monoFont
-                                        font.pixelSize: 8
+                                        font.pixelSize: Theme.fontMicro
                                         wrapMode: Text.WrapAnywhere
                                     }
                                 }
@@ -394,24 +394,24 @@ Popup {
                                     x: 8
                                     y: 4
                                     width: parent.width - 16
-                                    spacing: 1
+                                    spacing: Theme.space1
 
                                     Row {
                                         width: parent.width
-                                        spacing: 8
+                                        spacing: Theme.space3
 
                                         Text {
                                             text: "scenes  ·  " + modelData.name
                                             color: Theme.text
                                             font.family: Theme.monoFont
-                                            font.pixelSize: 9
+                                            font.pixelSize: Theme.fontMicro
                                         }
 
                                         Text {
                                             text: modelData.active ? "ACTIVE" : modelData.role
                                             color: modelData.active ? Theme.accent : Theme.faint
                                             font.family: Theme.monoFont
-                                            font.pixelSize: 8
+                                            font.pixelSize: Theme.fontMicro
                                         }
 
                                         Text {
@@ -420,7 +420,7 @@ Popup {
                                                  : modelData.parse === "missing" ? Theme.faint
                                                                                  : Theme.warn
                                             font.family: Theme.monoFont
-                                            font.pixelSize: 8
+                                            font.pixelSize: Theme.fontMicro
                                         }
                                     }
 
@@ -429,7 +429,7 @@ Popup {
                                         text: modelData.path
                                         color: Theme.faint
                                         font.family: Theme.monoFont
-                                        font.pixelSize: 8
+                                        font.pixelSize: Theme.fontMicro
                                         elide: Text.ElideMiddle
                                     }
 
@@ -439,7 +439,7 @@ Popup {
                                         text: modelData.detail
                                         color: Theme.warn
                                         font.family: Theme.monoFont
-                                        font.pixelSize: 8
+                                        font.pixelSize: Theme.fontMicro
                                         wrapMode: Text.WrapAnywhere
                                     }
                                 }
@@ -451,14 +451,14 @@ Popup {
                     Column {
                         width: parent.width
                         visible: migrateBridge.found
-                        spacing: 4
+                        spacing: Theme.space2
 
                         SectionLabel { text: "WHAT WILL BE IMPORTED" }
 
                         // Settings checkbox.
                         Row {
                             width: parent.width
-                            spacing: 8
+                            spacing: Theme.space3
 
                             CheckBox {
                                 id: settingsCheck
@@ -466,7 +466,7 @@ Popup {
                                 enabled: migrateBridge.settingsState === "ok"
                                          && !firstRunDialog.applying
                                 font.family: Theme.uiFont
-                                font.pixelSize: 10
+                                font.pixelSize: Theme.fontMeta
                                 text: "Settings"
                                 onToggled: migrateBridge.wantSettings = checked
                             }
@@ -483,7 +483,7 @@ Popup {
                                       : "no settings file to import"
                                 color: Theme.muted
                                 font.family: Theme.monoFont
-                                font.pixelSize: 9
+                                font.pixelSize: Theme.fontMicro
                                 elide: Text.ElideRight
                             }
                         }
@@ -491,7 +491,7 @@ Popup {
                         // Collection checkbox.
                         Row {
                             width: parent.width
-                            spacing: 8
+                            spacing: Theme.space3
 
                             CheckBox {
                                 id: collectionCheck
@@ -499,7 +499,7 @@ Popup {
                                 enabled: migrateBridge.collectionState === "ok"
                                          && !firstRunDialog.applying
                                 font.family: Theme.uiFont
-                                font.pixelSize: 10
+                                font.pixelSize: Theme.fontMeta
                                 text: "Scene collection"
                                 onToggled: migrateBridge.wantCollection = checked
                             }
@@ -515,7 +515,7 @@ Popup {
                                       : "no scene collection to import"
                                 color: Theme.muted
                                 font.family: Theme.monoFont
-                                font.pixelSize: 9
+                                font.pixelSize: Theme.fontMicro
                                 elide: Text.ElideRight
                             }
                         }
@@ -527,7 +527,7 @@ Popup {
                                   + "copy files and does not change anything until you press Import."
                             color: Theme.faint
                             font.family: Theme.uiFont
-                            font.pixelSize: 9
+                            font.pixelSize: Theme.fontMicro
                             wrapMode: Text.WordWrap
                         }
 
@@ -546,14 +546,14 @@ Popup {
                                 x: 10
                                 y: 6
                                 width: parent.width - 20
-                                spacing: 2
+                                spacing: Theme.space1
 
                                 CheckBox {
                                     id: overwriteCheck
                                     checked: migrateBridge.overwriteConfirmed
                                     enabled: !firstRunDialog.applying
                                     font.family: Theme.uiFont
-                                    font.pixelSize: 10
+                                    font.pixelSize: Theme.fontMeta
                                     text: "Replace the scene collection already open in this Qt profile"
                                     onToggled: migrateBridge.overwriteConfirmed = checked
                                 }
@@ -565,7 +565,7 @@ Popup {
                                           + "the classic files themselves are only read."
                                     color: Theme.warn
                                     font.family: Theme.uiFont
-                                    font.pixelSize: 9
+                                    font.pixelSize: Theme.fontMicro
                                     wrapMode: Text.WordWrap
                                 }
                             }
@@ -577,7 +577,7 @@ Popup {
                         width: parent.width
                         visible: migrateBridge.willDrop.length > 0
                                  || migrateBridge.invalidFields.length > 0
-                        spacing: 3
+                        spacing: Theme.space2
 
                         SectionLabel {
                             text: "WHAT WILL BE DROPPED (" + migrateBridge.willDrop.length
@@ -593,7 +593,7 @@ Popup {
                                 text: "· " + modelData.file + "  ·  " + modelData.path
                                 color: Theme.faint
                                 font.family: Theme.monoFont
-                                font.pixelSize: 9
+                                font.pixelSize: Theme.fontMicro
                                 elide: Text.ElideMiddle
                             }
                         }
@@ -605,7 +605,7 @@ Popup {
                                   + "or were out of range and will use their defaults."
                             color: Theme.warn
                             font.family: Theme.uiFont
-                            font.pixelSize: 9
+                            font.pixelSize: Theme.fontMicro
                             wrapMode: Text.WordWrap
                         }
 
@@ -616,7 +616,7 @@ Popup {
                                   + "or converted by the current settings rules."
                             color: Theme.faint
                             font.family: Theme.uiFont
-                            font.pixelSize: 9
+                            font.pixelSize: Theme.fontMicro
                             wrapMode: Text.WordWrap
                         }
 
@@ -627,7 +627,7 @@ Popup {
                                   + "their current field (for example ui.reduce_motion)."
                             color: Theme.faint
                             font.family: Theme.uiFont
-                            font.pixelSize: 9
+                            font.pixelSize: Theme.fontMicro
                             wrapMode: Text.WordWrap
                         }
                     }
@@ -636,7 +636,7 @@ Popup {
                     Column {
                         width: parent.width
                         visible: migrateBridge.skippedSources.length > 0
-                        spacing: 3
+                        spacing: Theme.space2
 
                         SectionLabel {
                             text: "UNSUPPORTED SOURCES (" + migrateBridge.skippedSources.length + ")"
@@ -653,7 +653,7 @@ Popup {
                                       + " — " + modelData.reason
                                 color: Theme.warn
                                 font.family: Theme.monoFont
-                                font.pixelSize: 9
+                                font.pixelSize: Theme.fontMicro
                                 wrapMode: Text.WrapAnywhere
                             }
                         }
@@ -664,7 +664,7 @@ Popup {
                         width: parent.width
                         visible: migrateBridge.found && migrateBridge.layout !== undefined
                                  && migrateBridge.layout.state !== undefined
-                        spacing: 3
+                        spacing: Theme.space2
 
                         SectionLabel { text: "DOCK LAYOUT — REPORTED, NOT APPLIED YET" }
 
@@ -681,7 +681,7 @@ Popup {
                                 x: 10
                                 y: 7
                                 width: parent.width - 20
-                                spacing: 3
+                                spacing: Theme.space2
 
                                 Text {
                                     width: parent.width
@@ -690,7 +690,7 @@ Popup {
                                           + "implemented yet. Your current Qt layout stays as it is."
                                     color: Theme.text
                                     font.family: Theme.uiFont
-                                    font.pixelSize: 10
+                                    font.pixelSize: Theme.fontMeta
                                     wrapMode: Text.WordWrap
                                 }
 
@@ -704,7 +704,7 @@ Popup {
                                           + (migrateBridge.layout.simpleMode ? "yes" : "no")
                                     color: Theme.muted
                                     font.family: Theme.monoFont
-                                    font.pixelSize: 9
+                                    font.pixelSize: Theme.fontMicro
                                     wrapMode: Text.WordWrap
                                 }
 
@@ -714,7 +714,7 @@ Popup {
                                     text: "mapped: " + firstRunDialog.layoutLabels()
                                     color: Theme.faint
                                     font.family: Theme.monoFont
-                                    font.pixelSize: 9
+                                    font.pixelSize: Theme.fontMicro
                                     wrapMode: Text.WordWrap
                                 }
 
@@ -727,7 +727,7 @@ Popup {
                                              ? migrateBridge.layout.cannotCarryOver.join("; ") : "")
                                     color: Theme.faint
                                     font.family: Theme.monoFont
-                                    font.pixelSize: 9
+                                    font.pixelSize: Theme.fontMicro
                                     wrapMode: Text.WordWrap
                                 }
                             }
@@ -738,7 +738,7 @@ Popup {
                     Column {
                         width: parent.width
                         visible: migrateBridge.warnings.length > 0
-                        spacing: 3
+                        spacing: Theme.space2
 
                         SectionLabel {
                             text: "WARNINGS (" + migrateBridge.warnings.length + ")"
@@ -753,7 +753,7 @@ Popup {
                                 text: "· " + modelData
                                 color: Theme.warn
                                 font.family: Theme.monoFont
-                                font.pixelSize: 9
+                                font.pixelSize: Theme.fontMicro
                                 wrapMode: Text.WrapAnywhere
                             }
                         }
@@ -763,7 +763,7 @@ Popup {
                     Column {
                         width: parent.width
                         visible: migrateBridge.blocking.length > 0
-                        spacing: 3
+                        spacing: Theme.space2
 
                         SectionLabel { text: "BLOCKERS" }
 
@@ -777,7 +777,7 @@ Popup {
                                       + modelData.message
                                 color: Theme.rec
                                 font.family: Theme.monoFont
-                                font.pixelSize: 9
+                                font.pixelSize: Theme.fontMicro
                                 wrapMode: Text.WrapAnywhere
                             }
                         }
@@ -791,7 +791,7 @@ Popup {
                               + "engine without being shown here or written to a log."
                         color: Theme.faint
                         font.family: Theme.uiFont
-                        font.pixelSize: 9
+                        font.pixelSize: Theme.fontMicro
                         wrapMode: Text.WordWrap
                     }
 
@@ -812,7 +812,7 @@ Popup {
                             x: 10
                             y: 7
                             width: parent.width - 20
-                            spacing: 2
+                            spacing: Theme.space1
 
                             Text {
                                 width: parent.width
@@ -821,7 +821,7 @@ Popup {
                                       : migrateBridge.importState === "failed" ? Theme.rec
                                                                               : Theme.muted
                                 font.family: Theme.uiFont
-                                font.pixelSize: 10
+                                font.pixelSize: Theme.fontMeta
                                 wrapMode: Text.WordWrap
                             }
 
@@ -833,7 +833,7 @@ Popup {
                                       + "Migrate from the classic app…"
                                 color: Theme.faint
                                 font.family: Theme.uiFont
-                                font.pixelSize: 9
+                                font.pixelSize: Theme.fontMicro
                                 wrapMode: Text.WordWrap
                             }
                         }
@@ -857,7 +857,7 @@ Popup {
                     anchors.right: importRow.left
                     anchors.rightMargin: 12
                     anchors.verticalCenter: parent.verticalCenter
-                    spacing: 2
+                    spacing: Theme.space1
 
                     Text {
                         width: parent.width
@@ -870,7 +870,7 @@ Popup {
                               : migrateBridge.importState === "applied" ? Theme.ok
                                                                         : Theme.faint
                         font.family: Theme.uiFont
-                        font.pixelSize: 9
+                        font.pixelSize: Theme.fontMicro
                         wrapMode: Text.WordWrap
                         maximumLineCount: 2
                         elide: Text.ElideRight
@@ -881,7 +881,7 @@ Popup {
                         text: "The classic files are only read; the plan is redacted."
                         color: Theme.faint
                         font.family: Theme.monoFont
-                        font.pixelSize: 8
+                        font.pixelSize: Theme.fontMicro
                         elide: Text.ElideRight
                     }
                 }
@@ -891,7 +891,7 @@ Popup {
                     anchors.right: parent.right
                     anchors.rightMargin: 20
                     anchors.verticalCenter: parent.verticalCenter
-                    spacing: 8
+                    spacing: Theme.space3
 
                     FerrousButton {
                         text: "Skip for now"

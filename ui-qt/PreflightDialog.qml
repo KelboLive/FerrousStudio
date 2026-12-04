@@ -98,7 +98,7 @@ Popup {
             text: pill.label
             color: pill.ink
             font.family: Theme.monoFont
-            font.pixelSize: 9
+            font.pixelSize: Theme.fontMicro
         }
     }
 
@@ -126,13 +126,13 @@ Popup {
                     anchors.left: parent.left
                     anchors.leftMargin: 20
                     anchors.verticalCenter: parent.verticalCenter
-                    spacing: 2
+                    spacing: Theme.space1
 
                     Text {
                         text: "Pre-flight checks"
                         color: Theme.text
                         font.family: Theme.uiFont
-                        font.pixelSize: 16
+                        font.pixelSize: Theme.fontHeading
                         font.bold: true
                     }
 
@@ -141,7 +141,7 @@ Popup {
                               + "the OBS plugin host"
                         color: Theme.muted
                         font.family: Theme.uiFont
-                        font.pixelSize: 11
+                        font.pixelSize: Theme.fontTable
                     }
                 }
 
@@ -149,7 +149,7 @@ Popup {
                     anchors.right: parent.right
                     anchors.rightMargin: 18
                     anchors.verticalCenter: parent.verticalCenter
-                    spacing: 6
+                    spacing: Theme.space3
 
                     Pill {
                         label: preflightDialog.verdictText()
@@ -186,7 +186,7 @@ Popup {
                     anchors.right: parent.right
                     anchors.rightMargin: 20
                     anchors.verticalCenter: parent.verticalCenter
-                    spacing: 4
+                    spacing: Theme.space2
 
                     Text {
                         width: parent.width
@@ -198,7 +198,7 @@ Popup {
                               : "Pre-flight bridge unavailable"
                         color: preflightBridge.available ? Theme.text : Theme.warn
                         font.family: Theme.uiFont
-                        font.pixelSize: 11
+                        font.pixelSize: Theme.fontTable
                         elide: Text.ElideRight
                     }
 
@@ -208,7 +208,7 @@ Popup {
                                             ? preflightBridge.configSummary : "-")
                         color: Theme.faint
                         font.family: Theme.monoFont
-                        font.pixelSize: 9
+                        font.pixelSize: Theme.fontMicro
                         elide: Text.ElideMiddle
                     }
 
@@ -218,7 +218,7 @@ Popup {
                         text: "error: " + preflightBridge.errorText
                         color: Theme.warn
                         font.family: Theme.uiFont
-                        font.pixelSize: 9
+                        font.pixelSize: Theme.fontMicro
                         elide: Text.ElideRight
                     }
                 }
@@ -256,7 +256,7 @@ Popup {
                                 anchors.right: parent.right
                                 anchors.rightMargin: 20
                                 anchors.verticalCenter: parent.verticalCenter
-                                spacing: 12
+                                spacing: Theme.space4
 
                                 Rectangle {
                                     width: 8
@@ -270,16 +270,16 @@ Popup {
 
                                 Column {
                                     width: parent.width - 300
-                                    spacing: 3
+                                    spacing: Theme.space2
 
                                     Row {
-                                        spacing: 8
+                                        spacing: Theme.space3
 
                                         Text {
                                             text: modelData.label
                                             color: Theme.text
                                             font.family: Theme.uiFont
-                                            font.pixelSize: 11
+                                            font.pixelSize: Theme.fontTable
                                             font.bold: true
                                         }
 
@@ -290,7 +290,7 @@ Popup {
                                                    : preflightDialog.statusColor(
                                                          modelData.status)
                                             font.family: Theme.monoFont
-                                            font.pixelSize: 9
+                                            font.pixelSize: Theme.fontMicro
                                         }
                                     }
 
@@ -299,14 +299,14 @@ Popup {
                                         text: modelData.detail
                                         color: Theme.muted
                                         font.family: Theme.uiFont
-                                        font.pixelSize: 10
+                                        font.pixelSize: Theme.fontMeta
                                         elide: Text.ElideRight
                                     }
                                 }
 
                                 Row {
                                     width: 260
-                                    spacing: 6
+                                    spacing: Theme.space3
                                     anchors.verticalCenter: parent.verticalCenter
 
                                     FerrousButton {
@@ -365,7 +365,7 @@ Popup {
                           + "missing recording folder."
                     color: Theme.faint
                     font.family: Theme.uiFont
-                    font.pixelSize: 9
+                    font.pixelSize: Theme.fontMicro
                     wrapMode: Text.WordWrap
                     maximumLineCount: 3
                 }
@@ -374,7 +374,7 @@ Popup {
                     anchors.right: parent.right
                     anchors.rightMargin: 18
                     anchors.verticalCenter: parent.verticalCenter
-                    spacing: 8
+                    spacing: Theme.space3
 
                     FerrousButton {
                         text: preflightBridge.state === "running" ? "Checking..." : "Re-run"

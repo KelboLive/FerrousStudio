@@ -71,6 +71,11 @@ ApplicationWindow {
     property int verifyWaitTicks: 0
     property string toastText: ""
     property bool toastError: false
+    // Developer chrome is behind this flag (C14/C15): the status-bar run-on,
+    // the engine version/detail strings, the fps chip and the review-only
+    // fixtures. Off by default; --verify forces it on so the evidence screens
+    // still carry the old detail, and View → Diagnostics overlay toggles it.
+    property bool diagnosticsMode: verifyMode
     // Source selected in SourcesPanel and edited by PropertiesPanel.
     property real selectedSourceId: -1
     // --verify evidence overlay: the collection JSON written to the verify dir.
@@ -416,11 +421,11 @@ ApplicationWindow {
     }
 
     // Engine event toast: the bounded log lives in EngineBridge; this is the
-    // visible "last event" acknowledgement. The status bar keeps the durable
-    // state/event readout for screenshots.
+    // visible "last event" acknowledgement. Errors persist until dismissed
+    // (C14); successes auto-dismiss after 4 s.
     Timer {
         id: toastTimer
-        interval: 6000
+        interval: 4000
         repeat: false
         onTriggered: root.toastText = ""
     }
@@ -430,7 +435,10 @@ ApplicationWindow {
         function onEventLogged(kind, message, error) {
             root.toastText = kind + " · " + message
             root.toastError = error
-            toastTimer.restart()
+            if (error)
+                toastTimer.stop()
+            else
+                toastTimer.restart()
         }
     }
 
@@ -442,7 +450,7 @@ ApplicationWindow {
         function onStartRefused(operation, message) {
             root.toastText = "Start refused · " + message
             root.toastError = true
-            toastTimer.restart()
+            toastTimer.stop()
             console.log("[media] start refused:", operation, "|", message)
         }
     }
@@ -457,42 +465,73 @@ ApplicationWindow {
         }
     }
 
+    // Toast (C14): top-centre under the toolbar, 420 px max, 3 px status edge,
+    // icon, two lines max and a close button. Errors persist until dismissed;
+    // successes auto-dismiss. One at a time, replaced in place (no stacking).
     Rectangle {
         id: engineToast
 
         visible: root.toastText !== ""
         z: 1000
-        anchors.right: parent.right
-        anchors.bottom: parent.bottom
-        anchors.rightMargin: 16
-        anchors.bottomMargin: 38
-        width: Math.min(560, engineToastText.implicitWidth + 34)
-        height: 34
-        radius: Theme.radiusSm
-        color: Theme.surface
-        border.width: 1
+        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.top: parent.top
+        anchors.topMargin: 66
+        width: Math.min(420, root.width - 48)
+        height: Math.max(44, engineToastText.implicitHeight + Theme.space5)
+        radius: Theme.radiusControl
+        color: Theme.popupFill
+        border.width: Theme.borderWidth
         border.color: root.toastError ? Theme.warn : Theme.border
 
-        Row {
-            anchors.centerIn: parent
-            spacing: 8
+        Rectangle {
+            anchors.left: parent.left
+            anchors.top: parent.top
+            anchors.bottom: parent.bottom
+            width: 3
+            color: root.toastError ? Theme.warn : Theme.ok
+            radius: Theme.radiusControl
+        }
 
-            Rectangle {
-                width: 7
-                height: 7
-                radius: 3.5
-                color: root.toastError ? Theme.warn : Theme.ok
+        Row {
+            anchors.fill: parent
+            anchors.leftMargin: Theme.space4
+            anchors.rightMargin: Theme.space3
+            spacing: Theme.space2
+
+            Text {
                 anchors.verticalCenter: parent.verticalCenter
+                text: root.toastError ? "\uE7BA" : "\uE73E"
+                color: root.toastError ? Theme.warn : Theme.ok
+                font.family: Theme.iconFont
+                font.pixelSize: Theme.iconMd
             }
 
             Text {
                 id: engineToastText
+                anchors.verticalCenter: parent.verticalCenter
                 text: root.toastText
                 color: Theme.text
-                font.family: Theme.monoFont
-                font.pixelSize: 10
+                font.family: Theme.uiFont
+                font.pixelSize: Theme.fontBody
+                lineHeight: 16
+                lineHeightMode: Text.FixedHeight
+                wrapMode: Text.WordWrap
+                maximumLineCount: 2
                 elide: Text.ElideRight
-                width: Math.min(implicitWidth, 520)
+                width: Math.min(implicitWidth, engineToast.width - 76)
+            }
+
+            FerrousButton {
+                anchors.verticalCenter: parent.verticalCenter
+                iconOnly: true
+                glyph: "\uE711"
+                implicitHeight: 20
+                implicitWidth: 24
+                Accessible.name: qsTr("Dismiss notification")
+                onClicked: {
+                    root.toastText = ""
+                    toastTimer.stop()
+                }
             }
         }
     }
@@ -515,19 +554,19 @@ ApplicationWindow {
 
         ColumnLayout {
             anchors.fill: parent
-            anchors.margins: Theme.pad
-            spacing: Theme.gap
+            anchors.margins: Theme.space4
+            spacing: Theme.space3
 
             RowLayout {
                 Layout.fillWidth: true
-                spacing: 8
+                spacing: Theme.space3
 
                 Text {
                     Layout.fillWidth: true
                     text: "COLLECTION JSON · " + verifyDir + "/collection.json"
                     color: Theme.text
                     font.family: Theme.monoFont
-                    font.pixelSize: 11
+                    font.pixelSize: Theme.fontTable
                     elide: Text.ElideMiddle
                 }
 
@@ -551,7 +590,7 @@ ApplicationWindow {
                     wrapMode: TextEdit.NoWrap
                     color: Theme.muted
                     font.family: Theme.monoFont
-                    font.pixelSize: 10
+                    font.pixelSize: Theme.fontMeta
                     text: {
                         if (!root.collectionEvidenceVisible)
                             return ""
@@ -575,7 +614,7 @@ ApplicationWindow {
                 text: engineBridge.collectionStatus
                 color: Theme.faint
                 font.family: Theme.monoFont
-                font.pixelSize: 9
+                font.pixelSize: Theme.fontMicro
                 elide: Text.ElideRight
             }
         }
@@ -702,6 +741,47 @@ ApplicationWindow {
         return id
     }
 
+    // The DockRail's ⋯ menu and empty-state actions land here: the panel names
+    // its dock id and asks for a command; Main owns the KDDW objects.
+    function dockWidgetById(id) {
+        for (let i = 0; i < dockWidgets.length; ++i) {
+            if (dockWidgets[i] && dockWidgets[i].uniqueName === id)
+                return dockWidgets[i]
+        }
+        return null
+    }
+
+    function runDockCommand(id, command) {
+        if (command === "diagnostics") {
+            diagnosticsDialog.openDialog()
+            return true
+        }
+        const dw = dockWidgetById(id)
+        if (!dw)
+            return false
+        if (command === "close") {
+            dw.close()
+            if (dw.isOpen === false)
+                toolbar.focusViewButton()
+            return true
+        }
+        if (command === "float") {
+            dw.isFloating = true
+            return true
+        }
+        return false
+    }
+
+    function toggleDiagnostics() {
+        root.diagnosticsMode = !root.diagnosticsMode
+    }
+
+    Shortcut {
+        sequence: "Ctrl+Shift+D"
+        context: Qt.ApplicationShortcut
+        onActivated: root.toggleDiagnostics()
+    }
+
     Shortcut {
         sequence: "Ctrl+W"
         context: Qt.ApplicationShortcut
@@ -767,6 +847,7 @@ ApplicationWindow {
             sceneName: root.sceneName
             measuredFps: root.measuredFps
             nativeFallback: root.nativeFallback
+            diagnosticsMode: root.diagnosticsMode
             browserOpen: root.browserOpen
             soundboardOpen: root.soundboardOpen
             tiktokOpen: root.tiktokOpen
@@ -777,6 +858,9 @@ ApplicationWindow {
             verticalOpen: root.verticalOpen
             onNativeFallbackToggled: function (value) {
                 root.nativeFallback = value
+            }
+            onDiagnosticsModeToggled: function (value) {
+                root.diagnosticsMode = value
             }
             onMenuOpenChanged: function (open) {
                 root.viewMenuOpen = open
@@ -907,7 +991,7 @@ ApplicationWindow {
                     Layout.preferredHeight: 42
                     Layout.leftMargin: 14
                     Layout.rightMargin: 10
-                    spacing: 10
+                    spacing: Theme.space3
                     visible: mediaBanner.mediaShown
 
                     Rectangle {
@@ -921,7 +1005,7 @@ ApplicationWindow {
                         text: "FFMPEG"
                         color: Theme.warn
                         font.family: Theme.monoFont
-                        font.pixelSize: 9
+                        font.pixelSize: Theme.fontMicro
                         font.letterSpacing: 1
                     }
 
@@ -931,7 +1015,7 @@ ApplicationWindow {
                         text: controlsBridge.mediaProblem
                         color: Theme.text
                         font.family: Theme.uiFont
-                        font.pixelSize: 11
+                        font.pixelSize: Theme.fontTable
                         elide: Text.ElideRight
 
                         HoverHandler { id: mediaBannerHover }
@@ -982,7 +1066,7 @@ ApplicationWindow {
                     Layout.preferredHeight: 42
                     Layout.leftMargin: 14
                     Layout.rightMargin: 10
-                    spacing: 10
+                    spacing: Theme.space3
                     visible: mediaBanner.gpuShown
 
                     Rectangle {
@@ -996,7 +1080,7 @@ ApplicationWindow {
                         text: "GPU"
                         color: Theme.warn
                         font.family: Theme.monoFont
-                        font.pixelSize: 9
+                        font.pixelSize: Theme.fontMicro
                         font.letterSpacing: 1
                     }
 
@@ -1006,7 +1090,7 @@ ApplicationWindow {
                         text: sharedPreview.gpuBannerText
                         color: Theme.text
                         font.family: Theme.uiFont
-                        font.pixelSize: 11
+                        font.pixelSize: Theme.fontTable
                         elide: Text.ElideRight
 
                         HoverHandler { id: gpuBannerHover }
@@ -1021,7 +1105,7 @@ ApplicationWindow {
                         text: sharedPreview.gpuBannerDetail
                         color: Theme.faint
                         font.family: Theme.monoFont
-                        font.pixelSize: 10
+                        font.pixelSize: Theme.fontMeta
                         elide: Text.ElideRight
                     }
                 }
@@ -1044,6 +1128,10 @@ ApplicationWindow {
 
                 ScenesPanel {
                     id: scenesPanel
+                    dockActive: scenesDw.isFocused
+                    onDockCommand: function (command) {
+                        root.runDockCommand("scenes", command)
+                    }
                     onSceneActivated: function (name) { root.sceneName = name }
                 }
             }
@@ -1056,6 +1144,10 @@ ApplicationWindow {
 
                 SourcesPanel {
                     id: sourcesPanel
+                    dockActive: sourcesDw.isFocused
+                    onDockCommand: function (command) {
+                        root.runDockCommand("sources", command)
+                    }
                     selectedSourceId: root.selectedSourceId
                     onSourceSelected: function (sourceId) { root.selectedSourceId = sourceId }
                 }
@@ -1069,6 +1161,10 @@ ApplicationWindow {
 
                 PreviewPanel {
                     id: previewPanel
+                    dockActive: previewDw.isFocused
+                    onDockCommand: function (command) {
+                        root.runDockCommand("preview", command)
+                    }
                     sceneName: root.sceneName
                     measuredFps: root.measuredFps
                     nativeFallback: root.nativeFallback
@@ -1083,6 +1179,10 @@ ApplicationWindow {
 
                 ControlsPanel {
                     id: controlsPanel
+                    dockActive: controlsDw.isFocused
+                    onDockCommand: function (command) {
+                        root.runDockCommand("controls", command)
+                    }
                 }
             }
 
@@ -1094,7 +1194,17 @@ ApplicationWindow {
 
                 PropertiesPanel {
                     id: propertiesPanel
+                    dockActive: propertiesDw.isFocused
+                    onDockCommand: function (command) {
+                        root.runDockCommand("properties", command)
+                    }
                     selectedSourceId: root.selectedSourceId
+                    onAddSourceRequested: {
+                        if (!sourcesDw.isOpen)
+                            sourcesDw.open()
+                        dockLayout.activatePanel("sources")
+                        sourcesPanel.openAddMenu()
+                    }
                     onFiltersRequested: {
                         if (!filtersDw.isOpen)
                             filtersDw.open()
@@ -1111,6 +1221,10 @@ ApplicationWindow {
 
                 MixerPanel {
                     id: mixerPanel
+                    dockActive: mixerDw.isFocused
+                    onDockCommand: function (command) {
+                        root.runDockCommand("mixer", command)
+                    }
                 }
             }
 
@@ -1123,6 +1237,10 @@ ApplicationWindow {
                 StatsPanel {
                     id: statsPanel
                     hostWindow: root
+                    dockActive: statsDw.isFocused
+                    onDockCommand: function (command) {
+                        root.runDockCommand("stats", command)
+                    }
                 }
             }
 
@@ -1135,6 +1253,10 @@ ApplicationWindow {
                 PerformancePanel {
                     id: performancePanel
                     hostWindow: root
+                    dockActive: performanceDw.isFocused
+                    onDockCommand: function (command) {
+                        root.runDockCommand("performance", command)
+                    }
                 }
             }
 
@@ -1215,6 +1337,10 @@ ApplicationWindow {
 
                 FiltersPanel {
                     id: filtersPanel
+                    dockActive: filtersDw.isFocused
+                    onDockCommand: function (command) {
+                        root.runDockCommand("filters", command)
+                    }
                     selectedSourceId: root.selectedSourceId
                 }
             }
@@ -1254,6 +1380,8 @@ ApplicationWindow {
         StatusBar {
             Layout.fillWidth: true
             nativeFallback: root.nativeFallback
+            diagnostics: root.diagnosticsMode
+            onDiagnosticsRequested: root.toggleDiagnostics()
         }
     }
 
@@ -5014,6 +5142,53 @@ ApplicationWindow {
                 }
                 break
             case 256:
+                // Product chrome with the diagnostics overlay OFF: the short
+                // status line ("Engine ready" + fps + Diagnostics) is what a
+                // normal run shows. --verify forces diagnostics on, so capture
+                // it explicitly in all three themes.
+                root.diagnosticsMode = false
+                previewPanel.verifyFixtures = false
+                Theme.style = Theme.Style.Graphite
+                Theme.glassLevel = 2
+                break
+            case 257:
+                dockLayout.captureRoot(verifyDir + "/121-product-status-graphite.png")
+                Theme.style = Theme.Style.Glass
+                break
+            case 258:
+                dockLayout.captureRoot(verifyDir + "/122-product-status-glass.png")
+                Theme.style = Theme.Style.Broadcast
+                break
+            case 259:
+                dockLayout.captureRoot(verifyDir + "/123-product-status-broadcast.png")
+                root.diagnosticsMode = verifyMode
+                Theme.style = Theme.Style.Graphite
+                Theme.glassLevel = 2
+                break
+            case 260:
+                // Empty-state evidence (C07): a fresh scene has no sources, so
+                // the Sources dock renders the empty block in all three themes.
+                // Product state: no diagnostics line.
+                root.diagnosticsMode = false
+                scenesPanel.addSceneNow()
+                Theme.style = Theme.Style.Graphite
+                break
+            case 261:
+                dockLayout.captureRoot(verifyDir + "/124-empty-sources-graphite.png")
+                Theme.style = Theme.Style.Glass
+                break
+            case 262:
+                dockLayout.captureRoot(verifyDir + "/125-empty-sources-glass.png")
+                Theme.style = Theme.Style.Broadcast
+                break
+            case 263:
+                dockLayout.captureRoot(verifyDir + "/126-empty-sources-broadcast.png")
+                root.diagnosticsMode = verifyMode
+                previewPanel.verifyFixtures = verifyMode
+                Theme.style = Theme.Style.Graphite
+                Theme.glassLevel = 2
+                break
+            case 264:
                 {
                     // An engine older than the `gpu` field: the stats document
                     // has no object at all. That must leave the UI quiet, never

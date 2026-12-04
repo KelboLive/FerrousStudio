@@ -22,7 +22,7 @@ Column {
     property bool selfWrite: false
 
     width: parent ? parent.width : 480
-    spacing: 8
+    spacing: Theme.space3
 
     function recordFields() {
         return field.item !== undefined && field.item !== null ? field.item : []
@@ -100,7 +100,7 @@ Column {
     Column {
         id: body
         width: parent.width
-        spacing: 8
+        spacing: Theme.space3
 
         Rectangle {
             width: parent.width
@@ -118,7 +118,7 @@ Column {
                 text: root.errorText()
                 color: Theme.warn
                 font.family: Theme.uiFont
-                font.pixelSize: 9
+                font.pixelSize: Theme.fontMicro
                 wrapMode: Text.WordWrap
             }
         }
@@ -147,18 +147,18 @@ Column {
                     anchors.right: parent.right
                     anchors.top: parent.top
                     anchors.margins: 8
-                    spacing: 4
+                    spacing: Theme.space2
 
                     RowLayout {
                         width: parent.width
-                        spacing: 8
+                        spacing: Theme.space3
 
                         Text {
                             text: (root.field.label !== undefined ? root.field.label : "Item")
                                   + " " + (card.index + 1)
                             color: Theme.text
                             font.family: Theme.uiFont
-                            font.pixelSize: 10
+                            font.pixelSize: Theme.fontMeta
                             font.bold: true
                         }
 
@@ -169,7 +169,7 @@ Column {
                             text: root.errorTextFor(card.index)
                             color: Theme.warn
                             font.family: Theme.uiFont
-                            font.pixelSize: 9
+                            font.pixelSize: Theme.fontMicro
                             elide: Text.ElideRight
                             Layout.maximumWidth: 260
                         }
@@ -200,7 +200,7 @@ Column {
 
         RowLayout {
             width: parent.width
-            spacing: 8
+            spacing: Theme.space3
 
             FerrousButton {
                 text: "+ Add"
@@ -213,7 +213,7 @@ Column {
                 text: root.errorText()
                 color: Theme.warn
                 font.family: Theme.uiFont
-                font.pixelSize: 9
+                font.pixelSize: Theme.fontMicro
                 elide: Text.ElideRight
             }
         }

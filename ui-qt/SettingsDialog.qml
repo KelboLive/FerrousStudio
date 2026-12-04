@@ -283,7 +283,7 @@ Popup {
     }
 
     background: Rectangle {
-        color: Theme.surface
+        color: Theme.modalFill
         radius: Theme.radius
         border.width: 1
         border.color: Theme.border
@@ -306,13 +306,13 @@ Popup {
                     anchors.left: parent.left
                     anchors.leftMargin: 18
                     anchors.verticalCenter: parent.verticalCenter
-                    spacing: 1
+                    spacing: Theme.space1
 
                     Text {
                         text: "Settings"
                         color: Theme.text
                         font.family: Theme.displayFont
-                        font.pixelSize: 16
+                        font.pixelSize: Theme.fontHeading
                         font.bold: true
                     }
 
@@ -322,7 +322,7 @@ Popup {
                               + configBridge.fieldCount + " fields"
                         color: Theme.muted
                         font.family: Theme.uiFont
-                        font.pixelSize: 9
+                        font.pixelSize: Theme.fontMicro
                     }
                 }
 
@@ -330,7 +330,7 @@ Popup {
                     anchors.right: parent.right
                     anchors.rightMargin: 16
                     anchors.verticalCenter: parent.verticalCenter
-                    spacing: 6
+                    spacing: Theme.space3
 
                     Rectangle {
                         width: abiText.implicitWidth + 16
@@ -347,7 +347,7 @@ Popup {
                                                ? configBridge.abiVersion : "unavailable")
                             color: configBridge.available ? Theme.muted : Theme.warn
                             font.family: Theme.monoFont
-                            font.pixelSize: 9
+                            font.pixelSize: Theme.fontMicro
                         }
                     }
 
@@ -374,7 +374,7 @@ Popup {
                     anchors.fill: parent
                     anchors.leftMargin: 18
                     anchors.rightMargin: 18
-                    spacing: 8
+                    spacing: Theme.space3
 
                     TextField {
                         id: searchField
@@ -383,7 +383,7 @@ Popup {
                         selectByMouse: true
                         placeholderText: "Search every tab — label, help, keywords or path"
                         font.family: Theme.uiFont
-                        font.pixelSize: 10
+                        font.pixelSize: Theme.fontMeta
                         color: Theme.text
                         leftPadding: 8
                         rightPadding: 8
@@ -407,7 +407,7 @@ Popup {
                               + (configBridge.filteredFields.length === 1 ? "" : "es")
                         color: Theme.muted
                         font.family: Theme.monoFont
-                        font.pixelSize: 9
+                        font.pixelSize: Theme.fontMicro
                     }
 
                     FerrousButton {
@@ -454,7 +454,7 @@ Popup {
                         anchors.right: parent.right
                         anchors.top: parent.top
                         anchors.margins: 8
-                        spacing: 2
+                        spacing: Theme.space1
 
                         Repeater {
                             id: railRepeater
@@ -512,7 +512,7 @@ Popup {
                                                          : "defaults (engine not running)"
                         color: configBridge.documentLive ? Theme.faint : Theme.warn
                         font.family: Theme.monoFont
-                        font.pixelSize: 8
+                        font.pixelSize: Theme.fontMicro
                         wrapMode: Text.WordWrap
                     }
                 }
@@ -570,7 +570,7 @@ Popup {
                                         anchors.leftMargin: 14
                                         anchors.rightMargin: 14
                                         anchors.verticalCenter: parent.verticalCenter
-                                        spacing: 1
+                                        spacing: Theme.space1
 
                                         Text {
                                             width: parent.width
@@ -579,7 +579,7 @@ Popup {
                                                   + resultRow.modelData.path
                                             color: Theme.faint
                                             font.family: Theme.monoFont
-                                            font.pixelSize: 8
+                                            font.pixelSize: Theme.fontMicro
                                             elide: Text.ElideRight
                                         }
 
@@ -588,7 +588,7 @@ Popup {
                                             text: resultRow.modelData.label
                                             color: Theme.text
                                             font.family: Theme.uiFont
-                                            font.pixelSize: 11
+                                            font.pixelSize: Theme.fontTable
                                             elide: Text.ElideRight
                                         }
                                     }
@@ -601,7 +601,7 @@ Popup {
                                 text: "No field matches '" + configBridge.searchQuery + "'."
                                 color: Theme.muted
                                 font.family: Theme.uiFont
-                                font.pixelSize: 11
+                                font.pixelSize: Theme.fontTable
                                 horizontalAlignment: Text.AlignHCenter
                                 topPadding: 28
                             }
@@ -627,7 +627,7 @@ Popup {
                                             ? settingsDialog.activeTab.label : ""
                                     color: Theme.text
                                     font.family: Theme.displayFont
-                                    font.pixelSize: 13
+                                    font.pixelSize: Theme.fontTitle
                                     font.bold: true
                                 }
 
@@ -635,7 +635,7 @@ Popup {
                                     anchors.right: parent.right
                                     anchors.rightMargin: 14
                                     anchors.verticalCenter: parent.verticalCenter
-                                    spacing: 8
+                                    spacing: Theme.space3
 
                                     Text {
                                         anchors.verticalCenter: parent.verticalCenter
@@ -645,7 +645,7 @@ Popup {
                                                 + (settingsDialog.activeTabFieldCount === 1 ? "" : "s")
                                         color: Theme.faint
                                         font.family: Theme.monoFont
-                                        font.pixelSize: 8
+                                        font.pixelSize: Theme.fontMicro
                                     }
 
                                     FerrousButton {
@@ -697,7 +697,7 @@ Popup {
                                               + remoteBridge.detail
                                         color: Theme.warn
                                         font.family: Theme.monoFont
-                                        font.pixelSize: 8
+                                        font.pixelSize: Theme.fontMicro
                                         wrapMode: Text.WordWrap
                                     }
                                 }
@@ -717,14 +717,14 @@ Popup {
                                         x: 10
                                         y: 8
                                         width: parent.width - 20
-                                        spacing: 3
+                                        spacing: Theme.space2
 
                                         Text {
                                             width: parent.width
                                             text: "SERVER · " + remoteBridge.statusText
                                             color: Theme.text
                                             font.family: Theme.monoFont
-                                            font.pixelSize: 9
+                                            font.pixelSize: Theme.fontMicro
                                             wrapMode: Text.WordWrap
                                         }
 
@@ -738,7 +738,7 @@ Popup {
                                                                             : "missing")
                                             color: Theme.muted
                                             font.family: Theme.monoFont
-                                            font.pixelSize: 8
+                                            font.pixelSize: Theme.fontMicro
                                             wrapMode: Text.WordWrap
                                         }
 
@@ -748,7 +748,7 @@ Popup {
                                             text: remoteBridge.lastError
                                             color: Theme.warn
                                             font.family: Theme.monoFont
-                                            font.pixelSize: 8
+                                            font.pixelSize: Theme.fontMicro
                                             wrapMode: Text.WordWrap
                                         }
 
@@ -758,7 +758,7 @@ Popup {
                                             text: "last events: " + remoteBridge.lastEvents
                                             color: Theme.faint
                                             font.family: Theme.monoFont
-                                            font.pixelSize: 8
+                                            font.pixelSize: Theme.fontMicro
                                             wrapMode: Text.WordWrap
                                         }
                                     }
@@ -775,7 +775,7 @@ Popup {
                                         anchors.right: parent.right
                                         anchors.rightMargin: 14
                                         anchors.verticalCenter: parent.verticalCenter
-                                        spacing: 1
+                                        spacing: Theme.space1
 
                                         CheckBox {
                                             id: remoteEnableBox
@@ -783,7 +783,7 @@ Popup {
                                             checked: remoteBridge.enabled
                                             enabled: remoteBridge.available
                                             font.family: Theme.uiFont
-                                            font.pixelSize: 11
+                                            font.pixelSize: Theme.fontTable
                                             onClicked: {
                                                 if (!remoteBridge.setEnabled(checked))
                                                     checked = remoteBridge.enabled
@@ -798,7 +798,7 @@ Popup {
                                                    : remoteBridge.state === "failed" ? Theme.warn
                                                                                     : Theme.muted
                                             font.family: Theme.monoFont
-                                            font.pixelSize: 8
+                                            font.pixelSize: Theme.fontMicro
                                         }
                                     }
                                 }
@@ -815,7 +815,7 @@ Popup {
                                         text: "Port"
                                         color: Theme.muted
                                         font.family: Theme.uiFont
-                                        font.pixelSize: 10
+                                        font.pixelSize: Theme.fontMeta
                                     }
 
                                     TextField {
@@ -830,7 +830,7 @@ Popup {
                                         enabled: remoteBridge.available
                                         validator: IntValidator { bottom: 1024; top: 65535 }
                                         font.family: Theme.monoFont
-                                        font.pixelSize: 10
+                                        font.pixelSize: Theme.fontMeta
                                         color: Theme.text
                                         leftPadding: 6
                                         rightPadding: 6
@@ -860,7 +860,7 @@ Popup {
                                               + "0 lets the OS pick a free port (not saved)."
                                         color: Theme.faint
                                         font.family: Theme.uiFont
-                                        font.pixelSize: 8
+                                        font.pixelSize: Theme.fontMicro
                                         wrapMode: Text.WordWrap
                                     }
 
@@ -885,7 +885,7 @@ Popup {
                                         text: "Password"
                                         color: Theme.muted
                                         font.family: Theme.uiFont
-                                        font.pixelSize: 10
+                                        font.pixelSize: Theme.fontMeta
                                     }
 
                                     TextField {
@@ -902,7 +902,7 @@ Popup {
                                                          ? "set — type to replace"
                                                          : "no password"
                                         font.family: Theme.monoFont
-                                        font.pixelSize: 10
+                                        font.pixelSize: Theme.fontMeta
                                         color: Theme.text
                                         leftPadding: 6
                                         rightPadding: 6
@@ -955,7 +955,7 @@ Popup {
                                               : "no password — this PC only"
                                         color: remoteBridge.hasPassword ? Theme.faint : Theme.warn
                                         font.family: Theme.uiFont
-                                        font.pixelSize: 8
+                                        font.pixelSize: Theme.fontMicro
                                     }
                                 }
 
@@ -972,7 +972,7 @@ Popup {
                                         checked: remoteBridge.allowNetwork
                                         enabled: remoteBridge.available
                                         font.family: Theme.uiFont
-                                        font.pixelSize: 11
+                                        font.pixelSize: Theme.fontTable
                                         onClicked: {
                                             if (!remoteBridge.setAllowNetwork(checked)) {
                                                 checked = remoteBridge.allowNetwork
@@ -1013,7 +1013,7 @@ Popup {
                                                 + "the network without one."
                                         color: remoteBridge.allowNetwork ? Theme.warn : Theme.muted
                                         font.family: Theme.uiFont
-                                        font.pixelSize: 9
+                                        font.pixelSize: Theme.fontMicro
                                         wrapMode: Text.WordWrap
                                     }
                                 }
@@ -1026,7 +1026,7 @@ Popup {
                                     Row {
                                         x: 14
                                         anchors.verticalCenter: parent.verticalCenter
-                                        spacing: 8
+                                        spacing: Theme.space3
 
                                         FerrousButton {
                                             text: "Restart server"
@@ -1060,7 +1060,7 @@ Popup {
                                     height: 18
                                     color: Theme.faint
                                     font.family: Theme.monoFont
-                                    font.pixelSize: 8
+                                    font.pixelSize: Theme.fontMicro
                                     elide: Text.ElideRight
                                 }
 
@@ -1109,7 +1109,7 @@ Popup {
                                     required property var modelData
 
                                     width: contentColumn.width
-                                    spacing: 2
+                                    spacing: Theme.space1
                                     visible: settingsDialog.visibleFieldsForGroup(groupSection.modelData).length > 0
 
                                     Item {
@@ -1126,7 +1126,7 @@ Popup {
                                                   : groupSection.modelData.label
                                             color: Theme.faint
                                             font.family: Theme.uiFont
-                                            font.pixelSize: 9
+                                            font.pixelSize: Theme.fontMicro
                                             font.letterSpacing: 1
                                         }
 
@@ -1188,7 +1188,7 @@ Popup {
                                     text: "Registration & conflicts"
                                     color: Theme.text
                                     font.family: Theme.displayFont
-                                    font.pixelSize: 13
+                                    font.pixelSize: Theme.fontTitle
                                     font.bold: true
                                 }
 
@@ -1202,7 +1202,7 @@ Popup {
                                           : "FFI unavailable"
                                     color: hotkeysBridge.available ? Theme.faint : Theme.warn
                                     font.family: Theme.monoFont
-                                    font.pixelSize: 8
+                                    font.pixelSize: Theme.fontMicro
                                 }
                             }
 
@@ -1222,14 +1222,14 @@ Popup {
                                     anchors.verticalCenter: parent.verticalCenter
                                     anchors.leftMargin: 12
                                     anchors.rightMargin: 12
-                                    spacing: 3
+                                    spacing: Theme.space2
 
                                     Text {
                                         width: parent.width
                                         text: hotkeysBridge.statusText
                                         color: Theme.text
                                         font.family: Theme.monoFont
-                                        font.pixelSize: 9
+                                        font.pixelSize: Theme.fontMicro
                                         elide: Text.ElideRight
                                     }
 
@@ -1242,7 +1242,7 @@ Popup {
                                               + "then the shell registering it with Windows."
                                         color: Theme.muted
                                         font.family: Theme.uiFont
-                                        font.pixelSize: 9
+                                        font.pixelSize: Theme.fontMicro
                                         wrapMode: Text.WordWrap
                                     }
 
@@ -1252,7 +1252,7 @@ Popup {
                                         text: hotkeysBridge.detail
                                         color: Theme.warn
                                         font.family: Theme.monoFont
-                                        font.pixelSize: 8
+                                        font.pixelSize: Theme.fontMicro
                                         wrapMode: Text.WrapAnywhere
                                     }
 
@@ -1263,7 +1263,7 @@ Popup {
                                               + hotkeysBridge.defaultChord + " → Start/Stop Recording for the A/V soak."
                                         color: Theme.warn
                                         font.family: Theme.uiFont
-                                        font.pixelSize: 9
+                                        font.pixelSize: Theme.fontMicro
                                         wrapMode: Text.WordWrap
                                     }
                                 }
@@ -1304,25 +1304,25 @@ Popup {
                                         anchors.verticalCenter: parent.verticalCenter
                                         anchors.leftMargin: 14
                                         anchors.rightMargin: 14
-                                        spacing: 2
+                                        spacing: Theme.space1
 
                                         Row {
                                             width: parent.width
-                                            spacing: 8
+                                            spacing: Theme.space3
 
                                             Text {
                                                 text: modelData.canonical !== ""
                                                       ? modelData.canonical : modelData.keys
                                                 color: Theme.text
                                                 font.family: Theme.monoFont
-                                                font.pixelSize: 10
+                                                font.pixelSize: Theme.fontMeta
                                             }
 
                                             Text {
                                                 text: modelData.actionLabel
                                                 color: Theme.muted
                                                 font.family: Theme.uiFont
-                                                font.pixelSize: 10
+                                                font.pixelSize: Theme.fontMeta
                                                 elide: Text.ElideRight
                                             }
 
@@ -1332,14 +1332,14 @@ Popup {
                                                         ? "BUILT-IN" : "SETTINGS"
                                                 color: Theme.faint
                                                 font.family: Theme.monoFont
-                                                font.pixelSize: 8
+                                                font.pixelSize: Theme.fontMicro
                                             }
 
                                             Text {
                                                 text: hotkeyRow.stateText
                                                 color: hotkeyRow.stateColor
                                                 font.family: Theme.monoFont
-                                                font.pixelSize: 8
+                                                font.pixelSize: Theme.fontMicro
                                             }
 
                                             Text {
@@ -1347,7 +1347,7 @@ Popup {
                                                 text: "id " + modelData.id
                                                 color: Theme.faint
                                                 font.family: Theme.monoFont
-                                                font.pixelSize: 8
+                                                font.pixelSize: Theme.fontMicro
                                             }
                                         }
 
@@ -1359,7 +1359,7 @@ Popup {
                                             color: modelData.registered ? Theme.faint
                                                                         : hotkeyRow.stateColor
                                             font.family: Theme.uiFont
-                                            font.pixelSize: 8
+                                            font.pixelSize: Theme.fontMicro
                                             elide: Text.ElideRight
                                         }
                                     }
@@ -1389,7 +1389,7 @@ Popup {
                     anchors.rightMargin: 18
                     anchors.topMargin: 6
                     anchors.bottomMargin: 6
-                    spacing: 3
+                    spacing: Theme.space2
 
                     // Migration is not a schema field: it is a separate, one-time
                     // consent that reads the classic egui profile. Settings only
@@ -1397,13 +1397,13 @@ Popup {
                     RowLayout {
                         width: parent.width
                         height: 26
-                        spacing: 8
+                        spacing: Theme.space3
 
                         Text {
                             text: "CLASSIC APP"
                             color: Theme.faint
                             font.family: Theme.uiFont
-                            font.pixelSize: 8
+                            font.pixelSize: Theme.fontMicro
                             font.letterSpacing: 1
                         }
 
@@ -1420,7 +1420,7 @@ Popup {
                                   + "collection are offered; the dock layout is reported only."
                             color: Theme.faint
                             font.family: Theme.uiFont
-                            font.pixelSize: 9
+                            font.pixelSize: Theme.fontMicro
                             elide: Text.ElideRight
                         }
                     }
@@ -1431,7 +1431,7 @@ Popup {
                     RowLayout {
                         width: parent.width
                         height: 28
-                        spacing: 6
+                        spacing: Theme.space3
 
                         Text {
                             visible: configBridge.errorCount > 0
@@ -1439,13 +1439,13 @@ Popup {
                                   + (configBridge.errorCount === 1 ? "" : "s") + ":"
                             color: Theme.warn
                             font.family: Theme.uiFont
-                            font.pixelSize: 9
+                            font.pixelSize: Theme.fontMicro
                             font.bold: true
                         }
 
                         Row {
                             Layout.fillWidth: true
-                            spacing: 10
+                            spacing: Theme.space3
                             clip: true
 
                             Repeater {
@@ -1460,7 +1460,7 @@ Popup {
                                     text: modelData.path !== "" ? modelData.path : "document"
                                     color: Theme.warn
                                     font.family: Theme.monoFont
-                                    font.pixelSize: 9
+                                    font.pixelSize: Theme.fontMicro
                                     elide: Text.ElideRight
                                     width: Math.min(implicitWidth, 150)
 
@@ -1483,7 +1483,7 @@ Popup {
                                     : "Checking…"
                             color: configBridge.restartNotice !== "" ? Theme.accent : Theme.faint
                             font.family: Theme.uiFont
-                            font.pixelSize: 9
+                            font.pixelSize: Theme.fontMicro
                             elide: Text.ElideRight
                         }
 
@@ -1525,13 +1525,13 @@ Popup {
                     RowLayout {
                         width: parent.width
                         height: 26
-                        spacing: 6
+                        spacing: Theme.space3
 
                         Text {
                             text: "PRESET"
                             color: Theme.faint
                             font.family: Theme.uiFont
-                            font.pixelSize: 8
+                            font.pixelSize: Theme.fontMicro
                             font.letterSpacing: 1
                         }
 
@@ -1541,7 +1541,7 @@ Popup {
                             implicitHeight: 24
                             leftPadding: 8
                             font.family: Theme.uiFont
-                            font.pixelSize: 9
+                            font.pixelSize: Theme.fontMicro
                             model: {
                                 var names = []
                                 for (var i = 0; i < configBridge.presets.length; ++i)
@@ -1615,7 +1615,7 @@ Popup {
                             color: configBridge.presetStatus.indexOf("failed") >= 0
                                    ? Theme.warn : Theme.faint
                             font.family: Theme.uiFont
-                            font.pixelSize: 9
+                            font.pixelSize: Theme.fontMicro
                             elide: Text.ElideRight
                         }
                     }
@@ -1631,7 +1631,7 @@ Popup {
                                || configBridge.applyState === "refused"
                                ? Theme.warn : Theme.faint
                         font.family: Theme.uiFont
-                        font.pixelSize: 9
+                        font.pixelSize: Theme.fontMicro
                         elide: Text.ElideRight
                     }
                 }
@@ -1663,13 +1663,13 @@ Popup {
         contentItem: Column {
             anchors.fill: parent
             anchors.margins: 14
-            spacing: 8
+            spacing: Theme.space3
 
             Text {
                 text: "Save the current settings as a preset"
                 color: Theme.text
                 font.family: Theme.uiFont
-                font.pixelSize: 11
+                font.pixelSize: Theme.fontTable
             }
 
             TextField {
@@ -1677,7 +1677,7 @@ Popup {
                 width: parent.width
                 implicitHeight: 26
                 font.family: Theme.uiFont
-                font.pixelSize: 10
+                font.pixelSize: Theme.fontMeta
                 color: Theme.text
                 selectByMouse: true
                 background: Rectangle {
@@ -1690,7 +1690,7 @@ Popup {
             }
 
             Row {
-                spacing: 8
+                spacing: Theme.space3
                 anchors.right: parent.right
 
                 FerrousButton {

@@ -1,0 +1,170 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+
+// 28 px panel action rail (docs/UI-REFRESH.md §4 C03).
+//
+// KDDW owns the 30 px dock title bar and it cannot be restyled from our QML, so
+// the panel does not repeat its own name. This rail is the one header a dock
+// guest has: an optional fact on the left, then the panel actions and a ⋯ menu
+// that exposes Float/Close to the keyboard (KDDW 2.5.1's title-bar buttons are
+// mouse-only).
+//
+// The top rule becomes the 2 px accent marker when this panel is the current
+// tab (dockActive), which is the "current tab" signal the stock title bar does
+// not draw.
+Rectangle {
+    id: rail
+
+    // Left-hand fact, sentence case: "3 scenes", "2 sources · Main Scene", "".
+    property string label: ""
+    property string detail: ""
+
+    // Current tab / focused dock: 2 px accent line instead of the hairline.
+    property bool active: false
+
+    property bool showAdd: false
+    property bool showRemove: false
+    property bool showEdit: false
+    property bool showMenu: true
+    property bool addEnabled: true
+    property bool removeEnabled: true
+    property bool editEnabled: true
+    property string addTooltip: qsTr("Add")
+    property string removeTooltip: qsTr("Remove")
+    property string editTooltip: qsTr("Rename")
+    // The edit slot is a pencil for rename and a gear for "options" actions.
+    property string editGlyph: "\uE70F"
+    property string addAccessibleName: addTooltip
+    property string removeAccessibleName: removeTooltip
+    property string editAccessibleName: editTooltip
+
+    signal addRequested()
+    signal removeRequested()
+    signal editRequested()
+    signal floatRequested()
+    signal closeRequested()
+
+    implicitHeight: Theme.railHeight
+    color: "transparent"
+
+    Rectangle {
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.top: parent.top
+        height: rail.active ? Theme.focusWidth : Theme.dividerWidth
+        color: rail.active ? Theme.accent : Theme.lineSoft
+    }
+
+    RowLayout {
+        anchors.fill: parent
+        anchors.leftMargin: Theme.space4
+        anchors.rightMargin: Theme.space3
+        spacing: Theme.space2
+
+        Text {
+            text: rail.label
+            visible: text !== ""
+            color: Theme.muted
+            font.family: Theme.uiFont
+            font.pixelSize: Theme.fontMeta
+            font.weight: Font.DemiBold
+            elide: Text.ElideRight
+            Layout.maximumWidth: rail.width * 0.5
+        }
+
+        Text {
+            text: rail.detail
+            visible: text !== ""
+            color: Theme.faint
+            font.family: Theme.uiFont
+            font.pixelSize: Theme.fontMeta
+            elide: Text.ElideRight
+            Layout.fillWidth: true
+            Layout.maximumWidth: rail.width * 0.6
+        }
+
+        Item { Layout.fillWidth: true }
+
+        FerrousButton {
+            visible: rail.showAdd
+            iconOnly: true
+            glyph: "\uE710"
+            enabled: rail.addEnabled
+            Accessible.name: rail.addAccessibleName
+            ToolTip.visible: hovered
+            ToolTip.text: rail.addTooltip
+            ToolTip.delay: 400
+            onClicked: rail.addRequested()
+        }
+
+        FerrousButton {
+            visible: rail.showRemove
+            iconOnly: true
+            glyph: "\uE738"
+            enabled: rail.removeEnabled
+            Accessible.name: rail.removeAccessibleName
+            ToolTip.visible: hovered
+            ToolTip.text: rail.removeTooltip
+            ToolTip.delay: 400
+            onClicked: rail.removeRequested()
+        }
+
+        FerrousButton {
+            visible: rail.showEdit
+            iconOnly: true
+            glyph: rail.editGlyph
+            enabled: rail.editEnabled
+            Accessible.name: rail.editAccessibleName
+            ToolTip.visible: hovered
+            ToolTip.text: rail.editTooltip
+            ToolTip.delay: 400
+            onClicked: rail.editRequested()
+        }
+
+        FerrousButton {
+            id: moreButton
+            visible: rail.showMenu
+            iconOnly: true
+            glyph: "\uE712"
+            Accessible.name: qsTr("Panel menu")
+            Accessible.description: qsTr("Float or close this panel")
+            ToolTip.visible: hovered
+            ToolTip.text: qsTr("Float or close this panel")
+            ToolTip.delay: 400
+            onClicked: panelMenu.open()
+        }
+    }
+
+    Menu {
+        id: panelMenu
+        parent: moreButton
+        x: 0
+        y: moreButton.height + Theme.space1
+        width: 180
+
+        background: Rectangle {
+            color: Theme.popupFill
+            radius: Theme.radiusSm
+            border.width: Theme.borderWidth
+            border.color: Theme.border
+        }
+
+        MenuItem {
+            text: qsTr("Float panel")
+            onTriggered: rail.floatRequested()
+        }
+
+        MenuItem {
+            text: qsTr("Close panel")
+            onTriggered: rail.closeRequested()
+        }
+
+        MenuSeparator { }
+
+        MenuItem {
+            text: qsTr("Close: Ctrl+W · Float: Ctrl+Shift+W")
+            enabled: false
+        }
+    }
+}
