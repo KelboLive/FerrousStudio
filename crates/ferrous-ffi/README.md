@@ -263,12 +263,14 @@ handles on its own D3D11 device and samples the texture in a `QSGSimpleTextureNo
 path proven by `qt-wgpu-share-spike/` and `qt-texture-spike/`.
 
 ```c
-typedef struct { uint32_t struct_size, width, height, format; } FerrousSharedPreviewConfig;
+/* max_fps and consumers are additive; pass the size of this struct (or 0). */
+typedef struct { uint32_t struct_size, width, height, format, max_fps, consumers;
+} FerrousSharedPreviewConfig;
 typedef struct {
-    uint32_t struct_size, width, height, format, ring_size, slot;
+    uint32_t struct_size, width, height, format, ring_size, consumer_index, consumers, slot;
     uint64_t generation;
     void *texture_handle;      /* NT texture handle, borrowed */
-    void *fence_handle;        /* NT fence handle, borrowed */
+    void *fence_handle;        /* this consumer's NT fence handle, borrowed */
     int64_t adapter_luid;
     uint64_t signal_value;     /* wait for the fence to reach this */
     uint64_t free_value;       /* signal this after sampling is submitted */
@@ -280,6 +282,14 @@ int32_t ferrous_preview_shared_enable(FerrousEngine*, const FerrousSharedPreview
 int32_t ferrous_preview_shared_disable(FerrousEngine*);
 int32_t ferrous_preview_shared_acquire(FerrousEngine*, FerrousSharedPreview*);
 int32_t ferrous_preview_shared_release(FerrousEngine*, uint64_t generation);
+/* Target-aware calls: target is "program" or "preview" ("vertical" is FERROUS_E_UNSUPPORTED,
+   an unknown name is FERROUS_E_INVALID and is named in the last error). Release stays generation-
+   keyed: generations are process-unique across targets. */
+int32_t ferrous_preview_shared_enable_target(FerrousEngine*, const char *target,
+                                             const FerrousSharedPreviewConfig*);
+int32_t ferrous_preview_shared_disable_target(FerrousEngine*, const char *target);
+int32_t ferrous_preview_shared_acquire_target(FerrousEngine*, const char *target,
+                                              FerrousSharedPreview*);
 ```
 
 **Flags and layout.** The resource is created on wgpu's own `ID3D12Device` with heap
@@ -292,11 +302,18 @@ frame emits one `COMMON -> RENDER_TARGET` barrier). BGRA8 is the supported forma
 currently returns `FERROUS_E_UNSUPPORTED`.
 
 **Ring and VRAM.** Three textures, each the compositor canvas size
-(`video.base_width` x `video.base_height`), plus one shared fence per slot. VRAM is
+(`video.base_width` x `video.base_height`), plus one shared fence per consumer per slot. VRAM is
 `3 x width x height x 4` bytes: 2.8 MB at 640x360, 11.1 MB at 1280x720, 24.9 MB at 1920x1080.
 `width`/`height` in the config are hints; the real size comes back in `FerrousSharedPreview`.
 Normal compositing is unaffected until shared mode is enabled; the engine env var
 `FERROUS_SHARED_CANVAS=1` enables BGRA8 at startup for bring-up.
+
+**Targets.** `"program"` is the picture the outputs encode; `"preview"` is studio mode's pane, composed
+on its own `max_fps` tick into a ring of its own (default 30 fps; `0` means the target's default), only
+while a window holds it. Each target has its own generation, size and VRAM. Two windows may lease one
+generation when `consumers` is 2 (up to 4): `acquire_*` hands out a distinct `consumer_index` per lease,
+and `fence_handle` is that consumer's fence, so the values below are per fence exactly as at one
+consumer. The producer waits only for the consumers that acquired a slot.
 
 **Protocol (per frame).**
 

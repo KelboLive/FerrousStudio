@@ -1270,6 +1270,8 @@ fn empty_shared_preview() -> FerrousSharedPreview {
         height: 0,
         format: 0,
         ring_size: 0,
+        consumer_index: 0,
+        consumers: 0,
         slot: 0,
         generation: 0,
         texture_handle: ptr::null_mut(),
@@ -1287,6 +1289,8 @@ fn shared_config(format: u32) -> FerrousSharedPreviewConfig {
         width: 0,
         height: 0,
         format,
+        max_fps: 0,
+        consumers: 1,
     }
 }
 

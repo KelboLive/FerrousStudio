@@ -20,6 +20,12 @@
 //!        real encoder fabric: one canvas -> slot copy per frame, one VideoProcessorBlt per
 //!        submitted picture, one session. If NVENC cannot start it says so and the scene keeps
 //!        running as the static layout.
+//! studio: the light layout as the program and a second scene as studio mode's preview, with the
+//!        preview target's ring enabled at 30 fps and one consumer held for the whole run (a pane
+//!        that nobody holds is not composed, so the hold is what makes the cost reproducible).
+//!        `pipe/frame` then shows the program's passes plus one preview compose every second
+//!        frame; compare against `light` for the added cost and against `light` with the render
+//!        half reverted for the "studio off" numbers.
 #![allow(clippy::field_reassign_with_default)]
 use std::time::{Duration, Instant};
 
@@ -28,7 +34,9 @@ use ferrous_core::{
     LinkCodec, LinkOutputSettings, LinkSourceTarget, RendererMode, SceneCollection, Settings,
     SourceConfig, TextAlign, Transform, VideoSettings,
 };
-use ferrous_engine::{Engine, PreviewConfig, FRAME_STAGES};
+use ferrous_engine::{
+    CanvasTarget, Engine, PreviewConfig, SharedPreviewConfig, SharedPreviewFormat, FRAME_STAGES,
+};
 
 fn pct(v: &mut [f32], p: f32) -> f32 {
     v.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -92,6 +100,8 @@ fn main() {
     let static_mix = matches!(scene, "static" | "filters" | "encode");
     let filtered = scene == "filters";
     let encode = scene == "encode";
+    // Studio mode's row: the light layout on air, a second scene in the preview pane, held.
+    let studio = scene == "studio";
     let (base_w, base_h) = if uhd { (3840, 2160) } else { (1920, 1080) };
     let mut settings = Settings::default();
     settings.video = VideoSettings {
@@ -292,6 +302,34 @@ fn main() {
             };
         }
     }
+    if studio {
+        // The preview scene: a second, independent scene with the same number of layers as the
+        // program's, so the added compose is comparable (the prediction in
+        // `docs/PLAN-STUDIO-RENDER.md` §8.2 uses a scene of the same layer count).
+        // `FERROUS_BENCH_STUDIO_SHARE=1` instead makes the preview scene two clones of the program's
+        // sources: the same frames, no extra capture or upload — the "webcam in both scenes" case
+        // that isolates the compose from the preview scene's own source work.
+        let share = std::env::var_os("FERROUS_BENCH_STUDIO_SHARE").is_some_and(|v| v != "0");
+        let program = scenes.current_scene_mut();
+        program.name = "Program".into();
+        let mut preview = ferrous_core::Scene::new("Preview");
+        preview.items = program
+            .items
+            .iter()
+            .map(|item| {
+                let mut copy = item.clone();
+                copy.id = item.id.wrapping_add(1000);
+                if share {
+                    copy.source = SourceConfig::Clone { source: item.id };
+                } else {
+                    copy.transform.x += 64.0;
+                }
+                copy
+            })
+            .collect();
+        scenes.scenes.push(preview);
+        scenes.current = 0;
+    }
     let engine = Engine::start(settings, scenes.clone());
     let _record = record_dir
         .as_ref()
@@ -317,6 +355,61 @@ fn main() {
         width: 1280,
         vertical_width: 540,
     });
+    // Studio mode: the preview target's ring at 30 fps, the preview scene selected, and one
+    // consumer held for the whole run (a target nobody holds is not composed).
+    // `FERROUS_BENCH_STUDIO_HOLD=0` enables the target and studio mode but holds nothing, so the
+    // run shows the "nobody displays the pane" cost (no preview compose at all).
+    let hold = std::env::var_os("FERROUS_BENCH_STUDIO_HOLD").is_none_or(|v| v != "0");
+    let preview_fps: u32 = std::env::var("FERROUS_BENCH_STUDIO_FPS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|v: &u32| *v > 0)
+        .unwrap_or(30);
+    let _studio_lease = if studio {
+        engine.set_shared_target(
+            CanvasTarget::Preview,
+            Some(SharedPreviewConfig {
+                width: 0,
+                height: 0,
+                format: SharedPreviewFormat::Bgra8,
+                max_fps: preview_fps,
+                consumers: 1,
+            }),
+        );
+        engine.set_studio_scene(Some(1));
+        let wait = Instant::now();
+        let mut lease = None;
+        if hold {
+            while wait.elapsed() < Duration::from_secs(10) {
+                if let Some(preview) = engine.acquire_shared_target(CanvasTarget::Preview) {
+                    println!(
+                        "studio bench: preview target generation {} at {}x{}, {} fps requested, one consumer",
+                        preview.generation, preview.width, preview.height, preview_fps
+                    );
+                    lease = Some(preview);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if lease.is_none() {
+                eprintln!(
+                    "studio bench: the preview target did not publish a ring; the run measures the \
+                     program only (studio unavailable or no ring support)"
+                );
+            }
+        } else {
+            // The ring still publishes its first frame of the generation (so a pane could acquire
+            // it); nothing else is composed because nobody holds it.
+            while wait.elapsed() < Duration::from_secs(10)
+                && engine.shared_target(CanvasTarget::Preview).is_none()
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        lease
+    } else {
+        None
+    };
     let _rx = heavy.then(|| {
         std::thread::sleep(Duration::from_millis(500));
         let port = engine.link_stats().first().map(|l| l.1).unwrap_or(47778);
@@ -391,6 +484,22 @@ fn main() {
         println!("    pipe/frame: counters unavailable (render thread not sampling)");
     } else {
         println!("    pipe/frame: {}", pipe.summary(pipe_frames));
+    }
+    if studio {
+        let preview = engine.shared_target(CanvasTarget::Preview);
+        let ring_mb = |p: &ferrous_engine::SharedPreview| {
+            3.0 * f64::from(p.width) * f64::from(p.height) * 4.0 / (1024.0 * 1024.0)
+        };
+        println!(
+            "    studio: held={} preview_generation={:?} preview_serial={:?} preview={:?}x{:?} ({:.1} MB of ring) preview GPU {:?} ms",
+            _studio_lease.is_some(),
+            preview.as_ref().map(|p| p.generation),
+            preview.as_ref().map(|p| p.serial),
+            preview.as_ref().map(|p| p.width),
+            preview.as_ref().map(|p| p.height),
+            preview.as_ref().map(ring_mb).unwrap_or(0.0),
+            st.preview_gpu_ms,
+        );
     }
     if let Some(dir) = record_dir {
         engine.stop_recording();

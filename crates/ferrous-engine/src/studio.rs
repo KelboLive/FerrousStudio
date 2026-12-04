@@ -27,26 +27,21 @@
 
 use ferrous_core::SceneCollection;
 
-/// Whether the engine publishes a studio preview target the shell can display.
+/// Whether this build contains the render half of studio mode: the target-aware ring and the
+/// preview compose ([`docs/PLAN-STUDIO-RENDER.md`]).
 ///
-/// `false` until the render half (`docs/PLAN-STUDIO-RENDER.md`) lands; the commit that lands it
-/// flips this constant (or replaces it with an atomic the render thread sets per device epoch, if
-/// the plan's §5 decides availability can change at run time). While it is `false` the FFI reports
-/// `available:false`, `ferrous_studio_set_enabled(1)` is refused with `FERROUS_E_UNSUPPORTED`, and
-/// the Qt shell keeps answering the remote requests with the same 506 it does today.
-pub const STUDIO_PREVIEW_PUBLISHED: bool = false;
+/// Availability is not a build fact any more: the engine reports the preview target as available
+/// once its renderer can host a shared ring (`Shared::studio_preview_ring`), which a CPU fallback
+/// or a non-DX12 adapter clears. This constant only says the code exists.
+pub const STUDIO_PREVIEW_PUBLISHED: bool = true;
 
-/// Debug builds only: `FERROUS_STUDIO_FORCE_AVAILABLE=1` pretends the preview target exists so the
-/// state machine and the remote mapping can be exercised before the render half. It does **not**
-/// make a preview appear, and it is compiled out of release builds.
-fn forced_available() -> bool {
+/// Debug builds only: `FERROUS_STUDIO_FORCE_AVAILABLE=1` makes the FFI report the preview target as
+/// available even when the renderer cannot host a ring, so the state machine and the remote mapping
+/// can be exercised on a CPU compositor. It does **not** make a preview appear, and it is compiled
+/// out of release builds.
+pub fn forced_available() -> bool {
     cfg!(debug_assertions)
         && std::env::var("FERROUS_STUDIO_FORCE_AVAILABLE").is_ok_and(|value| value == "1")
-}
-
-/// See [`STUDIO_PREVIEW_PUBLISHED`].
-pub fn studio_available() -> bool {
-    STUDIO_PREVIEW_PUBLISHED || forced_available()
 }
 
 /// Why a studio request was refused. The text is what the FFI puts in `ferrous_engine_last_error`.
@@ -526,10 +521,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn availability_is_off_in_this_build() {
-        // The forced override is read from the environment, which tests must not set: this
-        // asserts only the constant that release builds use.
-        assert!(!STUDIO_PREVIEW_PUBLISHED);
-    }
+    // Availability itself is not testable here: it is the engine's runtime bit
+    // (`Shared::studio_preview_ring`), set by the compositor probe. The engine integration test
+    // `studio_availability` covers the CPU (false) case.
 }

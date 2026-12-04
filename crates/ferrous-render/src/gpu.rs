@@ -17,6 +17,61 @@ use crate::shared::SharedCanvasRing;
 use crate::shared::{SharedPreview, SharedPreviewFormat};
 use crate::Layer;
 
+/// A shareable canvas this compositor publishes. The shell's three targets map onto two
+/// compositors: `"program"` and `"preview"` are targets of the main renderer, `"vertical"` is the
+/// program target of the vertical renderer (a follow-up; the plumbing here serves it unchanged).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CanvasTarget {
+    /// The program picture: what the outputs encode and the main pane shows.
+    Program,
+    /// Studio mode's preview scene: composed on its own tick, never on the program's path.
+    Preview,
+}
+
+impl CanvasTarget {
+    /// How many targets one compositor hosts.
+    pub const COUNT: usize = 2;
+
+    /// Every target, in index order.
+    pub const ALL: [CanvasTarget; Self::COUNT] = [Self::Program, Self::Preview];
+
+    pub fn index(self) -> usize {
+        match self {
+            CanvasTarget::Program => 0,
+            CanvasTarget::Preview => 1,
+        }
+    }
+
+    /// The name the C ABI uses.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CanvasTarget::Program => "program",
+            CanvasTarget::Preview => "preview",
+        }
+    }
+}
+
+impl std::str::FromStr for CanvasTarget {
+    /// `"vertical"` is a real target name that this release does not implement: callers map it to
+    /// an unsupported answer before asking here.
+    type Err = ();
+
+    fn from_str(name: &str) -> Result<Self, ()> {
+        match name {
+            "program" => Ok(CanvasTarget::Program),
+            "preview" => Ok(CanvasTarget::Preview),
+            _ => Err(()),
+        }
+    }
+}
+
+/// One target's ring. The metadata of its last published slot lives beside the ring so a target can
+/// be read back without touching the other one.
+#[cfg(windows)]
+struct TargetRing {
+    ring: SharedCanvasRing,
+}
+
 /// What the pipeline was asked to do, counted per composition (D8's counts).
 ///
 /// All fields are plain integers: a sample is `Copy`, so collecting counters never allocates. Work
@@ -875,120 +930,228 @@ impl GpuCompositor {
         }
     }
 
-    /// Creates the 3-slot shared ring at the compositor's canvas size. Existing rings are retired
-    /// until their consumer releases the generation. Off until this (or the engine env flag) runs.
-    pub fn enable_shared_preview(&mut self, format: SharedPreviewFormat) -> anyhow::Result<()> {
+    /// Creates the 3-slot shared ring for `target` at the compositor's canvas size, with one
+    /// consumer (the shape every existing caller uses). Existing rings for that target are retired
+    /// until their consumer releases the generation.
+    pub fn enable_shared_target(
+        &mut self,
+        target: CanvasTarget,
+        format: SharedPreviewFormat,
+    ) -> anyhow::Result<()> {
+        self.enable_shared_target_for(target, format, 1)
+    }
+
+    /// [`Self::enable_shared_target`] with a consumer count (`1..=4`): every consumer of the same
+    /// generation gets its own fence per slot. `1` is byte-for-byte today's protocol.
+    pub fn enable_shared_target_for(
+        &mut self,
+        target: CanvasTarget,
+        format: SharedPreviewFormat,
+        consumers: usize,
+    ) -> anyhow::Result<()> {
         #[cfg(windows)]
         {
             self.shared_preview_supported()
                 .map_err(anyhow::Error::msg)?;
             let generation = SHARED_PREVIEW_GENERATION.fetch_add(1, Ordering::Relaxed);
-            let ring =
-                SharedCanvasRing::new(&self.device, (self.width, self.height), format, generation)?;
-            if let Some(old) = self.shared_ring.take() {
-                self.shared_retired.push(old);
+            let ring = SharedCanvasRing::new(
+                &self.device,
+                (self.width, self.height),
+                format,
+                generation,
+                consumers,
+            )?;
+            if let Some(old) = self.shared_rings[target.index()].take() {
+                self.shared_retired.push(old.ring);
             }
             self.shared_retired.retain(|r| r.in_use());
             prune_retired_rings();
-            self.shared_ring = Some(ring);
-            self.shared_last = None;
-            self.shared_live = false;
+            self.shared_rings[target.index()] = Some(TargetRing { ring });
+            self.shared_last[target.index()] = None;
+            if self.shared_live == Some(target) {
+                self.shared_live = None;
+            }
             Ok(())
         }
         #[cfg(not(windows))]
         {
-            let _ = format;
+            let _ = (target, format, consumers);
             anyhow::bail!("shared preview requires Direct3D 12 on Windows")
         }
     }
 
-    /// Stops composing into the shared ring. A ring a consumer still holds stays alive.
-    pub fn disable_shared_preview(&mut self) {
+    /// Stops composing into `target`'s ring. A ring a consumer still holds stays alive.
+    pub fn disable_shared_target(&mut self, target: CanvasTarget) {
         #[cfg(windows)]
         {
-            if let Some(ring) = self.shared_ring.take() {
-                self.shared_retired.push(ring);
+            if let Some(old) = self.shared_rings[target.index()].take() {
+                self.shared_retired.push(old.ring);
             }
             self.shared_retired.retain(|r| r.in_use());
         }
-        self.shared_last = None;
-        self.shared_live = false;
+        self.shared_last[target.index()] = None;
+        if self.shared_live == Some(target) {
+            self.shared_live = None;
+        }
     }
 
-    /// Whether the next composition is the program picture destined for the shared ring.
+    /// Stops publishing the program target (the old single-target API).
+    pub fn disable_shared_preview(&mut self) {
+        self.disable_shared_target(CanvasTarget::Program);
+    }
+
+    /// Enables the program ring (the old single-target API).
+    pub fn enable_shared_preview(&mut self, format: SharedPreviewFormat) -> anyhow::Result<()> {
+        self.enable_shared_target(CanvasTarget::Program, format)
+    }
+
+    /// Routes the next composition to the program ring (the old single-target API).
     pub fn set_shared_preview_live(&mut self, on: bool) {
+        self.set_shared_target_live(on.then_some(CanvasTarget::Program));
+    }
+
+    /// Whether the next composition goes to `Some(target)`'s ring (or the private canvas for
+    /// `None`). A target without a ring is refused, so the caller keeps the private path.
+    pub fn set_shared_target_live(&mut self, target: Option<CanvasTarget>) {
         #[cfg(windows)]
         {
-            self.shared_live = on && self.shared_ring.is_some();
+            self.shared_live = target.filter(|t| self.shared_rings[t.index()].is_some());
         }
         #[cfg(not(windows))]
         {
-            let _ = on;
-            self.shared_live = false;
+            let _ = target;
+            self.shared_live = None;
         }
     }
 
+    /// Whether the next composition is destined for `target`'s ring.
+    pub fn shared_target_live(&self, target: CanvasTarget) -> bool {
+        self.shared_live == Some(target)
+    }
+
+    /// Whether the next composition is the program picture destined for the program ring.
     pub fn shared_preview_live(&self) -> bool {
-        self.shared_live
+        self.shared_live == Some(CanvasTarget::Program)
     }
 
-    /// Metadata of the last slot submitted to the shared ring.
+    /// Metadata of the last slot submitted to `target`'s ring.
+    pub fn shared_target(&self, target: CanvasTarget) -> Option<SharedPreview> {
+        self.shared_last[target.index()].clone()
+    }
+
+    /// Metadata of the last program slot (the old single-target API).
     pub fn shared_preview(&self) -> Option<SharedPreview> {
-        self.shared_last.clone()
+        self.shared_target(CanvasTarget::Program)
     }
 
-    /// VRAM held by the current shared ring, if enabled (three BGRA canvases).
-    pub fn shared_preview_vram(&self) -> Option<u64> {
+    /// VRAM held by `target`'s ring, if enabled (three canvases).
+    pub fn shared_target_vram(&self, target: CanvasTarget) -> Option<u64> {
         #[cfg(windows)]
         {
-            self.shared_ring.as_ref().map(SharedCanvasRing::vram_bytes)
+            self.shared_rings[target.index()]
+                .as_ref()
+                .map(|r| r.ring.vram_bytes())
         }
         #[cfg(not(windows))]
         {
+            let _ = target;
             None
         }
     }
 
-    /// Picks and stages the next shared slot before a submit. Disables shared mode if the ring
-    /// cannot stage its fence operations (for example a non-DX12 queue), so the private canvas is
-    /// used again instead of failing the frame.
+    /// VRAM held by the program ring, if enabled (the old single-target API).
+    pub fn shared_preview_vram(&self) -> Option<u64> {
+        self.shared_target_vram(CanvasTarget::Program)
+    }
+
+    /// Consumers `target`'s ring serves per generation (0 when it has no ring).
+    pub fn shared_target_consumers(&self, target: CanvasTarget) -> usize {
+        #[cfg(windows)]
+        {
+            self.shared_rings[target.index()]
+                .as_ref()
+                .map(|r| r.ring.consumers())
+                .unwrap_or(0)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = target;
+            0
+        }
+    }
+
+    /// Whether a window currently holds `target`'s ring. The engine's own publication hold does
+    /// not count: a target nobody displays must not compose.
+    pub fn shared_target_held(&self, target: CanvasTarget) -> bool {
+        #[cfg(windows)]
+        {
+            self.shared_rings[target.index()]
+                .as_ref()
+                .is_some_and(|r| r.ring.is_held())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = target;
+            false
+        }
+    }
+
+    /// Picks and stages the next shared slot of `target` before a submit. Disables that target if
+    /// the ring cannot stage its fence operations (for example a non-DX12 queue), so the private
+    /// canvas is used again instead of failing the frame.
     #[cfg(windows)]
-    fn begin_shared_frame(&mut self) -> Option<usize> {
-        let Some(ring) = self.shared_ring.as_mut() else {
-            self.shared_live = false;
+    fn begin_shared_frame(&mut self, target: CanvasTarget) -> Option<usize> {
+        let Some(ring) = self.shared_rings[target.index()].as_mut() else {
+            if self.shared_live == Some(target) {
+                self.shared_live = None;
+            }
             return None;
         };
-        match ring.prepare(&self.queue) {
+        match ring.ring.prepare(&self.queue) {
             Ok(slot) => Some(slot),
             Err(error) => {
-                log::error!("shared preview: {error:#}; falling back to the private canvas");
-                self.shared_live = false;
-                self.shared_last = None;
+                log::error!(
+                    "shared {} preview: {error:#}; falling back to the private canvas",
+                    target.as_str()
+                );
+                if self.shared_live == Some(target) {
+                    self.shared_live = None;
+                }
+                self.shared_last[target.index()] = None;
                 None
             }
         }
     }
 
     #[cfg(not(windows))]
-    fn begin_shared_frame(&mut self) -> Option<usize> {
-        self.shared_live = false;
+    fn begin_shared_frame(&mut self, target: CanvasTarget) -> Option<usize> {
+        let _ = target;
+        self.shared_live = None;
         None
     }
 
     /// The view the next composite draws into, and the shared texture if it is a ring slot.
     #[cfg(windows)]
-    fn shared_frame_targets(&self, slot: usize) -> (wgpu::TextureView, Option<wgpu::Texture>) {
-        let Some(ring) = self.shared_ring.as_ref() else {
+    fn shared_frame_targets(
+        &self,
+        target: CanvasTarget,
+        slot: usize,
+    ) -> (wgpu::TextureView, Option<wgpu::Texture>) {
+        let Some(existing) = self.shared_rings[target.index()].as_ref() else {
             return (self.target_view.clone(), None);
         };
         (
-            ring.slot_view(slot).clone(),
-            Some(ring.slot_texture(slot).clone()),
+            existing.ring.slot_view(slot).clone(),
+            Some(existing.ring.slot_texture(slot).clone()),
         )
     }
 
     #[cfg(not(windows))]
-    fn shared_frame_targets(&self, _slot: usize) -> (wgpu::TextureView, Option<wgpu::Texture>) {
+    fn shared_frame_targets(
+        &self,
+        _target: CanvasTarget,
+        _slot: usize,
+    ) -> (wgpu::TextureView, Option<wgpu::Texture>) {
         (self.target_view.clone(), None)
     }
 
@@ -2264,6 +2427,65 @@ pub struct DeviceTeardown {
     pub took_ms: u64,
 }
 
+/// Timestamp queries for a preview target's side render: two queries, one resolve, one read buffer
+/// mapped one frame late.
+struct SideTiming {
+    queries: wgpu::QuerySet,
+    resolve: wgpu::Buffer,
+    read: wgpu::Buffer,
+    done: Arc<AtomicUsize>,
+    mapped: bool,
+    period: f32,
+}
+
+impl SideTiming {
+    fn new(device: &wgpu::Device, period: f32) -> Self {
+        let queries = device.create_query_set(&wgpu::QuerySetDescriptor {
+            label: Some("preview pass time"),
+            ty: wgpu::QueryType::Timestamp,
+            count: 2,
+        });
+        let resolve = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("preview ts resolve"),
+            size: 16,
+            usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let read = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("preview ts read"),
+            size: 16,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let done = Arc::new(AtomicUsize::new(0));
+        Self {
+            queries,
+            resolve,
+            read,
+            done,
+            mapped: false,
+            period,
+        }
+    }
+
+    /// Reads the previous side frame's timestamps if the GPU finished them. Never waits.
+    fn take_ms(&mut self) -> Option<f32> {
+        if !self.mapped || self.done.load(Ordering::SeqCst) == 0 {
+            return None;
+        }
+        let mut out = None;
+        if let Ok(data) = self.read.slice(..).get_mapped_range() {
+            let t0 = u64::from_le_bytes(data[0..8].try_into().unwrap_or_default());
+            let t1 = u64::from_le_bytes(data[8..16].try_into().unwrap_or_default());
+            out = (t1 > t0).then(|| (t1 - t0) as f32 * self.period / 1_000_000.0);
+        }
+        self.read.unmap();
+        self.mapped = false;
+        self.done.store(0, Ordering::SeqCst);
+        out
+    }
+}
+
 pub struct GpuCompositor {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -2290,6 +2512,15 @@ pub struct GpuCompositor {
     width: u32,
     height: u32,
     cache: HashMap<usize, CachedTexture>,
+    /// Cache keys the last preview side render used. The side render evicts only its own stale
+    /// source textures, never the program's, and returns them to the spare pool for reuse.
+    side_used: Vec<usize>,
+    /// Shared GPU frames drawn by the last preview side render. Kept apart from the program's
+    /// `held` slots so a pane that composes while the program is idle cannot pin frames or release
+    /// the program's early.
+    side_held: Vec<Arc<ferrous_core::SharedFrame>>,
+    /// Set while a side render uploads its layers (see `texture_for`).
+    side_preparing: bool,
     /// Shared textures opened so far, by ring slot id; dropped when unused for a while.
     shared: HashMap<u64, SharedTex>,
     /// The precomposed static prefix (B4), and the pipeline that copies it into the canvas.
@@ -2346,6 +2577,13 @@ pub struct GpuCompositor {
     software: bool,
     /// Timestamp queries around the compositing pass, when supported.
     timing: Option<(wgpu::QuerySet, wgpu::Buffer, f32)>,
+    /// Timestamp queries around a preview target's side render, when supported. Read one side
+    /// frame late (a poll, never a wait), so measuring the pane never stalls the render thread.
+    side_timing: Option<SideTiming>,
+    /// Timestamp ticks per nanosecond (the query period), for [`SideTiming`].
+    timestamp_period: f32,
+    /// GPU time of the last preview side render that could be read, in milliseconds.
+    last_side_gpu_ms: Option<f32>,
     /// Collect GPU pass timestamps: query writes on the passes, then a resolve, copy, map and read
     /// when the frame is collected. Off by default, so a composition does no timestamp work unless
     /// a stats consumer is watching (see [`Self::set_timestamp_collection`]).
@@ -2399,16 +2637,19 @@ pub struct GpuCompositor {
     preview_generation: u64,
     /// The last composition drew the preview texture.
     preview_drawn: bool,
-    /// The shareable preview ring (Windows/DX12). Off unless the engine enables it.
+    /// The shareable preview rings, one per [`CanvasTarget`] (Windows/DX12). Off unless the engine
+    /// enables a target.
     #[cfg(windows)]
-    shared_ring: Option<SharedCanvasRing>,
+    shared_rings: [Option<TargetRing>; CanvasTarget::COUNT],
     /// Rings retired by a resize/disable, kept alive while a consumer still holds that generation.
     #[cfg(windows)]
     shared_retired: Vec<SharedCanvasRing>,
-    /// Metadata of the most recently submitted shared slot (published to the Qt shell).
-    shared_last: Option<SharedPreview>,
-    /// Compose the program picture into the shared ring. Only true around the program composition.
-    shared_live: bool,
+    /// Metadata of the most recently submitted shared slot, per target (published to the shell).
+    shared_last: [Option<SharedPreview>; CanvasTarget::COUNT],
+    /// The target the next composition goes to. `None` = the private canvas. Only ever
+    /// `Some(Program)` around the program composition; the preview target is composed by
+    /// [`GpuCompositor::compose_side`], which does not go through `record`.
+    shared_live: Option<CanvasTarget>,
     /// NV12 buffers handed out recently, reused once their frames are dropped (a 1440p frame is
     /// 5.5 MB: a fresh one every frame meant hundreds of MB/s of new memory for the OS to zero).
     nv12_pool: Vec<Arc<Vec<u8>>>,
@@ -2430,8 +2671,10 @@ impl Drop for GpuCompositor {
         // The render thread can be restarted (a settings apply). Hand the shared rings to the
         // process-wide keeper so a Qt frame that still holds a generation can finish sampling.
         let mut rings = std::mem::take(&mut self.shared_retired);
-        if let Some(ring) = self.shared_ring.take() {
-            rings.push(ring);
+        for target in CanvasTarget::ALL {
+            if let Some(existing) = self.shared_rings[target.index()].take() {
+                rings.push(existing.ring);
+            }
         }
         if !rings.is_empty() {
             keep_retired_rings(rings);
@@ -2699,6 +2942,7 @@ impl GpuCompositor {
         let align = u64::from(device.limits().min_uniform_buffer_offset_alignment).max(1);
         let ubo_stride = (std::mem::size_of::<Params>() as u64).div_ceil(align) * align;
         let ubo = params_buffer(&device, ubo_stride, 8);
+        let timestamp_period = queue.get_timestamp_period();
         // `FERROUS_GPU_STATS` is read once here, never on the hot path. The same cached flag starts
         // timestamp collection on, so an env-driven stats consumer needs no extra wiring; the
         // engine mirrors its own cached flag into the compositors so a dock can turn it on and off.
@@ -2723,6 +2967,9 @@ impl GpuCompositor {
             width,
             height,
             cache: HashMap::new(),
+            side_used: Vec::new(),
+            side_held: Vec::new(),
+            side_preparing: false,
             shared: HashMap::new(),
             prefix: None,
             prefix_pass: None,
@@ -2751,6 +2998,9 @@ impl GpuCompositor {
             adapter_name,
             software,
             timing,
+            side_timing: None,
+            timestamp_period,
+            last_side_gpu_ms: None,
             timestamp_collection: gpu_stats_log,
             last_gpu_ms: None,
             perf_pass_ms: None,
@@ -2777,11 +3027,11 @@ impl GpuCompositor {
             preview_generation: 0,
             preview_drawn: false,
             #[cfg(windows)]
-            shared_ring: None,
+            shared_rings: [None, None],
             #[cfg(windows)]
             shared_retired: Vec::new(),
-            shared_last: None,
-            shared_live: false,
+            shared_last: [None, None],
+            shared_live: None,
             nv12_pool: Vec::new(),
             target_view,
             pipe: PipelineCounters::default(),
@@ -3055,8 +3305,8 @@ impl GpuCompositor {
             anyhow::bail!("the compositor has an in-process encoder attached");
         }
         #[cfg(windows)]
-        if self.shared_ring.is_some() {
-            anyhow::bail!("the shared preview ring is attached");
+        if self.shared_rings.iter().any(Option::is_some) {
+            anyhow::bail!("a shared preview ring is attached");
         }
         // Finish what is in flight before the read-back slots and the canvas disappear.
         self.discard_pending();
@@ -3135,8 +3385,10 @@ impl GpuCompositor {
         self.layer_binds.clear();
         self.spare.clear();
         self.spare_yuv.clear();
-        self.shared_last = None;
-        self.shared_live = false;
+        self.side_used.clear();
+        self.side_held.clear();
+        self.shared_last = [None, None];
+        self.shared_live = None;
         self.perf_pass_ms = None;
         self.perf_yuv_ms = None;
         self.yuv_timed_now = 0;
@@ -3363,7 +3615,11 @@ impl GpuCompositor {
             if let Some(f) = shared.fence {
                 self.wait_for_capture(f);
             }
-            self.held[0].push(shared.clone());
+            if self.side_preparing {
+                self.side_held.push(shared.clone());
+            } else {
+                self.held[0].push(shared.clone());
+            }
             return SHARED_KEY + shared.id as usize;
         }
         if let Some(nv12) = frame.src_nv12.as_ref() {
@@ -3708,43 +3964,82 @@ impl GpuCompositor {
     /// on a miss those layers are re-precomposed into the cache. The returned flag says whether
     /// [`Self::record`] must draw the cached prefix. `None`/any doubt means full compose.
     fn prepare(&mut self, layers: &[Layer<'_>]) -> (Vec<DrawnLayer>, bool) {
-        self.frames += 1;
-        self.yuv_timed_now = 0;
-        self.held.swap(0, 1);
-        self.held[0].clear();
+        self.prepare_mode(layers, false)
+    }
+
+    /// [`Self::prepare`] for the preview target's side render.
+    ///
+    /// Uploads and filters `layers` exactly as the program path does, but leaves everything the
+    /// program decides from *its* layers alone: the static-prefix cache and its counters, the B3
+    /// damage plan, the last-layer history, and the cache eviction that would drop the program's
+    /// source textures. The only counters that move are the ones for work actually done
+    /// (`compose_passes`, `layer_draws`, `filter_passes`).
+    fn prepare_side(&mut self, layers: &[Layer<'_>]) -> (Vec<DrawnLayer>, bool) {
+        // The side render holds only its own frames; the program's stay pinned until their next
+        // program frame, as before.
+        self.side_held.clear();
+        self.side_preparing = true;
+        let out = self.prepare_mode(layers, true);
+        self.side_preparing = false;
+        out
+    }
+
+    fn prepare_mode(&mut self, layers: &[Layer<'_>], side: bool) -> (Vec<DrawnLayer>, bool) {
+        if !side {
+            self.frames += 1;
+            self.yuv_timed_now = 0;
+            // Hand the previous composition's shared frames back to the capture once the next
+            // program frame starts. A side render must not release them early: the program's submit
+            // may still be reading them.
+            self.held.swap(0, 1);
+            self.held[0].clear();
+        }
         let frames = self.frames;
         self.shared.retain(|_, t| frames - t.last_used < 240);
         #[cfg(windows)]
         self.fences.retain(|_, (_, used)| frames - *used < 240);
 
         // Static prefix (B4). Decide before touching textures, so a hit costs nothing for the
-        // cached layers. Any doubt drops the cache before anything is drawn.
-        let plan = self.prefix_plan(layers);
+        // cached layers. Any doubt drops the cache before anything is drawn. A side render is
+        // always a full draw and never reads or rebuilds the program's cache.
+        let plan = if side {
+            PrefixPlan::None
+        } else {
+            self.prefix_plan(layers)
+        };
         let (prefix_len, build) = match plan {
             PrefixPlan::Hit(n) => (n, false),
             PrefixPlan::Build(n) => (n, true),
             PrefixPlan::None => (0, false),
         };
-        if !matches!(plan, PrefixPlan::Hit(_)) {
-            self.prefix = None;
+        if !side {
+            if !matches!(plan, PrefixPlan::Hit(_)) {
+                self.prefix = None;
+            }
+            match plan {
+                PrefixPlan::Hit(_) => self.pipe.prefix_hits += 1,
+                PrefixPlan::Build(_) | PrefixPlan::None => self.pipe.prefix_misses += 1,
+            }
+            self.prefix_layers_gauge = if matches!(plan, PrefixPlan::None) {
+                0
+            } else {
+                prefix_len as u64
+            };
         }
-        match plan {
-            PrefixPlan::Hit(_) => self.pipe.prefix_hits += 1,
-            PrefixPlan::Build(_) | PrefixPlan::None => self.pipe.prefix_misses += 1,
-        }
-        self.prefix_layers_gauge = if matches!(plan, PrefixPlan::None) {
-            0
-        } else {
-            prefix_len as u64
-        };
         // B3: decide the tile plan from the *previous* frame's layers before replacing them. This
-        // also counts the frame as a full fallback when tiling isn't safe.
-        let mut tile = self.damage_plan(layers, plan);
+        // also counts the frame as a full fallback when tiling isn't safe. A side render neither
+        // reads nor consumes the program's plan.
+        let mut tile = if side {
+            TilePlan::default()
+        } else {
+            self.damage_plan(layers, plan)
+        };
         // D1-B: a frame that will be composed into a rotating encoder slot cannot reuse tiles (the
         // slot does not hold last frame's picture), so it is a full compose. Decided here, where the
         // damage counters are, even if the slot turns out to be busy and the copy path is used.
         #[cfg(windows)]
-        if self.slot_shared
+        if !side
+            && self.slot_shared
             && self.encode_pts.is_some()
             && !self.want_bgra
             && self.preview_size().is_none()
@@ -3754,21 +4049,23 @@ impl GpuCompositor {
             tile.tile = false;
             tile.wanted = false;
         }
-        self.pipe.damage_canvas_tiles_sum += u64::from(tile.total);
-        if tile.tile {
-            self.pipe.damage_tile_frames += 1;
-            self.pipe.damage_tiles_drawn += tile.tiles.len() as u64;
-        } else {
-            self.pipe.damage_full_fallbacks += 1;
-            self.pipe.damage_tiles_drawn += u64::from(tile.total);
-            self.pipe.damage_fallback_tiles += u64::from(tile.total);
+        if !side {
+            self.pipe.damage_canvas_tiles_sum += u64::from(tile.total);
+            if tile.tile {
+                self.pipe.damage_tile_frames += 1;
+                self.pipe.damage_tiles_drawn += tile.tiles.len() as u64;
+            } else {
+                self.pipe.damage_full_fallbacks += 1;
+                self.pipe.damage_tiles_drawn += u64::from(tile.total);
+                self.pipe.damage_fallback_tiles += u64::from(tile.total);
+            }
+            // Remember this frame for the next prefix decision (it holds the frames, so a freed
+            // buffer's address can't be mistaken for the same picture).
+            self.last_layers.clear();
+            self.last_layers
+                .extend(layers.iter().map(PrefixLayerKey::of));
+            self.tile_plan = tile;
         }
-        // Remember this frame for the next prefix decision (it holds the frames, so a freed
-        // buffer's address can't be mistaken for the same picture).
-        self.last_layers.clear();
-        self.last_layers
-            .extend(layers.iter().map(PrefixLayerKey::of));
-        self.tile_plan = tile;
 
         // On a hit the prefix layers are not drawn or filtered, but their source textures are kept
         // alive (so a later transform change does not have to upload them again). On a build they
@@ -3819,28 +4116,58 @@ impl GpuCompositor {
             })
             .collect();
         // Frames no longer in the scene: their textures go to the spare list. Prefix layers count as
-        // present even on a hit, so their textures stay for the next invalidation.
-        let gone: Vec<usize> = self
-            .cache
-            .keys()
-            .filter(|k| !keys.contains(&Some(**k)))
-            .copied()
-            .collect();
-        for k in gone {
-            if let Some(c) = self.cache.remove(&k) {
-                match c.yuv {
-                    Some(set) => {
-                        if self.spare_yuv.len() < SPARE_TEXTURES {
-                            self.spare_yuv.push(set);
+        // present even on a hit, so their textures stay for the next invalidation. A side render
+        // draws a different scene, so it evicts only the textures *it* used last time (never the
+        // program's) and puts them in the spare pool for its own reuse.
+        let evict = |cache: &mut HashMap<usize, CachedTexture>,
+                     spare: &mut Vec<((u32, u32), wgpu::Texture, wgpu::TextureView)>,
+                     spare_yuv: &mut Vec<YuvSet>,
+                     stale: &[usize]| {
+            for k in stale {
+                if let Some(c) = cache.remove(k) {
+                    match c.yuv {
+                        Some(set) => {
+                            if spare_yuv.len() < SPARE_TEXTURES {
+                                spare_yuv.push(set);
+                            }
                         }
-                    }
-                    None => {
-                        if self.spare.len() < SPARE_TEXTURES {
-                            self.spare.push((c.size, c.texture, c.view));
+                        None => {
+                            if spare.len() < SPARE_TEXTURES {
+                                spare.push((c.size, c.texture, c.view));
+                            }
                         }
                     }
                 }
             }
+        };
+        if side {
+            let used: Vec<usize> = keys
+                .iter()
+                .flatten()
+                .copied()
+                .filter(|k| *k < SHARED_KEY)
+                .collect();
+            let stale: Vec<usize> = self
+                .side_used
+                .iter()
+                .copied()
+                .filter(|k| !used.contains(k))
+                .collect();
+            evict(
+                &mut self.cache,
+                &mut self.spare,
+                &mut self.spare_yuv,
+                &stale,
+            );
+            self.side_used = used;
+        } else {
+            let gone: Vec<usize> = self
+                .cache
+                .keys()
+                .filter(|k| !keys.contains(&Some(**k)))
+                .copied()
+                .collect();
+            evict(&mut self.cache, &mut self.spare, &mut self.spare_yuv, &gone);
         }
 
         // Video filters run as passes over each filtered layer's texture, before the composite pass
@@ -4401,7 +4728,7 @@ impl GpuCompositor {
         want_nv12: bool,
     ) -> Option<(usize, ferrous_nvenc::fabric::Pending)> {
         if !self.slot_shared
-            || self.shared_live
+            || self.shared_live.is_some()
             || self.encode_pts.is_none()
             || self.want_bgra
             || want_nv12
@@ -4446,8 +4773,8 @@ impl GpuCompositor {
         // tile compose always draws into the persistent canvas and copies it out instead.
         let target_needed =
             self.want_bgra || nv12 || preview.is_some() || self.encode_pts.is_some();
-        let shared_slot = if self.shared_live {
-            self.begin_shared_frame()
+        let shared_slot = if self.shared_live == Some(CanvasTarget::Program) {
+            self.begin_shared_frame(CanvasTarget::Program)
         } else {
             None
         };
@@ -4458,7 +4785,7 @@ impl GpuCompositor {
         // With the shared preview, keep composing into the persistent canvas when this frame is
         // tile-safe (so the next frame can tile). Otherwise a full compose draws straight into the
         // rotating ring slot, as it always has.
-        let compose_to_canvas = tile_mode || (tile.wanted && self.shared_live);
+        let compose_to_canvas = tile_mode || (tile.wanted && self.shared_live.is_some());
         let composed_to_slot = slot_target.is_some();
         let (view, shared_texture) = match slot_target {
             // D1-B: the composite pass writes the group's slot; feed_encoders only signals its fence.
@@ -4472,7 +4799,7 @@ impl GpuCompositor {
             Some(()) => (self.target_view.clone(), None),
             None if compose_to_canvas => (self.target_view.clone(), None),
             None => match shared_slot {
-                Some(slot) => self.shared_frame_targets(slot),
+                Some(slot) => self.shared_frame_targets(CanvasTarget::Program, slot),
                 None => (self.target_view.clone(), None),
             },
         };
@@ -4532,10 +4859,9 @@ impl GpuCompositor {
             // because the shared texture is not a COPY_DST and never leaves the render state the
             // ring's fence hand-off expects).
             if let Some(shared) = shared_slot {
-                if let Some(slot_view) = self
-                    .shared_ring
+                if let Some(slot_view) = self.shared_rings[CanvasTarget::Program.index()]
                     .as_ref()
-                    .map(|ring| ring.slot_view(shared).clone())
+                    .map(|target| target.ring.slot_view(shared).clone())
                 {
                     self.blit_canvas_to(&mut enc, &slot_view);
                     self.pipe.canvas_copies += 1;
@@ -4708,8 +5034,8 @@ impl GpuCompositor {
             }
         }
         if let Some(slot) = shared_slot {
-            if let Some(ring) = self.shared_ring.as_mut() {
-                self.shared_last = Some(ring.publish(slot));
+            if let Some(target) = self.shared_rings[CanvasTarget::Program.index()].as_mut() {
+                self.shared_last[CanvasTarget::Program.index()] = Some(target.ring.publish(slot));
             }
         }
 
@@ -4763,6 +5089,128 @@ impl GpuCompositor {
         tile.runs.clear();
         tile.tile = tile_mode;
         self.tile_plan = tile;
+    }
+
+    /// Draws `layers` into the next slot of `target`'s ring and publishes it, as a **side render**:
+    /// a full compose into the ring slot with its own submit. It does not read back, does not touch
+    /// the program's persistent canvas, memo, pipeline slots, damage plan, prefix cache, timestamps
+    /// or encoder groups, and changes none of the program's counters (only the passes it really
+    /// draws are counted).
+    ///
+    /// Returns `None` when `target` has no ring, or when the ring can no longer stage its fences
+    /// (the target is then disabled and the caller falls back to whatever it did before).
+    pub fn compose_side(
+        &mut self,
+        target: CanvasTarget,
+        layers: &[Layer<'_>],
+    ) -> Option<SharedPreview> {
+        #[cfg(windows)]
+        {
+            // No ring: nothing to compose into (the caller keeps its CPU path).
+            self.shared_rings[target.index()].as_ref()?;
+            // Upload and filter first: `prepare_side` may submit the filter encoder, and the ring's
+            // signal must stay attached to the submit that writes the slot.
+            let (groups, _draw_prefix) = self.prepare_side(layers);
+            let slot = self.begin_shared_frame(target)?;
+            let view = self.shared_rings[target.index()]
+                .as_ref()?
+                .ring
+                .slot_view(slot)
+                .clone();
+            self.record_side(&groups, &view);
+            let published = self.shared_rings[target.index()]
+                .as_mut()?
+                .ring
+                .publish(slot);
+            self.shared_last[target.index()] = Some(published.clone());
+            Some(published)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (target, layers);
+            None
+        }
+    }
+
+    /// The composite pass of a side render: clear the slot, draw every layer, submit. No prefix
+    /// quad (a side render is always a full draw), no tiles, no read-backs. Its GPU time is measured
+    /// only while a stats consumer is watching (`timestamps_on`), the same rule the program pass
+    /// follows: with collection off the pass records no query, resolve, copy, map or poll.
+    fn record_side(&mut self, groups: &[DrawnLayer], view: &wgpu::TextureView) {
+        let measure = self.timestamps_on();
+        if measure {
+            if self.side_timing.is_none() {
+                self.side_timing = Some(SideTiming::new(&self.device, self.timestamp_period));
+            }
+            if let Some(ms) = self.side_timing.as_mut().and_then(SideTiming::take_ms) {
+                self.last_side_gpu_ms = Some(ms);
+            }
+        }
+        self.pipe.compose_passes += 1;
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        let mut drawn = 0u64;
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("preview composite"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                timestamp_writes: self.side_timing.as_ref().map(|t| {
+                    wgpu::RenderPassTimestampWrites {
+                        query_set: &t.queries,
+                        beginning_of_pass_write_index: Some(0),
+                        end_of_pass_write_index: Some(1),
+                    }
+                }),
+                ..Default::default()
+            });
+            let mut current = usize::MAX;
+            for (i, layer) in groups.iter().enumerate() {
+                if layer.blend != current {
+                    pass.set_pipeline(&self.pipelines[layer.blend]);
+                    current = layer.blend;
+                }
+                pass.set_bind_group(0, &layer.bind, &[(i as u64 * self.ubo_stride) as u32]);
+                pass.draw(0..4, 0..1);
+            }
+            drawn += groups.len() as u64;
+        }
+        let measured = self
+            .side_timing
+            .as_ref()
+            .filter(|_| measure)
+            .map(|t| (&t.queries, &t.resolve, &t.read));
+        if let Some((queries, resolve, read)) = measured {
+            enc.resolve_query_set(queries, 0..2, resolve, 0);
+            enc.copy_buffer_to_buffer(resolve, 0, read, 0, 16);
+        }
+        self.pipe.layer_draws += drawn;
+        let _ = self.queue.submit([enc.finish()]);
+        if let Some(timing) = self.side_timing.as_mut().filter(|_| measure) {
+            if !timing.mapped {
+                let flag = timing.done.clone();
+                timing
+                    .read
+                    .slice(..)
+                    .map_async(wgpu::MapMode::Read, move |_| {
+                        flag.fetch_add(1, Ordering::SeqCst);
+                    });
+                timing.mapped = true;
+            }
+            // A poll, not a wait: the timestamp read lands on a later side render.
+            let _ = self.device.poll(wgpu::PollType::Poll);
+        }
+    }
+
+    /// GPU time of the most recent preview side render that could be read (milliseconds).
+    pub fn last_side_gpu_ms(&self) -> Option<f32> {
+        self.last_side_gpu_ms
     }
 
     /// Copies the persistent canvas into `dst` (a shared-preview ring slot) with one full-screen
@@ -9194,7 +9642,11 @@ mod shared_preview_tests {
         meta3
             .slot_acquired
             .fetch_max(meta3.signal_value, std::sync::atomic::Ordering::AcqRel);
-        let waits = compositor.shared_ring.as_ref().expect("ring").wait_count();
+        let waits = compositor.shared_rings[CanvasTarget::Program.index()]
+            .as_ref()
+            .map(|t| &t.ring)
+            .expect("ring")
+            .wait_count();
         assert!(
             waits >= 1,
             "producer did not wait for the consumer's free value"
@@ -9256,7 +9708,10 @@ mod shared_preview_tests {
             compositor
                 .enable_shared_preview(SharedPreviewFormat::Bgra8)
                 .expect("shared ring");
-            let ring = compositor.shared_ring.as_ref().expect("ring");
+            let ring = compositor.shared_rings[CanvasTarget::Program.index()]
+                .as_ref()
+                .map(|t| &t.ring)
+                .expect("ring");
             generations.push(ring.generation());
             if leased {
                 let held = ring.lifetime();
@@ -9312,5 +9767,400 @@ mod shared_preview_tests {
                 );
             }
         }
+    }
+
+    fn layer_of(frame: &VideoFrame) -> Layer<'_> {
+        Layer {
+            frame,
+            transform: Transform::default(),
+            filters: &[],
+        }
+    }
+
+    /// Two targets on one compositor: each publishes its own scene into its own ring under its own
+    /// generation, and reading one back does not disturb the other. This is the program/pane
+    /// independence the studio pane relies on.
+    #[test]
+    fn two_targets_publish_their_own_scene_and_generation() {
+        let Some((adapter, device, queue)) = preview_test_device("ferrous-two-targets") else {
+            return;
+        };
+        let mut compositor = match GpuCompositor::from_device(&adapter, device, queue, W, H, false)
+        {
+            Ok(compositor) => compositor,
+            Err(error) => {
+                eprintln!("skip two-target test: {error:#}");
+                return;
+            }
+        };
+        if compositor.shared_preview_supported().is_err() {
+            eprintln!("skip two-target test: not Direct3D 12");
+            return;
+        }
+        compositor
+            .enable_shared_target(CanvasTarget::Program, SharedPreviewFormat::Bgra8)
+            .expect("program ring");
+        compositor
+            .enable_shared_target_for(CanvasTarget::Preview, SharedPreviewFormat::Bgra8, 2)
+            .expect("preview ring");
+        assert_eq!(compositor.shared_target_consumers(CanvasTarget::Preview), 2);
+        assert_eq!(compositor.shared_target_consumers(CanvasTarget::Program), 1);
+
+        // The program target: the known pattern (top-left is red).
+        let program = pattern_frame(16);
+        compositor.set_shared_preview_live(true);
+        let _ = compositor.compose_into(&[layer_of(&program)], Vec::new(), false);
+        compositor.set_shared_target_live(None);
+        let program_meta = compositor
+            .shared_target(CanvasTarget::Program)
+            .expect("program publication");
+
+        // The preview target: a solid colour through the side render.
+        let preview_frame = VideoFrame::solid(W, H, [30, 60, 90, 255]);
+        let preview_meta = compositor
+            .compose_side(CanvasTarget::Preview, &[layer_of(&preview_frame)])
+            .expect("preview publication");
+        assert_ne!(
+            preview_meta.generation, program_meta.generation,
+            "every target holds its own generation"
+        );
+        assert_eq!(preview_meta.consumers, 2);
+        assert_eq!(preview_meta.consumer_index, 0);
+        assert_eq!(
+            compositor
+                .shared_target(CanvasTarget::Program)
+                .expect("program publication")
+                .generation,
+            program_meta.generation,
+            "a preview compose does not replace the program publication"
+        );
+
+        let luid = luid_from_i64(program_meta.luid);
+        let read = |meta: &SharedPreview| {
+            let reader = D3d11Readback::new(
+                luid,
+                HANDLE(meta.handle as *mut _),
+                HANDLE(meta.fence_handle as *mut _),
+            )
+            .expect("open the published ring on D3D11");
+            let (pitch, data) = reader.read(meta.signal_value).expect("read the slot");
+            let px = D3d11Readback::pixel(&data, pitch, 4, 4).to_vec();
+            reader
+                .release(meta.free_value)
+                .expect("signal the slot free");
+            px
+        };
+        assert_eq!(
+            read(&program_meta),
+            [0, 0, 255, 255],
+            "the program ring holds the program scene (red)"
+        );
+        assert_eq!(
+            read(&preview_meta),
+            [30, 60, 90, 255],
+            "the preview ring holds the preview scene (its own compose)"
+        );
+    }
+
+    /// The invariant that keeps the program honest: a preview side render moves only the passes it
+    /// really draws. Read-backs, canvas copies, damage/prefix decisions and the program picture are
+    /// untouched.
+    #[test]
+    fn a_preview_compose_leaves_the_program_picture_and_counters_alone() {
+        let Some((adapter, device, queue)) = preview_test_device("ferrous-side-render") else {
+            return;
+        };
+        let mut compositor = match GpuCompositor::from_device(&adapter, device, queue, W, H, false)
+        {
+            Ok(compositor) => compositor,
+            Err(error) => {
+                eprintln!("skip side-render test: {error:#}");
+                return;
+            }
+        };
+        if compositor.shared_preview_supported().is_err() {
+            eprintln!("skip side-render test: not Direct3D 12");
+            return;
+        }
+        compositor
+            .enable_shared_target(CanvasTarget::Program, SharedPreviewFormat::Bgra8)
+            .expect("program ring");
+        compositor
+            .enable_shared_target(CanvasTarget::Preview, SharedPreviewFormat::Bgra8)
+            .expect("preview ring");
+
+        let program = pattern_frame(8);
+        compositor.set_shared_preview_live(true);
+        let first = compositor.compose_into(&[layer_of(&program)], Vec::new(), false);
+        compositor.set_shared_target_live(None);
+        assert_eq!(first.data.len(), (W * H * 4) as usize);
+        let before = compositor.take_pipeline_counters();
+        assert!(
+            before.compose_passes >= 1,
+            "the program composition was counted before the side render"
+        );
+
+        let preview_frame = VideoFrame::solid(W, H, [200, 10, 20, 255]);
+        let meta = compositor
+            .compose_side(CanvasTarget::Preview, &[layer_of(&preview_frame)])
+            .expect("preview publication");
+        assert!(meta.signal_value >= 1);
+        let after = compositor.take_pipeline_counters();
+
+        assert_eq!(
+            after.compose_passes, 1,
+            "exactly the preview's one pass (the program's passes were taken already)"
+        );
+        assert_eq!(after.readbacks, 0, "no read-back");
+        assert_eq!(after.bgra_readbacks, 0);
+        assert_eq!(after.canvas_copies, 0);
+        assert_eq!(after.nv12_passes, 0);
+        assert_eq!(after.damage_full_fallbacks, 0);
+        assert_eq!(after.damage_tile_frames, 0);
+        assert_eq!(after.prefix_hits, 0);
+        assert_eq!(after.prefix_misses, 0);
+
+        // The program still draws its own scene, unchanged, after the side render.
+        compositor.set_shared_preview_live(true);
+        let again = compositor.compose_into(&[layer_of(&program)], Vec::new(), false);
+        compositor.set_shared_target_live(None);
+        assert_eq!(
+            again.data, first.data,
+            "the program picture is bit-identical after a preview compose"
+        );
+    }
+
+    /// The fence protocol with a consumer count. One consumer behaves exactly as before (a slot it
+    /// frees is reused with no wait); with two, a slot stays held until *both* consumers signal it
+    /// free, so the producer stages a GPU wait instead of overwriting a texture a window samples.
+    #[test]
+    fn a_second_consumer_keeps_a_slot_held_until_it_signals_free() {
+        let Some((adapter, device, queue)) = preview_test_device("ferrous-consumers") else {
+            return;
+        };
+        let mut compositor = match GpuCompositor::from_device(&adapter, device, queue, W, H, false)
+        {
+            Ok(compositor) => compositor,
+            Err(error) => {
+                eprintln!("skip consumer-count test: {error:#}");
+                return;
+            }
+        };
+        if compositor.shared_preview_supported().is_err() {
+            eprintln!("skip consumer-count test: not Direct3D 12");
+            return;
+        }
+        compositor
+            .enable_shared_target(CanvasTarget::Program, SharedPreviewFormat::Bgra8)
+            .expect("one-consumer ring");
+        compositor
+            .enable_shared_target_for(CanvasTarget::Preview, SharedPreviewFormat::Bgra8, 2)
+            .expect("two-consumer ring");
+        let frame = VideoFrame::solid(W, H, [12, 34, 56, 255]);
+        let mut readers: HashMap<(u64, u32), D3d11Readback> = HashMap::new();
+        let mut read_and_free = |meta: &SharedPreview| {
+            let reader = readers
+                .entry((meta.generation, meta.slot))
+                .or_insert_with(|| {
+                    D3d11Readback::new(
+                        luid_from_i64(meta.luid),
+                        HANDLE(meta.handle as *mut _),
+                        HANDLE(meta.fence_handle as *mut _),
+                    )
+                    .expect("open consumer 0's fence")
+                });
+            reader.read(meta.signal_value).expect("wait for the frame");
+            reader.release(meta.free_value).expect("signal free");
+        };
+
+        // One consumer: acquire and free every frame, so no slot is ever still in use.
+        for _ in 0..6 {
+            let meta = compositor
+                .compose_side(CanvasTarget::Program, &[layer_of(&frame)])
+                .expect("publication");
+            meta.slot_acquired
+                .fetch_max(meta.signal_value, Ordering::SeqCst);
+            read_and_free(&meta);
+        }
+        let program_waits = compositor.shared_rings[CanvasTarget::Program.index()]
+            .as_ref()
+            .expect("program ring")
+            .ring
+            .wait_count();
+        assert_eq!(
+            program_waits, 0,
+            "a consumer that frees its slot is never waited on"
+        );
+
+        // Two consumers: consumer 0 frees, consumer 1 acquires and never frees. After three slots
+        // the producer must wait for consumer 1 before reusing one.
+        let mut first_round: Vec<SharedPreview> = Vec::new();
+        let mut second_readers: HashMap<(u64, u32), D3d11Readback> = HashMap::new();
+        for _ in 0..3 {
+            let meta = compositor
+                .compose_side(CanvasTarget::Preview, &[layer_of(&frame)])
+                .expect("publication");
+            meta.slot_acquired
+                .fetch_max(meta.signal_value, Ordering::SeqCst);
+            let second = meta.for_consumer(1).expect("consumer 1 view");
+            second
+                .slot_acquired
+                .fetch_max(second.signal_value, Ordering::SeqCst);
+            read_and_free(&meta);
+            first_round.push(meta);
+        }
+        // The fourth frame reuses slot 0 and stages a wait on consumer 1's fence. Do not read it
+        // yet: the queue is waiting, and reading would block the test.
+        let fourth = compositor
+            .compose_side(CanvasTarget::Preview, &[layer_of(&frame)])
+            .expect("publication");
+        fourth
+            .slot_acquired
+            .fetch_max(fourth.signal_value, Ordering::SeqCst);
+        assert_eq!(fourth.slot, 0, "the round-robin came back to slot 0");
+        // Let consumer 1 finish with the three slots it holds, from its own fence, the way a second
+        // window would: this is what the staged wait is waiting for.
+        for meta in &first_round {
+            let second = meta.for_consumer(1).expect("consumer 1 view");
+            let reader = second_readers
+                .entry((meta.generation, meta.slot))
+                .or_insert_with(|| {
+                    D3d11Readback::new(
+                        luid_from_i64(meta.luid),
+                        HANDLE(meta.handle as *mut _),
+                        HANDLE(second.fence_handle as *mut _),
+                    )
+                    .expect("open consumer 1's fence")
+                });
+            reader
+                .release(meta.free_value)
+                .expect("signal consumer 1 free");
+        }
+        read_and_free(&fourth);
+        let preview_waits = compositor.shared_rings[CanvasTarget::Preview.index()]
+            .as_ref()
+            .expect("preview ring")
+            .ring
+            .wait_count();
+        assert!(
+            preview_waits > 0,
+            "a slot consumer 1 still holds is not overwritten without a wait"
+        );
+    }
+
+    /// A rebuild (a new compositor and device, the shape a device loss takes) republishes every
+    /// target under a new generation. A generation a consumer still holds stays alive until the
+    /// consumer releases it, and then goes.
+    #[test]
+    fn a_rebuild_republishes_both_targets_and_retires_the_held_generations() {
+        let Some((adapter, device, queue)) = preview_test_device("ferrous-rebuild-before") else {
+            return;
+        };
+        let mut before = match GpuCompositor::from_device(&adapter, device, queue, W, H, true) {
+            Ok(compositor) => compositor,
+            Err(error) => {
+                eprintln!("skip rebuild test: {error:#}");
+                return;
+            }
+        };
+        if before.shared_preview_supported().is_err() {
+            eprintln!("skip rebuild test: not Direct3D 12");
+            return;
+        }
+        let frame = VideoFrame::solid(W, H, [1, 2, 3, 255]);
+        for target in CanvasTarget::ALL {
+            before
+                .enable_shared_target(target, SharedPreviewFormat::Bgra8)
+                .expect("ring");
+        }
+        before.set_shared_preview_live(true);
+        let _ = before.compose_into(&[layer_of(&frame)], Vec::new(), false);
+        before.set_shared_target_live(None);
+        let _ = before
+            .compose_side(CanvasTarget::Preview, &[layer_of(&frame)])
+            .expect("preview publication");
+        let old_program = before
+            .shared_target(CanvasTarget::Program)
+            .expect("program publication");
+        let old_preview = before
+            .shared_target(CanvasTarget::Preview)
+            .expect("preview publication");
+        // A consumer's lease on the program generation survives the compositor.
+        let held = before.shared_rings[CanvasTarget::Program.index()]
+            .as_ref()
+            .expect("program ring")
+            .ring
+            .lifetime();
+        held.consumer_acquire();
+        drop(before);
+
+        let Some((adapter, device, queue)) = preview_test_device("ferrous-rebuild-after") else {
+            held.consumer_release();
+            return;
+        };
+        let mut after = match GpuCompositor::from_device(&adapter, device, queue, W, H, false) {
+            Ok(compositor) => compositor,
+            Err(error) => {
+                eprintln!("skip rebuild test: {error:#}");
+                held.consumer_release();
+                return;
+            }
+        };
+        for target in CanvasTarget::ALL {
+            after
+                .enable_shared_target(target, SharedPreviewFormat::Bgra8)
+                .expect("new ring");
+        }
+        after.set_shared_preview_live(true);
+        let _ = after.compose_into(&[layer_of(&frame)], Vec::new(), false);
+        after.set_shared_target_live(None);
+        let _ = after
+            .compose_side(CanvasTarget::Preview, &[layer_of(&frame)])
+            .expect("preview publication");
+        let new_program = after
+            .shared_target(CanvasTarget::Program)
+            .expect("program publication");
+        let new_preview = after
+            .shared_target(CanvasTarget::Preview)
+            .expect("preview publication");
+        assert!(
+            new_program.generation > old_program.generation,
+            "the program target moved to a new generation"
+        );
+        assert!(
+            new_preview.generation > old_preview.generation,
+            "the preview target moved to a new generation"
+        );
+
+        let kept = retired_shared_rings();
+        assert!(
+            kept.iter()
+                .any(|r| r.generation == old_program.generation && r.users >= 1),
+            "the held program generation is kept: {kept:?}"
+        );
+        held.consumer_release();
+        let kept = prune_retired_shared_rings();
+        assert!(
+            !kept.iter().any(|r| r.generation == old_program.generation),
+            "the released generation is freed: {kept:?}"
+        );
+    }
+
+    /// No ring on the CPU backend: the caller must keep its CPU path, and the engine must not claim
+    /// a preview pane can be shown.
+    #[test]
+    fn the_cpu_compositor_publishes_no_target() {
+        let mut cpu = crate::Renderer::new(64, 64, false).0;
+        let frame = VideoFrame::solid(64, 64, [1, 2, 3, 255]);
+        let layer = layer_of(&frame);
+        assert!(
+            cpu.compose_to_target(CanvasTarget::Preview, &[layer])
+                .expect("the CPU path answers")
+                .is_none(),
+            "the CPU compositor cannot publish a ring"
+        );
+        assert!(!cpu.shared_target_held(CanvasTarget::Preview));
+        assert_eq!(cpu.shared_target_consumers(CanvasTarget::Preview), 0);
+        assert!(cpu.shared_target(CanvasTarget::Preview).is_none());
     }
 }

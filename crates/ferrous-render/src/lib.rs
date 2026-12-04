@@ -21,14 +21,16 @@ pub use ferrous_core::frame::FramePool;
 pub use ferrous_nvenc;
 pub use gpu::{
     prune_retired_shared_rings, rebuild_experiments, retired_shared_rings, share_window_device,
-    DeviceTeardown, EncoderAttachment, EncoderGroupKey, EncoderGroupOptions, EncoderSlotFormat,
-    GpuCompositor, PipelineCounters, RetiredRingInfo,
+    CanvasTarget, DeviceTeardown, EncoderAttachment, EncoderGroupKey, EncoderGroupOptions,
+    EncoderSlotFormat, GpuCompositor, PipelineCounters, RetiredRingInfo,
 };
 pub use health::{
     classify_uncaptured, is_device_removal, DeviceHealth, DeviceOps, ErrorAction, ForceLoss,
     LossGuard, LossKind, LossReport, RebuildPlan, RebuildPolicy,
 };
-pub use shared::{SharedPreview, SharedPreviewFormat, SharedPreviewLifetime};
+#[cfg(windows)]
+pub use shared::RING_SIZE;
+pub use shared::{SharedPreview, SharedPreviewFormat, SharedPreviewLifetime, MAX_CONSUMERS};
 pub use usage::{process_usage, ProcessUsage};
 pub use wgpu;
 
@@ -410,8 +412,32 @@ impl Renderer {
     /// Enables the 3-slot shared preview ring on the GPU compositor. No effect path on the CPU
     /// compositor; the error says why.
     pub fn enable_shared_preview(&mut self, format: SharedPreviewFormat) -> anyhow::Result<()> {
+        self.enable_shared_target(CanvasTarget::Program, format)
+    }
+
+    /// Enables `target`'s 3-slot ring at the compositor's canvas size. The CPU backend says why it
+    /// cannot (it has no shareable texture).
+    pub fn enable_shared_target(
+        &mut self,
+        target: CanvasTarget,
+        format: SharedPreviewFormat,
+    ) -> anyhow::Result<()> {
         match &mut self.backend {
-            Backend::Gpu(g) => g.enable_shared_preview(format),
+            Backend::Gpu(g) => g.enable_shared_target(target, format),
+            Backend::Cpu(_) => anyhow::bail!("the CPU compositor cannot share a GPU texture"),
+        }
+    }
+
+    /// [`Self::enable_shared_target`] with a consumer count (`1..=4`); one consumer is today's
+    /// protocol exactly.
+    pub fn enable_shared_target_for(
+        &mut self,
+        target: CanvasTarget,
+        format: SharedPreviewFormat,
+        consumers: usize,
+    ) -> anyhow::Result<()> {
+        match &mut self.backend {
+            Backend::Gpu(g) => g.enable_shared_target_for(target, format, consumers),
             Backend::Cpu(_) => anyhow::bail!("the CPU compositor cannot share a GPU texture"),
         }
     }
@@ -419,14 +445,28 @@ impl Renderer {
     /// Stops publishing the shared preview; the private canvas path is unchanged.
     pub fn disable_shared_preview(&mut self) {
         if let Backend::Gpu(g) = &mut self.backend {
-            g.disable_shared_preview();
+            g.disable_shared_target(CanvasTarget::Program);
+        }
+    }
+
+    /// Stops publishing `target`; a ring a consumer still holds stays alive.
+    pub fn disable_shared_target(&mut self, target: CanvasTarget) {
+        if let Backend::Gpu(g) = &mut self.backend {
+            g.disable_shared_target(target);
         }
     }
 
     /// Whether the next composition is the program picture for the shared ring.
     pub fn set_shared_preview_live(&mut self, on: bool) {
         if let Backend::Gpu(g) = &mut self.backend {
-            g.set_shared_preview_live(on);
+            g.set_shared_target_live(on.then_some(CanvasTarget::Program));
+        }
+    }
+
+    /// Chooses the target the next composition goes to (or `None` for the private canvas).
+    pub fn set_shared_target_live(&mut self, target: Option<CanvasTarget>) {
+        if let Backend::Gpu(g) = &mut self.backend {
+            g.set_shared_target_live(target);
         }
     }
 
@@ -434,18 +474,71 @@ impl Renderer {
         matches!(&self.backend, Backend::Gpu(g) if g.shared_preview_live())
     }
 
+    /// Whether the next composition is destined for `target`'s ring.
+    pub fn shared_target_live(&self, target: CanvasTarget) -> bool {
+        matches!(&self.backend, Backend::Gpu(g) if g.shared_target_live(target))
+    }
+
     /// Metadata of the last slot submitted to the shared ring.
     pub fn shared_preview(&self) -> Option<SharedPreview> {
+        self.shared_target(CanvasTarget::Program)
+    }
+
+    /// Metadata of the last slot submitted to `target`'s ring.
+    pub fn shared_target(&self, target: CanvasTarget) -> Option<SharedPreview> {
         match &self.backend {
-            Backend::Gpu(g) => g.shared_preview(),
+            Backend::Gpu(g) => g.shared_target(target),
             Backend::Cpu(_) => None,
         }
     }
 
     /// VRAM held by the shared ring, if enabled.
     pub fn shared_preview_vram(&self) -> Option<u64> {
+        self.shared_target_vram(CanvasTarget::Program)
+    }
+
+    /// VRAM held by `target`'s ring, if enabled.
+    pub fn shared_target_vram(&self, target: CanvasTarget) -> Option<u64> {
         match &self.backend {
-            Backend::Gpu(g) => g.shared_preview_vram(),
+            Backend::Gpu(g) => g.shared_target_vram(target),
+            Backend::Cpu(_) => None,
+        }
+    }
+
+    /// Consumers `target`'s ring serves per generation (0 when it has no ring).
+    pub fn shared_target_consumers(&self, target: CanvasTarget) -> usize {
+        match &self.backend {
+            Backend::Gpu(g) => g.shared_target_consumers(target),
+            Backend::Cpu(_) => 0,
+        }
+    }
+
+    /// Whether a window currently holds `target`'s ring (the engine's publication hold does not
+    /// count).
+    pub fn shared_target_held(&self, target: CanvasTarget) -> bool {
+        matches!(&self.backend, Backend::Gpu(g) if g.shared_target_held(target))
+    }
+
+    /// Composes `layers` into `target`'s ring as a side render and publishes it: no read-back, no
+    /// memo, no damage tiles, no prefix cache, no encoder slots. `Ok(None)` when the target has no
+    /// live ring (CPU backend, ring not enabled, or a ring that failed and fell back), so the
+    /// caller keeps whatever path it had.
+    pub fn compose_to_target(
+        &mut self,
+        target: CanvasTarget,
+        layers: &[Layer<'_>],
+    ) -> anyhow::Result<Option<SharedPreview>> {
+        match &mut self.backend {
+            Backend::Gpu(g) => Ok(g.compose_side(target, layers)),
+            Backend::Cpu(_) => Ok(None),
+        }
+    }
+
+    /// GPU time of the most recent preview side render, when timestamps are collected (program and
+    /// preview passes are measured separately so the pane's cost is not folded into the picture's).
+    pub fn last_side_gpu_ms(&self) -> Option<f32> {
+        match &self.backend {
+            Backend::Gpu(g) => g.last_side_gpu_ms(),
             Backend::Cpu(_) => None,
         }
     }

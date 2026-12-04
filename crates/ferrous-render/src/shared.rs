@@ -10,10 +10,14 @@
 //! * resource `ALLOW_RENDER_TARGET | ALLOW_SIMULTANEOUS_ACCESS`,
 //! * initial state `COMMON` (wgpu is told `UNINITIALIZED`, so it emits the first
 //!   `COMMON -> RENDER_TARGET` barrier),
-//! * one shared fence per ring slot with two values per published frame: the producer signals
-//!   `signal_value` after the submit that wrote the slot, and the consumer signals
-//!   `free_value = signal_value + 1` after its sampling commands are submitted. The producer
-//!   waits for `free_value` before overwriting a slot that was handed to a consumer.
+//! * one shared fence **per consumer** per ring slot, with the same two values per published
+//!   frame: the producer signals `signal_value` on every consumer's fence after the submit that
+//!   wrote the slot, and consumer `k` signals `free_value = signal_value + 1` on its own fence
+//!   after its sampling commands are submitted. The producer waits for `free_value` on the fences
+//!   of the consumers that acquired a slot before overwriting it. At one consumer (`N = 1`, every
+//!   ring today) this is exactly the single-fence protocol it replaces: each fence has one writer
+//!   and the odd/even sequence is unchanged, so a fence value never moves backwards even when two
+//!   consumers finish out of order.
 //!
 //! The ring texture is created with `RENDER_ATTACHMENT | TEXTURE_BINDING | COPY_SRC | COPY_DST`
 //! so either hand-off shape is legal: the current damage-tile path uses a render-pass blit, and
@@ -69,17 +73,57 @@ impl SharedPreviewFormat {
     }
 }
 
+/// Most consumers one target's ring can serve (four windows showing the same canvas).
+pub const MAX_CONSUMERS: usize = 4;
+
 /// Reference count for one published generation. The engine's acquire/release calls move this
 /// count; the compositor keeps a retired ring alive while a consumer may still sample it after a
 /// resize or format switch.
+///
+/// Two counts: `users` pins the generation (the engine's publication hold plus every consumer),
+/// and `consumers` counts only the external leases. A target composes only while a consumer holds
+/// it (`consumers > 0`), so a published-but-unopened ring costs nothing.
 #[derive(Clone, Debug, Default)]
 pub struct SharedPreviewLifetime {
     users: Arc<AtomicUsize>,
+    consumers: Arc<AtomicUsize>,
 }
 
 impl SharedPreviewLifetime {
+    /// A generation hold (the engine's publication), not a consumer lease.
     pub fn acquire(&self) {
         self.users.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// An external lease: the shell acquired the generation for a window.
+    pub fn consumer_acquire(&self) {
+        self.users.fetch_add(1, Ordering::AcqRel);
+        self.consumers.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Ends one external lease.
+    pub fn consumer_release(&self) {
+        let mut current = self.consumers.load(Ordering::Acquire);
+        loop {
+            if current == 0 {
+                break;
+            }
+            match self.consumers.compare_exchange_weak(
+                current,
+                current - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(observed) => current = observed,
+            }
+        }
+        self.release();
+    }
+
+    /// External leases currently held (0 = nobody displays this target).
+    pub fn consumers(&self) -> usize {
+        self.consumers.load(Ordering::Acquire)
     }
 
     pub fn release(&self) {
@@ -124,14 +168,20 @@ pub struct SharedPreview {
     pub format: SharedPreviewFormat,
     /// NT texture handle (`ID3D12Device::CreateSharedHandle`).
     pub handle: usize,
-    /// NT fence handle for the slot's shared fence.
+    /// Which consumer this acquire owns (`0` at one consumer).
+    pub consumer_index: u32,
+    /// How many consumers this generation serves (`1..=4`).
+    pub consumers: u32,
+    /// Consumer 0's fence handle: the value an older shell opens. Equal to `fence_handles[0]`.
     pub fence_handle: usize,
+    /// Every consumer's fence handle, in consumer order (`consumers` entries).
+    pub fence_handles: Vec<usize>,
     /// Adapter LUID of the producing device. The consumer must open the handles on this adapter.
     pub luid: i64,
     /// Monotonic value the producer signalled after submitting this frame. Per slot the values
     /// are `1, 3, 5, ...`.
     pub signal_value: u64,
-    /// Value the consumer must signal after it has submitted its sampling commands. Always
+    /// Value this consumer must signal after it has submitted its sampling commands. Always
     /// `signal_value + 1`; the producer waits for it before reusing the slot. Per slot the values
     /// are `2, 4, 6, ...`.
     pub free_value: u64,
@@ -139,53 +189,54 @@ pub struct SharedPreview {
     pub serial: u64,
     /// Keeps the generation (and any retired ring) alive until the consumer releases it.
     pub lifetime: SharedPreviewLifetime,
-    /// Highest signal value handed out by an acquire; the producer only waits for the consumer
-    /// when it actually happened (a slot that was never acquired can be overwritten).
+    /// Highest signal value handed to this consumer by an acquire; the producer only waits for
+    /// the consumer when it actually happened (a slot that was never acquired can be overwritten).
     pub slot_acquired: Arc<AtomicU64>,
+    /// Every consumer's acquire counter, so [`SharedPreview::for_consumer`] can hand out another
+    /// consumer's view of the same published frame.
+    pub slot_acquired_all: Vec<Arc<AtomicU64>>,
+}
+
+impl SharedPreview {
+    /// The same published frame as seen by consumer `index` (its fence and its acquire counter).
+    /// `None` when the ring does not serve that many consumers.
+    pub fn for_consumer(&self, index: u32) -> Option<SharedPreview> {
+        let i = index as usize;
+        if i >= self.consumers as usize || i >= self.fence_handles.len() {
+            return None;
+        }
+        let mut view = self.clone();
+        view.consumer_index = index;
+        view.fence_handle = self.fence_handles[i];
+        view.slot_acquired = self.slot_acquired_all[i].clone();
+        Some(view)
+    }
 }
 
 /// Pick the next ring slot and whether the producer must stage a fence wait before writing it.
 ///
-/// A slot is free when it has never been submitted (`signal == 0`), when no consumer ever acquired
-/// that signal, or when the shared fence has reached that frame's `free` value (the consumer
-/// finished sampling and signalled it). If no slot is free the producer picks the round-robin slot
-/// and stages a GPU wait on its `free` value, which applies back-pressure without blocking the CPU.
+/// A slot is free when it has never been submitted (`signal == 0`) or when no consumer still holds
+/// it. "Held" is per slot and already accounts for the consumer count: true when any consumer that
+/// acquired the slot's last frame has not signalled that frame's `free` value yet (or when a slot
+/// that was handed out has never been signalled free at all). If no slot is free the producer
+/// picks the round-robin slot and stages GPU waits on the fences of the consumers that hold it,
+/// which applies back-pressure without blocking the CPU.
 ///
-/// `completed` is the fence's current completed value. It must be compared with `free`, never
-/// with `signal`: after the consumer's `Wait(signal)` the fence is at `signal`, so using `signal`
-/// would let the producer overwrite a texture the consumer is still sampling.
+/// The comparison is with `free`, never with `signal`: after a consumer's `Wait(signal)` the fence
+/// is at `signal`, so using `signal` would let the producer overwrite a texture the consumer is
+/// still sampling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SlotChoice {
     index: usize,
     wait: bool,
 }
 
-fn choose_slot(
-    signals: &[u64],
-    frees: &[u64],
-    acquired: &[u64],
-    completed: &[u64],
-    next: usize,
-) -> SlotChoice {
+fn choose_slot(signals: &[u64], held: &[bool], next: usize) -> SlotChoice {
     let len = signals.len();
-    debug_assert!(len > 0 && frees.len() == len && acquired.len() == len && completed.len() == len);
+    debug_assert!(held.len() == len);
     for offset in 0..len {
         let index = (next + offset) % len;
-        let signal = signals[index];
-        if signal == 0 {
-            return SlotChoice { index, wait: false };
-        }
-        // The consumer has not been handed this value yet: overwriting is safe.
-        if acquired[index] < signal {
-            return SlotChoice { index, wait: false };
-        }
-        // The consumer finished with the slot (the fence reached free_value).
-        let free = frees[index];
-        debug_assert!(
-            free > signal,
-            "slot {index}: free_value must exceed signal_value"
-        );
-        if free > signal && completed[index] >= free {
+        if signals[index] == 0 || !held[index] {
             return SlotChoice { index, wait: false };
         }
     }
@@ -212,7 +263,9 @@ mod dx12 {
         DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
     };
 
-    use super::{choose_slot, SharedPreview, SharedPreviewFormat, SharedPreviewLifetime};
+    use super::{
+        choose_slot, SharedPreview, SharedPreviewFormat, SharedPreviewLifetime, MAX_CONSUMERS,
+    };
 
     /// How many textures the preview ring owns. Three absorbs one late Qt frame plus jitter; a
     /// single texture would serialize the producer and Qt's render thread.
@@ -230,6 +283,62 @@ mod dx12 {
         }
     }
 
+    /// One shared fence a consumer waits on and signals free. Values are the existing odd/even
+    /// sequence; only the producer signals `signal_value` and only that consumer signals
+    /// `free_value`, so a fence value never moves backwards even when consumers finish out of
+    /// order.
+    pub struct SharedFence {
+        fence: ID3D12Fence,
+        /// NT handle. Owned by this struct and closed on drop.
+        pub handle: usize,
+    }
+
+    impl SharedFence {
+        fn new(raw: &ID3D12Device) -> Result<Self> {
+            let fence: ID3D12Fence =
+                unsafe { raw.CreateFence(0, D3D12_FENCE_FLAG_SHARED) }.context("CreateFence")?;
+            let child: ID3D12DeviceChild = fence.cast()?;
+            let handle =
+                unsafe { raw.CreateSharedHandle(&child, None, GENERIC_ALL.0, PCWSTR::null()) }
+                    .context("CreateSharedHandle(preview fence)")?;
+            Ok(Self {
+                fence,
+                handle: handle.0 as usize,
+            })
+        }
+
+        /// Stages a signal of the slot fence for the next `queue.submit`. wgpu-hal enqueues it
+        /// after the submitted command lists, so the consumer that waits on `value` sees finished
+        /// pixels.
+        pub fn stage_signal(&self, queue: &wgpu::Queue, value: u64) -> Result<()> {
+            let hal = unsafe { queue.as_hal::<wgpu::hal::api::Dx12>() }
+                .context("wgpu queue is not Direct3D 12")?;
+            hal.add_signal_fence(self.fence.clone(), value);
+            Ok(())
+        }
+
+        /// Stages a wait on the slot fence before the next `queue.submit`.
+        pub fn stage_wait(&self, queue: &wgpu::Queue, value: u64) -> Result<()> {
+            let hal = unsafe { queue.as_hal::<wgpu::hal::api::Dx12>() }
+                .context("wgpu queue is not Direct3D 12")?;
+            hal.add_wait_fence(self.fence.clone(), value);
+            Ok(())
+        }
+
+        fn completed(&self) -> u64 {
+            // SAFETY: a read of the fence's completed value; no ownership moves.
+            unsafe { self.fence.GetCompletedValue() }
+        }
+    }
+
+    impl Drop for SharedFence {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(HANDLE(self.handle as *mut _));
+            }
+        }
+    }
+
     /// One app-owned, NT-shareable D3D12 texture wrapped as a wgpu render target.
     pub struct SharedCanvas {
         pub texture: wgpu::Texture,
@@ -237,10 +346,6 @@ mod dx12 {
         /// NT handle. Owned by this struct and closed on drop.
         pub handle: usize,
         pub luid: i64,
-        /// Producer fence. Consumers wait on `signal_value` and signal `free_value` on the same
-        /// fence (opened from `fence_handle`).
-        pub fence: ID3D12Fence,
-        pub fence_handle: usize,
         /// The raw resource. wgpu's wrapper does not own it; keeping it alive is required.
         pub _resource: ID3D12Resource,
     }
@@ -262,7 +367,7 @@ mod dx12 {
 
             // The hal device is borrowed only while the resource and handles are created. The
             // resource is a reference-counted COM object, so the guard can be dropped afterwards.
-            let (resource, handle, fence, fence_handle, luid) = {
+            let (resource, handle, luid) = {
                 let hal = unsafe { device.as_hal::<wgpu::hal::api::Dx12>() }
                     .context("wgpu device is not Direct3D 12")?;
                 let raw = hal.raw_device();
@@ -319,15 +424,7 @@ mod dx12 {
                     unsafe { raw.CreateSharedHandle(&child, None, GENERIC_ALL.0, PCWSTR::null()) }
                         .context("CreateSharedHandle(preview texture)")?;
 
-                let fence: ID3D12Fence = unsafe { raw.CreateFence(0, D3D12_FENCE_FLAG_SHARED) }
-                    .context("CreateFence")?;
-                let fence_child: ID3D12DeviceChild = fence.cast()?;
-                let fence_handle = unsafe {
-                    raw.CreateSharedHandle(&fence_child, None, GENERIC_ALL.0, PCWSTR::null())
-                }
-                .context("CreateSharedHandle(preview fence)")?;
-
-                (resource, handle, fence, fence_handle, luid)
+                (resource, handle, luid)
             };
 
             let wgpu_size = wgpu::Extent3d {
@@ -373,7 +470,6 @@ mod dx12 {
             if let Some(err) = pollster::block_on(scope.pop()) {
                 unsafe {
                     let _ = CloseHandle(handle);
-                    let _ = CloseHandle(fence_handle);
                 }
                 bail!("wgpu rejected create_texture_from_hal: {err}");
             }
@@ -384,65 +480,54 @@ mod dx12 {
                 view,
                 handle: handle.0 as usize,
                 luid,
-                fence,
-                fence_handle: fence_handle.0 as usize,
                 _resource: resource,
             })
-        }
-
-        /// Stages a signal of the slot fence for the next `queue.submit`. wgpu-hal enqueues it
-        /// after the submitted command lists, so the consumer that waits on `value` sees finished
-        /// pixels.
-        pub fn stage_signal(&self, queue: &wgpu::Queue, value: u64) -> Result<()> {
-            let hal = unsafe { queue.as_hal::<wgpu::hal::api::Dx12>() }
-                .context("wgpu queue is not Direct3D 12")?;
-            hal.add_signal_fence(self.fence.clone(), value);
-            Ok(())
-        }
-
-        /// Stages a wait on the slot fence before the next `queue.submit`.
-        pub fn stage_wait(&self, queue: &wgpu::Queue, value: u64) -> Result<()> {
-            let hal = unsafe { queue.as_hal::<wgpu::hal::api::Dx12>() }
-                .context("wgpu queue is not Direct3D 12")?;
-            hal.add_wait_fence(self.fence.clone(), value);
-            Ok(())
-        }
-
-        fn completed(&self) -> u64 {
-            // SAFETY: a read of the fence's completed value; no ownership moves.
-            unsafe { self.fence.GetCompletedValue() }
         }
     }
 
     impl Drop for SharedCanvas {
         fn drop(&mut self) {
             // The D3D12 command lists keep their own references while the GPU is still using the
-            // resource, so closing the NT handles and dropping our references is safe.
+            // resource, so closing the NT handle and dropping our references is safe.
             unsafe {
                 let _ = CloseHandle(HANDLE(self.handle as *mut _));
-                let _ = CloseHandle(HANDLE(self.fence_handle as *mut _));
             }
         }
     }
 
     struct SharedSlot {
         canvas: SharedCanvas,
-        /// Last value the producer signalled on this slot's fence (the current frame's
-        /// `signal_value`; odd).
+        /// One fence per consumer, in consumer order.
+        fences: Vec<SharedFence>,
+        /// Last value the producer signalled on this slot's fences (odd).
         signal: u64,
-        /// Value the consumer must signal after sampling the frame identified by `signal`
-        /// (`signal + 1`; even). The next producer reuse waits for this value.
+        /// Value each consumer must signal after sampling the frame identified by `signal`
+        /// (`signal + 1`; even). The next producer reuse waits for it.
         free: u64,
-        /// Highest signal value handed to a consumer by `acquire`.
-        acquired: Arc<AtomicU64>,
+        /// Highest signal value handed to each consumer by `acquire`.
+        acquired: Vec<Arc<AtomicU64>>,
     }
 
-    /// Three shared canvases and one shared fence per slot, with monotonic per-slot values.
+    impl SharedSlot {
+        /// Whether consumer `k` still holds the slot's last frame.
+        fn holds(&self, k: usize) -> bool {
+            self.acquired[k].load(Ordering::Acquire) >= self.signal
+                && self.fences[k].completed() < self.free
+        }
+
+        fn held(&self) -> bool {
+            self.signal != 0 && (0..self.fences.len()).any(|k| self.holds(k))
+        }
+    }
+
+    /// Three shared canvases, a fence per consumer per slot, and monotonic per-slot values.
     ///
-    /// For each slot the producer publishes `signal = 1, 3, 5, ...` and asks the consumer for
-    /// `free = 2, 4, 6, ...`. A slot may be overwritten when it was never acquired, or when the
-    /// fence has reached that frame's `free` value. Otherwise `prepare` stages a wait on `free`
-    /// after the new frame's signal, so the render thread never blocks on the consumer.
+    /// For each slot the producer publishes `signal = 1, 3, 5, ...` on every consumer's fence and
+    /// asks each consumer for `free = 2, 4, 6, ...`. A slot may be overwritten when it was never
+    /// acquired by any consumer, or when every consumer that acquired it has signalled its `free`
+    /// value. Otherwise `prepare` stages a wait on the fences of the consumers still holding it,
+    /// so the render thread never blocks on a consumer. At one consumer every value is exactly
+    /// the single-fence protocol's.
     pub struct SharedCanvasRing {
         slots: Vec<SharedSlot>,
         next: usize,
@@ -452,6 +537,8 @@ mod dx12 {
         height: u32,
         format: SharedPreviewFormat,
         luid: i64,
+        /// Consumers this generation serves (1..=`MAX_CONSUMERS`); fixed for the ring's life.
+        consumers: usize,
         lifetime: SharedPreviewLifetime,
         /// Number of GPU waits staged because every slot was still held by a consumer. Test-only;
         /// used by the shared-preview integration test to prove reuse waits for `free_value`.
@@ -465,14 +552,30 @@ mod dx12 {
             size: (u32, u32),
             format: SharedPreviewFormat,
             generation: u64,
+            consumers: usize,
         ) -> Result<Self> {
+            let consumers = consumers.clamp(1, MAX_CONSUMERS);
+            let raw_fences = {
+                let hal = unsafe { device.as_hal::<wgpu::hal::api::Dx12>() }
+                    .context("wgpu device is not Direct3D 12")?;
+                let raw = hal.raw_device().clone();
+                let mut fences = Vec::with_capacity(RING_SIZE * consumers);
+                for _ in 0..RING_SIZE * consumers {
+                    fences.push(SharedFence::new(&raw)?);
+                }
+                fences
+            };
+            let mut fences = raw_fences.into_iter();
             let mut slots = Vec::with_capacity(RING_SIZE);
             for _ in 0..RING_SIZE {
                 slots.push(SharedSlot {
                     canvas: SharedCanvas::new(device, size, format)?,
+                    fences: (&mut fences).take(consumers).collect(),
                     signal: 0,
                     free: 0,
-                    acquired: Arc::new(AtomicU64::new(0)),
+                    acquired: (0..consumers)
+                        .map(|_| Arc::new(AtomicU64::new(0)))
+                        .collect(),
                 });
             }
             let luid = slots
@@ -488,6 +591,7 @@ mod dx12 {
                 height: size.1,
                 format,
                 luid,
+                consumers,
                 lifetime: SharedPreviewLifetime::default(),
                 #[cfg(test)]
                 waits: 0,
@@ -527,6 +631,17 @@ mod dx12 {
             self.lifetime.users()
         }
 
+        /// Consumers this generation serves.
+        pub fn consumers(&self) -> usize {
+            self.consumers
+        }
+
+        /// Whether any external consumer currently holds this generation. A target composes only
+        /// while this is true, and the engine's own publication hold does not count.
+        pub fn is_held(&self) -> bool {
+            self.lifetime.consumers() > 0
+        }
+
         pub fn slot_view(&self, slot: usize) -> &wgpu::TextureView {
             &self.slots[slot].canvas.view
         }
@@ -539,33 +654,36 @@ mod dx12 {
         /// submit. Returns the slot index. The caller submits, then calls [`Self::publish`].
         pub fn prepare(&mut self, queue: &wgpu::Queue) -> Result<usize> {
             let mut signals = [0u64; RING_SIZE];
-            let mut frees = [0u64; RING_SIZE];
-            let mut acquired = [0u64; RING_SIZE];
-            let mut completed = [0u64; RING_SIZE];
+            let mut held = [false; RING_SIZE];
             for (i, slot) in self.slots.iter().enumerate() {
                 signals[i] = slot.signal;
-                frees[i] = slot.free;
-                acquired[i] = slot.acquired.load(Ordering::Acquire);
-                completed[i] = slot.canvas.completed();
+                held[i] = slot.held();
             }
-            let choice = choose_slot(&signals, &frees, &acquired, &completed, self.next);
+            let choice = choose_slot(&signals, &held, self.next);
             self.next = (choice.index + 1) % self.slots.len();
 
             {
                 let slot = &mut self.slots[choice.index];
                 if choice.wait {
                     // Every slot is handed to a live consumer. Wait for the one we picked to reach
-                    // its free value before the new frame overwrites it; the wait stays on the GPU.
+                    // its free value on every consumer that still holds it; the wait stays on the
+                    // GPU.
                     let free = slot.free;
                     if free > 0 {
-                        slot.canvas.stage_wait(queue, free)?;
+                        for k in 0..slot.fences.len() {
+                            if slot.holds(k) {
+                                slot.fences[k].stage_wait(queue, free)?;
+                            }
+                        }
                     }
                 }
                 // Keep signal/free monotonic across a reuse: free for the previous frame is
                 // signal + 1, so base the new pair on the larger of the two.
                 let base = slot.signal.max(slot.free);
                 let signal = base.saturating_add(1);
-                slot.canvas.stage_signal(queue, signal)?;
+                for fence in &slot.fences {
+                    fence.stage_signal(queue, signal)?;
+                }
                 slot.signal = signal;
                 slot.free = signal.saturating_add(1);
             }
@@ -580,6 +698,7 @@ mod dx12 {
         pub fn publish(&mut self, index: usize) -> SharedPreview {
             self.serial = self.serial.saturating_add(1);
             let slot = &self.slots[index];
+            let fence_handles: Vec<usize> = slot.fences.iter().map(|f| f.handle).collect();
             SharedPreview {
                 generation: self.generation,
                 slot: index as u32,
@@ -588,20 +707,24 @@ mod dx12 {
                 height: self.height,
                 format: self.format,
                 handle: slot.canvas.handle,
-                fence_handle: slot.canvas.fence_handle,
+                consumer_index: 0,
+                consumers: self.consumers as u32,
+                fence_handle: fence_handles[0],
+                fence_handles,
                 luid: self.luid,
                 signal_value: slot.signal,
                 free_value: slot.free,
                 serial: self.serial,
                 lifetime: self.lifetime.clone(),
-                slot_acquired: slot.acquired.clone(),
+                slot_acquired: slot.acquired[0].clone(),
+                slot_acquired_all: slot.acquired.clone(),
             }
         }
     }
 }
 
 #[cfg(windows)]
-pub use dx12::SharedCanvasRing;
+pub use dx12::{SharedCanvasRing, RING_SIZE};
 
 #[cfg(test)]
 mod tests {
@@ -610,42 +733,22 @@ mod tests {
     #[test]
     fn a_ring_cycles_through_every_slot_when_all_are_free() {
         let signals = [0, 0, 0];
-        let frees = [0, 0, 0];
-        let acquired = [0, 0, 0];
-        let completed = [0, 0, 0];
-        let first = choose_slot(&signals, &frees, &acquired, &completed, 0);
-        assert_eq!(
-            first,
-            SlotChoice {
-                index: 0,
-                wait: false
-            }
-        );
-        let second = choose_slot(&signals, &frees, &acquired, &completed, 1);
-        assert_eq!(
-            second,
-            SlotChoice {
-                index: 1,
-                wait: false
-            }
-        );
-        let third = choose_slot(&signals, &frees, &acquired, &completed, 2);
-        assert_eq!(
-            third,
-            SlotChoice {
-                index: 2,
-                wait: false
-            }
-        );
+        let held = [false, false, false];
+        for (next, expect) in [(0, 0), (1, 1), (2, 2)] {
+            assert_eq!(
+                choose_slot(&signals, &held, next),
+                SlotChoice {
+                    index: expect,
+                    wait: false
+                }
+            );
+        }
     }
 
     #[test]
     fn an_acquired_slot_is_waited_on_before_reuse() {
-        let signals = [4, 0, 0];
-        let frees = [5, 0, 0];
-        let acquired = [4, 0, 0];
-        let completed = [3, 0, 0];
-        let choice = choose_slot(&signals, &frees, &acquired, &completed, 0);
+        // Slot 0 was handed to a consumer and is still held; the other two were never used.
+        let choice = choose_slot(&[4, 0, 0], &[true, false, false], 0);
         assert_eq!(
             choice,
             SlotChoice {
@@ -653,8 +756,8 @@ mod tests {
                 wait: false
             }
         );
-        // Only acquired, unfinished slots remain if the others are busy: stage a wait on free.
-        let choice = choose_slot(&[4, 5, 6], &[5, 6, 7], &[4, 5, 6], &[3, 4, 5], 0);
+        // Every slot is held by some consumer: reuse one and stage a wait.
+        let choice = choose_slot(&[4, 5, 6], &[true, true, true], 0);
         assert_eq!(
             choice,
             SlotChoice {
@@ -667,8 +770,8 @@ mod tests {
     #[test]
     fn a_fence_that_reached_signal_but_not_free_still_needs_a_wait() {
         // After the consumer's Wait(signal) the fence is at signal, but the texture is still in
-        // use. Reuse must wait for free_value = signal + 1.
-        let choice = choose_slot(&[7], &[8], &[7], &[7], 0);
+        // use. The slot is held until free_value = signal + 1.
+        let choice = choose_slot(&[7], &[true], 0);
         assert_eq!(
             choice,
             SlotChoice {
@@ -680,11 +783,7 @@ mod tests {
 
     #[test]
     fn a_slot_never_acquired_is_overwritten_without_a_wait() {
-        let signals = [9, 0, 0];
-        let frees = [10, 0, 0];
-        let acquired = [0, 0, 0];
-        let completed = [0, 0, 0];
-        let choice = choose_slot(&signals, &frees, &acquired, &completed, 0);
+        let choice = choose_slot(&[9, 0, 0], &[false, false, false], 0);
         assert_eq!(
             choice,
             SlotChoice {
@@ -696,7 +795,7 @@ mod tests {
 
     #[test]
     fn a_slot_whose_fence_reached_free_is_reusable() {
-        let choice = choose_slot(&[7], &[8], &[7], &[8], 0);
+        let choice = choose_slot(&[7], &[false], 0);
         assert_eq!(
             choice,
             SlotChoice {
@@ -721,5 +820,59 @@ mod tests {
         // Releasing more than acquired is a no-op, never a wrap-around.
         lifetime.release();
         assert_eq!(lifetime.users(), 0);
+    }
+
+    #[test]
+    fn consumer_leases_are_counted_separately_from_the_publication_hold() {
+        let lifetime = SharedPreviewLifetime::default();
+        // The engine publishes: the ring is pinned but nobody displays it.
+        lifetime.acquire();
+        assert!(lifetime.in_use());
+        assert_eq!(lifetime.consumers(), 0);
+        // Two windows acquire the same generation.
+        lifetime.consumer_acquire();
+        lifetime.consumer_acquire();
+        assert_eq!(lifetime.consumers(), 2);
+        assert_eq!(lifetime.users(), 3);
+        lifetime.consumer_release();
+        assert_eq!(lifetime.consumers(), 1);
+        lifetime.consumer_release();
+        assert_eq!(lifetime.consumers(), 0);
+        assert!(lifetime.in_use(), "the publication hold is still there");
+        lifetime.release();
+        assert!(!lifetime.in_use());
+    }
+
+    #[test]
+    fn a_preview_hands_each_consumer_its_own_fence() {
+        let lifetime = SharedPreviewLifetime::default();
+        let acquired: Vec<Arc<AtomicU64>> = (0..2).map(|_| Arc::new(AtomicU64::new(0))).collect();
+        let preview = SharedPreview {
+            generation: 7,
+            slot: 1,
+            ring_size: 3,
+            width: 16,
+            height: 16,
+            format: SharedPreviewFormat::Bgra8,
+            handle: 0x100,
+            consumer_index: 0,
+            consumers: 2,
+            fence_handle: 0x200,
+            fence_handles: vec![0x200, 0x201],
+            luid: 0,
+            signal_value: 5,
+            free_value: 6,
+            serial: 3,
+            lifetime: lifetime.clone(),
+            slot_acquired: acquired[0].clone(),
+            slot_acquired_all: acquired.clone(),
+        };
+        let first = preview.for_consumer(0).expect("consumer 0");
+        let second = preview.for_consumer(1).expect("consumer 1");
+        assert_eq!(first.fence_handle, 0x200);
+        assert_eq!(second.fence_handle, 0x201);
+        assert_eq!(second.consumer_index, 1);
+        assert!(Arc::ptr_eq(&second.slot_acquired, &acquired[1]));
+        assert!(preview.for_consumer(2).is_none());
     }
 }

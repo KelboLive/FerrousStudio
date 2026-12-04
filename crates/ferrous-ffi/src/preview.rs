@@ -9,15 +9,18 @@
 //! `FERROUS_SHARED_CANVAS=1` engine env var) is used, the compositor keeps using its private
 //! canvas exactly as before.
 
-use std::ffi::c_void;
+use std::ffi::{c_char, c_void};
 
-use ferrous_engine::{PreviewConfig, SharedPreview, SharedPreviewConfig, SharedPreviewFormat};
+use ferrous_engine::{
+    CanvasTarget, PreviewConfig, SharedPreview, SharedPreviewConfig, SharedPreviewFormat,
+};
 
 use crate::engine::{as_ref, remember_error, FerrousEngine};
 use crate::error::{
     begin, guard, FerrousCode, FERROUS_E_AGAIN, FERROUS_E_INVALID, FERROUS_E_UNSUPPORTED,
     FERROUS_OK,
 };
+use crate::strings::input_str;
 
 /// Preview sizing for the main and vertical canvases. Set `struct_size` to
 /// `sizeof(FerrousPreviewConfig)`.
@@ -39,14 +42,15 @@ pub struct FerrousPreviewConfig {
     pub vertical_width_px: u32,
 }
 
-/// Request for the shared preview ring. Set `struct_size` to
-/// `sizeof(FerrousSharedPreviewConfig)` and `format` to 0 or
-/// [`FERROUS_PREVIEW_FORMAT_BGRA8`].
+/// Request for one shared preview target's ring. Set `struct_size` to
+/// `sizeof(FerrousSharedPreviewConfig)`.
 ///
-/// `width`/`height` are hints; the ring is allocated at the compositor canvas size
-/// (`video.base_width` x `video.base_height`) and the real size is reported by
-/// [`ferrous_preview_shared_acquire`]. Enabling a different format or size creates a new
-/// generation once the compositor can render it.
+/// `width`/`height` are hints; the ring is allocated at the compositor canvas size and the real
+/// size is reported by [`ferrous_preview_shared_acquire_target`]. Enabling a different format,
+/// consumer count or size creates a new generation once the compositor can render it.
+///
+/// Additive fields (`max_fps`, `consumers`): a caller that passes the size of the older struct (or
+/// `0`) gets `max_fps = 0` and `consumers = 0`, i.e. the engine defaults and one consumer.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct FerrousSharedPreviewConfig {
@@ -56,7 +60,16 @@ pub struct FerrousSharedPreviewConfig {
     /// `0`/`FERROUS_PREVIEW_FORMAT_BGRA8`; `FERROUS_PREVIEW_FORMAT_RGBA16F` is reserved and
     /// currently returns `FERROUS_E_UNSUPPORTED`.
     pub format: u32,
+    /// Frames per second this target composes at; `0` = the target's default (program: every
+    /// rendered frame, preview: 30).
+    pub max_fps: u32,
+    /// Windows that may lease one generation (`0`/`1` = one; up to 4). Each consumer gets its own
+    /// fence per slot.
+    pub consumers: u32,
 }
+
+/// The `struct_size` a caller of the pre-`max_fps` layout reports.
+const SHARED_PREVIEW_CONFIG_V1: u32 = 16;
 
 /// BGRA8 (`DXGI_FORMAT_B8G8R8A8_UNORM`), the engine's compositor canvas format.
 pub const FERROUS_PREVIEW_FORMAT_BGRA8: u32 = 1;
@@ -81,6 +94,10 @@ pub struct FerrousSharedPreview {
     pub format: u32,
     /// Ring depth (3).
     pub ring_size: u32,
+    /// Which consumer this acquire owns (`0` at one consumer).
+    pub consumer_index: u32,
+    /// How many consumers this generation serves.
+    pub consumers: u32,
     /// Ring slot index in `0..ring_size`.
     pub slot: u32,
     /// Changes when the ring is recreated (resize, format switch, re-enable).
@@ -88,7 +105,8 @@ pub struct FerrousSharedPreview {
     /// NT texture handle (`ID3D12Device::CreateSharedHandle`); open with
     /// `ID3D11Device1::OpenSharedResource1` on the adapter whose LUID is `adapter_luid`.
     pub texture_handle: *mut c_void,
-    /// NT fence handle for this slot; open with `ID3D11Device5::OpenSharedFence`.
+    /// This consumer's NT fence handle; open with `ID3D11Device5::OpenSharedFence`. For consumer 0
+    /// this is the same value older shells got from the single-fence layout.
     pub fence_handle: *mut c_void,
     /// The producing adapter's LUID. If the Qt device's LUID differs, opening the handles fails;
     /// fall back to the CPU preview instead of guessing.
@@ -186,21 +204,93 @@ pub unsafe extern "C" fn ferrous_preview_copy_rgba(
     })
 }
 
-/// Enables (or reconfigures) the shareable D3D12 preview ring.
-///
-/// Returns `FERROUS_OK` when the request was queued, `FERROUS_E_UNSUPPORTED` when the renderer is
-/// known not to be Direct3D 12 (or the format is not implemented), and `FERROUS_E_INVALID` for
-/// bad pointers/struct sizes. The render thread creates the ring on its next frame; poll
-/// [`ferrous_preview_shared_acquire`] until it returns `FERROUS_OK`.
-///
-/// Enabling/reconfiguring while previous generations are acquired is safe: the engine keeps the
-/// old ring alive until those generations are released.
+/// Why a target name was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TargetNameError {
+    /// A real target name this release does not implement.
+    Unsupported,
+    /// Not a target name at all.
+    Unknown,
+}
+
+/// `"program"` / `"preview"`; `"vertical"` is named but unimplemented.
+fn target_from_name(name: &str) -> Result<CanvasTarget, TargetNameError> {
+    match name {
+        "vertical" => Err(TargetNameError::Unsupported),
+        other => other
+            .parse::<CanvasTarget>()
+            .map_err(|()| TargetNameError::Unknown),
+    }
+}
+
+/// The target name the shared-preview calls take (`"program"` / `"preview"`), as an ABI code plus
+/// the message `ferrous_engine_last_error` should carry.
+fn parse_target(handle: &FerrousEngine, name: &str) -> Result<CanvasTarget, FerrousCode> {
+    target_from_name(name).map_err(|error| match error {
+        TargetNameError::Unsupported => {
+            remember_error(
+                handle,
+                "the vertical canvas has no shared target in this build; use \"program\" or \"preview\""
+                    .to_string(),
+            );
+            FERROUS_E_UNSUPPORTED
+        }
+        TargetNameError::Unknown => {
+            remember_error(
+                handle,
+                format!("unknown shared preview target \"{name}\": use \"program\" or \"preview\""),
+            );
+            FERROUS_E_INVALID
+        }
+    })
+}
+
+/// Reads a caller's config, tolerating the older (pre-`max_fps`) struct layout.
 ///
 /// # Safety
-/// `handle` must be live; `config` must point to a valid `FerrousSharedPreviewConfig`.
+/// `config` must point to a readable `FerrousSharedPreviewConfig` prefix whose `struct_size` is
+/// either 0 or the real size of the caller's struct.
+unsafe fn read_shared_config(
+    config: *const FerrousSharedPreviewConfig,
+) -> Result<(FerrousSharedPreviewConfig, u32, u32), FerrousCode> {
+    // SAFETY: the caller guarantees a valid struct pointer whose `struct_size` is either 0 or the
+    // real size of the caller's struct.
+    let config = unsafe { &*config };
+    let size = config.struct_size as usize;
+    if config.struct_size != 0 && size < SHARED_PREVIEW_CONFIG_V1 as usize {
+        return Err(FERROUS_E_INVALID);
+    }
+    // The first four fields exist in every layout; the two after them only in the current one.
+    let mut value = FerrousSharedPreviewConfig {
+        struct_size: config.struct_size,
+        width: config.width,
+        height: config.height,
+        format: config.format,
+        max_fps: 0,
+        consumers: 0,
+    };
+    if config.struct_size == 0 || size >= std::mem::size_of::<FerrousSharedPreviewConfig>() {
+        // SAFETY: the caller's struct is at least the current size, so the fields are inside it.
+        let full = unsafe { &*(config as *const FerrousSharedPreviewConfig) };
+        value.max_fps = full.max_fps;
+        value.consumers = full.consumers;
+    }
+    Ok((value, value.max_fps, value.consumers))
+}
+
+/// Enables (or reconfigures) the shareable D3D12 ring of `target`.
+///
+/// `target` is `"program"` (the default the old call used) or `"preview"` (studio mode's pane).
+/// `"vertical"` is `FERROUS_E_UNSUPPORTED`; any other name is `FERROUS_E_INVALID` and is named in
+/// `ferrous_engine_last_error`.
+///
+/// # Safety
+/// `handle` must be live; `target` must be null or NUL-terminated UTF-8; `config` must point to a
+/// valid `FerrousSharedPreviewConfig`.
 #[no_mangle]
-pub unsafe extern "C" fn ferrous_preview_shared_enable(
+pub unsafe extern "C" fn ferrous_preview_shared_enable_target(
     handle: *mut FerrousEngine,
+    target: *const c_char,
     config: *const FerrousSharedPreviewConfig,
 ) -> FerrousCode {
     begin();
@@ -209,14 +299,20 @@ pub unsafe extern "C" fn ferrous_preview_shared_enable(
             return FERROUS_E_INVALID;
         }
         // SAFETY: the caller guarantees a valid struct pointer.
-        let config = unsafe { &*config };
-        if config.struct_size != 0
-            && (config.struct_size as usize) < std::mem::size_of::<FerrousSharedPreviewConfig>()
-        {
-            return FERROUS_E_INVALID;
-        }
+        let (config, max_fps, consumers) = match unsafe { read_shared_config(config) } {
+            Ok(value) => value,
+            Err(code) => return code,
+        };
         let handle = match unsafe { as_ref(handle) } {
             Ok(handle) => handle,
+            Err(code) => return code,
+        };
+        // SAFETY: see above.
+        let target = match unsafe { input_str(target) } {
+            Ok(name) => match parse_target(handle, name) {
+                Ok(target) => target,
+                Err(code) => return code,
+            },
             Err(code) => return code,
         };
         let format = match config.format {
@@ -255,9 +351,11 @@ pub unsafe extern "C" fn ferrous_preview_shared_enable(
             width: config.width,
             height: config.height,
             format,
+            max_fps,
+            consumers,
         };
         match handle.inner.try_with_running(|engine| {
-            engine.set_shared_preview(Some(cfg));
+            engine.set_shared_target(target, Some(cfg));
         }) {
             Ok(()) => FERROUS_OK,
             Err(code) => code,
@@ -265,20 +363,61 @@ pub unsafe extern "C" fn ferrous_preview_shared_enable(
     })
 }
 
-/// Turns the shared preview off. The private window/CPU preview paths are unchanged.
+/// Enables the program target's ring (the original call; same as
+/// [`ferrous_preview_shared_enable_target`] with `"program"`).
+///
+/// # Safety
+/// `handle` must be live; `config` must point to a valid `FerrousSharedPreviewConfig`.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_preview_shared_enable(
+    handle: *mut FerrousEngine,
+    config: *const FerrousSharedPreviewConfig,
+) -> FerrousCode {
+    // SAFETY: the caller's contract is the same for both entry points.
+    unsafe {
+        let program = c"program";
+        ferrous_preview_shared_enable_target(handle, program.as_ptr(), config)
+    }
+}
+
+/// Turns the program target's ring off. The private window/CPU preview paths are unchanged.
 ///
 /// # Safety
 /// `handle` must be live.
 #[no_mangle]
 pub unsafe extern "C" fn ferrous_preview_shared_disable(handle: *mut FerrousEngine) -> FerrousCode {
+    // SAFETY: the caller's contract is the same for both entry points.
+    unsafe {
+        let program = c"program";
+        ferrous_preview_shared_disable_target(handle, program.as_ptr())
+    }
+}
+
+/// Turns one target's ring off. A ring a consumer still holds lives until it releases.
+///
+/// # Safety
+/// `handle` must be live; `target` must be null or NUL-terminated UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_preview_shared_disable_target(
+    handle: *mut FerrousEngine,
+    target: *const c_char,
+) -> FerrousCode {
     begin();
     guard(|| {
         let handle = match unsafe { as_ref(handle) } {
             Ok(handle) => handle,
             Err(code) => return code,
         };
+        // SAFETY: see above.
+        let target = match unsafe { input_str(target) } {
+            Ok(name) => match parse_target(handle, name) {
+                Ok(target) => target,
+                Err(code) => return code,
+            },
+            Err(code) => return code,
+        };
         match handle.inner.try_with_running(|engine| {
-            engine.set_shared_preview(None);
+            engine.set_shared_target(target, None);
         }) {
             Ok(()) => FERROUS_OK,
             Err(code) => code,
@@ -286,18 +425,37 @@ pub unsafe extern "C" fn ferrous_preview_shared_disable(handle: *mut FerrousEngi
     })
 }
 
-/// Acquires the newest shared slot.
-///
-/// On success `out` is filled and one reference is added to `generation`; pair it with
-/// [`ferrous_preview_shared_release`]. Returns `FERROUS_E_AGAIN` before the first frame is ready,
-/// `FERROUS_E_UNSUPPORTED` when the renderer cannot share a texture, and `FERROUS_E_INVALID` for
-/// bad pointers/struct sizes. The handles are borrowed; do not close them.
+/// Acquires the newest slot of the program target's ring (the original call).
 ///
 /// # Safety
 /// `handle` must be live; `out` must be writable for one `FerrousSharedPreview`.
 #[no_mangle]
 pub unsafe extern "C" fn ferrous_preview_shared_acquire(
     handle: *mut FerrousEngine,
+    out: *mut FerrousSharedPreview,
+) -> FerrousCode {
+    // SAFETY: the caller's contract is the same for both entry points.
+    unsafe {
+        let program = c"program";
+        ferrous_preview_shared_acquire_target(handle, program.as_ptr(), out)
+    }
+}
+
+/// Acquires the newest shared slot of `target`.
+///
+/// On success `out` is filled and one reference is added to `generation`; pair it with
+/// [`ferrous_preview_shared_release`]. Returns `FERROUS_E_AGAIN` before the first frame is ready,
+/// `FERROUS_E_UNSUPPORTED` when the renderer cannot share a texture (or `target` is `"vertical"`
+/// in this release), and `FERROUS_E_INVALID` for bad pointers/struct sizes or an unknown target.
+/// The handles are borrowed; do not close them.
+///
+/// # Safety
+/// `handle` must be live; `target` must be null or NUL-terminated UTF-8; `out` must be writable for
+/// one `FerrousSharedPreview`.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_preview_shared_acquire_target(
+    handle: *mut FerrousEngine,
+    target: *const c_char,
     out: *mut FerrousSharedPreview,
 ) -> FerrousCode {
     begin();
@@ -317,9 +475,17 @@ pub unsafe extern "C" fn ferrous_preview_shared_acquire(
             Ok(handle) => handle,
             Err(code) => return code,
         };
+        // SAFETY: see above.
+        let target = match unsafe { input_str(target) } {
+            Ok(name) => match parse_target(handle, name) {
+                Ok(target) => target,
+                Err(code) => return code,
+            },
+            Err(code) => return code,
+        };
         let (preview, support) = match handle.inner.try_with_running(|engine| {
             (
-                engine.acquire_shared_preview(),
+                engine.acquire_shared_target(target),
                 engine.shared_preview_support(),
             )
         }) {
@@ -406,6 +572,8 @@ fn reset_preview(out: &mut FerrousSharedPreview) {
         height: 0,
         format: 0,
         ring_size: 0,
+        consumer_index: 0,
+        consumers: 0,
         slot: 0,
         generation: 0,
         texture_handle: std::ptr::null_mut(),
@@ -423,6 +591,8 @@ fn fill_preview(out: &mut FerrousSharedPreview, preview: &SharedPreview) {
     out.height = preview.height;
     out.format = preview.format.code();
     out.ring_size = preview.ring_size;
+    out.consumer_index = preview.consumer_index;
+    out.consumers = preview.consumers;
     out.slot = preview.slot;
     out.generation = preview.generation;
     out.texture_handle = preview.handle as *mut c_void;
@@ -441,9 +611,65 @@ mod tests {
     fn preview_structs_have_stable_layout() {
         assert_eq!(
             std::mem::size_of::<FerrousSharedPreviewConfig>(),
-            std::mem::size_of::<u32>() * 4
+            std::mem::size_of::<u32>() * 6
+        );
+        assert_eq!(
+            SHARED_PREVIEW_CONFIG_V1 as usize,
+            std::mem::size_of::<u32>() * 4,
+            "the pre-max_fps layout ends after format"
         );
         assert_eq!(FERROUS_PREVIEW_FORMAT_BGRA8, 1);
         assert_eq!(FERROUS_PREVIEW_FORMAT_RGBA16F, 2);
+    }
+
+    #[test]
+    fn target_names_are_program_and_preview_and_vertical_is_unsupported() {
+        assert_eq!(target_from_name("program"), Ok(CanvasTarget::Program));
+        assert_eq!(target_from_name("preview"), Ok(CanvasTarget::Preview));
+        assert_eq!(
+            target_from_name("vertical"),
+            Err(TargetNameError::Unsupported)
+        );
+        assert_eq!(target_from_name("Program"), Err(TargetNameError::Unknown));
+        assert_eq!(target_from_name(""), Err(TargetNameError::Unknown));
+    }
+
+    /// The pre-`max_fps` struct layout: a caller built against the old header passes its own, smaller
+    /// `struct_size`, and the new fields are read as the engine defaults, never past its memory.
+    #[repr(C)]
+    struct SharedPreviewConfigV1 {
+        struct_size: u32,
+        width: u32,
+        height: u32,
+        format: u32,
+    }
+
+    #[test]
+    fn an_old_config_layout_gets_the_engine_defaults() {
+        let old = SharedPreviewConfigV1 {
+            struct_size: SHARED_PREVIEW_CONFIG_V1,
+            width: 1920,
+            height: 1080,
+            format: FERROUS_PREVIEW_FORMAT_BGRA8,
+        };
+        // SAFETY: a live struct whose `struct_size` is its own size.
+        let (cfg, max_fps, consumers) =
+            unsafe { read_shared_config((&old as *const SharedPreviewConfigV1).cast()) }
+                .expect("the old layout is accepted");
+        assert_eq!((max_fps, consumers), (0, 0));
+        assert_eq!((cfg.width, cfg.height, cfg.format), (1920, 1080, 1));
+    }
+
+    #[test]
+    fn a_config_smaller_than_the_original_layout_is_rejected() {
+        let tiny = SharedPreviewConfigV1 {
+            struct_size: 8,
+            width: 0,
+            height: 0,
+            format: 0,
+        };
+        // SAFETY: the function only reads the struct it is given.
+        let result = unsafe { read_shared_config((&tiny as *const SharedPreviewConfigV1).cast()) };
+        assert!(matches!(result, Err(FERROUS_E_INVALID)));
     }
 }

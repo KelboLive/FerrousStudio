@@ -25,7 +25,7 @@ use ferrous_render::{Layer, PipelineCounters, Renderer};
 use parking_lot::Mutex;
 
 pub use ferrous_output::OutputStats;
-pub use ferrous_render::{SharedPreview, SharedPreviewFormat};
+pub use ferrous_render::{CanvasTarget, SharedPreview, SharedPreviewFormat};
 
 /// Per-source cost, smoothed. CPU is measured; GPU is the compositor pass's
 /// measured GPU time shared by covered area (estimate).
@@ -141,8 +141,8 @@ impl Default for PreviewConfig {
     }
 }
 
-/// Request for the shareable D3D12 preview. The ring is allocated at the compositor canvas size;
-/// `width`/`height` are hints for future scaled canvases and are reported back in
+/// Request for one shareable D3D12 preview target. The ring is allocated at the compositor canvas
+/// size; `width`/`height` are hints for future scaled canvases and are reported back in
 /// [`SharedPreview`]. `format` is BGRA8 today (`Rgba16F` is defined for the future HDR canvas and
 /// currently fails with an unsupported error).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,6 +150,14 @@ pub struct SharedPreviewConfig {
     pub width: u32,
     pub height: u32,
     pub format: SharedPreviewFormat,
+    /// Frames per second this target composes at; `0` = the target's default (the program target
+    /// every rendered frame, the preview target 30, the rate a UI pane is drawn at). Independent of
+    /// the CPU `PreviewConfig` rate.
+    pub max_fps: u32,
+    /// Consumers that may lease one generation (`0`/`1` = one window, up to
+    /// [`ferrous_render::MAX_CONSUMERS`]). Every consumer gets its own fence per slot, so values
+    /// and waits are today's protocol at one consumer.
+    pub consumers: u32,
 }
 
 /// Whether the active renderer can host the shared preview, and why not when it cannot.
@@ -594,6 +602,9 @@ pub struct EngineStatus {
     pub renderer: String,
     /// GPU time of the main compositing pass (GPU compositor with timestamp support).
     pub gpu_ms: Option<f32>,
+    /// GPU time of the last studio preview compose (a side render into the preview target's ring),
+    /// when timestamps are collected. `None` when no preview target composed recently.
+    pub preview_gpu_ms: Option<f32>,
     /// Worst frame time in the last second.
     pub max_frame_ms: f32,
     /// Milliseconds the render thread last spent blocked waiting for the GPU read-back.
@@ -1350,11 +1361,16 @@ struct Shared {
     studio: Mutex<StudioState>,
     studio_preview: Mutex<Option<Arc<PreviewFrame>>>,
     preview_cfg: Mutex<PreviewConfig>,
-    /// Requested shareable preview (`None` = off). The render thread creates the ring.
-    shared_preview_cfg: Mutex<Option<SharedPreviewConfig>>,
-    /// Latest submitted shared slot, polled by the Qt shell. Holds a generation lease while
-    /// published.
-    shared_preview: Mutex<Option<PublishedSharedPreview>>,
+    /// Requested shareable preview per target (`None` = off). The render thread creates the rings.
+    shared_preview_cfg: Mutex<[Option<SharedPreviewConfig>; CanvasTarget::COUNT]>,
+    /// Latest submitted shared slot per target, polled by the shell. Each published generation
+    /// holds a lease while published.
+    shared_preview: Mutex<[Option<PublishedSharedPreview>; CanvasTarget::COUNT]>,
+    /// Whether the active renderer can host a shared ring at all (set from the compositor probe,
+    /// cleared when the device is rebuilt or the renderer falls back to the CPU). Studio mode's
+    /// FFI availability bit reads this: a build with the render half still cannot show a preview
+    /// pane on a compositor that cannot share a texture.
+    studio_preview_ring: AtomicBool,
     /// Whether the current renderer reported support, and why not.
     shared_preview_support: Mutex<SharedPreviewSupport>,
     /// Sources the UI asked to retry (a plugin host that gave up). Drained by `sync_sources`.
@@ -1851,9 +1867,10 @@ impl Engine {
             studio: Mutex::new(StudioState::default()),
             studio_preview: Mutex::new(None),
             preview_cfg: Mutex::new(PreviewConfig::default()),
-            shared_preview_cfg: Mutex::new(None),
-            shared_preview: Mutex::new(None),
+            shared_preview_cfg: Mutex::new([None, None]),
+            shared_preview: Mutex::new([None, None]),
             shared_preview_support: Mutex::new(SharedPreviewSupport::default()),
+            studio_preview_ring: AtomicBool::new(false),
             source_retry: Arc::new(Mutex::new(HashSet::new())),
             link_receivers: Arc::new(Mutex::new(HashMap::new())),
             shared_preview_leases: Mutex::new(HashMap::new()),
@@ -2032,7 +2049,7 @@ impl Engine {
         let changes = {
             let scenes = self.shared.scenes.lock();
             let mut studio = self.shared.studio.lock();
-            let changes = change(&mut studio, &**scenes)?;
+            let changes = change(&mut studio, &scenes)?;
             *self.shared.studio_scene.lock() = studio.index_in(&scenes);
             changes
         };
@@ -2040,9 +2057,12 @@ impl Engine {
         Ok(())
     }
 
-    /// Whether the engine publishes a studio preview target the shell can display.
+    /// Whether the engine can publish a studio preview target the shell can display: this build has
+    /// the render half and the active renderer can host a shared ring.
     pub fn studio_available(&self) -> bool {
-        studio::studio_available()
+        studio::STUDIO_PREVIEW_PUBLISHED
+            && (self.shared.studio_preview_ring.load(Ordering::Relaxed)
+                || studio::forced_available())
     }
 
     /// Studio mode, read in one go (flag, preview, program, recovery).
@@ -2117,47 +2137,81 @@ impl Engine {
         *self.shared.preview_cfg.lock() = cfg;
     }
 
-    /// Requests the shareable D3D12 preview ring (`Some`) or turns it off (`None`).
+    /// Requests the shareable D3D12 preview ring for the program target (`Some`) or turns that
+    /// target off (`None`). The old single-target call; [`Self::set_shared_target`] is the same for
+    /// any target.
     ///
     /// Cheap and asynchronous: the render thread creates or retires the ring on its next frame.
-    /// Only the program canvas is published; the normal window/CPU preview paths are unchanged.
+    /// The normal window/CPU preview paths are unchanged.
     pub fn set_shared_preview(&self, cfg: Option<SharedPreviewConfig>) {
+        self.set_shared_target(CanvasTarget::Program, cfg);
+    }
+
+    /// Requests the shareable ring for one target (`Some`) or turns it off (`None`).
+    ///
+    /// Cheap and asynchronous, like [`Self::set_shared_preview`]: the render thread creates or
+    /// retires the ring on its next frame, at the canvas size of the frame. Turning a target off
+    /// ends the engine's publication hold; a ring a consumer still holds lives until it releases.
+    pub fn set_shared_target(&self, target: CanvasTarget, cfg: Option<SharedPreviewConfig>) {
         let mut current = self.shared.shared_preview_cfg.lock();
-        if *current == cfg {
+        let slot = &mut current[target.index()];
+        if *slot == cfg {
             return;
         }
-        *current = cfg;
+        *slot = cfg;
         if cfg.is_none() {
-            *self.shared.shared_preview.lock() = None;
+            self.shared.shared_preview.lock()[target.index()] = None;
         }
     }
 
-    /// The shareable preview settings currently requested, if any.
+    /// The shareable preview settings currently requested for the program target, if any.
     pub fn shared_preview_config(&self) -> Option<SharedPreviewConfig> {
-        *self.shared.shared_preview_cfg.lock()
+        self.shared_preview_config_for(CanvasTarget::Program)
     }
 
-    /// The most recently submitted shared slot, without acquiring a generation lease.
+    /// The shareable preview settings currently requested for `target`, if any.
+    pub fn shared_preview_config_for(&self, target: CanvasTarget) -> Option<SharedPreviewConfig> {
+        self.shared.shared_preview_cfg.lock()[target.index()]
+    }
+
+    /// The most recently submitted program slot, without acquiring a generation lease.
     pub fn shared_preview(&self) -> Option<SharedPreview> {
-        self.shared
-            .shared_preview
-            .lock()
+        self.shared_target(CanvasTarget::Program)
+    }
+
+    /// The most recently submitted slot of `target`, without acquiring a generation lease.
+    pub fn shared_target(&self, target: CanvasTarget) -> Option<SharedPreview> {
+        self.shared.shared_preview.lock()[target.index()]
             .as_ref()
             .map(|published| published.preview.clone())
     }
 
-    /// Acquires the latest shared generation. Every successful call must be paired with
+    /// Acquires the latest program generation. Every successful call must be paired with
     /// [`Engine::release_shared_preview`] for the returned `generation`.
     pub fn acquire_shared_preview(&self) -> Option<SharedPreview> {
+        self.acquire_shared_target(CanvasTarget::Program)
+    }
+
+    /// Acquires the latest generation of `target` for one consumer. Every successful call must be
+    /// paired with [`Engine::release_shared_preview`] for the returned `generation`; generations are
+    /// unique across targets, so a release needs no target.
+    ///
+    /// The consumer index is the number of leases already held on that generation, so a ring
+    /// configured for N consumers hands out N distinct fences (consumer 0 first). A generation whose
+    /// N consumers are all leased refuses an N+1th acquire.
+    pub fn acquire_shared_target(&self, target: CanvasTarget) -> Option<SharedPreview> {
         // Increment while holding the publish lock: the render thread cannot replace (and then
         // let the compositor drop) this generation before our lease exists.
         let published = self.shared.shared_preview.lock();
-        let preview = published.as_ref()?.preview.clone();
-        preview.lifetime.acquire();
+        let current = published[target.index()].as_ref()?;
+        let generation = current.preview.generation;
+        let mut leases = self.shared.shared_preview_leases.lock();
+        let taken = leases.get(&generation).map_or(0, |lease| lease.count);
+        let preview = current.preview.for_consumer(taken as u32)?;
+        preview.lifetime.consumer_acquire();
         preview
             .slot_acquired
             .fetch_max(preview.signal_value, Ordering::AcqRel);
-        let mut leases = self.shared.shared_preview_leases.lock();
         leases
             .entry(preview.generation)
             .and_modify(|lease| lease.count = lease.count.saturating_add(1))
@@ -2185,7 +2239,7 @@ impl Engine {
             leases.remove(&generation);
         }
         drop(leases);
-        lifetime.release();
+        lifetime.consumer_release();
         // The last consumer of a retired generation lets go: free its ring now, not at the next
         // rebuild.
         let _ = ferrous_render::prune_retired_shared_rings();
@@ -3687,16 +3741,17 @@ fn raise_gpu_priority() {
 /// Frames of timing history kept (10 s at 60 fps).
 const FRAME_HISTORY: usize = 600;
 
-/// Publishes a submitted shared slot. The first frame of a generation takes a lease so the ring
-/// cannot be dropped while it is the published (but not yet acquired) generation.
-fn publish_shared_preview(shared: &Shared, preview: SharedPreview) {
+/// Publishes a submitted shared slot for `target`. The first frame of a generation takes a lease so
+/// the ring cannot be dropped while it is the published (but not yet acquired) generation.
+fn publish_shared_preview(shared: &Shared, target: CanvasTarget, preview: SharedPreview) {
     let mut published = shared.shared_preview.lock();
-    if published
+    let slot = &mut published[target.index()];
+    if slot
         .as_ref()
         .is_some_and(|p| p.preview.generation == preview.generation)
     {
-        if let Some(slot) = published.as_mut() {
-            slot.preview = preview;
+        if let Some(existing) = slot.as_mut() {
+            existing.preview = preview;
         }
         return;
     }
@@ -3704,13 +3759,23 @@ fn publish_shared_preview(shared: &Shared, preview: SharedPreview) {
     let hold = PublishedGeneration(preview.lifetime.clone());
     // Replacing the publication ends the previous generation's hold (when `previous` drops, off the
     // lock); prune after that, so a retired ring only this hold kept alive is freed at once.
-    let previous = published.replace(PublishedSharedPreview {
+    let previous = slot.replace(PublishedSharedPreview {
         preview,
         _hold: hold,
     });
     drop(published);
     drop(previous);
     let _ = ferrous_render::prune_retired_shared_rings();
+}
+
+/// Whether the studio preview target composes this frame.
+///
+/// Only while the target's ring exists and its rate gate is due, and only if a window holds it —
+/// with one exception: a generation that has not published anything yet gets one frame, because a
+/// consumer cannot acquire a ring it has never been handed. After that, an unheld target costs
+/// nothing (idle stays idle).
+fn preview_target_due(ring_ready: bool, held: bool, published: bool, due: bool) -> bool {
+    ring_ready && due && (held || !published)
 }
 
 /// Whether GPU pass timestamps start collected: `FERROUS_GPU_STATS` or `FERROUS_PERF_LOG` is set to
@@ -3849,13 +3914,18 @@ fn render_loop(
         .filter(|v| !v.is_empty() && v != "0")
         .is_some()
     {
-        *shared.shared_preview_cfg.lock() = Some(SharedPreviewConfig {
-            width: 0,
-            height: 0,
-            format: SharedPreviewFormat::Bgra8,
-        });
+        shared.shared_preview_cfg.lock()[CanvasTarget::Program.index()] =
+            Some(SharedPreviewConfig {
+                width: 0,
+                height: 0,
+                format: SharedPreviewFormat::Bgra8,
+                max_fps: 0,
+                consumers: 1,
+            });
     }
-    let mut applied_shared: Option<SharedPreviewConfig> = None;
+    // Per-target ring settings applied to the compositor (program, preview).
+    let mut applied_shared: [Option<SharedPreviewConfig>; CanvasTarget::COUNT] =
+        [None; CanvasTarget::COUNT];
     // The last picture the FFmpeg-process outputs were given and when: a device rebuild repeats it for the
     // frames nobody could produce (M2 stage 3). Clones share the pixels; nothing is copied.
     let mut last_cpu_frame: Option<VideoFrame> = None;
@@ -3882,9 +3952,9 @@ fn render_loop(
             (gpu_capture, gpu_link, on_gpu) = (probe.gpu_capture, probe.gpu_link, probe.on_gpu);
             pipelined_readback = on_gpu;
             loss_guard.set_health(device_healths(&compositor, &vertical));
-            // The shared-preview ring went to the retired list with the old compositor; the next frame
-            // creates a new one (a new generation) if it is still wanted.
-            applied_shared = None;
+            // The shared-preview rings went to the retired list with the old compositor; the next
+            // frame creates new ones (new generations) if they are still wanted.
+            applied_shared = [None; CanvasTarget::COUNT];
             compositor.force_next_draw();
             if let Some((_, vr)) = vertical.as_mut() {
                 vr.force_next_draw();
@@ -4026,8 +4096,13 @@ fn render_loop(
         // A shared-preview request is applied after the compose size is chosen: the ring is
         // allocated at the canvas size, so the renderer must already be at its base for it.
         let requested_shared = *shared.shared_preview_cfg.lock();
-        let shared_wanted =
-            requested_shared.is_some() && shared.shared_preview_support.lock().supported;
+        let preview_shared_wanted = requested_shared[CanvasTarget::Preview.index()].is_some()
+            && shared.shared_preview_support.lock().supported;
+        let shared_wanted = requested_shared[CanvasTarget::Program.index()].is_some()
+            && shared.shared_preview_support.lock().supported;
+        // Either ring is allocated at the compositor canvas size, so any of them keeps the base
+        // size (P0-6 must not shrink the canvas under a live generation).
+        let any_shared_wanted = shared_wanted || preview_shared_wanted;
 
         let scenes = shared.scenes.lock().clone();
         // Diff sources against the scenes only when they changed, plus a
@@ -4348,7 +4423,7 @@ fn render_loop(
                 .iter()
                 .any(|i| matches!(i.source, SourceConfig::Scene { .. }))
         });
-        let force_base = shared_wanted
+        let force_base = any_shared_wanted
             || studio_on
             || in_transition
             || encoding
@@ -4398,44 +4473,85 @@ fn render_loop(
         } else {
             pending_compose = None;
         }
-        // The renderer is now at its final size for this frame: the shared ring can be created at
-        // that size (it forces base above) and the program picture composed.
-        if requested_shared != applied_shared {
-            match requested_shared {
-                Some(cfg) => match compositor.enable_shared_preview(cfg.format) {
-                    Ok(()) => {
-                        *shared.shared_preview_support.lock() = SharedPreviewSupport {
-                            supported: true,
-                            reason: None,
-                        };
-                        log::info!(
-                            "shared preview enabled: {}x{} {} (3 slots, {} MB)",
-                            compositor.size().0,
-                            compositor.size().1,
-                            cfg.format.label(),
-                            compositor.shared_preview_vram().unwrap_or(0) / (1024 * 1024)
-                        );
+        // The renderer is now at its final size for this frame: the rings can be created at that
+        // size (which is forced to base above) and the program picture composed. Both targets are
+        // applied in one step so they always share one size and one device epoch.
+        for target in CanvasTarget::ALL {
+            let index = target.index();
+            // A rate change is live (the due gate reads the config); only the shape of the ring
+            // (format, consumer count) or turning it on/off needs a new generation.
+            let reshaped = match (requested_shared[index], applied_shared[index]) {
+                (Some(requested), Some(applied)) => {
+                    requested.format != applied.format || requested.consumers != applied.consumers
+                }
+                (None, None) => false,
+                _ => true,
+            };
+            if !reshaped {
+                applied_shared[index] = requested_shared[index];
+                continue;
+            }
+            match requested_shared[index] {
+                Some(cfg) => {
+                    let consumers = usize::try_from(cfg.consumers).unwrap_or(1);
+                    match compositor.enable_shared_target_for(target, cfg.format, consumers) {
+                        Ok(()) => {
+                            *shared.shared_preview_support.lock() = SharedPreviewSupport {
+                                supported: true,
+                                reason: None,
+                            };
+                            log::info!(
+                                "shared {} target enabled: {}x{} {} ({} slots, {} consumer(s), {} MB)",
+                                target.as_str(),
+                                compositor.size().0,
+                                compositor.size().1,
+                                cfg.format.label(),
+                                ferrous_render::RING_SIZE,
+                                compositor.shared_target_consumers(target),
+                                compositor.shared_target_vram(target).unwrap_or(0) / (1024 * 1024)
+                            );
+                        }
+                        Err(error) => {
+                            let reason = format!("{error:#}");
+                            log::warn!("shared {} target unavailable: {reason}", target.as_str());
+                            if target == CanvasTarget::Program {
+                                *shared.shared_preview_support.lock() = SharedPreviewSupport {
+                                    supported: false,
+                                    reason: Some(reason),
+                                };
+                                // A ring that cannot exist means studio mode has nothing to show.
+                                shared.studio_preview_ring.store(false, Ordering::Relaxed);
+                            }
+                            shared.shared_preview.lock()[index] = None;
+                        }
                     }
-                    Err(error) => {
-                        let reason = format!("{error:#}");
-                        log::warn!("shared preview unavailable: {reason}");
-                        *shared.shared_preview_support.lock() = SharedPreviewSupport {
-                            supported: false,
-                            reason: Some(reason),
-                        };
-                        *shared.shared_preview.lock() = None;
-                    }
-                },
+                }
                 None => {
                     // End the engine's hold first: a ring that is disabled while still held is kept
                     // as retired until something prunes it.
-                    *shared.shared_preview.lock() = None;
-                    compositor.disable_shared_preview();
+                    shared.shared_preview.lock()[index] = None;
+                    compositor.disable_shared_target(target);
                 }
             }
-            applied_shared = requested_shared;
+            applied_shared[index] = requested_shared[index];
         }
-        let shared_on = applied_shared.is_some() && shared.shared_preview_support.lock().supported;
+        // Per-target rate gate: the program target publishes every frame unless its config asks
+        // otherwise; the preview target defaults to 30 fps, the rate the pane is drawn at.
+        let target_due = |target: CanvasTarget| -> bool {
+            let Some(cfg) = applied_shared[target.index()] else {
+                return false;
+            };
+            let max_fps = match (cfg.max_fps, target) {
+                (0, CanvasTarget::Program) => 0,
+                (0, _) => 30,
+                (n, _) => n,
+            };
+            max_fps == 0 || frame_no.is_multiple_of(u64::from(fps.div_ceil(max_fps.max(1))))
+        };
+        let program_ring_due = target_due(CanvasTarget::Program);
+        let shared_on = program_ring_due
+            && applied_shared[CanvasTarget::Program.index()].is_some()
+            && shared.shared_preview_support.lock().supported;
         compositor.set_shared_preview_live(shared_on);
         let to = if main_idle {
             let (w, h) = compositor.size();
@@ -4602,10 +4718,10 @@ fn render_loop(
         if shared_on {
             // Publish the final program picture (including a transition's blended output), then
             // stop sending later nested/Link compositions into the ring.
-            if let Some(preview) = compositor.shared_preview() {
-                publish_shared_preview(&shared, preview);
+            if let Some(preview) = compositor.shared_target(CanvasTarget::Program) {
+                publish_shared_preview(&shared, CanvasTarget::Program, preview);
             }
-            compositor.set_shared_preview_live(false);
+            compositor.set_shared_target_live(None);
         }
 
         laps.lap(0);
@@ -4884,10 +5000,46 @@ fn render_loop(
             previews.submit(PreviewKind::Program, &canvas, pcfg.width, serial);
         }
 
-        // Studio mode: also render the preview scene for the UI.
+        // Studio mode: the preview scene goes to its own ring when that target is live, and to
+        // today's CPU preview frame when it is not (CPU compositor, ring unsupported or the shell
+        // did not enable it). The ring path never reads back and never touches the program picture.
         let studio = *shared.studio_scene.lock();
+        let preview_ring_ready = applied_shared[CanvasTarget::Preview.index()].is_some()
+            && shared.shared_preview_support.lock().supported
+            && compositor.shared_target_consumers(CanvasTarget::Preview) > 0;
+        // A target nobody holds must not compose. The first frame of a generation is the exception:
+        // nothing can acquire a ring that has no publication yet, so one frame is composed to make
+        // the generation visible, and after that only a held target composes.
+        let preview_ring_due = preview_target_due(
+            preview_ring_ready,
+            compositor.shared_target_held(CanvasTarget::Preview),
+            compositor.shared_target(CanvasTarget::Preview).is_some(),
+            target_due(CanvasTarget::Preview),
+        );
         match studio {
-            Some(idx) if idx < scenes.scenes.len() && preview_due => {
+            Some(idx) if idx < scenes.scenes.len() && preview_ring_due => {
+                let gathered = scene_layers(
+                    &scenes.scenes[idx],
+                    Some(&scenes),
+                    &mut cache,
+                    &mut compositor,
+                    0,
+                    &mut Vec::new(),
+                    &mut nest_warnings,
+                );
+                let layers = gathered.layers();
+                match compositor.compose_to_target(CanvasTarget::Preview, &layers) {
+                    Ok(Some(preview)) => {
+                        publish_shared_preview(&shared, CanvasTarget::Preview, preview)
+                    }
+                    Ok(None) => {}
+                    Err(error) => log::warn!("studio preview compose failed: {error:#}"),
+                }
+                // The CPU frame path is not running: drop what it last published.
+                studio_src = None;
+                *shared.studio_preview.lock() = None;
+            }
+            Some(idx) if !preview_ring_ready && idx < scenes.scenes.len() && preview_due => {
                 let f = compose_nested(
                     &scenes.scenes[idx],
                     Some(&scenes),
@@ -5164,6 +5316,7 @@ fn render_loop(
             st.lagged_frames = lagged;
             st.max_frame_ms = max_frame_ms;
             st.gpu_ms = compositor.last_gpu_ms();
+            st.preview_gpu_ms = compositor.last_side_gpu_ms();
             st.gpu_wait_ms = compositor.gpu_wait_ms();
             st.gpu_stalls = total;
             st.pipeline = pipe_total;
@@ -5229,6 +5382,11 @@ fn probe_compositor(
             }
         }
     };
+    // Studio mode can show a pane exactly when the renderer can host a shareable ring. It is read
+    // on the UI thread (the FFI's `available` bit), so it is an atomic, not a lock.
+    shared
+        .studio_preview_ring
+        .store(shared_support.supported, Ordering::Relaxed);
     *shared.shared_preview_support.lock() = shared_support;
     // Windows capture keeps frames on the GPU whenever this compositor can draw them (a DX12
     // compositor on the capture's GPU); otherwise captures make CPU frames only, not both.
@@ -5278,7 +5436,10 @@ fn rebuild_compositors(
     // retired and the device it lives on is dead, so nothing may still be pinning it when it gets
     // there: drop the publication first. A consumer that acquired the generation keeps its own lease
     // (and the ring with it) until it releases; only the engine's hold goes.
-    *shared.shared_preview.lock() = None;
+    *shared.shared_preview.lock() = [None, None];
+    // Both rings die with the device: the next frame re-enables every requested target under the new
+    // epoch, and until then nothing may claim a studio preview can be shown.
+    shared.studio_preview_ring.store(false, Ordering::Relaxed);
     // The shell's own device is dead too when the compositor drew on it: stop lending it.
     if compositor.uses_window_device() {
         ferrous_render::share_window_device(None);
@@ -5862,7 +6023,32 @@ impl NestWarnings {
     }
 }
 
-/// Samples, filters and composes one scene's visible items.
+/// One scene's layers, gathered (sampled, filtered, planned) but not composed. The frames live in
+/// the struct, so [`Self::layers`] can hand the compositor a borrow of all of them.
+struct SceneLayers {
+    slots: Vec<(
+        VideoFrame,
+        ferrous_core::Transform,
+        Vec<ferrous_render::filters::GpuFilter>,
+    )>,
+    /// The item each slot came from, in the same order (per-source cost attribution).
+    ids: Vec<u64>,
+}
+
+impl SceneLayers {
+    fn layers(&self) -> Vec<Layer<'_>> {
+        self.slots
+            .iter()
+            .map(|(frame, transform, plan)| Layer {
+                frame,
+                transform: *transform,
+                filters: plan,
+            })
+            .collect()
+    }
+}
+
+/// Composes a scene by gathering its layers and handing them to the compositor.
 fn compose_nested<'a>(
     scene: &'a ferrous_core::Scene,
     all: Option<&'a SceneCollection>,
@@ -5872,6 +6058,29 @@ fn compose_nested<'a>(
     path: &mut Vec<&'a str>,
     warnings: &mut NestWarnings,
 ) -> VideoFrame {
+    let gathered = scene_layers(scene, all, cache, compositor, depth, path, warnings);
+    let layers = gathered.layers();
+    if depth > 0 {
+        compositor.compose_transparent(&layers)
+    } else {
+        let out = compositor.compose_timed(&layers);
+        attribute(cache, &gathered.ids, &out);
+        out.frame
+    }
+}
+
+/// Samples, filters and plans one scene's visible items without composing them. Split from
+/// [`compose_nested`] so a caller can hand the same layers to another target (studio mode's preview
+/// ring) instead of the compositor's next frame.
+fn scene_layers<'a>(
+    scene: &'a ferrous_core::Scene,
+    all: Option<&'a SceneCollection>,
+    cache: &mut HashMap<u64, CachedSource>,
+    compositor: &mut Renderer,
+    depth: usize,
+    path: &mut Vec<&'a str>,
+    warnings: &mut NestWarnings,
+) -> SceneLayers {
     path.push(scene.name.as_str());
     // One slot per drawn item, in order; filtered frames are dropped into
     // their slots once every chain has run.
@@ -5974,24 +6183,8 @@ fn compose_nested<'a>(
     for (slot, out) in run_filters(cache, jobs) {
         slots[slot].0 = out;
     }
-    let frames = slots;
-    let layers: Vec<Layer<'_>> = frames
-        .iter()
-        .map(|(frame, transform, plan)| Layer {
-            frame,
-            transform: *transform,
-            filters: plan,
-        })
-        .collect();
-    let out = if depth > 0 {
-        compositor.compose_transparent(&layers)
-    } else {
-        let out = compositor.compose_timed(&layers);
-        attribute(cache, &ids, &out);
-        out.frame
-    };
     path.pop();
-    out
+    SceneLayers { slots, ids }
 }
 
 /// Where to draw an item this frame, or `None` when it's hidden. Tracks when its visibility last
@@ -7254,6 +7447,35 @@ fn restart(shared: &Shared, audio: &AudioEngine, r: Restart) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod preview_target_gate_tests {
+    use super::preview_target_due;
+
+    #[test]
+    fn an_unheld_preview_target_does_not_compose() {
+        // Ready, due, already published for this generation, nobody holds it: no work.
+        assert!(!preview_target_due(true, false, true, true));
+    }
+
+    #[test]
+    fn a_held_preview_target_composes_on_its_due_ticks_only() {
+        assert!(preview_target_due(true, true, true, true));
+        assert!(!preview_target_due(true, true, true, false));
+    }
+
+    #[test]
+    fn a_generation_gets_one_frame_so_a_pane_can_acquire_it() {
+        // Held or not, an unpublished generation gets a frame (otherwise nobody could ever hold it).
+        assert!(preview_target_due(true, false, false, true));
+    }
+
+    #[test]
+    fn no_ring_means_no_compose() {
+        assert!(!preview_target_due(false, true, false, true));
+        assert!(!preview_target_due(false, true, true, true));
     }
 }
 

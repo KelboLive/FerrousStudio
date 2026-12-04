@@ -46,6 +46,8 @@
 
 use std::time::{Duration, Instant};
 
+use ferrous_engine::{CanvasTarget, SharedPreview, SharedPreviewConfig, SharedPreviewFormat};
+
 fn fail(code: i32, why: &str) -> ! {
     println!("PROBE: FAIL ({why})");
     std::process::exit(code);
@@ -54,13 +56,34 @@ fn fail(code: i32, why: &str) -> ! {
 fn announce(label: &str, secs: u64, engine: &ferrous_engine::Engine) {
     let st = engine.status();
     println!(
-        "{label} pid={} epoch={} resets={} ring_generation={:?} fps={:.1}  (holding {secs} s: sample VRAM and HandleCount now)",
+        "{label} pid={} epoch={} resets={} program_generation={:?} preview_generation={:?} studio_available={} fps={:.1}  (holding {secs} s: sample VRAM and HandleCount now)",
         std::process::id(),
         st.gpu_epoch,
         st.gpu_resets,
-        engine.shared_preview().map(|p| p.generation),
+        engine.shared_target(CanvasTarget::Program).map(|p| p.generation),
+        engine.shared_target(CanvasTarget::Preview).map(|p| p.generation),
+        engine.studio_available(),
         st.fps
     );
+}
+
+/// The lease this probe holds on one target's newest generation. Held across the wait so the
+/// target keeps composing (a target nobody holds does not compose), and released before the next
+/// acquire so a retired ring can be freed.
+struct Held {
+    preview: SharedPreview,
+}
+
+impl Held {
+    fn generation(&self) -> u64 {
+        self.preview.generation
+    }
+}
+
+fn release(engine: &ferrous_engine::Engine, held: &mut Option<Held>) {
+    if let Some(h) = held.take() {
+        let _ = engine.release_shared_preview(h.generation());
+    }
 }
 
 /// What this process holds: kernel handles and dedicated video memory, in the same units the
@@ -150,16 +173,61 @@ fn main() {
     let settings = ferrous_core::Settings::default();
     let scenes = ferrous_core::SceneCollection::default();
     let engine = ferrous_engine::Engine::start(settings, scenes);
-    engine.set_shared_preview(Some(ferrous_engine::SharedPreviewConfig {
-        width: 0,
-        height: 0,
-        format: ferrous_engine::SharedPreviewFormat::Bgra8,
-    }));
-
-    // Nothing is lost before frame N, so this is the baseline: epoch 1, one ring.
-    let warm = Instant::now();
-    while engine.shared_preview().is_none() && warm.elapsed() < Duration::from_secs(20) {
+    // Both targets, both held: the point of the run is that one epoch republishes the program and
+    // the preview ring, and neither is left on a dead generation.
+    engine.set_studio_scene(Some(0));
+    for (target, max_fps) in [(CanvasTarget::Program, 0), (CanvasTarget::Preview, 30)] {
+        engine.set_shared_target(
+            target,
+            Some(SharedPreviewConfig {
+                width: 0,
+                height: 0,
+                format: SharedPreviewFormat::Bgra8,
+                max_fps,
+                consumers: 1,
+            }),
+        );
+    }
+    let wait_available = Instant::now();
+    while !engine.studio_available() && wait_available.elapsed() < Duration::from_secs(10) {
         std::thread::sleep(Duration::from_millis(50));
+    }
+    if !engine.studio_available() {
+        fail(
+            10,
+            "studio mode is unavailable: this probe needs a compositor that can host a ring",
+        );
+    }
+
+    // Keep one lease per target, always on the newest generation.
+    let mut held: [Option<Held>; CanvasTarget::COUNT] = [None, None];
+    let acquire_latest = |held: &mut [Option<Held>; CanvasTarget::COUNT],
+                          engine: &ferrous_engine::Engine| {
+        for target in CanvasTarget::ALL {
+            let index = target.index();
+            let current = engine.shared_target(target).map(|p| p.generation);
+            if current.is_none() || held[index].as_ref().map(Held::generation) == current {
+                continue;
+            }
+            release(engine, &mut held[index]);
+            held[index] = engine
+                .acquire_shared_target(target)
+                .map(|preview| Held { preview });
+        }
+    };
+    let full = |held: &[Option<Held>; CanvasTarget::COUNT]| held.iter().all(Option::is_some);
+
+    // Nothing is lost before frame N, so this is the baseline: epoch 1, two rings.
+    let warm = Instant::now();
+    while warm.elapsed() < Duration::from_secs(20) {
+        acquire_latest(&mut held, &engine);
+        if full(&held) && engine.shared_target(CanvasTarget::Program).is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if !full(&held) {
+        fail(11, "both shared targets did not publish a generation");
     }
     let st = engine.status();
     if st.gpu_epoch != 1 || st.gpu_resets != 0 {
@@ -216,7 +284,14 @@ fn main() {
     // 30 fps is the slowest rate the default settings run at; double it for slack.
     let per_cycle = Duration::from_secs_f64(2.0 * every / 30.0 + 10.0);
     let mut epoch = engine.status().gpu_epoch;
-    let mut generation = engine.shared_preview().map(|p| p.generation).unwrap_or(0);
+    let mut generation = engine
+        .shared_target(CanvasTarget::Program)
+        .map(|p| p.generation)
+        .unwrap_or(0);
+    let mut preview_generation = engine
+        .shared_target(CanvasTarget::Preview)
+        .map(|p| p.generation)
+        .unwrap_or(0);
     let (mut loss_events, mut rebuilt_events) = (0u64, 0u64);
     let mut done = 0u64;
 
@@ -262,23 +337,40 @@ fn main() {
         if next.gpu_cpu_fallback || next.gpu_device_lost || next.gpu_recovering {
             fail(6, "engine left lost/recovering or fell back to the CPU");
         }
-        // The new ring appears on the first frame after the rebuild.
+        // Both new rings appear on the first frames after the rebuild, and the probe re-acquires
+        // them: neither target may be left on a dead generation.
         let ring = Instant::now();
-        let new_generation = loop {
-            if let Some(p) = engine.shared_preview() {
-                if p.generation > generation {
-                    break p.generation;
+        let (new_generation, new_preview_generation) = loop {
+            acquire_latest(&mut held, &engine);
+            let program = engine
+                .shared_target(CanvasTarget::Program)
+                .map(|p| p.generation);
+            let preview = engine
+                .shared_target(CanvasTarget::Preview)
+                .map(|p| p.generation);
+            if let (Some(program), Some(preview)) = (program, preview) {
+                if program > generation && preview > preview_generation {
+                    break (program, preview);
                 }
             }
             if ring.elapsed() > Duration::from_secs(5) {
                 fail(
                     4,
-                    &format!("ring generation stayed {generation} after epoch {epoch}"),
+                    &format!(
+                        "ring generations stayed {generation}/{preview_generation} after epoch {epoch}"
+                    ),
                 );
             }
             std::thread::sleep(Duration::from_millis(20));
         };
         generation = new_generation;
+        preview_generation = new_preview_generation;
+        if !full(&held) {
+            fail(12, "a target was republished but could not be re-acquired");
+        }
+        if !engine.studio_available() {
+            fail(10, "studio mode went unavailable after the rebuild");
+        }
         // Frames keep flowing: the counter moves within two status periods.
         let frames_before = engine.status().pipeline_frames;
         let flow = Instant::now();
@@ -286,15 +378,22 @@ fn main() {
             if flow.elapsed() > Duration::from_secs(3) {
                 fail(5, "pipeline_frames stopped after the rebuild");
             }
+            acquire_latest(&mut held, &engine);
             std::thread::sleep(Duration::from_millis(50));
         }
         done += 1;
         println!(
-            "cycle {done}/{cycles}: epoch {epoch}, ring generation {generation}, fps {:.1}, rebuild #{}",
+            "cycle {done}/{cycles}: epoch {epoch}, program generation {generation}, preview generation {preview_generation}, fps {:.1}, rebuild #{}",
             engine.status().fps,
             engine.status().gpu_resets
         );
     }
+
+    // Let the final leases go so the retired rings can be freed before the resource gate.
+    for target in CanvasTarget::ALL {
+        release(&engine, &mut held[target.index()]);
+    }
+    let _ = ferrous_render::prune_retired_shared_rings();
 
     // The last events may still be in the queue.
     std::thread::sleep(Duration::from_millis(300));

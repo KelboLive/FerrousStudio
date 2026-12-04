@@ -294,14 +294,15 @@ typedef struct FerrousPreviewConfig {
 } FerrousPreviewConfig;
 
 /**
- * Request for the shared preview ring. Set `struct_size` to
- * `sizeof(FerrousSharedPreviewConfig)` and `format` to 0 or
- * [`FERROUS_PREVIEW_FORMAT_BGRA8`].
+ * Request for one shared preview target's ring. Set `struct_size` to
+ * `sizeof(FerrousSharedPreviewConfig)`.
  *
- * `width`/`height` are hints; the ring is allocated at the compositor canvas size
- * (`video.base_width` x `video.base_height`) and the real size is reported by
- * [`ferrous_preview_shared_acquire`]. Enabling a different format or size creates a new
- * generation once the compositor can render it.
+ * `width`/`height` are hints; the ring is allocated at the compositor canvas size and the real
+ * size is reported by [`ferrous_preview_shared_acquire_target`]. Enabling a different format,
+ * consumer count or size creates a new generation once the compositor can render it.
+ *
+ * Additive fields (`max_fps`, `consumers`): a caller that passes the size of the older struct (or
+ * `0`) gets `max_fps = 0` and `consumers = 0`, i.e. the engine defaults and one consumer.
  */
 typedef struct FerrousSharedPreviewConfig {
     uint32_t struct_size;
@@ -312,6 +313,16 @@ typedef struct FerrousSharedPreviewConfig {
      * currently returns `FERROUS_E_UNSUPPORTED`.
      */
     uint32_t format;
+    /**
+     * Frames per second this target composes at; `0` = the target's default (program: every
+     * rendered frame, preview: 30).
+     */
+    uint32_t max_fps;
+    /**
+     * Windows that may lease one generation (`0`/`1` = one; up to 4). Each consumer gets its own
+     * fence per slot.
+     */
+    uint32_t consumers;
 } FerrousSharedPreviewConfig;
 
 /**
@@ -339,6 +350,14 @@ typedef struct FerrousSharedPreview {
      */
     uint32_t ring_size;
     /**
+     * Which consumer this acquire owns (`0` at one consumer).
+     */
+    uint32_t consumer_index;
+    /**
+     * How many consumers this generation serves.
+     */
+    uint32_t consumers;
+    /**
      * Ring slot index in `0..ring_size`.
      */
     uint32_t slot;
@@ -352,7 +371,8 @@ typedef struct FerrousSharedPreview {
      */
     void *texture_handle;
     /**
-     * NT fence handle for this slot; open with `ID3D11Device5::OpenSharedFence`.
+     * This consumer's NT fence handle; open with `ID3D11Device5::OpenSharedFence`. For consumer 0
+     * this is the same value older shells got from the single-fence layout.
      */
     void *fence_handle;
     /**
@@ -1244,15 +1264,21 @@ FerrousCode ferrous_preview_set_config(struct FerrousEngine *handle, const struc
 FerrousCode ferrous_preview_copy_rgba(struct FerrousEngine *handle, uint8_t *dst, size_t capacity, uint32_t *width, uint32_t *height, uint64_t *serial);
 
 /**
- * Enables (or reconfigures) the shareable D3D12 preview ring.
+ * Enables (or reconfigures) the shareable D3D12 ring of `target`.
  *
- * Returns `FERROUS_OK` when the request was queued, `FERROUS_E_UNSUPPORTED` when the renderer is
- * known not to be Direct3D 12 (or the format is not implemented), and `FERROUS_E_INVALID` for
- * bad pointers/struct sizes. The render thread creates the ring on its next frame; poll
- * [`ferrous_preview_shared_acquire`] until it returns `FERROUS_OK`.
+ * `target` is `"program"` (the default the old call used) or `"preview"` (studio mode's pane).
+ * `"vertical"` is `FERROUS_E_UNSUPPORTED`; any other name is `FERROUS_E_INVALID` and is named in
+ * `ferrous_engine_last_error`.
  *
- * Enabling/reconfiguring while previous generations are acquired is safe: the engine keeps the
- * old ring alive until those generations are released.
+ * # Safety
+ * `handle` must be live; `target` must be null or NUL-terminated UTF-8; `config` must point to a
+ * valid `FerrousSharedPreviewConfig`.
+ */
+FerrousCode ferrous_preview_shared_enable_target(struct FerrousEngine *handle, const char *target, const struct FerrousSharedPreviewConfig *config);
+
+/**
+ * Enables the program target's ring (the original call; same as
+ * [`ferrous_preview_shared_enable_target`] with `"program"`).
  *
  * # Safety
  * `handle` must be live; `config` must point to a valid `FerrousSharedPreviewConfig`.
@@ -1260,7 +1286,7 @@ FerrousCode ferrous_preview_copy_rgba(struct FerrousEngine *handle, uint8_t *dst
 FerrousCode ferrous_preview_shared_enable(struct FerrousEngine *handle, const struct FerrousSharedPreviewConfig *config);
 
 /**
- * Turns the shared preview off. The private window/CPU preview paths are unchanged.
+ * Turns the program target's ring off. The private window/CPU preview paths are unchanged.
  *
  * # Safety
  * `handle` must be live.
@@ -1268,17 +1294,35 @@ FerrousCode ferrous_preview_shared_enable(struct FerrousEngine *handle, const st
 FerrousCode ferrous_preview_shared_disable(struct FerrousEngine *handle);
 
 /**
- * Acquires the newest shared slot.
+ * Turns one target's ring off. A ring a consumer still holds lives until it releases.
  *
- * On success `out` is filled and one reference is added to `generation`; pair it with
- * [`ferrous_preview_shared_release`]. Returns `FERROUS_E_AGAIN` before the first frame is ready,
- * `FERROUS_E_UNSUPPORTED` when the renderer cannot share a texture, and `FERROUS_E_INVALID` for
- * bad pointers/struct sizes. The handles are borrowed; do not close them.
+ * # Safety
+ * `handle` must be live; `target` must be null or NUL-terminated UTF-8.
+ */
+FerrousCode ferrous_preview_shared_disable_target(struct FerrousEngine *handle, const char *target);
+
+/**
+ * Acquires the newest slot of the program target's ring (the original call).
  *
  * # Safety
  * `handle` must be live; `out` must be writable for one `FerrousSharedPreview`.
  */
 FerrousCode ferrous_preview_shared_acquire(struct FerrousEngine *handle, struct FerrousSharedPreview *out);
+
+/**
+ * Acquires the newest shared slot of `target`.
+ *
+ * On success `out` is filled and one reference is added to `generation`; pair it with
+ * [`ferrous_preview_shared_release`]. Returns `FERROUS_E_AGAIN` before the first frame is ready,
+ * `FERROUS_E_UNSUPPORTED` when the renderer cannot share a texture (or `target` is `"vertical"`
+ * in this release), and `FERROUS_E_INVALID` for bad pointers/struct sizes or an unknown target.
+ * The handles are borrowed; do not close them.
+ *
+ * # Safety
+ * `handle` must be live; `target` must be null or NUL-terminated UTF-8; `out` must be writable for
+ * one `FerrousSharedPreview`.
+ */
+FerrousCode ferrous_preview_shared_acquire_target(struct FerrousEngine *handle, const char *target, struct FerrousSharedPreview *out);
 
 /**
  * Releases one acquire of `generation` (see [`ferrous_preview_shared_acquire`]).
