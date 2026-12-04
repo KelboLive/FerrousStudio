@@ -951,6 +951,14 @@ impl Drop for VirtualCamera {
     }
 }
 
+/// The recording's configured (never suffixed) path and FFmpeg, kept for the final join of the
+/// recovered segments (M3 follow-up). `enabled` is the setting as it was when this recording began.
+struct RecordJoinTarget {
+    base: PathBuf,
+    ffmpeg: PathBuf,
+    enabled: bool,
+}
+
 #[derive(Default)]
 struct Outputs {
     vcam: Option<VirtualCamera>,
@@ -959,6 +967,8 @@ struct Outputs {
     replay: Option<(Output, PathBuf)>,
     record: Option<Output>,
     record_path: Option<PathBuf>,
+    /// The recording as configured (before any `(recovered)` suffix), for the join on the final stop.
+    record_base: Option<RecordJoinTarget>,
     stream: Option<Output>,
     stream_retry: Option<StreamRetry>,
     /// The configuration of the running record output, for an M3 restart.
@@ -2412,8 +2422,9 @@ impl Control {
             &s.record.filename_format,
             s.record.format,
         );
+        let ffmpeg = self.ffmpeg();
         let cfg = OutputConfig {
-            ffmpeg: self.ffmpeg(),
+            ffmpeg: ffmpeg.clone(),
             target: Target::File {
                 path: path.clone(),
                 format: s.record.format,
@@ -2439,6 +2450,11 @@ impl Control {
         o.record_cfg = Some(cfg);
         o.record = Some(out);
         o.record_path = Some(path.clone());
+        o.record_base = Some(RecordJoinTarget {
+            base: path.clone(),
+            ffmpeg,
+            enabled: s.record.join_recovered_segments,
+        });
         Ok(path)
     }
 
@@ -2446,19 +2462,29 @@ impl Control {
     ///
     /// The file is finalised on a helper thread (FFmpeg gets 15 s to flush); the receiver carries
     /// `Ok` once the file is closed and the size on disk is final, or the finalise error. Never
-    /// blocks the caller.
+    /// blocks the caller. If the recording was interrupted, the recovered segments are then joined
+    /// into `… (joined).mkv` on the same helper thread; progress and the result are events, and a
+    /// failed join never changes the segments.
     pub fn stop_recording(&self) -> StopCompletion {
         // Detach this output from a shared GPU session first: the drain thread stops holding a
         // consumer even if the encoder is between pictures.
         self.shared.release_encoder_leases(EncoderKind::Record);
-        let (out, path) = {
+        let (out, path, join) = {
             let mut o = self.shared.outputs.lock();
             // A stop during a recovery gap cancels the pending restart.
             o.record_retry = None;
             o.record_cfg = None;
-            (o.record.take(), o.record_path.take())
+            (o.record.take(), o.record_path.take(), o.record_base.take())
         };
         let Some(out) = out else {
+            // A recording that already stopped for good (a permanent failure or the last recovery)
+            // left its segments on disk: join them, still off the caller's thread.
+            if let Some(join) = join {
+                let events = self.shared.events.clone();
+                let _ = thread::Builder::new()
+                    .name("recording-join".into())
+                    .spawn(move || join_finished_recording(&events, join));
+            }
             return finished(Ok(()));
         };
         let (tx, rx) = crossbeam_channel::bounded(1);
@@ -2477,6 +2503,11 @@ impl Control {
             }
             // The receiver may be gone (nobody is waiting); the stop already happened either way.
             let _ = tx.send(result);
+            // Post-processing continues after the stop is reported: joining reads and copies whole
+            // files, which must never run on the render thread.
+            if let Some(join) = join {
+                join_finished_recording(&events, join);
+            }
         });
         rx
     }
@@ -6145,6 +6176,51 @@ fn output_kind_label(kind: OutputKind) -> &'static str {
     }
 }
 
+/// Joins a finished recording's recovered segments into `… (joined).mkv` (the M3 follow-up).
+///
+/// Runs on a helper thread only: it probes whole files and copies them with FFmpeg's concat
+/// demuxer, so it must never touch the render thread. Progress and completion are events; every
+/// original segment is left exactly as it was, and a failed join leaves them as the answer.
+fn join_finished_recording(events: &Sender<EngineEvent>, target: RecordJoinTarget) {
+    if !target.enabled {
+        return;
+    }
+    let segments = ferrous_output::recording_segments(&target.base);
+    if segments.len() < 2 {
+        return; // a normal stop: one segment, nothing to join
+    }
+    let output = ferrous_output::joined_recording_path(&target.base);
+    let _ = events.try_send(EngineEvent::Info(format!(
+        "Joining {} recording segments into {}…",
+        segments.len(),
+        output.display()
+    )));
+    let mut reported = 0u8;
+    let mut progress = |percent: u8| {
+        if percent >= 100 || percent >= reported.saturating_add(10) {
+            reported = percent;
+            let _ = events.try_send(EngineEvent::Info(format!(
+                "Joining recovered recording: {percent}%"
+            )));
+        }
+    };
+    match ferrous_output::join_recording_segments(&target.ffmpeg, &target.base, &mut progress) {
+        Ok(Some(joined)) => {
+            let _ = events.try_send(EngineEvent::Info(format!(
+                "Recording joined: {} ({} segments) — the originals were kept",
+                joined.output.display(),
+                joined.segments.len()
+            )));
+        }
+        Ok(None) => {}
+        Err(error) => {
+            let _ = events.try_send(EngineEvent::Error(format!(
+                "Recording join failed: {error}"
+            )));
+        }
+    }
+}
+
 /// Decides whether a failed record/replay output gets a bounded restart, and sends the one event
 /// that explains the decision. `previous` is the recovery the failed output came from, when it was
 /// itself a restart (attempts then continue and the replay generation advances).
@@ -6328,8 +6404,15 @@ fn supervise(shared: &Arc<Shared>, audio: &Arc<AudioEngine>) {
                 }
             };
             if o.record_retry.is_none() {
-                // It stopped for good (non-recoverable or out of attempts): no path to report.
+                // It stopped for good (non-recoverable or out of attempts): no path to report, but
+                // the segments that were written are joined now, on a helper thread.
                 o.record_path = None;
+                if let Some(join) = o.record_base.take() {
+                    let events = shared.events.clone();
+                    let _ = thread::Builder::new()
+                        .name("recording-join".into())
+                        .spawn(move || join_finished_recording(&events, join));
+                }
             }
             retired.push(Retired {
                 out: rec,

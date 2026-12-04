@@ -273,6 +273,11 @@ pub struct RecordSettings {
     /// 1080p, record at the full canvas resolution). `None` = same as output.
     #[serde(default)]
     pub output_size: Option<(u32, u32)>,
+    /// Join `… (recovered).mkv` segments into `… (joined).mkv` when a recording is stopped after a
+    /// device failure (M3). Off leaves the segments as they are. Recordings only: a replay buffer is
+    /// a ring and is never joined.
+    #[serde(default = "default_true")]
+    pub join_recovered_segments: bool,
 }
 
 impl Default for RecordSettings {
@@ -287,6 +292,7 @@ impl Default for RecordSettings {
             filename_format: "%Y-%m-%d %H-%M-%S".into(),
             audio_tracks: 1,
             output_size: None,
+            join_recovered_segments: true,
         }
     }
 }
@@ -392,6 +398,10 @@ impl Default for ExtraAudioInput {
 
 fn track1() -> u32 {
     1
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_replay_secs() -> u32 {
@@ -1133,6 +1143,16 @@ mod tests {
         assert_eq!(s.stream.encoder.encoder, "libx264");
         // Profiles written before the setting existed keep the X3D-aware default.
         assert_eq!(s.cpu_mode, crate::cpu::CpuMode::Auto);
+    }
+
+    /// Joining recovered recording segments is on, including for profiles from before the key.
+    #[test]
+    fn joining_recovered_segments_defaults_on_and_is_settable() {
+        let s: Settings = serde_json::from_str(r#"{"record":{}}"#).unwrap();
+        assert!(s.record.join_recovered_segments);
+        let s: Settings =
+            serde_json::from_str(r#"{"record":{"join_recovered_segments":false}}"#).unwrap();
+        assert!(!s.record.join_recovered_segments);
     }
 
     #[test]

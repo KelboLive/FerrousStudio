@@ -6,6 +6,7 @@
 
 pub mod convert;
 pub mod es_mux;
+mod join;
 mod keyframe;
 pub mod recovery;
 mod stats;
@@ -26,6 +27,9 @@ use ferrous_core::{
 use ferrous_encode::{args, ffmpeg};
 use parking_lot::Mutex;
 
+pub use join::{
+    join_recording_segments, joined_recording_path, recording_segments, JoinError, JoinOutcome,
+};
 pub use keyframe::{KeyframeControl, KeyframeOutcome};
 pub use recovery::{
     is_recoverable, recovered_recording_path, recovery_delay, replay_generation_dir,

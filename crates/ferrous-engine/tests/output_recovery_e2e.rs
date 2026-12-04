@@ -125,6 +125,42 @@ fn duration_secs(path: &Path) -> f32 {
         .unwrap_or(0.0)
 }
 
+/// The end of the last packet on any stream: what the join's concat list uses. A hard-killed
+/// Matroska segment has no cues and may declare no (or a wrong) container duration, so this is the
+/// only duration that can be checked against the joined file's packets.
+fn measured_duration_secs(path: &Path) -> f64 {
+    let out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "packet=pts_time,duration_time",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(path)
+        .output()
+        .expect("ffprobe");
+    assert!(
+        out.status.success(),
+        "ffprobe failed on {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split(',');
+            let pts: f64 = fields.next()?.trim().parse().ok()?;
+            let duration: f64 = fields
+                .next()
+                .and_then(|d| d.trim().parse().ok())
+                .unwrap_or(0.0);
+            Some(pts + duration)
+        })
+        .fold(0.0, f64::max)
+}
+
 fn video_frames(path: &Path) -> u64 {
     let out = Command::new("ffprobe")
         .args([
@@ -520,4 +556,216 @@ fn settings_video() -> VideoSettings {
         renderer: RendererMode::Cpu,
         ..Default::default()
     }
+}
+
+/// M3 follow-up: a recording interrupted twice is one file again on the final stop. The join runs
+/// after the stop, copies with `-c copy`, keeps every frame, and leaves the three originals
+/// byte-identical.
+#[cfg(windows)]
+#[test]
+fn recovered_segments_join_into_one_file_on_stop() {
+    if !have_ffmpeg() {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("ferrous-m3-join-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(
+        small_settings(&dir).record.join_recovered_segments,
+        "joining recovered segments is on by default"
+    );
+    let engine = Engine::start(small_settings(&dir), scenes());
+    wait_for("the first frame", || engine.preview());
+    let base = engine.start_recording().expect("start recording");
+    // The name the join will use (computed before it exists: afterwards the helper skips it).
+    let joined = ferrous_output::joined_recording_path(&base);
+    let mut events = Vec::new();
+
+    // Matroska writes its first cluster at ~5 s; the hard kill must land after it so the failed
+    // segment has media and is joinable.
+    std::thread::sleep(Duration::from_secs(7));
+    kill_output(&engine, "Recording encoder");
+    let first_bytes = std::fs::read(&base).expect("the failed segment exists");
+    assert!(!first_bytes.is_empty());
+
+    let recovered = wait_for("the recovered segment", || {
+        events.extend(engine.drain_events());
+        let st = engine.status();
+        let path = st.recording_path.clone()?;
+        (path != base && st.recording.active).then_some(path)
+    });
+    std::thread::sleep(Duration::from_secs(7));
+    kill_output(&engine, "Recording encoder");
+    let second_bytes = std::fs::read(&recovered).expect("the second failed segment exists");
+
+    let recovered_two = wait_for("the second recovered segment", || {
+        events.extend(engine.drain_events());
+        let st = engine.status();
+        let path = st.recording_path.clone()?;
+        (path != recovered && st.recording.active).then_some(path)
+    });
+    std::thread::sleep(Duration::from_secs(2));
+    engine.stop_recording();
+    let joined_message = wait_for("the join to finish", || {
+        events.extend(engine.drain_events());
+        events.iter().find_map(|e| match e {
+            EngineEvent::Info(m) if m.contains("Recording joined") => Some(m.clone()),
+            EngineEvent::Error(m) if m.contains("Recording join failed") => Some(m.clone()),
+            _ => None,
+        })
+    });
+    assert!(
+        joined_message.contains("Recording joined"),
+        "the join must complete: {joined_message}"
+    );
+
+    assert!(joined.is_file(), "{} was not written", joined.display());
+    assert!(
+        joined_message.contains(&joined.display().to_string()),
+        "the event names the joined file: {joined_message}"
+    );
+
+    let segments = [&base, &recovered, &recovered_two];
+    let frames: u64 = segments.iter().map(|p| video_frames(p)).sum();
+    let duration: f64 = segments.iter().map(|p| measured_duration_secs(p)).sum();
+    let joined_frames = video_frames(&joined);
+    let joined_duration = measured_duration_secs(&joined);
+    println!(
+        "joined {joined_frames} frames / {joined_duration:.3} s from {frames} frames / \
+         {duration:.3} s in {} segments",
+        segments.len()
+    );
+    assert_eq!(
+        joined_frames, frames,
+        "the join must keep every video frame"
+    );
+    let one_frame = 1.0 / 30.0;
+    assert!(
+        (joined_duration - duration).abs() <= one_frame + 0.01,
+        "joined {joined_duration:.3} s vs segments {duration:.3} s (more than a frame)"
+    );
+
+    // The originals are untouched, byte for byte, and still there.
+    assert_eq!(std::fs::read(&base).unwrap(), first_bytes);
+    assert_eq!(std::fs::read(&recovered).unwrap(), second_bytes);
+    assert!(recovered_two.is_file());
+    for path in segments {
+        assert!(path.is_file(), "{} was removed", path.display());
+    }
+    let _ = engine.stop_recording();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The setting off leaves the segments as they are, with no join and no join event.
+#[cfg(windows)]
+#[test]
+fn joining_off_leaves_the_recovered_segments_together_but_separate() {
+    if !have_ffmpeg() {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("ferrous-m3-nojoin-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut settings = small_settings(&dir);
+    settings.record.join_recovered_segments = false;
+    let engine = Engine::start(settings, scenes());
+    wait_for("the first frame", || engine.preview());
+    let base = engine.start_recording().expect("start recording");
+
+    std::thread::sleep(Duration::from_secs(7));
+    kill_output(&engine, "Recording encoder");
+    let recovered = wait_for("the recovered segment", || {
+        let st = engine.status();
+        let path = st.recording_path.clone()?;
+        (path != base && st.recording.active).then_some(path)
+    });
+    std::thread::sleep(Duration::from_secs(2));
+    engine.stop_recording();
+    wait_for("the saved event", || {
+        (engine
+            .drain_events()
+            .iter()
+            .any(|e| format!("{e:?}").contains("Recording saved")))
+        .then_some(())
+    });
+    std::thread::sleep(Duration::from_secs(2));
+    let events: Vec<String> = engine
+        .drain_events()
+        .iter()
+        .map(|e| format!("{e:?}"))
+        .collect();
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.contains("Joining") || e.contains("joined")),
+        "the disabled setting must not announce a join: {events:?}"
+    );
+    let mkv: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "mkv"))
+        .collect();
+    assert_eq!(mkv.len(), 2, "base + recovered only: {mkv:?}");
+    assert!(
+        !ferrous_output::joined_recording_path(&base).exists(),
+        "no joined file may be produced with the setting off"
+    );
+    assert!(base.is_file() && recovered.is_file());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A failed segment that cannot be read (here: a hard kill before Matroska flushed its first
+/// cluster) refuses the join, reports which segment and why, and leaves every original in place.
+#[cfg(windows)]
+#[test]
+fn a_corrupt_recovered_segment_reports_the_join_failure() {
+    if !have_ffmpeg() {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("ferrous-m3-joinbad-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let engine = Engine::start(small_settings(&dir), scenes());
+    wait_for("the first frame", || engine.preview());
+    let base = engine.start_recording().expect("start recording");
+
+    // 1.5 s: the file holds the Matroska header but no cluster, so it cannot be demuxed.
+    std::thread::sleep(Duration::from_millis(1500));
+    kill_output(&engine, "Recording encoder");
+    let corrupt_bytes = std::fs::read(&base).expect("the failed segment exists");
+    let recovered = wait_for("the recovered segment", || {
+        let st = engine.status();
+        let path = st.recording_path.clone()?;
+        (path != base && st.recording.active).then_some(path)
+    });
+    std::thread::sleep(Duration::from_secs(2));
+    engine.stop_recording();
+    let failure = wait_for("the join failure", || {
+        engine.drain_events().iter().find_map(|e| match e {
+            EngineEvent::Error(m) if m.contains("Recording join failed") => Some(m.clone()),
+            _ => None,
+        })
+    });
+    println!("{failure}");
+    assert!(
+        failure.contains(&base.display().to_string()),
+        "the report names the segment that stopped the join: {failure}"
+    );
+    assert_eq!(
+        std::fs::read(&base).unwrap(),
+        corrupt_bytes,
+        "the failed segment must be untouched"
+    );
+    assert!(recovered.is_file());
+    let joined_count = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains("(joined)"))
+        .count();
+    assert_eq!(joined_count, 0, "a failed join writes no file");
+    let _ = std::fs::remove_dir_all(&dir);
 }

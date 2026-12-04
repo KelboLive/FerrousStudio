@@ -134,11 +134,46 @@ failure; in steady state it is the same push/queue code. §7 holds: restarts run
 thread, the outputs lock is never held across a start, queues/attempts are bounded, and the failed
 file is never read back or copied.
 
-Deferred: joining recovered segments into one file (FFmpeg concat), a UI banner for "recovering"
-beyond `OutputStatus.reconnecting`/`recording_path`, retrying a **stopped-by-policy** recording from
-the UI, and the real NVENC hardware run of the forced IDR (the encoder-side
-`force_keyframe`/FORCEIDR path is asserted without a GPU, and the next hardware session will show
-the first packet after a restart is an IDR).
+Deferred: a UI banner for "recovering" beyond `OutputStatus.reconnecting`/`recording_path`,
+retrying a **stopped-by-policy** recording from the UI, and the real NVENC hardware run of the
+forced IDR (the encoder-side `force_keyframe`/FORCEIDR path is asserted without a GPU, and the next
+hardware session will show the first packet after a restart is an IDR).
+
+**M3 follow-up — joining recovered segments (2026-12-04, uncommitted).** On the **final** stop (the
+user's Stop, or the engine giving up after the bounded attempts) a recording with more than one
+segment is joined into `… (joined).mkv` beside them by
+`ferrous_output::join_recording_segments` (`crates/ferrous-output/src/join.rs`).
+
+- **Naming.** `base (joined).mkv`, then `… (joined 2).mkv` when that name is taken; a previous join
+  or the user's own file is never overwritten. The segments are the base file plus every
+  `… (recovered).mkv` / `… (recovered N).mkv` for that base; a gap in the numbering is not a reason
+  to drop a segment.
+- **Command.** `ffmpeg -hide_banner -loglevel error -nostdin -nostats -progress pipe:1 -f concat
+  -safe 0 -i <list> -map 0 -c copy [-movflags +faststart for mp4/mov] [-f <muxer>] <out>`. The list
+  lives in `%TEMP%` (removed afterwards) and gives every file an explicit `duration` from the last
+  packet's end: a hard-killed Matroska segment has no cues and can declare a wrong (or no) duration,
+  which made the demuxer offset the next segment and leave a hole of minutes. Nothing is
+  re-encoded; `-map 0` keeps every audio track.
+- **Compatibility.** Every segment is probed with `ffprobe` (streams: codec/profile/level/size/
+  pix_fmt/colour/field order/aspect, audio rate/channels/layout, and the video extradata — SPS/PPS).
+  Any difference, an unreadable segment, or a stream with no packets refuses the **whole** join and
+  reports the segment and the first difference. A failed join removes only its partial output; every
+  original stays byte-identical and is the answer.
+- **Where.** After `Output::stop()` on the recording finaliser thread, or on a `recording-join`
+  helper thread when the engine itself gave up — never the render thread. Events: "Joining N
+  recording segments into …", 10 % progress steps, "Recording joined: <path> (N segments) — the
+  originals were kept", or "Recording join failed: <segment> …".
+- **Setting.** `record.join_recovered_segments` (JSON, default `true`); off leaves the segments as
+  they are. Recordings only: the replay ring is never joined (`save_replay` already concatenates its
+  segments).
+- **Tests.** `cargo test -p ferrous-output join::`: naming; three segments join to the same frame
+  count and the summed duration (±1 frame); a hard-killed segment joins with no gap; originals are
+  byte-identical; a mismatched codec and a corrupt segment refuse and name the file. `cargo test -p
+  ferrous-engine --test output_recovery_e2e` (one run; the frame total matches exactly, the
+  duration varies by a few ms): kill → recover ×2 → stop gives one joined file with the 380 frames /
+  12.71 s of its three segments (sum 12.69 s), the two hard-killed originals are byte-identical; the
+  setting off writes two files with no join event; a header-only segment reports `Recording join
+  failed: … could not be read`.
 
 ### M4 — shared-texture plugin frames
 
