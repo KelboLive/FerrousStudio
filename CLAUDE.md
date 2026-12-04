@@ -60,6 +60,27 @@ cmake -S ui-qt -B ui-qt\build -G Ninja -DCMAKE_BUILD_TYPE=Release ^
 cmake --build ui-qt\build
 ```
 
+In a **worktree**, add `-DWEBVIEW2_SDK_DIR="<main tree>\qt-webview-spike\sdk\build\native"` (that
+directory is not tracked, so a fresh checkout fails at `CMakeLists.txt:38` without it) and build into
+the worktree's own `ui-qt\build-<lane>`. Give the worktree `<lane>\target` as a **junction** to the
+main tree's `target` — CMake copies `<worktree>\target\release\*.dll` next to the exe.
+
+Verify, two tiers — the full suite is ~7 min and every lane used to pay it twice:
+
+```powershell
+# a lane's smoke: boot prelude (engine up + first shared frame), then its own cases (~1-2 min)
+$env:QT_ASSUME_STDERR_HAS_CONSOLE = "1"   # else a GUI-subsystem exe logs nowhere capturable
+ui-qt\build-<lane>\ferrous_qt.exe --verify-smoke --verify-from A --verify-to B --verify-dir ui-qt\build-<lane>\verify
+# the full evidence run: every case, what a merge and a release are gated on (~7 min)
+ui-qt\build\ferrous_qt.exe --verify --verify-dir ui-qt\build\verify
+```
+
+A smoke run ends with `[verify] summary: ... RESULT=PASS|FAIL` and exits 1 on a failed assertion; a
+jump into a block that does not open its own dock wedges, and a three-minute watchdog aborts it.
+
+Only one `ferrous_qt` may run at a time (single-instance lock and one global hotkey); lanes take the
+lock file described in `docs/QT-CI.md` before verifying, and the merge runs the full suite once.
+
 ## Ground rules
 
 - One task per branch/PR; keep changes inside the task's ownership. Do not edit another task's

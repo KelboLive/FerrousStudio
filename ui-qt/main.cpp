@@ -171,7 +171,8 @@ int main(int argc, char *argv[])
     qInfo() << "RHI: Direct3D11";
 
     const QStringList arguments = QCoreApplication::arguments();
-    const bool verifyMode = arguments.contains(QStringLiteral("--verify"));
+    const bool verifyMode = arguments.contains(QStringLiteral("--verify"))
+                            || arguments.contains(QStringLiteral("--verify-smoke"));
     const bool verifyRestoreMode = arguments.contains(QStringLiteral("--verify-restore"));
     const bool verifyBadMode = arguments.contains(QStringLiteral("--verify-bad"));
     const bool persistSeedMode = arguments.contains(QStringLiteral("--verify-persist"));

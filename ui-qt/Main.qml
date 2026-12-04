@@ -67,15 +67,99 @@ ApplicationWindow {
     property string sceneName: "Main Scene"
     property int framesThisSecond: 0
     property real measuredFps: 0
-    property int verifyStep: {
-        // Evidence iteration: start at a case without walking the whole harness.
+    // ---- Evidence run control -------------------------------------------------------------
+    // Two tiers, because the full suite is ~12 minutes and every lane was paying it twice:
+    //
+    //   full    `--verify`                                   every case, the release evidence
+    //   smoke   `--verify-smoke --verify-from A --verify-to B`  cases 0..N then A..B
+    //
+    // `--verify-smoke [N]` runs the boot prelude 0..N first (default 2: the engine is up and the
+    // shared-texture preview delivered a frame), so a lane's cases start from a shell that is
+    // actually alive. With no range it is a boot-only smoke. `--verify-from`/`--verify-to` also
+    // work without `--verify-smoke`, which gives "the first B cases" for bisecting a regression.
+    property int verifyFrom: {
         const args = Qt.application.arguments
-        const from = args.indexOf("--verify-from")
-        if (verifyMode && from >= 0 && from + 1 < args.length)
-            return Number(args[from + 1])
-        return 0
+        const i = args.indexOf("--verify-from")
+        return (i >= 0 && i + 1 < args.length) ? Number(args[i + 1]) : 0
     }
+    property int verifyTo: {
+        const args = Qt.application.arguments
+        const i = args.indexOf("--verify-to")
+        return (i >= 0 && i + 1 < args.length) ? Number(args[i + 1]) : 0
+    }
+    property bool verifySmoke: Qt.application.arguments.indexOf("--verify-smoke") >= 0
+    property int verifyPreludeEnd: {
+        const args = Qt.application.arguments
+        const i = args.indexOf("--verify-smoke")
+        if (i < 0)
+            return 0
+        const next = (i + 1 < args.length) ? args[i + 1] : ""
+        return /^\d+$/.test(next) ? Number(next) : 2
+    }
+    property int verifyStep: verifySmoke ? 0 : verifyFrom
+    property int verifyFailures: 0
+    // Ticks the timer actually spent in a case body (a wait loop re-enters its own case).
+    property int verifyTicks: 0
+    property double verifyStartedAt: 0
+    property double verifyLastProgress: 0
     property int verifyWaitTicks: 0
+
+    // Stops the evidence run with a machine-readable line and a real exit code, so a script (or
+    // an agent) can gate on the process instead of reading the log for booleans. Cases that
+    // predate this call `Qt.quit()` directly, which is why the full run still exits 0: only smoke
+    // lanes have a verdict, and the full suite's evidence is the log plus the screenshots.
+    function finishVerify(kind) {
+        const seconds = root.verifyStartedAt > 0
+                ? (Date.now() - root.verifyStartedAt) / 1000 : 0
+        console.log("[verify] summary: kind=" + kind,
+                    "| smoke=" + root.verifySmoke,
+                    "| range=" + root.verifyFrom + ".." + root.verifyTo,
+                    "| ticks=" + root.verifyTicks,
+                    "| failures=" + root.verifyFailures,
+                    "| seconds=" + seconds.toFixed(1),
+                    "|", root.verifyFailures > 0 ? "RESULT=FAIL" : "RESULT=PASS")
+        verifyTimer.stop()
+        verifyWatchdog.stop()
+        Qt.exit(root.verifyFailures > 0 ? 1 : 0)
+    }
+
+    // New cases assert through this instead of logging a boolean, so a failure fails the run.
+    function verifyAssert(label, ok) {
+        if (ok) {
+            console.log("[verify] assert:", label)
+        } else {
+            root.verifyFailures += 1
+            console.warn("[verify] assert FAILED:", label)
+        }
+        return ok
+    }
+
+    // Every tick ends here instead of `verifyStep += 1`, so a run can stop at a case or jump from
+    // Every tick ends here instead of `verifyStep += 1`, so a run can stop at a case, and a smoke
+    // run can jump from the boot prelude to a lane's own block.
+    //
+    // A jump is only safe for a block that sets up what it uses: this suite is stateful, and a case
+    // that captions a dock only an earlier case opened will wait forever (it happened: a jump to the
+    // Link block with the Link dock closed). The watchdog below turns that into a failure in three
+    // minutes instead of a hang.
+    function advanceVerify() {
+        root.verifyLastProgress = Date.now()
+        if (root.verifyTo > 0 && root.verifyStep >= root.verifyTo) {
+            root.finishVerify("range")
+            return
+        }
+        if (root.verifySmoke && root.verifyStep >= root.verifyPreludeEnd) {
+            if (root.verifyFrom > root.verifyPreludeEnd && root.verifyTo >= root.verifyFrom) {
+                root.verifyStep = root.verifyFrom
+                return
+            }
+            root.finishVerify("boot-smoke")
+            return
+        }
+        root.verifyTicks += 1
+        root.verifyStep += 1
+    }
+
     property string toastText: ""
     property bool toastError: false
     // Developer chrome is behind this flag (C14/C15): the status-bar run-on,
@@ -1512,13 +1596,18 @@ ApplicationWindow {
     // frame, then capture the default QSG path, overlays over the texture, the
     // palettes, resize/SplitView tracking, the native fallback, the default
     // docked layout, a tab group, a floating group, and the saved envelope.
-    // Invoked with --verify [--verify-dir <path>].
+    // Invoked with --verify [--verify-dir <path>], or trimmed with --verify-smoke /
+    // --verify-from / --verify-to (see `advanceVerify`).
     Timer {
         id: verifyTimer
         interval: 1200
         repeat: true
         running: verifyMode
         onTriggered: {
+            if (root.verifyStartedAt === 0)
+                root.verifyStartedAt = Date.now()
+            if (root.verifyLastProgress <= 0)
+                root.verifyLastProgress = Date.now()
             switch (root.verifyStep) {
             case 0:
             case 1:
@@ -5881,7 +5970,29 @@ ApplicationWindow {
                 Qt.quit()
                 break
             }
-            root.verifyStep += 1
+            root.advanceVerify()
+        }
+    }
+
+    // A wedged case used to burn the whole shell timeout (a jump to a block whose dock was never
+    // opened sat for six minutes before it was killed). Every completed tick refreshes
+    // `verifyLastProgress`; three minutes without one means the run is stuck, and it aborts with a
+    // failure instead of hanging.
+    Timer {
+        id: verifyWatchdog
+        interval: 5000
+        repeat: true
+        running: verifyMode
+        onTriggered: {
+            if (root.verifyLastProgress <= 0)
+                return
+            const idle = (Date.now() - root.verifyLastProgress) / 1000
+            if (idle > 180) {
+                console.warn("[verify] watchdog: no progress for", idle.toFixed(0),
+                             "s at case", root.verifyStep, "- aborting")
+                root.verifyFailures += 1
+                root.finishVerify("watchdog")
+            }
         }
     }
 

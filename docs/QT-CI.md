@@ -200,6 +200,52 @@ failure on a runner with a real GPU.
 The exact case list and per-case evidence are documented in
 [`ui-qt/README.md`](../ui-qt/README.md).
 
+### Two tiers: a lane smoke and the full evidence run
+
+The full suite is seven minutes, and a lane used to pay it twice (once for its own
+change, once for `--verify-restore`) before anyone could see a result. It is now split:
+
+| Tier | Command | Cost | What it is for |
+|---|---|---|---|
+| boot smoke | `--verify-smoke` | **~6 s** | does the shell start, does the engine come up, does the shared-texture preview deliver a frame (`01-default-texture.png`)? |
+| lane smoke | `--verify-smoke --verify-from A --verify-to B` | prelude + `(B-A+1) x 1.2 s` + waits | a lane's own cases against a shell that is already alive |
+| prefix | `--verify-to B` | `B x 1.2 s` | bisecting a regression: the first B cases, contiguously |
+| full | `--verify` | **6.6 min** (+ 19 s for `--verify-restore`) | the release evidence: every case, every screenshot |
+
+`--verify-smoke [N]` runs cases `0..N` first (default `2`: engine up and the first shared frame) and
+then jumps to `--verify-from`. Its last action is `[verify] summary: kind=... | smoke=... |
+range=A..B | ticks=N | failures=M | seconds=S | RESULT=PASS|FAIL`, and the process exits **1** when
+any case called `verifyAssert` with a false value. A smoke run with no range is a boot-only run and
+also prints a verdict, which makes it usable as a post-build gate in one line:
+
+```powershell
+# GUI-subsystem executable: without this, Qt sends QML console output to the debugger and both
+# stdout and stderr stay empty (the log file only carries the Rust engine's own lines).
+$env:QT_ASSUME_STDERR_HAS_CONSOLE = "1"
+ui-qt\build\ferrous_qt.exe --verify-smoke --verify-dir ui-qt\build\verify 2>&1 |
+  Select-String 'summary'
+# qml: [verify] summary: kind=boot-smoke | smoke=true | range=0..0 | ticks=2 | failures=0 |
+#      seconds=2.3 | RESULT=PASS
+```
+
+Measured on this machine (RTX 4070 Ti SUPER, warm build): boot smoke **5.5 s** wall; a 31-case
+prefix **38.6 s**; the full suite **395.9 s** with 182 screenshots, and `--verify-restore` **18.8 s**.
+
+**The suite is stateful, so a jump is not free.** Cases share fixtures and open docks for each other;
+a case that captions a dock an earlier case opened will wait forever if it is jumped into on its own
+(a real example: jumping to the Link block with the Link dock closed). Two consequences:
+
+1. A lane's block must **open and seed everything it captions**, which is a rule for new cases, not a
+   property of the harness.
+2. A wedge is now a failure instead of a hang: a watchdog aborts a run that makes no progress for
+   **three minutes** with `kind=watchdog` and exit 1. Before this, a stuck case sat until the outer
+   timeout killed the shell (six minutes, observed).
+
+`--verify` itself keeps its old behaviour and still exits 0: its 311 cases predate `verifyAssert`,
+and its gate remains the log lines (`[verify] verify done`, the per-case booleans) plus the
+screenshots. **Only the full run counts as merge or release evidence**; a smoke run says "this lane
+did not break the shell", nothing more.
+
 ## Artifacts
 
 Every run uploads `ferrous-qt-package-win64` with:
