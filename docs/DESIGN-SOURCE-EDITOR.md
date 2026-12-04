@@ -1,8 +1,9 @@
 # Design: the Qt source editor, built from data
 
-**Status:** design note, no code changed. Written against `ui/modern-shell` at `e40c7f9`, with the
-uncommitted `ferrous-ffi` capture/source-catalog work in the working tree (a sibling agent's; this
-note reads it and does not edit it).
+**Status:** implemented on `feat/source-editor` (catalog v2 + FFI slice B, bridge bindings, generated
+Add Source/editor/pickers, verify cases) — see the status log at the end of this note. The design
+below was written before the code; §2.1's `creatable`/`needs_pick` shapes were superseded by
+`docs/DESIGN-SOURCE-EDITOR-PLAN` §1 and the implementation follows the plan.
 **Scope:** how the Qt shell stops offering four source kinds with one transform body, and renders
 every kind the engine can create — Add Source, a per-kind settings editor, the pickers, the save
 path, and what the UI does when a device disappears — without a QML edit per engine variant.
@@ -632,3 +633,18 @@ lists have to be named by `fields[].source` in the catalog, or the QML gains a s
 - The sibling agent's `capture.rs` is **untracked**; line numbers are from the working tree at the
   time of writing and will shift when it is committed or revised. If the final ABI renames `type` to
   `kind`, §3.2's widget mapping changes in one place (the adapter), not in the design.
+
+## Status log
+
+- 2026-12-04, `feat/source-editor`: catalog v2 (`group`/`group_label`, `synthetic`,
+  `creatable` = immediate|pick-first, `needs_pick` field names, `help`, per-field
+  `address`/`id_field`/`secret`/`accept`; `unit` and `url` as additive extras), the monitor topology
+  tiers and the camera `key`/`index`/`duplicate_name` so identical cameras stay distinct, and the
+  device-missed `EngineEvent` (source-name prefix, suppressed for plugin kinds). Bridge binds the
+  catalog, enumerates monitors/windows/cameras on a worker on demand, keeps each picker entry's raw
+  `sourceText` (a 64-bit adapter LUID never passes through QML), and owns
+  `sourceConfig`/`editSourceField`/`applySourceConfig`/`choicesFor`. QML: `AddSourceMenu` (grouped +
+  search), `SourceEditor` + `SourceField` (generated per field), `SourcePicker`, `SourceRow` state
+  chip, Properties Source/Transform tabs. The `plugins` section is hidden until its enumerations
+  exist. Verify: cases 283-308 with fixture device lists and a fixture catalog kind (after the
+  token pass's 257-264).
