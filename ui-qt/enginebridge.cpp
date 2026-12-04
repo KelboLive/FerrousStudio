@@ -2,6 +2,7 @@
 #include "profilestore.h"
 
 #include <QCoreApplication>
+#include <QColor>
 #include <QDebug>
 #include <QDir>
 #include <QFile>
@@ -116,6 +117,282 @@ QString abiText(quint32 version)
     const quint32 minor = version & 0xffffu;
     return minor == 0 ? QString::number(major)
                       : QStringLiteral("%1.%2").arg(major).arg(minor);
+}
+
+// --- raw JSON spans ---------------------------------------------------------
+// The collection and the picker documents carry a `source` object whose
+// display_id.adapter_luid is a 64-bit integer. QJsonValue stores every number as
+// a double, so parsing and re-serialising would round a LUID above 2^53. These
+// helpers keep the raw `source` text instead; the editor sends it back verbatim
+// and QML never sees the number.
+
+int rawSkipWs(const QString &s, int i)
+{
+    while (i < s.size() && s.at(i).isSpace())
+        ++i;
+    return i;
+}
+
+int rawSkipString(const QString &s, int i)
+{
+    if (i >= s.size() || s.at(i) != QLatin1Char('"'))
+        return -1;
+    ++i;
+    while (i < s.size()) {
+        const QChar c = s.at(i);
+        if (c == QLatin1Char('\\')) {
+            i += 2;
+            continue;
+        }
+        if (c == QLatin1Char('"'))
+            return i + 1;
+        ++i;
+    }
+    return -1;
+}
+
+int rawSkipValue(const QString &s, int i, int depth = 0)
+{
+    i = rawSkipWs(s, i);
+    if (i < 0 || i >= s.size() || depth > 512)
+        return -1;
+    const QChar c = s.at(i);
+    if (c == QLatin1Char('"'))
+        return rawSkipString(s, i);
+    if (c == QLatin1Char('{') || c == QLatin1Char('[')) {
+        const QChar close = c == QLatin1Char('{') ? QLatin1Char('}') : QLatin1Char(']');
+        ++i;
+        for (;;) {
+            i = rawSkipWs(s, i);
+            if (i < 0 || i >= s.size())
+                return -1;
+            if (s.at(i) == close)
+                return i + 1;
+            if (c == QLatin1Char('{')) {
+                const int keyEnd = rawSkipString(s, i);
+                if (keyEnd < 0)
+                    return -1;
+                i = rawSkipWs(s, keyEnd);
+                if (i >= s.size() || s.at(i) != QLatin1Char(':'))
+                    return -1;
+                i = rawSkipValue(s, i + 1, depth + 1);
+            } else {
+                i = rawSkipValue(s, i, depth + 1);
+            }
+            if (i < 0)
+                return -1;
+            i = rawSkipWs(s, i);
+            if (i < s.size() && s.at(i) == QLatin1Char(','))
+                ++i;
+        }
+    }
+    const int start = i;
+    while (i < s.size() && !s.at(i).isSpace() && s.at(i) != QLatin1Char(',')
+           && s.at(i) != QLatin1Char('}') && s.at(i) != QLatin1Char(']'))
+        ++i;
+    return i > start ? i : -1;
+}
+
+QString rawUnquote(const QString &s, int start, int end)
+{
+    const QJsonDocument doc =
+        QJsonDocument::fromJson(("[" + s.mid(start, end - start) + "]").toUtf8());
+    return doc.isArray() ? doc.array().at(0).toString() : QString();
+}
+
+QString jsonText(const QJsonValue &value)
+{
+    QJsonArray wrapper;
+    wrapper.append(value);
+    const QByteArray bytes = QJsonDocument(wrapper).toJson(QJsonDocument::Compact);
+    return QString::fromUtf8(bytes.mid(1, bytes.size() - 2));
+}
+
+QString jsonStringLiteral(const QString &value)
+{
+    QJsonArray wrapper;
+    wrapper.append(value);
+    const QByteArray bytes = QJsonDocument(wrapper).toJson(QJsonDocument::Compact);
+    return QString::fromUtf8(bytes.mid(1, bytes.size() - 2));
+}
+
+struct RawField {
+    QString key;
+    int keyStart = 0;
+    int keyEnd = 0;
+    int valueStart = 0;
+    int valueEnd = 0;
+};
+
+bool rawObjectFields(const QString &s, int openBrace, QVector<RawField> *out)
+{
+    if (openBrace < 0 || openBrace >= s.size() || s.at(openBrace) != QLatin1Char('{'))
+        return false;
+    int i = rawSkipWs(s, openBrace + 1);
+    while (i >= 0 && i < s.size() && s.at(i) != QLatin1Char('}')) {
+        const int keyStart = i;
+        const int keyEnd = rawSkipString(s, i);
+        if (keyEnd < 0)
+            return false;
+        RawField field;
+        field.key = rawUnquote(s, keyStart, keyEnd);
+        field.keyStart = keyStart;
+        field.keyEnd = keyEnd;
+        i = rawSkipWs(s, keyEnd);
+        if (i >= s.size() || s.at(i) != QLatin1Char(':'))
+            return false;
+        field.valueStart = rawSkipWs(s, i + 1);
+        field.valueEnd = rawSkipValue(s, field.valueStart);
+        if (field.valueEnd < 0)
+            return false;
+        out->append(field);
+        i = rawSkipWs(s, field.valueEnd);
+        if (i < s.size() && s.at(i) == QLatin1Char(','))
+            i = rawSkipWs(s, i + 1);
+    }
+    return i >= 0 && i < s.size();
+}
+
+bool rawArrayElements(const QString &s, int openBracket, QVector<QPair<int, int>> *out)
+{
+    if (openBracket < 0 || openBracket >= s.size()
+        || s.at(openBracket) != QLatin1Char('['))
+        return false;
+    int i = rawSkipWs(s, openBracket + 1);
+    while (i >= 0 && i < s.size() && s.at(i) != QLatin1Char(']')) {
+        const int start = i;
+        const int end = rawSkipValue(s, i);
+        if (end < 0)
+            return false;
+        out->append({start, end});
+        i = rawSkipWs(s, end);
+        if (i < s.size() && s.at(i) == QLatin1Char(','))
+            i = rawSkipWs(s, i + 1);
+    }
+    return i >= 0 && i < s.size();
+}
+
+// The whole `source` object of the first object that has `key`.
+QString rawObjectMember(const QString &s, int openBrace, const QString &key, bool *found = nullptr)
+{
+    QVector<RawField> fields;
+    if (!rawObjectFields(s, openBrace, &fields))
+        return {};
+    for (const RawField &field : fields) {
+        if (field.key == key) {
+            if (found != nullptr)
+                *found = true;
+            return s.mid(field.valueStart, field.valueEnd - field.valueStart);
+        }
+    }
+    if (found != nullptr)
+        *found = false;
+    return {};
+}
+
+// One item id and the raw text of its `source`, in the active scene.
+QVector<QPair<qulonglong, QString>> rawCollectionSources(const QString &json, int sceneIndex,
+                                                        QString *error)
+{
+    QVector<QPair<qulonglong, QString>> out;
+    int root = rawSkipWs(json, 0);
+    if (root < 0 || root >= json.size() || json.at(root) != QLatin1Char('{')) {
+        if (error != nullptr)
+            *error = QStringLiteral("collection is not a JSON object");
+        return out;
+    }
+    const QString scenesText = rawObjectMember(json, root, QStringLiteral("scenes"));
+    if (scenesText.isEmpty()) {
+        if (error != nullptr)
+            *error = QStringLiteral("collection has no scenes array");
+        return out;
+    }
+    // Locate the scenes array in the original text: rawObjectMember returns a span but not its
+    // offset, so re-scan the root fields for it.
+    QVector<RawField> rootFields;
+    rawObjectFields(json, root, &rootFields);
+    int scenesStart = -1;
+    for (const RawField &field : rootFields) {
+        if (field.key == QLatin1String("scenes"))
+            scenesStart = field.valueStart;
+    }
+    QVector<QPair<int, int>> scenes;
+    if (scenesStart < 0 || !rawArrayElements(json, scenesStart, &scenes) || sceneIndex < 0
+        || sceneIndex >= scenes.size()) {
+        if (error != nullptr)
+            *error = QStringLiteral("active scene is out of range");
+        return out;
+    }
+    QVector<RawField> sceneFields;
+    if (!rawObjectFields(json, scenes.at(sceneIndex).first, &sceneFields))
+        return out;
+    int itemsStart = -1;
+    for (const RawField &field : sceneFields) {
+        if (field.key == QLatin1String("items"))
+            itemsStart = field.valueStart;
+    }
+    QVector<QPair<int, int>> items;
+    if (itemsStart < 0 || !rawArrayElements(json, itemsStart, &items)) {
+        if (error != nullptr)
+            *error = QStringLiteral("scene has no items array");
+        return out;
+    }
+    for (const auto &item : items) {
+        QVector<RawField> itemFields;
+        if (!rawObjectFields(json, item.first, &itemFields))
+            continue;
+        qulonglong id = 0;
+        QString sourceText;
+        for (const RawField &field : itemFields) {
+            if (field.key == QLatin1String("id"))
+                id = json.mid(field.valueStart, field.valueEnd - field.valueStart)
+                         .toULongLong();
+            else if (field.key == QLatin1String("source"))
+                sourceText = json.mid(field.valueStart, field.valueEnd - field.valueStart);
+        }
+        out.append({id, sourceText});
+    }
+    return out;
+}
+
+// A list document (`{"monitors":[...]}`) with each entry's raw `source` text.
+QVariantList listWithSourceText(const QString &json, const QString &key, QString *error)
+{
+    QVariantList out;
+    int root = rawSkipWs(json, 0);
+    if (root < 0 || root >= json.size() || json.at(root) != QLatin1Char('{')) {
+        if (error != nullptr)
+            *error = QStringLiteral("list is not a JSON object");
+        return out;
+    }
+    QVector<RawField> rootFields;
+    if (!rawObjectFields(json, root, &rootFields)) {
+        if (error != nullptr)
+            *error = QStringLiteral("list is not valid JSON");
+        return out;
+    }
+    int arrayStart = -1;
+    for (const RawField &field : rootFields) {
+        if (field.key == key)
+            arrayStart = field.valueStart;
+    }
+    QVector<QPair<int, int>> elements;
+    if (arrayStart < 0 || !rawArrayElements(json, arrayStart, &elements)) {
+        if (error != nullptr)
+            *error = QStringLiteral("list has no %1 array").arg(key);
+        return out;
+    }
+    for (const auto &element : elements) {
+        QVariantMap entry =
+            QJsonDocument::fromJson(json.mid(element.first, element.second - element.first)
+                                        .toUtf8())
+                .object()
+                .toVariantMap();
+        entry.insert(QStringLiteral("sourceText"),
+                     rawObjectMember(json, element.first, QStringLiteral("source")));
+        out.append(entry);
+    }
+    return out;
 }
 
 } // namespace
@@ -268,6 +545,10 @@ void EngineBridge::reset()
     m_sourceMove = nullptr;
     m_sourceSetVisible = nullptr;
     m_sourceInfoFn = nullptr;
+    m_sourceKindsFn = nullptr;
+    m_monitorsFn = nullptr;
+    m_captureWindowsFn = nullptr;
+    m_camerasFn = nullptr;
     m_previewSupported = nullptr;
     m_previewEnable = nullptr;
     m_previewDisable = nullptr;
@@ -344,6 +625,19 @@ void EngineBridge::reset()
     m_activeSceneName.clear();
     m_collectionJsonText.clear();
     m_collectionStatus.clear();
+    m_sourceKinds.clear();
+    m_sourceKindGroups.clear();
+    m_sourceCatalogStatus.clear();
+    m_sourceCatalogInjected = false;
+    m_monitors.clear();
+    m_windows.clear();
+    m_cameras.clear();
+    m_audioInputs.clear();
+    m_audioOutputs.clear();
+    m_deviceListStates.clear();
+    m_deviceListsPending.clear();
+    m_sourceStates.clear();
+    m_unknownKindLogged.clear();
     m_eventLog.clear();
     m_lastEvent.clear();
     m_lastEventKind.clear();
@@ -525,6 +819,14 @@ void EngineBridge::probe()
     m_sourceSetVisible = reinterpret_cast<SourceSetVisibleFn>(
         m_library->resolve("ferrous_source_set_visible"));
     m_sourceInfoFn = reinterpret_cast<SourceInfoFn>(m_library->resolve("ferrous_source_info"));
+    m_sourceKindsFn = reinterpret_cast<SourceKindsJsonFn>(
+        m_library->resolve("ferrous_source_kinds_json"));
+    m_monitorsFn = reinterpret_cast<CaptureListJsonFn>(
+        m_library->resolve("ferrous_capture_monitors_json"));
+    m_captureWindowsFn = reinterpret_cast<CaptureListJsonFn>(
+        m_library->resolve("ferrous_capture_windows_json"));
+    m_camerasFn = reinterpret_cast<CaptureListJsonFn>(
+        m_library->resolve("ferrous_capture_cameras_json"));
     m_previewSupported = reinterpret_cast<PreviewSharedSupportedFn>(
         m_library->resolve("ferrous_preview_shared_supported"));
     m_previewEnable = reinterpret_cast<PreviewSharedEnableFn>(
@@ -634,6 +936,10 @@ void EngineBridge::probe()
         {"ferrous_source_move", m_sourceMove != nullptr, false},
         {"ferrous_source_set_visible", m_sourceSetVisible != nullptr, false},
         {"ferrous_source_info", m_sourceInfoFn != nullptr, false},
+        {"ferrous_source_kinds_json", m_sourceKindsFn != nullptr, false},
+        {"ferrous_capture_monitors_json", m_monitorsFn != nullptr, false},
+        {"ferrous_capture_windows_json", m_captureWindowsFn != nullptr, false},
+        {"ferrous_capture_cameras_json", m_camerasFn != nullptr, false},
         {"ferrous_preview_shared_supported", m_previewSupported != nullptr, false},
         {"ferrous_preview_shared_enable", m_previewEnable != nullptr, false},
         {"ferrous_preview_shared_disable", m_previewDisable != nullptr, false},
@@ -1441,10 +1747,21 @@ void EngineBridge::onAudioDevicesLoaded(const QString &json, const QString &erro
     m_audioDevicesPending = false;
     if (!error.isEmpty()) {
         qWarning().noquote() << "[audio]" << error;
+        m_deviceListStates.insert(QStringLiteral("audio"), QStringLiteral("error"));
+        emit deviceListsChanged();
         emit audioDevicesLoaded(QString(), error);
         return;
     }
     qInfo().noquote() << "[audio] devices:" << json;
+    const QJsonObject root = QJsonDocument::fromJson(json.toUtf8()).object();
+    m_audioOutputs.clear();
+    for (const QJsonValue &value : root.value(QStringLiteral("outputs")).toArray())
+        m_audioOutputs.append(value.toString());
+    m_audioInputs.clear();
+    for (const QJsonValue &value : root.value(QStringLiteral("inputs")).toArray())
+        m_audioInputs.append(value.toString());
+    m_deviceListStates.insert(QStringLiteral("audio"), QStringLiteral("ready"));
+    emit deviceListsChanged();
     emit audioDevicesLoaded(json, QString());
 }
 
@@ -1520,6 +1837,8 @@ void EngineBridge::startEngine()
     m_state = QStringLiteral("running");
     if (m_pollEvent != nullptr)
         m_pollTimer.start();
+    // Cheap and pure: the Add Source menu and the editor are generated from it.
+    refreshSourceCatalog();
 
     const QString settingsDocument = prepareSettingsDocument();
     if (m_applySettings != nullptr) {
@@ -1929,68 +2248,721 @@ bool EngineBridge::applyPendingCollectionSet()
     return false;
 }
 
-QString EngineBridge::sourceKindLabel(const QString &kind)
+QString EngineBridge::kindLabelFromCatalog(const QString &kind)
 {
-    if (kind == QLatin1String("display_capture")) return QStringLiteral("Display Capture");
-    if (kind == QLatin1String("dxgi_display_capture"))
-        return QStringLiteral("Display Capture (DXGI)");
-    if (kind == QLatin1String("window_capture")) return QStringLiteral("Window Capture");
-    if (kind == QLatin1String("game_capture")) return QStringLiteral("Game Capture");
-    if (kind == QLatin1String("application_audio")) return QStringLiteral("Application Audio");
-    if (kind == QLatin1String("test_pattern")) return QStringLiteral("Test Pattern");
-    if (kind == QLatin1String("video_device")) return QStringLiteral("Video Capture Device");
-    if (kind == QLatin1String("link_receiver")) return QStringLiteral("Ferrous Link");
-    if (kind == QLatin1String("obs_plugin")) return QStringLiteral("OBS Plugin Source");
-    if (kind == QLatin1String("plugin")) return QStringLiteral("Plugin Source");
-    if (kind == QLatin1String("scene")) return QStringLiteral("Scene");
-    if (kind == QLatin1String("clone")) return QStringLiteral("Source Clone");
-    if (kind == QLatin1String("media")) return QStringLiteral("Media Source");
-
-    // Title-case a snake_case kind for the remaining variants (color, image,
-    // text, browser, …).
-    QString label;
-    const QStringList parts = kind.split(QLatin1Char('_'), Qt::SkipEmptyParts);
-    for (const QString &part : parts) {
-        if (!label.isEmpty())
-            label += QLatin1Char(' ');
-        label += part.left(1).toUpper() + part.mid(1);
+    const QVariantMap entry = catalogEntry(kind);
+    const QString label = entry.value(QStringLiteral("label")).toString();
+    if (!label.isEmpty())
+        return label;
+    // A kind the DLL does not describe (an older payload, or a collection from a newer build):
+    // show the raw discriminator and say so once, rather than keeping a second hand-written table.
+    if (!m_unknownKindLogged.contains(kind)) {
+        m_unknownKindLogged.insert(kind);
+        qWarning().noquote() << "[sources] the catalog does not describe kind" << kind
+                             << "; showing the raw name";
     }
-    return label.isEmpty() ? kind : label;
+    return kind;
 }
 
-QString EngineBridge::itemJsonForKind(const QString &kind, const QString &name)
+QVariantMap EngineBridge::catalogEntry(const QString &kind) const
 {
-    QJsonObject source;
-    QString defaultName;
-    if (kind == QLatin1String("color")) {
-        defaultName = QStringLiteral("Color");
-        source = QJsonObject { { "kind", "color" },
-                               { "bgra", QJsonArray { 0, 0, 255, 255 } },
-                               { "width", 1280 },
-                               { "height", 720 } };
-    } else if (kind == QLatin1String("test_pattern")) {
-        defaultName = QStringLiteral("Test Pattern");
-        source = QJsonObject { { "kind", "test_pattern" },
-                               { "width", 1280 },
-                               { "height", 720 } };
-    } else if (kind == QLatin1String("display_capture")) {
-        defaultName = QStringLiteral("Display Capture");
-        source = QJsonObject { { "kind", "display_capture" },
-                               { "monitor_index", 0 },
-                               { "capture_cursor", true } };
-    } else if (kind == QLatin1String("application_audio")) {
-        defaultName = QStringLiteral("Application Audio");
-        source = QJsonObject { { "kind", "application_audio" }, { "process", "" } };
-    } else {
+    for (const QVariant &item : m_sourceKinds) {
+        const QVariantMap entry = item.toMap();
+        if (entry.value(QStringLiteral("kind")).toString() == kind)
+            return entry;
+    }
+    return {};
+}
+
+QVariantMap EngineBridge::kindInfo(const QString &kind) const
+{
+    return catalogEntry(kind);
+}
+
+bool EngineBridge::refreshSourceCatalog()
+{
+    if (m_sourceCatalogInjected)
+        return true;
+    m_sourceKinds.clear();
+    m_sourceKindGroups.clear();
+    if (m_sourceKindsFn == nullptr) {
+        m_sourceCatalogStatus = QStringLiteral("ferrous_source_kinds_json is not exported");
+        emit sourceCatalogChanged();
+        return false;
+    }
+    char *raw = nullptr;
+    const qint32 code = m_sourceKindsFn(m_engine, &raw);
+    QString json;
+    if (raw != nullptr) {
+        json = QString::fromUtf8(raw);
+        if (m_stringFree != nullptr)
+            m_stringFree(raw);
+    }
+    if (code != FERROUS_OK) {
+        m_sourceCatalogStatus = QStringLiteral("ferrous_source_kinds_json -> %1")
+                                    .arg(codeName(code));
+        qWarning().noquote() << "[sources]" << m_sourceCatalogStatus;
+        emit sourceCatalogChanged();
+        return false;
+    }
+    QJsonParseError parseError {};
+    const QJsonDocument document = QJsonDocument::fromJson(json.toUtf8(), &parseError);
+    if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
+        m_sourceCatalogStatus = QStringLiteral("source catalog parse error: %1")
+                                    .arg(parseError.errorString());
+        emit sourceCatalogChanged();
+        return false;
+    }
+    const QJsonArray kinds = document.object().value(QStringLiteral("kinds")).toArray();
+    QString lastGroup;
+    int groupCount = 0;
+    for (const QJsonValue &value : kinds) {
+        const QVariantMap entry = value.toObject().toVariantMap();
+        m_sourceKinds.append(entry);
+        const QString group = entry.value(QStringLiteral("group")).toString();
+        if (group != lastGroup) {
+            if (!lastGroup.isEmpty() && !m_sourceKindGroups.isEmpty()) {
+                QVariantMap previous = m_sourceKindGroups.last().toMap();
+                previous.insert(QStringLiteral("count"), groupCount);
+                m_sourceKindGroups[m_sourceKindGroups.size() - 1] = previous;
+            }
+            lastGroup = group;
+            groupCount = 0;
+            m_sourceKindGroups.append(QVariantMap {
+                { QStringLiteral("key"), group },
+                { QStringLiteral("label"), entry.value(QStringLiteral("group_label")) },
+            });
+        }
+        ++groupCount;
+    }
+    if (!m_sourceKindGroups.isEmpty())
+        m_sourceKindGroups[m_sourceKindGroups.size() - 1] =
+            QVariantMap { { QStringLiteral("key"), lastGroup },
+                          { QStringLiteral("label"),
+                            m_sourceKindGroups.last().toMap().value(QStringLiteral("label")) },
+                          { QStringLiteral("count"), groupCount } };
+    m_sourceCatalogStatus = QStringLiteral("%1 kind(s) in %2 section(s)")
+                                .arg(m_sourceKinds.size())
+                                .arg(m_sourceKindGroups.size());
+    qInfo().noquote() << "[sources] catalog:" << m_sourceCatalogStatus;
+    emit sourceCatalogChanged();
+    // Labels in the row model come from the catalog, so refresh them now.
+    if (!m_collectionJsonText.isEmpty())
+        refreshCollection();
+    return true;
+}
+
+bool EngineBridge::injectSourceCatalogForVerify(const QString &json)
+{
+    QJsonParseError parseError {};
+    const QJsonDocument document = QJsonDocument::fromJson(json.toUtf8(), &parseError);
+    if (parseError.error != QJsonParseError::NoError) {
+        qWarning() << "[verify] injected catalog parse error:" << parseError.errorString();
+        return false;
+    }
+    QJsonArray kinds;
+    if (document.isArray())
+        kinds = document.array();
+    else if (document.isObject())
+        kinds = document.object().value(QStringLiteral("kinds")).toArray();
+    if (kinds.isEmpty()) {
+        qWarning() << "[verify] injected catalog has no kinds";
+        return false;
+    }
+    m_sourceKinds.clear();
+    m_sourceKindGroups.clear();
+    QString lastGroup;
+    int groupCount = 0;
+    for (const QJsonValue &value : kinds) {
+        const QVariantMap entry = value.toObject().toVariantMap();
+        m_sourceKinds.append(entry);
+        const QString group = entry.value(QStringLiteral("group")).toString();
+        if (group != lastGroup) {
+            if (!lastGroup.isEmpty() && !m_sourceKindGroups.isEmpty()) {
+                QVariantMap previous = m_sourceKindGroups.last().toMap();
+                previous.insert(QStringLiteral("count"), groupCount);
+                m_sourceKindGroups[m_sourceKindGroups.size() - 1] = previous;
+            }
+            lastGroup = group;
+            groupCount = 0;
+            m_sourceKindGroups.append(QVariantMap {
+                { QStringLiteral("key"), group },
+                { QStringLiteral("label"), entry.value(QStringLiteral("group_label")) },
+            });
+        }
+        ++groupCount;
+    }
+    m_sourceCatalogInjected = true;
+    m_sourceCatalogStatus = QStringLiteral("injected catalog: %1 kind(s)").arg(m_sourceKinds.size());
+    emit sourceCatalogChanged();
+    if (!m_collectionJsonText.isEmpty())
+        refreshCollection();
+    return true;
+}
+
+QString EngineBridge::sourceDefaultJson(const QString &kind) const
+{
+    const QVariantMap entry = catalogEntry(kind);
+    if (entry.isEmpty())
         return {};
+    const QVariantMap defaults = entry.value(QStringLiteral("default")).toMap();
+    return QString::fromUtf8(
+        QJsonDocument(QJsonObject::fromVariantMap(defaults)).toJson(QJsonDocument::Compact));
+}
+
+QString EngineBridge::sourceConfig(qulonglong id) const
+{
+    QString error;
+    const auto items = rawCollectionSources(m_collectionJsonText, m_activeScene, &error);
+    for (const auto &item : items) {
+        if (item.first == id)
+            return item.second;
+    }
+    return QStringLiteral("{}");
+}
+
+bool EngineBridge::addSourceKind(const QString &kind, const QString &name)
+{
+    const QVariantMap entry = catalogEntry(kind);
+    if (entry.isEmpty()) {
+        recordMutationError(QStringLiteral("add source '%1'").arg(kind), FERROUS_E_INVALID);
+        return false;
+    }
+    if (entry.value(QStringLiteral("creatable")).toString() != QLatin1String("immediate")) {
+        // Pick-first: the default is an empty device/file, so creating it would add a row that
+        // cannot render. The caller opens the editor instead.
+        m_collectionStatus = QStringLiteral("%1 needs a pick first").arg(kind);
+        emit collectionChanged();
+        return false;
+    }
+    const QVariantMap defaults = entry.value(QStringLiteral("default")).toMap();
+    QJsonObject item {
+        { QStringLiteral("name"),
+          name.trimmed().isEmpty() ? entry.value(QStringLiteral("label")).toString()
+                                   : name.trimmed() },
+        { QStringLiteral("source"), QJsonObject::fromVariantMap(defaults) },
+        { QStringLiteral("visible"), true },
+    };
+    const QString json =
+        QString::fromUtf8(QJsonDocument(item).toJson(QJsonDocument::Compact));
+    return addSourceJson(m_activeScene, json);
+}
+
+bool EngineBridge::addSourceWithConfig(const QString &kind, const QString &sourceJson,
+                                       const QString &name)
+{
+    return addSourceFromSource(kind, sourceJson, name);
+}
+
+bool EngineBridge::addSourceFromSource(const QString &kind, const QString &sourceText,
+                                       const QString &name)
+{
+    const QString trimmed = sourceText.trimmed();
+    if (trimmed.isEmpty() || !trimmed.startsWith(QLatin1Char('{'))) {
+        recordMutationError(QStringLiteral("add source '%1'").arg(kind), FERROUS_E_INVALID);
+        return false;
+    }
+    const QVariantMap entry = catalogEntry(kind);
+    const QString itemName = name.trimmed().isEmpty()
+        ? entry.value(QStringLiteral("label")).toString()
+        : name.trimmed();
+    // The source text is inserted verbatim: the pick's whole address (id + legacy mirror), with a
+    // 64-bit adapter LUID that must not pass through QJsonValue's double.
+    const QString item = QStringLiteral("{\"name\":%1,\"visible\":true,\"source\":%2}")
+                             .arg(jsonStringLiteral(itemName.isEmpty() ? kind : itemName),
+                                  trimmed);
+    return addSourceJson(m_activeScene, item);
+}
+
+bool EngineBridge::applySourceConfig(qulonglong id, const QString &sourceText)
+{
+    const QString trimmed = sourceText.trimmed();
+    if (trimmed.isEmpty() || !trimmed.startsWith(QLatin1Char('{'))) {
+        recordMutationError(QStringLiteral("update source %1").arg(id), FERROUS_E_INVALID);
+        return false;
+    }
+    const QString patch = QStringLiteral("{\"source\":%1}").arg(trimmed);
+    return updateSourceJson(id, patch);
+}
+
+QString EngineBridge::editSourceField(const QString &sourceText, const QString &kind,
+                                      const QString &field, const QVariant &value) const
+{
+    int root = rawSkipWs(sourceText, 0);
+    if (root < 0 || root >= sourceText.size() || sourceText.at(root) != QLatin1Char('{'))
+        return sourceText;
+    QVector<RawField> fields;
+    if (!rawObjectFields(sourceText, root, &fields))
+        return sourceText;
+
+    QString type;
+    QString idField;
+    const QVariantMap entry = catalogEntry(kind);
+    for (const QVariant &item : entry.value(QStringLiteral("fields")).toList()) {
+        const QVariantMap map = item.toMap();
+        if (map.value(QStringLiteral("name")).toString() == field) {
+            type = map.value(QStringLiteral("type")).toString();
+            idField = map.value(QStringLiteral("id_field")).toString();
+        }
+    }
+    if (type.isEmpty())
+        return sourceText;
+
+    QJsonValue converted;
+    if (type == QLatin1String("bool")) {
+        converted = QJsonValue(value.toBool());
+    } else if (type == QLatin1String("int")) {
+        converted = QJsonValue(value.toInt());
+    } else if (type == QLatin1String("float")) {
+        converted = QJsonValue(value.toDouble());
+    } else if (type == QLatin1String("id")) {
+        converted = QJsonValue(static_cast<qint64>(value.toULongLong()));
+    } else if (type == QLatin1String("size")) {
+        const QVariantList size = value.toList();
+        if (!value.isValid() || value.isNull() || size.size() != 2) {
+            converted = QJsonValue(QJsonValue::Null);
+        } else {
+            converted = QJsonArray { size.at(0).toInt(), size.at(1).toInt() };
+        }
+    } else if (type == QLatin1String("color")) {
+        QJsonArray bgra;
+        if (value.metaType().id() == QMetaType::QColor) {
+            const QColor colour = value.value<QColor>();
+            bgra = QJsonArray { colour.blue(), colour.green(), colour.red(), colour.alpha() };
+        } else {
+            for (const QVariant &component : value.toList())
+                bgra.append(component.toInt());
+        }
+        converted = bgra;
+    } else if (type == QLatin1String("outline")) {
+        QVariant colourValue;
+        int width = 0;
+        const QVariantMap map = value.toMap();
+        if (map.contains(QStringLiteral("bgra"))) {
+            colourValue = map.value(QStringLiteral("bgra"));
+            width = map.value(QStringLiteral("width")).toInt();
+        } else {
+            const QVariantList pair = value.toList();
+            if (pair.size() == 2) {
+                colourValue = pair.at(0);
+                width = pair.at(1).toInt();
+            }
+        }
+        QJsonArray bgra;
+        if (colourValue.metaType().id() == QMetaType::QColor) {
+            const QColor colour = colourValue.value<QColor>();
+            bgra = QJsonArray { colour.blue(), colour.green(), colour.red(), colour.alpha() };
+        } else {
+            for (const QVariant &component : colourValue.toList())
+                bgra.append(component.toInt());
+        }
+        converted = QJsonArray { bgra, width };
+    } else {
+        converted = QJsonValue(value.toString());
     }
 
-    QJsonObject item {
-        { "name", name.trimmed().isEmpty() ? defaultName : name.trimmed() },
-        { "source", source },
-        { "visible", true },
+    const QString replacement = jsonText(converted);
+    QString out = QStringLiteral("{");
+    bool first = true;
+    bool replaced = false;
+    for (const RawField &rawField : fields) {
+        if (!idField.isEmpty() && rawField.key == idField && rawField.key != field)
+            continue; // a hand edit invalidates the stable id; the legacy value must win
+        if (rawField.key == field) {
+            if (!first)
+                out += QLatin1Char(',');
+            out += sourceText.mid(rawField.keyStart, rawField.keyEnd - rawField.keyStart);
+            out += QLatin1Char(':');
+            out += replacement;
+            replaced = true;
+        } else {
+            if (!first)
+                out += QLatin1Char(',');
+            out += sourceText.mid(rawField.keyStart, rawField.keyEnd - rawField.keyStart);
+            out += QLatin1Char(':');
+            out += sourceText.mid(rawField.valueStart, rawField.valueEnd - rawField.valueStart);
+        }
+        first = false;
+    }
+    if (!replaced) {
+        if (!first)
+            out += QLatin1Char(',');
+        out += jsonStringLiteral(field);
+        out += QLatin1Char(':');
+        out += replacement;
+    }
+    out += QLatin1Char('}');
+    return out;
+}
+
+bool EngineBridge::captureListBlocking(int which, QString *json, QString *error)
+{
+    if (json == nullptr)
+        return false;
+    json->clear();
+    CaptureListJsonFn enumerate = nullptr;
+    switch (which) {
+    case 0: enumerate = m_monitorsFn; break;
+    case 1: enumerate = m_captureWindowsFn; break;
+    case 2: enumerate = m_camerasFn; break;
+    default: break;
+    }
+    // No m_engineMutex: the render thread holds that for every preview frame. reset() takes the
+    // same call mutex before destroying the handle, so a captured pointer cannot dangle mid-call.
+    QMutexLocker callLock(&m_engineCallMutex);
+    if (m_engine == nullptr || enumerate == nullptr) {
+        if (error != nullptr)
+            *error = QStringLiteral("the capture enumeration entry point is missing");
+        return false;
+    }
+    char *raw = nullptr;
+    const qint32 code = enumerate(m_engine, &raw);
+    if (raw != nullptr) {
+        *json = QString::fromUtf8(raw);
+        if (m_stringFree != nullptr)
+            m_stringFree(raw);
+    }
+    if (code != FERROUS_OK) {
+        if (error != nullptr) {
+            const QString message = threadError();
+            *error = message.isEmpty() ? codeName(code) : message;
+        }
+        return false;
+    }
+    return true;
+}
+
+void EngineBridge::refreshDeviceLists(const QStringList &names)
+{
+    const QSet<QString> known { QStringLiteral("monitors"), QStringLiteral("windows"),
+                                QStringLiteral("cameras"), QStringLiteral("audio") };
+    for (const QString &name : names) {
+        if (!known.contains(name))
+            continue;
+        if (name == QLatin1String("audio")) {
+            if (m_audioDevicesJson == nullptr) {
+                m_deviceListStates.insert(name, QStringLiteral("error"));
+                emit deviceListsChanged();
+                continue;
+            }
+            m_deviceListStates.insert(name, QStringLiteral("loading"));
+            emit deviceListsChanged();
+            requestAudioDevices();
+            continue;
+        }
+        if (m_deviceListsPending.contains(name))
+            continue;
+        if ((name == QLatin1String("monitors") && m_monitorsFn == nullptr)
+            || (name == QLatin1String("windows") && m_captureWindowsFn == nullptr)
+            || (name == QLatin1String("cameras") && m_camerasFn == nullptr)) {
+            m_deviceListStates.insert(name, QStringLiteral("error"));
+            continue;
+        }
+        m_deviceListsPending.insert(name);
+        m_deviceListStates.insert(name, QStringLiteral("loading"));
+        emit deviceListsChanged();
+
+        int which = 0;
+        if (name == QLatin1String("windows"))
+            which = 1;
+        else if (name == QLatin1String("cameras"))
+            which = 2;
+        const QPointer<EngineBridge> guard(this);
+        struct ListTask final : public QRunnable {
+            QPointer<EngineBridge> guard;
+            int which = 0;
+            QString name;
+            void run() override
+            {
+                QString json;
+                QString error;
+                if (guard)
+                    guard->captureListBlocking(which, &json, &error);
+                QCoreApplication *app = QCoreApplication::instance();
+                if (app == nullptr)
+                    return;
+                QMetaObject::invokeMethod(
+                    app,
+                    [guard = guard, which = which, name = name, json, error]() {
+                        if (guard)
+                            guard->onDeviceListLoaded(name, json, error);
+                    },
+                    Qt::QueuedConnection);
+            }
+        };
+        auto *task = new ListTask;
+        task->guard = guard;
+        task->which = which;
+        task->name = name;
+        QThreadPool::globalInstance()->start(task);
+    }
+}
+
+void EngineBridge::onDeviceListLoaded(const QString &name, const QString &json,
+                                      const QString &error)
+{
+    m_deviceListsPending.remove(name);
+    if (!error.isEmpty() || json.isEmpty()) {
+        m_deviceListStates.insert(name, QStringLiteral("error"));
+        qWarning().noquote() << "[capture]" << name << "enumeration failed:" << error;
+        emit deviceListsChanged();
+        return;
+    }
+    QString parseError;
+    const QString key = name;
+    const QVariantList list = listWithSourceText(json, key, &parseError);
+    if (!parseError.isEmpty()) {
+        m_deviceListStates.insert(name, QStringLiteral("error"));
+        qWarning().noquote() << "[capture]" << name << "parse error:" << parseError;
+        emit deviceListsChanged();
+        return;
+    }
+    if (name == QLatin1String("monitors"))
+        m_monitors = list;
+    else if (name == QLatin1String("windows"))
+        m_windows = list;
+    else if (name == QLatin1String("cameras"))
+        m_cameras = list;
+    m_deviceListStates.insert(name, QStringLiteral("ready"));
+    qInfo().noquote() << "[capture]" << name << ":" << list.size() << "entr(ies)";
+    emit deviceListsChanged();
+}
+
+bool EngineBridge::injectDeviceListsForVerify(const QString &json)
+{
+    QJsonParseError parseError {};
+    const QJsonDocument document = QJsonDocument::fromJson(json.toUtf8(), &parseError);
+    if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
+        qWarning() << "[verify] injected device lists parse error:" << parseError.errorString();
+        return false;
+    }
+    const QJsonObject root = document.object();
+    const auto load = [&root](const QString &key, QVariantList *target) {
+        const QJsonArray array = root.value(key).toArray();
+        QVariantList out;
+        for (const QJsonValue &value : array) {
+            QVariantMap entry = value.toObject().toVariantMap();
+            if (!entry.contains(QStringLiteral("sourceText"))) {
+                const QVariantMap source = entry.value(QStringLiteral("source")).toMap();
+                entry.insert(QStringLiteral("sourceText"),
+                             QString::fromUtf8(QJsonDocument(QJsonObject::fromVariantMap(source))
+                                                   .toJson(QJsonDocument::Compact)));
+            }
+            out.append(entry);
+        }
+        *target = out;
     };
-    return QString::fromUtf8(QJsonDocument(item).toJson(QJsonDocument::Compact));
+    if (root.contains(QStringLiteral("monitors")))
+        load(QStringLiteral("monitors"), &m_monitors);
+    if (root.contains(QStringLiteral("windows")))
+        load(QStringLiteral("windows"), &m_windows);
+    if (root.contains(QStringLiteral("cameras")))
+        load(QStringLiteral("cameras"), &m_cameras);
+    if (root.contains(QStringLiteral("audioInputs"))) {
+        m_audioInputs.clear();
+        for (const QJsonValue &value : root.value(QStringLiteral("audioInputs")).toArray())
+            m_audioInputs.append(value.toString());
+    }
+    if (root.contains(QStringLiteral("audioOutputs"))) {
+        m_audioOutputs.clear();
+        for (const QJsonValue &value : root.value(QStringLiteral("audioOutputs")).toArray())
+            m_audioOutputs.append(value.toString());
+    }
+    for (const QString &key : { QStringLiteral("monitors"), QStringLiteral("windows"),
+                                QStringLiteral("cameras"), QStringLiteral("audio") })
+        m_deviceListStates.insert(key, QStringLiteral("ready"));
+    emit deviceListsChanged();
+    return true;
+}
+
+QVariantMap EngineBridge::sourceStateFor(qulonglong id, const QString &kind) const
+{
+    QVariantMap state {
+        { QStringLiteral("id"), QVariant::fromValue<qulonglong>(id) },
+        { QStringLiteral("state"), QStringLiteral("unknown") },
+        { QStringLiteral("width"), 0 },
+        { QStringLiteral("height"), 0 },
+        { QStringLiteral("error"), QString() },
+    };
+    const QVariantMap entry = catalogEntry(kind);
+    if (entry.value(QStringLiteral("synthetic")).toBool())
+        state.insert(QStringLiteral("state"), QStringLiteral("synthetic"));
+    if (m_sourceInfoFn == nullptr || m_engine == nullptr)
+        return state;
+    quint32 width = 0;
+    quint32 height = 0;
+    char *raw = nullptr;
+    const qint32 code = m_sourceInfoFn(m_engine, quint64(id), &width, &height, &raw);
+    QString error;
+    if (raw != nullptr) {
+        error = QString::fromUtf8(raw);
+        if (m_stringFree != nullptr)
+            m_stringFree(raw);
+    } else if (code != FERROUS_OK) {
+        error = threadError();
+    }
+    state.insert(QStringLiteral("width"), static_cast<int>(width));
+    state.insert(QStringLiteral("height"), static_cast<int>(height));
+    state.insert(QStringLiteral("error"), error);
+    if (!error.isEmpty())
+        state.insert(QStringLiteral("state"), QStringLiteral("error"));
+    else if (width > 0 && height > 0)
+        state.insert(QStringLiteral("state"), QStringLiteral("live"));
+    else if (entry.value(QStringLiteral("synthetic")).toBool())
+        state.insert(QStringLiteral("state"), QStringLiteral("synthetic"));
+    else
+        state.insert(QStringLiteral("state"), QStringLiteral("opening"));
+    return state;
+}
+
+void EngineBridge::refreshSourceStates()
+{
+    QVariantList states;
+    for (const QVariant &item : m_sources) {
+        const QVariantMap row = item.toMap();
+        const qulonglong id =
+            row.value(QStringLiteral("id")).toULongLong();
+        states.append(sourceStateFor(id, row.value(QStringLiteral("kind")).toString()));
+    }
+    m_sourceStates = states;
+    emit sourceStatesChanged();
+}
+
+QVariantList EngineBridge::choicesFor(const QString &source) const
+{
+    QVariantList out;
+    if (source == QLatin1String("monitors")) {
+        for (const QVariant &value : m_monitors) {
+            const QVariantMap monitor = value.toMap();
+            QString label = monitor.value(QStringLiteral("friendly_name")).toString();
+            if (label.isEmpty())
+                label = monitor.value(QStringLiteral("device_name")).toString();
+            label += QStringLiteral(" · %1 × %2")
+                         .arg(monitor.value(QStringLiteral("width")).toInt())
+                         .arg(monitor.value(QStringLiteral("height")).toInt());
+            if (monitor.value(QStringLiteral("primary")).toBool())
+                label += QStringLiteral(" · primary");
+            const QString detail =
+                QStringLiteral("%1 · %2 DPI")
+                    .arg(monitor.value(QStringLiteral("device_name")).toString())
+                    .arg(monitor.value(QStringLiteral("dpi")).toInt());
+            out.append(QVariantMap {
+                { QStringLiteral("key"), monitor.value(QStringLiteral("device_name")) },
+                { QStringLiteral("label"), label },
+                { QStringLiteral("detail"), detail },
+                { QStringLiteral("value"), monitor.value(QStringLiteral("index")) },
+                { QStringLiteral("sourceText"), monitor.value(QStringLiteral("sourceText")) },
+            });
+        }
+    } else if (source == QLatin1String("windows")) {
+        for (const QVariant &value : m_windows) {
+            const QVariantMap window = value.toMap();
+            const QString process = window.value(QStringLiteral("process_name")).toString();
+            const QString detail =
+                QStringLiteral("%1 · %2 × %3")
+                    .arg(process.isEmpty() ? QStringLiteral("unknown process") : process)
+                    .arg(window.value(QStringLiteral("width")).toInt())
+                    .arg(window.value(QStringLiteral("height")).toInt());
+            out.append(QVariantMap {
+                { QStringLiteral("key"), window.value(QStringLiteral("hwnd")) },
+                { QStringLiteral("label"), window.value(QStringLiteral("title")) },
+                { QStringLiteral("detail"), detail },
+                { QStringLiteral("value"), window.value(QStringLiteral("title")) },
+                { QStringLiteral("sourceText"), window.value(QStringLiteral("sourceText")) },
+            });
+        }
+    } else if (source == QLatin1String("cameras")) {
+        for (const QVariant &value : m_cameras) {
+            const QVariantMap camera = value.toMap();
+            QString label = camera.value(QStringLiteral("name")).toString();
+            const QString path = camera.value(QStringLiteral("device_path")).toString();
+            if (camera.value(QStringLiteral("duplicate_name")).toBool() && !path.isEmpty()) {
+                label += QStringLiteral(" (…%1)").arg(path.right(12));
+            }
+            out.append(QVariantMap {
+                { QStringLiteral("key"), camera.value(QStringLiteral("key")) },
+                { QStringLiteral("label"), label },
+                { QStringLiteral("detail"),
+                  path.isEmpty() ? QStringLiteral("no stable device path") : path },
+                { QStringLiteral("value"), camera.value(QStringLiteral("id")) },
+                { QStringLiteral("sourceText"), camera.value(QStringLiteral("sourceText")) },
+            });
+        }
+    } else if (source == QLatin1String("audio_inputs")
+               || source == QLatin1String("audio_outputs")) {
+        const QVariantList &devices =
+            source == QLatin1String("audio_inputs") ? m_audioInputs : m_audioOutputs;
+        for (const QVariant &value : devices) {
+            const QString name = value.toString();
+            out.append(QVariantMap {
+                { QStringLiteral("key"), name },
+                { QStringLiteral("label"), name },
+                { QStringLiteral("detail"),
+                  source == QLatin1String("audio_inputs") ? QStringLiteral("input")
+                                                          : QStringLiteral("output") },
+                { QStringLiteral("value"), name },
+                { QStringLiteral("sourceText"), QString() },
+            });
+        }
+    } else if (source == QLatin1String("scenes")) {
+        for (const QVariant &value : m_scenes) {
+            const QVariantMap scene = value.toMap();
+            out.append(QVariantMap {
+                { QStringLiteral("key"), scene.value(QStringLiteral("id")) },
+                { QStringLiteral("label"), scene.value(QStringLiteral("name")) },
+                { QStringLiteral("detail"),
+                  scene.value(QStringLiteral("active")).toBool() ? QStringLiteral("current scene")
+                                                                 : QString() },
+                { QStringLiteral("value"), scene.value(QStringLiteral("name")) },
+                { QStringLiteral("sourceText"), QString() },
+            });
+        }
+    } else if (source == QLatin1String("collection_items")) {
+        for (const QVariant &value : m_sources) {
+            const QVariantMap row = value.toMap();
+            out.append(QVariantMap {
+                { QStringLiteral("key"), row.value(QStringLiteral("id")) },
+                { QStringLiteral("label"), row.value(QStringLiteral("name")) },
+                { QStringLiteral("detail"), row.value(QStringLiteral("kindLabel")) },
+                { QStringLiteral("value"), row.value(QStringLiteral("id")) },
+                { QStringLiteral("sourceText"), QString() },
+            });
+        }
+    } else if (source == QLatin1String("windows.process_name")) {
+        QStringList seen;
+        for (const QVariant &value : m_windows) {
+            const QString process =
+                value.toMap().value(QStringLiteral("process_name")).toString();
+            if (process.isEmpty() || seen.contains(process))
+                continue;
+            seen.append(process);
+            out.append(QVariantMap {
+                { QStringLiteral("key"), process },
+                { QStringLiteral("label"), process },
+                { QStringLiteral("detail"), QStringLiteral("application") },
+                { QStringLiteral("value"), process },
+                { QStringLiteral("sourceText"), QString() },
+            });
+        }
+    }
+    return out;
+}
+
+void EngineBridge::refreshChoices(const QString &source)
+{
+    QStringList lists;
+    if (source == QLatin1String("monitors"))
+        lists << QStringLiteral("monitors");
+    else if (source == QLatin1String("windows")
+             || source == QLatin1String("windows.process_name"))
+        lists << QStringLiteral("windows");
+    else if (source == QLatin1String("cameras"))
+        lists << QStringLiteral("cameras");
+    else if (source == QLatin1String("audio_inputs") || source == QLatin1String("audio_outputs"))
+        lists << QStringLiteral("audio");
+    // scenes/collection_items come from the collection, which is already current.
+    if (!lists.isEmpty())
+        refreshDeviceLists(lists);
 }
 
 bool EngineBridge::refreshCollection()
@@ -2060,11 +3032,16 @@ bool EngineBridge::refreshCollection()
         if (i != active)
             continue;
         activeName = name;
+        // The raw `source` text per item: never re-serialised, so a 64-bit adapter LUID survives
+        // into the editor verbatim.
+        QString rawError;
+        const auto rawItems = rawCollectionSources(json, active, &rawError);
         for (int j = 0; j < items.size(); ++j) {
             const QJsonObject item = items.at(j).toObject();
             const QJsonObject source = item.value(QStringLiteral("source")).toObject();
             const QJsonObject transform = item.value(QStringLiteral("transform")).toObject();
             const QString kind = source.value(QStringLiteral("kind")).toString();
+            const QVariantMap catalog = catalogEntry(kind);
             QVariantMap sourceRow;
             sourceRow.insert(QStringLiteral("id"),
                              QVariant::fromValue<qulonglong>(
@@ -2074,7 +3051,12 @@ bool EngineBridge::refreshCollection()
             sourceRow.insert(QStringLiteral("name"),
                              item.value(QStringLiteral("name")).toString());
             sourceRow.insert(QStringLiteral("kind"), kind);
-            sourceRow.insert(QStringLiteral("kindLabel"), sourceKindLabel(kind));
+            sourceRow.insert(QStringLiteral("kindLabel"), kindLabelFromCatalog(kind));
+            sourceRow.insert(QStringLiteral("synthetic"),
+                             catalog.value(QStringLiteral("synthetic")).toBool());
+            sourceRow.insert(QStringLiteral("sourceText"),
+                             j < rawItems.size() ? rawItems.at(j).second
+                                                 : QStringLiteral("{}"));
             sourceRow.insert(QStringLiteral("visible"),
                              item.value(QStringLiteral("visible")).toBool(true));
             sourceRow.insert(QStringLiteral("locked"),
@@ -2256,12 +3238,7 @@ bool EngineBridge::setActiveScene(int index)
 
 bool EngineBridge::addSource(const QString &kind, const QString &name)
 {
-    const QString item = itemJsonForKind(kind, name);
-    if (item.isEmpty()) {
-        recordMutationError(QStringLiteral("add source '%1'").arg(kind), FERROUS_E_INVALID);
-        return false;
-    }
-    return addSourceJson(m_activeScene, item);
+    return addSourceKind(kind, name);
 }
 
 bool EngineBridge::addSourceJson(int scene, const QString &itemJson)
@@ -2519,6 +3496,7 @@ void EngineBridge::handleEvent(const FerrousEvent &event, const QString &payload
             message = QStringLiteral("engine started");
         updateStatus();
         emit statusChanged();
+        refreshSourceCatalog();
         // Collection first: no flash of the default "Scene" while the async
         // settings apply runs. Both are baselines, not writes.
         if (m_profileStore != nullptr)

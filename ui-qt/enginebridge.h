@@ -2,10 +2,10 @@
 
 #include <QByteArray>
 #include <QElapsedTimer>
-#include <QJsonObject>
 #include <QLibrary>
 #include <QMutex>
 #include <QObject>
+#include <QSet>
 #include <QString>
 #include <QStringList>
 #include <QTimer>
@@ -98,20 +98,20 @@ class EngineBridge final : public QObject
     // `sourceKinds` is ferrous_source_kinds_json() parsed once: every kind the engine can create
     // on this platform with its group, help, create rule and per-field editor metadata. The Add
     // Source menu and the per-source editor are generated from it; QML holds no kind table.
-    // `monitors`/`captureWindows`/`cameras` are the three capture-probe exports, refreshed on
-    // demand on a worker (never at launch); `audioInputs`/`audioOutputs` come from the existing
-    // audio device enumeration. `sourceStates` is the per-row state snapshot (opening/live/error/
-    // stale/synthetic) the Sources rows and the Properties banner read.
+    // `sourceKindGroups` is the sections in catalog order. `monitors`/`windows`/`cameras` are the
+    // three capture-probe exports, refreshed on demand on a worker (never at launch); every entry
+    // keeps `sourceText`, the raw `source` JSON, so a pick is sent back verbatim and a 64-bit
+    // adapter LUID never passes through QML's number type. `audioInputs`/`audioOutputs` come from
+    // the existing audio device enumeration.
     Q_PROPERTY(QVariantList sourceKinds READ sourceKinds NOTIFY sourceCatalogChanged)
+    Q_PROPERTY(QVariantList sourceKindGroups READ sourceKindGroups NOTIFY sourceCatalogChanged)
     Q_PROPERTY(QString sourceCatalogStatus READ sourceCatalogStatus NOTIFY sourceCatalogChanged)
-    Q_PROPERTY(QVariantList monitors READ monitors NOTIFY captureDevicesChanged)
-    Q_PROPERTY(QVariantList captureWindows READ captureWindows NOTIFY captureDevicesChanged)
-    Q_PROPERTY(QVariantList cameras READ cameras NOTIFY captureDevicesChanged)
-    Q_PROPERTY(QVariantList audioInputs READ audioInputs NOTIFY captureDevicesChanged)
-    Q_PROPERTY(QVariantList audioOutputs READ audioOutputs NOTIFY captureDevicesChanged)
-    Q_PROPERTY(QString captureDevicesStatus READ captureDevicesStatus NOTIFY captureDevicesChanged)
-    Q_PROPERTY(bool captureDevicesLoaded READ captureDevicesLoaded NOTIFY captureDevicesChanged)
-    Q_PROPERTY(bool captureDevicesLoading READ captureDevicesLoading NOTIFY captureDevicesChanged)
+    Q_PROPERTY(QVariantList monitors READ monitors NOTIFY deviceListsChanged)
+    Q_PROPERTY(QVariantList windows READ windows NOTIFY deviceListsChanged)
+    Q_PROPERTY(QVariantList cameras READ cameras NOTIFY deviceListsChanged)
+    Q_PROPERTY(QVariantList audioInputs READ audioInputs NOTIFY deviceListsChanged)
+    Q_PROPERTY(QVariantList audioOutputs READ audioOutputs NOTIFY deviceListsChanged)
+    Q_PROPERTY(QVariantMap deviceListStates READ deviceListStates NOTIFY deviceListsChanged)
     Q_PROPERTY(QVariantList sourceStates READ sourceStates NOTIFY sourceStatesChanged)
 
 public:
@@ -159,15 +159,14 @@ public:
     QString collectionStatus() const { return m_collectionStatus; }
 
     QVariantList sourceKinds() const { return m_sourceKinds; }
+    QVariantList sourceKindGroups() const { return m_sourceKindGroups; }
     QString sourceCatalogStatus() const { return m_sourceCatalogStatus; }
     QVariantList monitors() const { return m_monitors; }
-    QVariantList captureWindows() const { return m_captureWindows; }
+    QVariantList windows() const { return m_windows; }
     QVariantList cameras() const { return m_cameras; }
     QVariantList audioInputs() const { return m_audioInputs; }
     QVariantList audioOutputs() const { return m_audioOutputs; }
-    QString captureDevicesStatus() const { return m_captureDevicesStatus; }
-    bool captureDevicesLoaded() const { return m_captureDevicesLoaded; }
-    bool captureDevicesLoading() const { return m_captureDevicesPending; }
+    QVariantMap deviceListStates() const { return m_deviceListStates; }
     QVariantList sourceStates() const { return m_sourceStates; }
 
     bool gpuAvailable() const { return m_gpuAvailable; }
@@ -193,12 +192,14 @@ public:
     Q_INVOKABLE bool moveScene(int from, int to);
     Q_INVOKABLE bool setActiveScene(int index);
 
-    // Source CRUD. `addSource(kind)` creates the catalog default; `addSourceWithConfig` creates an
-    // item from a whole `source` object (the picker's ready config, or a staged editor draft) so a
-    // pick never falls back to a static default. `sourceConfig(id)` returns the stored `source`
-    // object as JSON for the per-kind editor (E3: the row model used to drop it).
+    // Source CRUD. `addSourceKind` creates a catalog default and refuses a pick-first kind;
+    // `addSourceFromSource` creates from a whole `source` object (the picker's ready config or a
+    // staged editor draft) sent verbatim, so a pick never falls back to a static default.
     Q_INVOKABLE bool addSource(const QString &kind, const QString &name = QString());
+    Q_INVOKABLE bool addSourceKind(const QString &kind, const QString &name = QString());
     Q_INVOKABLE bool addSourceWithConfig(const QString &kind, const QString &sourceJson,
+                                         const QString &name = QString());
+    Q_INVOKABLE bool addSourceFromSource(const QString &kind, const QString &sourceText,
                                          const QString &name = QString());
     Q_INVOKABLE bool addSourceJson(int scene, const QString &itemJson);
     Q_INVOKABLE bool removeSource(qulonglong id);
@@ -208,24 +209,38 @@ public:
     Q_INVOKABLE bool setSourceTransform(qulonglong id, double x, double y, double scale,
                                         double opacity);
     Q_INVOKABLE bool updateSourceJson(qulonglong id, const QString &itemJson);
-    // Replaces the whole `source` object in one ferrous_source_update_json call.
-    Q_INVOKABLE bool updateSourceConfig(qulonglong id, const QString &sourceJson);
-    // The stored `source` object of one item, as compact JSON ({} when absent).
+    // Replaces the whole `source` object in one ferrous_source_update_json call, then re-reads the
+    // collection so the editor displays what the engine stored (read-back).
+    Q_INVOKABLE bool applySourceConfig(qulonglong id, const QString &sourceText);
+    // The stored `source` object of one item as raw JSON text ({} when absent). Never re-serialised
+    // through a number type, so a 64-bit adapter LUID survives.
     Q_INVOKABLE QString sourceConfig(qulonglong id) const;
-    // The catalog entry for one kind as JSON ({} when the catalog does not describe it).
-    Q_INVOKABLE QString sourceKindJson(const QString &kind) const;
-    // The kind's complete default config as JSON ({} when unknown).
+    // The catalog entry for one kind ({} when the catalog does not describe it).
+    Q_INVOKABLE QVariantMap kindInfo(const QString &kind) const;
+    // The kind's complete default config as JSON text ({} when unknown).
     Q_INVOKABLE QString sourceDefaultJson(const QString &kind) const;
+    // Pure field adapter: sets one field in a `source` text, converts the widget value to the
+    // model shape (BGRA colour, [bgra,width] outline, null size/fps) and removes the field's
+    // id_field, if it has one. Returns the new source text; QML holds no config logic.
+    Q_INVOKABLE QString editSourceField(const QString &sourceText, const QString &kind,
+                                        const QString &field, const QVariant &value) const;
     // Re-parses the catalog. Cheap and pure; called when the engine becomes ready.
     Q_INVOKABLE bool refreshSourceCatalog();
-    // Asks a worker to enumerate monitors, windows and cameras (and audio devices). Call when a
-    // picker opens or the user presses Refresh, never at launch.
-    Q_INVOKABLE void requestCaptureDevices();
-    // Recomputes `sourceStates` (one ferrous_source_info per row plus the stored-address check).
+    // Asks a worker to enumerate the named lists (`monitors`, `windows`, `cameras`, `audio`).
+    // Call when a picker opens or the user presses Refresh, never at launch.
+    Q_INVOKABLE void refreshDeviceLists(const QStringList &names);
+    // The rows a field's `source` names (`monitors`, `windows`, `cameras`, `audio_inputs`,
+    // `audio_outputs`, `scenes`, `collection_items`, `windows.process_name`) as
+    // {key,label,detail,value,sourceText}. Display keys live here, not in QML.
+    Q_INVOKABLE QVariantList choicesFor(const QString &source) const;
+    // Requests whatever enumeration backs a field's `source`.
+    Q_INVOKABLE void refreshChoices(const QString &source);
+    // Recomputes `sourceStates` (ferrous_source_info per row): opening/live/error/synthetic.
     Q_INVOKABLE void refreshSourceStates();
-    // --verify only: replace the catalog with a fixture so a new kind can be proven to appear
-    // without a QML/C++ change. Never called by the normal shell.
+    // --verify only: replace the catalog or the enumerated lists with a fixture, so a new kind or
+    // a two-monitor/two-camera machine can be proven without one. Never called by the normal shell.
     Q_INVOKABLE bool injectSourceCatalogForVerify(const QString &json);
+    Q_INVOKABLE bool injectDeviceListsForVerify(const QString &json);
 
     // ferrous_source_info() as JSON: {id, ok, code, width, height, error}.
     Q_INVOKABLE QString sourceInfo(qulonglong id);
@@ -405,7 +420,7 @@ signals:
     void eventsChanged();
     void collectionChanged();
     void sourceCatalogChanged();
-    void captureDevicesChanged();
+    void deviceListsChanged();
     void sourceStatesChanged();
     // The folded `gpu` state moved (epoch, recovering, cpu_fallback, reason).
     void gpuChanged();
@@ -509,18 +524,13 @@ private:
     void pollEvents();
     void handleEvent(const FerrousEvent &event, const QString &payload);
     void onAudioDevicesLoaded(const QString &json, const QString &error);
-    // Worker-thread result of requestCaptureDevices(): three probe documents.
-    void onCaptureDevicesLoaded(const QString &monitorsJson, const QString &windowsJson,
-                                const QString &camerasJson, const QString &error);
+    // Worker-thread result of refreshDeviceLists(): one parsed list per call.
+    void onDeviceListLoaded(const QString &name, const QString &json, const QString &error);
     // Worker-thread only: serialised against reset()'s destroy, like audioSetDeviceBlocking.
-    bool captureDevicesBlocking(QString *monitorsJson, QString *windowsJson,
-                                QString *camerasJson, QString *error);
-    // One `source` object's row state: organic size/error from ferrous_source_info plus the
-    // stored-address check against the last enumeration snapshot.
-    QVariantMap sourceStateFor(qulonglong id, const QJsonObject &source) const;
-    static QVariantList jsonArray(const QString &json, const QString &key, QString *error);
-    QString kindLabelFromCatalog(const QString &kind) const;
-    QJsonObject catalogEntry(const QString &kind) const;
+    // `which`: 0 monitors, 1 windows, 2 cameras.
+    bool captureListBlocking(int which, QString *json, QString *error);
+    // One row's state: size/error from ferrous_source_info plus the kind's synthetic flag.
+    QVariantMap sourceStateFor(qulonglong id, const QString &kind) const;
     void appendEventLog(const QString &kind, const QString &message, bool error);
     QString engineError() const;
     QString threadError() const;
@@ -536,8 +546,8 @@ private:
     void processMutations();
     void scheduleCollectionRefresh();
     void recordMutationError(const QString &label, qint32 code);
-    static QString sourceKindLabel(const QString &kind);
-    static QString itemJsonForKind(const QString &kind, const QString &name);
+    QString kindLabelFromCatalog(const QString &kind);
+    QVariantMap catalogEntry(const QString &kind) const;
 
     QLibrary *m_library = nullptr;
     VersionStringFn m_versionString = nullptr;
@@ -672,6 +682,21 @@ private:
     QString m_collectionJsonText;
     QString m_collectionStatus;
     QList<std::function<qint32()>> m_pendingMutations;
+
+    // Source catalog and capture enumeration.
+    QVariantList m_sourceKinds;
+    QVariantList m_sourceKindGroups;
+    QString m_sourceCatalogStatus;
+    bool m_sourceCatalogInjected = false;
+    QVariantList m_monitors;
+    QVariantList m_windows;
+    QVariantList m_cameras;
+    QVariantList m_audioInputs;
+    QVariantList m_audioOutputs;
+    QVariantMap m_deviceListStates;
+    QSet<QString> m_deviceListsPending;
+    QVariantList m_sourceStates;
+    QSet<QString> m_unknownKindLogged;
 
     QStringList m_eventLog;
     QString m_lastEvent;
