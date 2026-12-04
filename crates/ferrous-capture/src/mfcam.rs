@@ -20,7 +20,7 @@ use windows::core::{Interface, GUID};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
 
-use crate::Source;
+use crate::{CameraInfo, Source};
 
 pub struct MfCamSource {
     latest: Arc<Mutex<Option<Arc<Vec<u8>>>>>,
@@ -178,6 +178,79 @@ unsafe fn friendly_name(a: &IMFActivate) -> Option<String> {
     let s = String::from_utf16_lossy(std::slice::from_raw_parts(p.0, len as usize));
     CoTaskMemFree(Some(p.0 as *const _));
     Some(s)
+}
+
+/// Media Foundation's device interface path. Informational only: `SourceConfig::VideoDevice`
+/// stores the friendly name, which both this crate and FFmpeg match case-insensitively.
+unsafe fn symbolic_link(a: &IMFActivate) -> Option<String> {
+    let mut p = windows::core::PWSTR::null();
+    let mut len = 0u32;
+    a.GetAllocatedString(
+        &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
+        &mut p,
+        &mut len,
+    )
+    .ok()?;
+    let s = String::from_utf16_lossy(std::slice::from_raw_parts(p.0, len as usize));
+    CoTaskMemFree(Some(p.0 as *const _));
+    Some(s)
+}
+
+/// The video capture devices Windows reports, in Media Foundation order, deduplicated by name.
+/// Enumerating devices starts Media Foundation, so call it from a worker thread.
+pub fn list_cameras() -> Vec<CameraInfo> {
+    let Ok(_mf) = MfSession::start() else {
+        return Vec::new();
+    };
+    // SAFETY: every pointer is initialised here and released before returning.
+    unsafe {
+        let mut attrs = None;
+        if MFCreateAttributes(&mut attrs, 1).is_err() {
+            return Vec::new();
+        }
+        let Some(attrs) = attrs else {
+            return Vec::new();
+        };
+        if attrs
+            .SetGUID(
+                &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
+                &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
+            )
+            .is_err()
+        {
+            return Vec::new();
+        }
+        let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
+        let mut count = 0u32;
+        if MFEnumDeviceSources(&attrs, &mut list, &mut count).is_err() {
+            return Vec::new();
+        }
+        let mut cameras: Vec<CameraInfo> = Vec::new();
+        for i in 0..count as usize {
+            let Some(activate) = (*list.add(i)).clone() else {
+                continue;
+            };
+            let Some(name) = friendly_name(&activate) else {
+                continue;
+            };
+            let id = name.trim().to_string();
+            if id.is_empty() || cameras.iter().any(|c| c.id.eq_ignore_ascii_case(&id)) {
+                continue;
+            }
+            cameras.push(CameraInfo {
+                id,
+                name,
+                device_path: symbolic_link(&activate),
+            });
+        }
+        for i in 0..count as usize {
+            std::ptr::drop_in_place(list.add(i));
+        }
+        if !list.is_null() {
+            CoTaskMemFree(Some(list as *const _));
+        }
+        cameras
+    }
 }
 
 fn open(

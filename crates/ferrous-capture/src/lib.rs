@@ -383,19 +383,66 @@ pub fn create_source(
     })
 }
 
+/// One display, as the capture path and the shell see it.
+///
+/// `index` is the value `SourceConfig::DisplayCapture`/`DxgiDisplayCapture` stores in
+/// `monitor_index` (it follows the same [`wgc::list_monitors`] order as the capture path).
+/// `id`/`device_name` (`\\.\DISPLAY1`) survive reordering and are the stable key for a saved
+/// layout; `name` is the user-facing monitor name when Windows reports one.
 #[derive(Clone, Debug)]
 pub struct MonitorInfo {
     pub index: usize,
+    /// Stable id: the Windows device name (for example `\\.\DISPLAY1`).
+    pub id: String,
+    /// User-facing name (for example `DELL U2720Q`); falls back to the device name.
     pub name: String,
+    /// The GDI device name, the same value as `id`.
+    pub device_name: String,
+    /// Desktop coordinates of the top-left corner, in physical pixels.
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    /// Effective DPI (96 = 100%).
+    pub dpi: u32,
+    pub primary: bool,
+    /// Current refresh rate in Hz, or 0 when Windows does not report one.
+    pub refresh_hz: u32,
+}
+
+/// One top-level window that can be captured by Windows Graphics Capture.
+#[derive(Clone, Debug)]
+pub struct WindowInfo {
+    /// The `HWND` as an integer; the shell formats it as a string.
+    pub hwnd: u64,
+    pub title: String,
+    /// The window class (`Chrome_WidgetWin_1`, `Notepad`, …).
+    pub class: String,
+    /// Image name of the owning process (for example `Code.exe`); empty when Windows refuses it.
+    pub process: String,
+    pub process_id: u32,
+    /// True when WGC can take this window. [`list_capture_windows`] only returns these.
+    pub capturable: bool,
+    pub x: i32,
+    pub y: i32,
     pub width: u32,
     pub height: u32,
 }
 
-#[derive(Clone, Debug)]
-pub struct WindowInfo {
-    pub title: String,
-    pub process: String,
+/// One video capture device (webcam or capture card) as the engine's media path names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CameraInfo {
+    /// The value `SourceConfig::VideoDevice::device` must hold: the device's friendly name.
+    pub id: String,
+    pub name: String,
+    /// Media Foundation's symbolic link, when the device reports one. Informational: the engine
+    /// and FFmpeg both address the device by [`CameraInfo::id`].
+    pub device_path: Option<String>,
 }
+
+/// The cap `ferrous_capture_windows_json` applies to its window list (400). `list_capture_windows`
+/// itself takes an explicit limit.
+pub const MAX_CAPTURE_WINDOWS: usize = 400;
 
 pub fn list_monitors() -> Vec<MonitorInfo> {
     #[cfg(windows)]
@@ -428,5 +475,62 @@ pub fn list_windows() -> Vec<WindowInfo> {
     #[cfg(not(windows))]
     {
         Vec::new()
+    }
+}
+
+/// Top-level windows Windows Graphics Capture can take, most recently used first, capped at
+/// `limit`. Returns `(windows, truncated)`; `truncated` is true when more capturable windows
+/// existed than were returned. Cloaked (virtual-desktop/other-session), tool, minimized and
+/// zero-area windows are skipped, as are windows without a title.
+pub fn list_capture_windows(limit: usize) -> (Vec<WindowInfo>, bool) {
+    #[cfg(windows)]
+    {
+        wgc::list_capture_windows(limit)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = limit;
+        (Vec::new(), false)
+    }
+}
+
+/// Video capture devices: Media Foundation friendly names on Windows, none elsewhere.
+pub fn list_cameras() -> Vec<CameraInfo> {
+    #[cfg(windows)]
+    {
+        mfcam::list_cameras()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_capture_window_list_is_bounded_and_reports_truncation() {
+        #[cfg(windows)]
+        {
+            let (all, _) = list_capture_windows(MAX_CAPTURE_WINDOWS);
+            if all.len() < 2 {
+                // A headless session may have fewer windows; the bound itself is still correct.
+                return;
+            }
+            let (one, truncated) = list_capture_windows(1);
+            assert_eq!(one.len(), 1);
+            assert!(truncated, "more windows existed than the limit allowed");
+            let (none, truncated) = list_capture_windows(0);
+            assert!(none.is_empty());
+            assert!(truncated);
+            // Nothing about the returned entries is invented: each has an HWND and a real rect.
+            for window in one {
+                assert_ne!(window.hwnd, 0);
+                assert!(!window.title.trim().is_empty());
+                assert!(window.width > 0 && window.height > 0);
+            }
+        }
     }
 }

@@ -12,22 +12,28 @@ use std::sync::Arc;
 
 use ferrous_core::VideoFrame;
 use parking_lot::Mutex;
-use windows::core::{Interface, HRESULT};
+use windows::core::{Interface, BOOL, HRESULT, PCWSTR};
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureSession};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::System::DispatcherQueueController;
-use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW, DEVMODEW, ENUM_CURRENT_SETTINGS,
+    HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
+};
 use windows::Win32::System::Com::CoIncrementMTAUsage;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::System::WinRT::{
     CreateDispatcherQueueController, DispatcherQueueOptions, RoInitialize, RoUninitialize,
     DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT, RO_INIT_MULTITHREADED,
 };
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, PeekMessageW, PostThreadMessageW, TranslateMessage, MSG,
-    PM_NOREMOVE, WM_QUIT,
+    DispatchMessageW, GetClassNameW, GetMessageW, IsIconic, PeekMessageW, PostThreadMessageW,
+    TranslateMessage, MSG, PM_NOREMOVE, WM_QUIT,
 };
 use windows_capture::graphics_capture_api::GraphicsCaptureApi;
 use windows_capture::monitor::Monitor;
@@ -1722,21 +1728,161 @@ impl Source for GameSource {
     }
 }
 
+/// `MONITORINFOF_PRIMARY` (WinUser.h). The windows crate 0.62 does not generate this plain
+/// `#define`, so it is spelled here once.
+const MONITORINFOF_PRIMARY: u32 = 1;
+
+unsafe extern "system" fn collect_monitor(
+    monitor: HMONITOR,
+    _hdc: HDC,
+    _clip: *mut RECT,
+    data: LPARAM,
+) -> BOOL {
+    // SAFETY: `data` is the `&mut Vec<MonitorInfo>` passed by `list_monitors`, and the callback
+    // runs synchronously inside `EnumDisplayMonitors`.
+    let monitors = unsafe { &mut *(data.0 as *mut Vec<MonitorInfo>) };
+    let mut info = MONITORINFOEXW {
+        monitorInfo: MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFOEXW>() as u32,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    // SAFETY: `info` is a correctly sized MONITORINFOEXW for this monitor.
+    if !unsafe { GetMonitorInfoW(monitor, &mut info.monitorInfo) }.as_bool() {
+        return BOOL(1);
+    }
+    let device_name = String::from_utf16_lossy(
+        &info
+            .szDevice
+            .iter()
+            .take_while(|c| **c != 0)
+            .copied()
+            .collect::<Vec<u16>>(),
+    );
+    let mut mode = DEVMODEW {
+        dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    let mut refresh_hz = 0u32;
+    // SAFETY: the device name is NUL-terminated by the fixed array and `mode` is writable.
+    if unsafe {
+        EnumDisplaySettingsW(
+            PCWSTR(info.szDevice.as_ptr()),
+            ENUM_CURRENT_SETTINGS,
+            &mut mode,
+        )
+    }
+    .as_bool()
+        && mode.dmDisplayFrequency > 1
+    {
+        refresh_hz = mode.dmDisplayFrequency;
+    }
+    let (mut dpi_x, mut dpi_y) = (0u32, 0u32);
+    // SAFETY: plain query; a failure leaves both values zero.
+    let dpi = unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }
+        .ok()
+        .map(|_| dpi_x)
+        .filter(|dpi| *dpi > 0)
+        .unwrap_or(96);
+    let rect = info.monitorInfo.rcMonitor;
+    monitors.push(MonitorInfo {
+        index: 0,
+        id: device_name.clone(),
+        name: device_name.clone(),
+        device_name,
+        x: rect.left,
+        y: rect.top,
+        width: (rect.right - rect.left).max(0) as u32,
+        height: (rect.bottom - rect.top).max(0) as u32,
+        dpi,
+        primary: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
+        refresh_hz,
+    });
+    BOOL(1)
+}
+
 pub fn list_monitors() -> Vec<MonitorInfo> {
-    Monitor::enumerate()
+    let mut monitors: Vec<MonitorInfo> = Vec::new();
+    // SAFETY: the callback only appends to `monitors`, which outlives the call.
+    let _ = unsafe {
+        EnumDisplayMonitors(
+            None,
+            None,
+            Some(collect_monitor),
+            LPARAM(&mut monitors as *mut Vec<MonitorInfo> as isize),
+        )
+    };
+    // The friendly names come from the Windows display configuration. Matching by device name
+    // keeps the capture crate's own enumeration order (the `monitor_index` contract).
+    let names: Vec<(String, String)> = Monitor::enumerate()
         .unwrap_or_default()
         .into_iter()
-        .enumerate()
-        .map(|(index, m)| MonitorInfo {
-            index,
-            name: m.name().unwrap_or_else(|_| {
-                m.device_name()
-                    .unwrap_or_else(|_| format!("Display {}", index + 1))
-            }),
-            width: m.width().unwrap_or(0),
-            height: m.height().unwrap_or(0),
+        .filter_map(|m| {
+            let device = m.device_name().ok()?;
+            let name = m.name().unwrap_or_else(|_| device.clone());
+            Some((device, name))
         })
-        .collect()
+        .collect();
+    for (index, monitor) in monitors.iter_mut().enumerate() {
+        monitor.index = index;
+        if let Some((_, name)) = names
+            .iter()
+            .find(|(device, _)| device == &monitor.device_name)
+        {
+            monitor.name.clone_from(name);
+        }
+    }
+    monitors
+}
+
+fn class_name_of(w: &Window) -> String {
+    let mut buffer = [0u16; 256];
+    // SAFETY: the buffer is writable for its full length; the call truncates the class name.
+    let len = unsafe { GetClassNameW(HWND(w.as_raw_hwnd()), &mut buffer) };
+    String::from_utf16_lossy(&buffer[..len.max(0) as usize])
+}
+
+/// DWM cloak flag: a window on another virtual desktop or in another session is still
+/// `IsWindowVisible`, but nothing can capture it.
+fn is_cloaked(w: &Window) -> bool {
+    let mut cloaked = 0u32;
+    // SAFETY: `cloaked` is a u32 and the attribute size is exactly its size.
+    let result = unsafe {
+        DwmGetWindowAttribute(
+            HWND(w.as_raw_hwnd()),
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut core::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+    result.is_ok() && cloaked != 0
+}
+
+fn is_iconic(w: &Window) -> bool {
+    // SAFETY: a plain window query; an invalid HWND returns false.
+    unsafe { IsIconic(HWND(w.as_raw_hwnd())) }.as_bool()
+}
+
+fn info_of(w: &Window) -> Option<WindowInfo> {
+    let title = w.title().ok()?;
+    if title.trim().is_empty() {
+        return None;
+    }
+    let rect = w.rect().unwrap_or_default();
+    let process_id = w.process_id().unwrap_or(0);
+    Some(WindowInfo {
+        hwnd: w.as_raw_hwnd() as usize as u64,
+        title,
+        class: class_name_of(w),
+        process: process_name_of(w).unwrap_or_default(),
+        process_id,
+        capturable: true,
+        x: rect.left,
+        y: rect.top,
+        width: (rect.right - rect.left).max(0) as u32,
+        height: (rect.bottom - rect.top).max(0) as u32,
+    })
 }
 
 pub fn list_windows() -> Vec<WindowInfo> {
@@ -1744,17 +1890,22 @@ pub fn list_windows() -> Vec<WindowInfo> {
         .unwrap_or_default()
         .into_iter()
         .filter(|w| w.is_valid())
-        .filter_map(|w| {
-            let title = w.title().ok()?;
-            if title.trim().is_empty() {
-                return None;
-            }
-            Some(WindowInfo {
-                title,
-                process: process_name_of(&w).unwrap_or_default(),
-            })
-        })
+        .filter_map(|w| info_of(&w))
         .collect()
+}
+
+pub fn list_capture_windows(limit: usize) -> (Vec<WindowInfo>, bool) {
+    let mut windows: Vec<WindowInfo> = Window::enumerate()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|w| w.is_valid() && !is_cloaked(w) && !is_iconic(w))
+        .filter_map(|w| info_of(&w))
+        .filter(|w| w.width > 0 && w.height > 0)
+        .take(limit.saturating_add(1))
+        .collect();
+    let truncated = windows.len() > limit;
+    windows.truncate(limit);
+    (windows, truncated)
 }
 
 #[cfg(test)]
