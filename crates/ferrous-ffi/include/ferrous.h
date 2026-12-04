@@ -195,6 +195,23 @@ typedef struct FerrousAudioLevels {
 } FerrousAudioLevels;
 
 /**
+ * EBU R128 readings for one track or the master (non-destructive). Set `struct_size` to
+ * `sizeof` before the call; `valid` uses bit 0 integrated, 1 short-term, 2 true peak, 3 LRA.
+ */
+typedef struct FerrousAudioLoudness {
+    uint32_t struct_size;
+    uint32_t valid;
+    float integrated_lufs;
+    float short_term_lufs;
+    float true_peak_dbtp;
+    float lra_lu;
+    /**
+     * Mixer loudness-clock milliseconds when the reading was published (0 = never).
+     */
+    uint64_t updated_ms;
+} FerrousAudioLoudness;
+
+/**
  * A channel and its levels, as filled by [`ferrous_audio_snapshot`].
  */
 typedef struct FerrousAudioStrip {
@@ -516,6 +533,39 @@ FerrousCode ferrous_audio_levels(struct FerrousEngine *handle, const char *id, s
  * `handle` must be live; `out` writable.
  */
 FerrousCode ferrous_audio_master_levels(struct FerrousEngine *handle, struct FerrousAudioLevels *out);
+
+/**
+ * Reads one track's loudness (0-based track index, `0..6`).
+ *
+ * # Safety
+ * `handle` must be live; `out` must be writable for one `FerrousAudioLoudness`.
+ */
+FerrousCode ferrous_audio_loudness(struct FerrousEngine *handle, uint32_t track, struct FerrousAudioLoudness *out);
+
+/**
+ * Reads the master loudness (track 1 after the master fader).
+ *
+ * # Safety
+ * `handle` must be live; `out` must be writable for one `FerrousAudioLoudness`.
+ */
+FerrousCode ferrous_audio_master_loudness(struct FerrousEngine *handle, struct FerrousAudioLoudness *out);
+
+/**
+ * Clears every loudness window. Takes effect on the analysis thread within one tick.
+ *
+ * # Safety
+ * `handle` must be live.
+ */
+FerrousCode ferrous_audio_loudness_reset(struct FerrousEngine *handle);
+
+/**
+ * The mixer's loudness clock in milliseconds; compare with `updated_ms` to see how old a reading
+ * is. Returns 0 when the engine is not running.
+ *
+ * # Safety
+ * `handle` must be live.
+ */
+FerrousCode ferrous_audio_loudness_clock_ms(struct FerrousEngine *handle, uint64_t *out);
 
 /**
  * One-call mixer poll for the Qt timer: fills up to `capacity` strips (channel state plus
@@ -1171,7 +1221,8 @@ FerrousCode ferrous_scene_save(struct FerrousEngine *handle);
  * `{"name":"Camera","source":{"kind":"color","bgra":[0,0,255,255],"width":640,"height":360},
  * "visible":true,"transform":{"x":100,"y":50,"opacity":0.8}}`. `source` is required; every
  * other field is optional (name defaults to the source kind's label, `visible` to true, the
- * transform to the identity). Unknown fields are ignored. On failure `*out_id` is set to 0.
+ * transform to the identity, both filter chains to empty). Unknown fields are ignored. On
+ * failure `*out_id` is set to 0.
  *
  * # Safety
  * `handle` must be live; `item_json` must be NUL-terminated UTF-8; `out_id` writable or null.
@@ -1184,10 +1235,12 @@ FerrousCode ferrous_source_add_json(struct FerrousEngine *handle, uint32_t scene
  * The id comes from the `id` argument, not from `item_json`; the item keeps its id, position
  * and scene. Only the fields present in `item_json` change:
  * `name`, `source` (a whole `SourceConfig`, e.g. a new display/colour/audio variant), `visible`,
- * `locked`, `keep_running`, and `transform`. `transform` is itself partial, so
- * `{"transform":{"crop":[10,20,30,40]}}` or `{"transform":{"opacity":0.5}}` changes only those
- * fields. Unknown fields are ignored. An unknown id returns `FERROUS_E_INVALID` and changes
- * nothing.
+ * `locked`, `keep_running`, `video_filters`, `audio_filters`, and `transform`. `transform` is
+ * itself partial, so `{"transform":{"crop":[10,20,30,40]}}` or `{"transform":{"opacity":0.5}}`
+ * changes only those fields. The two filter keys replace the *whole* chain when present (they
+ * are not merged item by item), and omitting them leaves the stored chains untouched. Each
+ * entry is a `ferrous_core::filters::Filter`: `{"kind":..., "enabled":..., <settings>}`.
+ * Unknown fields are ignored. An unknown id returns `FERROUS_E_INVALID` and changes nothing.
  *
  * # Safety
  * `handle` must be live; `item_json` must be NUL-terminated UTF-8.

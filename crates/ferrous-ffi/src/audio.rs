@@ -392,6 +392,156 @@ pub unsafe extern "C" fn ferrous_audio_master_levels(
     })
 }
 
+/// EBU R128 readings for one track or the master (non-destructive). Set `struct_size` to
+/// `sizeof` before the call; `valid` uses bit 0 integrated, 1 short-term, 2 true peak, 3 LRA.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct FerrousAudioLoudness {
+    pub struct_size: u32,
+    pub valid: u32,
+    pub integrated_lufs: f32,
+    pub short_term_lufs: f32,
+    pub true_peak_dbtp: f32,
+    pub lra_lu: f32,
+    /// Mixer loudness-clock milliseconds when the reading was published (0 = never).
+    pub updated_ms: u64,
+}
+
+fn loudness_size() -> u32 {
+    std::mem::size_of::<FerrousAudioLoudness>() as u32
+}
+
+fn fill_loudness(out: &mut FerrousAudioLoudness, s: &ferrous_audio::LoudnessSnapshot) {
+    out.valid = 0;
+    out.integrated_lufs = 0.0;
+    out.short_term_lufs = 0.0;
+    out.true_peak_dbtp = 0.0;
+    out.lra_lu = 0.0;
+    if let Some(v) = s.integrated_lufs {
+        out.integrated_lufs = v;
+        out.valid |= 1;
+    }
+    if let Some(v) = s.short_term_lufs {
+        out.short_term_lufs = v;
+        out.valid |= 2;
+    }
+    if let Some(v) = s.true_peak_dbtp {
+        out.true_peak_dbtp = v;
+        out.valid |= 4;
+    }
+    if let Some(v) = s.lra_lu {
+        out.lra_lu = v;
+        out.valid |= 8;
+    }
+    out.updated_ms = s.updated_ms;
+}
+
+/// Reads one track's loudness (0-based track index, `0..6`).
+///
+/// # Safety
+/// `handle` must be live; `out` must be writable for one `FerrousAudioLoudness`.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_audio_loudness(
+    handle: *mut FerrousEngine,
+    track: u32,
+    out: *mut FerrousAudioLoudness,
+) -> FerrousCode {
+    begin();
+    guard(|| {
+        if out.is_null() {
+            set_last_error("null output pointer");
+            return FERROUS_E_INVALID;
+        }
+        // SAFETY: writable per the contract.
+        let out = unsafe { &mut *out };
+        if !size_ok(out.struct_size, loudness_size()) {
+            set_last_error("struct_size is smaller than FerrousAudioLoudness");
+            return FERROUS_E_INVALID;
+        }
+        if track as usize >= MAX_TRACKS {
+            set_last_error("track must be smaller than the track count");
+            return FERROUS_E_INVALID;
+        }
+        let (mixer, _) = match mixer_of(handle) {
+            Ok(m) => m,
+            Err(code) => return code,
+        };
+        fill_loudness(out, &mixer.track_loudness(track as usize));
+        FERROUS_OK
+    })
+}
+
+/// Reads the master loudness (track 1 after the master fader).
+///
+/// # Safety
+/// `handle` must be live; `out` must be writable for one `FerrousAudioLoudness`.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_audio_master_loudness(
+    handle: *mut FerrousEngine,
+    out: *mut FerrousAudioLoudness,
+) -> FerrousCode {
+    begin();
+    guard(|| {
+        if out.is_null() {
+            set_last_error("null output pointer");
+            return FERROUS_E_INVALID;
+        }
+        // SAFETY: writable per the contract.
+        let out = unsafe { &mut *out };
+        if !size_ok(out.struct_size, loudness_size()) {
+            set_last_error("struct_size is smaller than FerrousAudioLoudness");
+            return FERROUS_E_INVALID;
+        }
+        let (mixer, _) = match mixer_of(handle) {
+            Ok(m) => m,
+            Err(code) => return code,
+        };
+        fill_loudness(out, &mixer.master_loudness());
+        FERROUS_OK
+    })
+}
+
+/// Clears every loudness window. Takes effect on the analysis thread within one tick.
+///
+/// # Safety
+/// `handle` must be live.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_audio_loudness_reset(handle: *mut FerrousEngine) -> FerrousCode {
+    begin();
+    guard(|| match mixer_of(handle) {
+        Ok((mixer, _)) => {
+            mixer.reset_loudness();
+            FERROUS_OK
+        }
+        Err(code) => code,
+    })
+}
+
+/// The mixer's loudness clock in milliseconds; compare with `updated_ms` to see how old a reading
+/// is. Returns 0 when the engine is not running.
+///
+/// # Safety
+/// `handle` must be live.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_audio_loudness_clock_ms(
+    handle: *mut FerrousEngine,
+    out: *mut u64,
+) -> FerrousCode {
+    begin();
+    guard(|| {
+        if out.is_null() {
+            set_last_error("null output pointer");
+            return FERROUS_E_INVALID;
+        }
+        let value = match mixer_of(handle) {
+            Ok((mixer, _)) => mixer.loudness_clock_ms(),
+            Err(_) => 0,
+        };
+        // SAFETY: writable per the contract.
+        unsafe { *out = value };
+        FERROUS_OK
+    })
+}
 /// One-call mixer poll for the Qt timer: fills up to `capacity` strips (channel state plus
 /// levels) and the master levels. **This is the sole meter reader**; it takes each channel's
 /// levels (destructively) exactly once.

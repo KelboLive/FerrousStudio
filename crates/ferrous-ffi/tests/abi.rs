@@ -1393,6 +1393,49 @@ fn source_add_accepts_the_same_filter_chains() {
 }
 
 #[test]
+fn loudness_reads_are_bounded_and_report_a_clock() {
+    let _serial = engine_lock();
+    // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
+    unsafe {
+        let engine = EngineHandle::create();
+        let handle = engine.ptr();
+        assert!(!handle.is_null(), "engine failed to start");
+
+        let mut reading = FerrousAudioLoudness {
+            struct_size: std::mem::size_of::<FerrousAudioLoudness>() as u32,
+            ..Default::default()
+        };
+        assert_eq!(
+            ferrous_audio_master_loudness(handle, &mut reading),
+            FERROUS_OK
+        );
+        assert_eq!(
+            reading.struct_size as usize,
+            std::mem::size_of::<FerrousAudioLoudness>()
+        );
+        assert_eq!(ferrous_audio_loudness(handle, 0, &mut reading), FERROUS_OK);
+        assert_eq!(
+            ferrous_audio_loudness(handle, 6, &mut reading),
+            FERROUS_E_INVALID,
+            "a track index at the limit is rejected"
+        );
+        let mut clock = 0u64;
+        assert_eq!(
+            ferrous_audio_loudness_clock_ms(handle, &mut clock),
+            FERROUS_OK
+        );
+        assert_eq!(ferrous_audio_loudness_reset(handle), FERROUS_OK);
+        assert_eq!(
+            ferrous_audio_master_loudness(ptr::null_mut(), &mut reading),
+            FERROUS_E_INVALID
+        );
+        assert_eq!(
+            ferrous_audio_loudness_clock_ms(handle, ptr::null_mut()),
+            FERROUS_E_INVALID
+        );
+    }
+}
+#[test]
 fn stats_json_reports_pipeline_counters_and_rejects_null_arguments() {
     let _serial = engine_lock();
     // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.

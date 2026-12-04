@@ -535,6 +535,14 @@ data yet") and `"gpu_ms"` (null while off, before the first reading, or on an ad
 timestamp-query support). The status block is published once per second, so after enabling allow up
 to about a second and a composed frame for `gpu_ms` to become non-null.
 
+### Loudness (EBU R128)
+
+`ferrous_audio_loudness(handle, track, &out)` and `ferrous_audio_master_loudness(handle, &out)` read
+gated integrated loudness, the 3 s short-term value, 4x true peak and LRA for one track or the master;
+`valid` is a bit mask because silence is `None`, never `-inf`. `ferrous_audio_loudness_reset` clears
+every window, and `ferrous_audio_loudness_clock_ms` tells the shell how old a reading is. Non-destructive;
+poll at 1-4 Hz, not with the 30 Hz meter timer.
+
 ## Events
 
 `ferrous_engine_poll_event` drains `Engine::drain_events()` into a bounded queue inside the
