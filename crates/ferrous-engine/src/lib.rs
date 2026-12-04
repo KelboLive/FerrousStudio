@@ -393,6 +393,9 @@ pub struct OutputStatus {
     pub speed: f32,
     pub frames_written: u64,
     pub frames_skipped: u64,
+    /// Bytes handed to the muxer: video/audio written to FFmpeg's pipe, or NV12 written to the
+    /// virtual camera's region. 0 until the output has written something.
+    pub bytes_written: u64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -403,6 +406,12 @@ pub struct EngineStatus {
     pub lagged_frames: u64,
     pub recording: OutputStatus,
     pub streaming: OutputStatus,
+    /// The replay buffer (main canvas). The vertical buffer, when on, adds its own encoder; its
+    /// numbers are not reported separately yet.
+    pub replay: OutputStatus,
+    /// The virtual camera: `active` while it is registered, `frames_written`/`bytes_written` are
+    /// frames and NV12 bytes a camera app has accepted.
+    pub vcam: OutputStatus,
     pub recording_path: Option<PathBuf>,
     /// "GPU: `<adapter>`" or "CPU".
     pub renderer: String,
@@ -418,6 +427,90 @@ pub struct EngineStatus {
     pub pipeline: PipelineCounters,
     /// Number of frames `pipeline` covers: divide a counter by it for a per-frame figure.
     pub pipeline_frames: u64,
+}
+
+/// Completion of an asynchronous stop.
+///
+/// A stop closes a file/connection on a helper thread (FFmpeg gets 15 s to flush before it is
+/// killed), so the engine hands the caller one message: `Ok` once the file or connection is
+/// finalised, `Err` with the reason when finalising failed. Dropping the receiver never cancels the
+/// stop; it only makes the result unobserved.
+///
+/// This is per-call rather than an [`EngineEvent`] because events are shared, unordered with respect
+/// to other callers and carry only text: the shell that asked for a stop needs *its* stop's result,
+/// in order, while its worker is already parked on it.
+pub type StopCompletion = Receiver<anyhow::Result<()>>;
+
+/// A start's cancellation token.
+///
+/// Hand the same token to a start and to the control path that accepts a stop: the start checks it
+/// while it waits for the render thread to attach a GPU encoder (up to three seconds), so a stop
+/// accepted during `Starting` aborts the spawn instead of waiting for it and then tearing the fresh
+/// output down. Clones share the flag.
+#[derive(Clone, Debug, Default)]
+pub struct StartCancel {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl StartCancel {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Requests cancellation. Idempotent and safe from any thread.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+}
+
+/// How one stream destination started.
+#[derive(Clone, Debug)]
+pub struct DestinationReport {
+    pub name: String,
+    /// The engine's reason as text when the destination could not start.
+    pub result: Result<(), String>,
+}
+
+/// Per-destination outcome of a stream start: the main stream plus every enabled destination.
+///
+/// Reporting each separately lets a caller keep a partially successful session alive, name the
+/// destination that failed (instead of one flattened `Result`) and drive its own state exactly.
+#[derive(Clone, Debug, Default)]
+pub struct StreamStartReport {
+    /// `None` when no main server is configured (only extra destinations were attempted).
+    pub main: Option<Result<(), String>>,
+    /// One entry per enabled destination, in settings order.
+    pub destinations: Vec<DestinationReport>,
+}
+
+impl StreamStartReport {
+    /// Something is live: the session is worth keeping.
+    pub fn any_live(&self) -> bool {
+        self.main.as_ref().is_some_and(Result::is_ok)
+            || self.destinations.iter().any(|d| d.result.is_ok())
+    }
+
+    /// Nothing was attempted at all.
+    pub fn is_empty(&self) -> bool {
+        self.main.is_none() && self.destinations.is_empty()
+    }
+
+    /// `main: reason` and `Name: reason` for every failure, in start order.
+    pub fn failures(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(Err(error)) = &self.main {
+            out.push(format!("main: {error}"));
+        }
+        out.extend(self.destinations.iter().filter_map(|d| match &d.result {
+            Err(error) => Some(format!("{}: {error}", d.name)),
+            Ok(()) => None,
+        }));
+        out
+    }
 }
 
 struct CachedSource {
@@ -623,6 +716,8 @@ struct VirtualCamera {
     stop: Arc<std::sync::atomic::AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
     status: Arc<VcamStats>,
+    /// When the camera was registered: the elapsed time in [`EngineStatus::vcam`].
+    started: Instant,
     last_sent: Instant,
     #[cfg(windows)]
     camera: Option<ferrous_vcam::win::Camera>,
@@ -634,6 +729,8 @@ pub struct VcamStats {
     /// A camera app has the camera open (the shared region is connected).
     pub connected: std::sync::atomic::AtomicBool,
     pub frames: std::sync::atomic::AtomicU64,
+    /// NV12 bytes written into the camera's region.
+    pub bytes: std::sync::atomic::AtomicU64,
 }
 
 impl Drop for VirtualCamera {
@@ -752,6 +849,9 @@ struct EncoderRequest {
     config: ferrous_render::ferrous_nvenc::Config,
     /// Sharing options (D5 exclusions, packet queue bound, hold-static) for this output.
     options: ferrous_render::EncoderGroupOptions,
+    /// Set when the caller gave up waiting (a stop during the start): the render thread answers
+    /// without attaching an encoder, so a cancelled start leaves no session or consumer behind.
+    cancel: StartCancel,
     /// The attachment (its own consumer queue) or the reason the session could not be opened.
     reply: Sender<Result<ferrous_render::EncoderAttachment, String>>,
 }
@@ -862,8 +962,13 @@ fn zero_copy_config(
 
 /// Starts an output, encoding on the GPU inside Ferrous when it can (see [`zero_copy_config`]) and
 /// through FFmpeg otherwise; any failure on the GPU path falls back to FFmpeg.
-fn start_output(shared: &Shared, audio: &AudioEngine, cfg: OutputConfig) -> anyhow::Result<Output> {
-    start_output_on(shared, audio, cfg, false)
+fn start_output(
+    shared: &Shared,
+    audio: &AudioEngine,
+    cfg: OutputConfig,
+    cancel: &StartCancel,
+) -> anyhow::Result<Output> {
+    start_output_on(shared, audio, cfg, false, cancel)
 }
 
 /// [`start_output`] for an output of the vertical canvas (`vertical`) or of the program picture.
@@ -872,12 +977,20 @@ fn start_output_on(
     audio: &AudioEngine,
     cfg: OutputConfig,
     vertical: bool,
+    cancel: &StartCancel,
 ) -> anyhow::Result<Output> {
+    if cancel.is_cancelled() {
+        anyhow::bail!("the start was cancelled");
+    }
     if let Some((config, format)) = zero_copy_config(&cfg) {
-        match start_zero_copy(shared, audio, &cfg, config, format, vertical) {
+        match start_zero_copy(shared, audio, &cfg, config, format, vertical, cancel) {
             Ok(out) => return Ok(out),
             Err(e) => log::warn!("GPU encoder not used ({e}); encoding through FFmpeg"),
         }
+    }
+    // A stop accepted while the GPU encoder was being tried must not spawn FFmpeg behind it.
+    if cancel.is_cancelled() {
+        anyhow::bail!("the start was cancelled");
     }
     Output::start(cfg.clone(), subscribe_all(audio, &cfg))
 }
@@ -936,6 +1049,7 @@ fn start_zero_copy(
     config: ferrous_render::ferrous_nvenc::Config,
     format: &str,
     vertical: bool,
+    cancel: &StartCancel,
 ) -> anyhow::Result<Output> {
     use ferrous_render::ferrous_nvenc::share::OverflowPolicy;
 
@@ -989,14 +1103,33 @@ fn start_zero_copy(
         vertical,
         config,
         options,
+        cancel: cancel.clone(),
         reply,
     });
-    let attachment = match rx.recv_timeout(Duration::from_secs(3)) {
-        Ok(Ok(a)) => a,
-        Ok(Err(e)) => anyhow::bail!(e),
-        Err(_) => {
-            *state.lock() = SinkState::Cancelled;
-            anyhow::bail!("the render thread didn't attach it in time")
+    // The attach can take up to three seconds (the render thread owns the compositor). Poll in short
+    // slices so a stop accepted meanwhile aborts the wait instead of waiting it out.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let attachment = loop {
+        match rx.recv_timeout(Duration::from_millis(25)) {
+            Ok(Ok(attachment)) => break attachment,
+            Ok(Err(error)) => {
+                *state.lock() = SinkState::Cancelled;
+                anyhow::bail!(error);
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                *state.lock() = SinkState::Cancelled;
+                anyhow::bail!("the render thread dropped the encoder request");
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                if cancel.is_cancelled() {
+                    *state.lock() = SinkState::Cancelled;
+                    anyhow::bail!("the start was cancelled before the render thread attached it");
+                }
+                if Instant::now() >= deadline {
+                    *state.lock() = SinkState::Cancelled;
+                    anyhow::bail!("the render thread didn't attach it in time");
+                }
+            }
         }
     };
     // The drain starts before the muxer: its packets are held in `SinkState::Waiting` (the first is
@@ -1012,6 +1145,12 @@ fn start_zero_copy(
         .to_string(),
     );
     let lease = EncoderLease { kind, stop };
+    if cancel.is_cancelled() {
+        *state.lock() = SinkState::Cancelled;
+        // Dropping the lease detaches the consumer and closes the session if it was the last.
+        drop(lease);
+        anyhow::bail!("the start was cancelled");
+    }
     match Output::start_encoded(cfg.clone(), subscribe_all(audio, cfg), format) {
         Ok((out, packets)) => {
             let mut st = state.lock();
@@ -1448,6 +1587,8 @@ impl Engine {
         st.recording = output_status(outs.record.as_ref(), false);
         st.recording_path = outs.record_path.clone();
         st.streaming = output_status(outs.stream.as_ref(), outs.stream_retry.is_some());
+        st.replay = output_status(outs.replay.as_ref().map(|(out, _)| out), false);
+        st.vcam = vcam_output_status(outs.vcam.as_ref());
         st
     }
 
@@ -1513,7 +1654,7 @@ impl Engine {
     pub fn start_recording(&self) -> anyhow::Result<PathBuf> {
         self.control().start_recording()
     }
-    pub fn stop_recording(&self) {
+    pub fn stop_recording(&self) -> StopCompletion {
         self.control().stop_recording()
     }
     pub fn start_streaming(&self) -> anyhow::Result<()> {
@@ -1537,7 +1678,7 @@ impl Engine {
     pub fn start_virtual_camera(&self) -> anyhow::Result<()> {
         self.control().start_virtual_camera()
     }
-    pub fn stop_virtual_camera(&self) {
+    pub fn stop_virtual_camera(&self) -> StopCompletion {
         self.control().stop_virtual_camera()
     }
     pub fn is_virtual_camera_active(&self) -> bool {
@@ -1557,13 +1698,16 @@ impl Engine {
     pub fn start_replay(&self) -> anyhow::Result<()> {
         self.control().start_replay()
     }
-    pub fn stop_replay(&self) {
+    pub fn stop_replay(&self) -> StopCompletion {
         self.control().stop_replay()
     }
     pub fn save_replay(&self) -> anyhow::Result<PathBuf> {
         self.control().save_replay()
     }
-    pub fn stop_streaming(&self) {
+    pub fn save_replay_with_completion(&self) -> anyhow::Result<(PathBuf, StopCompletion)> {
+        self.control().save_replay_with_completion()
+    }
+    pub fn stop_streaming(&self) -> StopCompletion {
         self.control().stop_streaming()
     }
 }
@@ -1574,6 +1718,49 @@ pub struct Control {
     shared: Arc<Shared>,
     audio: Arc<AudioEngine>,
     settings: Settings,
+}
+
+/// A stop that had nothing left to finalise.
+fn finished(result: anyhow::Result<()>) -> StopCompletion {
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    let _ = tx.send(result);
+    rx
+}
+
+/// Sends one combined result once the last of `pending` finaliser threads has finished.
+///
+/// A stop can close several outputs (the main stream and its destinations, the replay buffer and its
+/// vertical twin); the caller gets one message, after all of them, carrying the first failure.
+struct Finaliser {
+    pending: std::sync::atomic::AtomicUsize,
+    first_error: Mutex<Option<String>>,
+    result: Sender<anyhow::Result<()>>,
+}
+
+impl Finaliser {
+    fn new(result: Sender<anyhow::Result<()>>, pending: usize) -> Self {
+        Self {
+            pending: std::sync::atomic::AtomicUsize::new(pending.max(1)),
+            first_error: Mutex::new(None),
+            result,
+        }
+    }
+
+    fn finish(&self, outcome: anyhow::Result<()>) {
+        if let Err(error) = outcome {
+            let mut first = self.first_error.lock();
+            if first.is_none() {
+                *first = Some(format!("{error:#}"));
+            }
+        }
+        if self.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let message = self.first_error.lock().take();
+            let _ = self.result.send(match message {
+                Some(message) => Err(anyhow::anyhow!(message)),
+                None => Ok(()),
+            });
+        }
+    }
 }
 
 impl Control {
@@ -1587,6 +1774,15 @@ impl Control {
     }
 
     pub fn start_recording(&self) -> anyhow::Result<PathBuf> {
+        self.start_recording_cancellable(&StartCancel::new())
+    }
+
+    /// [`Self::start_recording`] with a token a stop can cancel while the GPU encoder is being
+    /// attached (up to three seconds); the recording is not created when it is cancelled.
+    pub fn start_recording_cancellable(&self, cancel: &StartCancel) -> anyhow::Result<PathBuf> {
+        if cancel.is_cancelled() {
+            anyhow::bail!("the start was cancelled");
+        }
         let s = &self.settings;
         self.shared.sysmon.set_disk_path(&s.record.folder);
         std::fs::create_dir_all(&s.record.folder)?;
@@ -1614,14 +1810,19 @@ impl Control {
             audio_bitrate_kbps: s.record.audio_bitrate_kbps,
             audio_tracks: ferrous_output::tracks_from_mask(s.record.audio_tracks),
         };
-        let out = start_output(&self.shared, &self.audio, cfg)?;
+        let out = start_output(&self.shared, &self.audio, cfg, cancel)?;
         let mut o = self.shared.outputs.lock();
         o.record = Some(out);
         o.record_path = Some(path.clone());
         Ok(path)
     }
 
-    pub fn stop_recording(&self) {
+    /// Stops recording and returns its completion.
+    ///
+    /// The file is finalised on a helper thread (FFmpeg gets 15 s to flush); the receiver carries
+    /// `Ok` once the file is closed and the size on disk is final, or the finalise error. Never
+    /// blocks the caller.
+    pub fn stop_recording(&self) -> StopCompletion {
         // Detach this output from a shared GPU session first: the drain thread stops holding a
         // consumer even if the encoder is between pictures.
         self.shared.release_encoder_leases(EncoderKind::Record);
@@ -1629,10 +1830,15 @@ impl Control {
             let mut o = self.shared.outputs.lock();
             (o.record.take(), o.record_path.take())
         };
-        if let Some(out) = out {
-            let events = self.shared.events.clone();
-            // Finalising can take a few seconds; never block the UI on it.
-            thread::spawn(move || match out.stop() {
+        let Some(out) = out else {
+            return finished(Ok(()));
+        };
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let events = self.shared.events.clone();
+        // Finalising can take a few seconds; never block the UI on it.
+        thread::spawn(move || {
+            let result = out.stop();
+            match &result {
                 Ok(()) => {
                     let p = path.map(|p| p.display().to_string()).unwrap_or_default();
                     let _ = events.try_send(EngineEvent::Info(format!("Recording saved: {p}")));
@@ -1640,8 +1846,11 @@ impl Control {
                 Err(e) => {
                     let _ = events.try_send(EngineEvent::Error(format!("Recording failed: {e}")));
                 }
-            });
-        }
+            }
+            // The receiver may be gone (nobody is waiting); the stop already happened either way.
+            let _ = tx.send(result);
+        });
+        rx
     }
 
     pub fn start_streaming(&self) -> anyhow::Result<()> {
@@ -1659,11 +1868,33 @@ impl Control {
     }
 
     /// Starts streaming; `main` replaces the saved server and key of the main stream for this session.
+    ///
+    /// One `Result` for all of it: `Err` when the main stream failed (even if extra destinations are
+    /// live) or when nothing started. Use [`Self::start_streaming_report`] to tell the two apart.
     pub fn start_streaming_as(
         &self,
         session_keys: &HashMap<String, (String, String)>,
         main: Option<(String, String)>,
     ) -> anyhow::Result<()> {
+        let report = self.start_streaming_report(session_keys, main, &StartCancel::new())?;
+        if report.main.as_ref().is_some_and(Result::is_err) || !report.any_live() {
+            anyhow::bail!(report.failures().join("; "));
+        }
+        Ok(())
+    }
+
+    /// Starts streaming and reports the main stream and every destination separately.
+    ///
+    /// `Err` is reserved for "there is nothing to start" (no server and no enabled destination); a
+    /// destination that cannot start is a per-destination `Err` in the report, and the session keeps
+    /// running with the ones that did. `cancel` is checked between destinations and inside the GPU
+    /// encoder wait.
+    pub fn start_streaming_report(
+        &self,
+        session_keys: &HashMap<String, (String, String)>,
+        main: Option<(String, String)>,
+        cancel: &StartCancel,
+    ) -> anyhow::Result<StreamStartReport> {
         let owned = main.map(|(server, key)| {
             let mut s = self.settings.clone();
             s.stream.server = server;
@@ -1676,87 +1907,96 @@ impl Control {
         if s.stream.server.trim().is_empty() && enabled.is_empty() {
             anyhow::bail!("set a stream server in Settings > Stream first");
         }
-        let mut errors = Vec::new();
+        let mut report = StreamStartReport::default();
         let mut extras = Vec::new();
         for d in enabled {
-            let (server, key) = match session_keys.get(&d.name) {
-                Some((sv, k)) => (sv.clone(), k.clone()),
-                None if d.ask_each_time => {
-                    errors.push(format!(
-                        "{}: needs this session's server URL and stream key",
-                        d.name
-                    ));
-                    continue;
-                }
-                None => (d.server.clone(), d.key.clone()),
-            };
-            if server.trim().is_empty() {
-                errors.push(format!("{}: no server URL", d.name));
+            if cancel.is_cancelled() {
+                report.destinations.push(DestinationReport {
+                    name: d.name.clone(),
+                    result: Err("the start was cancelled".to_string()),
+                });
                 continue;
             }
-            let vertical = d.canvas == ferrous_core::Canvas::Vertical;
-            let (bw, bh) = match (vertical, s.video.vertical) {
-                (true, Some(v)) => v,
-                (true, None) => {
-                    errors.push(format!(
-                        "{}: turn on the vertical canvas in Settings > Video",
-                        d.name
-                    ));
-                    continue;
+            // Everything a destination needs to be built; a failure here never touches the network.
+            let prepared = (|| {
+                let (server, key) = match session_keys.get(&d.name) {
+                    Some((server, key)) => (server.clone(), key.clone()),
+                    None if d.ask_each_time => {
+                        return Err("needs this session's server URL and stream key".to_string())
+                    }
+                    None => (d.server.clone(), d.key.clone()),
+                };
+                if server.trim().is_empty() {
+                    return Err("no server URL".to_string());
                 }
-                (false, _) => (s.video.base_width, s.video.base_height),
-            };
-            let (ow, oh) = if d.output_width == 0 || d.output_height == 0 {
-                (bw, bh)
-            } else {
-                (d.output_width & !1, d.output_height & !1)
-            };
-            let cfg = OutputConfig {
-                ffmpeg: self.ffmpeg(),
-                target: Target::Stream {
-                    url: ferrous_output::stream_url(&server, &key),
-                },
-                video: ferrous_core::VideoSettings {
-                    base_width: bw,
-                    base_height: bh,
-                    output_width: ow,
-                    output_height: oh,
-                    ..s.video.clone()
-                },
-                encoder: d.encoder.clone(),
-                audio_codec: ferrous_core::AudioCodec::Aac,
-                audio_bitrate_kbps: d.audio_bitrate_kbps,
-                audio_tracks: vec![d.audio_track],
-            };
-            let started = start_output_on(&self.shared, &self.audio, cfg.clone(), vertical);
-            match started {
-                Ok(out) => extras.push(ExtraStream {
-                    name: d.name.clone(),
-                    vertical,
-                    cfg,
-                    output: Some(out),
-                    attempts: 0,
-                    retry_at: None,
-                    starting: false,
-                }),
-                Err(e) => errors.push(format!("{}: {e}", d.name)),
+                let vertical = d.canvas == ferrous_core::Canvas::Vertical;
+                let (bw, bh) = match (vertical, s.video.vertical) {
+                    (true, Some(v)) => v,
+                    (true, None) => {
+                        return Err("turn on the vertical canvas in Settings > Video".to_string())
+                    }
+                    (false, _) => (s.video.base_width, s.video.base_height),
+                };
+                let (ow, oh) = if d.output_width == 0 || d.output_height == 0 {
+                    (bw, bh)
+                } else {
+                    (d.output_width & !1, d.output_height & !1)
+                };
+                let cfg = OutputConfig {
+                    ffmpeg: self.ffmpeg(),
+                    target: Target::Stream {
+                        url: ferrous_output::stream_url(&server, &key),
+                    },
+                    video: ferrous_core::VideoSettings {
+                        base_width: bw,
+                        base_height: bh,
+                        output_width: ow,
+                        output_height: oh,
+                        ..s.video.clone()
+                    },
+                    encoder: d.encoder.clone(),
+                    audio_codec: ferrous_core::AudioCodec::Aac,
+                    audio_bitrate_kbps: d.audio_bitrate_kbps,
+                    audio_tracks: vec![d.audio_track],
+                };
+                let out = start_output_on(&self.shared, &self.audio, cfg.clone(), vertical, cancel)
+                    .map_err(|e| format!("{e:#}"))?;
+                Ok((cfg, out, vertical))
+            })();
+            match prepared {
+                Ok((cfg, out, vertical)) => {
+                    extras.push(ExtraStream {
+                        name: d.name.clone(),
+                        vertical,
+                        cfg,
+                        output: Some(out),
+                        attempts: 0,
+                        retry_at: None,
+                        starting: false,
+                    });
+                    report.destinations.push(DestinationReport {
+                        name: d.name.clone(),
+                        result: Ok(()),
+                    });
+                }
+                Err(reason) => {
+                    let _ = self.shared.events.try_send(EngineEvent::Error(format!(
+                        "Destination not started: {}: {reason}",
+                        d.name
+                    )));
+                    report.destinations.push(DestinationReport {
+                        name: d.name.clone(),
+                        result: Err(reason),
+                    });
+                }
             }
         }
         if !extras.is_empty() {
             self.shared.outputs.lock().extras = extras;
         }
-        for e in &errors {
-            let _ = self
-                .shared
-                .events
-                .try_send(EngineEvent::Error(format!("Destination not started: {e}")));
-        }
         if s.stream.server.trim().is_empty() {
-            return if self.is_streaming() {
-                Ok(())
-            } else {
-                Err(anyhow::anyhow!(errors.join("; ")))
-            };
+            report.main = None;
+            return Ok(report);
         }
         let cfg = OutputConfig {
             ffmpeg: self.ffmpeg(),
@@ -1769,19 +2009,35 @@ impl Control {
             audio_bitrate_kbps: s.stream.audio_bitrate_kbps,
             audio_tracks: vec![s.stream.audio_track],
         };
-        let out = start_output(&self.shared, &self.audio, cfg.clone())?;
-        let mut o = self.shared.outputs.lock();
-        o.stream = Some(out);
-        o.stream_retry = None;
-        drop(o);
-        *self.shared.stream_config.lock() = Some(cfg);
-        Ok(())
+        report.main = Some(
+            match start_output(&self.shared, &self.audio, cfg.clone(), cancel) {
+                Ok(out) => {
+                    let mut o = self.shared.outputs.lock();
+                    o.stream = Some(out);
+                    o.stream_retry = None;
+                    drop(o);
+                    *self.shared.stream_config.lock() = Some(cfg);
+                    Ok(())
+                }
+                Err(e) => Err(format!("{e:#}")),
+            },
+        );
+        Ok(report)
     }
 
     /// Starts the virtual camera ("Ferrous Studio Virtual Camera", 1080p30).
     /// On Windows this registers the camera with the system (Windows 11,
     /// camera source installed); frames flow once an app opens it.
     pub fn start_virtual_camera(&self) -> anyhow::Result<()> {
+        self.start_virtual_camera_cancellable(&StartCancel::new())
+    }
+
+    /// [`Self::start_virtual_camera`] with a token a stop can cancel before the camera is
+    /// registered. The driver call itself cannot be interrupted.
+    pub fn start_virtual_camera_cancellable(&self, cancel: &StartCancel) -> anyhow::Result<()> {
+        if cancel.is_cancelled() {
+            anyhow::bail!("the start was cancelled");
+        }
         if self.shared.outputs.lock().vcam.is_some() {
             return Ok(());
         }
@@ -1801,6 +2057,7 @@ impl Control {
             stop,
             thread: Some(thread),
             status,
+            started: Instant::now(),
             last_sent: Instant::now() - Duration::from_secs(1),
             #[cfg(windows)]
             camera,
@@ -1812,9 +2069,12 @@ impl Control {
         Ok(())
     }
 
-    pub fn stop_virtual_camera(&self) {
+    /// Stops the virtual camera. The camera's worker thread and its registration with the system
+    /// are released before this returns, so the completion is already satisfied.
+    pub fn stop_virtual_camera(&self) -> StopCompletion {
         let v = self.shared.outputs.lock().vcam.take();
         drop(v);
+        finished(Ok(()))
     }
 
     pub fn is_virtual_camera_active(&self) -> bool {
@@ -1837,6 +2097,15 @@ impl Control {
 
     /// Starts keeping the last `settings.replay.seconds` in rolling segments.
     pub fn start_replay(&self) -> anyhow::Result<()> {
+        self.start_replay_cancellable(&StartCancel::new())
+    }
+
+    /// [`Self::start_replay`] with a token a stop can cancel while the GPU encoder is attached or
+    /// between the main and the vertical buffer.
+    pub fn start_replay_cancellable(&self, cancel: &StartCancel) -> anyhow::Result<()> {
+        if cancel.is_cancelled() {
+            anyhow::bail!("the start was cancelled");
+        }
         let s = &self.settings;
         let dir = ferrous_core::paths::config_dir().join(format!("replay-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1855,9 +2124,13 @@ impl Control {
             audio_bitrate_kbps: s.record.audio_bitrate_kbps,
             audio_tracks: ferrous_output::tracks_from_mask(s.record.audio_tracks),
         };
-        let out = start_output(&self.shared, &self.audio, cfg.clone())?;
+        let out = start_output(&self.shared, &self.audio, cfg.clone(), cancel)?;
         self.shared.outputs.lock().replay = Some((out, dir.clone()));
         if let (true, Some((vw, vh))) = (s.replay.vertical_too, s.video.vertical) {
+            if cancel.is_cancelled() {
+                // The main buffer is live; the caller's stop path tears it down.
+                anyhow::bail!("the start was cancelled");
+            }
             let vdir = dir.with_extension("vertical");
             let _ = std::fs::remove_dir_all(&vdir);
             std::fs::create_dir_all(&vdir)?;
@@ -1876,35 +2149,57 @@ impl Control {
                 },
                 ..cfg
             };
-            let vout = start_output_on(&self.shared, &self.audio, vcfg.clone(), true)?;
+            let vout = start_output_on(&self.shared, &self.audio, vcfg.clone(), true, cancel)?;
             self.shared.outputs.lock().replay_vertical = Some((vout, vdir));
         }
         Ok(())
     }
 
-    pub fn stop_replay(&self) {
+    /// Stops the replay buffer (main and vertical) and returns its completion: `Ok` once every
+    /// segment file is closed and its directory removed.
+    pub fn stop_replay(&self) -> StopCompletion {
         self.shared.release_encoder_leases(EncoderKind::Replay);
-        let rv = self.shared.outputs.lock().replay_vertical.take();
-        if let Some((out, dir)) = rv {
+        let (vertical, main) = {
+            let mut o = self.shared.outputs.lock();
+            (o.replay_vertical.take(), o.replay.take())
+        };
+        let pending = usize::from(vertical.is_some()) + usize::from(main.is_some());
+        if pending == 0 {
+            return finished(Ok(()));
+        }
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let finaliser = Arc::new(Finaliser::new(tx, pending));
+        for (out, dir) in [vertical, main].into_iter().flatten() {
+            let finaliser = finaliser.clone();
             thread::spawn(move || {
-                let _ = out.stop();
+                let result = out.stop();
                 let _ = std::fs::remove_dir_all(dir);
+                finaliser.finish(result);
             });
         }
-        let r = self.shared.outputs.lock().replay.take();
-        if let Some((out, dir)) = r {
-            thread::spawn(move || {
-                let _ = out.stop();
-                let _ = std::fs::remove_dir_all(dir);
-            });
-        }
+        rx
     }
 
     /// Saves the buffered history to the recordings folder (in the background).
     pub fn save_replay(&self) -> anyhow::Result<PathBuf> {
-        let dir = match &self.shared.outputs.lock().replay {
-            Some((_, d)) => d.clone(),
-            None => anyhow::bail!("the replay buffer isn't running"),
+        self.save_replay_with_completion().map(|(path, _)| path)
+    }
+
+    /// Saves the buffered history and returns a completion that fires once the clip(s) are written.
+    ///
+    /// Like [`Self::save_replay`] this only snapshots the buffer and spawns the encoder, so it does
+    /// not block; the path is valid immediately. The completion is `Ok` once both the main clip and,
+    /// when the vertical buffer is on, the vertical clip are finalised, or the first error.
+    pub fn save_replay_with_completion(&self) -> anyhow::Result<(PathBuf, StopCompletion)> {
+        let (dir, vdir) = {
+            let o = self.shared.outputs.lock();
+            match &o.replay {
+                Some((_, dir)) => (
+                    dir.clone(),
+                    o.replay_vertical.as_ref().map(|(_, d)| d.clone()),
+                ),
+                None => anyhow::bail!("the replay buffer isn't running"),
+            }
         };
         let s = &self.settings;
         std::fs::create_dir_all(&s.record.folder)?;
@@ -1920,21 +2215,24 @@ impl Control {
             self.shared.events.clone(),
             out.clone(),
         );
-        if let Some((_, vdir)) = &self.shared.outputs.lock().replay_vertical {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let finaliser = Arc::new(Finaliser::new(tx, 1 + usize::from(vdir.is_some())));
+        if let Some(vdir) = vdir {
             let vpath = s
                 .record
                 .folder
                 .join(format!("{stem} (vertical).{}", s.replay.format.extension()));
-            let (ffmpeg, vdir, events) = (ffmpeg.clone(), vdir.clone(), events.clone());
+            let (ffmpeg, events, finaliser) = (ffmpeg.clone(), events.clone(), finaliser.clone());
             thread::spawn(move || {
-                match ferrous_output::save_replay(
+                let result = ferrous_output::save_replay(
                     &ffmpeg,
                     &vdir,
                     secs,
                     REPLAY_SEGMENT_SECS,
                     &vpath,
                     fmt,
-                ) {
+                );
+                match &result {
                     Ok(()) => {
                         let _ = events.try_send(EngineEvent::Info(format!(
                             "Vertical clip saved: {}",
@@ -1946,11 +2244,13 @@ impl Control {
                             .try_send(EngineEvent::Error(format!("Vertical clip failed: {e}")));
                     }
                 }
+                finaliser.finish(result);
             });
         }
         thread::spawn(move || {
-            match ferrous_output::save_replay(&ffmpeg, &dir, secs, REPLAY_SEGMENT_SECS, &path, fmt)
-            {
+            let result =
+                ferrous_output::save_replay(&ffmpeg, &dir, secs, REPLAY_SEGMENT_SECS, &path, fmt);
+            match &result {
                 Ok(()) => {
                     let _ = events.try_send(EngineEvent::Info(format!(
                         "Replay saved: {}",
@@ -1961,39 +2261,56 @@ impl Control {
                     let _ = events.try_send(EngineEvent::Error(format!("Replay save failed: {e}")));
                 }
             }
+            finaliser.finish(result);
         });
-        Ok(out)
+        Ok((out, rx))
     }
 
-    pub fn stop_streaming(&self) {
+    /// Stops every stream (main and destinations) and returns its completion: `Ok` once every
+    /// connection is closed and its packets flushed.
+    pub fn stop_streaming(&self) -> StopCompletion {
         *self.shared.stream_config.lock() = None;
         // Detach every stream (main and extras) from its shared GPU session. Dropping the leases
         // only flags the drain threads; the outputs are still stopped gracefully below.
         self.shared.release_encoder_leases(EncoderKind::Stream);
-        let extras = std::mem::take(&mut self.shared.outputs.lock().extras);
-        if !extras.is_empty() {
-            thread::spawn(move || {
-                for e in extras {
-                    if let Some(o) = e.output {
-                        let _ = o.stop();
-                    }
-                }
-            });
-        }
-        let out = {
+        let (extras, main) = {
             let mut o = self.shared.outputs.lock();
             o.stream_retry = None;
-            o.stream.take()
+            (std::mem::take(&mut o.extras), o.stream.take())
         };
-        if let Some(out) = out {
-            let events = self.shared.events.clone();
+        let pending = extras.len() + usize::from(main.is_some());
+        if pending == 0 {
+            return finished(Ok(()));
+        }
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let finaliser = Arc::new(Finaliser::new(tx, pending));
+        for e in extras {
+            let finaliser = finaliser.clone();
+            let name = e.name;
             thread::spawn(move || {
-                if let Err(e) = out.stop() {
+                let result = match e.output {
+                    Some(out) => out.stop(),
+                    None => Ok(()),
+                };
+                if let Err(error) = &result {
+                    log::warn!("stream stop ({name}): {error:#}");
+                }
+                finaliser.finish(result);
+            });
+        }
+        if let Some(out) = main {
+            let events = self.shared.events.clone();
+            let finaliser = finaliser.clone();
+            thread::spawn(move || {
+                let result = out.stop();
+                if let Err(e) = &result {
                     log::warn!("stream stop: {e}");
                 }
                 let _ = events.try_send(EngineEvent::Info("Stream ended".into()));
+                finaliser.finish(result);
             });
         }
+        rx
     }
 }
 
@@ -2089,11 +2406,27 @@ fn output_status(o: Option<&Output>, reconnecting: bool) -> OutputStatus {
             speed: o.stats.speed(),
             frames_written: o.stats.frames_written.load(Ordering::Relaxed),
             frames_skipped: o.stats.frames_skipped.load(Ordering::Relaxed),
+            bytes_written: o.stats.bytes_piped.load(Ordering::Relaxed),
         },
         None => OutputStatus {
             reconnecting,
             ..Default::default()
         },
+    }
+}
+
+/// The virtual camera's numbers in the same shape as the other outputs, so a snapshot has no
+/// clock or counter of its own.
+fn vcam_output_status(v: Option<&VirtualCamera>) -> OutputStatus {
+    match v {
+        Some(v) => OutputStatus {
+            active: true,
+            elapsed: v.started.elapsed(),
+            frames_written: v.status.frames.load(Ordering::Relaxed),
+            bytes_written: v.status.bytes.load(Ordering::Relaxed),
+            ..Default::default()
+        },
+        None => OutputStatus::default(),
     }
 }
 
@@ -2158,6 +2491,7 @@ fn vcam_worker(
         if same_buffer(&last_src, &frame) && !nv12.is_empty() {
             p.write(&nv12);
             status.frames.fetch_add(1, Ordering::Relaxed);
+            status.bytes.fetch_add(nv12.len() as u64, Ordering::Relaxed);
             continue;
         }
         last_src = Some(frame.data.clone());
@@ -2175,6 +2509,7 @@ fn vcam_worker(
         conv.as_ref().unwrap().1.convert(&frame.data, &mut nv12);
         p.write(&nv12);
         status.frames.fetch_add(1, Ordering::Relaxed);
+        status.bytes.fetch_add(nv12.len() as u64, Ordering::Relaxed);
     }
 }
 
@@ -2551,6 +2886,12 @@ fn render_loop(
         // GPU encoders for outputs that just started (the compositor lives on this thread).
         let requests = std::mem::take(&mut *shared.encoder_requests.lock());
         for r in requests {
+            if r.cancel.is_cancelled() {
+                // The caller stopped during the start and is no longer waiting: answer it without
+                // taking a session, so nothing is left encoding for an output that never ran.
+                let _ = r.reply.send(Err("the start was cancelled".to_string()));
+                continue;
+            }
             let target = if r.vertical {
                 vertical.as_mut().map(|(_, vr)| vr)
             } else {
@@ -3861,6 +4202,7 @@ fn start_link_sender(
             vertical: false,
             config,
             options,
+            cancel: StartCancel::new(),
             reply,
         });
         match rx.recv_timeout(Duration::from_secs(3)) {
@@ -4623,7 +4965,8 @@ fn restart(shared: &Shared, audio: &AudioEngine, r: Restart) {
     match r {
         Restart::Stream { cfg, attempt } => {
             // The usual start, zero-copy GPU encoding included (it used to fall back to FFmpeg here).
-            let started = start_output(shared, audio, cfg);
+            // A reconnect is not cancellable: a stop discards the result below instead.
+            let started = start_output(shared, audio, cfg, &StartCancel::new());
             let mut o = shared.outputs.lock();
             let Some(retry) = o.stream_retry.as_mut() else {
                 return; // stopped meanwhile: a new output is dropped here
@@ -4663,7 +5006,7 @@ fn restart(shared: &Shared, audio: &AudioEngine, r: Restart) {
             cfg,
             attempt,
         } => {
-            let started = start_output_on(shared, audio, cfg, vertical);
+            let started = start_output_on(shared, audio, cfg, vertical, &StartCancel::new());
             let mut o = shared.outputs.lock();
             let Some(e) = o.extras.iter_mut().find(|e| e.name == name && e.starting) else {
                 return; // stopped meanwhile

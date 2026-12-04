@@ -179,13 +179,17 @@ impl QueuedEvent {
         }
     }
 
-    /// An output stop completed. `elapsed_secs` is the time it ran.
+    /// An output stop completed, after the file/connection was finalised. `elapsed_secs` is the time
+    /// it ran, `bytes` the final size on disk (recording) or bytes written, and `error` is set when
+    /// finalising failed (the output is still stopped; the file may be incomplete).
     pub(crate) fn output_stopped(
         subject_id: u64,
         output: &str,
         target: Option<&str>,
         path: Option<&str>,
         elapsed_secs: f64,
+        bytes: Option<u64>,
+        error: Option<&str>,
     ) -> Self {
         let payload = serde_json::json!({
             "kind": "output_stopped",
@@ -193,6 +197,8 @@ impl QueuedEvent {
             "target": target,
             "path": path,
             "elapsed_secs": elapsed_secs,
+            "bytes": bytes,
+            "error": error,
         });
         Self {
             kind: FERROUS_EV_OUTPUT_STOPPED,
@@ -496,12 +502,28 @@ mod tests {
         assert_eq!(payload["path"], "C:\\rec\\a.mkv");
         assert!(payload["warning"].is_null());
 
-        let stopped = QueuedEvent::output_stopped(7, "record", Some("target"), None, 1.25);
+        let stopped = QueuedEvent::output_stopped(
+            7,
+            "record",
+            Some("target"),
+            None,
+            1.25,
+            Some(4096),
+            Some("truncated"),
+        );
         assert_eq!(stopped.kind, FERROUS_EV_OUTPUT_STOPPED);
         let payload: serde_json::Value =
             serde_json::from_str(stopped.payload_json.as_deref().unwrap()).unwrap();
         assert_eq!(payload["kind"], "output_stopped");
         assert_eq!(payload["elapsed_secs"], 1.25);
+        assert_eq!(payload["bytes"], 4096);
+        assert_eq!(payload["error"], "truncated");
+        // A clean stop reports no error and no known size without inventing one.
+        let clean = QueuedEvent::output_stopped(2, "stream", Some("target"), None, 0.0, None, None);
+        let payload: serde_json::Value =
+            serde_json::from_str(clean.payload_json.as_deref().unwrap()).unwrap();
+        assert!(payload["bytes"].is_null());
+        assert!(payload["error"].is_null());
 
         let failed = QueuedEvent::output_failed(3, "replay", "start", FERROUS_E_ENGINE, "boom");
         assert_eq!(failed.kind, FERROUS_EV_OUTPUT_FAILED);

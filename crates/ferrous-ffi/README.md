@@ -278,15 +278,24 @@ unnoticed.
 | Call | Blocks? | Completion |
 |---|---|---|
 | `ferrous_record_start(handle, &path)` | no (queued) | `FERROUS_EV_OUTPUT_STARTED` / `_STOPPED` / `_FAILED` |
-| `ferrous_record_stop(handle)` | no (queued) | `FERROUS_EV_OUTPUT_STOPPED` |
+| `ferrous_record_stop(handle)` | no (queued) | `FERROUS_EV_OUTPUT_STOPPED` after the file is finalised |
 | `ferrous_stream_start(handle, session_json)` | no (JSON parsed on the caller) | same as record |
-| `ferrous_stream_stop(handle)` | no (queued) | `FERROUS_EV_OUTPUT_STOPPED` |
+| `ferrous_stream_stop(handle)` | no (queued) | `FERROUS_EV_OUTPUT_STOPPED` after the connection is closed |
 | `ferrous_replay_start(handle)` | no (queued) | same as record |
-| `ferrous_replay_stop(handle)` | no (queued) | `FERROUS_EV_OUTPUT_STOPPED` |
+| `ferrous_replay_stop(handle)` | no (queued) | `FERROUS_EV_OUTPUT_STOPPED` after the segments are closed |
 | `ferrous_replay_save(handle, &path)` | no (snapshots + spawns) | returns the path; the clip finishes as `info`/`error` |
 | `ferrous_vcam_start(handle)` | no (queued) | same as record |
-| `ferrous_vcam_stop(handle)` | no (queued) | `FERROUS_EV_OUTPUT_STOPPED` |
+| `ferrous_vcam_stop(handle)` | no (queued) | `FERROUS_EV_OUTPUT_STOPPED` after the camera is released |
 | `ferrous_outputs_get_json(handle, &json)` | no (`try_lock`) | - |
+
+**Stop completion.** `FERROUS_EV_OUTPUT_STOPPED` no longer means "stop requested": the handle's
+worker calls the engine's stop, waits for the engine's finaliser (FFmpeg closes the file/connection,
+up to 15 s and then it is killed; a stream stop covers the main stream plus every destination, a
+replay stop covers both buffers) and only then moves the slot to `stopped` and emits the event. The
+event carries the final `bytes` (the size on disk for a recording) and, when finalising failed,
+`error`. The GUI thread never waits: it sees `stopping` and then `stopped`. A second start is
+accepted as soon as the previous stop's completion has been published, so record → stop → record
+gives two separate, complete files.
 
 **Recording path.** `ferrous_record_start` always writes `*out_path = NULL`: the engine creates
 the file on the worker, after the call has returned. The path is in the started event
@@ -307,8 +316,12 @@ the file on the worker, after the call has returned. The path is in the started 
 
 - A second start while `starting`, `running` or `stopping` returns `FERROUS_E_BUSY` and changes
   nothing.
-- A stop while `starting` sets `stopping`; when the start returns the worker stops the fresh
-  output and emits only `FERROUS_EV_OUTPUT_STOPPED` (with the path for a recording).
+- A stop while `starting` cancels the engine's start (the engine checks the token while it waits up
+  to three seconds for the render thread to attach its GPU encoder, and between stream
+  destinations) and sets `stopping`; the worker then stops whatever the start produced — nothing,
+  when it was cancelled — and emits exactly one `FERROUS_EV_OUTPUT_STOPPED`. No encoder is left
+  behind: a cancelled GPU request is answered by the render thread without taking a session, and a
+  cancelled recording never creates its file.
 - A stop while `stopped` is a no-op and emits no event. A stop while `failed` clears the slot,
   moves it to `stopped` and emits `FERROUS_EV_OUTPUT_STOPPED`, so a toggle can recover.
 - The worker serialises starts/stops with settings applies, so a settings apply queued before a
@@ -353,10 +366,14 @@ server URL only, or `"saved stream settings"`.
 }
 ```
 
-`bytes` is the recording file size when the path is known; it is `null` for outputs the engine
-does not count in bytes. Replay and vcam have no engine-side elapsed/bitrate/frame counters, so
-the FFI reports its own elapsed time, `frames` from `virtual_camera_status` for vcam, and zeros
-for replay. `error` is the current failure, or a warning for a partially successful start.
+`bytes` is a counter for every output: the recording file's size on disk when its path is known (the
+authoritative figure once STOPPED has been seen), otherwise the engine's `bytes_written` (bytes
+handed to the muxer, or NV12 bytes a camera app accepted for the vcam), and 0 before anything was
+written. `elapsed_secs`, `frames`, `frames_skipped`, `bitrate_kbps` and `speed` are the engine's own
+counters while the output runs (`EngineStatus::{recording, streaming, replay, vcam}`); a stopped
+output keeps the span it was last observed running, because there is no output left to ask. vcam
+frames/bytes only advance while a camera app has the camera open (`connected`). `error` is the
+current failure, a warning for a partially successful start, or the finalise error of a stop.
 
 **Event payloads.** Output events set `subject_id` to `FERROUS_OUTPUT_RECORD` (1),
 `FERROUS_OUTPUT_STREAM` (2), `FERROUS_OUTPUT_REPLAY` (3) or `FERROUS_OUTPUT_VCAM` (4):
@@ -364,12 +381,14 @@ for replay. `error` is the current failure, or a warning for a partially success
 | Kind | `code` | `payload_json` |
 |---|---|---|
 | `FERROUS_EV_OUTPUT_STARTED` | 0 | `{"kind":"output_started","output":"record","target":"...","path":"...","warning":null}` |
-| `FERROUS_EV_OUTPUT_STOPPED` | 0 | `{"kind":"output_stopped","output":"record","target":"...","path":"...","elapsed_secs":1.2}` |
+| `FERROUS_EV_OUTPUT_STOPPED` | 0 | `{"kind":"output_stopped","output":"record","target":"...","path":"...","elapsed_secs":1.2,"bytes":18350080,"error":null}` |
 | `FERROUS_EV_OUTPUT_FAILED` | error | `{"kind":"output_failed","output":"stream","phase":"start","message":"..."}` |
 
-`phase` is `start`, `stop` or `runtime`. Partial starts (some stream destinations live, main
-failed) are reported as `running` with a `warning` in the started event and a non-null `error`;
-the engine also emits one `error` event per failed destination.
+`phase` is `start`, `stop` or `runtime`. A partial stream start (some destinations live, others
+failed) is reported as `running` with a `warning` in the started event and a non-null `error`; the
+warning and the failure message name each destination (`Vertical: no server URL`), and the engine
+also emits one `error` event per failed destination. A start where nothing is live is
+`FERROUS_EV_OUTPUT_FAILED` whose message names every destination that failed and why.
 
 **Ownership.** Event payloads and `ferrous_outputs_get_json` strings are Rust-owned; free them
 with `ferrous_string_free`. Paths in events are copies, not handles. The handle owns all output
@@ -377,27 +396,31 @@ state; the engine owns the encoder processes/threads. `ferrous_engine_destroy` s
 engine's `Drop` flushes a recording synchronously and stops replay/stream/vcam), so do not
 unload the DLL while outputs may still be running.
 
-**Engine limitations / hooks still needed.**
+**Engine hooks (implemented).** The ABI no longer approximates the lifecycle:
 
-- `Control::stop_recording`, `stop_streaming`, `stop_replay` and `save_replay` spawn finaliser
-  threads and return; there is no completion signal. The FFI therefore reports STOPPED when the
-  encoder has been told to stop, not when FFmpeg has flushed. A hook such as
-  `Control::stop_*() -> Receiver<Result<()>>` (or a `recording_finalized` engine event) would
-  make the Qt status exact.
-- `EngineStatus` exposes `OutputStatus` only for recording and streaming; replay/vcam have no
-  elapsed/frame/bitrate/bytes counters. A `replay_status()`/`vcam_status()` returning
-  `OutputStatus` would remove the FFI-side elapsed approximation.
-- A start can block for up to ~3 s waiting for the render thread to create the zero-copy
-  encoder; it has no cancellation token. Stopping during that window can only take effect after
-  the start returns. A `Control::start_*` that accepts a cancellation flag would let a stop
-  abort the spawn.
-- `start_streaming_as` can return `Err` while extra destinations are already live (or `Ok` while
-  one failed). The FFI checks `Control::is_streaming()` and reports `running` with a warning;
-  per-destination completion events from the engine would be cleaner.
+- `Control::stop_recording`/`stop_streaming`/`stop_replay`/`stop_virtual_camera` return a
+  `ferrous_engine::StopCompletion` (`Receiver<anyhow::Result<()>>`): one message once the file or
+  connection is finalised, or the finalise error. A receiver was chosen over an engine event because
+  it is per-caller, ordered with the caller's own stop and carries the error itself; the handle's
+  worker already runs the stop, so it parks on exactly that stop. `Engine::save_replay_with_completion`
+  does the same for replay clips (main and vertical combined).
+- `EngineStatus::replay` and `EngineStatus::vcam` are full `OutputStatus` values (elapsed, frames,
+  bytes), and `OutputStatus::bytes_written` exposes `OutputStats::bytes_piped` for every output.
+- `Control::start_*_cancellable` take a `StartCancel`: the token is checked inside
+  `start_zero_copy`'s wait for the render thread (and between stream destinations), and a request
+  that was cancelled is answered by the render thread without attaching an encoder.
+- `Control::start_streaming_report` returns a `StreamStartReport` (main plus one
+  `DestinationReport` per destination) instead of one flattened `Result`.
+
+**Still open.**
+
 - `Control` can only be obtained from a `Running` engine. That is safe here because settings
   applies are refused while recording/streaming, and output jobs are serialised with applies;
   a future engine that allows pipeline restarts with live outputs would need a stop handle that
   outlives the `Engine` borrow.
+- The virtual camera is created and dropped on the FFI worker; Media Foundation apartment
+  requirements are unverified on this machine (the camera source is not installed here, so
+  `ferrous_vcam_start` reports `failed` with the driver's message).
 ## Audio mixer
 
 The mixer is engine state, so it lives behind the same handle (`src/audio.rs`). Nothing is copied:
@@ -412,7 +435,9 @@ OS for its device lists: run it on a worker thread.
 | Slow state, 1-4 Hz or on change (JSON) | `ferrous_audio_state_json` |
 | Device lists (JSON, worker thread) | `ferrous_audio_devices_json` |
 | One channel by index | `ferrous_audio_count`, `ferrous_audio_get` |
-| Controls | `ferrous_audio_set_volume`, `_set_muted`, `_set_tracks`, `_set_monitor`, `_set_delay_ms` |
+| Controls | `ferrous_audio_set_volume`, `_set_muted`, `_set_solo`, `_set_tracks`, `_set_monitor`, `_set_delay_ms` |
+| Master fader | `ferrous_audio_set_master_volume` |
+| Switch a capture device (worker thread) | `ferrous_audio_set_device` |
 | Single-channel / master meters (tooling only) | `ferrous_audio_levels`, `ferrous_audio_master_levels` |
 
 Structs (`FerrousAudioChannel`, `FerrousAudioLevels`, `FerrousAudioStrip`) carry a `struct_size`;
@@ -443,9 +468,44 @@ if (rc == FERROUS_OK && count > strips.size()) {   // channels were added: grow 
 }
 ```
 
-There is **no solo**: the audio engine has no solo concept (the egui mixer's solo button is not
-wired to anything), so the ABI has none. Adding one means adding it to `ferrous-audio`'s mix loop
-first.
+**Solo is global (per channel), not per track.** `ferrous_audio_set_solo(handle, id, solo)`; while
+any channel is soloed, every channel that is not is silent in *all* track sends and in the monitor
+mix. Mute state and the fader are untouched, so clearing the last solo restores exactly the set that
+was audible before; a muted channel stays silent even when soloed. The mixer re-derives the
+predicate from the live channel list on every 10 ms tick (one relaxed atomic load per channel, no
+allocation, nothing to reset), so a channel that disappears with its source cannot leave the mixer
+stuck in solo. `"solo"` is in `ferrous_audio_state_json`.
+
+**Master fader.** `ferrous_audio_set_master_volume(handle, volume)` is a post-mix gain for every
+track and the monitor mix, linear 0..2 like a channel fader (1.0 = 0 dB, clamped; NaN is rejected).
+At unity the hot loop takes no extra multiply. `"master_volume"` is in the JSON.
+
+**Device switching.** `ferrous_audio_set_device(handle, kind, id)` switches the capture device for
+`FERROUS_AUDIO_DEVICE_OUTPUT` (Desktop Audio, an output device captured through WASAPI loopback) or
+`FERROUS_AUDIO_DEVICE_INPUT` (Mic/Aux). `id` is a label from `ferrous_audio_devices_json`, or null /
+empty for the system default. The engine opens and plays the new stream *before* dropping the old
+one, so a failed switch changes nothing audible: it returns `FERROUS_E_ENGINE` and the message says
+which device is still in use (or that the channel is silent because none was open). Unknown kinds
+are `FERROUS_E_INVALID`, a missing device thread `FERROUS_E_NOT_RUNNING`, and a driver that does not
+answer within five seconds `FERROUS_E_TIMEOUT` (the switch may still complete). Opening a device can
+take hundreds of ms, so call it from a worker thread like `ferrous_audio_devices_json`. The switch
+is live only: it does not rewrite the settings snapshot, so a later
+`ferrous_engine_apply_settings` with a different audio device still restarts the audio engine.
+`selected_devices` in the state JSON is the live selection (a successful default switch shows
+`null`).
+
+**Solo and the master fader are not in `ferrous_audio_snapshot`.** `FerrousAudioChannel` (216 B),
+`FerrousAudioLevels` (32 B) and `FerrousAudioStrip` (248 B) are full to the last byte and pinned by
+`tests/header/audio_smoke.c`, and `struct_size` is validated as *at least* our size, so a shorter
+struct is refused rather than interpreted. Adding a `solo` flag or a master gain there means a
+deliberate ABI change: append the fields (channel 216 -> 220 for `solo`; a master gain would grow
+`FerrousAudioLevels` 32 -> 36, making the strip 248 -> 256, or need a separate master struct),
+accept the previously published sizes and write the tail only when the caller's `struct_size`
+covers it, and accept both strides in `ferrous_audio_snapshot`. Until then the shell reads both
+from the 1-4 Hz JSON and keeps its own copy of the controls it set.
+
+`ferrous_audio_devices_json` is unchanged: it still returns `{"outputs":[...],"inputs":[...]}`;
+`set_device` matches those labels exactly, as the engine does at startup.
 
 ## Events
 

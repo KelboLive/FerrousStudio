@@ -1279,9 +1279,17 @@ fn outputs_snapshot_reports_every_output_and_rejects_null_arguments() {
             assert!(output["error"].is_null());
             assert_eq!(output["frames"], 0);
         }
-        // The engine does not expose a byte counter for every output; recording uses the file.
-        assert!(outputs["record"]["bytes"].is_null());
-        assert!(outputs["stream"]["bytes"].is_null());
+        // Every output reports a byte counter (0 until it writes something); the recording's is
+        // its file size once it has a path.
+        for name in ["record", "stream", "replay", "vcam"] {
+            assert!(
+                outputs[name]["bytes"].as_u64().is_some(),
+                "{name} bytes must be a counter: {}",
+                outputs[name]["bytes"]
+            );
+        }
+        assert_eq!(outputs["record"]["bytes"], 0);
+        assert_eq!(outputs["replay"]["bytes"], 0);
 
         let mut out: *mut c_char = ptr::null_mut();
         assert_eq!(
@@ -1468,5 +1476,769 @@ fn stream_json_validation_and_failure_completion_follow_the_contract() {
         let mut path: *mut c_char = ptr::null_mut();
         assert_eq!(ferrous_replay_save(handle, &mut path), FERROUS_E_ENGINE);
         assert!(path.is_null());
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Audio mixer: solo, master fader and runtime device switching.
+
+/// Reads the mixer's slow state (the non-destructive JSON).
+unsafe fn audio_state(handle: *mut FerrousEngine) -> serde_json::Value {
+    let mut out: *mut c_char = ptr::null_mut();
+    // SAFETY: the handle is live and `out` is writable.
+    assert_eq!(
+        unsafe { ferrous_audio_state_json(handle, &mut out) },
+        FERROUS_OK
+    );
+    // SAFETY: the ABI returned an owned NUL-terminated string.
+    let json = unsafe { take_string(out) };
+    serde_json::from_str(&json).expect("audio state JSON")
+}
+
+/// The last error recorded on this thread. The mixer calls report there (like every other cheap
+/// call); `ferrous_engine_last_error` only carries engine-level remembered failures.
+fn audio_error() -> String {
+    let mut buffer = [0 as c_char; 512];
+    // SAFETY: writable for `buffer.len()` bytes.
+    let written = unsafe { ferrous_last_error(buffer.as_mut_ptr(), buffer.len()) };
+    assert!(written > 0, "expected an error message");
+    // SAFETY: `ferrous_last_error` NUL-terminated the buffer it just wrote.
+    unsafe { CStr::from_ptr(buffer.as_ptr()) }
+        .to_str()
+        .expect("UTF-8 error")
+        .to_owned()
+}
+
+fn audio_channel_text<const N: usize>(a: &[c_char; N]) -> String {
+    let bytes: Vec<u8> = a
+        .iter()
+        .take_while(|c| **c != 0)
+        .map(|c| *c as u8)
+        .collect();
+    String::from_utf8(bytes).expect("ASCII channel id")
+}
+
+/// One channel by id through `ferrous_audio_get` (non-destructive).
+unsafe fn audio_channel(handle: *mut FerrousEngine, id: &str) -> FerrousAudioChannel {
+    let count = unsafe { ferrous_audio_count(handle) };
+    for index in 0..count {
+        let mut channel = FerrousAudioChannel {
+            struct_size: std::mem::size_of::<FerrousAudioChannel>() as u32,
+            tracks: 0,
+            delay_ms: 0,
+            volume: 0.0,
+            peak: 0.0,
+            kind: 0,
+            muted: 0,
+            active: 0,
+            monitor: 0,
+            id: [0; FERROUS_AUDIO_ID_LEN],
+            name: [0; FERROUS_AUDIO_NAME_LEN],
+        };
+        // SAFETY: writable for one FerrousAudioChannel.
+        assert_eq!(
+            unsafe { ferrous_audio_get(handle, index, &mut channel) },
+            FERROUS_OK
+        );
+        if audio_channel_text(&channel.id) == id {
+            return channel;
+        }
+    }
+    panic!("no audio channel {id}");
+}
+
+#[test]
+fn audio_solo_and_master_volume_round_trip_and_never_break_state() {
+    let _serial = engine_lock();
+    // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
+    unsafe {
+        let engine = EngineHandle::create();
+        let handle = engine.ptr();
+        assert!(!handle.is_null(), "engine failed to start");
+        let desktop = CString::new("desktop").unwrap();
+
+        let before = audio_state(handle);
+        assert_eq!(before["master_volume"], 1.0);
+        let desktop_json = before["channels"]
+            .as_array()
+            .expect("channels")
+            .iter()
+            .find(|c| c["id"] == "desktop")
+            .expect("desktop channel");
+        assert_eq!(desktop_json["solo"], false);
+
+        // Solo on, off: it shows up in the state and leaves mute and the fader alone.
+        assert_eq!(
+            ferrous_audio_set_muted(handle, desktop.as_ptr(), 1),
+            FERROUS_OK
+        );
+        assert_eq!(
+            ferrous_audio_set_solo(handle, desktop.as_ptr(), 1),
+            FERROUS_OK
+        );
+        let soloed = audio_state(handle);
+        let desktop_json = soloed["channels"]
+            .as_array()
+            .expect("channels")
+            .iter()
+            .find(|c| c["id"] == "desktop")
+            .expect("desktop channel");
+        assert_eq!(desktop_json["solo"], true);
+        assert_eq!(desktop_json["muted"], true, "solo must not unmute");
+        assert_eq!(
+            audio_channel(handle, "desktop").muted,
+            1,
+            "solo must not change the mute state"
+        );
+
+        assert_eq!(
+            ferrous_audio_set_solo(handle, desktop.as_ptr(), 0),
+            FERROUS_OK
+        );
+        assert_eq!(
+            ferrous_audio_set_muted(handle, desktop.as_ptr(), 0),
+            FERROUS_OK
+        );
+        let cleared = audio_state(handle);
+        assert!(cleared["channels"]
+            .as_array()
+            .expect("channels")
+            .iter()
+            .all(|c| c["solo"] == false));
+
+        // The master fader clamps like a channel fader; NaN is refused and changes nothing.
+        assert_eq!(ferrous_audio_set_master_volume(handle, 0.5), FERROUS_OK);
+        assert_eq!(audio_state(handle)["master_volume"], 0.5);
+        assert_eq!(ferrous_audio_set_master_volume(handle, 9.0), FERROUS_OK);
+        assert_eq!(audio_state(handle)["master_volume"], 2.0);
+        assert_eq!(
+            ferrous_audio_set_master_volume(handle, f32::NAN),
+            FERROUS_E_INVALID
+        );
+        assert_eq!(audio_state(handle)["master_volume"], 2.0);
+
+        // Unknown ids are rejected and change nothing.
+        let nope = CString::new("no-such-channel").unwrap();
+        assert_eq!(
+            ferrous_audio_set_solo(handle, nope.as_ptr(), 1),
+            FERROUS_E_INVALID
+        );
+        assert_eq!(
+            ferrous_audio_set_solo(handle, ptr::null(), 1),
+            FERROUS_E_INVALID
+        );
+        assert!(audio_state(handle)["channels"]
+            .as_array()
+            .expect("channels")
+            .iter()
+            .all(|c| c["solo"] == false));
+
+        // Null handles are refused, never dereferenced.
+        assert_eq!(
+            ferrous_audio_set_solo(ptr::null_mut(), desktop.as_ptr(), 1),
+            FERROUS_E_INVALID
+        );
+        assert_eq!(
+            ferrous_audio_set_master_volume(ptr::null_mut(), 1.0),
+            FERROUS_E_INVALID
+        );
+        assert_eq!(
+            ferrous_audio_set_device(
+                ptr::null_mut(),
+                FERROUS_AUDIO_DEVICE_OUTPUT,
+                desktop.as_ptr()
+            ),
+            FERROUS_E_INVALID
+        );
+    }
+}
+
+#[test]
+fn audio_device_switch_failure_keeps_the_previous_device_and_reports_it() {
+    let _serial = engine_lock();
+    // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
+    unsafe {
+        let engine = EngineHandle::create();
+        let handle = engine.ptr();
+        assert!(!handle.is_null(), "engine failed to start");
+
+        let before = audio_state(handle)["selected_devices"].clone();
+        // A name no OS reports: the open fails before anything is swapped.
+        let missing = CString::new("ferrous-test-no-such-device").unwrap();
+        for kind in [FERROUS_AUDIO_DEVICE_INPUT, FERROUS_AUDIO_DEVICE_OUTPUT] {
+            assert_eq!(
+                ferrous_audio_set_device(handle, kind, missing.as_ptr()),
+                FERROUS_E_ENGINE
+            );
+            // The message says why, and what is still running (or that the channel is silent).
+            let message = audio_error();
+            assert!(
+                message.contains("ferrous-test-no-such-device"),
+                "message should name the device: {message}"
+            );
+            assert!(
+                message.contains("still using") || message.contains("silent"),
+                "message should say what happens next: {message}"
+            );
+            assert_eq!(
+                audio_state(handle)["selected_devices"],
+                before,
+                "a failed switch must keep the previous device"
+            );
+        }
+
+        // Only input (0) and output (1) exist.
+        assert_eq!(
+            ferrous_audio_set_device(handle, 2, CString::new("whatever").unwrap().as_ptr()),
+            FERROUS_E_INVALID
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Output lifecycle: stop completion, cancellable starts, per-destination reports
+// ---------------------------------------------------------------------------
+
+/// Applies settings through the ABI and asserts they took.
+unsafe fn apply(handle: *mut FerrousEngine, settings: serde_json::Value) {
+    let settings = CString::new(settings.to_string()).unwrap();
+    assert_eq!(
+        unsafe { ferrous_engine_apply_settings(handle, settings.as_ptr()) },
+        FERROUS_OK
+    );
+}
+
+/// Polls the outputs snapshot until `name`'s `key` reaches `want` (or the deadline expires) and
+/// returns the last snapshot seen.
+unsafe fn wait_for_output(
+    handle: *mut FerrousEngine,
+    name: &str,
+    key: &str,
+    predicate: impl Fn(u64) -> bool,
+) -> serde_json::Value {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let snapshot = unsafe { outputs_value(handle) };
+        let value = snapshot[name][key].as_u64().unwrap_or(0);
+        if predicate(value) || Instant::now() >= deadline {
+            return snapshot;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Records, stops, and records again: the STOPPED event only arrives once the file on disk is
+/// complete (its size matches `bytes`), and the second start is accepted at once and opens its own
+/// file.
+#[test]
+fn recording_stop_finalises_the_file_before_the_next_start() {
+    let _serial = engine_lock();
+    // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
+    unsafe {
+        let engine = EngineHandle::create();
+        let handle = engine.ptr();
+        assert!(!handle.is_null(), "engine failed to start");
+        let temp = TempDir::new("record-cycle");
+        let mut settings = settings_value(handle);
+        settings["record"]["folder"] =
+            serde_json::Value::String(temp.path().to_string_lossy().into_owned());
+        apply(handle, settings);
+
+        let mut first_path = String::new();
+        for round in 0..2 {
+            let started_at = Instant::now();
+            assert_eq!(
+                ferrous_record_start(handle, ptr::null_mut()),
+                FERROUS_OK,
+                "round {round}"
+            );
+            // Accepting a start never waits for FFmpeg or the encoder.
+            assert!(
+                started_at.elapsed() < Duration::from_secs(1),
+                "a queued start must return immediately ({} ms)",
+                started_at.elapsed().as_millis()
+            );
+
+            let started = wait_for_event(
+                handle,
+                &[FERROUS_EV_OUTPUT_STARTED, FERROUS_EV_OUTPUT_FAILED],
+                Duration::from_secs(30),
+            );
+            assert_eq!(started.subject_id, FERROUS_OUTPUT_RECORD);
+            assert_eq!(
+                started.kind,
+                FERROUS_EV_OUTPUT_STARTED,
+                "round {round}: recording did not start: {:?}",
+                take_event_payload(&started)
+            );
+            let payload = take_event_payload(&started).unwrap();
+            let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+            let path = payload["path"].as_str().expect("recording path").to_owned();
+            assert!(!path.is_empty());
+            if round == 1 {
+                assert_ne!(path, first_path, "the second recording needs its own file");
+            }
+            first_path = path.clone();
+
+            // Wait until frames have reached the muxer, so the file is not empty.
+            let snapshot = wait_for_output(handle, "record", "bytes", |bytes| bytes > 0);
+            assert_eq!(snapshot["record"]["state"], "running");
+            assert!(
+                snapshot["record"]["bytes"].as_u64().unwrap_or(0) > 0,
+                "frames must reach the muxer: {snapshot}"
+            );
+            assert!(snapshot["record"]["frames"].as_u64().unwrap_or(0) > 0);
+
+            std::thread::sleep(Duration::from_millis(400));
+            ferrous_record_stop(handle);
+            let stopped = wait_for_event(
+                handle,
+                &[FERROUS_EV_OUTPUT_STOPPED, FERROUS_EV_OUTPUT_FAILED],
+                Duration::from_secs(60),
+            );
+            assert_eq!(stopped.subject_id, FERROUS_OUTPUT_RECORD);
+            assert_eq!(
+                stopped.kind, FERROUS_EV_OUTPUT_STOPPED,
+                "round {round}: stop failed"
+            );
+            let payload = take_event_payload(&stopped).expect("stopped payload");
+            let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+            assert_eq!(payload["path"], path.as_str());
+            assert!(payload["error"].is_null(), "clean stop: {payload}");
+
+            // The event is the completion signal: by the time it is observed the file is closed and
+            // its size on disk is final, and the event's bytes are that size.
+            let on_disk = std::fs::metadata(&path)
+                .unwrap_or_else(|error| panic!("round {round}: {path} after STOPPED: {error}"))
+                .len();
+            assert!(on_disk > 0, "round {round}: the recording is empty");
+            assert_eq!(
+                payload["bytes"].as_u64(),
+                Some(on_disk),
+                "round {round}: STOPPED must carry the flushed file size"
+            );
+
+            let snapshot = outputs_value(handle);
+            assert_eq!(snapshot["record"]["state"], "stopped");
+            assert_eq!(snapshot["record"]["bytes"].as_u64(), Some(on_disk));
+        }
+    }
+}
+
+/// Two engines in one process, one after the other: the first records and stops, then the second
+/// records and stops.
+///
+/// Regression: the first capture thread's `RoUninitialize` used to tear down the process MTA and
+/// unload `WinTypes.dll`, which hosts the activation factory the `windows` crate caches for
+/// `ApiInformation`. The second engine's capture thread then called through that stale factory and
+/// took an access violation in `is_cursor_settings_supported` (`0xC0000005`) before it could
+/// publish a frame. The capture code now pins the MTA for the process.
+#[test]
+fn recording_works_in_a_second_engine_after_the_first_stops() {
+    let _serial = engine_lock();
+    // SAFETY: plain ABI calls with valid pointers; each guard destroys its handle on drop.
+    unsafe {
+        for round in 0..2 {
+            // A fresh engine per round; dropping the guard tears down its render thread, WGC
+            // capture and output before the next engine is created.
+            let engine = EngineHandle::create();
+            let handle = engine.ptr();
+            assert!(!handle.is_null(), "round {round}: engine failed to start");
+            let temp = TempDir::new(&format!("record-engine-{round}"));
+            let mut settings = settings_value(handle);
+            settings["record"]["folder"] =
+                serde_json::Value::String(temp.path().to_string_lossy().into_owned());
+            apply(handle, settings);
+
+            assert_eq!(
+                ferrous_record_start(handle, ptr::null_mut()),
+                FERROUS_OK,
+                "round {round}: a start must be accepted"
+            );
+            let started = wait_for_event(
+                handle,
+                &[FERROUS_EV_OUTPUT_STARTED, FERROUS_EV_OUTPUT_FAILED],
+                Duration::from_secs(30),
+            );
+            let payload = take_event_payload(&started).expect("output event payload");
+            let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+            assert_eq!(
+                started.kind, FERROUS_EV_OUTPUT_STARTED,
+                "round {round}: recording did not start: {payload}"
+            );
+            let path = payload["path"].as_str().expect("recording path").to_owned();
+
+            // The crash happened while the capture session was being set up, so no frame ever
+            // reached the muxer: require a running recording with real bytes before stopping.
+            let snapshot = wait_for_output(handle, "record", "bytes", |bytes| bytes > 0);
+            assert!(
+                snapshot["record"]["bytes"].as_u64().unwrap_or(0) > 0,
+                "round {round}: frames must reach the muxer: {snapshot}"
+            );
+
+            ferrous_record_stop(handle);
+            let stopped = wait_for_event(
+                handle,
+                &[FERROUS_EV_OUTPUT_STOPPED, FERROUS_EV_OUTPUT_FAILED],
+                Duration::from_secs(60),
+            );
+            let payload = take_event_payload(&stopped).expect("stopped payload");
+            let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+            assert_eq!(
+                stopped.kind, FERROUS_EV_OUTPUT_STOPPED,
+                "round {round}: stop failed: {payload}"
+            );
+            assert!(
+                payload["error"].is_null(),
+                "round {round}: clean stop: {payload}"
+            );
+            let on_disk = std::fs::metadata(&path)
+                .unwrap_or_else(|error| panic!("round {round}: {path} after STOPPED: {error}"))
+                .len();
+            assert!(on_disk > 0, "round {round}: the recording is empty");
+        }
+    }
+}
+
+/// A stop accepted while the start is still in flight aborts the start instead of coalescing: one
+/// completion event, state `stopped`, and no encoder left behind (a fresh start still works).
+#[test]
+fn stop_during_starting_aborts_with_one_completion() {
+    let _serial = engine_lock();
+    // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
+    unsafe {
+        let engine = EngineHandle::create();
+        let handle = engine.ptr();
+        assert!(!handle.is_null(), "engine failed to start");
+        let temp = TempDir::new("record-cancel");
+        let mut settings = settings_value(handle);
+        settings["record"]["folder"] =
+            serde_json::Value::String(temp.path().to_string_lossy().into_owned());
+        apply(handle, settings);
+
+        assert_eq!(ferrous_record_start(handle, ptr::null_mut()), FERROUS_OK);
+        // Stop on the same tick, while the worker is still starting.
+        ferrous_record_stop(handle);
+
+        let mut starts = 0;
+        let mut stops = 0;
+        let mut failures = 0;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline && (stops == 0 || starts > stops) {
+            if let Some(event) = poll_event(handle) {
+                match event.kind {
+                    k if k == FERROUS_EV_OUTPUT_STARTED => starts += 1,
+                    k if k == FERROUS_EV_OUTPUT_STOPPED => stops += 1,
+                    k if k == FERROUS_EV_OUTPUT_FAILED => failures += 1,
+                    _ => {}
+                }
+                if !event.payload_json.is_null() {
+                    // SAFETY: not freed yet and came from this ABI.
+                    ferrous_string_free(event.payload_json);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            stops, 1,
+            "exactly one STOPPED (starts {starts}, failures {failures})"
+        );
+        assert!(starts <= 1, "at most one STARTED: {starts}");
+        assert_eq!(failures, 0, "a cancelled start is not a failure");
+
+        let snapshot = outputs_value(handle);
+        assert_eq!(snapshot["record"]["state"], "stopped");
+
+        // No orphan encoder: the slot is free and a real recording still works.
+        assert_eq!(ferrous_record_start(handle, ptr::null_mut()), FERROUS_OK);
+        let started = wait_for_event(
+            handle,
+            &[FERROUS_EV_OUTPUT_STARTED, FERROUS_EV_OUTPUT_FAILED],
+            Duration::from_secs(30),
+        );
+        assert_eq!(
+            started.kind, FERROUS_EV_OUTPUT_STARTED,
+            "the cancelled start must leave nothing behind"
+        );
+        if !started.payload_json.is_null() {
+            // SAFETY: not freed yet and came from this ABI.
+            ferrous_string_free(started.payload_json);
+        }
+        ferrous_record_stop(handle);
+        let stopped = wait_for_event(
+            handle,
+            &[FERROUS_EV_OUTPUT_STOPPED, FERROUS_EV_OUTPUT_FAILED],
+            Duration::from_secs(60),
+        );
+        assert_eq!(stopped.kind, FERROUS_EV_OUTPUT_STOPPED);
+        if !stopped.payload_json.is_null() {
+            // SAFETY: not freed yet and came from this ABI.
+            ferrous_string_free(stopped.payload_json);
+        }
+    }
+}
+
+/// A local TCP sink an FFmpeg stream destination can stay connected to. Returns the destination
+/// URL (`stream_url` leaves it as-is when the key is empty) and the accept/drain thread.
+fn tcp_stream_sink() -> (String, std::thread::JoinHandle<()>) {
+    use std::io::Read;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a local sink");
+    let port = listener.local_addr().expect("sink address").port();
+    let join = std::thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        let mut buf = [0u8; 64 * 1024];
+        // Drain until FFmpeg closes the connection (the stop), so its writes never block.
+        while matches!(stream.read(&mut buf), Ok(read) if read > 0) {}
+    });
+    (format!("tcp://127.0.0.1:{port}"), join)
+}
+
+/// A stream with one deliberately bad destination: the good one stays live, the identical report
+/// names the bad one, and the state is a partial success rather than a failure.
+#[test]
+fn stream_reports_each_destination_and_keeps_the_live_one() {
+    let _serial = engine_lock();
+    // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
+    unsafe {
+        let engine = EngineHandle::create();
+        let handle = engine.ptr();
+        assert!(!handle.is_null(), "engine failed to start");
+        let session = CString::new("{}").unwrap();
+
+        // Nothing live: the failure names every destination, not just "the stream failed".
+        let mut settings = settings_value(handle);
+        settings["stream"]["server"] = serde_json::Value::String(String::new());
+        settings["stream"]["key"] = serde_json::Value::String(String::new());
+        settings["destinations"] = serde_json::json!([
+            {"name": "Bad", "server": "", "key": "", "ask_each_time": true}
+        ]);
+        apply(handle, settings);
+        assert_eq!(ferrous_stream_start(handle, session.as_ptr()), FERROUS_OK);
+        let failed = wait_for_event(
+            handle,
+            &[FERROUS_EV_OUTPUT_STARTED, FERROUS_EV_OUTPUT_FAILED],
+            Duration::from_secs(20),
+        );
+        assert_eq!(failed.subject_id, FERROUS_OUTPUT_STREAM);
+        assert_eq!(failed.kind, FERROUS_EV_OUTPUT_FAILED);
+        let payload = take_event_payload(&failed).expect("failure payload");
+        let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        let message = payload["message"].as_str().expect("failure message");
+        assert!(message.contains("Bad"), "the report names it: {message}");
+        assert!(
+            message.contains("server URL and stream key"),
+            "the report carries the reason: {message}"
+        );
+        assert_eq!(outputs_value(handle)["stream"]["state"], "failed");
+
+        ferrous_stream_stop(handle);
+        let stopped = wait_for_event(
+            handle,
+            &[FERROUS_EV_OUTPUT_STOPPED],
+            Duration::from_secs(20),
+        );
+        assert_eq!(stopped.subject_id, FERROUS_OUTPUT_STREAM);
+        if !stopped.payload_json.is_null() {
+            // SAFETY: not freed yet and came from this ABI.
+            ferrous_string_free(stopped.payload_json);
+        }
+
+        // One live destination plus one bad one.
+        let (url, sink) = tcp_stream_sink();
+        let mut settings = settings_value(handle);
+        settings["destinations"] = serde_json::json!([
+            {"name": "Good", "server": url, "key": ""},
+            {"name": "Bad", "server": "", "key": "", "ask_each_time": true}
+        ]);
+        apply(handle, settings);
+        assert_eq!(ferrous_stream_start(handle, session.as_ptr()), FERROUS_OK);
+        let started = wait_for_event(
+            handle,
+            &[FERROUS_EV_OUTPUT_STARTED, FERROUS_EV_OUTPUT_FAILED],
+            Duration::from_secs(30),
+        );
+        assert_eq!(
+            started.kind,
+            FERROUS_EV_OUTPUT_STARTED,
+            "one destination is live, so the start is a partial success: {:?}",
+            take_event_payload(&started)
+        );
+        let payload = take_event_payload(&started).unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        let warning = payload["warning"].as_str().expect("partial start warning");
+        assert!(warning.contains("Bad"), "warning names it: {warning}");
+        assert!(
+            !warning.contains("Good"),
+            "warning spares the live one: {warning}"
+        );
+
+        let snapshot = outputs_value(handle);
+        assert_eq!(snapshot["stream"]["state"], "running");
+        assert_eq!(snapshot["stream"]["active"], true);
+        assert!(
+            snapshot["stream"]["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("Bad")),
+            "the snapshot keeps the warning: {snapshot}"
+        );
+        assert!(
+            snapshot["stream"]["bytes"].as_u64().is_some(),
+            "the stream reports bytes"
+        );
+
+        // The connection is closed and flushed before STOPPED.
+        ferrous_stream_stop(handle);
+        let stopped = wait_for_event(
+            handle,
+            &[FERROUS_EV_OUTPUT_STOPPED, FERROUS_EV_OUTPUT_FAILED],
+            Duration::from_secs(60),
+        );
+        assert_eq!(stopped.kind, FERROUS_EV_OUTPUT_STOPPED);
+        if !stopped.payload_json.is_null() {
+            // SAFETY: not freed yet and came from this ABI.
+            ferrous_string_free(stopped.payload_json);
+        }
+        assert_eq!(outputs_value(handle)["stream"]["state"], "stopped");
+        sink.join().ok();
+    }
+}
+
+/// The replay buffer reports the engine's own elapsed/frames/bytes (no FFI clock), and stopping it
+/// completes only after the segment files are closed.
+///
+/// Unlike the other tests this one uses the engine's replay directory under the config dir
+/// (`replay-<pid>`), because the engine has no setting for it; stopping removes it again.
+#[test]
+fn replay_reports_engine_counters_and_finalises_on_stop() {
+    let _serial = engine_lock();
+    // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
+    unsafe {
+        let engine = EngineHandle::create();
+        let handle = engine.ptr();
+        assert!(!handle.is_null(), "engine failed to start");
+        let temp = TempDir::new("replay");
+        let mut settings = settings_value(handle);
+        settings["record"]["folder"] =
+            serde_json::Value::String(temp.path().to_string_lossy().into_owned());
+        apply(handle, settings);
+
+        assert_eq!(ferrous_replay_start(handle), FERROUS_OK);
+        let started = wait_for_event(
+            handle,
+            &[FERROUS_EV_OUTPUT_STARTED, FERROUS_EV_OUTPUT_FAILED],
+            Duration::from_secs(30),
+        );
+        assert_eq!(started.subject_id, FERROUS_OUTPUT_REPLAY);
+        assert_eq!(
+            started.kind,
+            FERROUS_EV_OUTPUT_STARTED,
+            "the replay buffer did not start: {:?}",
+            take_event_payload(&started)
+        );
+        if !started.payload_json.is_null() {
+            // SAFETY: not freed yet and came from this ABI.
+            ferrous_string_free(started.payload_json);
+        }
+
+        // Wait for the counters only the engine can provide: frames reach the muxer and the buffer
+        // has been alive for over a second.
+        let mut snapshot = outputs_value(handle);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            snapshot = outputs_value(handle);
+            let frames = snapshot["replay"]["frames"].as_u64().unwrap_or(0);
+            let bytes = snapshot["replay"]["bytes"].as_u64().unwrap_or(0);
+            let elapsed = snapshot["replay"]["elapsed_secs"].as_f64().unwrap_or(0.0);
+            if frames > 0 && bytes > 0 && elapsed >= 1.0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(snapshot["replay"]["state"], "running");
+        assert!(
+            snapshot["replay"]["frames"].as_u64().unwrap_or(0) > 0,
+            "replay must report engine frames: {snapshot}"
+        );
+        assert!(
+            snapshot["replay"]["bytes"].as_u64().unwrap_or(0) > 0,
+            "replay must report engine bytes: {snapshot}"
+        );
+        assert!(
+            snapshot["replay"]["elapsed_secs"].as_f64().unwrap_or(0.0) >= 1.0,
+            "replay must report engine elapsed time: {snapshot}"
+        );
+
+        ferrous_replay_stop(handle);
+        let stopped = wait_for_event(
+            handle,
+            &[FERROUS_EV_OUTPUT_STOPPED, FERROUS_EV_OUTPUT_FAILED],
+            Duration::from_secs(60),
+        );
+        assert_eq!(stopped.subject_id, FERROUS_OUTPUT_REPLAY);
+        assert_eq!(stopped.kind, FERROUS_EV_OUTPUT_STOPPED);
+        let payload = take_event_payload(&stopped).expect("stopped payload");
+        let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert!(payload["error"].is_null(), "clean stop: {payload}");
+        assert_eq!(outputs_value(handle)["replay"]["state"], "stopped");
+    }
+}
+
+/// The virtual camera reports the engine's elapsed time and counters instead of the FFI's clock.
+/// Frames and bytes only advance once a camera app opens the camera, which this test cannot assume;
+/// the engine-side mapping is covered by `ferrous-engine`'s camera test.
+#[test]
+fn vcam_reports_engine_counters() {
+    let _serial = engine_lock();
+    // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
+    unsafe {
+        let engine = EngineHandle::create();
+        let handle = engine.ptr();
+        assert!(!handle.is_null(), "engine failed to start");
+
+        assert_eq!(ferrous_vcam_start(handle), FERROUS_OK);
+        let event = wait_for_event(
+            handle,
+            &[FERROUS_EV_OUTPUT_STARTED, FERROUS_EV_OUTPUT_FAILED],
+            Duration::from_secs(30),
+        );
+        assert_eq!(event.subject_id, FERROUS_OUTPUT_VCAM);
+        let started = event.kind == FERROUS_EV_OUTPUT_STARTED;
+        if !event.payload_json.is_null() {
+            // SAFETY: not freed yet and came from this ABI.
+            ferrous_string_free(event.payload_json);
+        }
+
+        let snapshot = outputs_value(handle);
+        if started {
+            assert_eq!(snapshot["vcam"]["state"], "running");
+            assert!(snapshot["vcam"]["elapsed_secs"].is_number());
+            assert!(snapshot["vcam"]["frames"].as_u64().is_some());
+            assert!(snapshot["vcam"]["bytes"].as_u64().is_some());
+            std::thread::sleep(Duration::from_millis(700));
+            let snapshot = outputs_value(handle);
+            assert!(
+                snapshot["vcam"]["elapsed_secs"].as_f64().unwrap_or(0.0) >= 0.5,
+                "the camera must report engine elapsed time: {snapshot}"
+            );
+        } else {
+            // No camera source installed on this machine: the failure is exact, and stop clears it.
+            assert_eq!(snapshot["vcam"]["state"], "failed");
+            assert!(snapshot["vcam"]["error"].is_string());
+        }
+
+        ferrous_vcam_stop(handle);
+        let stopped = wait_for_event(
+            handle,
+            &[FERROUS_EV_OUTPUT_STOPPED],
+            Duration::from_secs(30),
+        );
+        assert_eq!(stopped.subject_id, FERROUS_OUTPUT_VCAM);
+        if !stopped.payload_json.is_null() {
+            // SAFETY: not freed yet and came from this ABI.
+            ferrous_string_free(stopped.payload_json);
+        }
+        assert_eq!(outputs_value(handle)["vcam"]["state"], "stopped");
     }
 }

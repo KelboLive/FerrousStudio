@@ -14,9 +14,16 @@
 //! | virtual camera | same | same | same |
 //!
 //! `ferrous_outputs_get_json` is the cheap poll: it reports the FFI state, the engine's live
-//! counters and the last error. `ferrous_replay_save` is the one synchronous call: it snapshots
-//! the replay directory, returns the destination path immediately and lets the engine encode the
-//! clip in the background.
+//! counters (elapsed, frames, bytes for all four outputs) and the last error.
+//! `ferrous_replay_save` snapshots the replay directory, returns the destination path immediately
+//! and lets the engine encode the clip in the background.
+//!
+//! # Completion
+//!
+//! A stop is queued on the handle's worker and the worker waits for the engine's finaliser before
+//! it publishes `FERROUS_EV_OUTPUT_STOPPED`: FFmpeg closes the file/connection (up to 15 s, then it
+//! is killed), and the event carries the final `bytes` and, when finalising failed, `error`. The
+//! GUI thread only watches the slot move to `stopping` and then to `stopped`.
 //!
 //! # State machine
 //!
@@ -31,10 +38,11 @@
 //!        +--------- stop -----------+---------- worker stop --------+
 //! ```
 //!
-//! A stop requested while a start is still in flight sets `Stopping`; when the start finishes the
-//! worker sees the request and stops the freshly created output instead of publishing `Running`.
-//! A second start while `Starting`, `Running` or `Stopping` returns `FERROUS_E_BUSY`. A stop while
-//! `Stopped` is a no-op and emits no event.
+//! A stop requested while a start is still in flight cancels the engine's start and sets
+//! `Stopping`; when the start returns the worker stops whatever it produced (nothing, if the start
+//! was cancelled before it opened the file/connection) and emits exactly one `OUTPUT_STOPPED` after
+//! the engine has finalised it. A second start while `Starting`, `Running` or `Stopping` returns
+//! `FERROUS_E_BUSY`. A stop while `Stopped` is a no-op and emits no event.
 //!
 //! # Stream session JSON
 //!
@@ -51,9 +59,11 @@ use std::collections::HashMap;
 use std::ffi::c_char;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use ferrous_engine::{Control, Engine, EngineStatus, OutputStatus};
+use ferrous_engine::{
+    Control, Engine, EngineStatus, OutputStatus, StartCancel, StopCompletion, StreamStartReport,
+};
 use serde::Deserialize;
 
 use crate::engine::{as_ref, remember_error, EngineInner, EngineSlot, FerrousEngine};
@@ -169,6 +179,9 @@ pub(crate) struct OutputSlot {
     /// A stop was requested and the worker has not completed it yet. Prevents the start job and
     /// the stop job from both emitting `FERROUS_EV_OUTPUT_STOPPED`.
     stop_pending: bool,
+    /// The engine token of the current start: a stop cancels it, so a start still waiting for the
+    /// render thread aborts instead of completing and being torn down.
+    cancel: Option<StartCancel>,
     /// Bumped on every phase change; lets the status poll detect that it raced a worker.
     generation: u64,
 }
@@ -184,6 +197,7 @@ impl Default for OutputSlot {
             error: None,
             stop_from: None,
             stop_pending: false,
+            cancel: None,
             generation: 0,
         }
     }
@@ -241,6 +255,7 @@ impl OutputsState {
 }
 
 /// What a successful engine start produced.
+#[derive(Debug)]
 struct Started {
     target: String,
     path: Option<PathBuf>,
@@ -279,6 +294,8 @@ fn start_output(
                 slot.error = None;
                 slot.stop_from = None;
                 slot.stop_pending = false;
+                // A token the caller's Stop can cancel while this start is still in flight.
+                slot.cancel = Some(StartCancel::new());
                 previous
             }
             OutputPhase::Starting | OutputPhase::Running | OutputPhase::Stopping => {
@@ -323,6 +340,12 @@ fn stop_output(handle: &FerrousEngine, kind: OutputKind) -> FerrousCode {
             }
             OutputPhase::Running | OutputPhase::Starting => {
                 let previous = slot.clone();
+                // A start still waiting for the render thread (up to 3 s) is aborted now: the
+                // engine checks the token inside its waits, so the stop lands instead of queueing
+                // behind a start that would then be torn down anyway.
+                if let Some(cancel) = slot.cancel.take() {
+                    cancel.cancel();
+                }
                 slot.stop_from = Some(slot.phase);
                 slot.stop_pending = true;
                 slot.transition(OutputPhase::Stopping);
@@ -366,6 +389,14 @@ pub(crate) fn run_start_output(
     kind: OutputKind,
     session: Option<StreamSession>,
 ) {
+    // The reservation left a token the caller's stop can cancel while this start blocks.
+    let cancel = inner
+        .outputs
+        .lock()
+        .slot(kind)
+        .cancel
+        .clone()
+        .unwrap_or_default();
     let control = match inner.with_running(|engine| engine.control()) {
         Ok(control) => control,
         Err(code) => {
@@ -375,7 +406,7 @@ pub(crate) fn run_start_output(
             return;
         }
     };
-    let outcome = start_with_control(&control, kind, session);
+    let outcome = start_with_control(&control, kind, session, &cancel);
     finish_start(inner, kind, Some(&control), outcome);
 }
 
@@ -414,8 +445,8 @@ pub(crate) fn run_stop_output(inner: &EngineInner, kind: OutputKind) {
         }
     };
 
-    stop_with_control(&control, kind);
-    let elapsed = {
+    let stop = wait_for_stop(stop_with_control(&control, kind));
+    let (elapsed, error) = {
         let mut outputs = inner.outputs.lock();
         let slot = outputs.slot_mut(kind);
         if !slot.stop_pending {
@@ -423,10 +454,14 @@ pub(crate) fn run_stop_output(inner: &EngineInner, kind: OutputKind) {
             return;
         }
         slot.clear_activity(OutputPhase::Stopped, Instant::now());
-        slot.error = None;
-        slot.elapsed_secs()
+        // A finalise failure leaves the output stopped but tells the caller the file may be short;
+        // the STOPPED event carries the same message.
+        slot.error = stop
+            .err()
+            .map(|error| format!("finalising failed: {error}"));
+        (slot.elapsed_secs(), slot.error.clone())
     };
-    push_stopped_elapsed(inner, kind, elapsed);
+    push_stopped_elapsed_report(inner, kind, elapsed, error.as_deref());
 }
 
 /// Runs the engine's blocking start and maps its result to the FFI's completion shape.
@@ -434,10 +469,11 @@ fn start_with_control(
     control: &Control,
     kind: OutputKind,
     session: Option<StreamSession>,
+    cancel: &StartCancel,
 ) -> Result<Started, (FerrousCode, String)> {
     match kind {
         OutputKind::Record => control
-            .start_recording()
+            .start_recording_cancellable(cancel)
             .map(|path| Started {
                 target: path.display().to_string(),
                 path: Some(path),
@@ -447,23 +483,12 @@ fn start_with_control(
         OutputKind::Stream => {
             let session = session.unwrap_or_default();
             let target = session.display_target();
-            match control.start_streaming_as(&session.destinations, session.main) {
-                Ok(()) => Ok(Started {
-                    target,
-                    path: None,
-                    warning: None,
-                }),
-                // Extra destinations may have started while the main stream failed. The engine
-                // reports each failure as an engine event; the FFI state is still "running".
-                Err(error) if control.is_streaming() => Ok(Started {
-                    target,
-                    path: None,
-                    warning: Some(format!("partially started: {error:#}")),
-                }),
+            match control.start_streaming_report(&session.destinations, session.main, cancel) {
+                Ok(report) => started_stream(target, report),
                 Err(error) => Err((FERROUS_E_ENGINE, format!("{error:#}"))),
             }
         }
-        OutputKind::Replay => match control.start_replay() {
+        OutputKind::Replay => match control.start_replay_cancellable(cancel) {
             Ok(()) => Ok(Started {
                 target: "replay buffer".to_string(),
                 path: None,
@@ -477,7 +502,7 @@ fn start_with_control(
             }),
             Err(error) => Err((FERROUS_E_ENGINE, format!("{error:#}"))),
         },
-        OutputKind::Vcam => match control.start_virtual_camera() {
+        OutputKind::Vcam => match control.start_virtual_camera_cancellable(cancel) {
             Ok(()) => Ok(Started {
                 target: "Ferrous Studio Virtual Camera".to_string(),
                 path: None,
@@ -490,6 +515,35 @@ fn start_with_control(
             }),
             Err(error) => Err((FERROUS_E_ENGINE, format!("{error:#}"))),
         },
+    }
+}
+
+/// Turns the engine's per-destination report into the FFI's start result.
+///
+/// Anything live keeps the output `running`; the failures are named in the warning so the shell can
+/// show which destination is missing. Nothing live is a start failure whose message names each one.
+fn started_stream(
+    target: String,
+    report: StreamStartReport,
+) -> Result<Started, (FerrousCode, String)> {
+    if report.any_live() {
+        let failures = report.failures();
+        Ok(Started {
+            target,
+            path: None,
+            warning: (!failures.is_empty())
+                .then(|| format!("partially started: {}", failures.join("; "))),
+        })
+    } else if report.is_empty() {
+        Err((
+            FERROUS_E_ENGINE,
+            "no stream destination was configured".to_string(),
+        ))
+    } else {
+        Err((
+            FERROUS_E_ENGINE,
+            format!("no stream started: {}", report.failures().join("; ")),
+        ))
     }
 }
 
@@ -518,11 +572,13 @@ fn finish_start(
     };
 
     if stop_requested {
-        // The user asked to stop before the start returned: do not leave the output running.
-        if let Some(control) = control {
-            stop_with_control(control, kind);
-        }
-        let (target, path, elapsed) = {
+        // The user asked to stop before the start returned: do not leave the output running, and
+        // report the stop only once the engine has finalised it.
+        let stop_error = control
+            .map(|control| wait_for_stop(stop_with_control(control, kind)))
+            .and_then(Result::err);
+        let now = Instant::now();
+        let (target, path, elapsed, bytes, error) = {
             let mut outputs = inner.outputs.lock();
             let slot = outputs.slot_mut(kind);
             if slot.generation != previous_generation {
@@ -530,6 +586,7 @@ fn finish_start(
                 return;
             }
             slot.clear_activity(OutputPhase::Stopped, now);
+            slot.cancel = None;
             slot.error = None;
             if let Some((target, path, warning)) = started_snapshot {
                 slot.target = Some(target);
@@ -537,7 +594,18 @@ fn finish_start(
                 slot.started_at = Some(now);
                 slot.error = warning;
             }
-            (slot.target.clone(), slot.path.clone(), slot.elapsed_secs())
+            // Keep the stop's own failure even if the start had a warning.
+            if stop_error.is_some() {
+                slot.error = stop_error.clone();
+            }
+            let bytes = slot.path.as_deref().and_then(file_size);
+            (
+                slot.target.clone(),
+                slot.path.clone(),
+                slot.elapsed_secs(),
+                bytes,
+                slot.error.clone(),
+            )
         };
         inner.events.push(QueuedEvent::output_stopped(
             kind.id(),
@@ -547,6 +615,8 @@ fn finish_start(
                 .map(|path| path.display().to_string())
                 .as_deref(),
             elapsed,
+            bytes,
+            error.as_deref(),
         ));
         return;
     }
@@ -567,6 +637,7 @@ fn finish_start(
                 slot.error = started.warning.clone();
                 slot.stop_from = None;
                 slot.stop_pending = false;
+                slot.cancel = None;
                 (started.target.clone(), started.warning.clone())
             };
             inner.events.push(QueuedEvent::output_started(
@@ -590,6 +661,7 @@ fn finish_start(
                 }
                 slot.clear_activity(OutputPhase::Failed, now);
                 slot.error = Some(message.clone());
+                slot.cancel = None;
             }
             inner.remember_error(format!("could not start {}: {message}", kind.as_str()));
             inner.events.push(QueuedEvent::output_failed(
@@ -603,13 +675,41 @@ fn finish_start(
     }
 }
 
-fn stop_with_control(control: &Control, kind: OutputKind) {
+/// Requests the engine's stop for one output and hands back its completion.
+fn stop_with_control(control: &Control, kind: OutputKind) -> StopCompletion {
     match kind {
         OutputKind::Record => control.stop_recording(),
         OutputKind::Stream => control.stop_streaming(),
         OutputKind::Replay => control.stop_replay(),
         OutputKind::Vcam => control.stop_virtual_camera(),
     }
+}
+
+/// How long the worker waits for a stop to finalise before reporting it as timed out.
+///
+/// The engine bounds its own stop (FFmpeg gets 15 s to flush, then is killed; a stop can cover the
+/// main output plus destinations or the two replay buffers), so this is only a backstop against a
+/// finaliser thread that never reports.
+const STOP_COMPLETION_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Waits for an engine stop on the handle's worker thread. `OUTPUT_STOPPED` is emitted only after
+/// this returns, so a `stopped` snapshot means the file/connection is closed.
+fn wait_for_stop(completion: StopCompletion) -> Result<(), String> {
+    match completion.recv_timeout(STOP_COMPLETION_TIMEOUT) {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(format!("{error:#}")),
+        // Timed out or the finaliser thread vanished: report a stop that could not be confirmed
+        // rather than pretending the file was finalised.
+        Err(_) => Err(format!(
+            "the output could not be confirmed stopped within {} s",
+            STOP_COMPLETION_TIMEOUT.as_secs()
+        )),
+    }
+}
+
+/// Size of a finished recording, once FFmpeg has closed it.
+fn file_size(path: &std::path::Path) -> Option<u64> {
+    std::fs::metadata(path).ok().map(|metadata| metadata.len())
 }
 
 /// Emits a stopped event for a slot that is already in `Stopped`.
@@ -619,11 +719,22 @@ fn push_stopped(handle: &FerrousEngine, kind: OutputKind) {
 }
 
 fn push_stopped_elapsed(inner: &EngineInner, kind: OutputKind, elapsed: f64) {
+    let error = inner.outputs.lock().slot(kind).error.clone();
+    push_stopped_elapsed_report(inner, kind, elapsed, error.as_deref());
+}
+
+fn push_stopped_elapsed_report(
+    inner: &EngineInner,
+    kind: OutputKind,
+    elapsed: f64,
+    error: Option<&str>,
+) {
     let (target, path) = {
         let outputs = inner.outputs.lock();
         let slot = outputs.slot(kind);
         (slot.target.clone(), slot.path.clone())
     };
+    let bytes = path.as_deref().and_then(file_size);
     inner.events.push(QueuedEvent::output_stopped(
         kind.id(),
         kind.as_str(),
@@ -632,6 +743,8 @@ fn push_stopped_elapsed(inner: &EngineInner, kind: OutputKind, elapsed: f64) {
             .map(|path| path.display().to_string())
             .as_deref(),
         elapsed,
+        bytes,
+        error,
     ));
 }
 
@@ -760,29 +873,32 @@ fn reconcile_dead_outputs(inner: &EngineInner, view: &EngineView) {
     }
 }
 
-/// Builds one output's status object. `live` and `vcam` are the engine's counters when available.
+/// Builds one output's status object from the engine's live counters.
+///
+/// `live` is the engine's own [`OutputStatus`] for this output (record, stream, replay or vcam), so
+/// elapsed time, frames and bytes all come from the engine while it runs; the slot only freezes the
+/// active span for a stopped output. `bytes` is an override for a recording whose file size on disk
+/// is the authoritative figure. `vcam` supplies the camera's connected flag.
 fn slot_json(
     slot: &OutputSlot,
     live: Option<&OutputStatus>,
     vcam: Option<(bool, u64)>,
     bytes: Option<u64>,
 ) -> serde_json::Value {
-    let (frames, skipped, bitrate, speed, reconnecting) = match live {
+    let (frames, skipped, bitrate, speed, reconnecting, written) = match live {
         Some(status) => (
             status.frames_written,
             status.frames_skipped,
             status.bitrate_kbps,
             status.speed,
             status.reconnecting,
+            status.bytes_written,
         ),
-        None => (0, 0, 0.0, 0.0, false),
+        None => (0, 0, 0.0, 0.0, false, 0),
     };
-    let (frames, connected) = match vcam {
-        Some((connected, frames)) => (frames, connected),
-        None => (frames, false),
-    };
-    // The engine measures elapsed time from the output's own start; prefer it while running and
-    // fall back to the FFI timestamp when the engine is busy or the output is replay/vcam.
+    let connected = vcam.is_some_and(|(connected, _)| connected);
+    // The engine measures elapsed from the output's own start while it runs; a stopped slot keeps
+    // the span it observed (there is no output left to ask).
     let elapsed = live
         .filter(|status| status.active)
         .map(|status| status.elapsed.as_secs_f64())
@@ -795,7 +911,9 @@ fn slot_json(
         "elapsed_secs": elapsed,
         "frames": frames,
         "frames_skipped": skipped,
-        "bytes": bytes,
+        // Every output reports a byte count: the file size for a recording that finished, the
+        // engine's own counter otherwise, 0 before anything was written.
+        "bytes": bytes.unwrap_or(written),
         "bitrate_kbps": bitrate,
         "speed": speed,
         "reconnecting": reconnecting,
@@ -833,8 +951,9 @@ pub unsafe extern "C" fn ferrous_record_start(
     })
 }
 
-/// Stops recording. The file is finalised asynchronously; completion is
-/// `FERROUS_EV_OUTPUT_STOPPED` and finalisation errors arrive as engine events.
+/// Stops recording. The file is finalised asynchronously; `FERROUS_EV_OUTPUT_STOPPED` arrives only
+/// after FFmpeg has closed it (the payload carries the final `bytes`, and `error` when finalising
+/// failed).
 ///
 /// # Safety
 /// `handle` must be live.
@@ -1014,9 +1133,11 @@ pub unsafe extern "C" fn ferrous_vcam_stop(handle: *mut FerrousEngine) {
 ///
 /// The object has `engine_state` plus `record`, `stream`, `replay`, `vcam` and `link` entries.
 /// Each output entry has `state` (`stopped`/`starting`/`running`/`stopping`/`failed`), `active`,
-/// `target`, `path`, `elapsed_secs`, `frames`, `frames_skipped`, `bytes` (recording file size when
-/// known; `null` for outputs the engine does not measure), `bitrate_kbps`, `speed`,
-/// `reconnecting`, `connected` and `error`. `link` is an array of running Ferrous Link senders.
+/// `target`, `path`, `elapsed_secs`, `frames`, `frames_skipped`, `bytes`, `bitrate_kbps`, `speed`,
+/// `reconnecting`, `connected` and `error`. `elapsed_secs`, `frames` and `bytes` come from the
+/// engine for every output while it runs (the engine's own clock and counters, not the FFI's);
+/// `bytes` is the file size on disk for a recording whose path is known. `link` is an array of
+/// running Ferrous Link senders.
 ///
 /// This is a cheap poll: it uses `try_lock`, so it never waits for a synchronous settings apply.
 /// It also reconciles an output the engine already ended on its own and emits
@@ -1060,8 +1181,8 @@ pub unsafe extern "C" fn ferrous_outputs_get_json(
             record_bytes,
         );
         let stream = slot_json(&outputs.stream, Some(&view.status.streaming), None, None);
-        let replay = slot_json(&outputs.replay, None, None, None);
-        let vcam = slot_json(&outputs.vcam, None, view.vcam, None);
+        let replay = slot_json(&outputs.replay, Some(&view.status.replay), None, None);
+        let vcam = slot_json(&outputs.vcam, Some(&view.status.vcam), view.vcam, None);
 
         let json = serde_json::json!({
             "engine_state": view.state,
@@ -1187,5 +1308,87 @@ mod tests {
         assert_eq!(value["state"], "running");
         assert_eq!(value["active"], true);
         assert_eq!(value["bytes"], 1024);
+    }
+
+    /// While an output runs, elapsed/frames/bytes are the engine's, not the FFI's clock or guesses:
+    /// the slot's own timestamps are deliberately far off and must not be used.
+    #[test]
+    fn a_running_output_reports_the_engine_counters() {
+        let mut slot = OutputSlot::default();
+        slot.transition(OutputPhase::Running);
+        slot.started_at = Some(Instant::now() - std::time::Duration::from_secs(300));
+        let status = OutputStatus {
+            active: true,
+            elapsed: std::time::Duration::from_millis(7_500),
+            frames_written: 225,
+            frames_skipped: 2,
+            bytes_written: 4_194_304,
+            bitrate_kbps: 6_000.0,
+            speed: 1.0,
+            reconnecting: false,
+        };
+        let value = slot_json(&slot, Some(&status), None, None);
+        assert_eq!(value["elapsed_secs"], 7.5);
+        assert_eq!(value["frames"], 225);
+        assert_eq!(value["frames_skipped"], 2);
+        assert_eq!(value["bytes"], 4_194_304);
+        assert_eq!(value["bitrate_kbps"], 6_000.0);
+    }
+
+    /// A stopped output has no engine status left, so it keeps the frozen span and reports 0 bytes
+    /// rather than `null` (the schema says bytes is a counter, not an optional).
+    #[test]
+    fn a_stopped_output_keeps_its_frozen_span_and_reports_zero_bytes() {
+        let mut slot = OutputSlot::default();
+        slot.transition(OutputPhase::Running);
+        slot.started_at = Some(Instant::now() - std::time::Duration::from_secs(4));
+        slot.clear_activity(OutputPhase::Stopped, Instant::now());
+        let value = slot_json(&slot, Some(&OutputStatus::default()), None, None);
+        assert!(value["elapsed_secs"].as_f64().unwrap() >= 4.0);
+        assert_eq!(value["bytes"], 0);
+        assert_eq!(value["frames"], 0);
+        assert_eq!(value["state"], "stopped");
+    }
+
+    /// The stream report keeps a partial session `running`, names the destination that failed in the
+    /// warning, and fails the start only when nothing is live.
+    #[test]
+    fn a_stream_report_names_the_destination_that_failed() {
+        use ferrous_engine::{DestinationReport, StreamStartReport};
+
+        let partial = StreamStartReport {
+            main: Some(Ok(())),
+            destinations: vec![
+                DestinationReport {
+                    name: "Vertical".to_string(),
+                    result: Ok(()),
+                },
+                DestinationReport {
+                    name: "Backup".to_string(),
+                    result: Err("needs this session's server URL and stream key".to_string()),
+                },
+            ],
+        };
+        let started = started_stream("rtmp://ingest/live".to_string(), partial)
+            .expect("one destination is live, so the start succeeded");
+        let warning = started.warning.expect("a partial start warns");
+        assert!(warning.contains("Backup"), "{warning}");
+        assert!(!warning.contains("Vertical"), "{warning}");
+
+        let none_live = StreamStartReport {
+            main: Some(Err("connection refused".to_string())),
+            destinations: vec![DestinationReport {
+                name: "Vertical".to_string(),
+                result: Err("no server URL".to_string()),
+            }],
+        };
+        let failed = started_stream("target".to_string(), none_live).unwrap_err();
+        assert_eq!(failed.0, FERROUS_E_ENGINE);
+        assert!(
+            failed.1.contains("main: connection refused"),
+            "{}",
+            failed.1
+        );
+        assert!(failed.1.contains("Vertical: no server URL"), "{}", failed.1);
     }
 }
