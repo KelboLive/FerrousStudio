@@ -671,7 +671,12 @@ Item {
                     anchors.right: parent.right
                     anchors.top: parent.top
                     active: root.field.kind === "list"
-                    source: active ? "SettingsListField.qml" : ""
+                    // `settings.hotkeys` gets the chord editor (Record / Clear /
+                    // Add); every other list keeps the generic record cards.
+                    source: active
+                            ? (root.path === "hotkeys" ? "HotkeyListField.qml"
+                                                       : "SettingsListField.qml")
+                            : ""
                     onLoaded: {
                         item.field = root.field
                         item.path = root.path

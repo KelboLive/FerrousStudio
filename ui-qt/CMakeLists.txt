@@ -143,6 +143,7 @@ set(FERROUS_QML_FILES
     FirstRunDialog.qml
     SettingsField.qml
     SettingsListField.qml
+    HotkeyListField.qml
     SettingsDragSpin.qml
     StatsPanel.qml
     PerformancePanel.qml

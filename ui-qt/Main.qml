@@ -101,6 +101,12 @@ ApplicationWindow {
     property int verifyHotkeyId: 0
     property int verifyHotkeyReplayId: 0
     property string verifyHotkeySceneBefore: ""
+    // --verify hotkey editor: the engine hotkeys array before the Apply test,
+    // the chord captured through the editor path, and the Apply sub-step.
+    property string verifyHotkeyOriginal: ""
+    property string verifyHotkeyCaptured: ""
+    property int verifyHotkeyApplyPhase: 0
+    property int verifyHotkeyApplyId: 0
     // --verify vertical canvas: the scene item whose placement is moved/applied.
     property real verifyVerticalId: 0
     // --verify remote control: the port the server bound on port 0, so the
@@ -3275,6 +3281,59 @@ ApplicationWindow {
                 console.log("[verify] hotkeys default:", hotkeysBridge.registrationCount,
                             "registration(s) | chord:", hotkeysBridge.defaultChord,
                             "|", hotkeysBridge.statusText)
+                // ---- Hotkey editor: chord capture --------------------------
+                // These calls go through decideCapture(), the same function
+                // the application event filter feeds real key presses into.
+                // The candidate list is what the editor would write.
+                {
+                    const captureRows = JSON.stringify([
+                        { "keys": "Ctrl+Alt+Shift+F9", "action": "switch_scene",
+                          "scene": "Main Scene" },
+                        { "keys": "Ctrl+Alt+Shift+F10", "action": "toggle_replay_buffer" }
+                    ])
+                    hotkeysBridge.beginCapture(1, captureRows)
+                    const ignored = hotkeysBridge.captureKeyForVerify(Qt.Key_Shift,
+                                                                      Qt.ShiftModifier)
+                    console.log("[verify] hotkeys capture modifier-only:", ignored.outcome,
+                                "| capturing:", hotkeysBridge.capturing)
+                    const cancelled = hotkeysBridge.captureKeyForVerify(Qt.Key_Escape, 0)
+                    console.log("[verify] hotkeys capture escape:", cancelled.outcome,
+                                "| capturing:", hotkeysBridge.capturing)
+                    hotkeysBridge.beginCapture(1, captureRows)
+                    const chord = hotkeysBridge.captureKeyForVerify(
+                                      Qt.Key_F8, Qt.ControlModifier | Qt.ShiftModifier
+                                      | Qt.AltModifier)
+                    console.log("[verify] hotkeys capture chord:", chord.outcome, "|",
+                                chord.canonical, "| capturing:", hotkeysBridge.capturing)
+                    root.verifyHotkeyCaptured = chord.canonical
+                    const storedRows = JSON.parse(
+                                           hotkeysBridge.hotkeysWithKeys(captureRows, 1,
+                                                                         chord.canonical))
+                    console.log("[verify] hotkeys capture stored:", storedRows[1].keys,
+                                "| action kept:", storedRows[1].action)
+                    hotkeysBridge.beginCapture(1, captureRows)
+                    const duplicate = hotkeysBridge.captureKeyForVerify(
+                                          Qt.Key_F9, Qt.ControlModifier | Qt.ShiftModifier
+                                          | Qt.AltModifier)
+                    console.log("[verify] hotkeys capture duplicate:", duplicate.outcome,
+                                "|", duplicate.message,
+                                "| capturing:", hotkeysBridge.capturing)
+                    hotkeysBridge.cancelCapture()
+                    hotkeysBridge.beginCapture(1, captureRows)
+                    const numpad = hotkeysBridge.captureKeyForVerify(
+                                       Qt.Key_5, Qt.KeypadModifier | Qt.ControlModifier)
+                    console.log("[verify] hotkeys capture numpad:", numpad.outcome, "|",
+                                numpad.canonical)
+                    hotkeysBridge.beginCapture(1, captureRows)
+                    const media = hotkeysBridge.captureKeyForVerify(Qt.Key_MediaPlay, 0)
+                    console.log("[verify] hotkeys capture media:", media.outcome, "|",
+                                media.canonical)
+                    hotkeysBridge.beginCapture(1, captureRows)
+                    const f24 = hotkeysBridge.captureKeyForVerify(Qt.Key_F24,
+                                                                  Qt.ControlModifier)
+                    console.log("[verify] hotkeys capture f24:", f24.outcome, "|",
+                                f24.canonical)
+                }
                 // The OBS import case replaced the scene fixture, so add one
                 // harmless scene for the synthetic switch and remove it again.
                 root.verifyHotkeySceneBefore = engineBridge.activeSceneName
@@ -3377,23 +3436,98 @@ ApplicationWindow {
                 }
                 break
             case 182:
-                // Empty settings with defaults off: zero registrations.
-                hotkeysBridge.setDefaultsEnabled(false)
-                hotkeysBridge.loadSettings(JSON.stringify({
-                    "hotkeys": [],
-                    "soundboard": { "pads": [] }
-                }))
-                console.log("[verify] hotkeys empty after reload:",
-                            hotkeysBridge.registrationCount, "registrations")
-                // Restore the engine document (and its first-run default), and
-                // release the chord reserved for the "another app holds it" case.
+                // ---- Hotkey editor: Clear + Apply through the document -----
+                // The helpers are the ones the QML buttons call; the write goes
+                // through configBridge and Apply, never a side channel. Phases
+                // re-enter this case (verifyStep = 181) while an apply is in
+                // flight, exactly like the Settings evidence cases.
+                if (root.verifyHotkeyApplyPhase === 0) {
+                    // Empty settings with defaults off: zero registrations.
+                    hotkeysBridge.setDefaultsEnabled(false)
+                    hotkeysBridge.loadSettings(JSON.stringify({
+                        "hotkeys": [],
+                        "soundboard": { "pads": [] }
+                    }))
+                    console.log("[verify] hotkeys empty after reload:",
+                                hotkeysBridge.registrationCount, "registrations")
+                    root.verifyHotkeyOriginal =
+                        JSON.stringify(configBridge.value("hotkeys") || [])
+                    const rowJson = JSON.stringify({ "action": "toggle_recording" })
+                    const doc = hotkeysBridge.hotkeysWithRow("[]", rowJson,
+                                                             root.verifyHotkeyCaptured)
+                    const accepted = configBridge.verifySetValue("hotkeys",
+                                                                 JSON.parse(doc))
+                    console.log("[verify] hotkeys apply row:", root.verifyHotkeyCaptured,
+                                "| set:", accepted,
+                                "| errors:", configBridge.errorCount,
+                                "| canApply:", configBridge.canApply)
+                    const queued = configBridge.apply()
+                    console.log("[verify] hotkeys apply queued:", queued,
+                                "| state:", configBridge.applyState)
+                    root.verifyHotkeyApplyPhase = 1
+                    root.verifyWaitTicks = 0
+                    root.verifyStep = 181
+                    break
+                }
+                if (configBridge.busy && root.verifyWaitTicks < 30) {
+                    root.verifyWaitTicks += 1
+                    root.verifyStep = 181
+                    console.log("[verify] hotkeys apply waiting:", configBridge.applyState)
+                    break
+                }
+                root.verifyWaitTicks = 0
+                if (root.verifyHotkeyApplyPhase === 1) {
+                    root.verifyHotkeyApplyId = hotkeysBridge.firstRegisteredId
+                    console.log("[verify] hotkeys apply persisted:",
+                                configBridge.applyState,
+                                "| dirty:", configBridge.dirty,
+                                "| registered:", hotkeysBridge.registrationCount,
+                                "| chord:", hotkeysBridge.bindings.length > 0
+                                           ? hotkeysBridge.bindings[0].canonical : "-",
+                                "| id:", root.verifyHotkeyApplyId)
+                    // Clear: the same transform the Clear button uses.
+                    const currentRows = configBridge.value("hotkeys") || []
+                    const cleared = hotkeysBridge.hotkeysWithoutRow(
+                                        JSON.stringify(currentRows), 0)
+                    const clearedSet = configBridge.verifySetValue("hotkeys",
+                                                                   JSON.parse(cleared))
+                    console.log("[verify] hotkeys clear row:", cleared,
+                                "| set:", clearedSet,
+                                "| errors:", configBridge.errorCount)
+                    configBridge.apply()
+                    root.verifyHotkeyApplyPhase = 2
+                    root.verifyStep = 181
+                    break
+                }
+                if (root.verifyHotkeyApplyPhase === 2) {
+                    console.log("[verify] hotkeys clear applied:",
+                                configBridge.applyState,
+                                "| registered:", hotkeysBridge.registrationCount,
+                                "| old id", root.verifyHotkeyApplyId,
+                                "still registered:",
+                                hotkeysBridge.isRegisteredId(root.verifyHotkeyApplyId))
+                    // Put the engine document back before the restore pass.
+                    const restored = root.verifyHotkeyOriginal !== ""
+                                     ? JSON.parse(root.verifyHotkeyOriginal) : []
+                    const restoredSet = configBridge.verifySetValue("hotkeys", restored)
+                    console.log("[verify] hotkeys restore:", root.verifyHotkeyOriginal,
+                                "| set:", restoredSet)
+                    configBridge.apply()
+                    root.verifyHotkeyApplyPhase = 3
+                    root.verifyStep = 181
+                    break
+                }
+                // Phase 3: the document is back; release the chord reserved for
+                // the "another app holds it" case and reload from the engine.
+                console.log("[verify] hotkeys restore applied:", configBridge.applyState,
+                            "| dirty:", configBridge.dirty)
                 console.log("[verify] hotkeys release:",
                             hotkeysBridge.reserveChordForVerify("Ctrl+Alt+Shift+F11", false))
                 hotkeysBridge.setDefaultsEnabled(true)
                 console.log("[verify] hotkeys reload from engine:",
                             hotkeysBridge.loadFromEngine(), "|", hotkeysBridge.statusText,
                             "|", hotkeysBridge.registrationCount, "registered")
-                // The Settings window renders the same read-only list.
+                // The Settings window renders the same list with the editor.
                 settingsDialog.openDialog()
                 settingsDialog.selectTab("hotkeys")
                 console.log("[verify] hotkeys settings:", settingsDialog.visible,

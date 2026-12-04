@@ -6,9 +6,11 @@
 #include <QCoreApplication>
 #include <QDebug>
 #include <QDir>
+#include <QEvent>
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonParseError>
+#include <QKeyEvent>
 #include <QSet>
 #include <QWindow>
 
@@ -76,8 +78,13 @@ HotkeysBridge::HotkeysBridge(EngineBridge *engine, ControlsBridge *controls, QOb
     m_clock.start();
     loadLibrary();
     loadActionCatalog();
-    if (QCoreApplication::instance() != nullptr)
+    if (QCoreApplication::instance() != nullptr) {
         QCoreApplication::instance()->installNativeEventFilter(this);
+        // Capture needs application-wide key/mouse delivery: the Settings
+        // popup owns focus, but a click anywhere must cancel and every key
+        // must reach the capture before a text field or shortcut sees it.
+        QCoreApplication::instance()->installEventFilter(this);
+    }
 
     if (m_engine != nullptr) {
         connect(m_engine, &EngineBridge::statusChanged, this, [this]() {
@@ -100,8 +107,10 @@ HotkeysBridge::~HotkeysBridge()
     clearRegistrations();
     if (m_hwnd != nullptr && m_reservedVerifyVk != 0)
         UnregisterHotKey(static_cast<HWND>(m_hwnd), m_reservedVerifyId);
-    if (QCoreApplication::instance() != nullptr)
+    if (QCoreApplication::instance() != nullptr) {
         QCoreApplication::instance()->removeNativeEventFilter(this);
+        QCoreApplication::instance()->removeEventFilter(this);
+    }
 }
 
 bool HotkeysBridge::available() const
@@ -284,6 +293,7 @@ void HotkeysBridge::loadActionCatalog()
     if (error.error != QJsonParseError::NoError || !document.isObject())
         return;
     const QJsonArray actions = document.object().value(QStringLiteral("actions")).toArray();
+    m_actionCatalog = actions;
     for (const QJsonValue &value : actions) {
         const QJsonObject action = value.toObject();
         const QString id = action.value(QStringLiteral("id")).toString();
@@ -512,6 +522,540 @@ bool HotkeysBridge::validateChord(const QString &text, QJsonObject *normalized,
         *warnings = object.value(QStringLiteral("warnings")).toArray();
     return true;
 }
+
+// Qt key -> the crate's key name (the W3C-style name lower-cased). `keypad`
+// comes from Qt::KeypadModifier, which Qt adds to every numpad key press and
+// which QKeySequence::toString() drops; capturing from the event is why the
+// numpad survives here. Returns false for keys this shell cannot register
+// (F25..F35, media keys outside the table, dead keys).
+QString HotkeysBridge::qtKeyName(int key, bool keypad, bool *ok)
+{
+    if (ok != nullptr)
+        *ok = true;
+
+    if (key >= Qt::Key_A && key <= Qt::Key_Z)
+        return QString(QChar(QLatin1Char('a' + (key - Qt::Key_A))));
+    if (key >= Qt::Key_F1 && key <= Qt::Key_F24)
+        return QStringLiteral("f") + QString::number(key - Qt::Key_F1 + 1);
+
+    if (keypad) {
+        if (key >= Qt::Key_0 && key <= Qt::Key_9)
+            return QStringLiteral("numpad")
+                + QChar(QLatin1Char('0' + (key - Qt::Key_0)));
+        switch (key) {
+        case Qt::Key_Plus: return QStringLiteral("numpadadd");
+        case Qt::Key_Minus: return QStringLiteral("numpadsubtract");
+        case Qt::Key_Asterisk: return QStringLiteral("numpadmultiply");
+        case Qt::Key_Slash: return QStringLiteral("numpaddivide");
+        case Qt::Key_Period:
+        case Qt::Key_Comma:
+        case Qt::Key_Delete: return QStringLiteral("numpaddecimal");
+        case Qt::Key_Enter:
+        case Qt::Key_Return: return QStringLiteral("numpadenter");
+        case Qt::Key_Equal: return QStringLiteral("numpadequal");
+        default: break;
+        }
+    } else {
+        if (key >= Qt::Key_0 && key <= Qt::Key_9)
+            return QString(QChar(QLatin1Char('0' + (key - Qt::Key_0))));
+    }
+
+    // Shifted punctuation: Qt reports the character produced by the layout, so
+    // Shift+; arrives as Key_Colon. Map it back to the physical key and keep
+    // Shift in the chord, which is exactly what RegisterHotKey will register.
+    static const QHash<int, QString> table = {
+        { Qt::Key_Space, QStringLiteral("space") },
+        { Qt::Key_Tab, QStringLiteral("tab") },
+        { Qt::Key_Backspace, QStringLiteral("backspace") },
+        { Qt::Key_Escape, QStringLiteral("escape") },
+        { Qt::Key_Return, QStringLiteral("enter") },
+        { Qt::Key_Enter, QStringLiteral("enter") },
+        { Qt::Key_Delete, QStringLiteral("delete") },
+        { Qt::Key_Insert, QStringLiteral("insert") },
+        { Qt::Key_Home, QStringLiteral("home") },
+        { Qt::Key_End, QStringLiteral("end") },
+        { Qt::Key_PageUp, QStringLiteral("pageup") },
+        { Qt::Key_PageDown, QStringLiteral("pagedown") },
+        { Qt::Key_Up, QStringLiteral("arrowup") },
+        { Qt::Key_Down, QStringLiteral("arrowdown") },
+        { Qt::Key_Left, QStringLiteral("arrowleft") },
+        { Qt::Key_Right, QStringLiteral("arrowright") },
+        { Qt::Key_CapsLock, QStringLiteral("capslock") },
+        { Qt::Key_NumLock, QStringLiteral("numlock") },
+        { Qt::Key_ScrollLock, QStringLiteral("scrolllock") },
+        { Qt::Key_Print, QStringLiteral("printscreen") },
+        { Qt::Key_SysReq, QStringLiteral("printscreen") },
+        { Qt::Key_Pause, QStringLiteral("pause") },
+        { Qt::Key_Menu, QStringLiteral("contextmenu") },
+        { Qt::Key_QuoteLeft, QStringLiteral("backquote") },
+        { Qt::Key_AsciiTilde, QStringLiteral("backquote") },
+        { Qt::Key_Minus, QStringLiteral("minus") },
+        { Qt::Key_Underscore, QStringLiteral("minus") },
+        { Qt::Key_Equal, QStringLiteral("equal") },
+        { Qt::Key_Plus, QStringLiteral("equal") },
+        { Qt::Key_BracketLeft, QStringLiteral("bracketleft") },
+        { Qt::Key_BraceLeft, QStringLiteral("bracketleft") },
+        { Qt::Key_BracketRight, QStringLiteral("bracketright") },
+        { Qt::Key_BraceRight, QStringLiteral("bracketright") },
+        { Qt::Key_Backslash, QStringLiteral("backslash") },
+        { Qt::Key_Bar, QStringLiteral("backslash") },
+        { Qt::Key_Semicolon, QStringLiteral("semicolon") },
+        { Qt::Key_Colon, QStringLiteral("semicolon") },
+        { Qt::Key_Apostrophe, QStringLiteral("quote") },
+        { Qt::Key_QuoteDbl, QStringLiteral("quote") },
+        { Qt::Key_Comma, QStringLiteral("comma") },
+        { Qt::Key_Less, QStringLiteral("comma") },
+        { Qt::Key_Period, QStringLiteral("period") },
+        { Qt::Key_Greater, QStringLiteral("period") },
+        { Qt::Key_Slash, QStringLiteral("slash") },
+        { Qt::Key_Question, QStringLiteral("slash") },
+        { Qt::Key_1, QStringLiteral("1") },
+        { Qt::Key_Exclam, QStringLiteral("1") },
+        { Qt::Key_2, QStringLiteral("2") },
+        { Qt::Key_At, QStringLiteral("2") },
+        { Qt::Key_3, QStringLiteral("3") },
+        { Qt::Key_NumberSign, QStringLiteral("3") },
+        { Qt::Key_4, QStringLiteral("4") },
+        { Qt::Key_Dollar, QStringLiteral("4") },
+        { Qt::Key_5, QStringLiteral("5") },
+        { Qt::Key_Percent, QStringLiteral("5") },
+        { Qt::Key_6, QStringLiteral("6") },
+        { Qt::Key_AsciiCircum, QStringLiteral("6") },
+        { Qt::Key_7, QStringLiteral("7") },
+        { Qt::Key_Ampersand, QStringLiteral("7") },
+        { Qt::Key_8, QStringLiteral("8") },
+        { Qt::Key_Asterisk, QStringLiteral("8") },
+        { Qt::Key_9, QStringLiteral("9") },
+        { Qt::Key_ParenLeft, QStringLiteral("9") },
+        { Qt::Key_0, QStringLiteral("0") },
+        { Qt::Key_ParenRight, QStringLiteral("0") },
+        { Qt::Key_MediaPlay, QStringLiteral("mediaplaypause") },
+        { Qt::Key_MediaTogglePlayPause, QStringLiteral("mediaplaypause") },
+        { Qt::Key_MediaStop, QStringLiteral("mediastop") },
+        { Qt::Key_MediaNext, QStringLiteral("mediatracknext") },
+        { Qt::Key_MediaPrevious, QStringLiteral("mediatrackprevious") },
+        { Qt::Key_VolumeUp, QStringLiteral("audiovolumeup") },
+        { Qt::Key_VolumeDown, QStringLiteral("audiovolumedown") },
+        { Qt::Key_VolumeMute, QStringLiteral("audiovolumemute") },
+        { Qt::Key_Back, QStringLiteral("browserback") },
+        { Qt::Key_Forward, QStringLiteral("browserforward") },
+        { Qt::Key_Refresh, QStringLiteral("browserrefresh") },
+        { Qt::Key_HomePage, QStringLiteral("browserhome") },
+        { Qt::Key_Favorites, QStringLiteral("browserfavorites") },
+        { Qt::Key_Search, QStringLiteral("browsersearch") },
+        { Qt::Key_LaunchMail, QStringLiteral("launchmail") },
+        { Qt::Key_LaunchMedia, QStringLiteral("launchmediaselect") },
+    };
+    const auto it = table.constFind(key);
+    if (it == table.constEnd()) {
+        if (ok != nullptr)
+            *ok = false;
+        return QString();
+    }
+    return it.value();
+}
+
+QString HotkeysBridge::joinIssues(const QJsonArray &issues)
+{
+    QStringList messages;
+    for (const QJsonValue &value : issues) {
+        const QString text = value.toObject().value(QStringLiteral("message")).toString();
+        if (!text.isEmpty())
+            messages << text;
+    }
+    return messages.join(QStringLiteral("; "));
+}
+
+HotkeysBridge::CaptureDecision HotkeysBridge::decideCapture(int row, const QString &hotkeysJson,
+                                                             int key, int modifiers) const
+{
+    CaptureDecision decision;
+
+    // Escape is the cancel key, never a binding (the crate would accept it as
+    // a bare key, but a capture field that cannot be left is worse).
+    if (key == Qt::Key_Escape) {
+        decision.outcome = CaptureDecision::Cancel;
+        return decision;
+    }
+    // A modifier on its own is not a chord. Wait for the real key.
+    if (key == Qt::Key_Control || key == Qt::Key_Shift || key == Qt::Key_Alt
+        || key == Qt::Key_AltGr || key == Qt::Key_Meta) {
+        decision.outcome = CaptureDecision::Ignore;
+        return decision;
+    }
+    if (key == 0 || key == Qt::Key_unknown) {
+        decision.outcome = CaptureDecision::Ignore;
+        return decision;
+    }
+
+    const bool keypad = (modifiers & Qt::KeypadModifier) != 0;
+    bool known = false;
+    const QString keyName = qtKeyName(key, keypad, &known);
+    if (!known || keyName.isEmpty()) {
+        decision.outcome = CaptureDecision::Reject;
+        decision.message = QStringLiteral(
+            "This key cannot be registered as a global hotkey in this shell. "
+            "Pick a letter, digit, F1-F24, numpad, navigation, media or punctuation key.");
+        return decision;
+    }
+
+    QStringList parts;
+    if ((modifiers & Qt::ControlModifier) != 0)
+        parts << QStringLiteral("Ctrl");
+    if ((modifiers & Qt::ShiftModifier) != 0)
+        parts << QStringLiteral("Shift");
+    if ((modifiers & Qt::AltModifier) != 0)
+        parts << QStringLiteral("Alt");
+    if ((modifiers & Qt::MetaModifier) != 0)
+        parts << QStringLiteral("Meta");
+    parts << keyName;
+
+    return resolveChordText(row, hotkeysJson, parts.join(QLatin1Char('+')));
+}
+
+HotkeysBridge::CaptureDecision HotkeysBridge::resolveChordText(int row,
+                                                               const QString &hotkeysJson,
+                                                               const QString &text) const
+{
+    CaptureDecision decision;
+    if (text.trimmed().isEmpty()) {
+        decision.outcome = CaptureDecision::Ignore;
+        return decision;
+    }
+
+    // format (via parseChord) gives the canonical text; parseChord also proves
+    // this shell has a Windows virtual-key mapping for the key.
+    const Chord parsed = parseChord(text);
+    if (!parsed.ok) {
+        decision.outcome = CaptureDecision::Reject;
+        decision.message = parsed.error;
+        return decision;
+    }
+    decision.canonical = parsed.canonical;
+
+    QJsonObject normalized;
+    QJsonArray errors;
+    QJsonArray warnings;
+    QString validationError;
+    if (!validateChord(parsed.canonical, &normalized, &errors, &warnings, &validationError)) {
+        decision.outcome = CaptureDecision::Reject;
+        decision.message = validationError;
+        return decision;
+    }
+    if (!errors.isEmpty()) {
+        decision.outcome = CaptureDecision::Reject;
+        decision.message = joinIssues(errors);
+        return decision;
+    }
+    decision.warnings = warnings;
+
+    // Conflict check against the candidate list, through the same crate call
+    // the registration panel uses. The row's keys are replaced with the
+    // candidate chord so a chord another row already holds is refused before
+    // it is ever stored (or registered).
+    if (m_conflictsFn != nullptr && m_stringFree != nullptr) {
+        QJsonArray candidate;
+        const QJsonDocument document = QJsonDocument::fromJson(hotkeysJson.toUtf8());
+        if (document.isArray()) {
+            candidate = document.array();
+        } else if (!m_bindingsJson.isEmpty()) {
+            candidate = QJsonDocument::fromJson(m_bindingsJson.toUtf8()).array();
+        }
+
+        if (row >= 0) {
+            QJsonObject object;
+            if (row < candidate.size())
+                object = candidate.at(row).toObject();
+            object.insert(QStringLiteral("keys"), parsed.canonical);
+            if (row < candidate.size()) {
+                candidate.replace(row, object);
+            } else {
+                while (candidate.size() < row)
+                    candidate.append(QJsonObject());
+                candidate.append(object);
+            }
+        }
+
+        const QString candidateJson = compact(candidate);
+        char *raw = nullptr;
+        const qint32 code = m_conflictsFn(candidateJson.toUtf8().constData(),
+                                          m_padsJson.toUtf8().constData(), &raw);
+        if (code != FERROUS_HOTKEYS_OK || raw == nullptr) {
+            // The check itself failed: refuse rather than store an unchecked
+            // chord. `conflicts_json` is a pure function, so this is a real
+            // FFI/JSON failure, not a user mistake.
+            decision.outcome = CaptureDecision::Reject;
+            decision.message = QStringLiteral("conflict check failed: %1")
+                                   .arg(takeLastError());
+            if (raw != nullptr)
+                m_stringFree(raw);
+            return decision;
+        }
+
+        const QJsonObject report =
+            QJsonDocument::fromJson(QByteArray(raw)).object();
+        m_stringFree(raw);
+        decision.conflictsJson = QString::fromUtf8(
+            QJsonDocument(report).toJson(QJsonDocument::Compact));
+
+        QStringList conflicts;
+        const QJsonArray problems = report.value(QStringLiteral("problems")).toArray();
+        for (const QJsonValue &value : problems) {
+            const QJsonObject problem = value.toObject();
+            const QString severity = problem.value(QStringLiteral("severity")).toString();
+            bool mentionsRow = false;
+            if (row < 0) {
+                // No row to look for: a check-only call is about this chord.
+                mentionsRow = problem.value(QStringLiteral("chord")).toString()
+                    == parsed.canonical;
+            }
+            const QJsonArray problemRows = problem.value(QStringLiteral("rows")).toArray();
+            for (const QJsonValue &rowValue : problemRows) {
+                const QJsonObject problemRow = rowValue.toObject();
+                if (problemRow.value(QStringLiteral("source")).toString()
+                        == QLatin1String("hotkeys")
+                    && problemRow.value(QStringLiteral("index")).toInt(-1) == row) {
+                    mentionsRow = true;
+                    break;
+                }
+            }
+            if (!mentionsRow)
+                continue;
+            const QString message = problem.value(QStringLiteral("message")).toString();
+            if (severity == QLatin1String("error")) {
+                if (!message.isEmpty())
+                    conflicts << message;
+            } else if (!message.isEmpty()) {
+                decision.warnings.append(problem);
+            }
+        }
+
+        // `rows[].status` is the crate's per-row verdict. A row that is an
+        // error here must not be stored even if no problem mentioned it.
+        if (conflicts.isEmpty()) {
+            for (const QJsonValue &value : report.value(QStringLiteral("rows")).toArray()) {
+                const QJsonObject reportRow = value.toObject();
+                if (reportRow.value(QStringLiteral("source")).toString()
+                        == QLatin1String("hotkeys")
+                    && reportRow.value(QStringLiteral("index")).toInt(-1) == row
+                    && reportRow.value(QStringLiteral("status")).toString()
+                        == QLatin1String("error")) {
+                    conflicts << QStringLiteral("the chord conflicts with another binding");
+                }
+            }
+        }
+
+        if (!conflicts.isEmpty()) {
+            decision.outcome = CaptureDecision::Reject;
+            decision.message = conflicts.join(QStringLiteral("; "));
+            return decision;
+        }
+    }
+
+    decision.outcome = CaptureDecision::Accept;
+    return decision;
+}
+
+QVariantMap HotkeysBridge::decisionMap(const CaptureDecision &decision)
+{
+    QVariantMap out;
+    switch (decision.outcome) {
+    case CaptureDecision::Ignore: out.insert(QStringLiteral("outcome"), QStringLiteral("ignore")); break;
+    case CaptureDecision::Cancel: out.insert(QStringLiteral("outcome"), QStringLiteral("cancel")); break;
+    case CaptureDecision::Reject: out.insert(QStringLiteral("outcome"), QStringLiteral("reject")); break;
+    case CaptureDecision::Accept: out.insert(QStringLiteral("outcome"), QStringLiteral("accept")); break;
+    }
+    out.insert(QStringLiteral("ok"), decision.outcome == CaptureDecision::Accept);
+    out.insert(QStringLiteral("canonical"), decision.canonical);
+    out.insert(QStringLiteral("message"), decision.message);
+    QStringList warnings;
+    for (const QJsonValue &value : decision.warnings) {
+        const QString text = value.toObject().value(QStringLiteral("message")).toString();
+        if (!text.isEmpty())
+            warnings << text;
+    }
+    out.insert(QStringLiteral("warnings"), warnings);
+    out.insert(QStringLiteral("warning"), warnings.join(QStringLiteral("; ")));
+    out.insert(QStringLiteral("conflictsJson"), decision.conflictsJson);
+    return out;
+}
+
+QVariantMap HotkeysBridge::handleCaptureKey(int key, int modifiers)
+{
+    if (!m_capturing)
+        return {};
+
+    const int row = m_captureRow;
+    const CaptureDecision decision = decideCapture(row, m_captureHotkeysJson, key, modifiers);
+    QVariantMap out = decisionMap(decision);
+    out.insert(QStringLiteral("row"), row);
+
+    if (decision.outcome == CaptureDecision::Ignore)
+        return out;
+
+    if (decision.outcome == CaptureDecision::Reject) {
+        qInfo().noquote() << "[hotkeys] capture rejected row=" << row << "|"
+                          << decision.message;
+        emit captureRejected(row, decision.message);
+        return out;
+    }
+
+    m_capturing = false;
+    m_captureRow = -1;
+    m_captureHotkeysJson.clear();
+
+    if (decision.outcome == CaptureDecision::Cancel) {
+        qInfo().noquote() << "[hotkeys] capture cancelled row=" << row;
+        emit captureCancelled(row);
+    } else {
+        qInfo().noquote() << "[hotkeys] captured row=" << row << "|"
+                          << decision.canonical;
+        emit chordCaptured(row, decision.canonical);
+    }
+    emit captureChanged();
+    return out;
+}
+
+void HotkeysBridge::beginCapture(int row, const QString &hotkeysJson)
+{
+    if (!available()) {
+        setLastError(QStringLiteral("hotkey FFI unavailable; chord capture is disabled"));
+        emit statusChanged();
+        return;
+    }
+    if (m_capturing)
+        cancelCapture();
+    m_captureRow = row;
+    m_captureHotkeysJson = hotkeysJson;
+    m_capturing = true;
+    qInfo().noquote() << "[hotkeys] capture begin row=" << row;
+    emit captureChanged();
+}
+
+void HotkeysBridge::cancelCapture()
+{
+    if (!m_capturing)
+        return;
+    const int row = m_captureRow;
+    m_capturing = false;
+    m_captureRow = -1;
+    m_captureHotkeysJson.clear();
+    qInfo().noquote() << "[hotkeys] capture cancelled row=" << row;
+    emit captureCancelled(row);
+    emit captureChanged();
+}
+
+QVariantMap HotkeysBridge::captureKeyForVerify(int key, int modifiers)
+{
+    if (!m_verifyMode) {
+        qWarning().noquote() << "[hotkeys] captureKeyForVerify ignored outside verify mode";
+        return {};
+    }
+    return handleCaptureKey(key, modifiers);
+}
+
+QVariantMap HotkeysBridge::resolveChord(const QString &chord, const QString &hotkeysJson,
+                                        int row) const
+{
+    return decisionMap(resolveChordText(row, hotkeysJson, chord));
+}
+
+QVariantList HotkeysBridge::hotkeyActions() const
+{
+    QVariantList out;
+    out.reserve(m_actionCatalog.size());
+    for (const QJsonValue &value : m_actionCatalog)
+        out.append(value.toObject().toVariantMap());
+    return out;
+}
+
+QString HotkeysBridge::hotkeyActionLabel(const QString &actionId) const
+{
+    return m_actionLabels.value(actionId, prettifyAction(actionId));
+}
+
+QString HotkeysBridge::hotkeysWithKeys(const QString &hotkeysJson, int row,
+                                       const QString &keys) const
+{
+    const QJsonDocument document = QJsonDocument::fromJson(hotkeysJson.toUtf8());
+    if (!document.isArray())
+        return QString();
+    QJsonArray rows = document.array();
+    if (row < 0 || row >= rows.size())
+        return QString();
+    QJsonObject object = rows.at(row).toObject();
+    object.insert(QStringLiteral("keys"), keys);
+    rows.replace(row, object);
+    return compact(rows);
+}
+
+QString HotkeysBridge::hotkeysWithoutRow(const QString &hotkeysJson, int row) const
+{
+    const QJsonDocument document = QJsonDocument::fromJson(hotkeysJson.toUtf8());
+    if (!document.isArray())
+        return QString();
+    QJsonArray rows = document.array();
+    if (row < 0 || row >= rows.size())
+        return QString();
+    rows.removeAt(row);
+    return compact(rows);
+}
+
+QString HotkeysBridge::hotkeysWithRow(const QString &hotkeysJson, const QString &actionJson,
+                                      const QString &keys) const
+{
+    const QJsonDocument document = QJsonDocument::fromJson(hotkeysJson.toUtf8());
+    if (!document.isArray())
+        return QString();
+    const QJsonDocument actionDocument = QJsonDocument::fromJson(actionJson.toUtf8());
+    if (!actionDocument.isObject())
+        return QString();
+
+    QJsonObject object = actionDocument.object();
+    if (object.value(QStringLiteral("action")).toString().isEmpty())
+        return QString();
+    object.insert(QStringLiteral("keys"), keys);
+    QJsonArray rows = document.array();
+    rows.append(object);
+    return compact(rows);
+}
+
+bool HotkeysBridge::eventFilter(QObject *watched, QEvent *event)
+{
+    Q_UNUSED(watched)
+    if (!m_capturing || event == nullptr)
+        return false;
+
+    switch (event->type()) {
+    case QEvent::ShortcutOverride:
+        // Swallow the shortcut decision while capturing; the KeyPress below is
+        // where the chord is actually read (handling both would process it
+        // twice).
+        return true;
+    case QEvent::KeyPress: {
+        const auto *keyEvent = static_cast<QKeyEvent *>(event);
+        if (keyEvent->isAutoRepeat())
+            return true;
+        // The event is always swallowed while capturing so a chord never types
+        // into a field or activates a focused button.
+        handleCaptureKey(keyEvent->key(), static_cast<int>(keyEvent->modifiers()));
+        return true;
+    }
+    case QEvent::MouseButtonPress:
+        // Clicking anywhere (including another row's Record button) cancels;
+        // the click itself is still delivered so the new target works.
+        cancelCapture();
+        return false;
+    case QEvent::ApplicationDeactivate:
+    case QEvent::WindowDeactivate:
+        cancelCapture();
+        return false;
+    default:
+        break;
+    }
+    return false;
+}
+
 
 void HotkeysBridge::setWindow(QWindow *window)
 {

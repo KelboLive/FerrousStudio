@@ -17,6 +17,7 @@
 
 class EngineBridge;
 class ControlsBridge;
+class QEvent;
 class QWindow;
 
 // Global hotkeys for the Qt shell.
@@ -76,6 +77,15 @@ class HotkeysBridge final : public QObject, public QAbstractNativeEventFilter
     Q_PROPERTY(int repeatsIgnored READ repeatsIgnored NOTIFY statusChanged)
     Q_PROPERTY(int firstRegisteredId READ firstRegisteredId NOTIFY bindingsChanged)
 
+    // ---- chord capture (Settings → Hotkeys → Record) ----------------------
+    // While `capturing` is true the bridge consumes key presses application
+    // wide: a non-modifier key becomes a chord, Escape cancels, a modifier on
+    // its own is ignored, and any mouse press or window deactivation cancels.
+    // Nothing is written here; QML stores the accepted canonical text in the
+    // Settings document and Apply is still the only path to the engine.
+    Q_PROPERTY(bool capturing READ capturing NOTIFY captureChanged)
+    Q_PROPERTY(int captureRow READ captureRow NOTIFY captureChanged)
+
 public:
     explicit HotkeysBridge(EngineBridge *engine, ControlsBridge *controls,
                            QObject *parent = nullptr);
@@ -99,6 +109,8 @@ public:
     QString lastTriggerText() const { return m_lastTriggerText; }
     int repeatsIgnored() const { return m_repeatsIgnored; }
     int firstRegisteredId() const;
+    bool capturing() const { return m_capturing; }
+    int captureRow() const { return m_captureRow; }
 
     // Registration target. The main window is registered once it exists; a
     // load that happened before it is applied here.
@@ -122,6 +134,34 @@ public:
     // registrations for an empty list.
     Q_INVOKABLE void setDefaultsEnabled(bool enabled);
 
+    // ---- Settings editor: capture + document helpers ----------------------
+    // `hotkeysJson` is the *candidate* settings.hotkeys array (the row being
+    // edited already included; for a new row it is appended by the caller), so
+    // the conflict check sees unsaved edits. The bridge never writes settings.
+    Q_INVOKABLE void beginCapture(int row, const QString &hotkeysJson);
+    Q_INVOKABLE void cancelCapture();
+    // Format + validate + conflict-check one chord against a candidate list.
+    // `row` is the index being edited, or -1 for "is this chord free?".
+    Q_INVOKABLE QVariantMap resolveChord(const QString &chord,
+                                         const QString &hotkeysJson,
+                                         int row = -1) const;
+    // The action catalog (`ferrous_hotkeys_actions_json`), one map per action.
+    Q_INVOKABLE QVariantList hotkeyActions() const;
+    Q_INVOKABLE QString hotkeyActionLabel(const QString &actionId) const;
+    // Pure array transforms used by the editor (and the evidence run): keep
+    // every field the crate persisted, only touch what the operation names.
+    Q_INVOKABLE QString hotkeysWithKeys(const QString &hotkeysJson, int row,
+                                        const QString &keys) const;
+    Q_INVOKABLE QString hotkeysWithoutRow(const QString &hotkeysJson, int row) const;
+    Q_INVOKABLE QString hotkeysWithRow(const QString &hotkeysJson,
+                                       const QString &actionJson,
+                                       const QString &keys) const;
+
+    // Evidence-only: feed a synthetic key through the same decision function
+    // the application event filter calls (no QKeyEvent needed). Returns the
+    // decision map; a rejected chord leaves capture active.
+    Q_INVOKABLE QVariantMap captureKeyForVerify(int key, int modifiers);
+
     Q_INVOKABLE bool loadSettings(const QString &settingsJson);
     Q_INVOKABLE bool loadFromEngine();
     Q_INVOKABLE void unregisterAll();
@@ -141,9 +181,18 @@ signals:
     void soundboardPadRequested(const QString &padId, const QString &mode, bool pressed);
     void stopAllSoundsRequested();
 
+    // Chord capture. `row` is the index in settings.hotkeys the caller passed
+    // to beginCapture (a new row uses its future index). `canonical` is the
+    // crate's canonical text and is the only form the editor stores.
+    void captureChanged();
+    void chordCaptured(int row, const QString &canonical);
+    void captureRejected(int row, const QString &message);
+    void captureCancelled(int row);
+
 protected:
     bool nativeEventFilter(const QByteArray &eventType, void *message,
                            qintptr *result) override;
+    bool eventFilter(QObject *watched, QEvent *event) override;
 
 private:
     struct Binding {
@@ -177,6 +226,15 @@ private:
         QString error;
     };
 
+    struct CaptureDecision {
+        enum Outcome { Ignore, Cancel, Reject, Accept };
+        Outcome outcome = Ignore;
+        QString canonical;
+        QString message;
+        QJsonArray warnings;
+        QString conflictsJson;
+    };
+
     using AbiVersionFn = quint32 (*)();
     using VersionStringFn = const char *(*)();
     using LastErrorFn = const char *(*)();
@@ -198,6 +256,14 @@ private:
     Chord parseChord(const QString &text) const;
     bool validateChord(const QString &text, QJsonObject *normalized, QJsonArray *errors,
                        QJsonArray *warnings, QString *error) const;
+    CaptureDecision decideCapture(int row, const QString &hotkeysJson, int key,
+                                  int modifiers) const;
+    CaptureDecision resolveChordText(int row, const QString &hotkeysJson,
+                                     const QString &text) const;
+    QVariantMap handleCaptureKey(int key, int modifiers);
+    static QVariantMap decisionMap(const CaptureDecision &decision);
+    static QString qtKeyName(int key, bool keypad, bool *ok);
+    static QString joinIssues(const QJsonArray &issues);
     QString takeLastError() const;
     void setLastError(const QString &error);
     void updateStatus();
@@ -233,6 +299,7 @@ private:
 
     QHash<QString, QString> m_actionLabels;
     QHash<QString, QString> m_actionParams; // first param name per action, for logs
+    QJsonArray m_actionCatalog;
 
     QVector<Binding> m_bindings;
     QHash<quint32, int> m_idToBinding;
@@ -251,6 +318,10 @@ private:
     int m_invalidCount = 0;
     int m_nextId = 1;
     int m_repeatsIgnored = 0;
+
+    bool m_capturing = false;
+    int m_captureRow = -1;
+    QString m_captureHotkeysJson;
 
     QElapsedTimer m_clock;
     QHash<quint32, qint64> m_lastDispatch;

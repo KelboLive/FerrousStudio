@@ -1140,11 +1140,12 @@ Popup {
                         }
 
                         // ---- Registration & conflicts (read-only, bridge) ----
-                        // The schema tab above edits settings.hotkeys. This
-                        // panel shows what the shell actually parsed, validated,
-                        // conflict-checked and registered (plus pad hotkeys and
-                        // the built-in default). Chord capture is the remaining
-                        // editor step; the list stays the source of truth.
+                        // The schema tab above edits settings.hotkeys with the
+                        // chord editor (Record/Clear/Add in HotkeyListField).
+                        // This panel shows what the shell actually parsed,
+                        // validated, conflict-checked and registered (plus pad
+                        // hotkeys and the built-in default). Apply is the only
+                        // path that changes registrations.
                         Column {
                             width: parent.width
                             visible: !settingsDialog.searching && settingsDialog.hotkeysTab
@@ -1208,11 +1209,11 @@ Popup {
 
                                     Text {
                                         width: parent.width
-                                        text: "The list above comes from the config schema and applies with Apply. This panel "
-                                              + "is read-only: settings.hotkeys and the Soundboard pad hotkeys are validated "
-                                              + "and conflict-checked by ferrous_hotkeys_ffi.dll, then registered with Windows. "
-                                              + "Chord capture (press the keys instead of typing them) is the remaining editor "
-                                              + "step; until then type the chord in the Keys field."
+                                        text: "The list above edits settings.hotkeys: Record captures the next chord, "
+                                              + "Clear unbinds a row, Add binding picks an action from the hotkey catalog. "
+                                              + "Everything applies with Apply; this panel is the read-only result of "
+                                              + "ferrous_hotkeys_ffi.dll validating and conflict-checking the document, "
+                                              + "then the shell registering it with Windows."
                                         color: Theme.muted
                                         font.family: Theme.uiFont
                                         font.pixelSize: 9

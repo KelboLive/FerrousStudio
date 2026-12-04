@@ -2495,8 +2495,9 @@ or temp clip is created by a verify run.
 ## Settings window (generated from the config schema)
 
 `SettingsDialog.qml` is the 8-tab Settings window (720×560), generated at
-runtime from `ferrous.config.schema/1`; its Hotkeys tab also carries a
-shell-owned read-only registration/conflict panel (see “Global hotkeys”). It is an in-window QML `Popup` in the
+runtime from `ferrous.config.schema/1`; its Hotkeys tab carries the chord
+editor (Record/Clear/Add binding) and a shell-owned read-only
+registration/conflict panel (see “Global hotkeys”). It is an in-window QML `Popup` in the
 main window's overlay layer: no KDDW dock, no native child HWND and no schema
 bump. **View → Settings…** or **Ctrl+,** opens it; **Setup & Benchmark…** sits
 next to it in the same menu.
@@ -2632,9 +2633,10 @@ the real module.
   disclosure open (encoder preset, keyframe, B-frames, custom FFmpeg args).
 - `68-settings-link-list.png` — the generated Ferrous Link list editor with one
   record (target/codec objects, PIN secret, add/remove).
-- `94-settings-hotkeys.png` — the schema-generated Hotkeys list plus the
-  shell-owned read-only Registration & conflicts panel: parsed bindings,
-  source/registration state, conflict and OS-failure text.
+- `94-settings-hotkeys.png` — the schema-generated Hotkeys tab with the chord
+  editor (Record / Clear / Delete / Add binding) plus the shell-owned read-only
+  Registration & conflicts panel: parsed bindings, source/registration state,
+  conflict and OS-failure text.
 
 The log also records: 8 tabs / 64 fields / schema id / ABI; the live document
 source; a value edit making the window dirty followed by Revert restoring it;
@@ -2962,23 +2964,47 @@ cannot be bound through this model yet (the crate owns the action enum).
 - Engine action refused (not running, replay not started, scene missing): the
   trigger line reads `not run` with the reason; nothing is swallowed.
 
-### Settings window: existing list + a read-only registration panel
+### Settings window: the chord editor + registration panel
 
-This pass deliberately chose the smaller option the task allowed for editing.
-The Settings window already has the config-service **Hotkeys** tab: a generated
-list of `settings.hotkeys` records (Keys text, Action enum, then the action's
-Scene/Source/Mixer-channel field). That list applies through the normal
-Settings flow, and a successful apply re-registers the bindings on the next
-`settings_applied`.
+The Hotkeys tab renders `settings.hotkeys` with `HotkeyListField.qml`
+(`SettingsField` picks it for the `hotkeys` list; every other list keeps the
+generic record cards). Each row has:
 
-Below that list, on the same tab, the shell adds a **read-only Registration &
-conflicts** panel. It shows every binding the bridge parsed (including
-Soundboard pad hotkeys and the built-in default) with chord, action, source
-(`SETTINGS`/`PAD`/`BUILT-IN`), id, `REGISTERED`/`UNAVAILABLE`/`ERROR`/`WARNING`,
-the conflict message and the OS failure. It is read-only with an explicit note;
-**record-a-chord capture** (press the keys instead of typing `Ctrl+Shift+R`) is
-the remaining editor step. Apply never touches registrations directly: the
-engine's `settings_applied` event is the single trigger.
+- **Record** — starts a capture in `HotkeysBridge`. The bridge installs an
+  application event filter for the duration, so the next key press anywhere in
+  the window is the chord:
+  - modifier-only presses (`Ctrl`, `Shift`, `Alt`, `Meta`, `AltGr`) are ignored
+    and capture keeps waiting;
+  - `Escape` cancels; a mouse press or window deactivation also cancels;
+  - the Qt key plus `Qt::KeypadModifier` are mapped to the crate's key name
+    (`Key_F1..F24`, `A..Z`, `0..9`, numpad, navigation, media/volume, browser,
+    punctuation including the shifted spellings such as `Key_Colon` →
+    `Semicolon`), then `ferrous_hotkeys_format` produces the canonical text;
+  - `ferrous_hotkeys_validate` must accept it (reserved chords, unsupported
+    keys and malformed text are refused), and `ferrous_hotkeys_conflicts_json`
+    runs over the *candidate* array (the current document with the row's keys
+    replaced), so a chord another row or a pad already holds is refused with
+    the crate's message before anything is stored;
+  - a rejection stays inline on the row and capture keeps listening; a
+    modifier-only key or an invalid chord never reaches the document.
+- **Clear** — unbinds the row by removing it (Apply then unregisters it). The
+  config schema requires a chord on every hotkey row (`keys_required`), so
+  "clear" removes the row: the document stays valid and Apply is never blocked
+  by an empty keys field.
+- **Delete** — the same row removal with the generic wording.
+- **+ Add binding** — a popup whose action list comes from
+  `ferrous_hotkeys_actions_json` (`listed_in_settings` plus the Soundboard
+  `play_sound` row). The popup renders the parameter pickers the catalog
+  declares (`scene`, `source`, `mixer_channel`, `soundboard_pad`) and has its
+  own Record button, so a new row is only appended with a canonical chord.
+
+The action/scene/source/channel fields still render through `SettingsField`, so
+enum options and visibility stay schema-driven. Every change writes the whole
+array through `configBridge.setValue`; **Apply** is the only path to the engine,
+and the next `settings_applied` re-registers the set (old ids first). The
+**Registration & conflicts** panel below is read-only and shows the parsed,
+validated, conflict-checked and registered result, including pad hotkeys and
+the built-in default.
 
 ### Verify evidence
 
@@ -2987,6 +3013,14 @@ hotkeys: available | path: ...\ferrous_hotkeys_ffi.dll | ABI: 0x00010000 | defau
 [hotkeys] registered id= 1 | Ctrl+Shift+Alt+F12 -> toggle_recording (built-in default)
 qml: [verify] hotkeys empty: 0 registrations | bindings: 0 | conflicts: 0 | invalid: 0
 qml: [verify] hotkeys default: 1 registration(s) | chord: Ctrl+Alt+Shift+F12
+qml: [verify] hotkeys capture modifier-only: ignore | capturing: true
+qml: [verify] hotkeys capture escape: cancel | capturing: false
+qml: [verify] hotkeys capture chord: accept | Ctrl+Shift+Alt+F8 | capturing: false
+qml: [verify] hotkeys capture stored: Ctrl+Shift+Alt+F8 | action kept: toggle_replay_buffer
+qml: [verify] hotkeys capture duplicate: reject | Ctrl+Shift+Alt+F9 is bound more than once. Only the first binding will work. | capturing: true
+qml: [verify] hotkeys capture numpad: accept | Ctrl+Numpad5
+qml: [verify] hotkeys capture media: accept | MediaPlayPause
+qml: [verify] hotkeys capture f24: accept | Ctrl+F24
 [hotkeys] (verify) reserved Ctrl+Shift+Alt+F11 for another application
 [hotkeys] registered id= 3 | Ctrl+Shift+Alt+F9 -> switch_scene
 [hotkeys] registered id= 4 | Ctrl+Shift+Alt+F10 -> toggle_replay_buffer
@@ -2998,26 +3032,30 @@ qml: [verify] hotkeys rows: Ctrl+Shift+Alt+F9 error id=3 ; Ctrl+Shift+Alt+F9 err
 qml: [verify] hotkeys dispatch result: Main -> Hotkey Verify | match: true | repeats ignored: 1
 qml: [verify] hotkeys reload: 1 registered | scene switch id 3 still registered: false
 qml: [verify] hotkeys empty after reload: 0 registrations
+qml: [verify] hotkeys apply row: Ctrl+Shift+Alt+F8 | set: true | errors: 0 | canApply: true
+qml: [verify] hotkeys apply queued: true | state: applying
+qml: [verify] hotkeys apply persisted: applied | dirty: false | registered: 1 | chord: Ctrl+Shift+Alt+F8 | id: 7
+qml: [verify] hotkeys clear row: [] | set: true | errors: 0
+qml: [verify] hotkeys clear applied: applied | registered: 0 | old id 7 still registered: false
+qml: [verify] hotkeys restore: [] | set: true
+qml: [verify] hotkeys restore applied: applied | dirty: false
 qml: [verify] hotkeys release: true
 qml: [verify] hotkeys reload from engine: true | 1 registered
 qml: [verify] hotkeys settings: true | tab: hotkeys | rows: 1 | registered: 1
 ```
 
-The `94-settings-hotkeys.png` screenshot is captured while the list shows the
-restored built-in binding (`registered: 1`). Both `--verify` and
-`--verify-restore` exit 0 with zero QML warnings.
+The `94-settings-hotkeys.png` screenshot is captured after the restore, with the
+registration panel showing the built-in binding (`registered: 1`) and the chord
+editor above it. Both `--verify` and `--verify-restore` exit 0 with zero QML
+warnings.
 
-`94-settings-hotkeys.png` shows the read-only list in the Settings window.
+`94-settings-hotkeys.png` shows the chord editor (Record / Clear / Delete /
+Add binding) and the registration panel in the Settings window.
 `--verify-restore` exercises the same first-run default because the reloaded
 engine document still has no recording binding.
 
 ### What remains for hotkeys
 
-- **Chord capture.** The Hotkeys list is editable through the config schema
-  (Keys text field + Apply), and the bridge panel is read-only. A
-  record-a-chord field (built from `QKeyEvent` into `{modifiers, key}`, run
-  through `validate`, stored as `normalized.canonical`) and a Clear button are
-  the remaining editor step; the FFI already supports it.
 - **Per-release actions (Soundboard Hold pads).** `RegisterHotKey` has no
   key-up. A Hold pad pressed by a global hotkey is a one-shot today; true
   press/release needs a low-level keyboard hook (or `GetAsyncKeyState` polling
@@ -3027,9 +3065,9 @@ engine document still has no recording binding.
   bridge reports both as `not run` instead of ignoring them.
 - **Virtual camera.** `HotkeyAction` has no vcam variant; adding one is a crate
   change (out of scope for `ui-qt/**`).
-- **Packaging.** CMake stages `ferrous_hotkeys_ffi.dll` next to the exe, but
-  `tools/package-qt.ps1` is outside this task's file ownership, so it does not
-  yet require/stage/assert this DLL. Wiring it follows the existing FFI lines.
+- **Packaging.** CMake stages `ferrous_hotkeys_ffi.dll` next to the exe, and
+  `tools/package-qt.ps1` requires, stages, load-asserts and log-checks it like the
+  other FFI DLLs (`tools/check-payload-parity.ps1` keeps the four lists in sync).
 - **Pad model source.** The bridge registers `settings.soundboard.pads[].hotkey`
   (the engine/egui model), while the Qt Soundboard dock still persists its own
   local `soundboard-pads.json`. A pad hotkey reaches the dock only when the pad

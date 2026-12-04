@@ -757,7 +757,7 @@ Each row names the library that exists and the panel that does not.
 | Vertical canvas editor | `Settings → Video → Vertical canvas` sets the size, but there is no Vertical dock or per-scene vertical placement editor. |
 | Studio Mode, transitions, projector, multiview output | Not implemented. The Multiview dock is configuration only. |
 | Remote control (obs-websocket) | Settings fields exist; the server is not started by this shell. |
-| Hotkeys | The list editor exists in Settings; this shell does not register global hotkeys. |
+| Hotkeys | The Hotkeys tab records chords (Record/Clear/Add binding), validates and conflict-checks them, and registers them with Windows; Hold-pad release still needs a low-level hook. |
 | Soundboard audio | Pads log and persist but play nothing; no file picker, no global hotkeys. |
 | VST3 as an insert | Plugin hosting and editing only; no audio routing, no filter picker. |
 | Audio solo | The engine has a global solo and the ABI exposes it; the mixer bridge and strip do not call it (the strip menu text is stale). |
