@@ -66,6 +66,46 @@ accessibility/DPI pass, and a package + soak.** The items below are post-beta ev
 **Rule for the owner:** if a bullet in §6 or the release note is not in the left table of §1.1,
 it is a bug in the note, not a feature.
 
+### 1.3 The egui shell is in maintenance (soft freeze, owner decision 2026-12-04)
+
+`app/` is the shipping 1.1.x egui shell. From this date it receives **fixes only**; the Qt shell is
+the next release. The freeze exists because a second UI doubles the cost of every feature and lets
+the two shells drift (per-source audio existed in egui and not Qt, persistence in neither,
+Qt-only preview read-backs). Freezing is a rule for the future, not a judgement on the past: the
+only `app/` work in the last release cycle was three idle/pointer repaints and 23 lines of
+mechanical compile fixes for shared engine changes.
+
+**Allowed in `app/` — each one must say which bullet it uses in the commit message:**
+
+1. Crash, hang, data-loss or security fixes.
+2. A regression in capture, encode, output, audio or Link parity with the engine.
+3. Hardware compatibility (driver, device loss, DPI on a display the owner can name).
+4. **Mechanical** updates forced by a shared change: a new `SourceConfig` field, a new
+   `EngineEvent` arm, a renamed symbol. Pattern-matching exhaustiveness and field defaults, no new
+   behaviour.
+5. A build fix that keeps `cargo check --workspace` green.
+
+**Not allowed:** new panels, new settings or schema fields, new source kinds, styling or design
+tokens, navigation changes, new hotkeys, and performance work that is not a regression.
+
+**How it is enforced:** a change touching `app/` that does not name one of the five bullets above
+does not merge. Mechanical fixes (4) should be the smallest edit that compiles; "while I am here"
+additions are a feature and belong in Qt.
+
+**What the freeze does not stop:** the engine, capture, encoders, outputs, Link, audio, plugins,
+the OBS host and the whole `ferrous-ffi` surface keep moving for both shells. A shared change still
+lands once and must keep the egui consumer compiling. Freezing the shell does not freeze the
+product.
+
+**Cost, stated plainly:** 1.1.x users stop getting features and keep getting fixes; the gaps egui
+closes today (its mixer is more complete) must be closed in Qt, not in egui; and the release note
+needs one sentence saying so, or testers will keep asking why two builds behave differently.
+
+**Exit:** the freeze lifts when the Qt shell reaches the P0 set in
+[PARITY-MATRIX.md](PARITY-MATRIX.md) (persistence → source editor → per-source audio) **and** a
+packaged Qt beta passes the 30-minute soak, or when the owner says so in writing. Until then, an
+`app/` feature task is a scheduling error, not a scope debate.
+
 ## 2. Pre-flight checklist
 
 Run in this order from the repository root, on the machine that will produce the artifacts.

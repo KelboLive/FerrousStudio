@@ -24,7 +24,8 @@ engine-backed Scenes/Sources/Properties/Controls/Mixer/Stats/Performance/Filters
 dock, Soundboard (stub audio), TikTok + live-chat docks with a secure hand-off, a VST3 dock that
 embeds the plugin's own editor, a schematic vertical canvas editor, obs-websocket remote control,
 global hotkey registration, first-run migration and the Setup/Pre-flight/OBS-import/diagnostics
-dialogs. Shipping 1.1.x stays egui until Qt parity.
+dialogs. Shipping 1.1.x stays egui until Qt parity, and since 2026-12-04 that shell is in **soft
+maintenance**: fixes only, no new features (`BETA-RELEASE.md` §1.3).
 
 **Status-log caveat:** Appendix D and `BEYOND-OBS.md` §8 lag the commits (P1-2, B2 and B12 are
 still marked open); this page follows the commits and code comments.

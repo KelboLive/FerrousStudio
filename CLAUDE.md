@@ -72,6 +72,11 @@ cmake --build ui-qt\build
   without a measured product decision.
 - Nothing is published, tagged or signed without the owner's approval. Do not touch
   `release/` or `dist/` unless the task is packaging.
+- **The egui shell (`app/`) is in soft maintenance** (owner decision 2026-12-04,
+  `BETA-RELEASE.md` §1.3). Fixes only: crash/data-loss/security, a parity regression, hardware
+  compatibility, mechanical compile fixes for a shared engine/ABI change, and build fixes. No new
+  panels, settings, source kinds, styling, hotkeys or non-regression perf work — those go in Qt.
+  A change touching `app/` must name its exception in the commit message.
 - Commit messages explain the measured change. Update the task log/result line in the brief.
 
 ## Current queue (check REBUILD-PROGRESS for the live version)
@@ -103,6 +108,14 @@ of this and are rebuilt only when preparing a release.
   another tree, which shows up as phantom errors (functions that exist in the source reported missing).
   Give each worktree its own target dir; CMake needs `<tree>\target\release` for the DLLs, so point
   that one path at the main tree with a junction instead of sharing the cargo dir.
+- **Worktree admin dirs get pruned under us** (three times on 2026-12-04): `.git/worktrees/<name>`
+  disappears, the worktree's `.git` file points at nothing, and every `git` command in it fails with
+  `gitfile does not point to a valid repository`. **The working files are untouched** — only the link
+  is gone. `git worktree repair` does *not* fix it (it reads the broken file first). Rebuild the link
+  by hand: create `.git/worktrees/<name>/` holding `gitdir` = `<abs path>/.git`, `commondir` = `../..`,
+  `HEAD` = `ref: refs/heads/<branch>`, then `git -C <worktree> read-tree HEAD` to restore the index.
+  Check `git worktree list` before trusting a child agent's "committed" claim, and never `git add -A`
+  in someone else's worktree (their build dirs are not ignored yet).
 - **Beta scope (owner, 2026-12-04):** the beta is the merged P0 set + the OBS plugin UI + the
   accessibility/DPI pass + package/soak. Projector output, the transitions GPU mix pass, scene groups
   and studio mode's render half are post-beta and must not gate a release.
