@@ -1,7 +1,7 @@
 #requires -Version 5.1
 <#
 .SYNOPSIS
-    Check that every list of staged ferrous_*_ffi.dll files agrees.
+    Check that every list of staged payload files agrees.
 
 .DESCRIPTION
     The Qt payload is described in four places:
@@ -16,6 +16,9 @@
     Nothing used to compare them, so the installer guard silently kept checking
     ten of fifteen DLLs. This script extracts all six sets, maps cargo crate
     names to DLL names through the table below, and fails on any disagreement.
+    The non-FFI bundled binaries (ffmpeg.exe, ferrous_vcam.dll,
+    ferrous-obs-host.exe) are checked for the same three places: staged,
+    asserted and installer-guarded.
 
     Read-only: no writes, no cargo, no cmake, no network.
 
@@ -333,9 +336,11 @@ foreach ($list in $lists) {
 # ---------------------------------------------------------------------------
 # Bundled non-FFI binaries: the same three files must agree on them too.
 #
-# ffmpeg.exe is not a DLL and has no crate row, but a package missing it
-# installs a shell that records nothing (docs/FFMPEG-STRATEGY.md, option A), so
-# it gets the same drift check as the FFI list.
+# ffmpeg.exe, ferrous_vcam.dll (the virtual camera source) and
+# ferrous-obs-host.exe (the OBS plugin host) are not FFI DLLs and have no crate
+# row, but a package missing one installs a shell that cannot record, cannot
+# provide the virtual camera, or cannot run OBS plugin sources, so they get the
+# same drift check as the FFI list.
 # ---------------------------------------------------------------------------
 $bundled = @(
     @{
@@ -347,6 +352,32 @@ $bundled = @(
             @{ Path = 'tools/package-qt.ps1'; Pattern = 'Join-Path \$Staging ''ffmpeg\.exe''' },
             @{ Path = 'tools/package-qt.ps1'; Pattern = "Assert-StagedFile \`$Staging 'ffmpeg\.exe'" },
             @{ Path = 'installer/FerrousQt.iss'; Pattern = 'PayloadCheckDir \+ ''\\ffmpeg\.exe''' }
+        )
+    },
+    @{
+        # ferrous-vcam-source's cdylib, staged under the name the app and the
+        # Frame Server load. The installer registers it (installer/FerrousQt.iss).
+        Name       = 'ferrous_vcam.dll'
+        Package    = 'Join-Path \$Staging ''ferrous_vcam\.dll'''
+        Asserted   = "Assert-StagedFile \`$Staging 'ferrous_vcam\.dll'"
+        Guard      = 'PayloadCheckDir \+ ''\\ferrous_vcam\.dll'''
+        Files      = @(
+            @{ Path = 'tools/package-qt.ps1'; Pattern = 'Join-Path \$Staging ''ferrous_vcam\.dll''' },
+            @{ Path = 'tools/package-qt.ps1'; Pattern = "Assert-StagedFile \`$Staging 'ferrous_vcam\.dll'" },
+            @{ Path = 'installer/FerrousQt.iss'; Pattern = 'PayloadCheckDir \+ ''\\ferrous_vcam\.dll''' }
+        )
+    },
+    @{
+        # ferrous_obs::host_path() looks beside the exe, so it ships in the
+        # package root next to ferrous_qt.exe.
+        Name       = 'ferrous-obs-host.exe'
+        Package    = 'Join-Path \$Staging ''ferrous-obs-host\.exe'''
+        Asserted   = "Assert-StagedFile \`$Staging 'ferrous-obs-host\.exe'"
+        Guard      = 'PayloadCheckDir \+ ''\\ferrous-obs-host\.exe'''
+        Files      = @(
+            @{ Path = 'tools/package-qt.ps1'; Pattern = 'Join-Path \$Staging ''ferrous-obs-host\.exe''' },
+            @{ Path = 'tools/package-qt.ps1'; Pattern = "Assert-StagedFile \`$Staging 'ferrous-obs-host\.exe'" },
+            @{ Path = 'installer/FerrousQt.iss'; Pattern = 'PayloadCheckDir \+ ''\\ferrous-obs-host\.exe''' }
         )
     }
 )

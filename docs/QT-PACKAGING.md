@@ -23,6 +23,11 @@ To reuse an existing `ui-qt/build` instead of rebuilding:
 pwsh -File tools/package-qt.ps1 -SkipBuild
 ```
 
+`-SkipBuild` skips CMake only. The virtual camera source
+(`ferrous-vcam-source`) and the OBS plugin host (`ferrous-obs-host`) are built
+on demand when `target\release` lacks them, so a `-SkipBuild` run still produces
+a complete payload; the FFI DLLs are never built here.
+
 Defaults:
 
 | Parameter | Default |
@@ -72,6 +77,16 @@ about:
 - `ffmpeg.exe` (the pinned GPL build; `ffprobe` is test-only and is not staged),
   resolved from `-FfmpegPath`, `FFMPEG_BIN`, `dist\ffmpeg.exe` or `PATH`, and its
   licence under `licenses/ffmpeg-LICENSE.txt` when available;
+- `ferrous_vcam.dll` — the Media Foundation virtual-camera source, built as
+  `ferrous-vcam-source`'s cdylib (`target\release\ferrous_vcam_source.dll`, built
+  on demand when absent) and staged under the name the app and the Windows Frame
+  Server load. It is inert until registered machine-wide;
+  `installer/FerrousQt.iss` runs `regsvr32 /s` after the copy and unregisters it
+  on uninstall;
+- `ferrous-obs-host.exe` — the out-of-process OBS plugin host, in the package
+  root beside the shell because `ferrous_obs::host_path()` resolves
+  `<exe>\ferrous-obs-host.exe` (or `FERROUS_OBS_HOST`). It still needs a local
+  OBS Studio 30-32 install for its `libobs`;
 - Qt and KDDW licence texts under `licenses/`;
 - `THIRD-PARTY-NOTICES.md` (and `LICENSE`).
 
@@ -83,7 +98,9 @@ all six sets, maps cargo crate names to DLL names and exits 1 with the missing
 names and `file:line` when they disagree (2 if a list cannot be parsed). The Qt
 workflow runs it immediately after checkout, so a new FFI DLL that misses one
 list fails the PR instead of producing an installer that silently does not check
-it.
+it. `ffmpeg.exe`, `ferrous_vcam.dll` and `ferrous-obs-host.exe` are not FFI
+DLLs, so they have no crate row; the same script checks each of them for all
+three of stage, assert and installer guard.
 
 The KDDW `.exp`, `.lib`, `.pdb` and `.ilk` files from the build tree are not
 shipped. `Qt6QuickEffects.dll` and its `qml/QtQuick/Effects` module are required
@@ -135,7 +152,7 @@ Before compiling, the script asserts that the payload contains `ferrous_qt.exe`,
 all fifteen FFI DLLs (`ferrous_ffi`, `_tiktok_`, `_vst3_`, `_autotune_`,
 `_config_`, `_obsimport_`, `_preflight_`, `_diagnostics_`, `_filters_`,
 `_multiview_`, `_migrate_`, `_vertical_`, `_hotkeys_`, `_remote_`,
-`_remote_dispatch_`),
+`_remote_dispatch_`), `ferrous_vcam.dll`, `ferrous-obs-host.exe`,
 `WebView2Loader.dll`, `kddockwidgets-qt62.dll`, the
 `com\kdab\dockwidgets` QML module (`qmldir` + plugin), `qml\QtQuick\Dialogs`
 (and its `Qt6QuickDialogs2*` DLLs), `qml\QtQuick\Effects`,
@@ -154,6 +171,7 @@ Install defaults:
 | All-users override | `/ALLUSERS` (elevates; Program Files; enables the VC++ runtime task) |
 | Start menu | `Ferrous Studio Qt Preview`: app, **Third-Party Notices** (Notepad), uninstall |
 | Desktop icon | optional task, checked by default (can be unticked) |
+| Virtual camera | `Register the virtual camera` task, checked by default: machine-wide `regsvr32 /s` (one UAC prompt in a per-user install, none with `/ALLUSERS`) |
 | Add/Remove entry | `Ferrous Studio Qt Preview … (Preview Build)` |
 
 The installer refuses to start while `ferrous_qt.exe`, `Ferrous Studio.exe` or a
@@ -171,6 +189,40 @@ On a clean Windows 10 machine two optional runtimes may be missing:
   runtime is missing.
 - **WebView2 Evergreen runtime.** Only the browser dock needs it; the Ready page
   adds a non-blocking note when the EdgeUpdate registration is absent.
+
+### Virtual camera and OBS plugin host
+
+The payload ships both; setup is where the virtual camera becomes usable.
+
+- `ferrous_vcam.dll` is a **Media Foundation camera source** (a COM in-proc
+  server), not a DirectShow filter. `DllRegisterServer` writes
+  `HKLM\Software\Classes\CLSID\{93AC3189-7309-4939-A983-6883CEE48652}` because
+  the Windows Frame Server (a service) loads the DLL; there is no HKCU
+  equivalent. This is the same machine-wide registration the classic app makes
+  from **Tools → Install Virtual Camera**
+  (`ferrous_vcam::win::install` → `ShellExecuteW("runas", "regsvr32")`).
+- The **Register the virtual camera** task (default on, skipped when the CLSID
+  already points at this copy) runs
+  `regsvr32 /s "<app>\ferrous_vcam.dll"` after the files are copied. An
+  `/ALLUSERS` setup is already elevated and registers without a prompt; a
+  per-user setup raises one `ShellExecute("runas")` prompt, and declining it
+  leaves the install complete with a note. A silent per-user setup does not
+  elevate: pass `/TASKS=vcam` to an elevated (or `/ALLUSERS`) run, or run the
+  command above as administrator later.
+- The uninstaller unregisters at `usUninstall` (before the DLL is removed), and
+  only when the CLSID points at **this** install's copy, so removing the preview
+  does not disable a classic-app install. A silent per-user uninstall cannot
+  elevate and logs instead of prompting.
+- `ferrous-obs-host.exe` needs no registration: it is spawned per `obs_plugin`
+  source and only requires OBS Studio 30-32 installed (it loads their `libobs`).
+  The Qt Add Source dialog has no `obs_plugin` entry yet (`docs/KNOWN-ISSUES.md`
+  `KI-30`).
+
+The portable zip runs no setup, so it registers nothing: an operator who uses
+the virtual camera from the zip must run
+`regsvr32 /s "<folder>\ferrous_vcam.dll"` once from an elevated prompt (the
+same command the installer runs). `docs/KNOWN-ISSUES.md` `KI-29` covers the
+registration mode and the 32-bit/DirectShow limits.
 
 ### Uninstall data offer
 

@@ -93,6 +93,15 @@
 #if !FileExists(PayloadCheckDir + '\ferrous_remote_dispatch_ffi.dll')
   #error Payload is missing ferrous_remote_dispatch_ffi.dll. Run tools/package-qt.ps1 first.
 #endif
+; Virtual camera source (ferrous-vcam-source's cdylib, staged as ferrous_vcam.dll)
+; and the OBS plugin host. Neither is loaded at launch, so nothing else notices
+; if they are dropped; the installer registers the camera below.
+#if !FileExists(PayloadCheckDir + '\ferrous_vcam.dll')
+  #error Payload is missing ferrous_vcam.dll (virtual camera source). Run tools/package-qt.ps1 first.
+#endif
+#if !FileExists(PayloadCheckDir + '\ferrous-obs-host.exe')
+  #error Payload is missing ferrous-obs-host.exe (OBS plugin host). Run tools/package-qt.ps1 first.
+#endif
 #if !FileExists(PayloadCheckDir + '\WebView2Loader.dll')
   #error Payload is missing WebView2Loader.dll. Run tools/package-qt.ps1 first.
 #endif
@@ -193,6 +202,14 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
+; The virtual camera is a COM in-proc server that must be registered machine-wide
+; (HKLM\Software\Classes\CLSID\{93AC3189-...}): the Windows Frame Server runs as a
+; service and loads the DLL, so HKCU does not work. That is the same command the
+; classic app's Tools -> Install Virtual Camera runs (regsvr32 /s, elevated).
+; An /ALLUSERS setup is already elevated and registers without a prompt; a per-user
+; setup asks for administrator approval once. Silent installs register only when
+; elevated or when /TASKS=vcam is passed to an elevated setup.
+Name: "vcam"; Description: "Register the virtual camera (asks for administrator approval; without it the Virtual Camera stays inactive)"; GroupDescription: "Integration:"; Check: VcamNeedsRegistration
 #ifdef HAVE_VCREDIST
 ; Shown only in an interactive, all-users install and only when the x64 VC++
 ; 2015-2022 runtime is missing. A per-user install cannot run the redistributable
@@ -202,7 +219,8 @@ Name: "vcredist"; Description: "Install the Microsoft Visual C++ 2015-2022 Redis
 #endif
 
 [Files]
-; Qt, KDDW, ffmpeg.exe, the fifteen ferrous_* FFI DLLs and all QML stay app-local under {app}
+; Qt, KDDW, ffmpeg.exe, the fifteen ferrous_* FFI DLLs, ferrous_vcam.dll,
+; ferrous-obs-host.exe and all QML stay app-local under {app}
 ; so they remain replaceable (LGPLv3). The redist is staged to {tmp} for the
 ; all-users task and deleted after Setup. In per-user mode a missing runtime
 ; gets a copy in {app}\redist for the operator to run.
@@ -273,6 +291,11 @@ const
   SharedConfigFolder = 'Ferrous Studio';
   QtSettingsKey = 'Software\Ferrous\Ferrous Studio Qt Shell';
 
+  // The virtual camera source's COM class id (crates/ferrous-vcam/src/lib.rs
+  // CLSID). DllRegisterServer writes HKLM\Software\Classes\CLSID\<id>\InprocServer32
+  // pointing at the DLL; the Frame Server service loads it from there.
+  VcamClsid = '{93AC3189-7309-4939-A983-6883CEE48652}';
+
 var
   ChkLayout, ChkAccounts, ChkPresets, ChkCaches, ChkLogs, ChkTemp: TNewCheckBox;
   RemoveLayout, RemoveAccounts, RemovePresets: Boolean;
@@ -339,6 +362,117 @@ begin
 end;
 
 { --------------------------------------------------------------------- }
+{ Virtual camera registration                                           }
+{                                                                       }
+{ ferrous_vcam.dll is a Media Foundation camera source (a COM in-proc  }
+{ server), not a DirectShow filter: DllRegisterServer writes           }
+{ HKLM\Software\Classes\CLSID\93AC3189-7309-4939-A983-6883CEE48652\     }
+{ InprocServer32, because the Windows Frame Server service loads it.    }
+{ the Windows Frame Server service loads it. The classic app does the   }
+{ same thing from Tools -> Install Virtual Camera                       }
+{ (ferrous_vcam::win::install -> ShellExecuteW("runas", "regsvr32")).   }
+{ A per-user setup therefore needs one elevation; there is no HKCU      }
+{ equivalent.                                                          }
+{ --------------------------------------------------------------------- }
+
+function VcamDllPath: String;
+begin
+  Result := ExpandConstant('{app}\ferrous_vcam.dll');
+end;
+
+function VcamRegisteredHere: Boolean;
+var
+  Server: String;
+begin
+  // HKLM64 is the same view a 64-bit regsvr32 writes to, whatever the
+  // bitness of this setup process.
+  Result := RegQueryStringValue(HKLM64,
+    'Software\Classes\CLSID\' + VcamClsid + '\InprocServer32', '', Server) and
+    (CompareText(Server, VcamDllPath) = 0);
+end;
+
+function VcamNeedsRegistration: Boolean;
+begin
+  // Already pointing at this copy (reinstall/repair): nothing to offer.
+  Result := not VcamRegisteredHere;
+end;
+
+function RunRegsvr32(const Dll: String; Unregister: Boolean): Boolean;
+var
+  Params: String;
+  ExitCode: Integer;
+begin
+  Params := '/s ';
+  if Unregister then
+    Params := Params + '/u ';
+  Params := Params + '"' + Dll + '"';
+  ExitCode := -1;
+
+  if IsAdminInstallMode then
+    // Already elevated (an /ALLUSERS setup, or an elevated uninstaller):
+    // no second prompt, exactly the command the classic app runs.
+    Result := Exec(ExpandConstant('{sysnative}\regsvr32.exe'), Params, '',
+      SW_HIDE, ewWaitUntilTerminated, ExitCode) and (ExitCode = 0)
+  else
+    // Per-user setup: one ShellExecute("runas") prompt, the same as
+    // ferrous_vcam::win::install. Declining returns a shell error, and the
+    // install still succeeds.
+    Result := ShellExec('runas', ExpandConstant('{sysnative}\regsvr32.exe'), Params,
+      '', SW_HIDE, ewWaitUntilTerminated, ExitCode) and (ExitCode = 0);
+
+  if not Result then
+    Log('regsvr32 ' + Params + ' did not complete (code ' + IntToStr(ExitCode) + ')');
+end;
+
+procedure RegisterVcam;
+begin
+  if not WizardIsTaskSelected('vcam') then
+  begin
+    Log('Virtual camera registration not selected; the camera stays inactive.');
+    Exit;
+  end;
+  // A silent, per-user setup cannot elevate without a prompt nobody asked
+  // for; the Ready-page note and docs/QT-PACKAGING.md carry the command.
+  if WizardSilent and (not IsAdminInstallMode) then
+  begin
+    Log('Skipping virtual camera registration: a per-user silent install cannot elevate.');
+    Exit;
+  end;
+
+  if RunRegsvr32(VcamDllPath, False) then
+  begin
+    Log('Virtual camera registered: ' + VcamDllPath);
+    Exit;
+  end;
+
+  if not WizardSilent then
+    MsgBox('The virtual camera was not registered (administrator approval was declined or regsvr32 failed).' + #13#10 + #13#10 +
+      'The rest of the install is complete. To use the Virtual Camera later, run this in an elevated Command Prompt:' + #13#10 +
+      '    regsvr32 /s "' + VcamDllPath + '"', mbInformation, MB_OK);
+end;
+
+procedure UnregisterVcam;
+begin
+  // Only remove the registration this install owns. If HKLM points at another
+  // copy (the classic app's folder), leave it: that install unregisters it.
+  if not VcamRegisteredHere then
+  begin
+    Log('Virtual camera is not registered to this install; leaving the CLSID alone.');
+    Exit;
+  end;
+  if UninstallSilent and (not IsAdminInstallMode) then
+  begin
+    Log('Skipping virtual camera unregistration: a per-user silent uninstall cannot elevate.');
+    Exit;
+  end;
+
+  if RunRegsvr32(VcamDllPath, True) then
+    Log('Virtual camera unregistered: ' + VcamDllPath)
+  else
+    Log('Virtual camera could not be unregistered; the CLSID may still point at a removed DLL.');
+end;
+
+{ --------------------------------------------------------------------- }
 { Install: refuse while either shell is running                         }
 { --------------------------------------------------------------------- }
 
@@ -365,6 +499,14 @@ begin
     Result := '';
 end;
 
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  // After the files are copied (the task is only meaningful then) and before
+  // the optional launch, so the camera works on first use.
+  if CurStep = ssPostInstall then
+    RegisterVcam;
+end;
+
 procedure CurPageChanged(CurPageID: Integer);
 var
   Note: String;
@@ -387,6 +529,17 @@ begin
   if NeedsWebView2Runtime then
     Note := Note + #13#10#13#10 +
       'Microsoft Edge WebView2 Runtime was not found. The Browser dock needs it; install it from Microsoft. The rest of the shell starts without it.';
+  if VcamNeedsRegistration then
+  begin
+    if IsAdminInstallMode then
+      Note := Note + #13#10#13#10 +
+        'The virtual camera will be registered for all users (the Windows Frame Server loads ferrous_vcam.dll from the install folder).'
+    else
+      Note := Note + #13#10#13#10 +
+        'The virtual camera must be registered machine-wide (the Windows Frame Server loads it), so setup will ask for administrator approval once. ' +
+        'Untick "Register the virtual camera" to skip it; you can register later from an elevated Command Prompt with: regsvr32 /s "' +
+        ExpandConstant('{app}') + '\ferrous_vcam.dll"';
+  end;
   if Note <> '' then
     WizardForm.ReadyMemo.Text := WizardForm.ReadyMemo.Text + Note;
 end;
@@ -664,6 +817,10 @@ end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
+  // usUninstall runs before the files are removed, so the DLL is still there
+  // for DllUnregisterServer.
+  if CurUninstallStep = usUninstall then
+    UnregisterVcam;
   if CurUninstallStep = usPostUninstall then
     RemoveSelectedUserData;
 end;

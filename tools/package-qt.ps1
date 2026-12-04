@@ -10,13 +10,16 @@
     windeployqt, stage the pieces windeployqt does not know about (KDDockWidgets
     runtime + QML module, ferrous_ffi.dll, the TikTok, VST3, auto-tune,
     config, OBS import, pre-flight, diagnostics, migration, multiview and
-    vertical FFI DLLs, licences,
-    notices), launch the staged exe from a temporary
+    vertical FFI DLLs, the virtual camera source, the OBS plugin host,
+    licences, notices), launch the staged exe from a temporary
     clean profile, and only then zip the result.
 
     The Rust FFI DLLs are not built here. Run
     `cargo build --release -p ferrous-ffi -p ferrous-tiktok-ffi -p ferrous-vst3-ffi -p ferrous-autotune-ffi -p ferrous-config-ffi -p ferrous-obsimport-ffi -p ferrous-preflight-ffi -p ferrous-diagnostics-ffi -p ferrous-migrate-ffi -p ferrous-filters-ffi -p ferrous-multiview-ffi -p ferrous-vertical-ffi -p ferrous-hotkeys-ffi -p ferrous-remote-ffi -p ferrous-remote-dispatch-ffi`
     (or use -SkipBuild with an existing ui-qt build) before packaging.
+    The virtual camera source and the OBS plugin host are small helper builds
+    that no list above covers, so they are built on demand when
+    target\release lacks them.
 
 .PARAMETER BuildDir
     ui-qt CMake build directory. Default: ui-qt/build.
@@ -40,7 +43,9 @@
     CMake build type. Default: Release.
 
 .PARAMETER SkipBuild
-    Skip CMake configure/build and package the existing build directory.
+    Skip CMake configure/build and package the existing build directory. The
+    on-demand build of the virtual camera source / OBS plugin host still runs
+    when target\release lacks those two artefacts.
 
 .PARAMETER QtLicenseDir
     Optional directory containing the Qt licence texts (LGPL-3.0-only.txt,
@@ -1016,6 +1021,34 @@ Assert-PathExists $verticalFfiDll 'ferrous_vertical_ffi.dll (run cargo build --r
 Assert-PathExists $hotkeysFfiDll 'ferrous_hotkeys_ffi.dll (run cargo build --release -p ferrous-hotkeys-ffi)'
 Assert-PathExists $remoteFfiDll 'ferrous_remote_ffi.dll (run cargo build --release -p ferrous-remote-ffi)'
 Assert-PathExists $remoteDispatchFfiDll 'ferrous_remote_dispatch_ffi.dll (run cargo build --release -p ferrous-remote-dispatch-ffi)'
+# Virtual camera source: the cdylib of ferrous-vcam-source (NOT the ferrous-vcam
+# rlib, which has no DLL). CI renames target\release\ferrous_vcam_source.dll to
+# ferrous_vcam.dll because the shell and the Frame Server load it by that name:
+# the egui app looks for ferrous_vcam.dll beside its exe (app/src/app.rs:1275).
+# OBS plugin host: ferrous_obs::host_path() is FERROUS_OBS_HOST or
+# <exe>\ferrous-obs-host.exe (crates/ferrous-obs/src/lib.rs:31-44), so it ships
+# beside the shell in the package root, not in a subfolder.
+# Both are small helper builds that neither windeployqt nor the FFI crate lists
+# cover, so build them on demand instead of failing an otherwise complete
+# payload. -SkipBuild still means "do not run CMake".
+$vcamDll = Join-Path $RepoRoot 'target\release\ferrous_vcam_source.dll'
+$obsHostExe = Join-Path $RepoRoot 'target\release\ferrous-obs-host.exe'
+$helperCrates = @()
+if (-not (Test-Path -LiteralPath $vcamDll)) { $helperCrates += @('-p', 'ferrous-vcam-source') }
+if (-not (Test-Path -LiteralPath $obsHostExe)) { $helperCrates += @('-p', 'ferrous-obs-host') }
+if ($helperCrates.Count -gt 0) {
+    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+        throw ('cargo is not on PATH, and the payload helpers are not built: run cargo build ' +
+            '--release -p ferrous-vcam-source -p ferrous-obs-host before packaging.')
+    }
+    Write-Step "Building payload helpers ($($helperCrates -join ' '))"
+    & cargo build --release --locked @helperCrates
+    if ($LASTEXITCODE -ne 0) {
+        throw "Building the virtual camera source / OBS plugin host failed (exit code $LASTEXITCODE)."
+    }
+}
+Assert-PathExists $vcamDll 'ferrous_vcam_source.dll (run cargo build --release -p ferrous-vcam-source)'
+Assert-PathExists $obsHostExe 'ferrous-obs-host.exe (run cargo build --release -p ferrous-obs-host)'
 # WebView2Loader is a load-time import of ferrous_qt.exe. CMake copies it into
 # the build directory; windeployqt does not know about it, so stage it here.
 $webView2Loader = Join-Path $BuildDir 'WebView2Loader.dll'
@@ -1120,6 +1153,16 @@ Copy-Item -LiteralPath $hotkeysFfiDll -Destination (Join-Path $Staging 'ferrous_
 # the settings say otherwise), so the packaged-process assertion sees them.
 Copy-Item -LiteralPath $remoteFfiDll -Destination (Join-Path $Staging 'ferrous_remote_ffi.dll') -Force
 Copy-Item -LiteralPath $remoteDispatchFfiDll -Destination (Join-Path $Staging 'ferrous_remote_dispatch_ffi.dll') -Force
+# Virtual camera: shipped as ferrous_vcam.dll beside the shell (the name the
+# app/engine and the Frame Server COM registration expect). The DLL is inert
+# until it is registered machine-wide: installer/FerrousQt.iss runs
+# `regsvr32 /s "<app>\ferrous_vcam.dll"` after the files are copied, exactly
+# like the egui app's Tools -> Install Virtual Camera. See docs/QT-PACKAGING.md.
+Copy-Item -LiteralPath $vcamDll -Destination (Join-Path $Staging 'ferrous_vcam.dll') -Force
+# OBS plugin host: ferrous_obs::host_path() resolves <exe>\ferrous-obs-host.exe,
+# so it must sit in the package root beside ferrous_qt.exe. It still needs a
+# local OBS Studio 30-32 install for its libobs.
+Copy-Item -LiteralPath $obsHostExe -Destination (Join-Path $Staging 'ferrous-obs-host.exe') -Force
 Copy-Item -LiteralPath $webView2Loader -Destination (Join-Path $Staging 'WebView2Loader.dll') -Force
 Copy-Item -LiteralPath $kddwRuntime -Destination (Join-Path $Staging 'kddockwidgets-qt62.dll') -Force
 
@@ -1191,6 +1234,12 @@ Assert-StagedFile $Staging 'ferrous_vertical_ffi.dll' 'ferrous_vertical_ffi.dll'
 Assert-StagedFile $Staging 'ferrous_hotkeys_ffi.dll' 'ferrous_hotkeys_ffi.dll'
 Assert-StagedFile $Staging 'ferrous_remote_ffi.dll' 'ferrous_remote_ffi.dll'
 Assert-StagedFile $Staging 'ferrous_remote_dispatch_ffi.dll' 'ferrous_remote_dispatch_ffi.dll'
+# Neither is loaded by the shell at launch, so the launch check below cannot see
+# them: the virtual camera DLL is only loaded by the Frame Server once the
+# camera is registered and started, and the OBS host is spawned per plugin
+# source. Assert them here so they cannot silently drop out of the payload.
+Assert-StagedFile $Staging 'ferrous_vcam.dll' 'ferrous_vcam.dll (virtual camera source)'
+Assert-StagedFile $Staging 'ferrous-obs-host.exe' 'ferrous-obs-host.exe (OBS plugin host)'
 Assert-StagedFile $Staging 'WebView2Loader.dll' 'WebView2Loader.dll'
 Assert-StagedFile $Staging 'kddockwidgets-qt62.dll' 'kddockwidgets-qt62.dll'
 Assert-StagedFile $Staging 'web\browser-home.html' 'Browser home page (web/browser-home.html)'
@@ -1275,6 +1324,8 @@ Write-Host "  OBS import  : staged with the FFI payload"
 Write-Host "  Pre-flight  : staged with the FFI payload"
 Write-Host "  Diagnostics : staged with the FFI payload"
 Write-Host "  Migration   : staged with the FFI payload"
+Write-Host "  Virtual cam : ferrous_vcam.dll staged (needs regsvr32, see installer)"
+Write-Host "  OBS host    : ferrous-obs-host.exe staged beside the shell"
 Write-Host "  Remote      : staged with the FFI payload"
 Write-Host "  KDDW qmldir : $($evidence.KddwQmlFrom)"
 if ($evidence.KddwQmlFrom -ne 'staging') {
