@@ -14,7 +14,7 @@ soundboard, sysmon, the CPU mask, the render thread (`:841, 1694-1724`), then `s
 
 | Concern | Current mechanism | Where |
 |---|---|---|
-| Settings/profiles | One `Settings`; `apply_settings(&mut self)` restarts the render thread/audio and **refuses pipeline changes while recording/streaming**. `Library` reads/writes `%APPDATA%\Ferrous Studio\{profiles,collections}\*.json` and `active.json` | engine `:866-914`; `settings.rs:574-606`; `library.rs:56-170`, `paths.rs:4-20` |
+| Settings/profiles | One `Settings`; `apply_settings(&mut self)` restarts the render thread/audio and **refuses pipeline changes while any output is live (record, stream, replay, vcam)**. `Library` reads/writes `%APPDATA%\Ferrous Studio\{profiles,collections}\*.json` and `active.json` | engine `:866-914`; `settings.rs:574-606`; `library.rs:56-170`, `paths.rs:4-20` |
 | Scenes/sources | Shell owns `SceneCollection` and calls `engine.set_scenes(&self.scenes)` **every UI frame**; the engine swaps an `Arc` only when changed. Switch/reorder/visibility are plain mutations. `SourceConfig` has 16 serde variants (display, window, game, image, media, browser, plugin, ...) | `app/src/app.rs:883, 1479, 1541, 3358`; engine `:916-921`; `scene.rs:7-144, 548-596, 762-774, 981-992` |
 | Outputs | `Engine` delegates to a cheap `Control` (`Arc<Shared> + Arc<AudioEngine> + Settings`) intended for helper threads. Start **blocks** (FFmpeg spawn, GPU encoder up to 3 s, `:740`); stop returns fast and finalizes on a thread (`:1225-1243`) | engine `:1104-1172, 1174-1290`; `app/src/app.rs:3240-3277` |
 | Events | Bounded 1024 crossbeam queue; `try_send` from many threads; UI drains per frame. Only `Info`/`Error` | engine `:267-271, 795, 1063-1065`; app `:757-762` |

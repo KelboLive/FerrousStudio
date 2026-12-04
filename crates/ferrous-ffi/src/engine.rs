@@ -500,7 +500,7 @@ impl FerrousEngine {
 ///
 /// The JSON must be a whole settings object (it is deserialised, not merged). This may block:
 /// changing video/audio-device settings restarts the render thread and audio, and is refused
-/// (`FERROUS_E_ENGINE`) while recording/streaming. Call it from a worker thread, or use
+/// (`FERROUS_E_ENGINE`) while any output is live (record, stream, replay or vcam);
 /// [`ferrous_engine_apply_settings_async`].
 ///
 /// # Safety
