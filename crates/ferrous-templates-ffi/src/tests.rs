@@ -1529,16 +1529,19 @@ fn the_known_kinds_are_exactly_the_core_source_kinds() {
     let samples = vec![
         SourceConfig::DisplayCapture {
             monitor_index: 0,
+            display_id: None,
             capture_cursor: true,
             max_fps: 0,
         },
         SourceConfig::DxgiDisplayCapture {
             monitor_index: 0,
+            display_id: None,
             capture_cursor: true,
             max_fps: 0,
         },
         SourceConfig::WindowCapture {
             title_contains: "x".into(),
+            window_id: None,
             capture_cursor: true,
             max_fps: 0,
         },
@@ -1562,6 +1565,7 @@ fn the_known_kinds_are_exactly_the_core_source_kinds() {
         },
         SourceConfig::VideoDevice {
             device: "d".into(),
+            device_path: None,
             resolution: None,
             fps: None,
             audio_device: None,
