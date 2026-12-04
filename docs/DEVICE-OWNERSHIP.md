@@ -1,6 +1,6 @@
 # Device ownership and device-loss recovery (M2)
 
-Status: **design note, stage 0**. Nothing in this file is implemented yet. Facts marked *(verified)*
+Status: **design note; stage 1 is on branch `m2/stage1` (see §9), the rest is proposal.** Facts marked *(verified)*
 were read from the tree at `b7b2f13`; everything under "Design" is a proposal for the stages in
 "Stages and acceptance".
 
@@ -34,7 +34,7 @@ were read from the tree at `b7b2f13`; everything under "Design" is a proposal fo
    `on_uncaptured_error` is egui's, and it **panics** on any error except the resize race.
 7. **No render-thread respawn exists.** The watchdog table in `PLUGIN-ISOLATION.md` lists it; the engine
    has only `supervise()` (outputs). A render-thread panic ends rendering for the process.
-8. wgpu is 30.0.2: `Device::set_device_lost_callback(impl FnOnce(DeviceLostReason, String) + Send)`
+8. wgpu is 30.0.2: `Device::set_device_lost_callback(impl Fn(DeviceLostReason, String) + Send + 'static)`
    (fires **once** per device, including for `Device::destroy()`), `Device::on_uncaptured_error`
    (one handler per device; setting replaces the previous one), and `Device::destroy()`.
 
@@ -179,3 +179,28 @@ the compositor's LUID; the CPU compositor remains the fallback.
   rebuild must be written panic-free (`catch_unwind` around stage 2 → CPU fallback).
 - **Hardware coverage:** a forced `destroy()` is not a TDR. Stage 2 acceptance includes at least one real
   TDR on the PC (for example a deliberately long-running GPU workload that trips the 2 s Windows timeout) before the hook result is trusted.
+
+## 9. Stage 1 status (branch `m2/stage1`)
+
+Written and compile-checked in a Linux sandbox against wgpu 30.0.2 and the `x86_64-pc-windows-gnu` target
+(`cargo check` and `clippy`, no new warnings). **Not built or run on Windows yet.**
+
+- `ferrous-render/src/health.rs`: `DeviceHealth` (atomic `is_lost`, first loss wins, report taken once),
+  `is_device_removal(text)`, `ForceLoss` (`FERROUS_FORCE_DEVICE_LOSS=N[,M]`, debug builds only), and
+  `install()` which hooks the lost callback on every compositor device and the uncaptured-error handler
+  on devices the compositor owns. A lent window device keeps its app-owned error handler (only the lost
+  callback is set there). On an owned device every error that is not a removal still logs and panics
+  exactly as wgpu's default does.
+- `GpuCompositor::device_health()` / `force_device_loss()`, `Renderer::device_health()` / `force_device_loss()`.
+- Render loop: one atomic load per frame; on a loss it sets `EngineStatus.gpu_device_lost` and
+  `gpu_loss_reason` and sends one `EngineEvent::Error`. Nothing is rebuilt: the loss is reported, the
+  loop keeps running.
+- Verified in the sandbox: 7 unit tests on the state machine, including a real wgpu device whose
+  `destroy()` reaches the health record through the lost callback.
+- **Not in stage 1:** the `GetDeviceRemovedReason` probe on stall runs (needs the D3D12 HAL on Windows),
+  the NVENC error classification, the vertical compositor's own health (it is a second `Renderer`; only the
+  program compositor is watched), and the FFI/stats fields (stage 4).
+- **Acceptance still to run on the PC:** `FERROUS_FORCE_DEVICE_LOSS=300 ferrous_qt.exe`: the event arrives
+  once, `gpu_device_lost` turns true, and the loop neither panics nor stalls. What wgpu reports for calls
+  on a destroyed device is the open question: any error text that does not match `is_device_removal` still
+  panics in the owned-device handler, which would show up as a crash here and tell us what to add.

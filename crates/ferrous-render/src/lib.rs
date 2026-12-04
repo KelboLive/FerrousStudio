@@ -8,6 +8,7 @@
 pub mod filters;
 mod gpu;
 mod gpufx;
+mod health;
 pub mod matte;
 mod shared;
 pub mod transitions;
@@ -20,6 +21,10 @@ pub use ferrous_nvenc;
 pub use gpu::{
     share_window_device, EncoderAttachment, EncoderGroupKey, EncoderGroupOptions,
     EncoderSlotFormat, GpuCompositor, PipelineCounters,
+};
+pub use health::{
+    classify_uncaptured, is_device_removal, DeviceHealth, DeviceOps, ErrorAction, ForceLoss,
+    LossGuard, LossKind, LossReport,
 };
 pub use shared::{SharedPreview, SharedPreviewFormat, SharedPreviewLifetime};
 pub use wgpu;
@@ -134,6 +139,12 @@ fn baked_layers<'a>(layers: &[Layer<'a>], baked: &'a [Option<VideoFrame>]) -> Ve
 pub enum Backend {
     Cpu(Compositor),
     Gpu(Box<GpuCompositor>),
+}
+
+impl DeviceOps for Renderer {
+    fn force_loss(&self) {
+        self.force_device_loss();
+    }
 }
 
 impl Renderer {
@@ -661,6 +672,21 @@ impl Renderer {
         match &self.backend {
             Backend::Gpu(g) => g.last_wait_ms(),
             Backend::Cpu(_) => 0.0,
+        }
+    }
+
+    /// The GPU device's loss record; `None` on the CPU path (nothing to lose).
+    pub fn device_health(&self) -> Option<std::sync::Arc<DeviceHealth>> {
+        match &self.backend {
+            Backend::Gpu(g) => Some(g.device_health().clone()),
+            Backend::Cpu(_) => None,
+        }
+    }
+
+    /// Debug hook: destroys the GPU device on purpose (no effect on the CPU path).
+    pub fn force_device_loss(&self) {
+        if let Backend::Gpu(g) = &self.backend {
+            g.force_device_loss();
         }
     }
 

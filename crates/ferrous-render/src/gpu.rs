@@ -2336,6 +2336,8 @@ pub struct GpuCompositor {
     /// On the window's own device: the preview is drawn into a texture the window shows directly,
     /// with no read-back (see [`GpuCompositor::window_preview`]).
     on_window: bool,
+    /// Device-loss record, fed by wgpu's lost callback and error handler (M2 stage 1).
+    health: std::sync::Arc<crate::health::DeviceHealth>,
     /// Counts preview textures made (a new size makes a new one), so the window knows to re-register.
     preview_generation: u64,
     /// The last composition drew the preview texture.
@@ -2398,7 +2400,7 @@ impl Drop for GpuCompositor {
 static DEVICE_CREATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
-fn device_creation_lock() -> std::sync::MutexGuard<'static, ()> {
+pub(crate) fn device_creation_lock() -> std::sync::MutexGuard<'static, ()> {
     DEVICE_CREATION_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -2510,6 +2512,7 @@ impl GpuCompositor {
         });
 
         log::info!("GPU compositor: device ready, building pipeline");
+        let health = crate::health::install(&device, on_window);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("composite"),
             source: wgpu::ShaderSource::Wgsl(SHADER.into()),
@@ -2683,6 +2686,7 @@ impl GpuCompositor {
             preview_pass: None,
             last_preview: None,
             on_window,
+            health,
             preview_generation: 0,
             preview_drawn: false,
             #[cfg(windows)]
@@ -2858,6 +2862,25 @@ impl GpuCompositor {
     /// never finishes its work; after `GPU_WAIT_LIMIT` the frame is given up instead of waiting forever.
     pub fn stalls(&self) -> (u32, u64) {
         (self.stalls, self.stalls_total)
+    }
+
+    /// The device's loss record (M2 stage 1). Read it once per frame with `is_lost()`.
+    pub fn device_health(&self) -> &std::sync::Arc<crate::health::DeviceHealth> {
+        &self.health
+    }
+
+    /// Debug hook (`FERROUS_FORCE_DEVICE_LOSS`): destroys this compositor's device on purpose. wgpu then
+    /// fires the lost callback, so the real detection path runs; the loss is marked as forced.
+    pub fn force_device_loss(&self) {
+        self.health.expect_forced();
+        self.device.destroy();
+        // wgpu fires the lost callback for `destroy()`, but not necessarily before this returns. The
+        // loop must see the loss before it makes another device call, so record it here too (the first
+        // record wins, so a callback that already ran is not overwritten).
+        self.health.record(
+            crate::health::LossKind::DeviceLost,
+            "Destroyed: forced by FERROUS_FORCE_DEVICE_LOSS",
+        );
     }
 
     pub fn size(&self) -> (u32, u32) {
