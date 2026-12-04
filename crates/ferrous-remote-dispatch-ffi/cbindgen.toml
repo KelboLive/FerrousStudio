@@ -1,0 +1,10 @@
+language = "C"
+include_guard = "FERROUS_REMOTE_DISPATCH_H"
+pragma_once = true
+documentation = true
+documentation_style = "c99"
+usize_is_size_t = true
+tab_width = 4
+style = "type"
+cpp_compat = true
+sort_by = "Name"

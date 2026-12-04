@@ -2108,6 +2108,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrous-remote-dispatch-ffi"
+version = "1.1.6"
+dependencies = [
+ "ferrous-remote-dispatch",
+ "log",
+ "serde_json",
+]
+
+[[package]]
 name = "ferrous-remote-ffi"
 version = "1.1.6"
 dependencies = [

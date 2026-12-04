@@ -17,6 +17,7 @@ members = [
     "crates/ferrous-remote",
     "crates/ferrous-remote-ffi",
     "crates/ferrous-remote-dispatch",
+    "crates/ferrous-remote-dispatch-ffi",
     "crates/ferrous-obsimport-ffi",
     "crates/ferrous-preflight-ffi",
     "crates/ferrous-diagnostics-ffi",
