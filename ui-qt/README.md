@@ -3865,6 +3865,42 @@ The classification is the prefix table in `docs/PLAN-OBS-PLUGIN-HOST.md` §2.4, 
 - Patch-only writes mean the *stored* `settings` string holds the last patch, not the merged
   object; the live host merges it, so hidden keys survive while the source runs (`KI-32`).
 
+### Offline evidence
+
+`--verify` cases **312–329** (the run ends once, at 329) and `--verify-restore` both exit **0**, with
+**zero** QML warnings (`.qml:N`, `TypeError`, `ReferenceError`, `Cannot assign`). The type list and
+the property tree come from fixtures: this machine has OBS Studio installed outside the supported
+range and **no** `ferrous-obs-host.exe` beside the shell, which the run's own banner states
+(`ferrous-obs-host is missing next to Ferrous Studio`). Nothing here proves a live host.
+
+```text
+qml: [verify] obs types: true | state: ready | version: 30.2.3 | sections: Video sources/Audio sources | rows: Color Source | Browser (browser_source) | Browser (browser_source_alt) | Audio Monitor
+qml: [verify] obs list availability: true | native plugin list: false
+qml: [verify] obs add row: true | enabled: true | state: choose…
+qml: [verify] obs type picker: entries: 6 | filtered: 6 | sections: 2 | status: OBS 30.2.3
+qml: [verify] obs create: true | id: 9 | {"kind":"obs_plugin","type_id":"color_source_v3","name":"Color Source","settings":"{}"}
+qml: [verify] obs form rows: 15 | kinds: bool,int,float,text,path,list,color,button,font,group,other | group section: true | nested depth: 1 | hidden skipped: true | disabled node: true | state: running | host: 4242
+qml: [verify] obs click: true | report: {"applied":2,"clickNames":["reload"],"clicks":1,"inFlight":false,"lastPatch":"","requests":3,"superseded":1} | updated: true | gain: 0.75 | flag: false
+qml: [verify] obs not running: true | banner: true | row status: ferrous-obs-host is missing next to Ferrous Studio | retry code: 0
+qml: [verify] obs coalesced: true | {"applied":1,"clickNames":[],"clicks":0,"inFlight":false,"lastPatch":"","requests":2,"superseded":1}
+qml: [verify] obs edit: true | patch: {"gain":0.75} | wrote: true | settings: {"kind":"obs_plugin","type_id":"color_source_v3","name":"Color Source","settings":"{\"gain\":0.75}"}
+qml: [verify] OBS plugin cases done | ready | injected catalog: 17 kind(s)
+```
+
+| Case | Proves |
+|---|---|
+| 312–314 | the injected type list is grouped (Video/Audio), duplicate names carry their id, the Add Source row is enabled and the native `plugin` row is unavailable; three themes |
+| 315–317 | the picker renders both sections with the host version in its status block; three themes |
+| 318 | a pick creates `obs_plugin` with the picked `type_id` and `settings` as the string `"{}"` |
+| 319–322 | the form renders 15 rows covering all 11 kinds, skips `visible:false`, marks the disabled node, shows the group as a section with its child at depth 1; three themes |
+| 323–324 | the click sends `reload` once and its reply replaces the tree (`updated:true`, the new values) |
+| 325–328 | `not_running` shows the banner and Retry calls the export (code 0); three themes |
+| 329 | a superseding request drops the older reply (`requests:2 superseded:1 applied:1`, only `marker B` applied); an edit sends exactly `{"gain":0.75}` |
+
+Screenshots (`ui-qt/build-obsui/verify`): `obs-01-add-source-graphite/glass/broadcast`,
+`obs-04-type-picker-…`, `obs-07-property-form-…`, `obs-10-not-running-…` in Graphite, Glass and
+Broadcast each.
+
 ## Verification (this run)
 
 Built with MSVC 19.52 (VS 18) / Qt 6.8.3 / CMake 4.5.1 / Ninja at Release; the
