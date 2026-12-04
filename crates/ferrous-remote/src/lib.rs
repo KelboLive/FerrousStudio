@@ -5,8 +5,16 @@
 //! The server only handles the protocol. Requests are forwarded as
 //! [`RemoteCall`]s to whoever owns the app state (the UI thread), which
 //! replies with data or an error status.
+//!
+//! Plain `ws://` is the default. When [`TlsConfig`] is passed to
+//! [`RemoteServer::start_on_with_tls`], the listener speaks `wss://` instead: the TCP connection is
+//! wrapped in TLS before the WebSocket handshake, so Hello, authentication and the client cap all
+//! run inside the encrypted stream. There is no other change and no silent fallback: if the
+//! certificate or key cannot be read, the start fails.
 
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -15,6 +23,8 @@ use std::time::Duration;
 use base64::Engine as _;
 use crossbeam_channel::{Receiver, Sender};
 use parking_lot::Mutex;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tungstenite::handshake::server::{Request, Response};
@@ -25,6 +35,23 @@ use tungstenite::{Message, WebSocket};
 
 pub const DEFAULT_PORT: u16 = 4455;
 pub const RPC_VERSION: u64 = 1;
+
+/// How long a new connection has to finish its TLS and WebSocket handshakes.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// TLS material for the listener: a PEM certificate chain and its PEM private key.
+///
+/// Both are file paths, read once when the server starts. A missing, unreadable or malformed file
+/// makes [`RemoteServer::start_on_with_tls`] fail with an error naming the path, so the listener
+/// never falls back to plain `ws://`. The certificate is the operator's: Ferrous does not generate,
+/// renew or chain it, and does not check that clients trust it.
+#[derive(Clone, Debug)]
+pub struct TlsConfig {
+    /// PEM file holding the server certificate first, then any intermediates.
+    pub cert_pem: PathBuf,
+    /// PEM file holding the private key (PKCS#8, PKCS#1 or SEC1).
+    pub key_pem: PathBuf,
+}
 
 /// obs-websocket request status codes used here.
 pub mod status {
@@ -97,6 +124,7 @@ struct Client {
 
 pub struct RemoteServer {
     port: u16,
+    tls: bool,
     stop: Arc<AtomicBool>,
     clients: Arc<Mutex<Vec<Client>>>,
     connected: Arc<AtomicUsize>,
@@ -124,9 +152,29 @@ impl RemoteServer {
         calls: Sender<RemoteCall>,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> anyhow::Result<Self> {
+        Self::start_on_with_tls(allow_network, port, password, None, calls, wake)
+    }
+
+    /// Like [`start_on`](Self::start_on), with an optional TLS layer.
+    ///
+    /// With `tls: None` this is plain `ws://` and nothing changes. With `Some(config)` the
+    /// certificate and key are read **before** the port is bound, and any problem (missing file,
+    /// unreadable file, bad PEM, unusable key) fails the start with an error naming the file: the
+    /// listener is not opened and there is no fallback to plain `ws://`. A TLS handshake failure
+    /// afterwards closes that one connection before Hello, and frees its client slot.
+    pub fn start_on_with_tls(
+        allow_network: bool,
+        port: u16,
+        password: Option<String>,
+        tls: Option<TlsConfig>,
+        calls: Sender<RemoteCall>,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> anyhow::Result<Self> {
         if allow_network && password.as_deref().is_none_or(str::is_empty) {
             anyhow::bail!("a password is required to let other PCs connect");
         }
+        let tls = tls.map(|t| load_tls_config(&t)).transpose()?;
+        let tls_enabled = tls.is_some();
         let listener = TcpListener::bind((
             if allow_network {
                 "0.0.0.0"
@@ -158,8 +206,11 @@ impl RemoteServer {
                         let (tx, rx) = crossbeam_channel::bounded(256);
                         c2.lock().push(Client { tx });
                         let (calls, wake, password, stop, n) = (calls.clone(), wake.clone(), password.clone(), s2.clone(), n2.clone());
+                        let tls = tls.clone();
                         thread::spawn(move || {
-                            if let Err(e) = serve(stream, password.as_deref(), &calls, &wake, &rx, &stop) {
+                            // The slot is given back whether the TLS/WebSocket handshakes succeed
+                            // or not, so a failed handshake never costs a client slot.
+                            if let Err(e) = serve_client(stream, tls.as_ref(), password.as_deref(), &calls, &wake, &rx, &stop) {
                                 log::info!("remote client: {e}");
                             }
                             n.fetch_sub(1, Ordering::Relaxed);
@@ -175,6 +226,7 @@ impl RemoteServer {
         })?;
         Ok(Self {
             port,
+            tls: tls_enabled,
             stop,
             clients,
             connected,
@@ -184,6 +236,11 @@ impl RemoteServer {
 
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    /// Whether the bound listener speaks `wss://` (a [`TlsConfig`] was given) or plain `ws://`.
+    pub fn is_tls(&self) -> bool {
+        self.tls
     }
 
     pub fn client_count(&self) -> usize {
@@ -211,12 +268,132 @@ impl Drop for RemoteServer {
     }
 }
 
-fn send(ws: &mut WebSocket<TcpStream>, v: Value) -> anyhow::Result<()> {
+/// A server-side TLS stream: rustls drives the record layer over the plain socket.
+type TlsStream = StreamOwned<ServerConnection, TcpStream>;
+
+/// Everything above the transport needs from a client connection.
+trait ClientStream: Read + Write {
+    /// Sets (or clears) the timeout of the underlying socket; TLS does not change it.
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()>;
+}
+
+impl ClientStream for TcpStream {
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        TcpStream::set_read_timeout(self, timeout)
+    }
+}
+
+impl ClientStream for TlsStream {
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        self.sock.set_read_timeout(timeout)
+    }
+}
+
+fn read_certs(path: &Path) -> anyhow::Result<Vec<CertificateDer<'static>>> {
+    let pem = std::fs::read(path).map_err(|e| {
+        anyhow::anyhow!(
+            "TLS is configured but the certificate file {} could not be read: {e}",
+            path.display()
+        )
+    })?;
+    let certs = rustls_pemfile::certs(&mut pem.as_slice())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "TLS certificate file {} is not valid PEM: {e}",
+                path.display()
+            )
+        })?;
+    if certs.is_empty() {
+        anyhow::bail!(
+            "TLS certificate file {} contains no certificate",
+            path.display()
+        );
+    }
+    Ok(certs)
+}
+
+fn read_key(path: &Path) -> anyhow::Result<PrivateKeyDer<'static>> {
+    let pem = std::fs::read(path).map_err(|e| {
+        anyhow::anyhow!(
+            "TLS is configured but the key file {} could not be read: {e}",
+            path.display()
+        )
+    })?;
+    rustls_pemfile::private_key(&mut pem.as_slice())
+        .map_err(|e| anyhow::anyhow!("TLS key file {} is not valid PEM: {e}", path.display()))?
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "TLS key file {} contains no private key (PKCS#8, PKCS#1 or SEC1 PEM)",
+                path.display()
+            )
+        })
+}
+
+/// Reads the certificate chain and key and builds the rustls server configuration.
+///
+/// Called before the port is bound, so a bad file refuses the start instead of leaving a plain
+/// listener up.
+fn load_tls_config(tls: &TlsConfig) -> anyhow::Result<Arc<ServerConfig>> {
+    let certs = read_certs(&tls.cert_pem)?;
+    let key = read_key(&tls.key_pem)?;
+    // The ring provider explicitly: it is the one already linked into this build, and naming it
+    // keeps the server independent of any process-wide rustls default provider.
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| anyhow::anyhow!("TLS could not be set up: {e}"))?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "TLS certificate {} and key {} cannot be used together: {e}",
+                tls.cert_pem.display(),
+                tls.key_pem.display()
+            )
+        })?;
+    Ok(Arc::new(config))
+}
+
+/// Runs the TLS handshake on a fresh connection, then hands the encrypted stream on.
+///
+/// A failure here returns before any WebSocket byte is exchanged: the caller drops the stream, so
+/// the peer gets no Hello and no authentication challenge, and the slot reserved for the connection
+/// is given back as soon as the thread ends.
+fn tls_accept(config: &Arc<ServerConfig>, mut stream: TcpStream) -> anyhow::Result<TlsStream> {
+    let mut conn = ServerConnection::new(config.clone())?;
+    conn.complete_io(&mut stream)?;
+    Ok(StreamOwned::new(conn, stream))
+}
+
+fn serve_client(
+    stream: TcpStream,
+    tls: Option<&Arc<ServerConfig>>,
+    password: Option<&str>,
+    calls: &Sender<RemoteCall>,
+    wake: &Arc<dyn Fn() + Send + Sync>,
+    events: &Receiver<(u64, String)>,
+    stop: &AtomicBool,
+) -> anyhow::Result<()> {
+    stream.set_nonblocking(false)?;
+    // A peer that connects and says nothing must not hold a thread forever, handshake included.
+    stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    match tls {
+        None => serve(stream, password, calls, wake, events, stop),
+        Some(config) => {
+            let stream =
+                tls_accept(config, stream).map_err(|e| anyhow::anyhow!("TLS handshake: {e}"))?;
+            serve(stream, password, calls, wake, events, stop)
+        }
+    }
+}
+
+fn send<S: Read + Write>(ws: &mut WebSocket<S>, v: Value) -> anyhow::Result<()> {
     ws.send(Message::text(v.to_string()))?;
     Ok(())
 }
 
-fn close(ws: &mut WebSocket<TcpStream>, code: u16, reason: &str) {
+fn close<S: Read + Write>(ws: &mut WebSocket<S>, code: u16, reason: &str) {
     let _ = ws.close(Some(CloseFrame {
         code: CloseCode::from(code),
         reason: reason.to_string().into(),
@@ -262,17 +439,17 @@ fn response(request_type: &str, request_id: &Value, reply: Reply) -> Value {
     d
 }
 
-fn serve(
-    stream: TcpStream,
+fn serve<S: ClientStream>(
+    stream: S,
     password: Option<&str>,
     calls: &Sender<RemoteCall>,
     wake: &Arc<dyn Fn() + Send + Sync>,
     events: &Receiver<(u64, String)>,
     stop: &AtomicBool,
 ) -> anyhow::Result<()> {
-    stream.set_nonblocking(false)?;
-    // A peer that connects and says nothing must not hold a thread forever.
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    // The handshake timeout is set by the caller (and again here for direct callers). The serve
+    // loop itself only polls, so a client that stalls cannot hold its thread.
+    stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     // obs-websocket clients negotiate the `obswebsocket.json` subprotocol.
     // (The callback's error type is fixed by tungstenite.)
     #[allow(clippy::result_large_err)]
@@ -445,6 +622,8 @@ fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustls::pki_types::ServerName;
+    use rustls::{ClientConfig, ClientConnection, RootCertStore};
     use tungstenite::client::IntoClientRequest;
 
     fn responder() -> (Sender<RemoteCall>, std::thread::JoinHandle<()>) {
@@ -483,7 +662,7 @@ mod tests {
         ws
     }
 
-    fn read_json(ws: &mut WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>) -> Value {
+    fn read_json<S: Read + Write>(ws: &mut WebSocket<S>) -> Value {
         loop {
             if let Message::Text(t) = ws.read().unwrap() {
                 return serde_json::from_str(&t).unwrap();
@@ -644,5 +823,301 @@ mod tests {
                 Ok(_) => continue,
             }
         }
+    }
+
+    // ------------------------------------------------------------------ TLS (wss://)
+
+    /// A CA and a `localhost` leaf signed by it, generated into a fresh temp directory for one
+    /// test. Nothing is committed; the directory is removed when the struct drops.
+    struct TlsFiles {
+        dir: std::path::PathBuf,
+        cert_pem: std::path::PathBuf,
+        key_pem: std::path::PathBuf,
+        /// DER of the CA, which the test client trusts.
+        ca: CertificateDer<'static>,
+    }
+
+    impl TlsFiles {
+        fn generate(tag: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("ferrous-remote-tls-{}-{tag}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+
+            let ca_key = rcgen::KeyPair::generate().unwrap();
+            let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+            ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+            ca_params.key_usages = vec![
+                rcgen::KeyUsagePurpose::KeyCertSign,
+                rcgen::KeyUsagePurpose::DigitalSignature,
+            ];
+            ca_params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, "Ferrous remote test CA");
+            let ca = rcgen::CertifiedIssuer::self_signed(ca_params, ca_key).unwrap();
+
+            let key = rcgen::KeyPair::generate().unwrap();
+            let mut leaf = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+            leaf.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+            leaf.distinguished_name
+                .push(rcgen::DnType::CommonName, "localhost");
+            let cert = leaf.signed_by(&key, &ca).unwrap();
+
+            let (cert_pem, key_pem) = (dir.join("cert.pem"), dir.join("key.pem"));
+            std::fs::write(&cert_pem, cert.pem()).unwrap();
+            std::fs::write(&key_pem, key.serialize_pem()).unwrap();
+            std::fs::write(dir.join("ca.pem"), ca.as_ref().pem()).unwrap();
+            Self {
+                dir,
+                cert_pem,
+                key_pem,
+                ca: ca.as_ref().der().clone(),
+            }
+        }
+
+        fn config(&self) -> TlsConfig {
+            TlsConfig {
+                cert_pem: self.cert_pem.clone(),
+                key_pem: self.key_pem.clone(),
+            }
+        }
+    }
+
+    impl Drop for TlsFiles {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    type TlsClient = WebSocket<StreamOwned<ClientConnection, TcpStream>>;
+
+    /// A real wss:// client: rustls validates the server against the test CA, then tungstenite does
+    /// the WebSocket handshake over the encrypted stream.
+    fn tls_client(port: u16, ca: &CertificateDer<'static>) -> TlsClient {
+        let mut roots = RootCertStore::empty();
+        roots.add(ca.clone()).unwrap();
+        let config =
+            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+        let name = ServerName::try_from("localhost").unwrap();
+        let mut conn = ClientConnection::new(Arc::new(config), name).unwrap();
+        let mut sock = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        conn.complete_io(&mut sock).expect("TLS client handshake");
+        let stream = StreamOwned::new(conn, sock);
+        let mut req = format!("wss://127.0.0.1:{port}")
+            .into_client_request()
+            .unwrap();
+        req.headers_mut().insert(
+            "Sec-WebSocket-Protocol",
+            HeaderValue::from_static("obswebsocket.json"),
+        );
+        let (ws, resp) =
+            tungstenite::client::client(req, stream).expect("WebSocket handshake over TLS");
+        assert_eq!(
+            resp.headers().get("Sec-WebSocket-Protocol").unwrap(),
+            "obswebsocket.json"
+        );
+        ws
+    }
+
+    /// A slot is given back by the failed connection's own thread, so it can lag the client
+    /// seeing the failure by a few milliseconds.
+    fn wait_for_client_count(server: &RemoteServer, want: usize) {
+        let t = std::time::Instant::now();
+        while server.client_count() != want {
+            assert!(
+                t.elapsed() < Duration::from_secs(5),
+                "clients stuck at {} (wanted {want})",
+                server.client_count()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn tls_client_gets_hello_and_the_same_auth_and_requests() {
+        let files = TlsFiles::generate("serve");
+        let (calls, _h) = responder();
+        let server = RemoteServer::start_on_with_tls(
+            false,
+            0,
+            Some("hunter2".into()),
+            Some(files.config()),
+            calls,
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        assert!(server.is_tls());
+
+        let mut ws = tls_client(server.port(), &files.ca);
+        let hello = read_json(&mut ws);
+        assert_eq!(hello["op"], 0, "Hello arrives over wss://");
+        assert_eq!(hello["d"]["obsWebSocketVersion"], "5.5.0");
+        let auth = &hello["d"]["authentication"];
+        assert!(
+            auth["challenge"].is_string(),
+            "auth still applies after TLS"
+        );
+
+        // Identify with the password over TLS.
+        let token = auth_response(
+            "hunter2",
+            auth["salt"].as_str().unwrap(),
+            auth["challenge"].as_str().unwrap(),
+        );
+        ws.send(Message::text(
+            json!({ "op": 1, "d": { "rpcVersion": 1, "authentication": token } }).to_string(),
+        ))
+        .unwrap();
+        assert_eq!(read_json(&mut ws)["op"], 2);
+
+        // And a normal request still reaches the host and comes back.
+        ws.send(Message::text(
+            json!({ "op": 6, "d": { "requestType": "GetCurrentProgramScene", "requestId": "tls" } })
+                .to_string(),
+        ))
+        .unwrap();
+        let r = read_json(&mut ws);
+        assert_eq!(r["d"]["requestStatus"]["code"], 100);
+        assert_eq!(r["d"]["responseData"]["sceneName"], "Main");
+
+        // A wrong password is refused inside TLS exactly as on plain ws.
+        let mut bad = tls_client(server.port(), &files.ca);
+        let _hello = read_json(&mut bad);
+        bad.send(Message::text(
+            json!({ "op": 1, "d": { "rpcVersion": 1, "authentication": "wrong" } }).to_string(),
+        ))
+        .unwrap();
+        loop {
+            match bad.read() {
+                Ok(Message::Close(Some(f))) => {
+                    assert_eq!(u16::from(f.code), 4009);
+                    break;
+                }
+                Ok(_) => continue,
+                Err(e) => panic!("expected a close frame, got {e}"),
+            }
+        }
+    }
+
+    #[test]
+    fn plain_ws_is_rejected_on_the_tls_port_without_costing_a_slot() {
+        let files = TlsFiles::generate("plain");
+        let (calls, _h) = responder();
+        let server = RemoteServer::start_on_with_tls(
+            false,
+            0,
+            None,
+            Some(files.config()),
+            calls,
+            Arc::new(|| {}),
+        )
+        .unwrap();
+
+        // More refused connections than the client cap: each one fails its TLS handshake and must
+        // give its slot back.
+        for _ in 0..(MAX_CLIENTS + 2) {
+            let req = format!("ws://127.0.0.1:{}", server.port())
+                .into_client_request()
+                .unwrap();
+            match tungstenite::connect(req) {
+                Err(_) => {}
+                Ok((mut ws, _)) => {
+                    let got = ws.read();
+                    panic!("a plain ws:// client was accepted on the TLS port (read {got:?})");
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        wait_for_client_count(&server, 0);
+
+        // The port is still usable by a real TLS client.
+        let mut ws = tls_client(server.port(), &files.ca);
+        assert_eq!(read_json(&mut ws)["op"], 0);
+    }
+
+    #[test]
+    fn missing_or_bad_tls_files_refuse_to_start_before_binding() {
+        let files = TlsFiles::generate("bad");
+        let (calls, _h) = responder();
+        // Hold the port so a bind would fail: the TLS error must come first, proving no listener.
+        let held = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = held.local_addr().unwrap().port();
+
+        let start = |tls: TlsConfig| {
+            RemoteServer::start_on_with_tls(
+                false,
+                port,
+                None,
+                Some(tls),
+                calls.clone(),
+                Arc::new(|| {}),
+            )
+            .err()
+            .map(|e| format!("{e:#}"))
+            .expect("a bad TLS file must refuse the start")
+        };
+
+        // The certificate file does not exist.
+        let missing = files.dir.join("missing-cert.pem");
+        let err = start(TlsConfig {
+            cert_pem: missing.clone(),
+            key_pem: files.key_pem.clone(),
+        });
+        assert!(
+            err.contains("TLS") && err.contains(&missing.display().to_string()),
+            "the message names TLS and the file: {err}"
+        );
+
+        // The key file does not exist.
+        let missing = files.dir.join("missing-key.pem");
+        let err = start(TlsConfig {
+            cert_pem: files.cert_pem.clone(),
+            key_pem: missing.clone(),
+        });
+        assert!(
+            err.contains("key file") && err.contains("missing-key.pem"),
+            "{err}"
+        );
+
+        // The certificate file is not PEM at all.
+        let garbage = files.dir.join("garbage.pem");
+        std::fs::write(&garbage, b"not a certificate\n").unwrap();
+        let err = start(TlsConfig {
+            cert_pem: garbage,
+            key_pem: files.key_pem.clone(),
+        });
+        assert!(
+            err.contains("not valid PEM") || err.contains("no certificate"),
+            "{err}"
+        );
+
+        // A certificate with no private key.
+        let empty_key = files.dir.join("empty-key.pem");
+        std::fs::write(&empty_key, b"").unwrap();
+        let err = start(TlsConfig {
+            cert_pem: files.cert_pem.clone(),
+            key_pem: empty_key,
+        });
+        assert!(err.contains("no private key"), "{err}");
+
+        assert!(
+            !err.contains("password"),
+            "a TLS failure never mentions the password"
+        );
+    }
+
+    #[test]
+    fn plain_listener_stays_plain() {
+        let (calls, _h) = responder();
+        let server = RemoteServer::start(0, None, calls, Arc::new(|| {})).unwrap();
+        assert!(!server.is_tls());
+        let mut ws = connect(server.port());
+        assert_eq!(read_json(&mut ws)["op"], 0);
     }
 }

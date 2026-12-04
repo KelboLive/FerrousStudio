@@ -8,7 +8,7 @@ The implementation is split across a few Rust crates and one C++ bridge:
 
 | Layer | Crate or file | What it owns |
 |---|---|---|
-| Transport | `crates/ferrous-remote` | listener, WebSocket handshake, Hello/Identify, op 5/6/7/8/9 framing, 8-client cap, event intents |
+| Transport | `crates/ferrous-remote` | listener, WebSocket handshake, Hello/Identify, op 5/6/7/8/9 framing, 8-client cap, event intents, opt-in TLS (`wss://`) |
 | Queue and budget | `crates/ferrous-remote-ffi` | `poll_call`/`reply` table, 5 s reply budget, 256 KiB request cap, `emit` |
 | Requests and events | `crates/ferrous-remote-dispatch` (+ `-ffi`) | the 36 request types, response shapes, status codes, event builders and the change tracker |
 | Host | `ui-qt/remotebridge.cpp` | reads the engine, performs actions, forwards tracker events |
@@ -29,7 +29,7 @@ host, but it has working studio mode; this page describes the Qt shell.
 | Port | `remote.port`, default 4455. The Settings field accepts 1024–65535; the library also accepts 0 ("pick a free port") and reports the bound port in its status. A port change restarts the listener |
 | Path | not checked; any path is accepted (`/` is conventional) |
 | Subprotocol | `obswebsocket.json` is echoed when offered. JSON text frames only; binary (MessagePack) frames are **ignored**, not rejected |
-| Encryption | none. Plain `ws://`, no `wss://`, no certificate. This is a limitation (see §1.7) |
+| Encryption | none by default: plain `ws://`, no certificate. **Opt-in TLS**: when the server config carries a certificate and key, the same listener speaks `wss://` (see §1.7) |
 | Clients | 8 concurrent connections, identified or not |
 | Request size | 256 KiB of `{requestType, requestData}` JSON; larger is refused with 400 and never queued |
 | Reply budget | 5 s from the moment a request is queued, whether or not the shell has polled it |
@@ -122,6 +122,10 @@ An op 6 without a string `requestType` is **not** a close: it is answered with o
 
 - The 9th concurrent connection is accepted at TCP level and closed before the WebSocket
   handshake: no HTTP error, no close frame. A client that needs a slot must retry later.
+- A connection that fails a handshake (including the TLS handshake on a `wss://` listener) never
+  reaches Hello, authentication or the request table, and its slot is released as soon as the
+  failed connection's thread ends. A plain `ws://` client on a `wss://` port therefore buys
+  nothing: it is refused during the TLS handshake, not served unencrypted.
 - Every request the shell does not answer within **5 s of being queued** is answered by the
   transport with `requestStatus {result:false, code:500, comment:"the app did not handle the
   request"}`, and the slot is freed. A late reply from the shell becomes `UNKNOWN_CALL` and is
@@ -135,16 +139,44 @@ An op 6 without a string `requestType` is **not** a close: it is answered with o
 - A malformed reply from the shell is refused by the transport and the call stays pending until
   it is answered correctly or the budget expires.
 
-### 1.7 Plain `ws://` is a limitation
+### 1.7 Plain `ws://` is the default; TLS is opt-in
 
-There is no TLS listener. The session — scene names, source names, settings, every action — is
-unencrypted on the wire. With network access enabled the listener is plain `0.0.0.0`, so anybody
-who can reach the port can attempt a password and, with it, control the studio. Treat the
-network setting as a LAN-only feature, firewall the port, and use a strong password. There is no
-request rate limiting, and the challenge-response protects the password, not the session: every
+By default there is no TLS listener. The session — scene names, source names, settings, every
+action — is unencrypted on the wire. With network access enabled the listener is plain `0.0.0.0`,
+so anybody who can reach the port can attempt a password and, with it, control the studio. There is
+no request rate limiting, and the challenge-response protects the password, not the session: every
 request, response and event can be read by anything on the path once the client has identified.
-A VPN or a TLS-terminating proxy in front of the listener is the only way to protect a
-non-loopback session; Ferrous does not provide one.
+Treat the network setting as a LAN-only feature, firewall the port, and use a strong password.
+
+**An operator can turn the listener into `wss://`** by giving it a PEM certificate chain and its
+private key. The Rust API is `RemoteServer::start_on_with_tls(..., Some(TlsConfig { cert_pem,
+key_pem }), ...)`; through `ferrous-remote-ffi` it is one optional key of the start config:
+
+```json
+{ "port": 4455, "password": "…", "allow_network": true,
+  "tls": { "cert_pem": "C:\\certs\\remote.pem", "key_pem": "C:\\certs\\remote-key.pem" } }
+```
+
+- `null` or absent `tls` is plain `ws://`, exactly as before. `status_json` reports `"tls":
+  true|false`, so a shell can show which scheme is bound (`wss://host:port` when `state` is
+  `running` and `tls` is true).
+- The listener is TLS 1.2/1.3 (rustls, `ring` provider). The same WebSocket handshake, subprotocol,
+  Hello, Identify, password check, 8-client cap, request table, events and close codes apply inside
+  TLS; nothing after the handshake changes.
+- Both files are read **before the port is bound**. A missing or unreadable path, a file with no
+  certificate, a file with no private key, or a certificate/key pair rustls rejects makes the start
+  fail with an error naming the file and the state `failed`; the listener is never opened. There is
+  **no silent fallback to plain `ws://`**.
+- A connection that fails the TLS handshake gets no Hello and releases its client slot at once; a
+  plain `ws://` client on a TLS port is simply refused. Changing the certificate needs a restart.
+- The certificate is the **operator's responsibility**: Ferrous does not generate, renew, chain or
+  validate it, does not check the host name a client used, and does not offer client certificates.
+  Clients must trust the issuing CA themselves (a self-signed certificate has to be imported on the
+  client, or issued by a CA the client already trusts).
+- A reverse proxy or a VPN that terminates TLS in front of a plain listener is still a valid
+  alternative.
+
+Encryption does not add authorisation: an identified client still has full studio control (§1.8).
 
 ### 1.8 What an authenticated client can change
 
@@ -492,6 +524,13 @@ below is absent and returns 204 (unless noted), so a client should probe with `G
 | UI dialogs / monitors | `OpenInputPropertiesDialog`, `OpenInputFiltersDialog`, `OpenInputInteractDialog`, `GetMonitorList` |
 
 **Other degradations:**
+
+- **No TLS unless the operator configured it.** The default listener is plain `ws://`, so a client
+  configured for `wss://` cannot connect to it, and a client that only speaks plain `ws://` cannot
+  connect to a `wss://` listener (it is refused during the TLS handshake). There is no port
+  sharing, no HTTP redirect and no protocol negotiation between the two; the scheme is a property
+  of the listener, reported as `tls` in the server status. Certificates are the operator's, so a
+  self-signed one must be trusted on the client first (§1.7).
 
 - **No UUID addressing.** Request fields are names only: `sceneName`, `sourceName`, `inputName`.
   A request that sends only `sceneUuid` / `inputUuid` gets 300. Responses omit `*Uuid` except the

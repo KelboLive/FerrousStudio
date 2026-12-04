@@ -17,7 +17,7 @@ use std::thread::{JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
-use ferrous_remote::{RemoteCall, RemoteServer, Reply};
+use ferrous_remote::{RemoteCall, RemoteServer, Reply, TlsConfig};
 use serde_json::{json, Value};
 
 /// How long the host has to answer a request before the client gets a 500.
@@ -123,6 +123,7 @@ pub(crate) struct Inner {
     port: AtomicU64,
     pub allow_network: bool,
     pub has_password: bool,
+    pub tls: bool,
     last_error: Mutex<Option<String>>,
     server: Mutex<Option<RemoteServer>>,
     table: Mutex<Table>,
@@ -140,6 +141,8 @@ pub(crate) struct Config {
     pub port: u16,
     pub password: Option<String>,
     pub allow_network: bool,
+    /// `None`: plain `ws://`. `Some`: `wss://` with this certificate and key.
+    pub tls: Option<TlsConfig>,
 }
 
 impl Inner {
@@ -149,6 +152,7 @@ impl Inner {
             port: AtomicU64::new(u64::from(cfg.port)),
             allow_network: cfg.allow_network,
             has_password: cfg.password.as_deref().is_some_and(|p| !p.is_empty()),
+            tls: cfg.tls.is_some(),
             last_error: Mutex::new(None),
             server: Mutex::new(None),
             table: Mutex::new(Table::default()),
@@ -178,10 +182,11 @@ impl Inner {
         let (tx, rx) = crossbeam_channel::unbounded::<RemoteCall>();
         // The server's own wake is a no-op: the host is woken after a call is in the table, so a
         // wake never finds an empty queue.
-        let started = RemoteServer::start_on(
+        let started = RemoteServer::start_on_with_tls(
             cfg.allow_network,
             cfg.port,
             cfg.password,
+            cfg.tls,
             tx,
             Arc::new(|| {}),
         );
@@ -192,14 +197,19 @@ impl Inner {
                     drop(server);
                     return;
                 }
-                log::info!("remote control listening on port {}", server.port());
+                log::info!(
+                    "remote control listening on port {} ({})",
+                    server.port(),
+                    if server.is_tls() { "wss" } else { "ws" }
+                );
                 *lock(&self.server) = Some(server);
                 self.state.store(STATE_RUNNING, SeqCst);
                 self.gate.wake();
                 self.pump(&rx);
             }
             Err(e) => {
-                // The OS error ("address in use", ...). Never contains the password.
+                // The OS error ("address in use", ...) or the TLS file problem. Never contains the
+                // password.
                 let msg = format!("{e:#}");
                 log::warn!("remote control failed to start: {msg}");
                 *lock(&self.last_error) = Some(msg);
@@ -334,6 +344,7 @@ impl Inner {
             "clients": clients,
             "allow_network": self.allow_network,
             "has_password": self.has_password,
+            "tls": self.tls,
             "last_error": *lock(&self.last_error),
             "pending_calls": pending,
             "dropped_calls": self.dropped_total.load(SeqCst),
@@ -384,6 +395,7 @@ mod tests {
                 port: 0,
                 password: None,
                 allow_network: false,
+                tls: None,
             },
             Arc::new(WakeGate::new(None, std::ptr::null_mut())),
             Params { capacity, timeout },

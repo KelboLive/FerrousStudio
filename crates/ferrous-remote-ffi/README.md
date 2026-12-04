@@ -43,19 +43,57 @@ All keys optional: port 4455, no password, this PC only (`127.0.0.1`). `port` 0 
 `allow_network: true` listens on every interface and **requires a non-empty password**; without
 one `start` returns NULL and `last_error` says so. Unknown keys are refused.
 
+Optional TLS (`wss://`) — see [TLS](#tls-wss-opt-in) below:
+
+```json
+{ "port": 4455, "password": "secret", "allow_network": true,
+  "tls": { "cert_pem": "C:\\certs\\remote.pem", "key_pem": "C:\\certs\\remote-key.pem" } }
+```
+
 `start` returns before the socket is bound. The bind runs on a worker thread; poll
 `ferrous_remote_poll_state` (or read `status_json`) for `RUNNING` or `FAILED`. A failure (port in
-use, no permission) is `status_json.last_error` with the OS message, and the handle stays valid:
-stop or free it as usual. The wake callback is also called when the state becomes `RUNNING` or
-`FAILED`.
+use, no permission, a bad TLS file) is `status_json.last_error` with the OS or TLS message, and the
+handle stays valid: stop or free it as usual. The wake callback is also called when the state
+becomes `RUNNING` or `FAILED`.
+
+### TLS (`wss://`, opt-in)
+
+The `tls` key switches the listener from plain `ws://` to `wss://`. `null` or absent means plain
+`ws://`, exactly as before. Both keys are required and are **file paths**, not PEM text:
+
+| Key | Value |
+|---|---|
+| `tls.cert_pem` | PEM certificate chain, server certificate first, then any intermediates |
+| `tls.key_pem` | PEM private key (PKCS#8, PKCS#1 or SEC1) |
+
+- The files are read **once, before the port is bound**. A missing path, an unreadable file, a file
+  with no certificate, a file with no key, or a pair rustls rejects makes the start **fail**: the
+  state becomes `FAILED`, `last_error` names the file (for example
+  `TLS is configured but the certificate file C:\certs\remote.pem could not be read: …`), and the
+  listener is never opened. There is no silent fallback to plain `ws://`.
+- A malformed `tls` object is a config error instead: `start` returns NULL and `last_error` says
+  what is wrong (`tls.cert_pem is required`, `tls.key_pem must be a file path string`,
+  `unknown tls key '…'`, `tls must be an object with cert_pem and key_pem, or null`).
+- TLS is TLS 1.2/1.3 through rustls with the `ring` provider: no `native-tls`, no OpenSSL, no system
+  trust store. There are no client certificates.
+- Everything after the TLS handshake is unchanged: same Hello, same password challenge, same 8
+  client cap, same requests and events. A connection that fails its TLS handshake gets no Hello and
+  releases its client slot immediately (a plain `ws://` client on a TLS port is simply refused).
+- The certificate is the operator's. Ferrous does not generate, renew, chain or validate it; clients
+  must trust the issuing CA. To change it, stop and start the server again.
+- The status reports which scheme is bound (see below). The password, the key and the certificate
+  contents are never returned or logged.
 
 ### Status
 
 ```json
 { "state": "running", "port": 4455, "clients": 2, "allow_network": false,
-  "has_password": true, "last_error": null, "pending_calls": 0, "dropped_calls": 0 }
+  "has_password": true, "tls": false, "last_error": null, "pending_calls": 0,
+  "dropped_calls": 0 }
 ```
 
+`tls` is `true` when the config asked for `wss://`; while `state` is `running` that is the scheme
+the listener speaks (`wss://host:port`), and if it is not running `last_error` explains why.
 Never contains the password, or anything derived from it. The password is also never logged.
 `port` is the requested port until the bind finishes. `clients` is the connected obs-websocket
 clients (at most 8; a ninth is refused).
@@ -297,10 +335,15 @@ cargo fmt -p ferrous-remote-ffi -- --check
   password; Hello/Identify, auth success and failure (close 4009); a request reaches `poll_call`
   and the reply (success and error) reaches the client with `requestStatus`; batches; four clients
   with 20 requests each; events reach only subscribers; the 8-client cap; bind failure through the
-  poll; `stop` closes clients, silences the wake, closes the listener and answers waiting calls;
-  a call left unanswered gets a 500 after 5 s (this test takes about 5 s); unknown and answered
-  call ids; malformed replies leave the call pending; null, empty, malformed and out-of-range
-  arguments everywhere; status never contains the password; double free and use after free.
+  poll; TLS: a generated self-signed certificate (in a temp dir, never committed) starts a
+  `wss://` listener that reports `"tls": true`, refuses a plain `ws://` client without holding a
+  slot, and fails through the poll with a message naming a missing or invalid file without ever
+  downgrading to plain `ws://`; a malformed `tls` object is a config error (NULL + `last_error`);
+  `"tls": null` starts plain and reports `"tls": false`; `stop` closes clients, silences the wake,
+  closes the listener and answers waiting calls; a call left unanswered gets a 500 after 5 s (this
+  test takes about 5 s); unknown and answered call ids; malformed replies leave the call pending;
+  null, empty, malformed and out-of-range arguments everywhere; status never contains the password;
+  double free and use after free.
 - `tests/header.rs` (Unix): compiles `include/ferrous_remote.h` as C11 and C++17 with
   `-Wall -Wextra -Wpedantic -Werror`, links, and runs a smoke test. On Windows run
   `crates\ferrous-remote-ffi\tests\header\check.bat` (MSVC `/W4 /WX`, C11 and C++17).

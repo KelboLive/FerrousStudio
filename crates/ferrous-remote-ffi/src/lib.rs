@@ -133,7 +133,7 @@ fn parse_config(text: &str) -> Result<Config, String> {
         serde_json::from_str(text).map_err(|e| format!("config is not valid JSON: {e}"))?;
     let obj = v.as_object().ok_or("config must be a JSON object")?;
     for k in obj.keys() {
-        if !matches!(k.as_str(), "port" | "password" | "allow_network") {
+        if !matches!(k.as_str(), "port" | "password" | "allow_network" | "tls") {
             return Err(format!("unknown config key '{k}'"));
         }
     }
@@ -158,21 +158,48 @@ fn parse_config(text: &str) -> Result<Config, String> {
     if allow_network && password.is_none() {
         return Err("a password is required to let other PCs connect".into());
     }
+    let tls = match obj.get("tls") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(o)) => {
+            for k in o.keys() {
+                if !matches!(k.as_str(), "cert_pem" | "key_pem") {
+                    return Err(format!("unknown tls key '{k}'"));
+                }
+            }
+            let path = |key: &str| match o.get(key) {
+                Some(Value::String(s)) if !s.is_empty() => Ok(std::path::PathBuf::from(s)),
+                Some(Value::String(_)) => Err(format!("tls.{key} must not be empty")),
+                Some(_) => Err(format!("tls.{key} must be a file path string")),
+                None => Err(format!("tls.{key} is required")),
+            };
+            Some(ferrous_remote::TlsConfig {
+                cert_pem: path("cert_pem")?,
+                key_pem: path("key_pem")?,
+            })
+        }
+        Some(_) => return Err("tls must be an object with cert_pem and key_pem, or null".into()),
+    };
     Ok(Config {
         port,
         password,
         allow_network,
+        tls,
     })
 }
 
 /// Starts the server and returns at once; the listener is bound on a worker thread. `config_json`:
-/// `{"port": 0..65535, "password": "..."|null, "allow_network": bool}`. Every key is optional
-/// (port 4455, no password, this PC only); unknown keys are refused. `allow_network` with an empty
+/// `{"port": 0..65535, "password": "..."|null, "allow_network": bool,
+/// "tls": {"cert_pem": "path", "key_pem": "path"}|null}`. Every key is optional (port 4455, no
+/// password, this PC only, plain `ws://`); unknown keys are refused. `allow_network` with an empty
 /// password is refused. Port 0 picks a free port; the bound port is in `status_json`.
 ///
+/// `tls` switches the listener to `wss://` with the certificate and key in those PEM files. Both
+/// paths are required; a missing or unreadable file fails the start (`state` `FAILED` and
+/// `last_error` names the file) and the listener is never opened as plain `ws://`.
+///
 /// Poll `ferrous_remote_poll_state` (or read `status_json`) for STARTING, RUNNING or FAILED; the
-/// OS error is `last_error` there. `wake` is called when the state becomes RUNNING or FAILED and
-/// whenever a request is queued; `user` is passed back untouched and must stay valid until
+/// OS or TLS error is `last_error` there. `wake` is called when the state becomes RUNNING or FAILED
+/// and whenever a request is queued; `user` is passed back untouched and must stay valid until
 /// `ferrous_remote_free` returns.
 ///
 /// Returns NULL on a bad config (reason in `ferrous_remote_last_error`).
@@ -259,8 +286,9 @@ pub unsafe extern "C" fn ferrous_remote_poll_state(handle: *mut FerrousRemote) -
 }
 
 /// `{"state":"starting|running|failed|stopped","port":N,"clients":N,"allow_network":bool,
-/// "has_password":bool,"last_error":string|null,"pending_calls":N,"dropped_calls":N}`.
-/// Never contains the password.
+/// "has_password":bool,"tls":bool,"last_error":string|null,"pending_calls":N,"dropped_calls":N}`.
+/// `tls` is true when the config asked for `wss://`: while `state` is `running` that is the bound
+/// scheme, and otherwise `last_error` says why it is not listening. Never contains the password.
 #[no_mangle]
 pub unsafe extern "C" fn ferrous_remote_status_json(
     handle: *mut FerrousRemote,

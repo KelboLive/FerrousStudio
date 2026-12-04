@@ -19,5 +19,7 @@ log.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
-# Real WebSocket clients for the protocol tests.
+# Real WebSocket clients for the protocol tests, and a generated self-signed certificate for the
+# TLS ones.
 tungstenite.workspace = true
+rcgen.workspace = true

@@ -87,6 +87,20 @@ impl Srv {
         self.status()["port"].as_u64().unwrap() as u16
     }
 
+    /// Waits for the client count to settle (a closed connection's slot is released by its own
+    /// thread, so it can lag the client seeing the failure by a few milliseconds).
+    fn wait_clients(&self, want: u64) {
+        let t = Instant::now();
+        while self.status()["clients"].as_u64() != Some(want) {
+            assert!(
+                t.elapsed() < Duration::from_secs(5),
+                "clients stuck at {} (wanted {want})",
+                self.status()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// Polls until a call arrives (or the timeout passes).
     fn next_call(&self, within: Duration) -> Option<(u64, Value)> {
         let t = Instant::now();
@@ -220,6 +234,64 @@ fn drop_srv(s: Srv) {
     unsafe { ferrous_remote_free(s.h) };
 }
 
+/// A CA and a `localhost` leaf signed by it, written to a fresh temp directory for one test. The
+/// directory (and the private key in it) is removed when this drops; nothing is committed.
+struct TlsFiles {
+    dir: std::path::PathBuf,
+    cert: std::path::PathBuf,
+    key: std::path::PathBuf,
+}
+
+impl TlsFiles {
+    fn generate(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrous-remote-ffi-tls-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::DigitalSignature,
+        ];
+        ca_params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "Ferrous remote test CA");
+        let ca = rcgen::CertifiedIssuer::self_signed(ca_params, ca_key).unwrap();
+
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut leaf = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        leaf.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+        leaf.distinguished_name
+            .push(rcgen::DnType::CommonName, "localhost");
+        let cert = leaf.signed_by(&key, &ca).unwrap();
+
+        let (cert_path, key_path) = (dir.join("cert.pem"), dir.join("key.pem"));
+        std::fs::write(&cert_path, cert.pem()).unwrap();
+        std::fs::write(&key_path, key.serialize_pem()).unwrap();
+        Self {
+            dir,
+            cert: cert_path,
+            key: key_path,
+        }
+    }
+
+    /// The `tls` object of a start config, as JSON.
+    fn json(&self) -> Value {
+        json!({"cert_pem": self.cert.to_string_lossy(), "key_pem": self.key.to_string_lossy()})
+    }
+}
+
+impl Drop for TlsFiles {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
 // ------------------------------------------------------------------------------------ preamble
 
 #[test]
@@ -276,6 +348,7 @@ fn starts_without_a_password_and_reports_status() {
         (Some(0), Some(false), Some(false))
     );
     assert!(st["last_error"].is_null());
+    assert_eq!(st["tls"], false, "plain ws:// is the default");
     let mut ws = identified(s.port(), None, None);
     std::thread::sleep(Duration::from_millis(100));
     assert_eq!(s.status()["clients"], 1);
@@ -367,6 +440,95 @@ fn bind_failure_comes_back_through_the_poll() {
         FERROUS_REMOTE_STATE_FAILED,
         "a failed start stays failed"
     );
+    drop_srv(s);
+}
+
+// ------------------------------------------------------------------------------------------- tls
+
+#[test]
+fn tls_config_binds_wss_and_never_falls_back() {
+    let files = TlsFiles::generate("serve");
+    let s = Srv::running(json!({"port": 0, "tls": files.json()}));
+    let st = s.status();
+    assert_eq!(st["state"], "running");
+    assert_eq!(st["tls"], true, "the status says which scheme is bound");
+
+    // A plain ws:// client is not served on a TLS port: it fails during the handshake, before Hello.
+    let req = format!("ws://127.0.0.1:{}", s.port())
+        .into_client_request()
+        .unwrap();
+    match tungstenite::connect(req) {
+        Err(_) => {}
+        Ok((mut ws, _)) => {
+            let got = ws.read();
+            panic!("plain ws:// was accepted on a TLS port (read {got:?})");
+        }
+    }
+    s.wait_clients(0);
+    assert_eq!(
+        s.status()["clients"],
+        0,
+        "no slot is held by a failed handshake"
+    );
+    drop_srv(s);
+}
+
+#[test]
+fn tls_start_failure_is_reported_and_never_downgrades() {
+    let files = TlsFiles::generate("bad");
+    let missing = files.dir.join("missing.pem");
+    let cfg = json!({"port": 0, "password": "s3cr3t-pw-xyz", "tls": {
+        "cert_pem": missing.to_string_lossy(), "key_pem": files.key.to_string_lossy()
+    }});
+    let s = Srv::start(cfg);
+    s.wait_state(FERROUS_REMOTE_STATE_FAILED);
+    let st = s.status();
+    assert_eq!(st["tls"], true);
+    let err = st["last_error"].as_str().unwrap_or_default();
+    assert!(
+        err.contains("TLS") && err.contains("missing.pem"),
+        "the failure names TLS and the file: {st}"
+    );
+    assert!(s.wakes.load(SeqCst) >= 1, "FAILED wakes the host");
+    assert!(!s.status_text().contains("s3cr3t-pw-xyz"));
+
+    // A file that is not a certificate.
+    let garbage = files.dir.join("garbage.pem");
+    std::fs::write(&garbage, b"-----BEGIN CERTIFICATE-----\nnope\n").unwrap();
+    let s = Srv::start(json!({"port": 0, "tls": {
+        "cert_pem": garbage.to_string_lossy(), "key_pem": files.key.to_string_lossy()
+    }}));
+    s.wait_state(FERROUS_REMOTE_STATE_FAILED);
+    let err = s.status()["last_error"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(err.contains("TLS"), "{err}");
+    drop_srv(s);
+}
+
+#[test]
+fn tls_config_shape_is_validated_and_null_is_plain_ws() {
+    let bad = [
+        json!({"tls": "cert.pem"}),
+        json!({"tls": 1}),
+        json!({"tls": []}),
+        json!({"tls": {}}),
+        json!({"tls": {"cert_pem": "a.pem"}}),
+        json!({"tls": {"key_pem": "a.pem"}}),
+        json!({"tls": {"cert_pem": 5, "key_pem": "b.pem"}}),
+        json!({"tls": {"cert_pem": "a.pem", "key_pem": ""}}),
+        json!({"tls": {"cert_pem": "a.pem", "key_pem": "b.pem", "extra": 1}}),
+    ];
+    for cfg in bad {
+        let cfg = c(&cfg.to_string());
+        let h = unsafe { ferrous_remote_start(cfg.as_ptr(), None, std::ptr::null_mut()) };
+        assert!(h.is_null(), "{cfg:?} started");
+        assert!(last_error().contains("tls"), "{cfg:?}: {}", last_error());
+    }
+    // Explicit null keeps plain ws:// and says so in the status.
+    let s = Srv::running(json!({"port": 0, "tls": null}));
+    assert_eq!(s.status()["tls"], false);
     drop_srv(s);
 }
 
