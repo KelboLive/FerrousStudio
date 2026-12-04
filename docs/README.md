@@ -26,8 +26,10 @@ install or build it. The documents here go deeper.
 | [QT-UI-INVENTORY.md](QT-UI-INVENTORY.md) | Every dock, widget, theme token and platform feature mapped to QML, with effort and risks. |
 | [A11Y-AUDIT.md](A11Y-AUDIT.md) | Read-only accessibility and DPI audit of the Qt shell: keyboard paths and focus rings, focus order and traps, integer `font.pixelSize`, WCAG contrast ratios for all three themes, `Accessible` coverage, reduced motion, native-child DPI, and the prioritised fix list. |
 | [QT-ENGINE-ABI.md](QT-ENGINE-ABI.md) | The C ABI between the Rust engine and a C++/QML shell: lifecycle, events, preview and threading. |
+| [REMOTE-PROTOCOL.md](REMOTE-PROTOCOL.md) | The Qt shell's obs-websocket v5 server for external client authors: transport/auth, the 36 requests and their sources, status codes, events, non-fact answers and OBS compatibility gaps. |
 | [QT-LICENSING.md](QT-LICENSING.md) | Shipping Qt under LGPLv3 in a GPL-3.0 app: modules, obligations, deployment and a release checklist. |
 | [QT-PACKAGING.md](QT-PACKAGING.md) | Packaging the Qt shell: `windeployqt`, the KDDW QML module, licences and the portable zip. |
+| [FFMPEG-STRATEGY.md](FFMPEG-STRATEGY.md) | The owner decision on FFmpeg in the Qt payload: measured bundle/require/download options, licence and first-run costs, and the pre-flight gap that must close either way. |
 | [QT-CI.md](QT-CI.md) | The Windows CI job that builds, packages and validates the Qt shell without a GPU. |
 | [QT-INSTALLER.md](QT-INSTALLER.md) | The separate Qt preview installer: coexistence with the egui app, payload, uninstall and signing steps. |
 | [VALIDATION.md](VALIDATION.md) | Repeatable release validation: the 30-minute A/V soak and the WGC-vs-DXGI four-state capture matrix, with thresholds. |

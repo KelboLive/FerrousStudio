@@ -1,179 +1,633 @@
-# Ferrous Studio remote control: protocol reference
+# Remote control protocol (obs-websocket v5)
 
-For authors of obs-websocket clients (Stream Deck plugins, Touch Portal, Streamer.bot and similar).
-Everything here was read from the code at `acb5927`: the transport in `crates/ferrous-remote`, the
-queue and limits in `crates/ferrous-remote-ffi`, the request handlers and events in
-`crates/ferrous-remote-dispatch`, and the Qt host in `ui-qt/remotebridge.cpp`. A request type that is not
-in the table in §4 is **not handled** and answers 204. Where this document says "Qt shell" it means the
-host in `remotebridge.cpp`; the egui shell shares the transport and dispatcher but has its own host.
+This is the reference for an obs-websocket v5 client author connecting to the **Qt shell**
+(`ui-qt/`, 0.2.0). It is not a tutorial: it states the wire behaviour, every request the shell
+answers, where each answer comes from, and what is deliberately absent.
 
-## 1. Connecting
+The implementation is split across a few Rust crates and one C++ bridge:
 
-| | |
-| --- | --- |
-| URL | `ws://127.0.0.1:4455` (default). **No `wss://`**, see §6. |
-| Subprotocol | `obswebsocket.json` is echoed back **if you offer it**. MessagePack is not offered. |
-| Port | setting `remote.port`; `0` lets the OS pick; the bound port is in the bridge status. |
-| Bind address | `127.0.0.1` by default; `0.0.0.0` (every interface) only with `allow_network` **and** a password. |
-| Clients | at most 8 at once. A ninth TCP connection is closed without a handshake. |
-| Text only | binary frames are ignored; non-JSON text closes the socket with 4002. |
+| Layer | Crate or file | What it owns |
+|---|---|---|
+| Transport | `crates/ferrous-remote` | listener, WebSocket handshake, Hello/Identify, op 5/6/7/8/9 framing, 8-client cap, event intents |
+| Queue and budget | `crates/ferrous-remote-ffi` | `poll_call`/`reply` table, 5 s reply budget, 256 KiB request cap, `emit` |
+| Requests and events | `crates/ferrous-remote-dispatch` (+ `-ffi`) | the 36 request types, response shapes, status codes, event builders and the change tracker |
+| Host | `ui-qt/remotebridge.cpp` | reads the engine, performs actions, forwards tracker events |
 
-Handshake (obs-websocket 5.x, RPC version 1):
+Verified against branch `ui/modern-shell` at `d26d3bd`. Where this page and a crate README
+disagree, the code is authoritative; the discrepancies are listed in "Corrections to earlier
+docs" at the end. The shipping egui shell implements the same request semantics with its own
+host, but it has working studio mode; this page describes the Qt shell.
 
-1. Server sends op 0 `Hello`: `{ obsWebSocketVersion: "5.5.0", rpcVersion: 1 }`, plus
-   `authentication: { challenge, salt }` **only when a password is set**.
-2. Client sends op 1 `Identify` within **10 s** (else close 4007). `rpcVersion` must be exactly `1`
-   (else close **4010**; there is no negotiation down). With a password,
-   `authentication = base64(sha256( base64(sha256(password + salt)) + challenge ))`; a wrong or missing
-   value closes with **4009**. `eventSubscriptions` (a bitmask, §5) defaults to all bits (2047).
-3. Server sends op 2 `Identified` `{ negotiatedRpcVersion: 1 }`. Op 3 `Reidentify` updates the
-   subscription mask of an identified session; before Identify it closes with 4007.
+## 1. Transport
 
-Other close codes: **4002** message not JSON, **4004** unknown op code, **4007** any op other than
-Identify before identifying. Requests are op 6 → op 7 response; batches are op 8 → op 9 (§3).
+| Item | Value |
+|---|---|
+| Default endpoint | `ws://127.0.0.1:4455` |
+| Default listener | `127.0.0.1` (loopback only) |
+| Network listener | `0.0.0.0` when Settings → Remote control → "Let other PCs on my network connect" is on (IPv4 only; there is no IPv6 listener) |
+| Default state | **off**. The server starts only after `remote.enabled` is set (the Settings toggle). Changing the port, network or password restarts it |
+| Port | `remote.port`, default 4455. The Settings field accepts 1024–65535; the library also accepts 0 ("pick a free port") and reports the bound port in its status. A port change restarts the listener |
+| Path | not checked; any path is accepted (`/` is conventional) |
+| Subprotocol | `obswebsocket.json` is echoed when offered. JSON text frames only; binary (MessagePack) frames are **ignored**, not rejected |
+| Encryption | none. Plain `ws://`, no `wss://`, no certificate. This is a limitation (see §1.7) |
+| Clients | 8 concurrent connections, identified or not |
+| Request size | 256 KiB of `{requestType, requestData}` JSON; larger is refused with 400 and never queued |
+| Reply budget | 5 s from the moment a request is queued, whether or not the shell has polled it |
+| Request table | 64 slots (defence in depth; 8 clients × 1 outstanding request cannot fill it) |
 
-## 2. Request and response
+### 1.1 Hello (op 0)
 
-A request is `{ op: 6, d: { requestType, requestId, requestData? } }`. The reply is op 7 with
-`requestStatus: { result, code, comment? }` and `responseData` when there is data. `requestId` is echoed
-as sent (`null` if you omitted it). A missing `requestType` answers code **203**.
+The server sends this immediately after the WebSocket upgrade:
 
-### Status codes (all that this server produces)
+```json
+{"op":0,"d":{"obsWebSocketVersion":"5.5.0","rpcVersion":1}}
+```
 
-| Code | Meaning here |
-| --- | --- |
-| 100 | success |
-| 203 | missing `requestType` |
-| **204** | **unknown request type**: not in §4. Comment: `<type> isn't supported by Ferrous Studio`. Never a transient condition. |
-| **205** | **generic failure**: the host refused or failed (engine not running, scene missing in the host, a start that returned an engine error), a panic inside the handler, `app is shutting down`, or `request timed out` (10 s transport limit). The comment carries the host's text, cut to 1024 characters. Retrying is sensible only if the comment says the engine was not ready. |
-| 300 | a required field is missing **or has the wrong type** (`missing field \`sceneName\``) |
-| 400 | invalid field value (`inputVolumeMul` not finite; a settings change this input kind does not allow); also the whole request exceeds 256 KiB (`the request is too large`) |
-| 500 | `Start*` while that output is already running. **Also** sent by the transport when the app does not answer in 5 s, when 64 calls are already pending (`the app is busy; try again`) or when remote control is stopping. Read the comment: the same number means two things. |
-| 501 | `Stop*` while that output is not running |
-| 506 | studio mode is off (see §4, the studio-mode rows) |
-| 600 | named scene, scene item, source or audio input does not exist |
+`authentication` is added **only** when a password is configured:
 
-Codes 101-999 returned by a host operation are passed through unchanged; anything else becomes 205.
-Requests are identified by **names**. The UUID forms (`sceneUuid`, `inputUuid`, …) are not read, so a
-client that sends only a UUID gets 300.
+```json
+{"op":0,"d":{"obsWebSocketVersion":"5.5.0","rpcVersion":1,
+             "authentication":{"challenge":"…32 chars…","salt":"…32 chars…"}}}
+```
 
-## 3. Batches
+`challenge` and `salt` are fresh random tokens per connection.
 
-Op 8 `{ requestId, haltOnFailure?, requests: [...] }` runs the requests **one after another** on the
-connection's thread and replies with op 9 `{ requestId, results: [...] }`. `executionType` is ignored
-(always serial). `haltOnFailure: true` stops at the first non-100. `Sleep` with `sleepMillis` (capped at
-50,000) is handled by the server itself, **is not in the §4 list** and never appears in
-`availableRequests`; it blocks that connection (events for it queue, up to 256) until it finishes.
+### 1.2 Identify (op 1)
 
-## 4. Supported request types (36)
+```json
+{"op":1,"d":{"rpcVersion":1,"authentication":"…","eventSubscriptions":4}}
+```
 
-`GetVersion` reports exactly this list as `availableRequests`. Field names are case-sensitive.
+- `rpcVersion` is required. Missing or any value other than `1` closes the connection with
+  **4010** `unsupported RPC version`. The connection dies; the client must reconnect and start
+  from Hello.
+- `authentication` is required when Hello carried an `authentication` object. Wrong, missing or
+  non-string values close with **4009** `authentication failed`. There is no retry count and no
+  lockout; each attempt needs a new connection and therefore a new challenge.
+- `eventSubscriptions` is optional. Omitted or not a JSON number: the client is subscribed to
+  **all** intents (`2047`). Explicit `0` subscribes to nothing. The value is stored as sent; bits
+  that no event uses (`2`, `16`, `32`, `128`, `256`, `512`) are harmless.
+- Identify before a password is verified is what the auth check above is for; there is no way to
+  skip it.
 
-| Request | Needs | Returns / notes |
-| --- | --- | --- |
-| `GetVersion` | | `obsVersion`, `obsWebSocketVersion`, `rpcVersion`, `availableRequests`, `supportedImageFormats` (empty), `platform`, `platformDescription` (`Ferrous Studio <version>`) |
-| `GetStats` | | `activeFps`, `averageFrameRenderTime`, `renderSkippedFrames`, `outputSkippedFrames`, `outputTotalFrames`; the rest are zero (§7) |
-| `GetSceneList` | | `currentProgramSceneName`, `currentPreviewSceneName` (null), `scenes[]` with `sceneName`, `sceneIndex`, `sceneUuid`; listed bottom-to-top as OBS does |
-| `GetCurrentProgramScene` | | `sceneName`, `currentProgramSceneName`; 600 if no scenes |
-| `SetCurrentProgramScene` | `sceneName` | 600 if unknown; 205 if the engine is not running |
-| `GetCurrentPreviewScene` | | **506** in the Qt shell (studio mode is always off) |
-| `SetCurrentPreviewScene` | `sceneName` | **506** in the Qt shell |
-| `GetStudioModeEnabled` | | `studioModeEnabled: false` in the Qt shell |
-| `SetStudioModeEnabled` | `studioModeEnabled` | `false` is a successful no-op; `true` answers **205** ("studio mode is not available in the Ferrous Qt shell") |
-| `TriggerStudioModeTransition` | | **506** in the Qt shell |
-| `GetSceneItemList` | `sceneName` | `sceneItems[]`: `sceneItemId`, `sceneItemIndex`, `sourceName`, `sceneItemEnabled`, `sceneItemLocked`, `inputKind`, `isGroup` (always false), `sourceType` |
-| `GetSceneItemId` | `sceneName`, `sourceName` | `sceneItemId`; `searchOffset` is ignored (first match) |
-| `GetSceneItemEnabled` | `sceneName`, `sceneItemId` (number) | `sceneItemEnabled` |
-| `SetSceneItemEnabled` | `sceneName`, `sceneItemId`, `sceneItemEnabled` | |
-| `GetInputList` | | the `desktop` and `mic` audio channels plus every non-scene source in every scene. Other audio channels are **not listed** but still answer the mute/volume requests by name |
-| `GetInputSettings` | `inputName` | `inputSettings` is Ferrous's own source JSON, not OBS's schema; `inputKind` |
-| `SetInputSettings` | `inputName`, `inputSettings` | only Text (`text`), Browser (`url`, `css`), Media (`local_file` or `input`, `looping`) and Image (`file`) sources; wrong-typed keys are ignored; other kinds 400 |
-| `GetInputMute` / `SetInputMute` / `ToggleInputMute` | `inputName` (+ `inputMuted` for Set) | Toggle returns the muted state read back from the host |
-| `GetInputVolume` | `inputName` | `inputVolumeMul`, `inputVolumeDb` (silence reports −100 dB) |
-| `SetInputVolume` | `inputName` + `inputVolumeMul` **or** `inputVolumeDb` | `Mul` wins if both; `db` is converted as 10^(dB/20), so −100 dB is 1e-5, not 0 |
-| `GetRecordStatus` | | `outputActive`, `outputPaused` (false), `outputTimecode`, `outputDuration` (ms), `outputBytes` (0) |
-| `StartRecord` / `StopRecord` / `ToggleRecord` | | 500/501 per §2; `StopRecord` returns `outputPath` as it was before the stop; `ToggleRecord` returns the *requested* state `outputActive` |
-| `GetStreamStatus` | | `outputActive`, `outputReconnecting`, timecode, duration, skipped/total frames, `outputBytes` (0), `outputCongestion` (0.0) |
-| `StartStream` / `StopStream` / `ToggleStream` | | as record |
-| `GetReplayBufferStatus` | | `outputActive` |
-| `StartReplayBuffer` / `StopReplayBuffer` / `ToggleReplayBuffer` | | as record |
-| `SaveReplayBuffer` | | 501 when the buffer is not running (any host failure here maps to 501) |
-| `BroadcastCustomEvent` | `eventData` (object) | emits `CustomEvent` to subscribed clients; larger than 64 KiB or not an object → 205 |
+### 1.3 Identified (op 2)
 
-**Starts and stops are queued.** `Start*`/`Stop*` answer 100 when the engine *accepted* the request, not
-when the output is running. Poll the matching `Get*Status` or wait for the output event (§5).
+```json
+{"op":2,"d":{"negotiatedRpcVersion":1}}
+```
 
-Not handled (answer 204): virtual camera requests, transitions other than the studio trigger, filters,
-transforms, media transport, scene-item order, screenshots, hotkey triggers, profile/collection requests.
+From this point requests and events flow. A second Identify on an already identified connection
+is **accepted** and answered with another op 2 (obs-websocket would close 4008); a Reidentify
+(op 3) before the first Identify closes **4007** `not identified`, so it cannot bypass the
+password. A Reidentify after Identify updates `eventSubscriptions` (when present) and is answered
+with op 2. A second Identify re-runs the authentication check, so it must carry the auth string
+again when a password is set.
 
-## 5. Events
+### 1.4 Deadlines and close codes
 
-Op 5 `{ eventType, eventIntent, eventData }`. A client receives an event when its subscription mask has
-the event's intent bit. Events are queued per client (256 deep); a client that does not read loses new
-events silently. Nothing is sent before Identify.
+| Condition | Result |
+|---|---|
+| No Identify within 10 s of the WebSocket upgrade | close **4007** `not identified in time` |
+| Any op other than 1, 3 before Identify (including 6) | close **4007** `not identified` |
+| Text frame that is not valid JSON | close **4002** `message is not valid JSON` |
+| `op` absent, or any op the server does not accept from a client after Identify (only 1, 3, 6, 8 are accepted) | close **4004** `unknown op code` |
+| `rpcVersion` ≠ 1 in Identify | close **4010** |
+| Bad `authentication` in Identify | close **4009** |
+| Server stopped (Settings toggle off, restart, app exit) | TCP connection closed; **no WebSocket close frame**, so a client sees an abnormal closure (1006) and must reconnect |
 
-| Intent | Bit | Value |
-| --- | --- | --- |
-| General | 0 | 1 |
-| Scenes | 2 | 4 |
-| Inputs | 3 | 8 |
-| Transitions | 4 | 16 |
-| Outputs | 6 | 64 |
-| SceneItems | 7 | 128 |
-| Ui | 10 | 1024 |
-| All | 0-10 | 2047 |
+Note the op-code close uses **4004**, which obs-websocket defines as `InvalidDataFieldType`; its
+`UnknownOpCode` value is **4006**. Clients that branch on the numeric code should treat 4004 here
+as "bad op".
 
-Events the **Qt shell emits** (from a 30 Hz tick that diffs engine state, with a 250 ms snapshot cache, so
-expect up to roughly 0.3 s of delay; the first observation after a (re)start emits nothing):
+An op 6 without a string `requestType` is **not** a close: it is answered with op 7 and status
+**203** `missing requestType`, echoing the empty type.
 
-| Event | Intent | Data |
-| --- | --- | --- |
-| `CurrentProgramSceneChanged` | Scenes | `sceneName` |
-| `RecordStateChanged` | Outputs | `outputActive`, `outputState`, `outputPath` |
-| `StreamStateChanged` | Outputs | `outputActive`, `outputState` |
-| `ReplayBufferStateChanged` | Outputs | `outputActive`, `outputState` |
-| `VirtualcamStateChanged` | Outputs | `outputActive`, `outputState` |
-| `StudioModeStateChanged` | Ui | `studioModeEnabled` (cannot fire in the Qt shell: studio mode is fixed off) |
-| `CustomEvent` | General | whatever `BroadcastCustomEvent` was given |
+### 1.5 Passwords
 
-`outputState` is only ever `OBS_WEBSOCKET_OUTPUT_STARTED` or `..._STOPPED`: **no `STARTING`, `STOPPING`,
-`RECONNECTING` or `RECONNECTED` events are produced**, although `GetStreamStatus.outputReconnecting` does
-report a reconnect. Within one tick the order is scene, record, stream, replay, virtual camera, studio.
+- No password: allowed on the loopback listener. This is the default.
+- `allow_network: true` **requires** a non-empty password. The Settings checkbox refuses to turn
+  on without one, and `ferrous_remote_start` refuses the configuration again with
+  `a password is required to let other PCs connect`.
+- Empty string and `null` both mean "no password". A password longer than 1024 characters is
+  refused at start.
+- Setting, clearing or changing the password restarts the listener, dropping every connected
+  client. You cannot clear the password while network access is on.
+- The password is never returned by any API or status, never logged, and the status object
+  exposes only `has_password`. It is not sent in the clear: Identify carries
+  `base64(sha256(base64(sha256(password + salt)) + challenge))`, compared in constant time.
+- With no password on the loopback listener, **any process (and any user) on the same PC** can
+  connect and control the studio.
 
-The dispatcher can build `InputMuteStateChanged`, `InputVolumeChanged` and `ReplayBufferSaved`, but I found
-no emit site for them in `remotebridge.cpp` or the dispatch FFI, so **do not rely on them**; read
-`GetInputMute`/`GetInputVolume` after a change instead. No Transitions, SceneItems or SceneList events exist.
+### 1.6 Client cap, queue and the 5 s budget
 
-## 6. Authentication and network exposure
+- The 9th concurrent connection is accepted at TCP level and closed before the WebSocket
+  handshake: no HTTP error, no close frame. A client that needs a slot must retry later.
+- Every request the shell does not answer within **5 s of being queued** is answered by the
+  transport with `requestStatus {result:false, code:500, comment:"the app did not handle the
+  request"}`, and the slot is freed. A late reply from the shell becomes `UNKNOWN_CALL` and is
+  discarded. The action may still have happened: re-read state or wait for the event.
+- If the request channel is already closed (shutdown race), the transport answers 205 `app is
+  shutting down`. The core also has a 10 s fallback (`request timed out`), but the queue's 5 s
+  budget answers first while the shell is running.
+- Queue full (64 queued or handed-out requests): immediate 500 `the app is busy; try again`;
+  counted in the transport's `dropped_calls`.
+- Server stop: every queued or handed-out call gets 500 `remote control stopped`.
+- A malformed reply from the shell is refused by the transport and the call stays pending until
+  it is answered correctly or the budget expires.
 
-- **Default: loopback only**, password optional. Any program on the same PC (any user) can connect when
-  no password is set.
-- **`allow_network`** listens on `0.0.0.0`. It **requires a password**: the engine refuses to start without
-  one, and the Qt settings refuse to turn it on without one, and refuse to clear the password while it is on.
-- The password is never sent: it is a salted SHA-256 challenge-response (§1). The comparison is constant
-  time. The password is not logged by the transport.
-- **There is no TLS.** The server speaks `ws://` only; there is no `wss://` option. Over a network the
-  challenge-response protects the password but **not the session**: requests, responses and events can be
-  read, and an attacker on the path can act after you authenticate. Treat `allow_network` as LAN-only, or
-  carry it over a VPN/SSH tunnel; a TLS-terminating proxy in front would need the client to speak `wss://`.
-  (The tunnel/proxy advice is a recommendation, not something Ferrous provides.)
+### 1.7 Plain `ws://` is a limitation
 
-## 7. Answers that are not facts
+There is no TLS listener. The session — scene names, source names, settings, every action — is
+unencrypted on the wire. With network access enabled the listener is plain `0.0.0.0`, so anybody
+who can reach the port can attempt a password and, with it, control the studio. Treat the
+network setting as a LAN-only feature, firewall the port, and use a strong password. There is no
+request rate limiting, and the challenge-response protects the password, not the session: every
+request, response and event can be read by anything on the path once the client has identified.
+A VPN or a TLS-terminating proxy in front of the listener is the only way to protect a
+non-loopback session; Ferrous does not provide one.
 
-Fields a client must not trust or display as measurements:
+### 1.8 What an authenticated client can change
 
-| Where | What it says | Truth |
-| --- | --- | --- |
-| `GetVersion.obsVersion` | `30.2.0` | constant; Ferrous is not OBS. `obsWebSocketVersion` `5.5.0` is the protocol it implements |
-| `GetVersion.platformDescription` | `Ferrous Studio <v>` | the Qt shell reports `0.2.0` if its application version is unset |
-| `sceneUuid` | `ferrous-scene-<index>` | **synthetic and positional**: it changes when scenes are reordered or removed; there are no input or scene-item UUIDs |
-| `GetStats` `renderTotalFrames`, `cpuUsage`, `memoryUsage`, `availableDiskSpace`, `webSocketSession*Messages` | `0` | not measured |
-| `outputBytes`, `outputCongestion`, `outputPaused` | `0`, `0.0`, `false` | not measured / not supported |
-| `outputTimecode` | `HH:MM:SS.000` | whole seconds; use `outputDuration` (ms) for more |
-| `Start*`/`Stop*` reply 100 | "it worked" | "it was queued"; the state may still change or fail |
-| `ToggleRecord/Stream/ReplayBuffer` `outputActive` | new state | the **requested** state, not confirmed |
-| `isGroup` | `false` | groups do not exist |
-| studio-mode requests | `GetStudioModeEnabled` false | true for the Qt shell; there is no preview/program pair |
-| `currentPreviewSceneName` | `null` | studio mode off |
-| `inputVolumeDb` at 0 | −100 | OBS reports −inf; Ferrous reports −100 |
-| `500` status | "output running" | can also mean timeout, overload or shutdown (§2) |
+Remote control is full studio control, with no per-request permissions. In particular
+`SetInputSettings` can change a browser source's URL or CSS and a media or image source's file
+path. The engine does not validate URL schemes or paths for these changes, so a client with the
+password (or any local process when no password is set) can point a source at anything the
+engine can load. Protect the password accordingly.
+
+## 2. Requests
+
+### 2.1 Framing
+
+Request (op 6):
+
+```json
+{"op":6,"d":{"requestType":"GetSceneList","requestId":"s1","requestData":{}}}
+```
+
+Response (op 7):
+
+```json
+{"op":7,"d":{"requestType":"GetSceneList","requestId":"s1",
+             "requestStatus":{"result":true,"code":100},
+             "responseData":{ … }}}
+```
+
+- `requestId` is echoed verbatim (`null` when the client sent none); it is not required to be a
+  string.
+- `requestData` defaults to `{}` when absent. Requests that take no fields ignore it.
+- Success with no data has **no** `responseData` key (it is not `null`).
+- Failure is `{"result":false,"code":<101–999>,"comment":"…"}` with no `responseData`.
+- `comment` is at most 1024 characters; a longer host message is cut and ends with `…`.
+- `requestType` is case-sensitive and not trimmed: `getversion` and `"GetVersion "` are 204.
+- A request that reaches the host can be delayed by the GUI thread. The transport's 5 s budget
+  (§1.6) is the client-visible limit.
+
+Batches (op 8) run **serially** on the client's connection thread:
+
+```json
+{"op":8,"d":{"requestId":"b1","haltOnFailure":false,"requests":[
+  {"requestType":"SetCurrentProgramScene","requestId":"b1-1","requestData":{"sceneName":"BRB"}},
+  {"requestType":"Sleep","requestId":"b1-2","requestData":{"sleepMillis":500}},
+  {"requestType":"BroadcastCustomEvent","requestId":"b1-3","requestData":{"eventData":{"n":1}}}
+]}}
+```
+
+The answer is op 9 `{"requestId":"b1","results":[ …response objects… ]}` in the same order.
+`executionType` is ignored: batches are always serial. `Sleep` is handled **only** inside a batch
+(top-level `Sleep` is 204 and never appears in `availableRequests`); `sleepMillis` is capped at
+50 000 ms, blocks that connection (its events queue, up to 256) and does not count against the 5 s
+budget. With `haltOnFailure:true` the batch stops after the first failing step and the remaining
+steps are omitted from `results`. Every other step is a normal request with its own 5 s budget and
+its own `requestStatus`.
+
+### 2.2 Where answers come from
+
+The Qt host reads these sources. "Cached" means `RemoteBridge` caches the JSON for 250 ms, so a
+read can lag the engine by up to a quarter second.
+
+| Shorthand | Source in the Qt shell |
+|---|---|
+| `collection` | `ferrous_engine_collection_json`, the engine's scene collection: `scenes[].items[]` with `id`, `name`, `visible`, `locked`, `source` (a `SourceConfig`) |
+| `mixer` | `ferrous_audio_state_json`: `channels[]` with `id`, `name`, `muted`, `volume` (linear multiplier). Cached 250 ms |
+| `outputs` | `ferrous_outputs_get_json`: `record`, `stream`, `replay`, `vcam` slots with `active`, `path`, `elapsed_secs`, `frames`, `frames_skipped`, `reconnecting`, `state`, `bytes`. Cached 250 ms |
+| `stats` | `ferrous_engine_stats_json`: `fps`, `render_ms`, `lagged_frames`. Read per request, not cached |
+| `version` | `QCoreApplication::applicationVersion()` — `0.2.0` |
+| `constant` | a literal in the dispatcher or the bridge, listed in §5 |
+
+Read requests go through a JSON-host adapter that **swallows host failures**: if a read cannot be
+answered, the request succeeds with empty/zero data rather than a 205. Only actions can return a
+host error, and it is always 205 in the Qt shell (the bridge never supplies a custom code).
+
+The mixer has two permanent channels, `Desktop Audio` (`desktop`) and `Mic/Aux` (`mic`), plus any
+per-source or application channels the engine creates.
+
+### 2.3 Read requests (16)
+
+`requestData` is `{}` unless listed. "none" under response means success with no `responseData`.
+
+| Request | `requestData` | `responseData` | Answered from | Errors |
+|---|---|---|---|---|
+| `GetVersion` | none | `obsVersion` `"30.2.0"`, `obsWebSocketVersion` `"5.5.0"`, `rpcVersion` 1, `availableRequests` (the 36 names, §2.5), `supportedImageFormats` `[]`, `platform` `"windows"`, `platformDescription` `"Ferrous Studio 0.2.0"` | `constant`, `version` | none |
+| `GetStats` | none | `activeFps`, `averageFrameRenderTime` (ms), `renderSkippedFrames`, `renderTotalFrames` 0, `outputSkippedFrames`, `outputTotalFrames`, `cpuUsage` 0.0, `memoryUsage` 0.0, `availableDiskSpace` 0.0, `webSocketSessionIncomingMessages` 0, `webSocketSessionOutgoingMessages` 0 | `stats`; output counters summed from `outputs`; rest `constant` | none |
+| `GetSceneList` | none | `currentProgramSceneName` (string or null), `currentPreviewSceneName` (null in the Qt shell), `scenes[]` of `{sceneName, sceneIndex, sceneUuid}` | `collection`, `constant` preview | none |
+| `GetCurrentProgramScene` | none | `sceneName`, `currentProgramSceneName` | `collection` (`current` index) | 600 when the collection is empty |
+| `GetCurrentPreviewScene` | none | — (always fails in the Qt shell) | `constant` studio off | **506** |
+| `GetStudioModeEnabled` | none | `studioModeEnabled` `false` | `constant` | none |
+| `GetSceneItemList` | `sceneName` | `sceneItems[]` of `{sceneItemId, sceneItemIndex, sourceName, sceneItemEnabled, sceneItemLocked, inputKind, isGroup:false, sourceType}` | `collection` items | 300, 600 |
+| `GetSceneItemId` | `sceneName`, `sourceName` | `sceneItemId` | `collection` | 300, 600 |
+| `GetSceneItemEnabled` | `sceneName`, `sceneItemId` (u64) | `sceneItemEnabled` | `collection` | 300, 600 |
+| `GetInputList` | none | `inputs[]` of `{inputName, inputKind, unversionedInputKind}` | `mixer` (only ids `desktop`/`mic`) + every non-scene item of every scene in `collection` | none |
+| `GetInputSettings` | `inputName` | `inputSettings` (Ferrous `SourceConfig` JSON, `{"kind": …}`), `inputKind` | `collection`, first item with that name | 300, 600 |
+| `GetInputMute` | `inputName` | `inputMuted` | `mixer` | 300, 600 |
+| `GetInputVolume` | `inputName` | `inputVolumeMul`, `inputVolumeDb` | `mixer` + the dB conversion in §2.4 | 300, 600 |
+| `GetRecordStatus` | none | `outputActive`, `outputPaused` `false`, `outputTimecode` `HH:MM:SS.000`, `outputDuration` (ms), `outputBytes` 0 | `outputs.record` | none |
+| `GetStreamStatus` | none | `outputActive`, `outputReconnecting`, `outputTimecode`, `outputDuration` (ms), `outputSkippedFrames`, `outputTotalFrames`, `outputBytes` 0, `outputCongestion` 0.0 | `outputs.stream` | none |
+| `GetReplayBufferStatus` | none | `outputActive` | `outputs.replay` | none |
+
+Details that are easy to get wrong:
+
+- `GetSceneList` is ordered **bottom-to-top**: `scenes[0]` is the last row of the Scenes dock
+  and has `sceneIndex` 0. `sceneIndex` is the index in this array, not the dock row. Address
+  scenes by name.
+- `sceneUuid` is `ferrous-scene-<collection index>` — synthetic and unstable (§5).
+  `currentProgramSceneUuid` and `currentPreviewSceneUuid` are not sent.
+- `GetSceneItemList` uses collection order (`sceneItemIndex` 0 is the first item in the
+  collection, the one drawn first at the bottom). `inputKind` of a scene source is `"scene"`
+  (OBS sends `null`); `isGroup` is always `false`; there are no transform, blend, filter or
+  group fields.
+- `GetInputList` is not an OBS input list: the two mixer channels first, then every non-scene
+  scene item of every scene. A source used in two scenes appears twice, and per-source mixer
+  channels other than `desktop`/`mic` are absent even though the mute/volume requests accept
+  them. `unversionedInputKind` is `"wasapi"` for the two mixer channels and equal to
+  `inputKind` for scene items.
+- `GetSceneItemId` returns the engine's collection item id, which is opaque and not an OBS
+  `sceneItemId` from another app. `searchOffset` is not read; the first match wins.
+- `GetInputSettings` finds the **first** item with that name across scenes; mixer channels are
+  not scene items and get 600. The settings object is Ferrous's per-kind `SourceConfig`
+  (`{"kind":"browser","url":…,"css":…}`, `{"kind":"image","path":…}`, …), not OBS's per-kind
+  settings dictionary.
+- `GetInputVolume` reports `-100.0` dB and `inputVolumeMul` 0 for a zero, negative, NaN or
+  infinite multiplier.
+
+### 2.4 Action requests (20)
+
+Every action in this table can also return **205** when it reaches the host and the engine is not
+running or refuses (the `comment` is the host's message). Codes below are the request-specific
+ones; 300/400/600 are checked before the host is called.
+
+| Request | `requestData` | `responseData` | Effect in the Qt shell | Errors |
+|---|---|---|---|---|
+| `SetCurrentProgramScene` | `sceneName` | none | `ferrous_scene_set_current` (no transition, no studio mode) | 300, 600, 205 |
+| `SetCurrentPreviewScene` | `sceneName` | none | unreachable: refused before the field is read | **506** (then 300/600/205 would apply) |
+| `SetStudioModeEnabled` | `studioModeEnabled` (bool) | none | `false` is a successful no-op (already false); `true` calls the host, which refuses | 300; **205** for `true` |
+| `TriggerStudioModeTransition` | none | none | unreachable: refused | **506** |
+| `SetSceneItemEnabled` | `sceneName`, `sceneItemId` (u64), `sceneItemEnabled` (bool) | none | `ferrous_source_set_visible` | 300, 600, 205 |
+| `SetInputSettings` | `inputName`, `inputSettings` (optional object) | none | `ferrous_source_update_json` on the first item with that name, only when the value changed | 300, 600, 400, 205 |
+| `SetInputMute` | `inputName`, `inputMuted` (bool) | none | `ferrous_audio_set_muted` by mixer channel id | 300, 600, 205 |
+| `ToggleInputMute` | `inputName` | `inputMuted` (a second read; see §5) | `ferrous_audio_set_muted` with the inverse | 300, 600, 205 |
+| `SetInputVolume` | `inputName`, `inputVolumeMul` **or** `inputVolumeDb` | none | `ferrous_audio_set_volume` by mixer channel id | 300, 600, 400, 205 |
+| `StartRecord` | none | none | `ferrous_record_start` | 500 if already recording, 205 |
+| `StopRecord` | none | `outputPath` (string or null) | `ferrous_record_stop` | 501 if not recording, 205 |
+| `ToggleRecord` | none | `outputActive` (prediction) | start or stop | 205 |
+| `StartStream` | none | none | `ferrous_stream_start` | 500 if already streaming, 205 |
+| `StopStream` | none | none | `ferrous_stream_stop` | 501 if not streaming, 205 |
+| `ToggleStream` | none | `outputActive` (prediction) | start or stop | 205 |
+| `StartReplayBuffer` | none | none | `ferrous_replay_start` | 500 if already running, 205 |
+| `StopReplayBuffer` | none | none | `ferrous_replay_stop` | 501 if not running, 205 |
+| `ToggleReplayBuffer` | none | `outputActive` (prediction) | start or stop | 205 |
+| `SaveReplayBuffer` | none | none | `ferrous_replay_save` | **501 for every failure** (message is the host's), 205 |
+| `BroadcastCustomEvent` | `eventData` (object or null; optional) | none | `ferrous_remote_emit("CustomEvent", General 1, …)` | 205 if remote control is stopping, the value is not an object/null, or it exceeds 64 KiB |
+
+Action details:
+
+- **Check order.** The studio gate (506) comes before any field check; a scene/input lookup
+  (600) comes before the request's own fields (so a missing name beats a missing boolean); a
+  start of a running output (500) or stop of an idle one (501) is refused before the host is
+  called. Toggles are never refused on state.
+- `SetStudioModeEnabled(false)` returns success even though the shell has no studio mode. Only
+  `true` fails. `GetStudioModeEnabled` truthfully reports `false`.
+- `SetInputSettings` only changes four source kinds: Text (`text`), Browser (`url`, `css`), Media
+  (`local_file` or `input`, `looping`) and Image (`file`). Unknown keys and wrong value types are
+  ignored and the request succeeds; any other source kind is 400, even with an empty
+  `inputSettings`. For those four kinds an absent or empty `inputSettings` is a successful no-op
+  (300 is only for a missing `inputName`). There is no default merging; the settings object is
+  the whole `SourceConfig`.
+- `SetInputVolume`: `inputVolumeMul` wins when both are sent; a wrong-typed `Mul` falls through to
+  `Db`; neither usable is 300 `missing field inputVolumeMul`. The engine clamps to 0.0–2.0
+  (about +6 dB) silently, and the request still succeeds. Only a value that is not finite after
+  conversion (for example `inputVolumeDb: 1e308`) is 400.
+- `StopRecord` reports the path read **before** the stop; it is null when the engine has not
+  reported one yet.
+- `BroadcastCustomEvent` with no `eventData` emits `CustomEvent` with `eventData: null`. The
+  emitting client receives its own event if it subscribed to General.
+
+### 2.5 The 36 supported types
+
+`GetVersion.availableRequests` is exactly this list, in this order:
+
+```
+GetVersion, GetStats, GetSceneList, GetCurrentProgramScene, SetCurrentProgramScene,
+GetCurrentPreviewScene, SetCurrentPreviewScene, GetStudioModeEnabled, SetStudioModeEnabled,
+TriggerStudioModeTransition, GetSceneItemList, GetSceneItemId, GetSceneItemEnabled,
+SetSceneItemEnabled, GetInputList, GetInputSettings, SetInputSettings, GetInputMute,
+SetInputMute, ToggleInputMute, GetInputVolume, SetInputVolume, GetRecordStatus, StartRecord,
+StopRecord, ToggleRecord, GetStreamStatus, StartStream, StopStream, ToggleStream,
+GetReplayBufferStatus, StartReplayBuffer, StopReplayBuffer, ToggleReplayBuffer,
+SaveReplayBuffer, BroadcastCustomEvent
+```
+
+### 2.6 Everything else
+
+| Request | Reply |
+|---|---|
+| `GetCurrentPreviewScene`, `SetCurrentPreviewScene`, `TriggerStudioModeTransition` | **506** `studio mode is off` — these three *are* handled but always refuse in the Qt shell |
+| `SetStudioModeEnabled` with `true` | **205** `studio mode is not available in the Ferrous Qt shell (there is no preview/program scene pair yet), so set_studio_mode cannot be performed` |
+| Any other type, including `Sleep` outside a batch, `GetVirtualCamStatus`, `TriggerHotkeyByName`, `GetSceneItemTransform` | **204** `<requestType> isn't supported by Ferrous Studio` |
+
+`requestType` that differs only in case or whitespace is a different, unknown type.
+
+## 3. Status codes
+
+A status code is `100` (success) or `101`–`999` (failure). The dispatcher passes any code a host
+returns in 101–999 through unchanged; the Qt host never supplies one, so in practice its failures
+are **205**.
+
+| Code | Meaning | Who answers | Kind |
+|---|---|---|---|
+| 100 | success | dispatcher/transport | — |
+| 203 | `requestType` missing (op 6 without a string type) | transport | protocol |
+| 204 | request type not in the 36 | dispatcher | protocol |
+| 205 | the host could not do it; `comment` is the host's message (studio action, engine not running, engine refused, internal panic, bad CustomEvent, remote stopping) | dispatcher or host | host |
+| 300 | a required field is missing **or has the wrong JSON type** (the dispatcher does not distinguish) | dispatcher | protocol |
+| 400 | a field value is invalid (non-finite volume, settings not changeable) — or, from the transport, the request is over 256 KiB | dispatcher or transport | protocol |
+| 500 | two meanings: **output already running** (dispatcher) or **the app did not answer**: 5 s budget expired, queue full, or server stopped (transport) | dispatcher or transport | both |
+| 501 | output not running; also **every** `SaveReplayBuffer` failure | dispatcher | protocol |
+| 506 | studio mode is not active (always, in the Qt shell) | dispatcher | protocol |
+| 600 | scene, scene item, source, program scene or audio input not found | dispatcher | protocol |
+
+Typical comments, so a client can log something useful:
+
+| Code | Comment |
+|---|---|
+| 203 | `missing requestType` |
+| 204 | `<type> isn't supported by Ferrous Studio` |
+| 300 | missing field `sceneName` (the same text for a wrong type) |
+| 400 | `` `inputVolumeMul` is out of range `` / `this input's settings can't be changed remotely` / `the request is too large` |
+| 500 | `already recording` / `already streaming` / `replay buffer already running` / `the app did not handle the request` / `the app is busy; try again` / `remote control stopped` |
+| 501 | `not recording` / `not streaming` / `replay buffer not running` (any message for `SaveReplayBuffer`) |
+| 506 | `studio mode is off` |
+| 600 | `scene not found` / `program scene not found` / `preview scene not found` / `scene item not found` / `source not found` / `audio input not found` / `input not found` |
+
+Rule of thumb: **204/300/400/500(output)/501/506/600** mean the request or the studio state was
+wrong; **205** and **500(budget/queue/stop)** mean the host could not or did not do it. A client
+should not retry a 4xx/6xx; it may retry a 205 after checking state, and a 500-budget only after
+re-reading state.
+
+## 4. Events
+
+Events are op 5, pushed to identified clients whose `eventSubscriptions` includes the intent bit:
+
+```json
+{"op":5,"d":{"eventType":"CurrentProgramSceneChanged","eventIntent":4,
+             "eventData":{"sceneName":"BRB"}}}
+```
+
+Subscription bits (obs-websocket v5): General 1, Config 2, Scenes 4, Inputs 8, Transitions 16,
+Filters 32, Outputs 64, SceneItems 128, MediaInputs 256, Vendors 512, Ui 1024; all of them 2047.
+This server only ever uses 1, 4, 8, 64 and 1024.
+
+| Event | Intent | Fires when | Source |
+|---|---|---|---|
+| `CurrentProgramSceneChanged` | Scenes 4 | the tracker sees the program scene name differ from the previous tick; `{sceneName}` | tracker-derived |
+| `RecordStateChanged` | Outputs 64 | recording `active` flips; `{outputActive, outputState, outputPath}` | tracker-derived |
+| `StreamStateChanged` | Outputs 64 | streaming `active` flips; `{outputActive, outputState}` | tracker-derived |
+| `ReplayBufferStateChanged` | Outputs 64 | replay buffer `active` flips; `{outputActive, outputState}` | tracker-derived |
+| `VirtualcamStateChanged` | Outputs 64 | the virtual camera's active flag flips; `{outputActive, outputState}` | tracker-derived |
+| `StudioModeStateChanged` | Ui 1024 | **never in the Qt shell**: studio mode is a constant `false` | tracker-derived (unreachable) |
+| `CustomEvent` | General 1 | a `BroadcastCustomEvent` request succeeds; `eventData` is the client's value | direct, from the request handler |
+| `InputMuteStateChanged` | Inputs 8 | **never in the Qt shell**; the builder exists but no code path calls it | — |
+| `InputVolumeChanged` | Inputs 8 | **never in the Qt shell**, same reason | — |
+| `ReplayBufferSaved` | Outputs 64 | **never in the Qt shell**, same reason | — |
+
+`outputState` is `OBS_WEBSOCKET_OUTPUT_STARTING`, `_STARTED`, `_STOPPING`, `_STOPPED`,
+`_RECONNECTING` or `_RECONNECTED`; `outputActive` is true only for `STARTED` and `RECONNECTED`.
+The Qt shell's tracker only ever produces **STARTED** and **STOPPED** — it diffs a boolean
+`active`, so there are no STARTING/STOPPING events even though the outputs JSON has a `state`
+field. `outputPath` is the recording's current path (may be null).
+
+How the tracker works, and what that means for a client:
+
+- It runs on the shell's 33 ms poll; the first poll after the server starts (or after a reset)
+  only records a baseline and emits nothing. Changes are detected against the previous poll.
+  Within one tick the order is scene, record, stream, replay buffer, virtual camera, studio mode.
+- `mixer` and `outputs` are cached for 250 ms, so a derived event can lag the actual change by
+  up to about 250 ms plus engine latency.
+- It reports changes made anywhere — the shell's own Scenes/Controls docks as well as remote
+  requests — not just the client's own actions.
+- Events are queued per client (256 entries); a slow client **drops** events, it is not
+  disconnected. Events emitted before a client identifies are discarded, so identify before
+  changing anything.
+- `StudioModeStateChanged` is unreachable because `studio.enabled` is always false; do not wait
+  for it. There are no Transitions, SceneItems or SceneList events.
+- If a client misses events (reconnect, overflow, app restart), re-read `GetSceneList`,
+  `GetRecordStatus`, `GetStreamStatus` and `GetReplayBufferStatus`; there is no replay or
+  sequence number.
+
+## 5. Answers that are not facts
+
+The dispatcher deliberately reproduces the egui shell's approximations so both shells answer the
+same way. Do not present these as measurements.
+
+| Answer | What it really is | What to do instead |
+|---|---|---|
+| `sceneUuid` (`ferrous-scene-<index>`) | synthetic, derived from the collection position; changes when scenes are reordered, inserted or deleted. `currentProgramSceneUuid` is never sent | address scenes by `sceneName`; never persist the UUID |
+| `outputBytes` (record and stream) | constant `0`, although the engine has a real byte counter | do not display bytes or compute bitrate from it; the protocol has no byte count |
+| `outputPaused` | constant `false`; there is no pause request | ignore it |
+| `outputCongestion` | constant `0.0` | ignore it |
+| `outputTimecode` | whole seconds; the fraction is always `.000` | use `outputDuration` (ms) for arithmetic; format the time yourself if you need sub-second |
+| `GetStats.cpuUsage`, `memoryUsage`, `availableDiskSpace` | constant `0.0` | not measured; do not chart them |
+| `GetStats.renderTotalFrames` | constant `0` | use `renderSkippedFrames`, or nothing |
+| `GetStats.webSocketSessionIncomingMessages` / `OutgoingMessages` | constant `0` | count locally |
+| `GetStats.outputSkippedFrames` / `outputTotalFrames` | sums of the recording and streaming counters; per-output attribution is lost | use `GetStreamStatus` for streaming; the protocol has no recording frame counters |
+| `GetReplayBufferStatus` | only `outputActive`; no timecode, bytes or path | subscribe to `ReplayBufferStateChanged` for state |
+| `Start*`, `Stop*`, `Toggle*` success | **request accepted**, not output running. The engine starts asynchronously; the reply is sent when it accepted the command | wait for `RecordStateChanged` / `StreamStateChanged` / `ReplayBufferStateChanged`, or poll the status request |
+| `Toggle*.outputActive` | `!active` **at request time**, a prediction | confirm with the status request or the event |
+| Queued `STARTING`/`STOPPING` (status reads right after a start/stop) | `outputs` is cached 250 ms and `active` is only true in the engine's `running` phase, so `outputActive` can still be `false` right after a successful `StartRecord`, and no `STARTING`/`STOPPING` event exists | treat the action reply as "queued"; wait for the `STARTED`/`STOPPED` event |
+| `StopRecord.outputPath` | the path read **before** the stop; null if the engine has not reported one | it is informational; do not wait for it to become non-null |
+| `SaveReplayBuffer` | no `savedReplayPath`; every failure is 501 regardless of cause; `ReplayBufferSaved` is not emitted by the Qt shell | treat success as "save requested"; the file path is only visible in the shell's Controls/Replay UI, not over the protocol |
+| `GetVersion.obsVersion` / `obsWebSocketVersion` | compatibility constants (`30.2.0` / `5.5.0`), not the app version | show `platformDescription` (`Ferrous Studio 0.2.0`) when you need the real app version |
+| `GetInputList.inputs` | not an OBS input list: two mixer channels plus every non-scene scene item (duplicates included), no per-source audio channels | use `inputName` from this list for mute/volume; settings requests need a scene item name |
+| `SetInputVolume` out of range (below 0 or above 2) | the mixer clamps silently to 0.0–2.0 and the request succeeds | read `GetInputVolume` after the 250 ms cache window if you need the applied value |
+| `SetInputVolume` at `-100` dB | converts to `1e-5`, not 0 (matching OBS and the egui shell) | use `inputVolumeMul: 0` for true silence |
+| `ToggleInputMute.inputMuted` | read back through the 250 ms audio cache that was filled **before** the mute call, so it usually reports the pre-toggle value | read `GetInputMute` after the cache window, or track state yourself |
+| `GetStudioModeEnabled` | `false` is a fact: the Qt shell has no preview/program pair | do not offer studio-mode UI for this shell |
+
+## 6. Compatibility notes for OBS-Studio clients
+
+A client written for OBS Studio will connect, identify and get through its usual startup
+sequence: `GetVersion`, `GetSceneList`, `GetCurrentProgramScene`, `GetInputList`,
+`GetStudioModeEnabled`, `GetRecordStatus`, `GetStreamStatus`, `GetStats` all answer. Everything
+below is absent and returns 204 (unless noted), so a client should probe with `GetVersion`'s
+`availableRequests` or handle 204 gracefully.
+
+**Absent request families (204 unless noted):**
+
+| Area | Examples |
+|---|---|
+| Hotkeys | `TriggerHotkeyByName`, `TriggerHotkeyByKeySequence`, `GetHotkeyList` |
+| Filters | `GetSourceFilterList`, `GetSourceFilter`, `SetSourceFilterEnabled`, `SetSourceFilterSettings`, `CreateSourceFilter`, `RemoveSourceFilter` |
+| Transforms | `GetSceneItemTransform`, `SetSceneItemTransform` (and no transform fields in `GetSceneItemList`) |
+| Media transport | `TriggerMediaInputAction`, `GetMediaInputStatus`, `SetMediaInputCursor`, `OffsetMediaInputCursor` |
+| Scene items | `CreateSceneItem`, `RemoveSceneItem`, `DuplicateSceneItem`, `SetSceneItemIndex` |
+| Per-source audio | `GetInputAudioTracks`, `SetInputAudioTracks`, `GetInputAudioBalance`, `SetInputAudioBalance`, `GetInputAudioSyncOffset`, `SetInputAudioSyncOffset`, `GetInputAudioMonitorType`, `SetInputAudioMonitorType` |
+| Virtual camera | `GetVirtualCamStatus`, `StartVirtualCam`, `StopVirtualCam`, `ToggleVirtualCam` |
+| Outputs | `GetOutputList`, `GetOutputStatus`, `StartOutput`, `StopOutput`, `ToggleOutput`, `GetOutputSettings` (only record/stream/replay-buffer requests exist; no `outputUuid`) |
+| Inputs | `CreateInput`, `RemoveInput`, `GetInputKindList`, `GetInputDefaultSettings`, `GetSpecialInputs` |
+| Sources | `GetSourceActive`, `GetSourceScreenshot`, `SaveSourceScreenshot` (`supportedImageFormats` is empty) |
+| Groups | `GetGroupList`, `CreateGroup`, `SetSceneItemGroupFilters` (`isGroup` is always false) |
+| Transitions | `GetTransitionKindList`, `GetCurrentSceneTransition`, `SetCurrentSceneTransition`, `SetCurrentSceneTransitionDuration` |
+| Profiles / collections | `GetProfileList`, `SetCurrentProfile`, `GetSceneCollectionList`, `SetCurrentSceneCollection`, `CreateSceneCollection` |
+| Transitions in studio | `TriggerStudioModeTransition` is 506, not 100 |
+| Config / vendor | `GetPersistentData`, `SetPersistentData`, `CallVendorRequest` |
+| UI dialogs / monitors | `OpenInputPropertiesDialog`, `OpenInputFiltersDialog`, `OpenInputInteractDialog`, `GetMonitorList` |
+
+**Other degradations:**
+
+- **No UUID addressing.** Request fields are names only: `sceneName`, `sourceName`, `inputName`.
+  A request that sends only `sceneUuid` / `inputUuid` gets 300. Responses omit `*Uuid` except the
+  synthetic `sceneUuid`.
+- **No studio mode.** `GetStudioModeEnabled` is always `false`; preview-scene and transition
+  requests are 506; `SetStudioModeEnabled(true)` is 205. There is no preview scene to show.
+- **No transitions.** Changing the program scene is an immediate cut, even from the shell's own
+  UI. `SetCurrentProgramScene` is the only scene switch.
+- **No scene-item ordering or creation.** The list is read-only except `sceneItemEnabled`.
+- **No filters, transforms, crop, scale, rotation, opacity** in any response.
+- **No media transport.** Showing a media source starts it; there is no play/pause/restart/seek.
+  `SetInputSettings` can change `local_file` and `looping` and will reload the source.
+- **No per-source audio.** Only the desktop and mic mixer channels appear in `GetInputList`;
+  application-audio channels accept mute/volume by name but are not listed. There are no audio
+  tracks, balance, sync offset or monitoring requests.
+- **No virtual-camera requests.** The tracker can emit `VirtualcamStateChanged` if the camera is
+  toggled in the Controls dock, but there is no request to read or change it.
+- **No images/screenshots.** `supportedImageFormats` is empty.
+- **No groups.** Scene sources are reported as `inputKind: "scene"`, `sourceType:
+  OBS_SOURCE_TYPE_SCENE`, and are excluded from `GetInputList`.
+- **No settings merging.** `SetInputSettings` replaces named keys on four source kinds only and
+  reports success for ignored keys; there is no per-kind default dictionary.
+- **No `Sleep` outside a batch.** A batch can pause up to 50 s; a top-level `Sleep` is 204.
+- **Empty collection.** With no scenes (or an engine that is not running), `GetSceneList` is
+  empty, `GetCurrentProgramScene` is 600, and scene actions are 600. `GetInputList` still lists
+  whatever `collection` contains.
+- **Client startup probes.** OBS clients that call `GetSceneItemList` for every scene and then
+  `GetSceneItemTransform` per item will get a 204 on the second call; treat 204 as "no transform
+  support" rather than a fatal error.
+
+## 7. Minimal exchange
+
+No password, loopback listener, a collection with two scenes (`Main` is live). The client
+subscribes to Scenes only (`4`) so it receives the final event; omit `eventSubscriptions` to get
+every intent. The `//` lines are direction markers, not wire data.
+
+```text
+// server → client
+{"op":0,"d":{"obsWebSocketVersion":"5.5.0","rpcVersion":1}}
+
+// client → server
+{"op":1,"d":{"rpcVersion":1,"eventSubscriptions":4}}
+
+// server → client
+{"op":2,"d":{"negotiatedRpcVersion":1}}
+
+// client → server
+{"op":6,"d":{"requestType":"GetVersion","requestId":"v1","requestData":{}}}
+
+// server → client
+{"op":7,"d":{"requestType":"GetVersion","requestId":"v1",
+  "requestStatus":{"result":true,"code":100},
+  "responseData":{
+    "obsVersion":"30.2.0","obsWebSocketVersion":"5.5.0","rpcVersion":1,
+    "availableRequests":["GetVersion","GetStats","GetSceneList","GetCurrentProgramScene",
+      "SetCurrentProgramScene","GetCurrentPreviewScene","SetCurrentPreviewScene",
+      "GetStudioModeEnabled","SetStudioModeEnabled","TriggerStudioModeTransition",
+      "GetSceneItemList","GetSceneItemId","GetSceneItemEnabled","SetSceneItemEnabled",
+      "GetInputList","GetInputSettings","SetInputSettings","GetInputMute","SetInputMute",
+      "ToggleInputMute","GetInputVolume","SetInputVolume","GetRecordStatus","StartRecord",
+      "StopRecord","ToggleRecord","GetStreamStatus","StartStream","StopStream","ToggleStream",
+      "GetReplayBufferStatus","StartReplayBuffer","StopReplayBuffer","ToggleReplayBuffer",
+      "SaveReplayBuffer","BroadcastCustomEvent"],
+    "supportedImageFormats":[],"platform":"windows",
+    "platformDescription":"Ferrous Studio 0.2.0"}}}
+
+// client → server
+{"op":6,"d":{"requestType":"GetSceneList","requestId":"s1","requestData":{}}}
+
+// server → client  (scenes are bottom-to-top: BRB is the last row of the dock)
+{"op":7,"d":{"requestType":"GetSceneList","requestId":"s1",
+  "requestStatus":{"result":true,"code":100},
+  "responseData":{
+    "currentProgramSceneName":"Main","currentPreviewSceneName":null,
+    "scenes":[
+      {"sceneName":"BRB","sceneIndex":0,"sceneUuid":"ferrous-scene-1"},
+      {"sceneName":"Main","sceneIndex":1,"sceneUuid":"ferrous-scene-0"}]}}}
+
+// client → server
+{"op":6,"d":{"requestType":"SetCurrentProgramScene","requestId":"s2",
+             "requestData":{"sceneName":"BRB"}}}
+
+// server → client  (no responseData on a successful action)
+{"op":7,"d":{"requestType":"SetCurrentProgramScene","requestId":"s2",
+             "requestStatus":{"result":true,"code":100}}}
+
+// server → client  (next tracker poll, intent Scenes)
+{"op":5,"d":{"eventType":"CurrentProgramSceneChanged","eventIntent":4,
+             "eventData":{"sceneName":"BRB"}}}
+```
+
+With a password, Hello carries `authentication` and Identify must add the computed value:
+
+```json
+{"op":1,"d":{"rpcVersion":1,
+  "authentication":"base64(sha256(base64(sha256(password + salt)) + challenge))",
+  "eventSubscriptions":4}}
+```
+
+A failure at `SetCurrentProgramScene` looks like this (unknown scene):
+
+```json
+{"op":7,"d":{"requestType":"SetCurrentProgramScene","requestId":"s2",
+  "requestStatus":{"result":false,"code":600,"comment":"scene not found"}}}
+```
+
+To control an output, send `StartRecord` / `ToggleStream` and treat the 100 as "accepted"; wait
+for `RecordStateChanged` / `StreamStateChanged` before showing "recording"/"live".
+
+## 8. Corrections to earlier docs
+
+Facts on this page that differ from a README in the tree, with the source that wins:
+
+1. **`ui-qt/README.md` (Remote control → Events)** says mute, volume and
+   replay-saved changes are emitted by the tracker. The tracker (`crates/ferrous-remote-dispatch/src/events.rs`,
+   `Snapshot`) only compares program scene, recording, streaming, replay-buffer active,
+   virtual-camera active and studio mode. `InputMuteStateChanged`, `InputVolumeChanged` and
+   `ReplayBufferSaved` are built but never emitted by the Qt shell. §4 documents that.
+2. **`ui-qt/README.md`** lists `SetCurrentPreviewScene` and `TriggerStudioModeTransition` as
+   returning the 205 "studio mode is not available" message. The dispatcher's 506 gate runs
+   first (`crates/ferrous-remote-dispatch/src/dispatch.rs`), and the Qt host reports studio mode
+   as off, so those two always return **506**. Only `SetStudioModeEnabled(true)` reaches the 205.
+3. **`crates/ferrous-remote-dispatch/README.md`** says `ToggleInputMute` reports the mute state
+   "read back after" the change. The dispatcher does read again, but the Qt host serves that read
+   from a 250 ms audio cache filled before the change (`ui-qt/remotebridge.cpp`,
+   `audioInputsJson`), so the reply usually carries the pre-toggle value. §5 documents it.
+4. **`crates/ferrous-remote-dispatch/README.md`** suggests a host should answer a non-object
+   `CustomEvent` with a 400 `HostError`. The Qt host answers it with a generic host failure,
+   which the dispatcher reports as **205**, not 400. §2.4 follows the implementation.
+5. **`crates/ferrous-remote-dispatch/README.md`** lists 300 for `SetInputSettings` generally;
+   only a missing/wrong-typed `inputName` is 300. `inputSettings` is optional: for the four
+   supported source kinds, absent or empty is a successful no-op; for every other kind the
+   request is 400 (even when empty). §2.4 states the exact behaviour.
+6. **`crates/ferrous-remote-dispatch-ffi/README.md`** documents host op arguments that do not
+   match `JsonHost` (`itemId` vs `item_id`, `settings` vs `source`, `volumeDb` vs `mul`,
+   `active` vs `on`, `eventData` vs `data`; `scenes` as `[{name, uuid}]`; `stats` as
+   `{cpuUsage, …}`; `outputs` as `{streaming, recording, replay, virtualcam}`). Those are
+   internal to the shell and invisible to a client; `ui-qt/remotebridge.cpp` follows the
+   `JsonHost` names in `crates/ferrous-remote-dispatch/src/json_host.rs`.
