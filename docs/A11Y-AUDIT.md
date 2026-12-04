@@ -25,7 +25,7 @@ fixes it, plus the case that should verify the fix.
 | # | Finding | Severity |
 |---|---|---|
 | 1 | `FerrousButton` — the button used by every panel, dialog and the toolbar — draws **no focus indicator at all**. Keyboard focus is invisible everywhere except `SoundboardPad`. | P1 |
-| 2 | `ComboBox` is **not in the Tab chain** (Qt 6.8 does not set `activeFocusOnTab` on it), so every dropdown in Settings, Multiview, Vertical, Controls and Setup is mouse-only. | P1 |
+| 2 | ~~`ComboBox` is not in the Tab chain~~ — **disproved at runtime**: a plain `ComboBox` reports `activeFocusOnTab = true`, `focusPolicy = 11` (`StrongFocus`) on this Qt 6.8.3. Dropdowns *are* Tab stops; what they lack is a visible focus ring on their custom background. Corrected in §1.3. | P2 |
 | 3 | Audio-device switching (`MixerPanel` devices popup) is `TapHandler` rows: no keyboard path at all. | P1 |
 | 4 | KDDockWidgets' title-bar buttons are `Rectangle`+`MouseArea`: **a dock cannot be closed, floated or maximised from the keyboard**. | P1 |
 | 5 | Scenes/Sources rows are `MouseArea`-only; there is no arrow-key selection and `F2`/`Del` work only if the panel happens to hold focus. | P1 |
@@ -36,8 +36,17 @@ fixes it, plus the case that should verify the fix.
 | 10 | Selected buttons print `accent` on `accentSoft`: 4.77 (Graphite), **4.20 (Glass)**, **3.75 (Broadcast)** at 10 px. | P1 |
 | 11 | Fixed window/dialog sizes (1100×700 minimum, 940×720 OBS import) **do not fit a 1366×768 laptop at 125 %** (1092×614 logical px). | P1 |
 
-Eleven P1 items, twelve P2, nine P3. The full list with the exact change and verify
+Ten P1 items, thirteen P2, nine P3. The full list with the exact change and verify
 case is [§11](#11-prioritised-fix-list).
+
+**Post-audit corrections (verified against this build, not the source reading):** the
+`ComboBox` Tab-stop finding (#2) is false — `qml.exe` with Qt 6.8.3 reports
+`activeFocusOnTab = true`, `focusPolicy = 11` for an unmodified `ComboBox`, so no
+`activeFocusOnTab: true` is needed at any of the 21 sites. The *missing focus ring* part
+of that section still stands. The fractional `font.pixelSize` finding (#7) is real but it
+is a computed value (`Math.max(20, Math.min(38, width / 18))`), so it does not show up in
+a literal grep; the fix is `Math.round(...)`. Findings #1, #8 and #9 were re-checked in the
+tree and stand.
 
 ---
 
@@ -117,10 +126,19 @@ item's size.
 **Verify case:** press Tab from the toolbar; the focused control must show a 2 px
 `Theme.text` ring in Graphite, Studio Glass and Broadcast. Screenshot each.
 
-### 1.3 `ComboBox` is not a Tab stop (P1)
+### 1.3 `ComboBox` focus ring (P2) — the Tab-stop claim was disproved
 
-Every dropdown in the shell is a QQC2 `ComboBox`. Because Qt 6.8 does not call
-`setActiveFocusOnTab(true)` on `QQuickComboBox`, they are skipped by the focus chain:
+> **Correction.** The original finding said Qt 6.8 does not set `activeFocusOnTab` on
+> `QQuickComboBox` and the dropdowns are skipped by the focus chain. That is wrong for this
+> build. A five-line QML probe run with the shipped `qml.exe` prints
+> `plainCombo tab=true policy=11` for an unmodified `ComboBox` and the same for `Button`,
+> `Slider`, `TextField` and `CheckBox`. `QQuickControl::setFocusPolicy(Qt::StrongFocus)`
+> sets `activeFocusOnTab`; `ComboBox` calls it. **Do not add `activeFocusOnTab: true` to the
+> 21 sites — it is unnecessary.** What is left of the finding is the *ring*: the custom
+> `background` replaces the style's focus decoration, so a focused dropdown looks identical
+> to an unfocused one.
+
+Every dropdown in the shell is a QQC2 `ComboBox` and is reachable, but shows no focus:
 
 - `ui-qt/SettingsDialog.qml:1512-1540` (`presetCombo`) — the preset picker.
 - `ui-qt/SettingsField.qml:435-471` (`enumCombo`), `:473-503` (`sourceCombo`) — every
@@ -134,16 +152,14 @@ Every dropdown in the shell is a QQC2 `ComboBox`. Because Qt 6.8 does not call
   `ui-qt/Vst3Panel.qml:113, 251`, `ui-qt/MultiviewPanel.qml:816`,
   `ui-qt/HotkeyListField.qml:444, 647, 707` — the same pattern.
 
-**Exact change (mechanical, one line per site):** add `activeFocusOnTab: true` to every
-`ComboBox` instance, and a focus ring because the custom `background` overrides the
-Basic style's:
+**Exact change:** add only a focus ring — the custom `background` overrides the style's
+focus decoration:
 
 ```qml
 ComboBox {
-    activeFocusOnTab: true
     ...
     background: Rectangle {
-        border.width: 1
+        border.width: parent.activeFocus ? 2 : 1
         border.color: parent.activeFocus ? Theme.accent : Theme.border
     }
 }
@@ -1154,15 +1170,14 @@ These cannot be settled by reading the tree. Each has the check that closes it.
 Each line: **file:line** — exact change — verify case. P1 = blocks use, fails WCAG, or
 hits a known crash class.
 
-### P1 (11)
+### P1 (10)
 
 1. `ui-qt/FerrousButton.qml:33-43, 71-77` — add a `visualFocus` ring (2 px
    `Theme.text` border + `Theme.text` label), as in §1.2. — Verify: Tab through the
    toolbar and a dock in all three themes; ring visible, layout unchanged.
-2. All 21 `ComboBox` sites (§1.3), first `ui-qt/SettingsField.qml:435, 473`,
-   `ui-qt/SettingsDialog.qml:1512`, `ui-qt/ControlsPanel.qml:312` — add
-   `activeFocusOnTab: true` + an `activeFocus` border. — Verify: Tab reaches each combo;
-   Up/Down changes the value without opening the popup.
+2. (Moved to P2 — the Tab-stop premise was disproved; see §1.3.) All 21 `ComboBox`
+   sites — add an `activeFocus` border only, **not** `activeFocusOnTab`. — Verify: Tab
+   reaches each combo (already does), the ring shows, Up/Down changes the value.
 3. `ui-qt/MixerPanel.qml:627-659, 683-715` — replace the `TapHandler`-only delegates with
    a focused `ListView` (`keyNavigationEnabled`, `currentIndex`, `Keys.onReturnPressed`)
    as in §1.4. — Verify: switch desktop and mic devices with the keyboard only; the
