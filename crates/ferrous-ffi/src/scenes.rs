@@ -791,6 +791,7 @@ fn apply_live_audio(handle: &FerrousEngine, id: u64, audio: AudioValues) {
         return;
     };
     channel.set_volume(audio.volume);
+    channel.set_balance(audio.balance);
     channel.set_muted(audio.muted);
     channel.set_tracks(audio.tracks);
     channel.set_monitor(match audio.monitor {
@@ -799,8 +800,6 @@ fn apply_live_audio(handle: &FerrousEngine, id: u64, audio: AudioValues) {
         _ => ferrous_audio::MonitorMode::Off,
     });
     channel.set_delay_ms(audio.sync_ms);
-    // `audio.balance` is stored in the item and persisted; `ferrous-audio` has no channel balance
-    // yet (design slice 2), so it is not folded into the fader here.
 }
 
 /// Removes a source by its stable item id.
@@ -1216,6 +1215,7 @@ mod tests {
     use ferrous_core::filters::{AudioFilter, Filter, VideoFilter};
 
     use super::{AudioValues, ItemPatch};
+    use crate::error::{FERROUS_E_INVALID, FERROUS_OK};
 
     /// The item JSON the Qt Filters panel sends from `FiltersBridge::apply()`: both chains
     /// exactly as `ferrous-filters-ffi` serialises them (`kind`, `enabled` and every setting).
@@ -1409,5 +1409,63 @@ mod tests {
         assert_eq!(audio.balance, 1.0);
         assert_eq!(audio.tracks, 0);
         assert_eq!(audio.sync_ms, 5000);
+    }
+
+    // ---- balance reaches the live channel (DESIGN-AUDIO-PARITY slice 2) ----
+
+    /// A patch's `audio_balance` is mirrored onto the running source's channel (best effort, the
+    /// same way as the other five fields), and a refused patch changes neither the item nor the
+    /// channel.
+    #[test]
+    fn an_audio_balance_patch_reaches_the_live_source_channel() {
+        let _g = crate::test_engine_lock();
+        let handle = crate::ferrous_engine_create();
+        assert!(!handle.is_null(), "engine failed to start");
+        // SAFETY: the handle is live until the destroy at the end; both pointers point at live
+        // NUL-terminated strings and `id` is writable.
+        unsafe {
+            let item = std::ffi::CString::new(
+                r#"{"name":"Game audio","source":{"kind":"media","input":"","looping":false,"hw_decode":false},"visible":false}"#,
+            )
+            .unwrap();
+            let mut id = 0u64;
+            assert_eq!(
+                crate::ferrous_source_add_json(handle, 0, item.as_ptr(), &mut id),
+                FERROUS_OK
+            );
+            // The engine creates a source channel when the source starts. Make one the way a
+            // running media source would, so the best-effort mirror has a channel to write to.
+            let channel = crate::engine::as_ref(handle)
+                .expect("live handle")
+                .inner
+                .try_with_running(|engine| {
+                    engine
+                        .mixer()
+                        .source_channel(&format!("source-{id}"), "Game audio")
+                })
+                .expect("running engine");
+            assert_eq!(channel.balance(), 0.0, "a new channel starts centred");
+
+            let patch = std::ffi::CString::new(r#"{"audio_balance":-0.5}"#).unwrap();
+            assert_eq!(
+                crate::ferrous_source_update_json(handle, id, patch.as_ptr()),
+                FERROUS_OK
+            );
+            assert_eq!(
+                channel.balance(),
+                -0.5,
+                "a patch must reach the running source's channel"
+            );
+
+            // Out of range is refused before anything is mirrored: the live value stays.
+            let bad = std::ffi::CString::new(r#"{"audio_balance":1.5}"#).unwrap();
+            assert_eq!(
+                crate::ferrous_source_update_json(handle, id, bad.as_ptr()),
+                FERROUS_E_INVALID
+            );
+            assert_eq!(channel.balance(), -0.5);
+        }
+        // SAFETY: created above, destroyed exactly once.
+        unsafe { crate::ferrous_engine_destroy(handle) };
     }
 }

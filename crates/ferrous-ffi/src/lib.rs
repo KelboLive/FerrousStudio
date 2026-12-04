@@ -45,15 +45,16 @@ mod strings;
 pub use audio::{
     ferrous_audio_count, ferrous_audio_devices_json, ferrous_audio_get, ferrous_audio_levels,
     ferrous_audio_loudness, ferrous_audio_loudness_clock_ms, ferrous_audio_loudness_reset,
-    ferrous_audio_master_levels, ferrous_audio_master_loudness, ferrous_audio_set_delay_ms,
-    ferrous_audio_set_device, ferrous_audio_set_master_volume, ferrous_audio_set_monitor,
-    ferrous_audio_set_muted, ferrous_audio_set_solo, ferrous_audio_set_tracks,
-    ferrous_audio_set_volume, ferrous_audio_snapshot, ferrous_audio_state_json,
-    FerrousAudioChannel, FerrousAudioLevels, FerrousAudioLoudness, FerrousAudioStrip,
-    FERROUS_AUDIO_DEVICE_INPUT, FERROUS_AUDIO_DEVICE_OUTPUT, FERROUS_AUDIO_ID_LEN,
-    FERROUS_AUDIO_KIND_DESKTOP, FERROUS_AUDIO_KIND_DEVICE, FERROUS_AUDIO_KIND_MIC,
-    FERROUS_AUDIO_KIND_SOUNDBOARD, FERROUS_AUDIO_KIND_SOURCE, FERROUS_AUDIO_MONITOR_AND_OUTPUT,
-    FERROUS_AUDIO_MONITOR_OFF, FERROUS_AUDIO_MONITOR_ONLY, FERROUS_AUDIO_NAME_LEN,
+    ferrous_audio_master_levels, ferrous_audio_master_loudness, ferrous_audio_set_balance,
+    ferrous_audio_set_delay_ms, ferrous_audio_set_device, ferrous_audio_set_master_volume,
+    ferrous_audio_set_monitor, ferrous_audio_set_muted, ferrous_audio_set_solo,
+    ferrous_audio_set_tracks, ferrous_audio_set_volume, ferrous_audio_snapshot,
+    ferrous_audio_state_json, FerrousAudioChannel, FerrousAudioLevels, FerrousAudioLoudness,
+    FerrousAudioStrip, FERROUS_AUDIO_DEVICE_INPUT, FERROUS_AUDIO_DEVICE_OUTPUT,
+    FERROUS_AUDIO_ID_LEN, FERROUS_AUDIO_KIND_DESKTOP, FERROUS_AUDIO_KIND_DEVICE,
+    FERROUS_AUDIO_KIND_MIC, FERROUS_AUDIO_KIND_SOUNDBOARD, FERROUS_AUDIO_KIND_SOURCE,
+    FERROUS_AUDIO_MONITOR_AND_OUTPUT, FERROUS_AUDIO_MONITOR_OFF, FERROUS_AUDIO_MONITOR_ONLY,
+    FERROUS_AUDIO_NAME_LEN,
 };
 pub use capture::{
     ferrous_capture_cameras_json, ferrous_capture_monitors_json, ferrous_capture_windows_json,
@@ -120,6 +121,16 @@ pub extern "C" fn ferrous_version_string() -> *const c_char {
 #[no_mangle]
 pub extern "C" fn ferrous_abi_version() -> u32 {
     FERROUS_ABI_VERSION
+}
+
+/// Serialises engine-backed unit tests across modules (one engine at a time, so the same audio
+/// endpoints are not opened twice concurrently in the test process).
+#[cfg(test)]
+pub(crate) fn test_engine_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 #[cfg(test)]

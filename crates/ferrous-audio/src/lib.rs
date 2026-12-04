@@ -133,6 +133,9 @@ pub struct AudioChannel {
     pub id: String,
     pub name: Mutex<String>,
     volume: AtomicF32,
+    /// Stereo balance, -1.0 (left) … 1.0 (right), 0.0 = centre. Applied after the fader and
+    /// before the meters, the monitor sum and the track sends; see [`balance_gains`] for the law.
+    balance: AtomicF32,
     muted: AtomicBool,
     /// Soloed: while any channel is soloed, the ones that are not are silent in every track send
     /// and in the monitor mix. Independent of `muted`; clearing it restores the previous set.
@@ -161,6 +164,7 @@ impl AudioChannel {
             id: id.to_string(),
             name: Mutex::new(name.to_string()),
             volume: AtomicF32::new(1.0),
+            balance: AtomicF32::new(0.0),
             muted: AtomicBool::new(false),
             solo: AtomicBool::new(false),
             peak: AtomicF32::default(),
@@ -181,6 +185,17 @@ impl AudioChannel {
     }
     pub fn set_volume(&self, v: f32) {
         self.volume.set(v.clamp(0.0, 2.0))
+    }
+    /// Stereo balance: -1.0 (hard left) … 1.0 (hard right), 0.0 = centre.
+    pub fn balance(&self) -> f32 {
+        self.balance.get()
+    }
+    /// Sets the stereo balance, clamped to -1.0..=1.0. NaN is ignored so the mix cannot become
+    /// NaN; the channel keeps its previous balance.
+    pub fn set_balance(&self, v: f32) {
+        if !v.is_nan() {
+            self.balance.set(v.clamp(-1.0, 1.0))
+        }
     }
     pub fn muted(&self) -> bool {
         self.muted.load(Ordering::Relaxed)
@@ -888,6 +903,19 @@ impl MixPass {
                 *s *= gain;
                 pk = pk.max(s.abs());
             }
+            // Balance sits after the fader and before the meters, the monitor sum and the track
+            // sends, so every sink hears the same pan and the meters show what is sent. At centre
+            // the branch is skipped entirely: the samples are untouched (bit-identical to a build
+            // without balance) and the cost is one atomic load.
+            let balance = ch.balance();
+            if balance != 0.0 {
+                let (left, right) = balance_gains(balance);
+                pk = 0.0;
+                for (i, s) in self.scratch.iter_mut().enumerate() {
+                    *s *= if i % 2 == 0 { left } else { right };
+                    pk = pk.max(s.abs());
+                }
+            }
             decay(&ch.peak, pk);
             ch.levels.feed(&self.scratch);
             let mode = ch.monitor();
@@ -971,6 +999,24 @@ impl MixPass {
             }
         }
         any_monitor
+    }
+}
+
+/// Per-side gains for a stereo balance, interleaved left/right, `0.0` = centre.
+///
+/// The law is **linear, attenuate-the-opposite**: moving toward one side leaves that side at
+/// unity and scales the other down (`left = 1 - b` while `b > 0`, `right = 1 + b` while `b < 0`).
+/// Balance therefore never makes a channel louder than its fader, so it cannot clip a mix on its
+/// own, and it cannot fight the fader's 0…2 range. At `b == 0.0` both gains are exactly `1.0`,
+/// which the tick skips (bit-identical bypass) — OBS's own balance sliders are also
+/// attenuate-only; only the curve (linear vs sine/square) differs, and that choice is recorded in
+/// `docs/DESIGN-AUDIO-PARITY.md` §8.1.
+fn balance_gains(balance: f32) -> (f32, f32) {
+    let b = balance.clamp(-1.0, 1.0);
+    if b > 0.0 {
+        (1.0 - b, 1.0)
+    } else {
+        (1.0, 1.0 + b)
     }
 }
 
@@ -1295,6 +1341,106 @@ mod mix_tests {
         for s in samples {
             assert!((s - expected).abs() < 1e-6, "sample {s} is not {expected}");
         }
+    }
+
+    /// Pushes one tick of a two-channel signal: `l` on the left, `r` on the right.
+    fn feed_stereo(ch: &AudioChannel, l: f32, r: f32) {
+        let mut samples = vec![0f32; N];
+        for (i, s) in samples.iter_mut().enumerate() {
+            *s = if i % 2 == 0 { l } else { r };
+        }
+        ch.push(&samples);
+    }
+
+    /// The left and right samples of the first frame of a tick.
+    fn sides(samples: &[f32]) -> (f32, f32) {
+        (samples[0], samples[1])
+    }
+
+    /// Balance is a post-fader pan: it only attenuates the side it moves away from, never boosts,
+    /// and 0.0 is a true bypass (the output is bit-identical to the pre-change mix).
+    #[test]
+    fn balance_attenuates_only_the_opposite_side_and_centred_is_a_bypass() {
+        let mixer = Mixer::default();
+        let a = channel(&mixer, "a");
+        let channels = [a.clone()];
+        let mut pass = MixPass::new();
+        assert_eq!(a.balance(), 0.0, "a channel starts centred");
+
+        // The pre-change output: no balance was ever set on this channel.
+        feed_stereo(&a, 1.0, 0.5);
+        pass.tick(&mixer, &channels, 0b1, false);
+        let baseline = pass.chunks[0].clone();
+        assert_eq!(sides(&baseline), (1.0, 0.5));
+
+        // 0.0 bypasses: same samples, bit for bit.
+        a.set_balance(0.0);
+        feed_stereo(&a, 1.0, 0.5);
+        pass.tick(&mixer, &channels, 0b1, false);
+        assert_eq!(
+            pass.chunks[0], baseline,
+            "centred balance must not touch a sample"
+        );
+
+        // Hard right: the left side is gone and the right side keeps unity (no boost).
+        a.set_balance(1.0);
+        feed_stereo(&a, 1.0, 0.5);
+        pass.tick(&mixer, &channels, 0b1, false);
+        assert_eq!(sides(&pass.chunks[0]), (0.0, 0.5));
+
+        // Hard left: mirrored.
+        a.set_balance(-1.0);
+        feed_stereo(&a, 1.0, 0.5);
+        pass.tick(&mixer, &channels, 0b1, false);
+        assert_eq!(sides(&pass.chunks[0]), (1.0, 0.0));
+
+        // Mid positions are linear: half right halves the left side only, and vice versa.
+        a.set_balance(0.5);
+        feed_stereo(&a, 1.0, 0.5);
+        pass.tick(&mixer, &channels, 0b1, false);
+        assert_eq!(sides(&pass.chunks[0]), (0.5, 0.5));
+        a.set_balance(-0.5);
+        feed_stereo(&a, 1.0, 0.5);
+        pass.tick(&mixer, &channels, 0b1, false);
+        assert_eq!(sides(&pass.chunks[0]), (1.0, 0.25));
+
+        // Back to centre: bit-identical to the pre-change output again.
+        a.set_balance(0.0);
+        feed_stereo(&a, 1.0, 0.5);
+        pass.tick(&mixer, &channels, 0b1, false);
+        assert_eq!(pass.chunks[0], baseline);
+
+        // Clamped like the fader; NaN cannot poison the mix.
+        a.set_balance(9.0);
+        assert_eq!(a.balance(), 1.0);
+        a.set_balance(-9.0);
+        assert_eq!(a.balance(), -1.0);
+        a.set_balance(f32::NAN);
+        assert_eq!(a.balance(), -1.0, "NaN is ignored");
+    }
+
+    /// Balance comes before the meters and the monitor send, so both show the panned signal.
+    #[test]
+    fn balance_sits_before_the_meters_and_the_monitor_send() {
+        let mixer = Mixer::default();
+        let a = channel(&mixer, "a");
+        a.set_monitor(MonitorMode::MonitorAndOutput);
+        let channels = [a.clone()];
+        let mut pass = MixPass::new();
+
+        a.set_balance(-1.0); // hard left
+        feed_stereo(&a, 1.0, 1.0);
+        a.levels.take(); // discard anything before this tick
+        assert!(pass.tick(&mixer, &channels, 0b1, true));
+        let levels = a.levels.take().expect("levels for this tick");
+        assert_eq!(
+            levels.peak,
+            [1.0, 0.0],
+            "the meter must show the post-balance signal"
+        );
+        assert_eq!(levels.rms, [1.0, 0.0]);
+        assert_eq!(sides(&pass.chunks[0]), (1.0, 0.0));
+        assert_eq!(sides(&pass.monitor), (1.0, 0.0));
     }
 
     #[test]

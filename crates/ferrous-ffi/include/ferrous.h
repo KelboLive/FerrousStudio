@@ -597,6 +597,20 @@ FerrousCode ferrous_audio_snapshot(struct FerrousEngine *handle, struct FerrousA
 FerrousCode ferrous_audio_set_volume(struct FerrousEngine *handle, const char *id, float volume);
 
 /**
+ * Sets a channel's stereo balance: -1.0 (hard left) … 1.0 (hard right), 0.0 = centre.
+ *
+ * The law is linear and attenuate-only: the side the balance moves away from is scaled down,
+ * the near side stays at unity, so balance never makes a channel louder than its fader. Values
+ * outside -1.0..=1.0 are clamped (like the fader); NaN is rejected and changes nothing. This is
+ * the live control for a source; persist the value with `ferrous_source_update_json`'s
+ * `audio_balance`, which refuses out-of-range values instead of clamping.
+ *
+ * # Safety
+ * `handle` must be live; `id` NUL-terminated UTF-8.
+ */
+FerrousCode ferrous_audio_set_balance(struct FerrousEngine *handle, const char *id, float balance);
+
+/**
  * Mutes (non-zero) or unmutes (0) a channel.
  *
  * # Safety
@@ -677,9 +691,12 @@ FerrousCode ferrous_audio_set_device(struct FerrousEngine *handle, uint8_t kind,
 
 /**
  * The slow mixer state as JSON, non-destructive and untruncated: channels (id, name, kind,
- * volume, muted, solo, active, monitor, tracks, delay_ms, buffered_ms), the track count, the
- * master gain and the devices the engine is capturing from right now. Poll at 1-4 Hz or on
+ * volume, balance, muted, solo, active, monitor, tracks, delay_ms, buffered_ms), the track count,
+ * the master gain and the devices the engine is capturing from right now. Poll at 1-4 Hz or on
  * change; use [`ferrous_audio_snapshot`] for the per-frame fader/meter data.
+ *
+ * `balance` is JSON-only: `FerrousAudioChannel` is pinned at 216 bytes, and the per-frame
+ * snapshot has no room for it, so the state poll is where a shell reads the current pan.
  *
  * # Safety
  * `handle` must be live; `out` writable for one `char*` (free with `ferrous_string_free`).

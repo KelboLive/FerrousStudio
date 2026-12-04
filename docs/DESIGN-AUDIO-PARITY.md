@@ -1,11 +1,12 @@
 # Design: per-source audio parity
 
-**Status:** design note; **slice 1 (the write path) implemented** in the working tree on 2026-12-04 —
-see §9. Written against `ui/modern-shell` at `32b0c39` (2026-12-04); the paragraphs below are the
-note as written then. Other agents had uncommitted work in `crates/**`, `ui-qt/**` and `tools/**`
-while this was written; nothing in `crates/**`, `ui-qt/**`, `tools/**` or `PARITY-MATRIX.md` was
-edited to produce it, and no build was run (slice 1 has since been built, tested and measured —
-§9). Runtime claims are code claims unless a test or a committed measurement is named.
+**Status:** design note; **slices 1–2 (the write path and balance) implemented** in the working tree
+on 2026-12-04 — see §9. Written against `ui/modern-shell` at `32b0c39` (2026-12-04); the paragraphs
+below are the note as written then. Other agents had uncommitted work in `crates/**`, `ui-qt/**` and
+`tools/**` while this was written; nothing in `crates/**`, `ui-qt/**`, `tools/**` or
+`PARITY-MATRIX.md` was edited to produce it, and no build was run (slice 1 has since been built,
+tested and measured — §9). Runtime claims are code claims unless a test or a committed measurement
+is named.
 `crates/ferrous-engine/src/lib.rs` was edited by another agent while this note was being written (it
 gained ~19 lines between two reads), so every citation to it names the enclosing function and is
 accurate for the tree as read; expect it to drift by a few lines. Everywhere else the lines are
@@ -623,9 +624,11 @@ needs a compositor decision), browser/plugin audio capture (+40–80, capture wo
 
 1. **OBS's balance law.** OBS stores −1…1 and applies it through `obs_balance_type`
    (`OBS_BALANCE_TYPE_SINE_LAW`/`SQUARE_LAW`/`LINEAR` in `obs-source.h`); the frontend slider is
-   0…100 centred at 50. The exact default law and whether it attenuates or boosts the opposite side
-   were **not verified** against `libobs` source in this session. Implement attenuate-the-opposite
-   and confirm with an OBS capture before calling the row done.
+   0…100 centred at 50. Slice 2 implements **linear, attenuate-the-opposite** (the far side is
+   scaled by `1 - |b|`, the near side stays at unity) because it never boosts and is bit-identical
+   at centre. The exact OBS **default** law was still not verified against `libobs` source; if it
+   is a sine or square law, only the gains in `ferrous_audio::balance_gains` change (stored values
+   and the ABI are unaffected), so confirm with an OBS capture before claiming curve parity.
 2. **Monitor and the master fader.** The monitor mix is scaled by the master today
    (`lib.rs:943-954`, test `:1436-1459`). OBS has no equivalent master, so there is no reference
    behaviour. Keep it (documented) or make monitoring pre-master; changing it needs the test updated
@@ -683,8 +686,8 @@ authority. The render pass compares the six-word `AudioBlock` built from the ite
 `audio_applied` (one compare per cached source per frame, no lock/allocation). A channel-only edit
 does not change the item, so it is not reverted; an item edit (patch, collection reload, import,
 undo, another pane) does, so it reaches the channel on the next pass. A restarted source starts
-from `None` and re-applies everything. `balance` is part of the compared block but is **not**
-applied to the audio layer (see below), so a balance edit is stored and persisted only.
+from `None` and re-applies everything. `balance` is part of the compared block and (since slice 2)
+is applied to the audio layer like the other five fields.
 
 **Evidence.** `cargo test -p ferrous-engine --lib idle_tests` 16/16, including
 `an_item_audio_edit_reaches_the_channel_and_channel_edits_are_not_reverted` (edit reaches the
@@ -696,16 +699,61 @@ stopped source's row, `has_audio:false` for display capture, out-of-range refusa
 field, collection round trip, null arguments). clippy `-D warnings`, `cargo fmt --check`, header
 `check.bat` (C11/C++17) clean. No `render_bench`/GPU figure is needed: audio only, no pass added.
 
-**Slice 2 still needs (balance end to end).**
-1. `ferrous-audio`: `AudioChannel::balance: AtomicF32` + `balance()`/`set_balance()` clamped to
-   −1…1; apply between the fader and the meters in `MixPass::tick`, skipped at 0.0; unit tests at
-   0/−1/+1 (bit-identical at 0, opposite side attenuated only).
-2. Engine: `AudioBlock::apply` adds `set_balance`; remove the "not applied" comment in
-   `AudioBlock`; no new comparison needed (balance is already in the block).
-3. FFI: `apply_live_audio` adds `set_balance`; `ferrous_audio_state_json` gains `balance` per
-   channel (JSON only — `FerrousAudioChannel` is pinned at 216 bytes by the smoke header test, so
-   do **not** add a field to the struct). Optionally a `ferrous_audio_set_balance` setter.
-4. UI: the Qt Sources tab's Balance column and egui's per-channel window write `audio_balance`
-   through the item patch (slice 3 routing); OBS import already maps it.
-5. Confirm OBS's balance law (attenuate-the-opposite vs sine/square law, §8.1) against a capture
-   before calling the row done; add A7 to the evidence table.
+### Slice 2 — balance end to end (implemented 2026-12-04, uncommitted)
+
+**Landed.** Balance is now a real mixer node: the item's `audio_balance` is stored, persisted,
+mirrored onto the live channel by a patch and applied by the engine's change-guarded block, and the
+mixer pans the post-fader signal before the meters, the monitor sum and the track sends. No ABI
+struct changed (`FerrousAudioChannel` is still 216 bytes), no GPU pass, nothing new per tick at
+balance 0.
+
+| # | Change | Where |
+|---|---|---|
+| 1 | `AudioChannel.balance: AtomicF32` (default 0.0) with `balance()`/`set_balance()` clamped to −1…1 (NaN ignored); `balance_gains()` holds the law | `crates/ferrous-audio/src/lib.rs` |
+| 2 | `MixPass::tick` applies balance after the fader/duck multiply and before `decay`/`levels.feed`/the monitor sum/the track sends; skipped when exactly 0.0, and the peak is recomputed only on the panned path | `crates/ferrous-audio/src/lib.rs` |
+| 3 | `AudioBlock::apply` calls `set_balance`; the stale "not applied" note is gone (the field was already in the compared block, so the change guard is unchanged) | `crates/ferrous-engine/src/lib.rs` |
+| 4 | `apply_live_audio` mirrors `audio_balance` like the other five fields (best effort; a stopped source stores it and applies it at start) | `crates/ferrous-ffi/src/scenes.rs` |
+| 5 | `ferrous_audio_set_balance(handle, id, balance)` — live setter, clamps like the fader, rejects NaN, unknown/null ids `FERROUS_E_INVALID`; exported in `ferrous-ffi`'s Rust re-exports and the cbindgen header | `crates/ferrous-ffi/src/audio.rs`, `src/lib.rs`, `include/ferrous.h` |
+| 6 | `ferrous_audio_state_json` gains `"balance"` per channel (JSON only; the pinned struct is untouched) | `crates/ferrous-ffi/src/audio.rs` |
+
+**The law.** Linear, attenuate-the-opposite: `b > 0` (right) gives `left = 1 - b`, `right = 1`;
+`b < 0` gives `left = 1`, `right = 1 + b`, with `b` clamped to −1…1. Chosen because it never
+boosts (so balance cannot clip a mix on its own and cannot fight the fader's documented 0…2 range)
+and because the centre is exactly 1.0 on both sides, which the tick skips — a project that never
+touches balance renders bit-identically to a build without the node and pays one atomic load.
+OBS's own default curve (linear/sine/square, §8.1) is still unverified; changing it later touches
+only `balance_gains`, not the stored values or the ABI.
+
+**Evidence.** `cargo test -p ferrous-audio --lib mix_tests`: 9/9, including
+`balance_attenuates_only_the_opposite_side_and_centred_is_a_bypass` (0.0 equals the pre-change
+chunk bit for bit, also after visiting −1/+1/−0.5; hard left/right zero the opposite side only;
+±0.5 give 0.5/0.5 and 1.0/0.25 on a 1.0/0.5 stereo signal; clamping and NaN) and
+`balance_sits_before_the_meters_and_the_monitor_send` (peak/RMS, track chunk and monitor chunk are
+all post-pan). `cargo test -p ferrous-engine --lib idle_tests`: 16/16, with the balance assertions
+added to `an_item_audio_edit_reaches_the_channel_and_channel_edits_are_not_reverted` (item −0.5
+reaches the channel; a channel-only 0.75 survives a sync pass; a later item 0.25 wins).
+`cargo test -p ferrous-ffi --lib`: 49/49, including `an_audio_balance_patch_reaches_the_live_source_channel`
+(patch −0.5 lands on the channel; an out-of-range 1.5 is refused and leaves it at −0.5).
+`cargo test -p ferrous-ffi --test abi source_audio audio_balance -- --test-threads 4`: 2/2, with
+`audio_balance_is_reported_and_clamped_without_breaking_state` covering the JSON field, clamping,
+NaN refusal and null/unknown ids. Out-of-range patches are still refused per field, as slice 1's
+tests already pinned.
+clippy `-D warnings` (audio/engine/ffi), `cargo fmt --check` and header `check.bat` (C11/C++17,
+including `ferrous_audio_set_balance`'s signature) are clean. No `render_bench`/GPU figure is
+needed: audio only, no pass added.
+
+**Evidence row A7 is now covered** for this implementation, with one caveat: the test asserts *our*
+law (0.0 identical, an extreme attenuates only the opposite side); curve parity with OBS's default
+still needs the capture in §8.1.
+
+**What is left after slice 2.**
+1. **UI (slice 4/next lane):** the Qt Sources tab's Balance column (write through
+   `ferrous_source_update_json`, read `balance` from `ferrous_source_audio_json` and
+   `ferrous_audio_state_json`) and egui's per-channel audio window (`app.rs:6200-6340`). Both shells
+   can already call `ferrous_audio_set_balance` for an immediate move; the item patch is what
+   persists it.
+2. **OBS import balance is already mapped** (`import_obs.rs` `"balance"` → `audio_balance`); no
+   further core work.
+3. **OBS law confirmation** (§8.1) before claiming curve parity.
+4. **Remote family (R-04):** `SetInputAudioBalance` can map onto the same item field once the
+   dispatcher writes the item instead of the channel only.

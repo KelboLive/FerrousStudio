@@ -732,12 +732,12 @@ impl AudioBlock {
         }
     }
 
-    /// Writes the block to the channel. `balance` is part of the compared block but is deliberately
-    /// not applied yet: `ferrous-audio` has no channel balance (design slice 2), and folding it
-    /// into `set_volume` would make the fader do pan's job and change the documented 0…2 fader
-    /// range. It is stored and persisted until the audio-side balance lands.
+    /// Writes the block to the channel: fader, mute, balance, tracks, monitoring and sync offset.
+    /// Balance is a post-fader pan in `ferrous-audio`, applied before the meters, the monitor sum
+    /// and the track sends, so it changes the channel's contribution and never the fader's range.
     fn apply(self, channel: &ferrous_audio::AudioChannel) {
         channel.set_volume(self.volume);
+        channel.set_balance(self.balance);
         channel.set_muted(self.muted);
         channel.set_tracks(self.tracks);
         channel.set_monitor(monitor_mode(self.monitor));
@@ -7869,6 +7869,7 @@ mod idle_tests {
             item.visible = false; // off canvas: the apply must not depend on visibility
             item.audio_volume = 0.5;
             item.audio_muted = true;
+            item.audio_balance = -0.5;
             item.audio_tracks = 0b100;
             item.audio_monitor = 1;
             item.audio_sync_ms = 80;
@@ -7885,6 +7886,7 @@ mod idle_tests {
         let ch = cache[&id].audio.clone().expect("channel kept during grace");
         assert_eq!(ch.volume(), 0.5);
         assert!(ch.muted());
+        assert_eq!(ch.balance(), -0.5);
         assert_eq!(ch.tracks(), 0b100);
         assert_eq!(ch.monitor(), ferrous_audio::MonitorMode::MonitorOnly);
         assert_eq!(ch.delay_ms(), 80);
@@ -7893,12 +7895,14 @@ mod idle_tests {
         // the unchanged item block over it.
         ch.set_volume(0.25);
         ch.set_muted(false);
+        ch.set_balance(0.75);
         ch.set_tracks(0b010);
         ch.set_delay_ms(0);
         ch.set_monitor(ferrous_audio::MonitorMode::Off);
         sync_sources(&mut cache, &c, &env, &nobody);
         assert_eq!(ch.volume(), 0.25, "a sync pass must not revert the fader");
         assert!(!ch.muted(), "a sync pass must not revert mute");
+        assert_eq!(ch.balance(), 0.75, "a sync pass must not revert balance");
         assert_eq!(ch.tracks(), 0b010, "a sync pass must not revert tracks");
         assert_eq!(ch.monitor(), ferrous_audio::MonitorMode::Off);
         assert_eq!(ch.delay_ms(), 0);
@@ -7909,6 +7913,7 @@ mod idle_tests {
             let item = c.scenes[0].items.iter_mut().find(|i| i.id == id).unwrap();
             item.audio_volume = 0.75;
             item.audio_muted = false;
+            item.audio_balance = 0.25;
             item.audio_tracks = 0b001;
             item.audio_monitor = 2;
             item.audio_sync_ms = 250;
@@ -7916,6 +7921,7 @@ mod idle_tests {
         sync_sources(&mut cache, &c, &env, &nobody);
         assert_eq!(ch.volume(), 0.75);
         assert!(!ch.muted());
+        assert_eq!(ch.balance(), 0.25);
         assert_eq!(ch.tracks(), 0b001);
         assert_eq!(ch.monitor(), ferrous_audio::MonitorMode::MonitorAndOutput);
         assert_eq!(ch.delay_ms(), 250);

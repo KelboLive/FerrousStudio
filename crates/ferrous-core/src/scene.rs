@@ -631,9 +631,9 @@ pub struct SceneItem {
     pub audio_volume: f32,
     #[serde(default)]
     pub audio_muted: bool,
-    /// Stereo balance, -1.0 (left) … 1.0 (right), 0.0 = centre. Stored from the item patch and
-    /// persisted; the mixer applies it once `ferrous-audio` grows a channel balance (see
-    /// `docs/DESIGN-AUDIO-PARITY.md`, slice 2). Never folded into `audio_volume`.
+    /// Stereo balance, -1.0 (left) .. 1.0 (right), 0.0 = centre. Applied by the mixer after the
+    /// fader and before the meters/monitor/track sends; 0.0 is a true bypass. Never folded into
+    /// `audio_volume` (see `docs/DESIGN-AUDIO-PARITY.md`, slices 1-2).
     #[serde(default)]
     pub audio_balance: f32,
     /// Sync offset: holds the source's audio back this many milliseconds.

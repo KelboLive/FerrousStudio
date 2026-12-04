@@ -1,8 +1,8 @@
 //! Audio mixer: channel list, controls, meters and devices.
 //!
 //! The mixer belongs to the engine behind the handle, so this module only reads and writes
-//! `ferrous_audio::Mixer` state. Nothing is copied or cached: volume/mute/tracks/monitor/delay
-//! are the engine's own atomics, and meters are the engine's own `LevelTap`s.
+//! `ferrous_audio::Mixer` state. Nothing is copied or cached: volume/balance/mute/tracks/monitor/
+//! delay are the engine's own atomics, and meters are the engine's own `LevelTap`s.
 //!
 //! ## Threading
 //! Everything here is non-blocking and may be called from the GUI thread. The calls take the
@@ -38,9 +38,10 @@
 //! ## Snapshots and struct size
 //! `FerrousAudioChannel`, `FerrousAudioLevels` and `FerrousAudioStrip` are full to the last byte
 //! and pinned by `tests/header/audio_smoke.c`; `struct_size` is validated as *at least* our size,
-//! so a shorter struct is refused, not interpreted. Solo and the master fader therefore live in
-//! the setter/JSON surface above rather than in the per-frame snapshot: adding them there needs a
-//! deliberate ABI change (new fields plus size-negotiating writes, and a new strip stride).
+//! so a shorter struct is refused, not interpreted. Solo, balance and the master fader therefore
+//! live in the setter/JSON surface above rather than in the per-frame snapshot: adding them there
+//! needs a deliberate ABI change (new fields plus size-negotiating writes, and a new strip
+//! stride).
 //!
 //! ## Devices
 //! [`ferrous_audio_set_device`] switches the Desktop Audio (output/loopback) or Mic/Aux (input)
@@ -645,6 +646,38 @@ pub unsafe extern "C" fn ferrous_audio_set_volume(
     })
 }
 
+/// Sets a channel's stereo balance: -1.0 (hard left) … 1.0 (hard right), 0.0 = centre.
+///
+/// The law is linear and attenuate-only: the side the balance moves away from is scaled down,
+/// the near side stays at unity, so balance never makes a channel louder than its fader. Values
+/// outside -1.0..=1.0 are clamped (like the fader); NaN is rejected and changes nothing. This is
+/// the live control for a source; persist the value with `ferrous_source_update_json`'s
+/// `audio_balance`, which refuses out-of-range values instead of clamping.
+///
+/// # Safety
+/// `handle` must be live; `id` NUL-terminated UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_audio_set_balance(
+    handle: *mut FerrousEngine,
+    id: *const c_char,
+    balance: f32,
+) -> FerrousCode {
+    begin();
+    guard(|| {
+        if balance.is_nan() {
+            set_last_error("balance must be a number");
+            return FERROUS_E_INVALID;
+        }
+        match channel_of(handle, id) {
+            Ok(ch) => {
+                ch.set_balance(balance);
+                FERROUS_OK
+            }
+            Err(code) => code,
+        }
+    })
+}
+
 /// Mutes (non-zero) or unmutes (0) a channel.
 ///
 /// # Safety
@@ -898,6 +931,8 @@ struct ChannelJson {
     name: String,
     kind: &'static str,
     volume: f32,
+    /// -1.0 (left) … 1.0 (right), 0.0 = centre.
+    balance: f32,
     muted: bool,
     /// Soloed (global: see the module notes).
     solo: bool,
@@ -927,9 +962,12 @@ struct StateJson {
 }
 
 /// The slow mixer state as JSON, non-destructive and untruncated: channels (id, name, kind,
-/// volume, muted, solo, active, monitor, tracks, delay_ms, buffered_ms), the track count, the
-/// master gain and the devices the engine is capturing from right now. Poll at 1-4 Hz or on
+/// volume, balance, muted, solo, active, monitor, tracks, delay_ms, buffered_ms), the track count,
+/// the master gain and the devices the engine is capturing from right now. Poll at 1-4 Hz or on
 /// change; use [`ferrous_audio_snapshot`] for the per-frame fader/meter data.
+///
+/// `balance` is JSON-only: `FerrousAudioChannel` is pinned at 216 bytes, and the per-frame
+/// snapshot has no room for it, so the state poll is where a shell reads the current pan.
 ///
 /// # Safety
 /// `handle` must be live; `out` writable for one `char*` (free with `ferrous_string_free`).
@@ -958,6 +996,7 @@ pub unsafe extern "C" fn ferrous_audio_state_json(
                     name: ch.name.lock().clone(),
                     kind: kind_name(kind_of(&ch.id, &devices)),
                     volume: ch.volume(),
+                    balance: ch.balance(),
                     muted: ch.muted(),
                     solo: ch.solo(),
                     active: ch.active(),
@@ -1262,10 +1301,7 @@ mod tests {
     // ---- engine-backed: a source channel's meters through the single snapshot consumer.
 
     fn engine_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-        LOCK.get_or_init(|| std::sync::Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+        crate::test_engine_lock()
     }
 
     #[test]
