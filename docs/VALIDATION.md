@@ -302,7 +302,7 @@ With a plugin source in the scene, kill `ferrous-obs-host.exe` during record+str
 
 ### 8. Soak (30 min)
 
-`pwsh -File tools/soak-av.ps1 -Seconds 1800 ...` with preview open, streaming and recording.
+`pwsh -File tools/soak-av.ps1 -Minutes 30 ...` with preview open, streaming and recording.
 
 - Pass: frames written equals frames expected, `|A/V delta| < 0.5 s`, VRAM and process memory flat,
   GPU stable, no encoder drops beyond the documented backpressure.
