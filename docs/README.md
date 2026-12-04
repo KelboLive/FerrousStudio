@@ -18,12 +18,16 @@ install or build it. The documents here go deeper.
 | [PERFORMANCE-AUDIT.md](PERFORMANCE-AUDIT.md) | Measured before/after costs and the open performance items, by area. |
 | [PIPELINE-REBUILD-BRIEF.md](PIPELINE-REBUILD-BRIEF.md) | What an OBS pipeline audit found, how it maps to Ferrous, and the rebuild backlog with acceptance criteria. |
 | [BEYOND-OBS.md](BEYOND-OBS.md) | Designs that go further than OBS: shared encoder fabric, damage compositing, held-frame capture, filter fusion, GPU media, plugin isolation and more. |
+| [DESIGN-TRANSITIONS.md](DESIGN-TRANSITIONS.md) | Design note: scene transitions in the compositor (GPU mix pass, frame-clock progress, audio ramp, FFI/Qt shape, device loss mid-transition), with the §7 invariants, acceptance tests and effort. |
+| [DESIGN-STUDIO-MODE.md](DESIGN-STUDIO-MODE.md) | Design note: the preview/program pair — the second canvas publication, scene routing, the Qt preview pane, the transition trigger, the three remote requests that answer 506 today, and the GPU cost marked as needing proof. |
+| [DESIGN-PROJECTOR.md](DESIGN-PROJECTOR.md) | Design note: multiview and projectors — the window strategy (Qt window over the shared ring, recommended), fullscreen per display, the grid the multiview FFI already lays out, and the GPU budget for N projectors. |
 | [STARTUP-UI-BUDGET.md](STARTUP-UI-BUDGET.md) | Launch-time and idle-UI budget: GPU preview, lazy pipelines, deferred startup work, idle repaint, dock/backdrop caching, and the Qt shell notes. |
 | [GPU-BUDGET.md](GPU-BUDGET.md) | The binding rule for all pipeline, startup and UI work: no change may raise app GPU usage; includes the task classification and the before/after measurement protocol. |
 | [REBUILD-PROGRESS.md](REBUILD-PROGRESS.md) | One-page handoff: what the pipeline and Qt rebuild have landed, what is in flight, the next queue and pending decisions. |
 | [PLUGIN-ISOLATION.md](PLUGIN-ISOLATION.md) | Plugin-host crash recovery and D3D device-loss recovery: milestones, watchdogs, tests and blockers. |
 | [QT-DECISIONS.md](QT-DECISIONS.md) | Phase-1 Qt shell decisions: QML, the Rust FFI, KDDW docking, the shared-texture preview and WebView2. |
 | [QT-UI-INVENTORY.md](QT-UI-INVENTORY.md) | Every dock, widget, theme token and platform feature mapped to QML, with effort and risks. |
+| [PARITY-MATRIX.md](PARITY-MATRIX.md) | Verified gap list for total parity: Qt vs the egui 1.1.x shell and OBS Studio, by area, with evidence, what "done" means, effort and the P0/P1/P2 order. |
 | [A11Y-AUDIT.md](A11Y-AUDIT.md) | Read-only accessibility and DPI audit of the Qt shell: keyboard paths and focus rings, focus order and traps, integer `font.pixelSize`, WCAG contrast ratios for all three themes, `Accessible` coverage, reduced motion, native-child DPI, and the prioritised fix list. |
 | [QT-ENGINE-ABI.md](QT-ENGINE-ABI.md) | The C ABI between the Rust engine and a C++/QML shell: lifecycle, events, preview and threading. |
 | [REMOTE-PROTOCOL.md](REMOTE-PROTOCOL.md) | The Qt shell's obs-websocket v5 server for external client authors: transport/auth, the 36 requests and their sources, status codes, events, non-fact answers and OBS compatibility gaps. |
