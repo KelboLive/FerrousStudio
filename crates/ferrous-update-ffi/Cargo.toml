@@ -1,0 +1,24 @@
+[package]
+name = "ferrous-update-ffi"
+description = "Release integrity for the updater: signed update manifest and downloaded-asset verification (C ABI; no network, no execution, no install)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "ferrous_update_ffi"
+# cdylib: the Qt shell loads ferrous_update_ffi.dll. staticlib/rlib keep the crate linkable from
+# Rust tests and from a future fully static shell.
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+# Pure bytes-in, verdict-out: no network, no process execution, no ferrous-core, no engine, so it
+# builds and tests on any OS. ed25519-dalek and semver are not workspace dependencies, so they are
+# declared here.
+[dependencies]
+ed25519-dalek = "3"
+semver = "1"
+base64.workspace = true
+sha2.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
