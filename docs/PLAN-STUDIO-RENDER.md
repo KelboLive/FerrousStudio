@@ -12,6 +12,129 @@ line number is from `8fadce3` (the patch moves `ferrous-engine/src/lib.rs` by ab
 
 ---
 
+## Status (render half implemented at `ui/modern-shell`, base `0772d45`)
+
+Packages 1–6 are implemented; package 7 (consumer count) is implemented at the **fence protocol** level
+(one fence per consumer per slot, backward compatible at N=1) but the 500 ms consumer eviction and the
+projector UI are not. What landed, and where it departs from the plan above:
+
+| Plan item | State | Where |
+|---|---|---|
+| `CanvasTarget { Program, Preview }`, ring set with per-target generation | done | `ferrous-render/src/gpu.rs` (`GpuCompositor::shared_rings`, `TargetRing`, `enable_shared_target[_for]`, `disable_shared_target`, `set_shared_target_live`, `shared_target[_held|_consumers|_vram]`) |
+| Old single-target API kept, delegates to `Program` | done | `enable_shared_preview`, `disable_shared_preview`, `set_shared_preview_live`, `shared_preview`, plus the `*_target` wrappers on `Renderer` |
+| `record()` side render for `Preview` (`compose_to_target`) | done as a split, not a flag: `prepare_mode(side)` + `record_side` | `gpu.rs`; the side prepare leaves the prefix cache, damage plan, last-layer history and cache eviction alone, so only `compose_passes`/`layer_draws`/`filter_passes` move |
+| `compose_nested` split | done: `scene_layers` gathers, `compose_nested` composes | `ferrous-engine/src/lib.rs` |
+| Per-target fps gate (`max_fps` in `SharedPreviewConfig`) | done; program default every frame, preview default 30 | engine render loop, `target_due` |
+| A target nobody holds does not compose | done for `Preview` (`shared_target_held`), with one frame per generation composed so a pane can acquire it. The **program** target is not gated on a consumer: its picture feeds outputs. | engine render loop |
+| One epoch, both targets republished, consumers re-acquire | done | `rebuild_compositors`, `applied_shared: [_; 2]`; probe `device_loss_probe` holds both |
+| Availability `available:true` only when a ring can exist | done, but the reading is **the renderer can host a ring** (`probe_compositor` sets `Shared::studio_preview_ring`, `rebuild_compositors`/a failed program ring clears it), not "the preview ring is live". The plan's literal wording cannot work: enabling studio mode is gated on availability, so nothing would ever ask for the ring that makes it available. | `Engine::studio_available`, `studio::STUDIO_PREVIEW_PUBLISHED = true` |
+| Consumer count on the fence protocol | done at N consumers: one fence per consumer per slot, one writer per fence, same odd/even values; the producer waits only on fences that acquired the slot. No 500 ms eviction yet (a hung consumer still back-pressures via the staged wait, as at N=1). | `shared.rs` (`MAX_CONSUMERS`, `SharedFence`, `SharedSlot::holds`), `acquire_shared_target` hands out `consumer_index` per lease |
+| ABI: `consumers`/`max_fps`, target calls | done, additive and `struct_size`-guarded (the pre-`max_fps` config layout is read as defaults 0/0) | `ferrous-ffi/src/preview.rs`, `include/ferrous.h` |
+| FFI `fence_handles[4]` | **not added**. Each consumer gets its own `fence_handle` for the consumer index it leased, so an N-consumer shell does not need the array; adding it would have grown the out struct again for no consumer. | — |
+| Preview == program: publish the program slot as the preview (fallback step 1) | **not done**: the preview composes its own copy. `SharedPreview` metadata carries a ring's handles, so republishing the program slot as the preview would make two windows share one ring's consumer 0 fence. Measured below to decide whether it is needed. | — |
+| The program's U11 penalties (studio forces BGRA + no pipelining) | **unchanged**: removing them is a separate work package (`DESIGN-STUDIO-MODE.md` §11), and this task was told to leave the program path's pixels alone. Studio on therefore still costs the old read-back plus the new preview compose. | engine render loop |
+
+Verification (this tree, measured on the machine described below):
+
+| Test | What it pins |
+|---|---|
+| `two_targets_publish_their_own_scene_and_generation` | program and preview rings hold different scenes, different generations; the preview compose does not replace the program publication |
+| `a_preview_compose_leaves_the_program_picture_and_counters_alone` | +1 `compose_passes` only; no read-back, copy, NV12, damage or prefix counters move; the program picture is bit-identical afterwards |
+| `a_second_consumer_keeps_a_slot_held_until_it_signals_free` | N=1 never waits when the consumer frees; N=2 stalls the producer once consumer 1 stops signalling |
+| `a_rebuild_republishes_both_targets_and_retires_the_held_generations` | a new compositor (the device-loss shape) publishes both targets under new generations; a held old generation stays until released, then is freed |
+| `the_cpu_compositor_publishes_no_target` | CPU backend answers `Ok(None)`; no ring, no consumers, nothing held |
+| `no preview compose when nobody holds it` (`preview_target_due`, engine unit test) | ready + due + published + unheld = no compose; a generation with no publication gets one frame so a pane can acquire it; no ring = no compose |
+| `the_cpu_renderer_reports_studio_unavailable_and_refuses_to_enable_it` (engine) | availability false on CPU, `set_studio_enabled(true)` refused (`FERROUS_E_UNSUPPORTED` at the FFI) |
+| `an_old_config_layout_gets_the_engine_defaults` (ffi) | the pre-`max_fps` struct is accepted with engine defaults, never read past its size |
+| `device_loss_probe` (debug, both targets held) | one epoch bump per rebuild, both generations advance, both re-acquire, studio stays available. Run with `FERROUS_FORCE_DEVICE_LOSS=120,3000 PROBE_CYCLES=1 PROBE_HOLD_SECS=0`: epoch 1 → 3 over 2 rebuilds, program generation 1 → 5, preview generation 2 → 6, `retired_rings=[]` after the leases were released (the probe's 2 % resource gate reports a 34 % *drop*, because its baseline was taken while caches were still warming; that is the gate's symmetric tolerance, not a leak). |
+
+---
+
+## Measurements (`render_bench`, this tree, `ui/modern-shell` after the render half)
+
+Machine: RTX 4070 Ti SUPER, Windows, the Qt shell running in the background (~6 % of the 3D engine
+idle, a steady shared-GPU background; the compiler and the bench ran alongside it). The GPU was **not**
+quiet, so treat the Windows-counter deltas as an upper bound; the in-engine counters and the pass
+timestamps do not depend on the background.
+
+### Studio off: unchanged (the hard rule)
+
+`render_bench <10> gpu <scene>`, same binary before/after, 10 s each (work mean / compose passes per
+frame; every other counter identical between the two runs):
+
+| Scene | work mean before → after (ms) | compose passes | readbacks | compose GPU |
+|---|---|---|---|---|
+| light | 2.47 → 2.56 | 1.00 → 1.00 | 1.00 → 1.00 | 0.03 → 0.03 ms |
+| static | 1.00 → 1.22 | 1.00 → 1.00 | 1.00 → 1.00 | 0.01 → 0.01 ms |
+| filters | 1.03 → 1.14 | 1.00 → 1.00 | 1.00 → 1.00 | 0.01 → 0.01 ms |
+| heavy | 5.43 → 4.83 | 2.00 → 2.00 | 3.00 → 3.00 | 0.03 → 0.03 ms |
+| 4k | 7.08 → 6.96 | 1.00 → 1.00 | 2.00 → 2.00 | 0.08 → 0.08 ms |
+| encode | 1.03 → 0.95 | 1.00 → 1.00 | 1.00 → 1.00 | 0.01 → 0.01 ms |
+
+All counters (canvas copies, NV12, source NV12, damage tiles, prefix hits/misses, sessions, encoder
+VRAM) are identical; the work-mean differences are run-to-run noise on a shared machine. No lagged
+frames in any row.
+
+### Studio on: the pane's cost (`studio` row, 1080p program scene, second scene in the preview pane)
+
+| State | compose passes/frame | layer draws/frame | readbacks/frame | work mean | preview pass GPU |
+|---|---|---|---|---|---|
+| studio on, **nobody holds** the preview target | 1.00 | 3.00 | 2.00 (bgra 1.00) | 4.84 ms | not composed |
+| studio on, **one consumer holds**, 30 fps | **1.50** | 4.50 | 2.00 (bgra 1.00) | 5.7–6.0 ms | **0.025–0.031 ms** |
+| studio on, held, 15 fps | 1.25 | 3.75 | 2.00 | — | ≈0.03 ms |
+| studio on, held, 60 fps | 2.00 | 6.00 | 2.00 | — | ≈0.03 ms |
+
+`1.50` is the arithmetic the plan asked for: 90 passes in 60 frames, not 120. The preview pass is
+timed separately (its own query set, read one side frame late with a poll, never a wait) and only
+while a stats consumer is collecting. No read-back, copy, NV12 or damage counter moves; the program
+keeps its picture (bit-identical after a side render).
+
+Windows per-process `GPU Engine 3D` (14 s windows, `gpu-probe.ps1`, upper bound on a shared machine):
+
+| Preview rate | avg 3D % | vs nobody-holds |
+|---|---|---|
+| none (held=false) | 11.1 | — |
+| 15 fps | 13.4 | +2.3 |
+| 30 fps | 17.5 | +6.5 (other pairs: +2.2 … +4.8) |
+| 60 fps | 19.7 | +8.6 |
+
+The counter rises roughly linearly with the number of preview composes (~+0.15 pp per compose/s,
+i.e. ~1.5 ms of engine-busy per compose), which the pass's own timestamp (0.03 ms) does not explain:
+the extra time is per-submit/driver work around a second render pass into an exported shared texture,
+not the 1080p fill. VRAM: 176.7 MB (studio off) → 202.0 MB (studio on, held or not) = **+25.3 MB**,
+the preview ring's 23.7 MB plus ~1.6 MB of source caches; it is the ring allocation, not the compose.
+The ring is freed when the target is disabled and its last lease released (render test above).
+
+### The decision this leaves to the owner
+
+`GPU-BUDGET.md` says a change that raises GPU usage needs a measured product decision. Studio mode
+**on** is a feature, not an optimisation, and the measurement is: one extra 1080p compose per preview
+tick, +0.03 ms of measured pass time and ~2–6 pp of the process 3D counter at 30 fps, +25.3 MB of
+VRAM; studio **off** is unchanged. Under `GPU-BUDGET.md` §4 the item may ship as a user-selectable
+mode that never turns on by itself, which studio mode is (the pane enables the target and only a window
+that holds it costs anything). If the owner wants the counter flat first, the ladder in §9 applies in
+this order:
+
+1. **Skip the compose when the preview inputs did not change** (a preview-only memo on
+   `same_inputs(layers)`): a static staging scene then costs zero composes. This is the highest-value
+   next step because the per-compose overhead, not the fill, dominates.
+2. **Default the pane to 15 fps** (`max_fps: 15` in the preview target's config): halves the delta
+   (+2.3 pp measured) and the pane is for staging, not motion.
+3. **Shape B** (a preview-size renderer) would cut fill only, so it would **not** address the measured
+   per-compose overhead; do not spend the 10–14 h on it before (1).
+
+Result line: **target-aware ring set + preview compose landed**; studio off is counter-identical to
+before on all six bench rows; studio on adds 0.5 pass/frame at 30 fps, 0.03 ms of measured pass time,
++2–6 pp of the process 3D counter on a shared machine and +25.3 MB VRAM; the program's picture and
+counters are unchanged by the preview (tests). Device-loss republish of both targets is proven by the
+render test and the debug probe. Availability flips `available:true` whenever the renderer can host a
+ring (the literal "when the preview ring is live" cannot work, see the table above). The consumer count
+is implemented in the fence protocol; the 500 ms eviction is the projector work.
+
+
+
+---
+
 ## 0. The contract with the state half
 
 After `studio-mode.patch` the engine owns studio state and tells the render loop one thing: the index
@@ -451,6 +574,19 @@ Any one of these fails it and sends the work to §9:
 Record the table in the PR and in the task's Result line, as `GPU-BUDGET.md` §3.6 requires.
 
 ---
+
+```powershell
+# studio off: the six existing rows (unchanged); compare with a binary from before the change
+cargo run --release -p ferrous-engine --example render_bench -- 10 gpu light
+# studio on, one pane holds the preview target at 30 fps (the row above)
+cargo run --release -p ferrous-engine --example render_bench -- 10 gpu studio
+# studio on, nobody displays the pane: no preview compose (passes stay 1.00)
+$env:FERROUS_BENCH_STUDIO_HOLD="0"; cargo run --release -p ferrous-engine --example render_bench -- 10 gpu studio
+# rate scaling: 15 / 30 / 60 fps (with the probe attached to the bench pid)
+$env:FERROUS_BENCH_STUDIO_FPS="15"; cargo run --release -p ferrous-engine --example render_bench -- 10 gpu studio
+# same frames in both scenes (clones, no extra capture/upload): isolates the compose from sources
+$env:FERROUS_BENCH_STUDIO_SHARE="1"; cargo run --release -p ferrous-engine --example render_bench -- 10 gpu studio
+```
 
 ## 9. The fallback if the measurement fails
 

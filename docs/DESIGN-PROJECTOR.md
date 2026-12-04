@@ -3,6 +3,10 @@
 **Status:** design note, no code changed. Written against the working tree at HEAD `44e382c` (the engine
 file was being edited concurrently for M2; line numbers are from that tree, and the symbol names in each
 sentence are the stable anchor if a line has drifted).
+**Config update:** `ferrous.multiview/2` now exists in `crates/ferrous-multiview-ffi`: the flattened-grid
+`output` and display-indexed projector windows (`{display, fullscreen, label, tiles}`), with `/1` still
+accepted and explicitly upgradeable. That is the **config half only** — the windows, grid compose,
+per-target rings and preview rings described below are still missing (see `docs/PARITY-MATRIX.md` O-10).
 **Scope:** the window strategy, fullscreen per display, the multiview layout the FFI already computes,
 the GPU budget for N projectors, and one recommendation with reasons.
 **Read with:** [`DESIGN-STUDIO-MODE.md`](DESIGN-STUDIO-MODE.md) (the multi-target ring is a shared
@@ -15,7 +19,7 @@ P1-6/§7, [`QT-DECISIONS.md`](QT-DECISIONS.md).
 
 ### 1.1 Configuration and geometry are done; nothing renders
 
-- `ferrous-multiview-ffi` owns `ferrous.multiview/1`: a grid (auto or manual columns/rows, gap, margin,
+- `ferrous-multiview-ffi` owns `ferrous.multiview/1` (and now `/2`, see the config update above): a grid (auto or manual columns/rows, gap, margin,
   background, labels, safe area), tiles, and **projectors** (`crates/ferrous-multiview-ffi/README.md:36-181`).
   A projector is `{ id, target: scene|program|multiview, scene, display, fullscreen, window }`
   (`crates/ferrous-multiview-ffi/src/config.rs:65-71`; rules at README:167-181).
@@ -166,6 +170,10 @@ ring set + consumer count once, then every feature (studio, vertical, projectors
   (`unknown_field`, `crates/ferrous-multiview-ffi/src/validate.rs:62`), so a new projector option needs a
   schema bump (`ferrous.multiview/2`, accepting `/1` as a subset) or a separate projector-settings JSON.
   Decide before adding options; do not smuggle fields into the renderer.
+  **Resolved for this step:** `ferrous.multiview/2` exists and accepts `/1`; it carries the flattened-grid
+  `output` and projector windows `{display, fullscreen, label, tiles}`. `always_on_top` and a per-projector
+  `fps_cap` are deliberately **not** fields yet — add them to `/2` only together with the renderer that
+  honours them.
 
 ### 4.2 The multiview grid
 
@@ -381,6 +389,9 @@ grid before the ring set exists.
 2. Config schema: add projector options (`fps_cap`, `always_on_top`, `border`) as
    `ferrous.multiview/2` (accepting `/1`) or a separate JSON? Today unknown fields are validation errors
    by design (README:53-55), so this must be decided before the panel grows controls.
+   **Resolved:** `/2` (accepting `/1`) is in `crates/ferrous-multiview-ffi`, with `output` and
+   `{display, fullscreen, label, tiles}` projector windows. The options listed here are still open for
+   whenever the renderer can honour them.
 3. Source projector (one source alone, no scene) — keep the existing CPU path and show it in a Qt
    window by converting to a ring (a small GPU copy from the source texture), or leave it to the egui
    shell? Recommendation: leave it out of v1; it is the only target that would need a per-source GPU
