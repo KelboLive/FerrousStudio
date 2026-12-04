@@ -13,8 +13,9 @@ They reuse the existing diagnostics: `tools/gpu-watch.ps1`, `tools/gpu-probe.ps1
 
 Both scripts:
 
-- copy `-ConfigDir` (default `%APPDATA%\Ferrous Studio`) into a fresh directory under `%TEMP%`; the source profile is never written to;
-- replace the copied scene, recording folder, UI flags and hotkeys, so the test cannot stream, link, update or touch the user's real profile;
+- copy `-ConfigDir` (default `%APPDATA%\Ferrous Studio`) into a fresh directory under `%TEMP%` when soaking the egui shell; the source profile is never written to;
+- point `FERROUS_CONFIG_DIR`/`FERROUS_LOG_DIR` at a temp folder for the Qt shell (which reads no profile) and never write into `%APPDATA%\Ferrous\Ferrous Studio Qt Shell` (soak only);
+- replace the copied scene, recording folder, UI flags and hotkeys in the egui profile, so the test cannot stream, link, update or touch the user's real profile;
 - refuse to run while another Ferrous is open, unless `-AllowOtherFerrous` is passed. Even then, they stop **only the pid they started**;
 - stop their own app in a `finally` path. `-Keep` on the soak keeps the temp config/artifacts; it does not leave the app running.
 
@@ -24,13 +25,14 @@ Prerequisites:
 
 - Windows with a real GPU and an interactive desktop (not a service/headless session). Both tools need an interactive desktop: the soak starts/stops through a global hotkey, and the matrix injects a real pointer;
 - `ffprobe` and `ffmpeg` in `PATH` or in `dist\`;
+- for the Qt shell: its Qt runtime must be resolvable. A raw `ui-qt\build\ferrous_qt.exe` needs `D:\Qt\6.8.3\msvc2022_64\bin` on `PATH` (the QML Dialogs plugin loads `Qt6QuickDialogs2.dll` from there), or use a `windeployqt`/`package-qt.ps1` staging folder;
 - for the matrix: the primary display awake. DXGI Desktop Duplication delivers no frames while the panel is asleep; WGC does. `tools\dxgi-capture-check.ps1` wakes the display for the same reason;
 - for the 2560x1440 @ 240 Hz baseline: close games and other GPU-heavy apps, leave preview on, and do not connect Link, record or stream during the matrix.
 
 ## A/V soak
 
 ```powershell
-# 30 minutes, 1280x72030, software x264, output in %TEMP%
+# 30 minutes, 1280x72030, software x264, output in %TEMP% (egui shell)
 pwsh -File tools/soak-av.ps1
 
 # Explicit build and output
@@ -41,22 +43,67 @@ pwsh -File tools/soak-av.ps1 -Exe .\target\release\ferrous.exe -Minutes 30 `
 pwsh -File tools/soak-av.ps1 -Exe .\target\release\ferrous.exe -Minutes 30 `
   -Width 2560 -Height 1440 -Fps 60 -Encoder hevc_nvenc -Preset p5
 
+# Qt shell (auto-detects ferrous_qt; -Shell qt is optional)
+pwsh -File tools/soak-av.ps1 -Shell qt -Exe .\ui-qt\build\ferrous_qt.exe -Minutes 30
+
+# Short smoke run (30 s; -Minutes accepts fractions)
+pwsh -File tools/soak-av.ps1 -Shell qt -Exe .\ui-qt\build\ferrous_qt.exe -Minutes 0.5
+
 # Keep the temp config and logs for a failure report
 pwsh -File tools/soak-av.ps1 -Minutes 30 -Keep
 
 # Prepare the isolated config only
 pwsh -File tools/soak-av.ps1 -DryRun -Minutes 1
+
+# Check prerequisites only (no launch, no recording)
+pwsh -File tools/soak-av.ps1 -SelfTest
+pwsh -File tools/soak-av.ps1 -SelfTest -Shell qt -Exe .\ui-qt\build\ferrous_qt.exe
 ```
+
+### Shells: `-Shell auto|qt|egui`
+
+`-Shell auto` (default) picks `qt` when the `-Exe` name is/contains `ferrous_qt` (or a `ferrous_qt.exe` sits next to it); otherwise `egui`.
+
+The two shells do not read settings the same way:
+
+- **egui** copies `-ConfigDir` (default `%APPDATA%\Ferrous Studio`) into `%TEMP%`, writes `profiles\Default.json` + `collections\Default.json`, and installs `-Hotkey` as the profile's `toggle_recording` binding.
+- **qt** does **not** read a profile, `active.json` or `settings.json` at startup. `EngineBridge` starts the engine with the compiled `Settings::default()` and applies `ferrous_engine_settings_json` back, so the soak uses the engine defaults: the default **Scene / Display Capture** source (desktop + mic audio), 1920x1080@60, libx264 quality 20, **MKV**, folder = the engine's default recording folder (the Windows **Videos** known folder), filename = the default `%Y-%m-%d %H-%M-%S` pattern. Nothing is written into `%APPDATA%\Ferrous\Ferrous Studio Qt Shell` (that folder holds the shell's dock layout and WebView2 profile, not recording settings). `FERROUS_CONFIG_DIR` (preset store) and `FERROUS_LOG_DIR` (engine log) point at the temp work folder instead.
+- Because the Qt file name is not predictable, the script snapshots the recording folder before launch and treats any new `*.mkv`/`*.mp4` as this run's file, then moves it to `-Output`. `-RecordFolder` overrides the folder to poll; the Qt shell itself always uses its engine default.
 
 What it does:
 
-1. Copies the config and writes a deterministic scene: a generated 10 s `testsrc2` + 440 Hz source looped as a Media source (or a Test Pattern and the mixer's silent audio track if `ffmpeg` is unavailable).
-2. Sets the recording folder/format/encoder in the copy and installs one global hotkey (`-Hotkey`, default `Ctrl+Alt+Shift+F12`) with every other hotkey removed.
-3. Launches the build, waits for its window, and starts recording through the same `ToggleRecording` action a user's global hotkey uses. It does not click a UI button.
-4. Records for `-Minutes`, stops with the same hotkey, and closes the app if finalisation did not happen.
+1. For egui: copies the config and writes a deterministic scene (generated 10 s `testsrc2` + 440 Hz Media source, or a Test Pattern and the mixer's silent audio track if `ffmpeg` is unavailable). For qt: gives the engine defaults above.
+2. Makes the recording settings shell-appropriate (egui profile copy; qt engine defaults) and uses one global hotkey (`-Hotkey`, default `Ctrl+Alt+Shift+F12`; the Qt shell registers this as its built-in `toggle_recording` chord when `settings.hotkeys` has no recording binding).
+3. Launches the build, waits for its window, lets the engine/hotkeys settle, and starts recording through the same global hotkey a user would press. It does not click a UI button.
+4. Records for `-Minutes`, stops with the same hotkey, and closes the app if finalisation did not happen. If the app exits during startup or recording the run stops with status 1; if the hotkey never starts a file, or the file stays at 0 bytes, it exits 5.
 5. Probes the file with `ffprobe` and writes `<output>.report.txt`.
 
-`-Output`'s extension chooses the container: `.mkv` (default), `.mp4`, `.mov`, `.ts`, `.flv`. Existing files are refused unless `-Force` is passed. `-Minimize` starts the test window minimised (recording continues) for a shared desktop. The soak records by default at 1280x72030 with `libx264 veryfast crf 28` so a half-hour run does not need a separate disk; raise `-Width/-Height/-Fps/-Encoder` for a full-quality soak. The point of this test is timing and muxing, not encoder quality.
+`-Output`'s extension chooses the container: `.mkv` (default), `.mp4`, `.mov`, `.ts`, `.flv`. Existing files are refused unless `-Force` is passed. The Qt shell always writes its engine-default container (MKV); if that differs from `-Output`, the script follows the real file and reports the adjusted path. `-Minimize` starts the test window minimised (recording continues) for a shared desktop. The soak records by default at 1280x72030 (egui) or the engine defaults (qt) with `libx264 veryfast` so a half-hour run does not need a separate disk; raise `-Width/-Height/-Fps/-Encoder` for a full-quality egui soak. The point of this test is timing and muxing, not encoder quality.
+
+### Self-test
+
+`-SelfTest` launches nothing and records nothing. It prints one line per prerequisite and exits 0 only when every hard check passes:
+
+- the `-Exe` exists (and prints the detected shell);
+- `ffprobe` is in `PATH` or `dist\`;
+- `-Hotkey` parses to a supported chord (F1-F12, A-Z, 0-9 + Ctrl/Alt/Shift);
+- qt: `ferrous_ffi.dll` and `ferrous_hotkeys_ffi.dll` sit next to the exe, and the record folder resolves (exists, or its parent does);
+- egui: the source `profiles\Default.json` exists (a warning, because a fresh profile is written if it does not);
+- `-Output`'s extension is supported.
+
+`ffmpeg` and "another Ferrous is already running" are warnings, not failures.
+
+### Pass criteria
+
+A run passes only when all of these hold (the script exits 0 only then):
+
+- the app started, the global hotkey started and stopped a recording, and the file exists with size > 0;
+- `ffprobe` reads the container and finds a video stream;
+- the video duration is within `-DurationToleranceSec` of the measured start-to-stop window;
+- `abs(video duration - audio duration)` is within `-AvDeltaSec` (a video-only file fails unless `-AllowVideoOnly`);
+- missing frames are within `-MaxMissingPct` (`-FailOnGaps` additionally rejects PTS holes).
+
+The Qt defaults exercise a real Display Capture + desktop audio path, so its numbers are the shell's defaults, not the deterministic egui test card; for a 30-minute soak the thresholds are the same.
 
 ### Thresholds and exit codes
 
@@ -84,7 +131,7 @@ Exit codes:
 | 2 | Recording shorter than the measured window beyond tolerance |
 | 3 | A/V duration delta above `-AvDeltaSec` |
 | 4 | Missing frames above `-MaxMissingPct`, or a gated PTS gap |
-| 5 | Recording never appeared, no audio stream (without `-AllowVideoOnly`), or the file is missing after stop |
+| 5 | Recording never appeared, stayed at 0 bytes, no audio stream (without `-AllowVideoOnly`), or the file is missing after stop |
 | 6 | `ffprobe` could not read the recording |
 
 A/V duration delta is not the same as lip-sync offset: it compares the two stream lengths. The report also gives the start offset, which should be near zero. A file may have a small duration delta from AAC frame padding and still be in sync; 0.5 s is deliberately generous for a 30-minute soak, so a larger figure is a real muxing/timestamp problem.
