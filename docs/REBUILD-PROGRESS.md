@@ -102,20 +102,21 @@ still marked open); this page follows the commits and code comments.
 | Qt remaining panels | Stats/Performance (ABI ready), filters/presets, Link/audio, projector/multiview, vertical canvas, the rest of Setup (benchmark, pre-flight, wizard). | None yet. |
 
 ## Next queue (dependency order)
-1. **Finish P1.** P1-4 is done (36ea7d7); next P1-1 scale+convert and P1-3 filter overhead,
+1. **Finish P1.** P1-4 is done (`36ea7d7`); next P1-1 scale+convert and P1-3 filter overhead,
    each measured against the pipeline budget gate. P1-5/P1-7 stay deferred by the GPU budget.
-2. **Output lifecycle completion.** The seven engine hooks the output ABI still approximates
-   (completion signal on stop, replay/vcam status, byte counters, cancellable starts, per-
-   destination stream reports). Needs errous-engine and errous-ffi free.
-3. **Qt Settings and Stats/Performance** (Settings in flight; the stats ABI is ready). Then the
-   rest of Setup (benchmark, pre-flight, wizard), filters/presets and Link/audio.
-4. **Vertical canvas + projector/multiview.** Needs `ferrous-engine` and `ui-qt` free.
-5. **M2 device loss.** After the window-device ownership question; M1 is done.
+2. **Output lifecycle follow-ups.** Five of the seven hooks are closed (`cddb59c`); what remains
+   is `Control`'s lifetime across a restart and the virtual-camera apartment, both documented.
+3. **Qt panels still missing:** Filters (schema ready), multiview/projector (geometry ready),
+   vertical canvas, Link/audio, and the rest of Setup (benchmark tab, first-run wizard).
+4. **Remote control wiring:** thin `ferrous_remote_dispatch` C ABI over the portable dispatcher,
+   then the Qt host and Settings toggle.
+5. **M2 device loss.** After the window-device ownership question; M1 and the WinRT apartment pin
+   are done.
 6. **Startup P0s still open.** S1 GPU preview default on DX12 (with fallback), S2 lazy blend
-   pipelines, S6 deferred plugin load.
-7. **Validation / hardware matrix.** P0-3 async and B-frames on hardware; P1-2 10-minute static;
-   B1 two-profile sharing; B2/B3/B4 at 4K plus parity; Qt DPR 1.25/floating docks; the pending
-   rows in `docs/CAPTURE-GPU-MATRIX.md`; then P2-4 as a CI `render_bench` mode.
+   pipelines, S6 deferred plugin load, and a rotating log file so diagnostics can carry a log tail.
+7. **Validation / hardware matrix.** The runbook is in `docs/VALIDATION.md`; P0-3 async and
+   B-frames on hardware; P1-2 10-minute static; B1 two-profile sharing; B2/B3/B4 at 4K plus parity;
+   Qt DPR 1.25/floating docks; then P2-4 as a CI `render_bench` mode.
 
 ## Decisions pending
 
