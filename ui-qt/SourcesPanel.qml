@@ -141,6 +141,17 @@ Rectangle {
             return "TEST"
         if (state === null)
             return ""
+        // A plugin source's M1 status is the engine's text; the chip shows its classification.
+        const statusKind = state.statusKind !== undefined ? String(state.statusKind) : ""
+        if (statusKind === "restarting") {
+            const text = String(state.error)
+            const at = text.indexOf("attempt ")
+            return at >= 0 ? "restarting " + text.substring(at + 8).split(")")[0] : "restarting"
+        }
+        if (statusKind === "start_error")
+            return "error"
+        if (statusKind !== "")
+            return statusKind
         if (state.state === "error")
             return String(state.error).indexOf("not found") >= 0 ? "device not found" : "error"
         if (state.state === "live")
@@ -154,7 +165,12 @@ Rectangle {
         if (synthetic === true)
             return "synthetic"
         const state = root.stateFor(id)
-        return state === null ? "" : String(state.state)
+        if (state === null)
+            return ""
+        const statusKind = state.statusKind !== undefined ? String(state.statusKind) : ""
+        if (statusKind !== "")
+            return statusKind === "failed" ? "error" : statusKind
+        return String(state.state)
     }
 
     // One poll for every row's size/error. Visible only: an idle dock does no work.

@@ -237,6 +237,13 @@ ApplicationWindow {
     property int verifyMissingTicks: 0
     property bool verifyMissingShown: false
     property bool verifyPickerOpened: false
+    // --verify OBS plugin sources: the created item, its type, and the fixture ids.
+    property real verifyObsSourceId: 0
+    property string verifyObsTypeSourceText: ""
+    property int verifyObsTicks: 0
+    property int verifyObsRetryCode: -99
+    property string verifyObsFixtureTree: ""
+    property string verifyObsFixtureAfterClick: ""
     // false = shared texture + QSG item (default); true = child-HWND fallback.
     property bool nativeFallback: false
     // View → Browser reflects the Browser dock's KDDW open state.
@@ -5963,11 +5970,420 @@ ApplicationWindow {
                     sourcesPanel.addMenu.close()
                 }
                 break
+            // ---- OBS plugin sources (docs/PLAN-OBS-PLUGIN-HOST.md) -------------------------
+            // Cases 312-329. Fixtures throughout: this machine's OBS is outside the supported
+            // range and the host may be absent, and the two ABI calls block for 10 s / 20 s, so
+            // the tree and the type list are injected rather than fetched.
             case 311:
-                verifyTimer.stop()
+                // The run continues into the OBS block; case 329 stops it.
                 console.log("[verify] source editor cases done |",
                             engineBridge.sourceCatalogStatus)
-                Qt.quit()
+                break
+            case 312:
+                {
+                    // V-OBS-1/5: the type list is grouped, duplicate names carry their id, and
+                    // the Add Source row is enabled while the native plugin row is not.
+                    const typesFixture = [
+                        { id: "color_source_v3", name: "Color Source", video: true, audio: false,
+                          output_flags: 1, duplicate_name: false },
+                        { id: "browser_source", name: "Browser", video: true, audio: false,
+                          output_flags: 1, duplicate_name: true },
+                        { id: "browser_source_alt", name: "Browser", video: true, audio: false,
+                          output_flags: 1, duplicate_name: true },
+                        { id: "audio_monitor", name: "Audio Monitor", video: false, audio: true,
+                          output_flags: 2, duplicate_name: false }
+                    ]
+                    const snapshot = JSON.stringify({
+                        state: "ready", reason: null, message: null,
+                        host: { path: "C:/fixtures/ferrous-obs-host.exe", present: true },
+                        obs: { dir: "C:/fixtures/obs-studio", found: true, version: "30.2.3" },
+                        count: 4, limit: 512, truncated: false, types: typesFixture, age_ms: 12
+                    })
+                    const injected = engineBridge.injectObsTypesForVerify(snapshot)
+                    const rows = engineBridge.choicesFor("obs_plugins")
+                    const sections = []
+                    const listed = []
+                    const labelled = []
+                    for (let i = 0; i < rows.length; ++i) {
+                        if (rows[i].section === true) {
+                            sections.push(rows[i])
+                        } else {
+                            listed.push(rows[i])
+                            if (String(rows[i].label).indexOf("(browser_source") >= 0)
+                                labelled.push(rows[i])
+                        }
+                    }
+                    root.verifyObsTypeSourceText = listed.length > 0
+                                                  ? String(listed[0].sourceText) : ""
+                    const ok = injected && engineBridge.obsHost.state === "ready"
+                            && Number(engineBridge.obsHost.count) === 4
+                            && sections.length === 2 && listed.length === 4 && labelled.length === 2
+                    let sectionNames = ""
+                    let rowNames = ""
+                    for (let i = 0; i < sections.length; ++i)
+                        sectionNames += (i > 0 ? "/" : "") + String(sections[i].label)
+                    for (let i = 0; i < listed.length; ++i)
+                        rowNames += (i > 0 ? " | " : "") + String(listed[i].label)
+                    console.log("[verify] obs types:", ok, "| state:", engineBridge.obsHost.state,
+                                "| version:", engineBridge.obsHost.version,
+                                "| sections:", sectionNames, "| rows:", rowNames)
+                    console.log("[verify] obs list availability:",
+                                engineBridge.choiceSourceAvailable("obs_plugins"),
+                                "| native plugin list:",
+                                engineBridge.choiceSourceAvailable("plugins"))
+                    if (!ok)
+                        console.warn("[verify] OBS type list FAILED")
+                    Theme.setStyleByName("graphite")
+                    sourcesPanel.openAddMenu()
+                    const menuRows = sourcesPanel.addMenu.rows
+                    let obsRow = null
+                    let nativeRow = null
+                    for (let i = 0; i < menuRows.length; ++i) {
+                        if (String(menuRows[i].kind) === "obs_plugin")
+                            obsRow = menuRows[i]
+                        if (String(menuRows[i].kind) === "plugin")
+                            nativeRow = menuRows[i]
+                    }
+                    console.log("[verify] obs add row:", obsRow !== null,
+                                "| enabled:", obsRow !== null && obsRow.enabled === true,
+                                "| state:", obsRow !== null ? String(obsRow.state) : "missing")
+                    console.log("[verify] native plugin row:",
+                                nativeRow !== null ? String(nativeRow.state) : "missing",
+                                "| menu rows:", menuRows.length)
+                    if (obsRow === null || obsRow.enabled !== true)
+                        console.warn("[verify] OBS Add Source row FAILED")
+                    if (nativeRow !== null && nativeRow.enabled !== false)
+                        console.warn("[verify] native plugin row should be unavailable")
+                    previewBridge.capture("obs-01-add-source-graphite")
+                }
+                break
+            case 313:
+                previewBridge.capture("obs-02-add-source-glass")
+                Theme.setStyleByName("broadcast")
+                break
+            case 314:
+                previewBridge.capture("obs-03-add-source-broadcast")
+                sourcesPanel.addMenu.close()
+                Theme.setStyleByName("graphite")
+                break
+            case 315:
+                if (!root.verifyPickerOpened) {
+                    // The first open of a popup lands on the next frame; capture it then.
+                    verifySourcePicker.sourceName = "obs_plugins"
+                    verifySourcePicker.subject = "OBS source type"
+                    verifySourcePicker.currentValue = "color_source_v3"
+                    verifySourcePicker.open()
+                    verifySourcePicker.reload()
+                    root.verifyPickerOpened = true
+                    root.verifyStep = 314
+                    break
+                }
+                root.verifyPickerOpened = false
+                let pickerSections = 0
+                for (let i = 0; i < verifySourcePicker.entries.length; ++i) {
+                    if (verifySourcePicker.entries[i].section === true)
+                        pickerSections += 1
+                }
+                console.log("[verify] obs type picker: entries:", verifySourcePicker.entries.length,
+                            "| filtered:", verifySourcePicker.filtered.length,
+                            "| sections:", pickerSections,
+                            "| status:", verifySourcePicker.statusTitle(), "|",
+                            verifySourcePicker.statusDetail())
+                previewBridge.capture("obs-04-type-picker-graphite")
+                Theme.setStyleByName("glass")
+                break
+            case 316:
+                previewBridge.capture("obs-05-type-picker-glass")
+                Theme.setStyleByName("broadcast")
+                break
+            case 317:
+                previewBridge.capture("obs-06-type-picker-broadcast")
+                verifySourcePicker.close()
+                Theme.setStyleByName("graphite")
+                break
+            case 318:
+                {
+                    // V-OBS-6: the picked row's ready document creates the item: kind obs_plugin,
+                    // the picked type_id, and `settings` as the JSON *string* "{}" the model stores.
+                    const before = engineBridge.sources.length
+                    engineBridge.addSourceFromSource("obs_plugin", root.verifyObsTypeSourceText,
+                                                     "Color Source (fixture)")
+                    const added = engineBridge.sources.length > before
+                    const row = engineBridge.sources[engineBridge.sources.length - 1]
+                    root.verifyObsSourceId = added ? Number(row.id) : 0
+                    const config = added ? engineBridge.sourceConfig(root.verifyObsSourceId) : ""
+                    const ok = added && String(row.kind) === "obs_plugin"
+                            && config.indexOf('"type_id":"color_source_v3"') >= 0
+                            && config.indexOf('"settings":"{}"') >= 0
+                    console.log("[verify] obs create:", ok, "| id:", root.verifyObsSourceId,
+                                "|", config)
+                    if (!ok)
+                        console.warn("[verify] OBS create FAILED")
+                }
+                break
+            case 319:
+                {
+                    // V-OBS-2: one node of every kind the ABI describes, a hidden node, a
+                    // disabled node, and a group with a child.
+                    const boolNode = { name: "visible_flag", description: "a boolean", kind: "bool",
+                                       visible: true, enabled: true, readonly: false }
+                    const intNode = { name: "width", description: "an int with a range",
+                                      kind: "int", visible: true, enabled: true, readonly: false,
+                                      range: { min: 0, max: 4096, step: 2 }, suffix: "px" }
+                    const floatNode = { name: "gain", description: "a float with a range",
+                                        kind: "float", visible: true, enabled: true,
+                                        readonly: false,
+                                        range: { min: -1.5, max: 1.5, step: 0.05 }, suffix: "dB" }
+                    const tree = {
+                        ok: true, state: "running", error: null, timed_out: false,
+                        host_pid: 4242, updated: false,
+                        settings: { visible_flag: true, width: 640, gain: 0.5, title: "hello",
+                                    secret: "", about: "fixture info", file: "C:/fixture.png",
+                                    mode: "fast", colour: 4280690214, hidden_row: "x",
+                                    disabled_row: true, group_bool: false,
+                                    font_value: "Segoe UI 32", weird: 42 },
+                        properties: [
+                            boolNode, intNode, floatNode,
+                            { name: "title", description: "multiline", kind: "text",
+                              visible: true, enabled: true, readonly: false, multiline: true,
+                              password: false, info: false },
+                            { name: "secret", description: "password", kind: "text",
+                              visible: true, enabled: true, readonly: false, multiline: false,
+                              password: true, info: false },
+                            { name: "about", description: "info", kind: "text", visible: true,
+                              enabled: true, readonly: true, multiline: false, password: false,
+                              info: true },
+                            { name: "file", description: "a path", kind: "path", visible: true,
+                              enabled: true, readonly: false, filter: "Images (*.png)",
+                              directory: false, save: false },
+                            { name: "mode", description: "a list", kind: "list", visible: true,
+                              enabled: true, readonly: false,
+                              items: [ { name: "Fast", value: "fast" },
+                                       { name: "Slow", value: 2 },
+                                       { name: "None", value: null } ] },
+                            { name: "colour", description: "a colour", kind: "color",
+                              visible: true, enabled: true, readonly: false, alpha: true },
+                            { name: "reload", description: "a button", kind: "button",
+                              visible: true, enabled: true, readonly: false },
+                            { name: "font_value", description: "a font", kind: "font",
+                              visible: true, enabled: true, readonly: false },
+                            { name: "advanced", description: "a group", kind: "group",
+                              visible: true, enabled: true, readonly: false,
+                              properties: [ { name: "group_bool", description: "nested",
+                                              kind: "bool", visible: true, enabled: true,
+                                              readonly: false } ] },
+                            { name: "weird", description: "another type", kind: "other",
+                              visible: true, enabled: true, readonly: false, obs_type: 99 },
+                            { name: "hidden_row", description: "not shown", kind: "text",
+                              visible: false, enabled: true, readonly: false },
+                            { name: "disabled_row", description: "disabled", kind: "bool",
+                              visible: true, enabled: false, readonly: false }
+                        ]
+                    }
+                    const afterClick = JSON.parse(JSON.stringify(tree))
+                    afterClick.updated = true
+                    afterClick.settings.visible_flag = false
+                    afterClick.settings.gain = 0.75
+                    root.verifyObsFixtureTree = JSON.stringify(tree)
+                    root.verifyObsFixtureAfterClick = JSON.stringify(afterClick)
+                    engineBridge.injectObsPropertiesForVerify(root.verifyObsSourceId,
+                                                              root.verifyObsFixtureTree)
+                    engineBridge.injectObsClickReplyForVerify(root.verifyObsSourceId,
+                                                              root.verifyObsFixtureAfterClick)
+                    // Case 309 leaves the editor staged in create mode; this case edits a real
+                    // item, so the staged draft is cancelled first.
+                    if (propertiesPanel.sourceEditor.createMode)
+                        propertiesPanel.sourceEditor.cancelCreate()
+                    sourcesPanel.selectId(root.verifyObsSourceId)
+                    propertiesPanel.tab = 0
+                    engineBridge.requestObsProperties(root.verifyObsSourceId)
+                    root.verifyObsTicks = 0
+                    // The dock's default height cannot show the form; float it tall for the three
+                    // shots, then redock (any other float would land in the same file name).
+                    dockLayout.dockPanel("vertical")
+                    dockLayout.floatPanel("properties", 560, 820)
+                }
+                break
+            case 320:
+                {
+                    const form = propertiesPanel.sourceEditor.pluginForm
+                    if (form.rows.length === 0 && root.verifyObsTicks < 6) {
+                        root.verifyObsTicks += 1
+                        console.log("[verify] obs form waiting: id:", form.sourceId,
+                                    "| busy:", form.busy, "| state:", form.state,
+                                    "|", engineBridge.obsReport(root.verifyObsSourceId))
+                        root.verifyStep = 319
+                        break
+                    }
+                    const kinds = []
+                    for (let i = 0; i < form.rows.length; ++i) {
+                        const kind = String(form.rows[i].node.kind)
+                        if (kinds.indexOf(kind) < 0)
+                            kinds.push(kind)
+                    }
+                    let groupRow = null
+                    for (let i = 0; i < form.rows.length; ++i) {
+                        if (form.rows[i].group === true)
+                            groupRow = form.rows[i]
+                    }
+                    let hiddenShown = false
+                    let disabled = null
+                    for (let i = 0; i < form.rows.length; ++i) {
+                        if (String(form.rows[i].node.name) === "hidden_row")
+                            hiddenShown = true
+                        if (String(form.rows[i].node.name) === "disabled_row")
+                            disabled = form.rows[i]
+                    }
+                    const expected = ["bool", "int", "float", "text", "path", "list", "color",
+                                      "button", "font", "group", "other"]
+                    let complete = true
+                    for (let i = 0; i < expected.length; ++i) {
+                        if (kinds.indexOf(expected[i]) < 0)
+                            complete = false
+                    }
+                    const ok = form.state === "running" && form.rows.length === 15
+                            && complete && groupRow !== null && groupRow.depth === 0
+                            && hiddenShown === false && disabled !== null
+                            && Number(disabled.node.enabled) === 0
+                    console.log("[verify] obs form rows:", form.rows.length,
+                                "| kinds:", kinds.join(","),
+                                "| group section:", groupRow !== null,
+                                "| nested depth:", form.rows.length > 12 ? form.rows[12].depth : -1,
+                                "| hidden skipped:", hiddenShown === false,
+                                "| disabled node:", disabled !== null,
+                                "| state:", form.state, "| host:", form.hostPid)
+                    if (!ok)
+                        console.warn("[verify] OBS property form FAILED")
+                    dockLayout.captureFloating(verifyDir + "/obs-07-property-form-graphite.png")
+                    Theme.setStyleByName("glass")
+                }
+                break
+            case 321:
+                dockLayout.captureFloating(verifyDir + "/obs-08-property-form-glass.png")
+                Theme.setStyleByName("broadcast")
+                break
+            case 322:
+                dockLayout.captureFloating(verifyDir + "/obs-09-property-form-broadcast.png")
+                dockLayout.dockPanel("properties")
+                Theme.setStyleByName("graphite")
+                break
+            case 323:
+                {
+                    // V-OBS-3: the click sends that property's name, and its reply is the tree.
+                    engineBridge.clickObsProperty(root.verifyObsSourceId, "reload")
+                    root.verifyObsTicks = 0
+                }
+                break
+            case 324:
+                {
+                    const form = propertiesPanel.sourceEditor.pluginForm
+                    const report = JSON.parse(engineBridge.obsReport(root.verifyObsSourceId))
+                    if (report.applied < 2 && root.verifyObsTicks < 6) {
+                        root.verifyObsTicks += 1
+                        root.verifyStep = 323
+                        break
+                    }
+                    const ok = report.clicks === 1 && report.clickNames[0] === "reload"
+                            && form.reply.updated === true
+                            && Number(form.settings.gain) === 0.75
+                            && form.settings.visible_flag === false
+                    console.log("[verify] obs click:", ok, "| report:",
+                                engineBridge.obsReport(root.verifyObsSourceId),
+                                "| updated:", form.reply.updated,
+                                "| gain:", form.settings.gain,
+                                "| flag:", form.settings.visible_flag)
+                    if (!ok)
+                        console.warn("[verify] OBS click FAILED")
+                }
+                break
+            case 325:
+                {
+                    // V-OBS-4/5: a host that is not there answers `not_running` — the banner
+                    // offers Retry, and Retry calls the export (a request, not a state change).
+                    engineBridge.injectObsPropertiesForVerify(root.verifyObsSourceId,
+                        JSON.stringify({ ok: true, state: "not_running", properties: [],
+                                         settings: {}, error: null, timed_out: false,
+                                         host_pid: null }))
+                    engineBridge.requestObsProperties(root.verifyObsSourceId)
+                    root.verifyObsTicks = 0
+                    // The banner (host text + Retry) needs the tall float to be readable.
+                    dockLayout.floatPanel("properties", 560, 820)
+                }
+                break
+            case 326:
+                {
+                    const form = propertiesPanel.sourceEditor.pluginForm
+                    if (form.state !== "not_running" && root.verifyObsTicks < 6) {
+                        root.verifyObsTicks += 1
+                        root.verifyStep = 325
+                        break
+                    }
+                    root.verifyObsRetryCode = engineBridge.retrySource(root.verifyObsSourceId)
+                    console.log("[verify] obs not running:", form.state === "not_running",
+                                "| banner:", form.notRunning,
+                                "| row status:", form.rowStatus,
+                                "| retry code:", root.verifyObsRetryCode)
+                    if (form.state !== "not_running" || root.verifyObsRetryCode !== 0)
+                        console.warn("[verify] OBS not_running FAILED")
+                    dockLayout.captureFloating(verifyDir + "/obs-10-not-running-graphite.png")
+                    Theme.setStyleByName("glass")
+                }
+                break
+            case 327:
+                dockLayout.captureFloating(verifyDir + "/obs-11-not-running-glass.png")
+                Theme.setStyleByName("broadcast")
+                break
+            case 328:
+                {
+                    dockLayout.captureFloating(verifyDir + "/obs-12-not-running-broadcast.png")
+                    dockLayout.dockPanel("properties")
+                    Theme.setStyleByName("graphite")
+                    // V-OBS-7: a second request while one is in flight drops the first reply and
+                    // asks once more; only the newest tree is applied.
+                    const fixtureId = 999001
+                    engineBridge.setObsVerifyDelay(120)
+                    engineBridge.injectObsPropertiesForVerify(fixtureId, JSON.stringify({
+                        ok: true, state: "running", error: null, timed_out: false,
+                        host_pid: 1, settings: { marker: "A" }, properties: [] }))
+                    engineBridge.requestObsProperties(fixtureId)
+                    engineBridge.injectObsPropertiesForVerify(fixtureId, JSON.stringify({
+                        ok: true, state: "running", error: null, timed_out: false,
+                        host_pid: 1, settings: { marker: "B" }, properties: [] }))
+                    engineBridge.requestObsProperties(fixtureId)
+                }
+                break
+            case 329:
+                {
+                    {
+                        const fixtureId = 999001
+                        const report = JSON.parse(engineBridge.obsReport(fixtureId))
+                        const tree = engineBridge.lastObsTree(fixtureId)
+                        const ok = report.requests === 2 && report.superseded === 1
+                                && report.applied === 1 && tree.indexOf('"marker":"B"') >= 0
+                                && tree.indexOf('"marker":"A"') < 0
+                        console.log("[verify] obs coalesced:", ok, "|", engineBridge.obsReport(fixtureId))
+                        if (!ok)
+                            console.warn("[verify] OBS coalescing FAILED")
+                    }
+                    // V-OBS-8: an edit sends only the changed key; the stored `settings` string is
+                    // that patch (the OBS source merges it onto what it holds, hidden keys kept).
+                    const wrote = engineBridge.writeObsSetting(root.verifyObsSourceId, "gain", 0.75)
+                    const patch = engineBridge.lastObsPatch(root.verifyObsSourceId)
+                    const config = engineBridge.sourceConfig(root.verifyObsSourceId)
+                    const ok = wrote && patch === '{"gain":0.75}'
+                            && config.indexOf('"settings":"{\\"gain\\":0.75}"') >= 0
+                    console.log("[verify] obs edit:", ok, "| patch:", patch, "| wrote:", wrote,
+                                "| settings:", config)
+                    if (!ok)
+                        console.warn("[verify] OBS edit FAILED")
+                    engineBridge.clearObsVerifyFixtures()
+                    engineBridge.removeSource(root.verifyObsSourceId)
+                    verifyTimer.stop()
+                    console.log("[verify] OBS plugin cases done |",
+                                engineBridge.obsHost.state,
+                                "|", engineBridge.sourceCatalogStatus)
+                    Qt.quit()
+                }
                 break
             }
             root.advanceVerify()
