@@ -91,6 +91,10 @@ int32_t ferrous_stream_start(FerrousEngine*, const char* session_json, FerrousEr
 int32_t ferrous_replay_start(FerrousEngine*, FerrousError*);  void ferrous_replay_stop(FerrousEngine*);
 int32_t ferrous_replay_save(FerrousEngine*, char** out_path, FerrousError*);  int32_t ferrous_outputs_get_json(const FerrousEngine*, char** out_json);
 int32_t ferrous_vcam_start(FerrousEngine*, FerrousError*);  void ferrous_vcam_stop(FerrousEngine*);
+/* link: outputs_get_json's `link` array also carries running receivers with role:"receiver",
+   source_id, sender and receiver_quality (jitter/loss/late/decode percentiles). Rates are per
+   mille; samples == 0 means no data, not a perfect link. */
+int32_t ferrous_link_quality_reset(FerrousEngine*, const char* source_id_or_name);
 /* preview: A0 CPU pull, A child-HWND swapchain, B shared texture (phase 2) */
 typedef struct { uint32_t struct_size, width, height; uint8_t main, vertical; uint32_t max_fps, width_px,
   vertical_width_px; } FerrousPreviewConfig;
