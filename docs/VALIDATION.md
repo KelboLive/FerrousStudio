@@ -230,6 +230,11 @@ One session at the PC; none of this can be automated. Run it against the **packa
 
 ### Before you start
 
+- Run `pwsh -File tools/hardware-report.ps1` first (read-only, a few seconds): it writes
+  `hardware-report-<host>-<date>.md`/`.json` in `%TEMP%` with the Windows build, CPU/RAM, GPU and the
+  app's renderer, per-display mode/DPI/HDR, the FFmpeg encoder list, default audio endpoints, the
+  packaged exe and staged DLL hashes, the log, and the `FERROUS_*` flags — read its verdict and
+  `ATTENTION:` list against the blocks below before changing anything.
 - Note: commit, exe SHA-256, CPU/GPU/driver, Windows build, display modes (SDR/HDR, Hz, DPI),
   audio devices, and any injector running (Discord, Steam, RTSS) — overlays change capture cost.
 - Evidence flags per block: `FERROUS_STARTUP_LOG=1` for launch, `FERROUS_PERF_LOG=1` and
