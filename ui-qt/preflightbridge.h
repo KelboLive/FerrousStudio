@@ -58,6 +58,25 @@ class PreflightBridge final : public QObject
     Q_PROPERTY(bool handleLive READ handleLive NOTIFY runChanged)
     Q_PROPERTY(int droppedEvents READ droppedEvents NOTIFY runChanged)
 
+    // ---- startup media gate (FFmpeg + encoders only) ----------------------
+    // The dialog run above checks five things and a second run would be
+    // wasteful at startup; this is a separate, smaller run with the same
+    // library. `recheckMedia()` runs only `ffmpeg` + `encoders` on the worker
+    // and caches the verdict. ControlsBridge gates every output start on it.
+    //
+    // `mediaReady` is true until a completed check finds a blocking problem, so
+    // a missing Pre-flight DLL (mediaChecked == false) never blocks recording.
+    // A WARN is never blocking: a build without NVENC still records on libx264.
+    Q_PROPERTY(bool mediaChecking READ mediaChecking NOTIFY mediaChanged)
+    Q_PROPERTY(bool mediaChecked READ mediaChecked NOTIFY mediaChanged)
+    Q_PROPERTY(bool mediaReady READ mediaReady NOTIFY mediaChanged)
+    Q_PROPERTY(QString mediaProblem READ mediaProblem NOTIFY mediaChanged)
+    Q_PROPERTY(QString mediaDetail READ mediaDetail NOTIFY mediaChanged)
+    Q_PROPERTY(QString mediaFfmpegPath READ mediaFfmpegPath NOTIFY mediaChanged)
+    Q_PROPERTY(QString mediaResolvedPath READ mediaResolvedPath NOTIFY mediaChanged)
+    Q_PROPERTY(int mediaCheckId READ mediaCheckId NOTIFY mediaChanged)
+    Q_PROPERTY(int mediaRuns READ mediaRuns NOTIFY mediaChanged)
+
 public:
     explicit PreflightBridge(EngineBridge *engine, ConfigBridge *config,
                              QObject *parent = nullptr);
@@ -81,6 +100,19 @@ public:
     bool handleLive() const { return m_handle != nullptr; }
     int droppedEvents() const { return m_droppedEvents; }
 
+    bool mediaChecking() const { return m_mediaHandle != nullptr; }
+    bool mediaChecked() const { return m_mediaChecked; }
+    bool mediaReady() const { return m_mediaReady; }
+    QString mediaProblem() const { return m_mediaProblem; }
+    QString mediaDetail() const { return m_mediaDetail; }
+    QString mediaFfmpegPath() const { return m_mediaFfmpegPath; }
+    QString mediaResolvedPath() const { return m_mediaResolvedPath; }
+    int mediaCheckId() const { return m_mediaCheckId; }
+    int mediaRuns() const { return m_mediaRuns; }
+    // The `ffmpeg_path` the next media check would use (live settings first,
+    // the edited Settings document as the fallback). Empty = autodetect.
+    QString currentMediaPath() const;
+
     // Opens the dialog / presses Run: reads the current Settings document and
     // starts one run. Refused while a run is already active.
     Q_INVOKABLE bool start();
@@ -95,6 +127,20 @@ public:
     Q_INVOKABLE bool applyFix(int index);
     Q_INVOKABLE bool openFolderForRow(int index);
 
+    // Starts one `ffmpeg` + `encoders` run against the live settings. Called
+    // after the engine is ready, after a settings apply that changed the
+    // FFmpeg path, and whenever Pre-flight is opened. If a check is already in
+    // flight it is re-run when that one finishes (no blocking cancel).
+    Q_INVOKABLE bool recheckMedia();
+    // Cancels and frees the media run (never waits in the GUI thread for a long
+    // time: the library waits at most ~3 s and the commands are killed first).
+    Q_INVOKABLE void cancelMediaCheck();
+    // The banner's Fix button: the same safe action as the ffmpeg pre-flight
+    // row (Settings -> Advanced, focus the FFmpeg path). Emits the two signals
+    // the shell already handles.
+    Q_INVOKABLE bool applyMediaFix();
+    Q_INVOKABLE QString mediaReport() const;
+
     Q_INVOKABLE QString report() const;
     // The exact config document the run used, for the dialog's "Copy config"
     // detail. The server is reduced to scheme://host:port (never a key).
@@ -107,11 +153,14 @@ signals:
     void resultChanged();
     void openSettingsRequested(const QString &tab);
     void focusSettingRequested(const QString &path);
+    // Media-gate fields (checking/checked/ready/problem/detail/id) changed.
+    void mediaChanged();
     // Posted from the Rust notify callback; only wakes the poller.
     void wake();
 
 private slots:
     void poll();
+    void pollMedia();
 
 private:
     void loadLibrary();
@@ -124,6 +173,14 @@ private:
     QString describeConfig(const QJsonObject &config) const;
     QString takeError() const;
     static void notifyThunk(void *user);
+
+    // ---- media gate internals ---------------------------------------------
+    bool startMediaRun();
+    void finishMediaRun(const QString &state, const QString &error);
+    void releaseMediaHandle();
+    void evaluateMedia(const QJsonObject &root, const QString &configuredPath);
+    QString buildMediaConfig() const;
+    QString settingsDocument() const;
 
     EngineBridge *m_engine = nullptr;
     ConfigBridge *m_config = nullptr;
@@ -160,4 +217,22 @@ private:
     QString m_errorText;
     QString m_lastConfigSent;
     QVariantList m_rows;
+
+    // Media gate. A separate handle and timer so a dialog run and a gate check
+    // never share event queues or row state.
+    QTimer m_mediaPollTimer;
+    QElapsedTimer m_mediaClock;
+    FerrousPreflight *m_mediaHandle = nullptr;
+    bool m_mediaFreeing = false;
+    bool m_mediaRestart = false;
+    bool m_mediaChecked = false;
+    bool m_mediaReady = true;
+    QString m_mediaState = QStringLiteral("idle");
+    QString m_mediaProblem;
+    QString m_mediaDetail;
+    QString m_mediaError;
+    QString m_mediaFfmpegPath;
+    QString m_mediaResolvedPath;
+    int m_mediaCheckId = 0;
+    int m_mediaRuns = 0;
 };

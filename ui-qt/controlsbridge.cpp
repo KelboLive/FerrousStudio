@@ -1,6 +1,7 @@
 #include "controlsbridge.h"
 
 #include "enginebridge.h"
+#include "preflightbridge.h"
 
 #include <QDebug>
 #include <QDir>
@@ -328,6 +329,7 @@ ControlsBridge::ControlsBridge(EngineBridge *engine, QObject *parent)
         connect(m_engine, &EngineBridge::outputEvent, this, &ControlsBridge::onOutputEvent);
         connect(m_engine, &EngineBridge::statusChanged, this,
                 &ControlsBridge::onEngineStatusChanged);
+        connect(m_engine, &EngineBridge::eventLogged, this, &ControlsBridge::onEngineEvent);
     }
 
     for (OutputState *slot : {m_record, m_stream, m_replay, m_vcam}) {
@@ -335,6 +337,178 @@ ControlsBridge::ControlsBridge(EngineBridge *engine, QObject *parent)
     }
 
     onEngineStatusChanged();
+}
+
+void ControlsBridge::setPreflight(PreflightBridge *preflight)
+{
+    if (m_preflight == preflight)
+        return;
+    if (m_preflight != nullptr)
+        disconnect(m_preflight, nullptr, this, nullptr);
+    m_preflight = preflight;
+    if (m_preflight != nullptr) {
+        connect(m_preflight, &PreflightBridge::mediaChanged, this,
+                &ControlsBridge::mediaChanged);
+    }
+    emit mediaChanged();
+    requestStartupMediaCheck();
+}
+
+// ---- media gate -----------------------------------------------------------
+
+bool ControlsBridge::mediaChecking() const
+{
+    return m_preflight != nullptr && m_preflight->mediaChecking();
+}
+
+bool ControlsBridge::mediaChecked() const
+{
+    return m_preflight != nullptr && m_preflight->mediaChecked();
+}
+
+bool ControlsBridge::mediaReady() const
+{
+    // No bridge or no completed check means "no blocking verdict", not "known
+    // good": the output keep its own error path in that case.
+    return m_preflight == nullptr || !m_preflight->mediaChecked()
+           || m_preflight->mediaReady();
+}
+
+QString ControlsBridge::mediaProblem() const
+{
+    return m_preflight != nullptr && m_preflight->mediaChecked() ? m_preflight->mediaProblem()
+                                                                 : QString();
+}
+
+QString ControlsBridge::mediaDetail() const
+{
+    return m_preflight != nullptr ? m_preflight->mediaDetail() : QString();
+}
+
+QString ControlsBridge::mediaFfmpegPath() const
+{
+    return m_preflight != nullptr ? m_preflight->mediaFfmpegPath() : QString();
+}
+
+int ControlsBridge::mediaCheckId() const
+{
+    return m_preflight != nullptr ? m_preflight->mediaCheckId() : 0;
+}
+
+int ControlsBridge::mediaRuns() const
+{
+    return m_preflight != nullptr ? m_preflight->mediaRuns() : 0;
+}
+
+bool ControlsBridge::mediaBannerVisible() const
+{
+    if (m_preflight == nullptr || !m_preflight->mediaChecked() || m_preflight->mediaReady())
+        return false;
+    return m_dismissedMediaCheckId != m_preflight->mediaCheckId();
+}
+
+void ControlsBridge::dismissMediaBanner()
+{
+    m_dismissedMediaCheckId = mediaCheckId();
+    emit mediaChanged();
+}
+
+bool ControlsBridge::recheckMedia()
+{
+    if (m_preflight == nullptr) {
+        setLastError(QStringLiteral("media recheck: Pre-flight bridge unavailable"));
+        return false;
+    }
+    const bool started = m_preflight->recheckMedia();
+    emit mediaChanged();
+    return started;
+}
+
+QString ControlsBridge::mediaReport() const
+{
+    if (m_preflight == nullptr)
+        return QStringLiteral("media gate: no Pre-flight bridge attached");
+    return QStringLiteral("media gate: banner=%1 dismissedFor=%2 | %3")
+        .arg(mediaBannerVisible() ? QStringLiteral("visible") : QStringLiteral("hidden"))
+        .arg(m_dismissedMediaCheckId)
+        .arg(m_preflight->mediaReport());
+}
+
+void ControlsBridge::requestStartupMediaCheck()
+{
+    if (m_engine == nullptr || m_preflight == nullptr || !m_engine->ready()
+        || !available()) {
+        return;
+    }
+    if (m_mediaStartupRequested || m_preflight->mediaChecked()
+        || m_preflight->mediaChecking()) {
+        return;
+    }
+    m_mediaStartupRequested = true;
+    // One check after the engine is ready, on the library's worker. The timer
+    // only defers the start call; it never runs the check itself.
+    QTimer::singleShot(0, this, [this]() {
+        if (m_preflight != nullptr)
+            m_preflight->recheckMedia();
+    });
+}
+
+bool ControlsBridge::mediaBlocked(QString *problem) const
+{
+    if (m_preflight == nullptr || !m_preflight->mediaChecked()
+        || m_preflight->mediaReady()) {
+        return false;
+    }
+    if (problem != nullptr)
+        *problem = m_preflight->mediaProblem();
+    return true;
+}
+
+bool ControlsBridge::refuseStart(const QString &operation)
+{
+    QString problem;
+    if (!mediaBlocked(&problem))
+        return false;
+    if (problem.trimmed().isEmpty())
+        problem = QStringLiteral("FFmpeg is not usable; run Pre-flight checks.");
+    const QString message = QStringLiteral("%1_start: %2").arg(operation, problem);
+    setLastError(message);
+    // No beginPending() and no FFI call: a missing binary must never produce
+    // STARTING, and no output may be queued.
+    emit startRefused(operation, problem);
+    qWarning().noquote() << "[controls] start refused by the media gate:"
+                         << operation << "|" << problem;
+    return true;
+}
+
+void ControlsBridge::onEngineEvent(const QString &kind, const QString &message, bool error)
+{
+    Q_UNUSED(message)
+    Q_UNUSED(error)
+    if (kind != QLatin1String("settings_applied") || m_preflight == nullptr)
+        return;
+    // The engine publishes the new document before this event. A short delay
+    // lets the snapshot settle so the check reads the applied FFmpeg path, and
+    // it still runs on the pre-flight worker.
+    QTimer::singleShot(300, this, &ControlsBridge::recheckMediaAfterSettings);
+}
+
+void ControlsBridge::recheckMediaAfterSettings()
+{
+    if (m_preflight == nullptr)
+        return;
+    const QString live = m_preflight->currentMediaPath();
+    const QString checked = m_preflight->mediaFfmpegPath();
+    if (!m_preflight->mediaChecked() || live != checked) {
+        qInfo().noquote() << "[media] settings applied; FFmpeg path"
+                          << (checked.isEmpty() ? QStringLiteral("(auto)")
+                                                : QDir::toNativeSeparators(checked))
+                          << "->"
+                          << (live.isEmpty() ? QStringLiteral("(auto)")
+                                             : QDir::toNativeSeparators(live))
+                          << "| rechecking";
+        m_preflight->recheckMedia();
+    }
 }
 
 bool ControlsBridge::available() const
@@ -388,6 +562,7 @@ void ControlsBridge::onEngineStatusChanged()
     if (ready && available()) {
         if (!m_pollTimer.isActive())
             m_pollTimer.start();
+        requestStartupMediaCheck();
     } else {
         m_pollTimer.stop();
     }
@@ -506,6 +681,10 @@ bool ControlsBridge::startRecord()
         setLastError(QStringLiteral("record_start: output FFI unavailable"));
         return false;
     }
+    // GATE: the cached FFmpeg/encoders check. Refused before the engine sees it,
+    // so the card never goes STARTING for a missing binary.
+    if (refuseStart(QStringLiteral("record")))
+        return false;
     if (m_record->state() == QLatin1String("running")
         || m_record->state() == QLatin1String("starting")) {
         setLastError(QStringLiteral("record_start: already starting/running"));
@@ -559,6 +738,9 @@ bool ControlsBridge::startStream(const QString &sessionJson)
         setLastError(QStringLiteral("stream_start: session JSON must be an object"));
         return false;
     }
+    // GATE: the cached media check. Nothing is queued and no key is touched.
+    if (refuseStart(QStringLiteral("stream")))
+        return false;
     if (m_stream->state() == QLatin1String("running")
         || m_stream->state() == QLatin1String("starting")) {
         setLastError(QStringLiteral("stream_start: already starting/running"));
@@ -584,6 +766,10 @@ bool ControlsBridge::startStreamWithCredentials(const QString &server, const QSt
         setLastError(QStringLiteral("stream_start: output FFI unavailable"));
         return false;
     }
+    // The same gate as startStream(): a stream key is never written into an
+    // output the media check says cannot start.
+    if (refuseStart(QStringLiteral("stream")))
+        return false;
     if (server.trimmed().isEmpty() || key.isEmpty()) {
         setLastError(QStringLiteral("stream_start: server URL and stream key are required"));
         return false;
@@ -631,6 +817,9 @@ bool ControlsBridge::startReplay()
         setLastError(QStringLiteral("replay_start: output FFI unavailable"));
         return false;
     }
+    // GATE: the replay buffer muxes through the same FFmpeg binary.
+    if (refuseStart(QStringLiteral("replay")))
+        return false;
     if (m_replay->state() == QLatin1String("running")
         || m_replay->state() == QLatin1String("starting")) {
         setLastError(QStringLiteral("replay_start: already starting/running"));

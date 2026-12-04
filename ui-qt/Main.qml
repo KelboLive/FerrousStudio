@@ -99,6 +99,11 @@ ApplicationWindow {
     property int verifyScenesBefore: 0
     property bool verifyObsImportStarted: false
     property bool verifyPreflightStarted: false
+    // --verify media gate: the deliberately missing FFmpeg path applied through
+    // the same Settings document/apply path the UI uses, and the check id the
+    // next result must advance past.
+    property string verifyMediaBadPath: ""
+    property int verifyMediaCheckBefore: 0
     // --verify first-run migration: engine scene count and names before the
     // dialog is opened, so "nothing changes until Import" is provable.
     property int verifyMigrateScenesBefore: 0
@@ -421,6 +426,19 @@ ApplicationWindow {
             root.toastText = kind + " · " + message
             root.toastError = error
             toastTimer.restart()
+        }
+    }
+
+    // A Start refused by the cached media check still has to say why, even
+    // when the banner was dismissed: the same actionable text goes to the
+    // existing toast and the status bar's last-error line.
+    Connections {
+        target: controlsBridge
+        function onStartRefused(operation, message) {
+            root.toastText = "Start refused · " + message
+            root.toastError = true
+            toastTimer.restart()
+            console.log("[media] start refused:", operation, "|", message)
         }
     }
 
@@ -825,6 +843,98 @@ ApplicationWindow {
             onDiagnosticsRequested: diagnosticsDialog.openDialog()
             onCloseDockRequested: root.closeFocusedDock()
             onFloatDockRequested: root.floatFocusedDock()
+        }
+
+        // Non-blocking media gate strip. It appears only after a completed
+        // FFmpeg/encoders check found a blocking problem (a missing binary, a
+        // Settings path that does not exist, or no libx264/AAC). A WARN does
+        // not show it. Dismiss hides it for that check result; the next
+        // completed check (settings applied, Pre-flight opened, Re-scan) gets a
+        // new id and it comes back if the problem is still there.
+        Rectangle {
+            id: mediaBanner
+            objectName: "mediaBanner"
+            Layout.fillWidth: true
+            Layout.preferredHeight: visible ? 42 : 0
+            visible: controlsBridge.mediaBannerVisible
+            color: Theme.panelFill
+
+            Rectangle {
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.top: parent.top
+                height: 1
+                color: Theme.lineSoft
+            }
+
+            Rectangle {
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.bottom: parent.bottom
+                height: 1
+                color: Theme.lineSoft
+            }
+
+            RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: 14
+                anchors.rightMargin: 10
+                spacing: 10
+
+                Rectangle {
+                    width: 7
+                    height: 7
+                    radius: 3.5
+                    color: Theme.warn
+                }
+
+                Text {
+                    text: "FFMPEG"
+                    color: Theme.warn
+                    font.family: Theme.monoFont
+                    font.pixelSize: 9
+                    font.letterSpacing: 1
+                }
+
+                Text {
+                    id: mediaBannerText
+                    Layout.fillWidth: true
+                    text: controlsBridge.mediaProblem
+                    color: Theme.text
+                    font.family: Theme.uiFont
+                    font.pixelSize: 11
+                    elide: Text.ElideRight
+
+                    HoverHandler { id: mediaBannerHover }
+                    ToolTip.visible: mediaBannerHover.hovered
+                                     && controlsBridge.mediaProblem !== ""
+                    ToolTip.text: controlsBridge.mediaProblem
+                                  + (controlsBridge.mediaDetail !== ""
+                                     && controlsBridge.mediaDetail
+                                        !== controlsBridge.mediaProblem
+                                     ? "\n" + controlsBridge.mediaDetail : "")
+                    ToolTip.delay: 400
+                }
+
+                FerrousButton {
+                    text: "Pre-flight"
+                    compact: true
+                    onClicked: preflightDialog.openDialog()
+                }
+
+                FerrousButton {
+                    text: "Fix"
+                    compact: true
+                    accent: true
+                    onClicked: preflightBridge.applyMediaFix()
+                }
+
+                FerrousButton {
+                    text: "Dismiss"
+                    compact: true
+                    onClicked: controlsBridge.dismissMediaBanner()
+                }
+            }
         }
 
         // KDDockWidgets owns this area: tabs, floating native windows, nested
@@ -4480,6 +4590,202 @@ ApplicationWindow {
                             "| settings open:", settingsDialog.visible,
                             "| wizard open:", firstRunDialog.visible,
                             "| theme:", Theme.themeName)
+                // The media-gate cases follow; the run ends after case 250.
+                break
+            case 241:
+                // ---- Media gate: a broken FFmpeg path must block Start -----
+                // The path is written through the Settings document and the
+                // same apply() the dialog uses, so this exercises the real
+                // config path, not a test-only override. Nothing depends on
+                // this machine's PATH: the configured path is absolute and does
+                // not exist, which the gate reports even when the checker would
+                // fall back to the exe directory.
+                Theme.style = Theme.Style.Graphite
+                Theme.glassLevel = 2
+                root.verifyMediaBadPath = verifyDir + "/no-such-ffmpeg.exe"
+                console.log("[verify] media gate startup:", controlsBridge.mediaReport())
+                console.log("[verify] media gate banner at startup:",
+                            controlsBridge.mediaBannerVisible)
+                if (!configBridge.refreshDocument(true))
+                    console.warn("[verify] media gate: no live settings document")
+                // Keep the test recording inside the evidence folder.
+                console.log("[verify] media gate record folder:",
+                            configBridge.verifySetValue("record.folder",
+                                                        verifyDir + "/recordings"))
+                console.log("[verify] media gate bad path set:",
+                            configBridge.verifySetValue("ffmpeg_path",
+                                                        root.verifyMediaBadPath),
+                            "|", root.verifyMediaBadPath)
+                root.verifyMediaCheckBefore = controlsBridge.mediaCheckId
+                console.log("[verify] media gate apply:", configBridge.apply(),
+                            "| state:", configBridge.applyState)
+                root.verifyWaitTicks = 0
+                break
+            case 242:
+                // Wait for the apply and the re-check it triggered. The recheck
+                // is started by ControlsBridge on settings_applied when the
+                // live FFmpeg path differs from the one the last check used.
+                if ((configBridge.applyState !== "applied"
+                     || controlsBridge.mediaCheckId <= root.verifyMediaCheckBefore
+                     || controlsBridge.mediaChecking)
+                        && root.verifyWaitTicks < 30) {
+                    root.verifyWaitTicks += 1
+                    root.verifyStep = 241
+                    break
+                }
+                {
+                    console.log("[verify] media gate applied:", configBridge.applyState,
+                                "| checked:", controlsBridge.mediaChecked,
+                                "| ready:", controlsBridge.mediaReady,
+                                "| checking:", controlsBridge.mediaChecking,
+                                "| path:", controlsBridge.mediaFfmpegPath,
+                                "| runs:", controlsBridge.mediaRuns)
+                    console.log("[verify] media gate problem:", controlsBridge.mediaProblem)
+                    console.log("[verify] media gate detail:", controlsBridge.mediaDetail)
+                    console.log("[verify] media gate banner visible:",
+                                controlsBridge.mediaBannerVisible)
+                    const recordBefore = controlsBridge.record.state
+                    const accepted = controlsBridge.startRecord()
+                    console.log("[verify] media gate startRecord refused:", !accepted,
+                                "| state:", controlsBridge.record.state,
+                                "| label:", controlsBridge.record.stateLabel,
+                                "| pending:", controlsBridge.record.pending,
+                                "| unchanged:", controlsBridge.record.state === recordBefore,
+                                "| outputs:", controlsBridge.snapshotText)
+                    console.log("[verify] media gate refusal message:",
+                                controlsBridge.lastError)
+                    const blockedOk = controlsBridge.mediaChecked && !controlsBridge.mediaReady
+                            && controlsBridge.mediaBannerVisible && !accepted
+                            && controlsBridge.record.state !== "starting"
+                            && controlsBridge.record.state !== "running"
+                            && !controlsBridge.record.pending
+                    console.log("[verify] media gate block ok:", blockedOk)
+                    if (!blockedOk)
+                        console.warn("[verify] media gate block FAILED")
+                }
+                break
+            case 243:
+                dockLayout.captureRoot(verifyDir + "/113-media-gate-graphite.png")
+                console.log("[verify] media gate banner graphite: visible:",
+                            controlsBridge.mediaBannerVisible,
+                            "| style:", Theme.themeName)
+                Theme.style = Theme.Style.Glass
+                Theme.glassLevel = 2
+                break
+            case 244:
+                dockLayout.captureRoot(verifyDir + "/114-media-gate-glass.png")
+                console.log("[verify] media gate banner glass: visible:",
+                            controlsBridge.mediaBannerVisible,
+                            "| style:", Theme.themeName)
+                Theme.style = Theme.Style.Broadcast
+                break
+            case 245:
+                dockLayout.captureRoot(verifyDir + "/115-media-gate-broadcast.png")
+                console.log("[verify] media gate banner broadcast: visible:",
+                            controlsBridge.mediaBannerVisible,
+                            "| style:", Theme.themeName)
+                Theme.style = Theme.Style.Graphite
+                Theme.glassLevel = 2
+                {
+                    // The banner's Fix button reuses the Pre-flight safe action:
+                    // open Settings on Advanced and focus the FFmpeg path.
+                    const fixOk = preflightBridge.applyMediaFix()
+                    console.log("[verify] media gate fix:", fixOk,
+                                "| settings open:", settingsDialog.visible,
+                                "| tab:", settingsDialog.activeTabId,
+                                "| highlight:", settingsDialog.highlightPath)
+                    settingsDialog.closeDialog()
+                }
+                break
+            case 246:
+                // Dismiss is per check result. A re-check that is still bad
+                // gives the banner a new id, so it returns without a restart.
+                controlsBridge.dismissMediaBanner()
+                console.log("[verify] media gate banner dismissed:",
+                            !controlsBridge.mediaBannerVisible)
+                root.verifyMediaCheckBefore = controlsBridge.mediaCheckId
+                console.log("[verify] media gate recheck still bad:",
+                            controlsBridge.recheckMedia())
+                root.verifyWaitTicks = 0
+                break
+            case 247:
+                if ((controlsBridge.mediaCheckId <= root.verifyMediaCheckBefore
+                     || controlsBridge.mediaChecking)
+                        && root.verifyWaitTicks < 30) {
+                    root.verifyWaitTicks += 1
+                    root.verifyStep = 246
+                    break
+                }
+                console.log("[verify] media gate banner returned:",
+                            controlsBridge.mediaBannerVisible,
+                            "| ready:", controlsBridge.mediaReady,
+                            "| check id:", controlsBridge.mediaCheckId)
+                break
+            case 248:
+                // Restore autodetect: empty = next to the exe, then PATH. The
+                // check re-runs on settings_applied because the path changed.
+                console.log("[verify] media gate restore path:",
+                            configBridge.verifySetValue("ffmpeg_path", ""),
+                            "| record folder:",
+                            configBridge.verifySetValue("record.folder",
+                                                        verifyDir + "/recordings"))
+                root.verifyMediaCheckBefore = controlsBridge.mediaCheckId
+                console.log("[verify] media gate restore apply:", configBridge.apply(),
+                            "| state:", configBridge.applyState)
+                root.verifyWaitTicks = 0
+                break
+            case 249:
+                if ((configBridge.applyState !== "applied"
+                     || controlsBridge.mediaCheckId <= root.verifyMediaCheckBefore
+                     || controlsBridge.mediaChecking
+                     || engineBridge.state !== "running")
+                        && root.verifyWaitTicks < 30) {
+                    root.verifyWaitTicks += 1
+                    root.verifyStep = 248
+                    break
+                }
+                {
+                    console.log("[verify] media gate restored: checked:",
+                                controlsBridge.mediaChecked,
+                                "| ready:", controlsBridge.mediaReady,
+                                "| banner:", controlsBridge.mediaBannerVisible,
+                                "| path:", controlsBridge.mediaFfmpegPath)
+                    console.log("[verify] media gate restored detail:",
+                                controlsBridge.mediaDetail)
+                    const clearedOk = controlsBridge.mediaReady
+                            && !controlsBridge.mediaBannerVisible
+                    console.log("[verify] media gate cleared ok:", clearedOk)
+                    if (!clearedOk)
+                        console.warn("[verify] media gate clear FAILED")
+                    const startAccepted = controlsBridge.startRecord()
+                    console.log("[verify] media gate startRecord accepted:", startAccepted,
+                                "| state:", controlsBridge.record.state,
+                                "| label:", controlsBridge.record.stateLabel,
+                                "| path:", controlsBridge.record.path,
+                                "| error:", controlsBridge.lastError)
+                    if (startAccepted)
+                        console.log("[verify] media gate stop queued:",
+                                    controlsBridge.stopRecord())
+                }
+                root.verifyWaitTicks = 0
+                break
+            case 250:
+                // Never leave an output running: wait for the queued stop. The
+                // evidence run may have produced a small file in
+                // <verify-dir>/recordings, never in the operator profile.
+                if (controlsBridge.record.pending && root.verifyWaitTicks < 20) {
+                    root.verifyWaitTicks += 1
+                    root.verifyStep = 249
+                    break
+                }
+                console.log("[verify] media gate output settled:",
+                            controlsBridge.record.state,
+                            "| pending:", controlsBridge.record.pending,
+                            "| path:", controlsBridge.record.path,
+                            "| error:", controlsBridge.record.error,
+                            "| outputs:", controlsBridge.snapshotText)
+                dockLayout.captureRoot(verifyDir + "/116-media-gate-cleared-graphite.png")
+                console.log("[verify] media gate final:", controlsBridge.mediaReport())
                 verifyTimer.stop()
                 Qt.quit()
                 break
@@ -4651,6 +4957,14 @@ ApplicationWindow {
                                         + verticalBridge.canvasHeight,
                             "| placements:", verticalBridge.placementCount,
                             "|", verticalBridge.report())
+                // A fresh process ran the startup media check from the saved
+                // settings (the restored FFmpeg path is empty = autodetect), so
+                // the gate and the banner carry over without a relaunch of the
+                // evidence run.
+                console.log(verifyBadMode ? "[verify-bad] media gate:"
+                                          : "[verify-restore] media gate:",
+                            controlsBridge.mediaReport(),
+                            "| banner:", controlsBridge.mediaBannerVisible)
                 restoreVerifyTimer.stop()
                 Qt.quit()
                 break

@@ -451,6 +451,11 @@ int main(int argc, char *argv[])
     if (!preflight.available())
         qInfo().noquote() << "preflight detail:"
                           << preflight.detail().split(QLatin1Char('\n')).constFirst();
+    // The output Start gate reads the cached `ffmpeg` + `encoders` verdict from
+    // the Pre-flight library. Attaching requests the one startup check (after
+    // the engine is ready, on the library's worker) and every later re-check.
+    controls.setPreflight(&preflight);
+    qInfo().noquote() << "media gate: attached |" << controls.mediaReport();
 
     DiagnosticsBridge diagnostics(&bridge, &config);
     diagnostics.setVerifyMode(verifyMode);

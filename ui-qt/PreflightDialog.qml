@@ -33,6 +33,10 @@ Popup {
         // the completed result readable. "Re-run" is the explicit restart.
         if (preflightBridge.available && preflightBridge.state === "idle")
             preflightBridge.start()
+        // Opening Pre-flight always refreshes the cached Start gate too, so a
+        // path fixed in Settings clears the banner without a relaunch. It is a
+        // separate `ffmpeg` + `encoders` run on the library's worker.
+        preflightBridge.recheckMedia()
     }
 
     function closeDialog() {

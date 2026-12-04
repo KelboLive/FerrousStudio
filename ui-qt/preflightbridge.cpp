@@ -83,6 +83,13 @@ PreflightBridge::PreflightBridge(EngineBridge *engine, ConfigBridge *config, QOb
     connect(&m_pollTimer, &QTimer::timeout, this, &PreflightBridge::poll);
     connect(this, &PreflightBridge::wake, this, &PreflightBridge::poll,
             Qt::QueuedConnection);
+
+    // The media gate polls on its own timer: a dialog run and a gate check are
+    // independent handles.
+    m_mediaPollTimer.setInterval(kPollMs);
+    m_mediaPollTimer.setTimerType(Qt::CoarseTimer);
+    connect(&m_mediaPollTimer, &QTimer::timeout, this, &PreflightBridge::pollMedia);
+
     resetRows();
     loadLibrary();
 }
@@ -90,7 +97,9 @@ PreflightBridge::PreflightBridge(EngineBridge *engine, ConfigBridge *config, QOb
 PreflightBridge::~PreflightBridge()
 {
     m_pollTimer.stop();
+    m_mediaPollTimer.stop();
     releaseHandle();
+    releaseMediaHandle();
 }
 
 bool PreflightBridge::available() const
@@ -314,6 +323,341 @@ QString PreflightBridge::describeConfig(const QJsonObject &config) const
                      .arg(encoder.value(QStringLiteral("bitrate_kbps")).toInt());
     }
     return parts.join(QStringLiteral("  -  "));
+}
+
+// ---------------------------------------------------------------------------
+// Media gate: FFmpeg + encoders only
+// ---------------------------------------------------------------------------
+
+// The live engine document wins over the Settings draft: the gate must answer
+// "what will Start actually run", and Settings edits only take effect on
+// Apply. The draft is only the fallback while Settings is open and the engine
+// cannot answer.
+QString PreflightBridge::settingsDocument() const
+{
+    QString text = m_engine ? m_engine->settingsJson() : QString();
+    if (text.trimmed().isEmpty() && m_config)
+        text = m_config->document();
+    return text;
+}
+
+QString PreflightBridge::currentMediaPath() const
+{
+    const QJsonDocument document = QJsonDocument::fromJson(settingsDocument().toUtf8());
+    if (!document.isObject())
+        return QString();
+    return jsonString(document.object(), "ffmpeg_path");
+}
+
+QString PreflightBridge::buildMediaConfig() const
+{
+    QJsonObject settings;
+    const QJsonDocument document = QJsonDocument::fromJson(settingsDocument().toUtf8());
+    if (document.isObject())
+        settings = document.object();
+
+    const QJsonObject video = nested(settings, "video");
+    int width = video.value(QStringLiteral("output_width")).toInt();
+    int height = video.value(QStringLiteral("output_height")).toInt();
+    if (width <= 0)
+        width = video.value(QStringLiteral("base_width")).toInt();
+    if (height <= 0)
+        height = video.value(QStringLiteral("base_height")).toInt();
+    const int fps = video.value(QStringLiteral("fps")).toInt();
+
+    QJsonObject config;
+    const QString ffmpeg = jsonString(settings, "ffmpeg_path");
+    if (!ffmpeg.trimmed().isEmpty())
+        config.insert(QStringLiteral("ffmpeg_path"), ffmpeg);
+    if (width > 0 && height > 0 && fps > 0) {
+        QJsonObject videoOut;
+        videoOut.insert(QStringLiteral("width"), width);
+        videoOut.insert(QStringLiteral("height"), height);
+        videoOut.insert(QStringLiteral("fps"), fps);
+        config.insert(QStringLiteral("video"), videoOut);
+    }
+    // The startup gate only needs to know whether an output can start: the
+    // ingest probe is a network check and the disk/folder side effects are not
+    // part of "can Record run". Pre-flight still runs all five when opened.
+    config.insert(QStringLiteral("checks"),
+                  QJsonArray{QStringLiteral("ffmpeg"), QStringLiteral("encoders")});
+    return QString::fromUtf8(QJsonDocument(config).toJson(QJsonDocument::Compact));
+}
+
+bool PreflightBridge::startMediaRun()
+{
+    if (!available()) {
+        // No checker means no verdict: the gate stays open and the output FFI
+        // keeps its own error path. Recording must never be blocked by a
+        // missing optional DLL.
+        m_mediaState = QStringLiteral("idle");
+        m_mediaError =
+            QStringLiteral("Pre-flight bridge unavailable; the media check was skipped");
+        m_mediaDetail = m_mediaError;
+        m_mediaChecked = false;
+        m_mediaReady = true;
+        m_mediaProblem.clear();
+        qWarning().noquote() << "[media] recheck skipped:" << m_mediaError;
+        emit mediaChanged();
+        return false;
+    }
+
+    const QString configJson = buildMediaConfig();
+    const QJsonObject config = QJsonDocument::fromJson(configJson.toUtf8()).object();
+    const QString configuredPath = jsonString(config, "ffmpeg_path");
+
+    m_mediaFfmpegPath = configuredPath;
+    m_mediaResolvedPath.clear();
+    m_mediaError.clear();
+    // The previous verdict stays in force while the new run is in flight: a
+    // settings apply must not open the Start gate for the ~200 ms the check
+    // takes. `mediaChecking` says a newer answer is on the way.
+    m_mediaState = QStringLiteral("starting");
+    ++m_mediaRuns;
+
+    const QByteArray encoded = configJson.toUtf8();
+    // No notify callback: the 66 ms poll is cheap and this keeps the dialog's
+    // wake-up route (and its event queue) untouched.
+    FerrousPreflight *handle =
+        m_startFn(encoded.constData(), nullptr, nullptr);
+    if (!handle) {
+        m_mediaError = takeError();
+        if (m_mediaError.isEmpty())
+            m_mediaError = QStringLiteral("the media check could not start");
+        m_mediaState = QStringLiteral("failed");
+        qWarning().noquote() << "[media] start rejected:" << m_mediaError;
+        emit mediaChanged();
+        return false;
+    }
+
+    m_mediaHandle = handle;
+    m_mediaState = QStringLiteral("running");
+    m_mediaClock.start();
+    m_mediaPollTimer.start();
+    qInfo().noquote() << "[media] check started | ffmpeg:"
+                      << (configuredPath.isEmpty() ? QStringLiteral("auto (exe dir / PATH)")
+                                                   : shortPath(configuredPath));
+    emit mediaChanged();
+    return true;
+}
+
+bool PreflightBridge::recheckMedia()
+{
+    if (m_mediaHandle) {
+        // Newer settings arrived while a check was live. Do not cancel and wait
+        // on the GUI thread; start the fresh run as soon as this one reports.
+        m_mediaRestart = true;
+        qInfo().noquote() << "[media] recheck queued behind the run in flight";
+        return true;
+    }
+    return startMediaRun();
+}
+
+void PreflightBridge::pollMedia()
+{
+    if (!m_mediaHandle || !m_pollFn)
+        return;
+
+    FerrousPreflightEvent events[kMaxEventsPerPoll];
+    std::memset(events, 0, sizeof(events));
+    for (FerrousPreflightEvent &event : events)
+        event.struct_size = sizeof(FerrousPreflightEvent);
+
+    quint64 dropped = 0;
+    const int count = m_pollFn(m_mediaHandle, events, kMaxEventsPerPoll, &dropped);
+    if (count < 0) {
+        m_mediaError = takeError();
+        if (m_mediaError.isEmpty())
+            m_mediaError = QStringLiteral("media check event poll failed");
+        finishMediaRun(QStringLiteral("failed"), m_mediaError);
+        return;
+    }
+
+    for (int i = 0; i < count; ++i) {
+        const FerrousPreflightEvent &event = events[i];
+        switch (event.kind) {
+        case FERROUS_PREFLIGHT_EVENT_CHECK:
+            break;
+        case FERROUS_PREFLIGHT_EVENT_DONE: {
+            char *raw = nullptr;
+            if (m_resultFn && m_resultFn(m_mediaHandle, &raw) == FERROUS_PREFLIGHT_OK && raw) {
+                const QString json = QString::fromUtf8(raw);
+                m_stringFreeFn(raw);
+                const QJsonDocument document = QJsonDocument::fromJson(json.toUtf8());
+                if (document.isObject())
+                    evaluateMedia(document.object(), m_mediaFfmpegPath);
+                else
+                    m_mediaError = QStringLiteral("the media check returned malformed JSON");
+            } else {
+                m_mediaError = QStringLiteral("the media check produced no result");
+            }
+            finishMediaRun(m_mediaError.isEmpty() ? QStringLiteral("done")
+                                                  : QStringLiteral("failed"),
+                           m_mediaError);
+            return;
+        }
+        case FERROUS_PREFLIGHT_EVENT_FAILED:
+            m_mediaError = QString::fromUtf8(event.message);
+            if (m_mediaError.isEmpty())
+                m_mediaError = QStringLiteral("the media check failed");
+            finishMediaRun(QStringLiteral("failed"), m_mediaError);
+            return;
+        case FERROUS_PREFLIGHT_EVENT_CANCELLED:
+            finishMediaRun(QStringLiteral("cancelled"), QString());
+            return;
+        default:
+            break;
+        }
+    }
+}
+
+void PreflightBridge::evaluateMedia(const QJsonObject &root, const QString &configuredPath)
+{
+    QString ffmpegStatus;
+    QString ffmpegDetail;
+    QString encoderStatus;
+    QString encoderDetail;
+    QString resolved;
+
+    const QJsonArray checks = root.value(QStringLiteral("checks")).toArray();
+    for (const QJsonValue &value : checks) {
+        const QJsonObject check = value.toObject();
+        const QString id = check.value(QStringLiteral("id")).toString();
+        if (id == QLatin1String("ffmpeg")) {
+            ffmpegStatus = check.value(QStringLiteral("status")).toString();
+            ffmpegDetail = check.value(QStringLiteral("detail")).toString();
+            resolved = check.value(QStringLiteral("data"))
+                           .toObject()
+                           .value(QStringLiteral("path"))
+                           .toString();
+        } else if (id == QLatin1String("encoders")) {
+            encoderStatus = check.value(QStringLiteral("status")).toString();
+            encoderDetail = check.value(QStringLiteral("detail")).toString();
+        }
+    }
+
+    // `locate_ffmpeg` falls back to the exe directory and PATH when the
+    // configured path is gone, exactly like the app. That keeps the checker
+    // honest about what would run, but the person still pointed Settings at a
+    // file that is not there: Start must say so instead of silently ignoring
+    // it. A bare name ("ffmpeg") is a PATH lookup and is not checked here.
+    const QString cleaned = configuredPath.trimmed().remove(QLatin1Char('"')).trimmed();
+    const bool bareName = !cleaned.contains(QLatin1Char('/'))
+                          && !cleaned.contains(QLatin1Char('\\'));
+    const bool configuredMissing = !cleaned.isEmpty() && !bareName
+                                   && !QFileInfo(cleaned).isFile();
+
+    QString problem;
+    if (ffmpegStatus == QLatin1String("fail") && !ffmpegDetail.isEmpty()) {
+        problem = ffmpegDetail;
+    } else if (configuredMissing) {
+        problem = QStringLiteral(
+                      "The FFmpeg path in Settings (%1) does not exist. Clear it to use the "
+                      "FFmpeg next to Ferrous Studio, or point Settings -> Advanced at a real "
+                      "ffmpeg.exe.")
+                      .arg(QDir::toNativeSeparators(cleaned));
+    } else if (encoderStatus == QLatin1String("fail") && !encoderDetail.isEmpty()) {
+        problem = encoderDetail;
+    } else if (ffmpegStatus.isEmpty()) {
+        problem = QStringLiteral("The FFmpeg check produced no answer; recording cannot be "
+                                 "confirmed ready.");
+    }
+
+    m_mediaChecked = true;
+    m_mediaReady = problem.isEmpty();
+    m_mediaProblem = problem;
+    m_mediaResolvedPath = resolved;
+    if (m_mediaReady) {
+        // The detail is the passing ffmpeg line plus the encoder status, so the
+        // banner's tooltip can explain what was found. Never a settings value.
+        m_mediaDetail = ffmpegDetail;
+        if (encoderStatus == QLatin1String("warn") && !encoderDetail.isEmpty())
+            m_mediaDetail += QStringLiteral(" ") + encoderDetail;
+    } else {
+        m_mediaDetail = problem;
+    }
+    ++m_mediaCheckId;
+
+    qInfo().noquote() << "[media] check result: ready="
+                      << (m_mediaReady ? QStringLiteral("yes") : QStringLiteral("no"))
+                      << "| ffmpeg:" << (ffmpegStatus.isEmpty() ? QStringLiteral("-") : ffmpegStatus)
+                      << "| encoders:"
+                      << (encoderStatus.isEmpty() ? QStringLiteral("-") : encoderStatus)
+                      << "| configured:"
+                      << (configuredPath.isEmpty() ? QStringLiteral("(auto)")
+                                                   : shortPath(configuredPath))
+                      << "| resolved:"
+                      << (resolved.isEmpty() ? QStringLiteral("-") : shortPath(resolved));
+    if (!m_mediaReady)
+        qWarning().noquote() << "[media] output starts blocked:" << m_mediaProblem;
+}
+
+void PreflightBridge::finishMediaRun(const QString &state, const QString &error)
+{
+    m_mediaState = state;
+    if (!error.isEmpty())
+        m_mediaError = error;
+    if (!m_mediaError.isEmpty())
+        qWarning().noquote() << "[media] check" << state << ":" << m_mediaError;
+    m_mediaPollTimer.stop();
+    releaseMediaHandle();
+    emit mediaChanged();
+    if (m_mediaRestart) {
+        m_mediaRestart = false;
+        startMediaRun();
+    }
+}
+
+void PreflightBridge::releaseMediaHandle()
+{
+    if (!m_mediaHandle || m_mediaFreeing)
+        return;
+    m_mediaFreeing = true;
+    FerrousPreflight *handle = m_mediaHandle;
+    m_mediaHandle = nullptr;
+    if (m_freeFn)
+        m_freeFn(handle);
+    m_mediaFreeing = false;
+    emit mediaChanged();
+}
+
+void PreflightBridge::cancelMediaCheck()
+{
+    m_mediaRestart = false;
+    if (m_mediaHandle && m_cancelFn)
+        m_cancelFn(m_mediaHandle);
+    m_mediaPollTimer.stop();
+    releaseMediaHandle();
+}
+
+bool PreflightBridge::applyMediaFix()
+{
+    if (!available())
+        return false;
+    // The same action the ffmpeg pre-flight row carries: Settings -> Advanced,
+    // focus the FFmpeg path. Nothing is written or downloaded.
+    emit openSettingsRequested(QStringLiteral("advanced"));
+    emit focusSettingRequested(QStringLiteral("ffmpeg_path"));
+    qInfo().noquote() << "[media] fix: opened Settings -> Advanced (ffmpeg_path)";
+    return true;
+}
+
+QString PreflightBridge::mediaReport() const
+{
+    return QStringLiteral("checked=%1 checking=%2 ready=%3 id=%4 runs=%5 state=%6 "
+                          "path=%7 resolved=%8 | problem=%9 | detail=%10")
+        .arg(m_mediaChecked ? QStringLiteral("yes") : QStringLiteral("no"))
+        .arg(m_mediaHandle ? QStringLiteral("yes") : QStringLiteral("no"))
+        .arg(m_mediaReady ? QStringLiteral("yes") : QStringLiteral("no"))
+        .arg(m_mediaCheckId)
+        .arg(m_mediaRuns)
+        .arg(m_mediaState)
+        .arg(m_mediaFfmpegPath.isEmpty() ? QStringLiteral("(auto)")
+                                         : shortPath(m_mediaFfmpegPath))
+        .arg(m_mediaResolvedPath.isEmpty() ? QStringLiteral("-")
+                                           : shortPath(m_mediaResolvedPath))
+        .arg(m_mediaProblem.isEmpty() ? QStringLiteral("-") : m_mediaProblem)
+        .arg(m_mediaDetail.isEmpty() ? QStringLiteral("-") : m_mediaDetail);
 }
 
 QString PreflightBridge::takeError() const

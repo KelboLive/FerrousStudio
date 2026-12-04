@@ -7,6 +7,7 @@
 #include <QTimer>
 
 class EngineBridge;
+class PreflightBridge;
 
 // One output slot (record / stream / replay / vcam) as the Controls panel sees
 // it. The ABI reports "FERROUS_OK" for an *accepted* request, not a running
@@ -143,8 +144,48 @@ class ControlsBridge final : public QObject
     Q_PROPERTY(QObject *replay READ replay CONSTANT)
     Q_PROPERTY(QObject *vcam READ vcam CONSTANT)
 
+    // ---- media gate -------------------------------------------------------
+    // Mirrors PreflightBridge's cached `ffmpeg` + `encoders` verdict. Start is
+    // refused while `mediaChecked && !mediaReady`; `mediaProblem` is the exact
+    // actionable text the banner shows and the start error repeats. A WARN
+    // never blocks (a build without NVENC still records on libx264), and an
+    // unavailable checker leaves `mediaChecked` false so recording is not
+    // blocked by an optional DLL.
+    Q_PROPERTY(bool mediaChecking READ mediaChecking NOTIFY mediaChanged)
+    Q_PROPERTY(bool mediaChecked READ mediaChecked NOTIFY mediaChanged)
+    Q_PROPERTY(bool mediaReady READ mediaReady NOTIFY mediaChanged)
+    Q_PROPERTY(QString mediaProblem READ mediaProblem NOTIFY mediaChanged)
+    Q_PROPERTY(QString mediaDetail READ mediaDetail NOTIFY mediaChanged)
+    Q_PROPERTY(QString mediaFfmpegPath READ mediaFfmpegPath NOTIFY mediaChanged)
+    Q_PROPERTY(int mediaCheckId READ mediaCheckId NOTIFY mediaChanged)
+    Q_PROPERTY(int mediaRuns READ mediaRuns NOTIFY mediaChanged)
+    // The strip is dismissible for one check result; the next completed check
+    // gives it a new id and it comes back if the problem is still there.
+    Q_PROPERTY(bool mediaBannerVisible READ mediaBannerVisible NOTIFY mediaChanged)
+
 public:
     explicit ControlsBridge(EngineBridge *engine, QObject *parent = nullptr);
+
+    // Attached from main.cpp after PreflightBridge exists. The startup check is
+    // requested here (or on the engine-ready transition) and after a settings
+    // apply that changed the FFmpeg path.
+    void setPreflight(PreflightBridge *preflight);
+
+    bool mediaChecking() const;
+    bool mediaChecked() const;
+    // True until a completed check says otherwise, so the gate never blocks
+    // recording when no verdict exists.
+    bool mediaReady() const;
+    QString mediaProblem() const;
+    QString mediaDetail() const;
+    QString mediaFfmpegPath() const;
+    int mediaCheckId() const;
+    int mediaRuns() const;
+    bool mediaBannerVisible() const;
+
+    Q_INVOKABLE void dismissMediaBanner();
+    Q_INVOKABLE bool recheckMedia();
+    Q_INVOKABLE QString mediaReport() const;
 
     bool available() const;
     QString statusText() const { return m_statusText; }
@@ -176,18 +217,31 @@ signals:
     void statusChanged();
     // Fired whenever any slot changed (used by the toolbar record chip).
     void outputsChanged();
+    // The cached media verdict or its banner state changed.
+    void mediaChanged();
+    // A start was refused before it reached the engine. `operation` is
+    // "record" / "stream" / "replay"; `message` is `mediaProblem`.
+    void startRefused(const QString &operation, const QString &message);
 
 private:
     void onOutputEvent(int kind, int subjectId, const QString &payloadJson);
     void onEngineStatusChanged();
+    void onEngineEvent(const QString &kind, const QString &message, bool error);
     void scheduleRefresh(int delayMs = 120);
     void setLastError(const QString &error);
     void setEngineState(const QString &state);
     void updateStatus();
+    void requestStartupMediaCheck();
+    void recheckMediaAfterSettings();
+    // Returns true (with the exact problem) when the cached check says an
+    // output cannot start. Never consults the engine.
+    bool mediaBlocked(QString *problem) const;
+    bool refuseStart(const QString &operation);
     OutputState *slotForSubject(int subjectId) const;
     static bool isQueued(qint32 code) { return code == 0; }
 
     EngineBridge *m_engine = nullptr;
+    PreflightBridge *m_preflight = nullptr;
     OutputState *m_record = nullptr;
     OutputState *m_stream = nullptr;
     OutputState *m_replay = nullptr;
@@ -200,4 +254,6 @@ private:
     QString m_engineState;
     QString m_snapshotText;
     quint64 m_engineEpoch = 0;
+    bool m_mediaStartupRequested = false;
+    int m_dismissedMediaCheckId = -1;
 };

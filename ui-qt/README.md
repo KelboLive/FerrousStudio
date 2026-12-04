@@ -3217,6 +3217,128 @@ run in flight when the dialog closes is cancelled (bounded ~3 s).
 - The log proves the safe fix: `applyFix(0)` opens Settings on `advanced` with
   `ffmpeg_path` highlighted, then closes it.
 
+## Start gate: FFmpeg before Record
+
+A missing FFmpeg used to be discovered only when the user pressed Record: the
+card went `STARTING` -> `FAILED` with `couldn't launch FFmpeg (ffmpeg.exe): The
+system cannot find the file specified. (os error 2)`. The shell now runs the
+FFmpeg check at launch, shows a non-blocking banner while it fails, and refuses
+the start instead of queueing an output that cannot open.
+
+### State model
+
+`PreflightBridge` owns a second, independent run of the Pre-flight library that
+only lists `ffmpeg` + `encoders` (the config's `checks` array). It uses its own
+handle and its own 66 ms poll timer, so the dialog's five-check run and the gate
+never share rows or an event queue. `ControlsBridge` (context property
+`controlsBridge`) mirrors the cached result for QML:
+
+| Property | Meaning |
+|---|---|
+| `mediaChecked` | A run completed and produced a verdict. False when the library is missing: the gate then stays open. |
+| `mediaChecking` | A run is in flight. The previous verdict stays in force, so an apply cannot briefly open the gate. |
+| `mediaReady` | True unless the cached verdict is blocking. A WARN is ready (no NVENC still records on libx264). |
+| `mediaProblem` | The exact actionable text: the check's own `detail`, or "The FFmpeg path in Settings (…) does not exist…". Empty when ready. |
+| `mediaDetail` | The passing detail (FFmpeg version/path plus the encoder note). |
+| `mediaFfmpegPath` / `mediaResolvedPath` | The configured path the run used (`(auto)` when empty) and the binary the checker actually ran. |
+| `mediaCheckId` / `mediaRuns` | Monotone counters: one per completed verdict / one per started run. |
+| `mediaBannerVisible` | `mediaChecked && !mediaReady` for a check id the user has not dismissed. |
+
+The check runs on the library's worker (a Rust thread); the GUI thread only
+starts it and polls its bounded event queue. No external process runs on the GUI
+thread and nothing waits for FFmpeg.
+
+### When it runs
+
+- once after the engine is ready (`ControlsBridge` requests it from the ready
+  transition or from `setPreflight()`), never blocking the first frame;
+- when `settings_applied` arrives and the live `ffmpeg_path` differs from the
+  path the last check used (300 ms later, so the engine's document has settled);
+- whenever Pre-flight is opened (`PreflightDialog.openDialog()` calls
+  `recheckMedia()`), so a fixed path clears the state without a relaunch;
+- on demand (`controlsBridge.recheckMedia()`, and the verify cases).
+
+The config is built from the **live** engine document (`settings_json`), with
+the Settings draft only as a fallback, so the answer is "what will Record run".
+`checks: ["ffmpeg","encoders"]` keeps the startup check to two commands; ingest,
+disk and the OBS host stay in the dialog.
+
+### Where Start is refused
+
+`ControlsBridge::startRecord()`, `startStream()`,
+`startStreamWithCredentials()` and `startReplay()` call `refuseStart()`
+immediately after the output-FFI availability check (stream JSON is still
+validated first). With a blocking verdict it:
+
+- returns false before any `ferrous_*_start` call, so **no output is queued**;
+- never calls `beginPending()`, so the card and toolbar stay `IDLE` /
+  `● Record` and never show `STARTING`;
+- sets `lastError` to `<op>_start: <mediaProblem>` (the status bar and the
+  Controls footer show it) and emits `startRefused(operation, problem)`, which
+  `Main.qml` turns into the existing toast with the same text.
+
+The gate is on the cached verdict, not on NVENC: `encoders = warn` (no
+`h264_nvenc`, or no HEVC/AV1 NVENC) is ready. Only `ffmpeg = fail`,
+`encoders = fail` (no libx264/AAC) or a configured path that does not exist
+block. The third rule is deliberately stricter than `locate`, which falls back
+to the exe directory and PATH: the user pointed Settings at a file that is not
+there, so Start says so instead of silently ignoring the setting. A bare name
+(`ffmpeg`) is a PATH lookup and is not treated as a missing path.
+
+### Banner
+
+A 42 px strip between the toolbar and the docking area (`mediaBanner` in
+`Main.qml`): warning dot, `FFMPEG`, the full `mediaProblem` (elided; the tooltip
+holds all of it plus the passing detail), **Pre-flight**, **Fix** and
+**Dismiss**. It is not a Popup, not a dock and not a native window; the docking
+area simply loses 42 px, which keeps the WebView2/VST3 airspace rules
+unchanged. **Fix** reuses the Pre-flight fix path (`applyMediaFix()` emits
+`openSettingsRequested("advanced")` + `focusSettingRequested("ffmpeg_path")`,
+the same action as the `ffmpeg` row). **Dismiss** hides it for one check id; the
+next completed check (still bad) has a new id, so the banner returns. It hides
+by itself as soon as a check is ready.
+
+### Offline evidence
+
+`--verify` cases 241–250 (after the migration cases), all through the same
+Settings document and `apply()` the dialog uses:
+
+- set `ffmpeg_path` to `<verify-dir>/no-such-ffmpeg.exe` and `record.folder` to
+  `<verify-dir>/recordings`; apply; wait for `settings_applied`, the re-check
+  and `mediaCheckId` to advance. The log shows `mediaReady=false`, the banner
+  visible, the problem text, `startRecord()` false, `record.state=stopped`,
+  `record.pending=false`, and the unchanged outputs snapshot
+  (`media gate block ok: true`).
+- `113-media-gate-graphite.png`, `114-media-gate-glass.png`,
+  `115-media-gate-broadcast.png` — the banner in the three themes.
+- the banner's **Fix** runs `applyMediaFix()`: the log shows Settings open on
+  `advanced` with `ffmpeg_path` highlighted (the same action as the row).
+- dismiss -> hidden; `recheckMedia()` with the path still bad -> the new check
+  id brings the banner back (`media gate banner returned: true`).
+- restore `ffmpeg_path` to `""` (autodetect) and apply; wait; the log shows
+  `mediaReady=true`, the banner hidden (`media gate cleared ok: true`),
+  `startRecord()` accepted, then a queued stop and the settled output state
+  (`media gate output settled: stopped | pending: false`).
+  `116-media-gate-cleared-graphite.png`.
+- `--verify-restore` logs the gate in the fresh process from the saved settings
+  (`media gate: … banner=hidden`).
+
+The run does not depend on this machine's PATH: the missing path is absolute,
+and the restore step resolves `ui-qt\build\ffmpeg.exe` beside the dev exe (the
+same place `package-qt.ps1` stages the bundled binary). `ui-qt/CMakeLists.txt`
+does not copy the bundle for a dev build yet; the evidence run staged it by
+copying `dist\ffmpeg.exe` beside the exe. The strategy's §6 item 3 (post-build
+copy) is still a packaging task.
+
+A real missing-FFmpeg launch: with no `ffmpeg.exe` beside the exe, none in
+`ffmpeg\bin`, and no `ffmpeg` on PATH, the startup check reports `ffmpeg = fail`
+("FFmpeg was not found: not in Settings, next to Ferrous Studio, or on PATH."),
+the banner shows that text, and Record/Stream/Replay refuse with
+`record_start: FFmpeg was not found: …` instead of `STARTING` and the engine's
+`couldn't launch FFmpeg (ffmpeg.exe): The system cannot find the file specified.
+(os error 2)`. The evidence run simulates it with a deliberately missing
+configured path; the bundled binary was not renamed.
+
 ## Save diagnostics (support bundle)
 
 `DiagnosticsDialog.qml` + `diagnosticsbridge.{h,cpp}`
