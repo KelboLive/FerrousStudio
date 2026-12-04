@@ -24,10 +24,17 @@ on:
       - "crates/ferrous-diagnostics-ffi/**"
       - "crates/ferrous-filters-ffi/**"
       - "crates/ferrous-multiview-ffi/**"
+      - "crates/ferrous-migrate-ffi/**"
+      - "crates/ferrous-vertical-ffi/**"
+      - "crates/ferrous-hotkeys-ffi/**"
+      - "crates/ferrous-remote-ffi/**"
+      - "crates/ferrous-remote-dispatch-ffi/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".cargo/**"
       - "tools/package-qt.ps1"
+      - "tools/check-payload-parity.ps1"
+      - "installer/FerrousQt.iss"
       - "THIRD-PARTY-NOTICES.md"
       - "LICENSE"
       - ".github/workflows/qt.yml"
@@ -66,6 +73,15 @@ jobs:
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check payload list parity
+        shell: pwsh
+        run: |
+          # The staged FFI DLLs are named in four places: tools/package-qt.ps1
+          # (staged + asserted), ui-qt/CMakeLists.txt, installer/FerrousQt.iss
+          # and the two FFI crate steps below. This fails fast when they drift.
+          & pwsh -NoProfile -File tools/check-payload-parity.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Cache Qt
         id: qt-cache
@@ -184,9 +200,10 @@ jobs:
           $ErrorActionPreference = 'Stop'
 
           # This is the authoritative list from tools/package-qt.ps1: the
-          # script asserts all ten DLLs before it stages anything. One cargo
-          # invocation shares the dependency build; no --workspace, because
-          # the egui app and bench add minutes without covering the Qt shell.
+          # script asserts all fifteen DLLs before it stages anything. One
+          # cargo invocation shares the dependency build; no --workspace,
+          # because the egui app and bench add minutes without covering the Qt
+          # shell. tools/check-payload-parity.ps1 keeps this list in step.
           cargo build --release --locked `
             -p ferrous-ffi `
             -p ferrous-tiktok-ffi `
@@ -197,7 +214,12 @@ jobs:
             -p ferrous-preflight-ffi `
             -p ferrous-diagnostics-ffi `
             -p ferrous-filters-ffi `
-            -p ferrous-multiview-ffi
+            -p ferrous-multiview-ffi `
+            -p ferrous-migrate-ffi `
+            -p ferrous-vertical-ffi `
+            -p ferrous-hotkeys-ffi `
+            -p ferrous-remote-ffi `
+            -p ferrous-remote-dispatch-ffi
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $expected = @(
@@ -210,7 +232,12 @@ jobs:
             'ferrous_preflight_ffi.dll',
             'ferrous_diagnostics_ffi.dll',
             'ferrous_filters_ffi.dll',
-            'ferrous_multiview_ffi.dll'
+            'ferrous_multiview_ffi.dll',
+            'ferrous_migrate_ffi.dll',
+            'ferrous_vertical_ffi.dll',
+            'ferrous_hotkeys_ffi.dll',
+            'ferrous_remote_ffi.dll',
+            'ferrous_remote_dispatch_ffi.dll'
           )
           $missing = @($expected | Where-Object {
             -not (Test-Path -LiteralPath (Join-Path 'target/release' $_))
@@ -238,7 +265,12 @@ jobs:
             -p ferrous-preflight-ffi `
             -p ferrous-diagnostics-ffi `
             -p ferrous-filters-ffi `
-            -p ferrous-multiview-ffi
+            -p ferrous-multiview-ffi `
+            -p ferrous-migrate-ffi `
+            -p ferrous-vertical-ffi `
+            -p ferrous-hotkeys-ffi `
+            -p ferrous-remote-ffi `
+            -p ferrous-remote-dispatch-ffi
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Cache WebView2 SDK
@@ -370,6 +402,11 @@ jobs:
             'ferrous_diagnostics_ffi.dll',
             'ferrous_filters_ffi.dll',
             'ferrous_multiview_ffi.dll',
+            'ferrous_migrate_ffi.dll',
+            'ferrous_vertical_ffi.dll',
+            'ferrous_hotkeys_ffi.dll',
+            'ferrous_remote_ffi.dll',
+            'ferrous_remote_dispatch_ffi.dll',
             'WebView2Loader.dll',
             'kddockwidgets-qt62.dll',
             'com\kdab\dockwidgets\qmldir',
@@ -412,6 +449,11 @@ jobs:
             'ferrous_diagnostics_ffi.dll',
             'ferrous_filters_ffi.dll',
             'ferrous_multiview_ffi.dll',
+            'ferrous_migrate_ffi.dll',
+            'ferrous_vertical_ffi.dll',
+            'ferrous_hotkeys_ffi.dll',
+            'ferrous_remote_ffi.dll',
+            'ferrous_remote_dispatch_ffi.dll',
             'WebView2Loader.dll',
             'kddockwidgets-qt62.dll',
             'com\kdab\dockwidgets\qmldir',

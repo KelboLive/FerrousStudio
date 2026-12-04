@@ -72,6 +72,16 @@ about:
 - Qt and KDDW licence texts under `licenses/`;
 - `THIRD-PARTY-NOTICES.md` (and `LICENSE`).
 
+That payload list is written down four times: this script (what it stages and
+what it asserts), the post-build copies in `ui-qt/CMakeLists.txt`, the
+compile-time `FileExists` guard in `installer/FerrousQt.iss`, and the FFI crate
+lists in `.github/workflows/qt.yml`. `tools/check-payload-parity.ps1` extracts
+all six sets, maps cargo crate names to DLL names and exits 1 with the missing
+names and `file:line` when they disagree (2 if a list cannot be parsed). The Qt
+workflow runs it immediately after checkout, so a new FFI DLL that misses one
+list fails the PR instead of producing an installer that silently does not check
+it.
+
 The KDDW `.exp`, `.lib`, `.pdb` and `.ilk` files from the build tree are not
 shipped. `Qt6QuickEffects.dll` and its `qml/QtQuick/Effects` module are required
 by `PreviewPanel.qml`; the script checks they were deployed.
