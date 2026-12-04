@@ -2,6 +2,7 @@
 
 #include <QAbstractListModel>
 #include <QHash>
+#include <QJsonArray>
 #include <QObject>
 #include <QSet>
 #include <QSettings>
@@ -162,6 +163,135 @@ private:
     QVector<Row> m_rows;
 };
 
+// One Ferrous Link sender card in the Link dock. The runtime entries come from
+// `ferrous_outputs_get_json`'s `link` array; target/codec/fps are the saved
+// `settings.links` values joined by name (configuration, not a runtime
+// measurement). Rows update in place until the (name, port) set changes.
+class LinkSenderModel final : public QAbstractListModel
+{
+    Q_OBJECT
+
+public:
+    enum Roles {
+        SenderIdRole = Qt::UserRole + 1,
+        SenderNameRole,
+        EndpointRole,
+        TargetRole,
+        CodecRole,
+        FpsRole,
+        BitrateRole,
+        ClientsRole,
+        DroppedRole,
+        SkippedRole,
+        SenderStateRole,
+        SenderActiveRole,
+    };
+    Q_ENUM(Roles)
+
+    struct Row {
+        QString id;
+        QString name;
+        QString endpoint;
+        QString target;
+        QString codec;
+        QString fps;
+        QString bitrate;
+        QString clients;
+        QString dropped;
+        QString skipped;
+        QString stateText;
+        bool active = false;
+    };
+
+    explicit LinkSenderModel(QObject *parent = nullptr);
+
+    int rowCount(const QModelIndex &parent = QModelIndex()) const override;
+    QVariant data(const QModelIndex &index, int role) const override;
+    QHash<int, QByteArray> roleNames() const override;
+
+    void setRows(const QVector<Row> &rows);
+    int count() const { return m_rows.size(); }
+    const QVector<Row> &rows() const { return m_rows; }
+
+private:
+    QVector<Row> m_rows;
+};
+
+// One Ferrous Link receiver card: the `role:"receiver"` entries in the same
+// outputs snapshot. All numbers are the link crate's `LinkQuality`; formatted
+// strings keep the per-mille units honest (‰) and say "no data" when
+// `samples == 0` or `decodes == 0` instead of printing a perfect-zero row.
+class LinkReceiverModel final : public QAbstractListModel
+{
+    Q_OBJECT
+
+public:
+    enum Roles {
+        ReceiverIdRole = Qt::UserRole + 1,
+        ReceiverNameRole,
+        SenderRole,
+        HealthRole,
+        HealthTextRole,
+        JitterP95Role,
+        JitterStdRole,
+        LossPermilleRole,
+        LatePermilleRole,
+        DecodeP50Role,
+        DecodeP95Role,
+        DecodeP99Role,
+        ReorderedRole,
+        WindowMsRole,
+        SamplesRole,
+        DisplayedRole,
+        DecodesRole,
+        HasDataRole,
+        JitterTextRole,
+        RatesTextRole,
+        DecodeTextRole,
+        WindowTextRole,
+    };
+    Q_ENUM(Roles)
+
+    struct Row {
+        QString id;
+        QString name;
+        QString sender;
+        double jitterP95 = 0.0;
+        double jitterStd = 0.0;
+        int lossPermille = 0;
+        int latePermille = 0;
+        double decodeP50 = 0.0;
+        double decodeP95 = 0.0;
+        double decodeP99 = 0.0;
+        quint64 reordered = 0;
+        double windowMs = 0.0;
+        int samples = 0;
+        int displayed = 0;
+        int decodes = 0;
+        bool hasData = false;
+        QString health;
+        QString healthText;
+        QString jitterText;
+        QString ratesText;
+        QString decodeText;
+        QString windowText;
+    };
+
+    explicit LinkReceiverModel(QObject *parent = nullptr);
+
+    int rowCount(const QModelIndex &parent = QModelIndex()) const override;
+    QVariant data(const QModelIndex &index, int role) const override;
+    QHash<int, QByteArray> roleNames() const override;
+
+    void setRows(const QVector<Row> &rows);
+    void clearWindows(const QString &idOrName);
+    int count() const { return m_rows.size(); }
+    const QVector<Row> &rows() const { return m_rows; }
+
+private:
+    QVector<Row> m_rows;
+};
+
 // Per-frame work of one pipeline stage. Rows are a fixed catalog updated in
 // place; `ranked` models additionally carry the cost rank (1 = most work) and
 // are reordered only when the ranking actually changes, not on every sample.
@@ -253,6 +383,15 @@ class StatsBridge final : public QObject
     // QML-facing models (constant objects; values change in place).
     Q_PROPERTY(QObject *statRows READ statRows CONSTANT)
     Q_PROPERTY(QObject *outputRows READ outputRows CONSTANT)
+    // Ferrous Link dock: senders from the outputs snapshot (joined with the
+    // saved link settings for target/codec/fps) and running receiver quality.
+    Q_PROPERTY(QObject *linkSenders READ linkSenders CONSTANT)
+    Q_PROPERTY(QObject *linkReceivers READ linkReceivers CONSTANT)
+    Q_PROPERTY(int linkSenderCount READ linkSenderCount NOTIFY linkChanged)
+    Q_PROPERTY(int linkReceiverCount READ linkReceiverCount NOTIFY linkChanged)
+    Q_PROPERTY(QString linkSummaryText READ linkSummaryText NOTIFY linkChanged)
+    Q_PROPERTY(QString lastLinkResetText READ lastLinkResetText NOTIFY linkChanged)
+    Q_PROPERTY(QString linkHealthThresholdsText READ linkHealthThresholdsText CONSTANT)
 
     // Performance dock data.
     Q_PROPERTY(QVariantList graphSeries READ graphSeries NOTIFY graphSeriesChanged)
@@ -285,6 +424,14 @@ public:
     QObject *statRows() const { return m_groups; }
     QObject *outputRows() const { return m_outputs; }
 
+    QObject *linkSenders() const { return m_linkSenders; }
+    QObject *linkReceivers() const { return m_linkReceivers; }
+    int linkSenderCount() const;
+    int linkReceiverCount() const;
+    QString linkSummaryText() const;
+    QString lastLinkResetText() const { return m_lastLinkResetText; }
+    QString linkHealthThresholdsText() const;
+
     QVariantList graphSeries() const { return m_graphSeries; }
     QObject *stageCosts() const { return m_stageCosts; }
     QObject *topStages() const { return m_topStages; }
@@ -307,6 +454,24 @@ public:
     Q_INVOKABLE QString settingsPath() const;
     void setStoragePath(const QString &iniPath);
 
+    // ---- Ferrous Link dock ------------------------------------------------
+    // Joins the saved `settings.links` values (target, codec, fps) onto the
+    // running sender entries. One settings read per panel open/engine epoch,
+    // never a timer; the runtime numbers keep the 1 Hz outputs cadence.
+    Q_INVOKABLE void refreshLinkSettings();
+    // Forgets one receiver's quality window. `sourceId` is preferred and the
+    // name is the fallback, exactly like ferrous_link_quality_reset.
+    Q_INVOKABLE bool resetLinkQuality(const QString &sourceId, const QString &name);
+    // --verify only: install a fixture for the `link` array (and optionally the
+    // saved `links` settings) through the same parser, so the empty/no-data/
+    // reset/removed-receiver states are provable on a machine with no Link
+    // peer. A bare array is the outputs `link` array; an object is
+    // `{ "links": [...], "link": [...] }`. Never called by the normal shell.
+    Q_INVOKABLE void setLinkFixtureJson(const QString &json);
+    Q_INVOKABLE void clearLinkFixture();
+    Q_INVOKABLE QString linkReport();
+    Q_INVOKABLE int linkResetCalls() const { return m_linkResetCalls; }
+
     // Verify/diagnostic helpers.
     Q_INVOKABLE QString verifyReport();
     Q_INVOKABLE QString visibilityReport();
@@ -326,6 +491,7 @@ signals:
     void graphSeriesChanged();
     void columnsChanged();
     void visibleStatsChanged();
+    void linkChanged();
 
 private:
     struct Sample {
@@ -419,6 +585,15 @@ private:
         double kbps = 0.0;
     };
 
+    // The saved configuration joined by sender name: target, codec and fps are
+    // not in the runtime snapshot, so they come from settings.links.
+    struct LinkConfig {
+        QString name;
+        QString target;
+        QString codec;
+        QString fps;
+    };
+
     void onEngineStatusChanged();
     void updateSampling();
     void applyMonitorRequest();
@@ -427,6 +602,9 @@ private:
     void pollOutputs();
     void parseStats(const QJsonObject &root);
     void parseOutputs(const QJsonObject &root);
+    void parseLinkEntries(const QJsonArray &entries);
+    void parseLinkConfigs(const QJsonArray &links);
+    void updateLinkRows();
     void pushSample(const Sample &sample);
     void updateStatRows();
     void updateOutputRows();
@@ -448,6 +626,8 @@ private:
     static QString formatBytes(double bytes);
     static QString formatCount(quint64 value);
     static QString stateText(const QString &state);
+    static QString linkHealth(const LinkReceiverModel::Row &row);
+    static QString linkHealthText(const QString &health);
 
     EngineBridge *m_engine = nullptr;
     QTimer m_sampleTimer;
@@ -461,6 +641,8 @@ private:
     StatRowModel *m_encoderRows = nullptr;
     StatRowModel *m_outputStatRows = nullptr;
     OutputRowModel *m_outputs = nullptr;
+    LinkSenderModel *m_linkSenders = nullptr;
+    LinkReceiverModel *m_linkReceivers = nullptr;
 
     QSet<QString> m_visibleDocks;
     bool m_monitorDesired = false;
@@ -489,6 +671,12 @@ private:
     QString m_engineState;
     QHash<QString, OutputSlot> m_outputSlots;
     QVector<LinkSlot> m_links;
+    QHash<QString, LinkConfig> m_linkConfigs;
+    QJsonArray m_linkFixture;
+    bool m_linkFixtureActive = false;
+    bool m_linkSettingsFixtureActive = false;
+    QString m_lastLinkResetText;
+    int m_linkResetCalls = 0;
 
     QVariantList m_graphSeries;
     StageCostModel *m_stageCosts = nullptr;

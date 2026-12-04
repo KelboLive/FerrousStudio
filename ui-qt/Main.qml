@@ -150,6 +150,8 @@ ApplicationWindow {
     readonly property bool multiviewOpen: multiviewDw.isOpen
     // View → Vertical canvas reflects the Vertical dock's KDDW open state.
     readonly property bool verticalOpen: verticalDw.isOpen
+    // View → Ferrous Link reflects the Link dock's KDDW open state.
+    readonly property bool linkOpen: linkDw.isOpen
     property bool viewMenuOpen: false
 
     // Native WebView2 airspace guard: in-scene QML cannot draw over the child
@@ -206,6 +208,7 @@ ApplicationWindow {
     function updateStatsVisibility() {
         statsBridge.setDockVisible("stats", statsPanel.visible)
         statsBridge.setDockVisible("performance", performancePanel.visible)
+        statsBridge.setDockVisible("link", linkPanel.visible)
     }
 
     Connections {
@@ -215,6 +218,11 @@ ApplicationWindow {
 
     Connections {
         target: performancePanel
+        function onVisibleChanged() { root.updateStatsVisibility() }
+    }
+
+    Connections {
+        target: linkPanel
         function onVisibleChanged() { root.updateStatsVisibility() }
     }
 
@@ -250,6 +258,10 @@ ApplicationWindow {
         dockArea.addDockWidget(statsDw, KDDW.KDDockWidgets.Location_OnRight, mixerDw,
                                Qt.size(300, 0));
         statsDw.addDockWidgetAsTab(performanceDw);
+        // Ferrous Link (senders + receiver quality) is the third tab in the
+        // Stats group and closed by default; View → Ferrous Link reopens it.
+        statsDw.addDockWidgetAsTab(linkDw);
+        linkDw.close();
         // Soundboard (egui View → Docks) is out of the default layout. Declaring
         // it as a closed tab in the bottom-right group gives View → Soundboard a
         // place to reopen it, matching the Browser pattern.
@@ -651,8 +663,8 @@ ApplicationWindow {
     // QML API in 2.5.1 and stays mouse-only; see docs/A11Y-AUDIT.md §1.5.
     readonly property var dockWidgets: [
         scenesDw, sourcesDw, previewDw, controlsDw, propertiesDw, mixerDw,
-        statsDw, performanceDw, browserDw, soundboardDw, tiktokDw, tiktokChatDw,
-        vst3Dw, filtersDw, multiviewDw, verticalDw
+        statsDw, performanceDw, linkDw, browserDw, soundboardDw, tiktokDw,
+        tiktokChatDw, vst3Dw, filtersDw, multiviewDw, verticalDw
     ]
 
     // True when the window's active focus item lies inside the dock's rect.
@@ -681,6 +693,7 @@ ApplicationWindow {
         case "mixer": return mixerPanel
         case "stats": return statsPanel
         case "performance": return performancePanel
+        case "link": return linkPanel
         case "vst3": return vst3Panel
         case "filters": return filtersPanel
         case "multiview": return multiviewPanel
@@ -856,6 +869,7 @@ ApplicationWindow {
             filtersOpen: root.filtersOpen
             multiviewOpen: root.multiviewOpen
             verticalOpen: root.verticalOpen
+            linkOpen: root.linkOpen
             onNativeFallbackToggled: function (value) {
                 root.nativeFallback = value
             }
@@ -920,6 +934,15 @@ ApplicationWindow {
                     verticalDw.open()
                     dockLayout.activatePanel("vertical")
                     verticalBridge.reload()
+                }
+            }
+            onLinkToggleRequested: {
+                if (linkDw.isOpen)
+                    linkDw.close()
+                else {
+                    linkDw.open()
+                    dockLayout.activatePanel("link")
+                    statsBridge.refreshLinkSettings()
                 }
             }
             onSaveLayoutRequested: dockLayout.save()
@@ -1256,6 +1279,26 @@ ApplicationWindow {
                     dockActive: performanceDw.isFocused
                     onDockCommand: function (command) {
                         root.runDockCommand("performance", command)
+                    }
+                }
+            }
+
+            KDDW.DockWidget {
+                id: linkDw
+                uniqueName: "link"
+                title: "Ferrous Link"
+                objectName: "dw-link"
+
+                LinkPanel {
+                    id: linkPanel
+                    hostWindow: root
+                    dockActive: linkDw.isFocused
+                    onDockCommand: function (command) {
+                        root.runDockCommand("link", command)
+                    }
+                    onOpenSettingsRequested: {
+                        settingsDialog.openDialog()
+                        settingsDialog.selectTab("link")
                     }
                 }
             }
@@ -5318,6 +5361,138 @@ ApplicationWindow {
                 Theme.glassLevel = 2
                 break
             case 277:
+                // ---- Ferrous Link panel: a fixture goes through the same
+                // outputs parser (no engine peer is available in --verify).
+                // The settings half proves the target/codec/fps join.
+                // The Vertical evidence leaves its dock floating; dock it so
+                // the Link captures are the only floating window.
+                if (verticalDw.isFloating && !dockLayout.dockPanel("vertical"))
+                    console.warn("[verify] dock vertical failed:", dockLayout.lastError)
+                statsBridge.setLinkFixtureJson(JSON.stringify({
+                    "links": [{
+                        "name": "Studio PC",
+                        "target": { "kind": "program" },
+                        "codec": { "codec": "jpeg", "quality": 92,
+                                   "full_chroma": false },
+                        "fps": 60
+                    }],
+                    "link": [{
+                        "name": "Studio PC", "port": 47778, "clients": 2,
+                        "frames_sent": 72000, "frames_dropped": 12,
+                        "frames_skipped": 3, "bytes_sent": 900000000,
+                        "kbps": 14200, "quality": 92
+                    }, {
+                        "role": "receiver", "name": "Gaming PC", "source_id": 7,
+                        "sender": "192.168.1.50:47778",
+                        "receiver_quality": {
+                            "jitter_ms_p95": 1.5, "jitter_ms_std": 0.4,
+                            "loss_permille": 1, "late_permille": 0,
+                            "decode_p50_ms": 2.1, "decode_p95_ms": 4.2,
+                            "decode_p99_ms": 8.0, "reordered": 0,
+                            "window_ms": 4950.0, "samples": 300,
+                            "displayed": 300, "decodes": 300
+                        }
+                    }, {
+                        "role": "receiver", "name": "Laptop", "source_id": 9,
+                        "sender": "192.168.1.51:47778",
+                        "receiver_quality": {
+                            "jitter_ms_p95": 0.0, "jitter_ms_std": 0.0,
+                            "loss_permille": 0, "late_permille": 0,
+                            "decode_p50_ms": 0.0, "decode_p95_ms": 0.0,
+                            "decode_p99_ms": 0.0, "reordered": 0,
+                            "window_ms": 0.0, "samples": 0,
+                            "displayed": 0, "decodes": 0
+                        }
+                    }]
+                }))
+                if (!linkDw.isOpen)
+                    linkDw.open()
+                dockLayout.activatePanel("link")
+                console.log("[verify] link fixture installed | senders:",
+                            statsBridge.linkSenderCount,
+                            "| receivers:", statsBridge.linkReceiverCount,
+                            "|", statsBridge.linkReport())
+                break
+            case 278:
+                console.log("[verify] link panel open:", linkDw.isOpen,
+                            "| visible:", linkPanel.visible,
+                            "| sampling:", statsBridge.sampling,
+                            "| summary:", statsBridge.linkSummaryText)
+                if (!linkDw.isFloating
+                        && !dockLayout.floatPanel("link", 720, 780))
+                    console.warn("[verify] float link failed:", dockLayout.lastError)
+                break
+            case 279:
+                console.log("[verify] link senders listed:",
+                            statsBridge.linkSenderCount === 1,
+                            "| receivers with data:",
+                            statsBridge.linkReceiverCount === 2,
+                            "|", statsBridge.linkReport())
+                dockLayout.captureFloating(verifyDir + "/271-link-graphite.png")
+                Theme.style = Theme.Style.Glass
+                Theme.glassLevel = 2
+                break
+            case 280:
+                dockLayout.captureFloating(verifyDir + "/272-link-glass.png")
+                Theme.style = Theme.Style.Broadcast
+                break
+            case 281:
+                dockLayout.captureFloating(verifyDir + "/273-link-broadcast.png")
+                Theme.style = Theme.Style.Graphite
+                Theme.glassLevel = 2
+                break
+            case 282:
+                // Reset calls the real export and clears the fixture window, so
+                // the receiver flips to "no data" instead of showing stale
+                // numbers. `linkResetCalls` proves the export was invoked.
+                console.log("[verify] link reset before:", statsBridge.linkReport())
+                console.log("[verify] link reset:",
+                            statsBridge.resetLinkQuality("7", "Gaming PC"),
+                            "| export calls:", statsBridge.linkResetCalls(),
+                            "| status:", statsBridge.lastLinkResetText)
+                console.log("[verify] link reset after:", statsBridge.linkReport())
+                dockLayout.captureFloating(verifyDir + "/274-link-reset-graphite.png")
+                break
+            case 283:
+                // A hidden/stopped receiver's entry disappears from the
+                // snapshot; the panel must say so, not keep zeros.
+                statsBridge.setLinkFixtureJson(JSON.stringify({
+                    "links": [{
+                        "name": "Studio PC",
+                        "target": { "kind": "program" },
+                        "codec": { "codec": "jpeg", "quality": 92,
+                                   "full_chroma": false },
+                        "fps": 60
+                    }],
+                    "link": [{
+                        "name": "Studio PC", "port": 47778, "clients": 2,
+                        "frames_sent": 72000, "frames_dropped": 12,
+                        "frames_skipped": 3, "bytes_sent": 900000000,
+                        "kbps": 14200, "quality": 92
+                    }]
+                }))
+                console.log("[verify] link receiver removed:",
+                            statsBridge.linkReceiverCount === 0,
+                            "| senders:", statsBridge.linkSenderCount,
+                            "|", statsBridge.linkReport())
+                dockLayout.captureFloating(verifyDir
+                                           + "/275-link-no-receivers-graphite.png")
+                break
+            case 284:
+                // No Link at all -> the C07 empty state.
+                statsBridge.clearLinkFixture()
+                console.log("[verify] link empty:",
+                            statsBridge.linkSenderCount === 0
+                            && statsBridge.linkReceiverCount === 0,
+                            "| reset calls:", statsBridge.linkResetCalls(),
+                            "|", statsBridge.linkReport())
+                dockLayout.captureFloating(verifyDir + "/276-link-empty-graphite.png")
+                break
+            case 285:
+                console.log("[verify] link evidence done | link:",
+                            linkDw.isOpen, "|", statsBridge.linkReport())
+                if (linkDw.isOpen)
+                    linkDw.close()
                 console.log("[verify] verify done (phase 2) | settings:",
                             settingsDialog.visible,
                             "| scene transition dialog:", scenesPanel.transitionDialogOpen)

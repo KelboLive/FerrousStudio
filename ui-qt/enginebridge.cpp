@@ -284,6 +284,7 @@ void EngineBridge::reset()
     m_vcamStart = nullptr;
     m_vcamStop = nullptr;
     m_outputsJson = nullptr;
+    m_linkQualityReset = nullptr;
     m_statsJson = nullptr;
     m_systemMonitor = nullptr;
     m_audioCount = nullptr;
@@ -557,6 +558,8 @@ void EngineBridge::probe()
         m_library->resolve("ferrous_vcam_stop"));
     m_outputsJson = reinterpret_cast<OutputsJsonFn>(
         m_library->resolve("ferrous_outputs_get_json"));
+    m_linkQualityReset = reinterpret_cast<LinkQualityResetFn>(
+        m_library->resolve("ferrous_link_quality_reset"));
     m_statsJson = reinterpret_cast<StatsJsonFn>(
         m_library->resolve("ferrous_engine_stats_json"));
     m_systemMonitor = reinterpret_cast<SystemMonitorFn>(
@@ -650,6 +653,7 @@ void EngineBridge::probe()
         {"ferrous_vcam_start", m_vcamStart != nullptr, false},
         {"ferrous_vcam_stop", m_vcamStop != nullptr, false},
         {"ferrous_outputs_get_json", m_outputsJson != nullptr, false},
+        {"ferrous_link_quality_reset", m_linkQualityReset != nullptr, false},
         {"ferrous_engine_stats_json", m_statsJson != nullptr, false},
         {"ferrous_engine_set_system_monitor", m_systemMonitor != nullptr, false},
         {"ferrous_engine_set_gpu_timestamps", m_setGpuTimestamps != nullptr, false},
@@ -986,6 +990,18 @@ qint32 EngineBridge::outputsJson(QString *json)
         *json = QString::fromUtf8(raw);
     if (raw != nullptr)
         m_stringFree(raw);
+    return code;
+}
+
+qint32 EngineBridge::linkQualityReset(const QString &idOrName)
+{
+    if (m_engine == nullptr || m_linkQualityReset == nullptr)
+        return FERROUS_E_NOT_RUNNING;
+    const QByteArray target = idOrName.toUtf8();
+    const qint32 code = m_linkQualityReset(m_engine, target.constData());
+    // One line per click: the id/name is not a secret (a scene item name), and
+    // the code is the evidence that the export was actually called.
+    qInfo().noquote() << "[link] quality_reset" << idOrName << "->" << codeText(code);
     return code;
 }
 

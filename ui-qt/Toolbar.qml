@@ -24,6 +24,7 @@ Rectangle {
     property bool filtersOpen: false
     property bool multiviewOpen: false
     property bool verticalOpen: false
+    property bool linkOpen: false
     property bool diagnosticsMode: false
 
     signal nativeFallbackToggled(bool value)
@@ -36,6 +37,7 @@ Rectangle {
     signal filtersToggleRequested()
     signal multiviewToggleRequested()
     signal verticalToggleRequested()
+    signal linkToggleRequested()
     signal menuOpenChanged(bool open)
     signal saveLayoutRequested()
     signal restoreLayoutRequested()
@@ -380,6 +382,13 @@ Rectangle {
                 checkable: true
                 checked: root.verticalOpen
                 onTriggered: root.verticalToggleRequested()
+            }
+
+            MenuItem {
+                text: qsTr("Ferrous Link dock")
+                checkable: true
+                checked: root.linkOpen
+                onTriggered: root.linkToggleRequested()
             }
 
             MenuSeparator { }

@@ -245,6 +245,12 @@ public:
     qint32 vcamStart();
     void vcamStop();
     qint32 outputsJson(QString *json);
+    // Forgets one running Ferrous Link receiver's quality window. `idOrName` is
+    // a scene item id ("7") or its name; the engine matches either and leaves
+    // the receiver and its lifetime counters running. Optional export: an older
+    // ferrous_ffi.dll returns FERROUS_E_NOT_RUNNING and the panel says so.
+    qint32 linkQualityReset(const QString &idOrName);
+    bool linkQualityResetAvailable() const { return m_linkQualityReset != nullptr; }
     // Last FFI/thread error as text; "no error" when the thread slot is empty.
     QString ffiError() const;
 
@@ -413,6 +419,7 @@ private:
     using VcamStartFn = qint32 (*)(FerrousEngine *);
     using VcamStopFn = void (*)(FerrousEngine *);
     using OutputsJsonFn = qint32 (*)(FerrousEngine *, char **);
+    using LinkQualityResetFn = qint32 (*)(FerrousEngine *, const char *);
     using StatsJsonFn = qint32 (*)(FerrousEngine *, char **);
     using SystemMonitorFn = qint32 (*)(FerrousEngine *, quint8);
     using GpuTimestampsSetFn = qint32 (*)(FerrousEngine *, quint8);
@@ -513,6 +520,7 @@ private:
     VcamStartFn m_vcamStart = nullptr;
     VcamStopFn m_vcamStop = nullptr;
     OutputsJsonFn m_outputsJson = nullptr;
+    LinkQualityResetFn m_linkQualityReset = nullptr;
     StatsJsonFn m_statsJson = nullptr;
     SystemMonitorFn m_systemMonitor = nullptr;
     GpuTimestampsSetFn m_setGpuTimestamps = nullptr;

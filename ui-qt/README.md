@@ -426,7 +426,7 @@ ui-qt\build\ferrous_qt.exe 2> ui-qt\build\stderr.log
 
 ## Docking (KDDockWidgets 2.5.1)
 
-`Main.qml` declares a `KDDW.DockingArea` with `uniqueName: "FerrousMain"` and sixteen
+`Main.qml` declares a `KDDW.DockingArea` with `uniqueName: "FerrousMain"` and seventeen
 `KDDW.DockWidget`s. The stable panel manifest is:
 
 | id | title | default position | content |
@@ -441,6 +441,7 @@ ui-qt\build\ferrous_qt.exe 2> ui-qt\build\stderr.log
 | `mixer` | Mixer | bottom split | `MixerPanel` (engine channels, faders, meters, solo, master fader + loudness, devices) |
 | `stats` | Stats | tabbed bottom-right | `StatsPanel` (grouped engine readouts, progress bars, output/destination table, "Choose stats") |
 | `performance` | Performance | tabbed bottom-right | `PerformancePanel` (30 s CPU/process/GPU/frame/GPU-time graphs, stage costs, encoder card) |
+| `link` | Ferrous Link | **closed** tab in the bottom-right Stats group; View → Ferrous Link dock | `LinkPanel` (Link senders with target/codec/fps/bitrate/state, running receivers with jitter/loss/late/decode/window and a per-receiver Reset) |
 | `browser` | Browser | **closed** tab in Controls; View → Browser | `BrowserPanel` + WebView2 child |
 | `soundboard` | Soundboard | **closed** tab in the bottom-right group; View → Soundboard | `SoundboardPanel` (4×4 pad grid + `PadEditor`) |
 | `tiktok` | TikTok LIVE | **closed** tab in Controls; View → TikTok LIVE | `TikTokDock` (sign-in, title/category/mature, Go Live) |
@@ -458,7 +459,7 @@ preview centre
 ├─ controls right (340 px)
 │  └─ properties below (300 px), with the vst3 and filters tabs
 ├─ mixer bottom (195 px)
-│  └─ stats + performance tabbed right (300 px)
+│  └─ stats + performance + link tabbed right (300 px)
 
 browser: a closed tab in the Controls group, not visible until View → Browser
 soundboard: a closed tab in the bottom-right group, not visible until View → Soundboard
@@ -559,6 +560,11 @@ versioned envelope; the raw `LayoutSaver` JSON is a *projection* inside it:
   older) envelope cannot name the new dock, so it is refused before restore and
   the default layout is kept. **View → Vertical canvas dock** reopens it. The
   validator, snapshot/rollback and default-layout fallback are unchanged.
+- **Schema v11**: the manifest grew to seventeen panels with `link` (Ferrous
+  Link), a closed tab in the Stats/Performance group. A v10 (or older) envelope
+  cannot name the new dock, so it is refused before restore and the default
+  layout is kept. **View → Ferrous Link dock** reopens it. The validator,
+  snapshot/rollback and default-layout fallback are unchanged.
 - **Atomic write**: `QSaveFile`; `layoutVersion` increments on every save.
 - **Save/load timing**: normal runs save on `aboutToQuit`; evidence runs save
   explicitly at the point they want captured. `--verify` does not auto-save on
@@ -567,7 +573,7 @@ versioned envelope; the raw `LayoutSaver` JSON is a *projection* inside it:
   (`2.5.1`), `serializationVersion == 3`, main window `FerrousMain`, the
   `allDockWidgets` set equals the panel manifest, no duplicate/unknown ids in
   frames or closed docks, valid `currentTabIndex`, and the workspace manifest
-  contains exactly the sixteen known panel ids. Unknown ids are refused before
+  contains exactly the seventeen known panel ids. Unknown ids are refused before
   `restoreLayout()` is called.
 - **Defensive restore / rollback**: `LayoutSaver::restoreLayout()` is not
   transactional in 2.5.1. The adapter snapshots the current layout first,
@@ -842,8 +848,9 @@ rows and persists hides in QSettings.
 
 The output table below the grid lists the four outputs, every stream
 destination (`destinations` in the stats JSON: live/reconnecting/kbps/skipped)
-and every Ferrous Link sender (`link` in the outputs snapshot). Rows are updated
-in place; the model resets only when the destination/link set changes.
+and every Ferrous Link sender (`link` in the outputs snapshot). Receiver entries
+(`role:"receiver"`) belong to the **Ferrous Link** dock, not this table. Rows are
+updated in place; the model resets only when the destination/link set changes.
 
 Layout: `statsBridge.setPanelWidth(width)` derives 1–4 columns
 (`(width + 18) / 300`, clamped), matching the egui dock; hidden rows are
@@ -919,6 +926,112 @@ three stages, the encoder summary, and the sampling gate (closing both docks →
 `sampling: false | monitor: false | gpu timestamps: false`; reopening Stats →
 `sampling: true | monitor: true | gpu timestamps: true` with
 `gpu available: true`, so `gpu_ms` becomes a real number).
+
+## Ferrous Link panel (senders and receiver quality)
+
+The **`link`** dock (title **Ferrous Link**, objectName `dw-link`) is a closed tab
+in the bottom-right Stats/Performance group, reopened from **View → Ferrous Link
+dock**. It is a pure QML panel (`ui-qt/LinkPanel.qml`) fed by `StatsBridge`; the
+only engine entry points involved are the existing
+`ferrous_outputs_get_json` snapshot and `ferrous_link_quality_reset`.
+
+### Data mapping (no invented fields)
+
+The `link` array of `ferrous_outputs_get_json` carries both roles. A sender entry
+has no `role`; a running receiver is appended with `"role":"receiver"`. The
+bridge splits them with one parser (`StatsBridge::parseLinkEntries`), so the
+Stats table and the Link panel cannot disagree.
+
+| Panel field | Source | Notes |
+|---|---|---|
+| Sender name | `link[].name` | Runtime entry |
+| Sender endpoint | `link[].port` | Shown as `port 47778`; receivers connect to the advertised name + port |
+| Sender target | `settings.links[].target` joined by name | `Program`, `Scene "X"` or `Source "Y"` — configuration, not a runtime measurement |
+| Sender codec | `settings.links[].codec` joined by name | `JPEG 92`, `Lossless`, `HW <encoder>`; the runtime entry has no codec |
+| Sender fps | `settings.links[].fps` joined by name | `0` is shown as `canvas fps` |
+| Sender bitrate | `link[].kbps` | Runtime, formatted as Mbps above 1000 kbps |
+| Sender state | `link[].clients` | `LIVE` with ≥ 1 client, `IDLE` with 0 |
+| Sender clients / dropped / skipped | `link[].clients`, `frames_dropped`, `frames_skipped` | Lifetime counters; reset does not touch them |
+| Receiver name and id | `link[].name`, `source_id` | `source_id` is the scene item id; Reset accepts either |
+| Receiver sender | `link[].sender` | The configured sender target (`host` or `host:port`) |
+| Jitter | `receiver_quality.jitter_ms_p95`, `jitter_ms_std` | ms |
+| Loss / late | `receiver_quality.loss_permille`, `late_permille` | **per mille (‰)**, rendered with the ‰ glyph |
+| Decode | `decode_p50_ms`, `decode_p95_ms`, `decode_p99_ms` | ms; `decodes == 0` says "no decode times yet", never `0 ms` |
+| Reordered / window / samples | `reordered`, `window_ms`, `samples` | `window_ms` is the real span the 300-frame window covers |
+
+The settings join is read **once when the dock opens** (and again on an engine
+epoch change), never from a timer. The runtime numbers keep the existing 1 Hz
+`ferrous_outputs_get_json` cadence (every fourth 250 ms Stats tick). The Link
+dock participates in the same sampling gate (`statsBridge.setDockVisible("link",
+…)`), so opening it alone starts the existing 250 ms sampler and closing the last
+of Stats/Performance/Link stops it. No new timer is created.
+
+### Honest semantics (also printed in the panel)
+
+- **Rates are per mille.** `loss_permille` and `late_permille` are 0–1000 and are
+  shown as `1‰`, not `0.1 %`; the footnote says so.
+- **`samples == 0` means no data.** The receiver card shows "No data — waiting for
+  frames (0 samples in the measurement window)" and no zero-valued metric rows.
+  It never reads as a perfect link.
+- **`window_ms` is measured, not promised.** The card prints the actual window
+  span (`4.95 s window · 300 samples`), not the nominal 5 s.
+- **Receiver rows disappear with the source.** The engine appends an entry only
+  for a running receiver; hiding or stopping the source removes it. When senders
+  exist but no receiver does, the panel says "No running receivers" instead of
+  keeping stale zeros.
+- **No Link at all** uses the shared `FerrousEmptyState` ("Ferrous Link is idle")
+  with **Open Settings** (Settings → Ferrous Link).
+
+### Health thresholds
+
+Health uses only loss, late and decode p95; it is computed in
+`StatsBridge::linkHealth` so the verify log and the colour agree:
+
+| Band | Rule |
+|---|---|
+| Good | loss ≤ 1‰ **and** late ≤ 1‰ **and** decode p95 ≤ 30 ms |
+| Warn | loss ≤ 10‰ and late ≤ 10‰ and decode p95 ≤ 60 ms, but outside Good |
+| Poor | any of loss > 10‰, late > 10‰, decode p95 > 60 ms |
+| No data | `samples == 0` (muted, never green) |
+
+Decode only participates when `decodes > 0` (a hardware stream may have no decode
+times). The same threshold sentence is printed under the cards.
+
+### Reset
+
+Each receiver card has a **Reset** button that calls
+`statsBridge.resetLinkQuality(sourceId, name)`, which forwards to
+`ferrous_link_quality_reset(handle, id_or_name)` (id first, name as fallback; the
+export is optional and an older DLL reports the failure instead of pretending).
+On success the bridge clears the row's measurement window immediately and the
+status line says `window cleared · export ok`; the next 1 Hz poll confirms it.
+
+The reset **clears the quality window only**: the receiver keeps running, and its
+lifetime counters plus the sender's `frames_*`/`bytes_*` counters are untouched
+(see KI-31).
+
+### Offline evidence (`--verify`)
+
+Cases 277–285 install a fixture through the same parser (no Link peer is needed),
+then prove each state:
+
+- `271-link-graphite.png`, `272-link-glass.png`, `273-link-broadcast.png` —
+  one sender (`Studio PC`, Program · JPEG 92 · 60 fps · 14.2 Mbps · LIVE), one
+  receiver with a measured window (`Gaming PC`: 1.50 ms p95 jitter, 1‰ loss,
+  0‰ late, decode p50/p95/p99 2.10/4.20/8.00 ms, 4.95 s · 300 samples), and one
+  receiver with `samples: 0` (`Laptop`, health "No data").
+- `274-link-reset-graphite.png` — after `resetLinkQuality("7", "Gaming PC")`:
+  `linkResetCalls` increments, the export is invoked (its code is logged), and
+  the fixture window is cleared so the card flips to "waiting for frames".
+- `275-link-no-receivers-graphite.png` — the receiver entries are removed: the
+  panel says "No running receivers" and keeps the sender card.
+- `276-link-empty-graphite.png` — fixture cleared: the empty state.
+
+The run logs `[verify] link …` with `StatsBridge::linkReport()`
+(`fixture`, `senders`, `receivers`, `resets`, each sender's codec/fps/target/state
+and each receiver's samples/loss/late/p95/decodes/health/window) before and after
+the reset. The verify fixture is installed and cleared only by `--verify`; the
+normal shell never calls `setLinkFixtureJson`.
 
 ## Multiview and projector panel (configuration preview)
 
@@ -1942,8 +2055,8 @@ tab of the **Properties** group. The default layout keeps Properties current;
 envelope to **schema v6** (thirteen panels); the engine-backed Controls/Mixer
 step bumped it again to **schema v7** (same manifest, new generation), the
 Filters tab to **schema v8** (fourteen panels), the Multiview dock to
-**schema v9** (fifteen panels), and the Vertical canvas dock to **schema v10**
-(sixteen panels).
+**schema v9** (fifteen panels), the Vertical canvas dock to **schema v10**
+(sixteen panels), and the Ferrous Link dock to **schema v11** (seventeen panels).
 
 `Vst3Panel.qml` owns the picker/scan UI, the parameter list, the program
 selector, state save/load and the editor placeholder. The C++ side is split in
@@ -4166,7 +4279,7 @@ ui-qt/
   tiktokchatmodel.h/.cpp   bounded QAbstractListModel (400 rows) for the room feed
   Theme.qml                pragma Singleton, three palettes, glass levels, tokens
   GlassBackdrop.qml        cached Canvas bg + 3 static Glass blobs
-  Main.qml                 1440x860 window, KDDW DockingArea + sixteen docks, default layout,
+  Main.qml                 1440x860 window, KDDW DockingArea + seventeen docks, default layout,
                            save/restore/reset, preview-mode switch, verify runs
   Toolbar.qml              brand, scene, theme/glass, layout save/restore/reset, chips
   ScenesPanel.qml          engine scene list, add/remove/rename/drag-reorder
@@ -4239,6 +4352,8 @@ ui-qt/
   SettingsListField.qml    generated list records (destinations/hotkeys/links)
   SettingsDragSpin.qml     int/float editor with min/max/step/unit
   StatsPanel.qml           Stats dock: grouped engine readouts, bars, output table
+  LinkPanel.qml            Ferrous Link dock: senders (target/codec/fps/bitrate/state),
+                           running receiver quality (‰, no-data), per-receiver Reset
   PerformancePanel.qml     Performance dock: 30 s graphs, stage costs, encoder card
   FerrousButton.qml        flat button with HoverHandler + 90 ms animation
   TabBtn.qml               underline tab delegate
@@ -4339,6 +4454,12 @@ ui-qt/
   release event, so a Hold pad cannot stop on key release yet; there is still
   no file picker. See “Soundboard dock (stub audio)” for the FFI hook. The dock
   is closed by default and reopened from View → Soundboard.
+- **Ferrous Link reset and receiver lifetime.** The Link dock's Reset clears the
+  receiver's quality window, not its lifetime counters or the sender's; a reset
+  receiver reads "waiting for frames" until the next window fills. Receiver rows
+  exist only while the engine has a running receiver, and `LinkQuality` has no
+  RTT/latency field, so there is no selected-receiver RTT line (KI-31). Sender
+  codec/fps come from the saved settings document, not the runtime snapshot.
 - **TikTok needs both DLLs.** `TikTokBridge` loads `ferrous_tiktok_ffi.dll`
   dynamically; without it the two docks show “TikTok bridge unavailable” and
   nothing else changes. Sign-in needs Streamlabs in the browser, the room feed

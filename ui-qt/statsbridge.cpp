@@ -81,6 +81,36 @@ QString statusForFraction(double fraction, double warnAt, double badAt)
     return QStringLiteral("ok");
 }
 
+// Link health bands (docs: ui-qt/README.md "Ferrous Link panel"). A window
+// with no samples is "no data", never "good"; decode is only considered when
+// the window actually carries decode times (`decodes > 0`).
+constexpr int kLinkGoodLossPermille = 1;
+constexpr int kLinkWarnLossPermille = 10;
+constexpr int kLinkGoodLatePermille = 1;
+constexpr int kLinkWarnLatePermille = 10;
+constexpr double kLinkGoodDecodeP95Ms = 30.0;
+constexpr double kLinkWarnDecodeP95Ms = 60.0;
+
+QString formatKbps(double kbps)
+{
+    if (!(kbps > 0.0))
+        return QStringLiteral("—");
+    if (kbps >= 1000.0)
+        return QStringLiteral("%1 Mbps").arg(kbps / 1000.0, 0, 'f', 1);
+    return QStringLiteral("%1 kbps").arg(kbps, 0, 'f', 0);
+}
+
+// Scene item ids arrive as JSON numbers; a name may be a string. Never print
+// "0" for an absent id.
+QString jsonScalarText(const QJsonValue &value)
+{
+    if (value.isString())
+        return value.toString();
+    if (value.isDouble())
+        return QString::number(static_cast<qulonglong>(value.toDouble()));
+    return QString();
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -387,6 +417,246 @@ void OutputRowModel::setRows(const QVector<Row> &rows)
 }
 
 // ---------------------------------------------------------------------------
+// LinkSenderModel
+// ---------------------------------------------------------------------------
+
+LinkSenderModel::LinkSenderModel(QObject *parent)
+    : QAbstractListModel(parent)
+{
+}
+
+int LinkSenderModel::rowCount(const QModelIndex &parent) const
+{
+    return parent.isValid() ? 0 : m_rows.size();
+}
+
+QVariant LinkSenderModel::data(const QModelIndex &index, int role) const
+{
+    if (!index.isValid() || index.row() < 0 || index.row() >= m_rows.size())
+        return {};
+    const Row &row = m_rows.at(index.row());
+    switch (role) {
+    case SenderIdRole: return row.id;
+    case SenderNameRole: return row.name;
+    case EndpointRole: return row.endpoint;
+    case TargetRole: return row.target;
+    case CodecRole: return row.codec;
+    case FpsRole: return row.fps;
+    case BitrateRole: return row.bitrate;
+    case ClientsRole: return row.clients;
+    case DroppedRole: return row.dropped;
+    case SkippedRole: return row.skipped;
+    case SenderStateRole: return row.stateText;
+    case SenderActiveRole: return row.active;
+    default: return {};
+    }
+}
+
+QHash<int, QByteArray> LinkSenderModel::roleNames() const
+{
+    return {
+        {SenderIdRole, "senderId"},
+        {SenderNameRole, "senderName"},
+        {EndpointRole, "endpoint"},
+        {TargetRole, "target"},
+        {CodecRole, "codec"},
+        {FpsRole, "fps"},
+        {BitrateRole, "bitrate"},
+        {ClientsRole, "clients"},
+        {DroppedRole, "dropped"},
+        {SkippedRole, "skipped"},
+        {SenderStateRole, "senderState"},
+        {SenderActiveRole, "senderActive"},
+    };
+}
+
+void LinkSenderModel::setRows(const QVector<Row> &rows)
+{
+    bool sameIds = rows.size() == m_rows.size();
+    if (sameIds) {
+        for (int i = 0; i < rows.size(); ++i) {
+            if (rows.at(i).id != m_rows.at(i).id) {
+                sameIds = false;
+                break;
+            }
+        }
+    }
+    if (!sameIds) {
+        beginResetModel();
+        m_rows = rows;
+        endResetModel();
+        return;
+    }
+    for (int i = 0; i < rows.size(); ++i) {
+        const Row &next = rows.at(i);
+        Row &current = m_rows[i];
+        const bool changed = current.name != next.name || current.endpoint != next.endpoint
+                             || current.target != next.target || current.codec != next.codec
+                             || current.fps != next.fps || current.bitrate != next.bitrate
+                             || current.clients != next.clients || current.dropped != next.dropped
+                             || current.skipped != next.skipped
+                             || current.stateText != next.stateText
+                             || current.active != next.active;
+        if (!changed)
+            continue;
+        current = next;
+        const QModelIndex modelIndex = index(i, 0);
+        emit dataChanged(modelIndex, modelIndex, {SenderNameRole, EndpointRole, TargetRole,
+                                                  CodecRole, FpsRole, BitrateRole, ClientsRole,
+                                                  DroppedRole, SkippedRole, SenderStateRole,
+                                                  SenderActiveRole});
+    }
+}
+
+// ---------------------------------------------------------------------------
+// LinkReceiverModel
+// ---------------------------------------------------------------------------
+
+LinkReceiverModel::LinkReceiverModel(QObject *parent)
+    : QAbstractListModel(parent)
+{
+}
+
+int LinkReceiverModel::rowCount(const QModelIndex &parent) const
+{
+    return parent.isValid() ? 0 : m_rows.size();
+}
+
+QVariant LinkReceiverModel::data(const QModelIndex &index, int role) const
+{
+    if (!index.isValid() || index.row() < 0 || index.row() >= m_rows.size())
+        return {};
+    const Row &row = m_rows.at(index.row());
+    switch (role) {
+    case ReceiverIdRole: return row.id;
+    case ReceiverNameRole: return row.name;
+    case SenderRole: return row.sender;
+    case HealthRole: return row.health;
+    case HealthTextRole: return row.healthText;
+    case JitterP95Role: return row.jitterP95;
+    case JitterStdRole: return row.jitterStd;
+    case LossPermilleRole: return row.lossPermille;
+    case LatePermilleRole: return row.latePermille;
+    case DecodeP50Role: return row.decodeP50;
+    case DecodeP95Role: return row.decodeP95;
+    case DecodeP99Role: return row.decodeP99;
+    case ReorderedRole: return QVariant::fromValue(row.reordered);
+    case WindowMsRole: return row.windowMs;
+    case SamplesRole: return row.samples;
+    case DisplayedRole: return row.displayed;
+    case DecodesRole: return row.decodes;
+    case HasDataRole: return row.hasData;
+    case JitterTextRole: return row.jitterText;
+    case RatesTextRole: return row.ratesText;
+    case DecodeTextRole: return row.decodeText;
+    case WindowTextRole: return row.windowText;
+    default: return {};
+    }
+}
+
+QHash<int, QByteArray> LinkReceiverModel::roleNames() const
+{
+    return {
+        {ReceiverIdRole, "receiverId"},
+        {ReceiverNameRole, "receiverName"},
+        {SenderRole, "sender"},
+        {HealthRole, "health"},
+        {HealthTextRole, "healthText"},
+        {JitterP95Role, "jitterP95"},
+        {JitterStdRole, "jitterStd"},
+        {LossPermilleRole, "lossPermille"},
+        {LatePermilleRole, "latePermille"},
+        {DecodeP50Role, "decodeP50"},
+        {DecodeP95Role, "decodeP95"},
+        {DecodeP99Role, "decodeP99"},
+        {ReorderedRole, "reordered"},
+        {WindowMsRole, "windowMs"},
+        {SamplesRole, "samples"},
+        {DisplayedRole, "displayed"},
+        {DecodesRole, "decodes"},
+        {HasDataRole, "hasData"},
+        {JitterTextRole, "jitterText"},
+        {RatesTextRole, "ratesText"},
+        {DecodeTextRole, "decodeText"},
+        {WindowTextRole, "windowText"},
+    };
+}
+
+void LinkReceiverModel::setRows(const QVector<Row> &rows)
+{
+    bool sameIds = rows.size() == m_rows.size();
+    if (sameIds) {
+        for (int i = 0; i < rows.size(); ++i) {
+            if (rows.at(i).id != m_rows.at(i).id) {
+                sameIds = false;
+                break;
+            }
+        }
+    }
+    if (!sameIds) {
+        beginResetModel();
+        m_rows = rows;
+        endResetModel();
+        return;
+    }
+    for (int i = 0; i < rows.size(); ++i) {
+        const Row &next = rows.at(i);
+        Row &current = m_rows[i];
+        const bool changed =
+            current.name != next.name || current.sender != next.sender
+            || current.jitterP95 != next.jitterP95 || current.jitterStd != next.jitterStd
+            || current.lossPermille != next.lossPermille
+            || current.latePermille != next.latePermille
+            || current.decodeP50 != next.decodeP50 || current.decodeP95 != next.decodeP95
+            || current.decodeP99 != next.decodeP99 || current.reordered != next.reordered
+            || current.windowMs != next.windowMs || current.samples != next.samples
+            || current.displayed != next.displayed || current.decodes != next.decodes
+            || current.hasData != next.hasData || current.health != next.health
+            || current.jitterText != next.jitterText || current.ratesText != next.ratesText
+            || current.decodeText != next.decodeText || current.windowText != next.windowText;
+        if (!changed)
+            continue;
+        current = next;
+        const QModelIndex modelIndex = index(i, 0);
+        emit dataChanged(modelIndex, modelIndex);
+    }
+}
+
+void LinkReceiverModel::clearWindows(const QString &idOrName)
+{
+    bool any = false;
+    for (int i = 0; i < m_rows.size(); ++i) {
+        Row &row = m_rows[i];
+        if (row.id != idOrName && row.name != idOrName)
+            continue;
+        row.jitterP95 = 0.0;
+        row.jitterStd = 0.0;
+        row.lossPermille = 0;
+        row.latePermille = 0;
+        row.decodeP50 = 0.0;
+        row.decodeP95 = 0.0;
+        row.decodeP99 = 0.0;
+        row.reordered = 0;
+        row.windowMs = 0.0;
+        row.samples = 0;
+        row.displayed = 0;
+        row.decodes = 0;
+        row.hasData = false;
+        row.health = QStringLiteral("nodata");
+        row.healthText = QStringLiteral("No data");
+        row.jitterText = QStringLiteral("—");
+        row.ratesText = QStringLiteral("—");
+        row.decodeText = QStringLiteral("—");
+        row.windowText = QStringLiteral("0 samples · waiting for frames");
+        const QModelIndex modelIndex = index(i, 0);
+        emit dataChanged(modelIndex, modelIndex);
+        any = true;
+    }
+    if (any)
+        qInfo() << "[link] quality window cleared for" << idOrName;
+}
+
+// ---------------------------------------------------------------------------
 // StageCostModel
 // ---------------------------------------------------------------------------
 
@@ -522,6 +792,8 @@ StatsBridge::StatsBridge(EngineBridge *engine, QObject *parent)
     m_groups->refreshVisibility();
 
     m_outputs = new OutputRowModel(this);
+    m_linkSenders = new LinkSenderModel(this);
+    m_linkReceivers = new LinkReceiverModel(this);
     m_stageCosts = new StageCostModel(false, this);
     m_topStages = new StageCostModel(true, this);
 
@@ -719,6 +991,229 @@ void StatsBridge::setStoragePath(const QString &iniPath)
     emit visibleStatsChanged();
 }
 
+// ---------------------------------------------------------------------------
+// Ferrous Link dock
+// ---------------------------------------------------------------------------
+
+int StatsBridge::linkSenderCount() const
+{
+    return m_linkSenders->count();
+}
+
+int StatsBridge::linkReceiverCount() const
+{
+    return m_linkReceivers->count();
+}
+
+QString StatsBridge::linkSummaryText() const
+{
+    const int senders = linkSenderCount();
+    const int receivers = linkReceiverCount();
+    if (senders == 0 && receivers == 0)
+        return QStringLiteral("No Link");
+    QStringList parts;
+    if (senders > 0)
+        parts << (senders == 1 ? QStringLiteral("1 sender")
+                               : QStringLiteral("%1 senders").arg(senders));
+    if (receivers > 0)
+        parts << (receivers == 1 ? QStringLiteral("1 receiver")
+                                 : QStringLiteral("%1 receivers").arg(receivers));
+    return parts.join(QStringLiteral(" · "));
+}
+
+QString StatsBridge::linkHealthThresholdsText() const
+{
+    return QStringLiteral("Health uses loss, late and decode p95 only: good ≤ %1‰ loss, "
+                          "≤ %2‰ late and decode p95 ≤ %3 ms; warn up to %4‰ / %5‰ / "
+                          "%6 ms; poor beyond that. A window with no samples is no data, "
+                          "not a perfect link.")
+        .arg(kLinkGoodLossPermille)
+        .arg(kLinkGoodLatePermille)
+        .arg(kLinkGoodDecodeP95Ms, 0, 'f', 0)
+        .arg(kLinkWarnLossPermille)
+        .arg(kLinkWarnLatePermille)
+        .arg(kLinkWarnDecodeP95Ms, 0, 'f', 0);
+}
+
+void StatsBridge::refreshLinkSettings()
+{
+    if (m_linkSettingsFixtureActive) {
+        updateLinkRows();
+        return;
+    }
+    if (m_engine == nullptr)
+        return;
+    const QString json = m_engine->settingsJson();
+    if (json.isEmpty())
+        return;
+    const QJsonObject root = parseObject(json);
+    // An engine that is still starting returns no settings document; keep the
+    // last join rather than turning every codec into "not in saved settings".
+    if (root.isEmpty() || !root.contains(QStringLiteral("links")))
+        return;
+    parseLinkConfigs(root.value(QStringLiteral("links")).toArray());
+}
+
+bool StatsBridge::resetLinkQuality(const QString &sourceId, const QString &name)
+{
+    const QString query = !sourceId.isEmpty() ? sourceId : name;
+    if (query.isEmpty()) {
+        m_lastLinkResetText = QStringLiteral("Reset failed: no receiver id or name");
+        emit linkChanged();
+        return false;
+    }
+
+    qint32 code = FERROUS_E_NOT_RUNNING;
+    if (m_engine != nullptr)
+        code = m_engine->linkQualityReset(query);
+    ++m_linkResetCalls;
+    const bool exportOk = code == FERROUS_OK;
+
+    bool fixtureCleared = false;
+    if (m_linkFixtureActive) {
+        // The verify fixture is the receiver in this run: clear its quality
+        // window exactly as the engine would, so the UI evidence is real.
+        for (int i = 0; i < m_linkFixture.size(); ++i) {
+            QJsonObject object = m_linkFixture.at(i).toObject();
+            if (object.value(QStringLiteral("role")).toString()
+                != QLatin1String("receiver")) {
+                continue;
+            }
+            const QString id =
+                jsonScalarText(object.value(QStringLiteral("source_id")));
+            const QString entryName = object.value(QStringLiteral("name")).toString();
+            const bool match = (!sourceId.isEmpty() && id == sourceId)
+                               || (!name.isEmpty() && entryName == name);
+            if (!match)
+                continue;
+            QJsonObject quality =
+                object.value(QStringLiteral("receiver_quality")).toObject();
+            quality.insert(QStringLiteral("jitter_ms_p95"), 0.0);
+            quality.insert(QStringLiteral("jitter_ms_std"), 0.0);
+            quality.insert(QStringLiteral("loss_permille"), 0);
+            quality.insert(QStringLiteral("late_permille"), 0);
+            quality.insert(QStringLiteral("decode_p50_ms"), 0.0);
+            quality.insert(QStringLiteral("decode_p95_ms"), 0.0);
+            quality.insert(QStringLiteral("decode_p99_ms"), 0.0);
+            quality.insert(QStringLiteral("reordered"), 0);
+            quality.insert(QStringLiteral("window_ms"), 0.0);
+            quality.insert(QStringLiteral("samples"), 0);
+            quality.insert(QStringLiteral("displayed"), 0);
+            quality.insert(QStringLiteral("decodes"), 0);
+            object.insert(QStringLiteral("receiver_quality"), quality);
+            m_linkFixture.replace(i, object);
+            fixtureCleared = true;
+        }
+        if (fixtureCleared)
+            parseLinkEntries(m_linkFixture);
+    } else if (exportOk) {
+        // The engine cleared the window; reflect that immediately instead of
+        // drawing the previous sample for up to one output poll.
+        m_linkReceivers->clearWindows(query);
+    }
+
+    const QString display = name.isEmpty() ? sourceId : name;
+    QString exportText;
+    if (exportOk) {
+        exportText = QStringLiteral("export ok");
+    } else {
+        exportText = QStringLiteral("export %1").arg(EngineBridge::codeName(code));
+        if (m_engine != nullptr) {
+            const QString error = m_engine->ffiError();
+            if (!error.isEmpty() && error != QLatin1String("no error"))
+                exportText += QStringLiteral(" (%1)").arg(error);
+        }
+    }
+    m_lastLinkResetText =
+        QStringLiteral("%1: %2 · %3")
+            .arg(display,
+                 (exportOk || fixtureCleared) ? QStringLiteral("window cleared")
+                                              : QStringLiteral("window not cleared"),
+                 exportText);
+    qInfo().noquote() << "[link] reset" << display << "| export:" << code
+                      << "| fixture cleared:" << fixtureCleared;
+    emit linkChanged();
+    return exportOk || fixtureCleared;
+}
+
+void StatsBridge::setLinkFixtureJson(const QString &json)
+{
+    const QJsonDocument document = QJsonDocument::fromJson(json.toUtf8());
+    QJsonArray entries;
+    if (document.isArray()) {
+        entries = document.array();
+    } else if (document.isObject()) {
+        const QJsonObject root = document.object();
+        entries = root.value(QStringLiteral("link")).toArray();
+        if (root.contains(QStringLiteral("links"))) {
+            m_linkSettingsFixtureActive = true;
+            parseLinkConfigs(root.value(QStringLiteral("links")).toArray());
+        }
+    }
+    m_linkFixture = entries;
+    m_linkFixtureActive = true;
+    parseLinkEntries(entries);
+    qInfo().noquote() << "[link] verify fixture installed |" << linkReport();
+}
+
+void StatsBridge::clearLinkFixture()
+{
+    m_linkFixture = QJsonArray();
+    m_linkFixtureActive = false;
+    m_linkSettingsFixtureActive = false;
+    m_linkConfigs.clear();
+    m_links.clear();
+    m_linkSenders->setRows({});
+    m_linkReceivers->setRows({});
+    m_lastLinkResetText.clear();
+    emit linkChanged();
+    qInfo().noquote() << "[link] verify fixture cleared";
+}
+
+QString StatsBridge::linkReport()
+{
+    QStringList parts;
+    parts << QStringLiteral("fixture=%1").arg(m_linkFixtureActive ? 1 : 0);
+    parts << QStringLiteral("senders=%1").arg(linkSenderCount());
+    parts << QStringLiteral("receivers=%1").arg(linkReceiverCount());
+    parts << QStringLiteral("resets=%1").arg(m_linkResetCalls);
+    parts << QStringLiteral("summary=%1").arg(linkSummaryText());
+
+    const QVector<LinkSenderModel::Row> &senders = m_linkSenders->rows();
+    for (int i = 0; i < senders.size(); ++i) {
+        const LinkSenderModel::Row &row = senders.at(i);
+        parts << QStringLiteral("sender[%1]=%2 port=%3 clients=%4 bitrate=%5 codec=%6 "
+                                "fps=%7 target=%8 state=%9")
+                     .arg(i)
+                     .arg(row.name, row.endpoint)
+                     .arg(row.clients)
+                     .arg(row.bitrate)
+                     .arg(row.codec)
+                     .arg(row.fps)
+                     .arg(row.target)
+                     .arg(row.stateText);
+    }
+
+    const QVector<LinkReceiverModel::Row> &receivers = m_linkReceivers->rows();
+    for (int i = 0; i < receivers.size(); ++i) {
+        const LinkReceiverModel::Row &row = receivers.at(i);
+        parts << QStringLiteral("receiver[%1]=%2 name=%3 sender=%4 samples=%5 loss=%6 "
+                                "late=%7 p95=%8 decodes=%9 health=%10 window=%11ms "
+                                "reordered=%12")
+                     .arg(i)
+                     .arg(row.id, row.name, row.sender)
+                     .arg(row.samples)
+                     .arg(row.lossPermille)
+                     .arg(row.latePermille)
+                     .arg(row.decodeP95, 0, 'f', 2)
+                     .arg(row.decodes)
+                     .arg(row.health)
+                     .arg(row.windowMs, 0, 'f', 0)
+                     .arg(row.reordered);
+    }
+    return parts.join(QStringLiteral(" | "));
+}
+
 QString StatsBridge::verifyReport()
 {
     QStringList parts;
@@ -832,6 +1327,10 @@ void StatsBridge::onEngineStatusChanged()
             m_outputSlots.insert(id, OutputSlot{});
         }
         m_links.clear();
+        m_linkConfigs.clear();
+        m_linkSenders->setRows({});
+        m_linkReceivers->setRows({});
+        m_lastLinkResetText.clear();
         m_destinations.clear();
         m_engineState.clear();
         m_monitorApplied = false;
@@ -840,9 +1339,15 @@ void StatsBridge::onEngineStatusChanged()
         m_gpuTimestampsBusyLogged = false;
         updateStatRows();
         updateOutputRows();
+        emit linkChanged();
     }
     updateSampling();
     updateStatus();
+    // A dock that was already open when the process started (a saved layout)
+    // missed its on-open settings read because the engine was still loading;
+    // retry the join on engine state changes while it is visible.
+    if (m_visibleDocks.contains(QStringLiteral("link")) && m_linkConfigs.isEmpty())
+        refreshLinkSettings();
 }
 
 void StatsBridge::resetSamples()
@@ -1226,11 +1731,80 @@ void StatsBridge::parseOutputs(const QJsonObject &root)
     m_outputSlots.insert(QStringLiteral("replay"), slot("replay"));
     m_outputSlots.insert(QStringLiteral("vcam"), slot("vcam"));
 
-    QVector<LinkSlot> links;
-    const QJsonArray array = root.value(QStringLiteral("link")).toArray();
-    links.reserve(array.size());
+    // The verify fixture goes through the same parser; the live 1 Hz snapshot
+    // is the normal source.
+    parseLinkEntries(m_linkFixtureActive ? m_linkFixture
+                                        : root.value(QStringLiteral("link")).toArray());
+}
+
+void StatsBridge::parseLinkEntries(const QJsonArray &array)
+{
+    QVector<LinkSlot> senders;
+    QVector<LinkReceiverModel::Row> receivers;
+    senders.reserve(array.size());
+    receivers.reserve(array.size());
+
     for (const QJsonValue &value : array) {
         const QJsonObject object = value.toObject();
+        if (object.isEmpty())
+            continue;
+        // Receivers are additive entries (`role`); a sender never has one.
+        if (object.value(QStringLiteral("role")).toString() == QLatin1String("receiver")) {
+            const QJsonObject quality =
+                object.value(QStringLiteral("receiver_quality")).toObject();
+            LinkReceiverModel::Row row;
+            row.id = jsonScalarText(object.value(QStringLiteral("source_id")));
+            row.name = object.value(QStringLiteral("name")).toString();
+            row.sender = object.value(QStringLiteral("sender")).toString();
+            row.jitterP95 = quality.value(QStringLiteral("jitter_ms_p95")).toDouble();
+            row.jitterStd = quality.value(QStringLiteral("jitter_ms_std")).toDouble();
+            row.lossPermille = quality.value(QStringLiteral("loss_permille")).toInt();
+            row.latePermille = quality.value(QStringLiteral("late_permille")).toInt();
+            row.decodeP50 = quality.value(QStringLiteral("decode_p50_ms")).toDouble();
+            row.decodeP95 = quality.value(QStringLiteral("decode_p95_ms")).toDouble();
+            row.decodeP99 = quality.value(QStringLiteral("decode_p99_ms")).toDouble();
+            row.reordered = u64Or(quality, "reordered");
+            row.windowMs = quality.value(QStringLiteral("window_ms")).toDouble();
+            row.samples = quality.value(QStringLiteral("samples")).toInt();
+            row.displayed = quality.value(QStringLiteral("displayed")).toInt();
+            row.decodes = quality.value(QStringLiteral("decodes")).toInt();
+            // `samples == 0` is "nothing measured yet", not a perfect link.
+            row.hasData = row.samples > 0;
+            row.health = linkHealth(row);
+            row.healthText = linkHealthText(row.health);
+            row.jitterText = row.hasData
+                                 ? QStringLiteral("%1 ms p95 · %2 ms std")
+                                       .arg(row.jitterP95, 0, 'f', 2)
+                                       .arg(row.jitterStd, 0, 'f', 2)
+                                 : QStringLiteral("—");
+            row.ratesText = row.hasData
+                                ? QStringLiteral("%1‰ loss · %2‰ late")
+                                      .arg(row.lossPermille)
+                                      .arg(row.latePermille)
+                                : QStringLiteral("—");
+            row.decodeText = row.hasData && row.decodes > 0
+                                 ? QStringLiteral("p50 %1 · p95 %2 · p99 %3 ms")
+                                       .arg(row.decodeP50, 0, 'f', 2)
+                                       .arg(row.decodeP95, 0, 'f', 2)
+                                       .arg(row.decodeP99, 0, 'f', 2)
+                                 : QStringLiteral("no decode times yet");
+            if (!row.hasData) {
+                row.windowText = QStringLiteral("0 samples · waiting for frames");
+            } else if (row.windowMs >= 1000.0) {
+                row.windowText = QStringLiteral("%1 s window · %2 samples · %3 reordered")
+                                     .arg(row.windowMs / 1000.0, 0, 'f', 2)
+                                     .arg(row.samples)
+                                     .arg(row.reordered);
+            } else {
+                row.windowText = QStringLiteral("%1 ms window · %2 samples · %3 reordered")
+                                     .arg(row.windowMs, 0, 'f', 0)
+                                     .arg(row.samples)
+                                     .arg(row.reordered);
+            }
+            receivers.append(row);
+            continue;
+        }
+
         LinkSlot link;
         link.name = object.value(QStringLiteral("name")).toString();
         link.port = object.value(QStringLiteral("port")).toInt();
@@ -1238,9 +1812,124 @@ void StatsBridge::parseOutputs(const QJsonObject &root)
         link.dropped = u64Or(object, "frames_dropped");
         link.skipped = u64Or(object, "frames_skipped");
         link.kbps = object.value(QStringLiteral("kbps")).toDouble();
-        links.append(link);
+        if (!link.name.isEmpty())
+            senders.append(link);
     }
-    m_links = links;
+
+    m_links = senders;
+    m_linkReceivers->setRows(receivers);
+    updateLinkRows();
+}
+
+void StatsBridge::parseLinkConfigs(const QJsonArray &links)
+{
+    QHash<QString, LinkConfig> configs;
+    for (const QJsonValue &value : links) {
+        const QJsonObject object = value.toObject();
+        LinkConfig config;
+        config.name = object.value(QStringLiteral("name")).toString();
+        if (config.name.isEmpty())
+            continue;
+
+        const QJsonObject target = object.value(QStringLiteral("target")).toObject();
+        const QString kind = target.value(QStringLiteral("kind")).toString();
+        if (kind == QLatin1String("scene"))
+            config.target = QStringLiteral("Scene \"%1\"")
+                                .arg(target.value(QStringLiteral("name")).toString());
+        else if (kind == QLatin1String("source"))
+            config.target = QStringLiteral("Source \"%1\"")
+                                .arg(target.value(QStringLiteral("name")).toString());
+        else
+            config.target = QStringLiteral("Program");
+
+        const QJsonObject codec = object.value(QStringLiteral("codec")).toObject();
+        const QString codecId = codec.value(QStringLiteral("codec")).toString();
+        if (codecId == QLatin1String("jpeg")) {
+            config.codec = QStringLiteral("JPEG %1")
+                               .arg(codec.value(QStringLiteral("quality")).toInt());
+            if (codec.value(QStringLiteral("full_chroma")).toBool())
+                config.codec += QStringLiteral(" · 4:4:4");
+        } else if (codecId == QLatin1String("lossless")) {
+            config.codec = QStringLiteral("Lossless");
+        } else if (codecId == QLatin1String("hardware")) {
+            const QString encoder = codec.value(QStringLiteral("encoder")).toString();
+            config.codec = encoder.isEmpty() ? QStringLiteral("Hardware")
+                                             : QStringLiteral("HW %1").arg(encoder);
+        } else {
+            config.codec = QStringLiteral("—");
+        }
+
+        const int fps = object.value(QStringLiteral("fps")).toInt();
+        config.fps = fps > 0 ? QStringLiteral("%1 fps").arg(fps)
+                             : QStringLiteral("canvas fps");
+        configs.insert(config.name, config);
+    }
+    m_linkConfigs = configs;
+    updateLinkRows();
+    emit linkChanged();
+}
+
+void StatsBridge::updateLinkRows()
+{
+    QVector<LinkSenderModel::Row> rows;
+    rows.reserve(m_links.size());
+    for (const LinkSlot &link : m_links) {
+        LinkSenderModel::Row row;
+        row.id = QStringLiteral("link:") + link.name + QLatin1Char(':')
+                 + QString::number(link.port);
+        row.name = link.name;
+        row.endpoint = QStringLiteral("port %1").arg(link.port);
+        const auto config = m_linkConfigs.constFind(link.name);
+        if (config != m_linkConfigs.constEnd()) {
+            row.target = config->target;
+            row.codec = config->codec;
+            row.fps = config->fps;
+        } else {
+            // The runtime snapshot has no codec/fps; do not invent them.
+            row.target = QStringLiteral("—");
+            row.codec = QStringLiteral("not in saved settings");
+            row.fps = QStringLiteral("—");
+        }
+        row.bitrate = formatKbps(link.kbps);
+        row.clients = link.clients == 1 ? QStringLiteral("1 client")
+                                        : QStringLiteral("%1 clients").arg(link.clients);
+        row.dropped = QStringLiteral("%1 dropped").arg(link.dropped);
+        row.skipped = QStringLiteral("%1 skipped").arg(link.skipped);
+        row.active = link.clients > 0;
+        row.stateText = row.active ? QStringLiteral("LIVE") : QStringLiteral("IDLE");
+        rows.append(row);
+    }
+    m_linkSenders->setRows(rows);
+    emit linkChanged();
+}
+
+QString StatsBridge::linkHealth(const LinkReceiverModel::Row &row)
+{
+    if (!row.hasData)
+        return QStringLiteral("nodata");
+    // Only measures that exist can make a link bad: a hardware stream may have
+    // no decode times, and then decode cannot downgrade it.
+    const bool hasDecode = row.decodes > 0;
+    if (row.lossPermille > kLinkWarnLossPermille || row.latePermille > kLinkWarnLatePermille
+        || (hasDecode && row.decodeP95 > kLinkWarnDecodeP95Ms)) {
+        return QStringLiteral("bad");
+    }
+    if (row.lossPermille > kLinkGoodLossPermille || row.latePermille > kLinkGoodLatePermille
+        || (hasDecode && row.decodeP95 > kLinkGoodDecodeP95Ms)) {
+        return QStringLiteral("warn");
+    }
+    return QStringLiteral("ok");
+}
+
+QString StatsBridge::linkHealthText(const QString &health)
+{
+    if (health == QLatin1String("ok"))
+        return QStringLiteral("Good");
+    if (health == QLatin1String("warn"))
+        return QStringLiteral("Warn");
+    if (health == QLatin1String("bad"))
+        return QStringLiteral("Poor");
+    return QStringLiteral("No data");
 }
 
 void StatsBridge::pushSample(const Sample &sample)

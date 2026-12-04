@@ -161,6 +161,7 @@ set(FERROUS_QML_FILES
     HotkeyListField.qml
     SettingsDragSpin.qml
     StatsPanel.qml
+    LinkPanel.qml
     PerformancePanel.qml
     ChannelStrip.qml
     StatusBar.qml

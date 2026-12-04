@@ -32,11 +32,11 @@
 namespace {
 
 constexpr const char *kSchema = "ferrous.dock-layout";
-// v10: the Vertical canvas editor (`vertical`) joins the workspace as a closed
-// tab beside Multiview; the manifest is now sixteen ids. A v9 (or older) file
+// v11: the Ferrous Link panel (`link`) joins the workspace as a closed tab in
+// the Stats group; the manifest is now seventeen ids. A v10 (or older) file
 // cannot name the new dock, so it is refused before LayoutSaver sees it and the
 // default layout wins.
-constexpr int kSchemaVersion = 10;
+constexpr int kSchemaVersion = 11;
 constexpr const char *kMainWindowName = "FerrousMain";
 
 QString kddwVersion()
@@ -62,6 +62,8 @@ QString dockTitle(const QString &name)
         return QStringLiteral("Stats");
     if (name == QStringLiteral("performance"))
         return QStringLiteral("Performance");
+    if (name == QStringLiteral("link"))
+        return QStringLiteral("Ferrous Link");
     if (name == QStringLiteral("browser"))
         return QStringLiteral("Browser");
     if (name == QStringLiteral("soundboard"))
@@ -108,10 +110,11 @@ QStringList DockLayoutController::panelNames()
              QStringLiteral("preview"), QStringLiteral("controls"),
              QStringLiteral("properties"), QStringLiteral("mixer"),
              QStringLiteral("stats"), QStringLiteral("performance"),
-             QStringLiteral("browser"), QStringLiteral("soundboard"),
-             QStringLiteral("tiktok"), QStringLiteral("tiktok-chat"),
-             QStringLiteral("vst3"), QStringLiteral("filters"),
-             QStringLiteral("multiview"), QStringLiteral("vertical") };
+             QStringLiteral("link"), QStringLiteral("browser"),
+             QStringLiteral("soundboard"), QStringLiteral("tiktok"),
+             QStringLiteral("tiktok-chat"), QStringLiteral("vst3"),
+             QStringLiteral("filters"), QStringLiteral("multiview"),
+             QStringLiteral("vertical") };
 }
 
 QString DockLayoutController::panelTitle(const QString &name)
@@ -333,10 +336,10 @@ bool DockLayoutController::validateEnvelope(const QJsonObject &envelope, QString
             return false;
     }
 
-    // The Ferrous manifest is canonical: all sixteen panels must be present and
+    // The Ferrous manifest is canonical: all seventeen panels must be present and
     // uniquely described. Closed-by-default docks (Browser, Soundboard, TikTok
-    // LIVE, TikTok LIVE Chat, Multiview, Vertical) still appear with
-    // `open: false`; that is the closed-dock entry for this schema.
+    // LIVE, TikTok LIVE Chat, Multiview, Vertical, Ferrous Link) still appear
+    // with `open: false`; that is the closed-dock entry for this schema.
     const QJsonArray panels = envelope.value("workspace").toObject().value("panels").toArray();
     if (panels.size() != manifest.size())
         return fail(QStringLiteral("workspace manifest has %1 panels, expected %2")
