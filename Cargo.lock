@@ -1959,6 +1959,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrous-hotkeys-ffi"
+version = "1.1.6"
+dependencies = [
+ "ferrous-core",
+ "global-hotkey",
+ "keyboard-types",
+ "log",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ferrous-link"
 version = "1.1.6"
 dependencies = [
