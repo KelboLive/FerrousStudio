@@ -95,9 +95,17 @@ timeout (checked in `types_old_host_error`). A host that never answers is `timeo
 
 - **No `ferrous_obs_properties_json` / `ferrous_obs_click_property`.** The settings form needs them (§2.6);
   you scoped Deliverable 1 to the type list.
-- **No change to M1.** An OBS outside 30-32 is a deterministic failure, but the host's error is treated
-  like any start failure, so M1 will spend 5 starts (0.5+1+2+4+8 s) before giving up. Short-circuiting
-  that is an engine change.
+- **M1 and an unsupported OBS: fixed (2026-12-04).** An OBS outside 30-32 is a deterministic failure and
+  the host says so before libobs starts (`libobs X isn't supported (OBS 30 to 32 are)`), so the source
+  worker (`crates/ferrous-capture/src/obs.rs`) classifies that one error as **permanent**: one host
+  start, one event carrying the host's text, no backoff and no further starts. The source stays in
+  `failed` and `ferrous_source_retry` still works — it starts the budget over, because the user may have
+  installed a supported OBS. Every other failure (crash, timeout, missing plugin, silent host) keeps the
+  0.5+1+2+4+8 s path unchanged. The status keeps the `host failed` stem, so §2.4's `failed`/`canRetry`
+  classification and the Retry button apply as written. Evidence, with a stand-in host that counts
+  starts (`crates/ferrous-capture/tests/obs_permanent.rs`): `unsupported` gives 1 start and 1 event in
+  2.5 s, `crash` still gives the first host plus 5 restarts over 18.6 s, and a retry after the permanent
+  failure gives exactly 1 more start.
 - **No header edit**, as above.
 
 ### 1.6 Tests (all unverified here)
@@ -226,7 +234,7 @@ Row = chip + tooltip (the engine's text). Banner = Properties, above the fields.
 |---|---|---|---|---|
 | **Host missing** | `error`: "ferrous-obs-host is missing next to Ferrous Studio" | same text + the path checked | none | `not_found` / `host_missing`, the path, "copy the host beside the app or set FERROUS_OBS_HOST"; entry disabled |
 | **OBS missing** | `error`: "OBS Studio isn't installed (OBS plugin sources run on its libobs)" | same | none | `not_found` / `obs_missing`; lists the places tried |
-| **OBS outside 30-32** | `restarting N/5`, then `failed` (M1 spends all 5 starts) | the host's "libobs X isn't supported (OBS 30 to 32 are)" | on `failed` only | `error` / `unsupported_obs` with the version; entry disabled |
+| **OBS outside 30-32** | `failed` at once (one start, no `restarting` state) | the host's "libobs X isn't supported (OBS 30 to 32 are)" | on `failed`, and it works: the retry starts the host again with a full budget | `error` / `unsupported_obs` with the version; entry disabled |
 | **Plugin crash** | `restarting N/5` (picture held 5 s, then the slate) | "OBS plugin <id>: host restarting (attempt N/5), next in X s" | disabled while restarting; enabled on `failed` | unaffected |
 | **Host alive but silent** | `silent`, picture frozen | the silent text | none | unaffected |
 | **Timeout** (`Create`/`Properties`/`Update`/`Click` 10 s, `Ready` 30 s) | `starting` or `restarting`, then M1 | the failure text | as M1 | a list timeout is `error` / `timeout` with Refresh |
@@ -347,8 +355,7 @@ Fixtures, so the shell never needs OBS for the state cases:
    touch the model and every saved collection.
 2. **Frozen picture vs slate for a silent host:** I only added text. Changing the picture is an engine
    call (it touches the held-frame logic).
-3. **M1 and an unsupported OBS:** five pointless host starts before giving up (§1.5). Worth a
-   short-circuit in the engine?
+3. **M1 and an unsupported OBS:** answered — no engine change; the source worker short-circuits it (§1.5).
 4. **Catalog `editor:"obs_properties"` key** for slice 2, versus a second bridge-owned kind table. I chose
    the key.
 5. **Registry lookup for `obs_dir()`:** skipped; say if you want it and can confirm the keys.

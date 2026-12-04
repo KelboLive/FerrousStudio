@@ -14,7 +14,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use ferrous_core::{SourceConfig, VideoFrame};
-use ferrous_obs::{Host, ObsSource};
+use ferrous_obs::{Host, ObsSource, Reason};
 use parking_lot::{Condvar, Mutex};
 
 use crate::{AudioSink, NoticeSink, Source, SourceNotice};
@@ -55,6 +55,18 @@ fn silent_status(age: Option<Duration>, uptime: Duration) -> Option<String> {
 fn backoff(attempt: u32) -> Duration {
     let i = attempt.clamp(1, MAX_ATTEMPTS) as usize - 1;
     Duration::from_millis(BACKOFF_MS[i])
+}
+
+/// True when no retry can change the outcome, so M1 must not spend its budget on it: the host refuses
+/// an OBS outside 30-32 before libobs ever starts. The host's exact wording is
+/// `libobs {version} isn't supported (OBS 30 to 32 are)` (`tools/obs-host/src/main.rs`), which
+/// `Host::spawn` turns into `OBS plugin host: libobs {version} isn't supported (OBS 30 to 32 are)`.
+///
+/// The classification itself lives in [`ferrous_obs::classify`], so the type picker
+/// (`unsupported_obs`) and this worker read one marker, not two copies of it. If the host's wording
+/// changes, `the_hosts_unsupported_obs_text_is_the_one_we_classify` fails here.
+fn permanent_start_error(error: &str) -> bool {
+    ferrous_obs::classify(error, false) == Reason::UnsupportedObs
 }
 
 /// The restart budget: attempts are numbered from 1, and are only forgiven after the host has been
@@ -394,6 +406,8 @@ impl Worker {
                 )),
                 Err(e) => Err(e),
             };
+            // A failure no retry can change: skip the backoff and the rest of the budget below.
+            let mut permanent = false;
             match started {
                 Ok(source) => {
                     if self.pending.is_stopped() {
@@ -437,18 +451,27 @@ impl Worker {
                     }
                     log::warn!("OBS plugin source {}: {e:#}", self.type_id);
                     let msg = format!("{e:#}");
-                    self.note_failure(&mut restart, &msg);
+                    if permanent_start_error(&msg) {
+                        // The host refuses this OBS before libobs starts, so five starts a second
+                        // apart would spawn five processes and spend ~15 s saying the same thing.
+                        // Say it once and stay failed; `retry` starts over with a full budget (a user
+                        // may install a supported OBS and press Retry).
+                        self.permanent_failure(&msg);
+                        permanent = true;
+                    } else {
+                        self.note_failure(&mut restart, &msg);
+                    }
                 }
             }
-            if !self.pending.is_stopped() && restart.gave_up() {
-                // Out of attempts: stay offline, keep the newest settings, wait for a retry.
+            if !self.pending.is_stopped() && (permanent || restart.gave_up()) {
+                // Out of attempts (or out of luck): stay offline, keep the newest settings, wait for
+                // a retry. The budget starts over either way, so a permanent failure's retry gets the
+                // same five attempts as any other.
+                restart.reset();
                 loop {
                     match self.pending.wait(TICK) {
                         Wake::Stop => break 'source,
-                        Wake::Retry => {
-                            restart.reset();
-                            break;
-                        }
+                        Wake::Retry => break,
                         Wake::Settings(v) => self.settings = v,
                         Wake::Timeout => {}
                     }
@@ -567,6 +590,29 @@ impl Worker {
         } else {
             SourceNotice::Error(format!("{message}: {error}"))
         });
+    }
+
+    /// A start failed for a reason no retry can change: report it once, stay failed, and leave the
+    /// source to `retry` (which starts the budget over). The host's own text is kept — it names the
+    /// libobs version and the supported range — and the "host failed" stem is kept so the UI's
+    /// `failed` classification (Retry enabled) still matches.
+    fn permanent_failure(&mut self, error: &str) {
+        // Nothing was published, but the next start is a retry: it should say "starting", not go
+        // quiet, like any other recovery.
+        self.has_run = true;
+        let message = format!(
+            "OBS plugin {}: host failed ({error}) — install a supported OBS, then retry the source",
+            self.type_id
+        );
+        {
+            let mut inner = self.inner.lock();
+            inner.state = State::Failed;
+            inner.status = Some(message.clone());
+        }
+        log::warn!("{message}");
+        self.notice(SourceNotice::Error(format!(
+            "{message}; waiting for a retry"
+        )));
     }
 
     /// Drops the host (on this thread) and its registry entry, if the entry is still ours.
@@ -693,6 +739,41 @@ mod tests {
         // Out-of-range attempts share the last step (they never happen; this keeps it total).
         assert_eq!(backoff(0), Duration::from_millis(500));
         assert_eq!(backoff(9), Duration::from_millis(8_000));
+    }
+
+    #[test]
+    fn the_hosts_unsupported_obs_text_is_the_one_we_classify() {
+        // `permanent_start_error` keys off `ferrous_obs::classify`'s marker, and the marker is only
+        // right while the host says the same words. The host's own line is pinned here, so changing
+        // either side fails this test instead of quietly costing five host starts again.
+        let host = include_str!("../../../tools/obs-host/src/main.rs");
+        assert!(
+            host.contains("isn't supported (OBS 30 to 32 are)"),
+            "the host's unsupported-OBS wording changed; keep `permanent_start_error` in step"
+        );
+        // What `Host::spawn` reports after the host's `bail!` (the prefix is `Host::spawn`'s).
+        assert!(permanent_start_error(
+            "OBS plugin host: libobs 33.0.0 isn't supported (OBS 30 to 32 are)"
+        ));
+        assert!(permanent_start_error(
+            "OBS plugin host: libobs 29.1 isn't supported (OBS 30 to 32 are)"
+        ));
+    }
+
+    #[test]
+    fn every_other_start_failure_still_takes_the_retry_path() {
+        // The M1 path is unchanged for these: a crash, a timeout, a missing plugin, a silent host and
+        // a missing OBS must all still be retried (progress is possible for each of them).
+        for text in [
+            "the OBS plugin host stopped while the source was being created",
+            "the host process stopped",
+            "the OBS plugin host didn't answer",
+            "OBS plugin host: obs_startup failed",
+            "the OBS plugin host has stopped",
+            "OBS plugin host: unknown source type 'nope'",
+        ] {
+            assert!(!permanent_start_error(text), "{text}");
+        }
     }
 
     #[test]
