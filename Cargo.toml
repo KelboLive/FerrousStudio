@@ -18,6 +18,7 @@ members = [
     "crates/ferrous-remote-ffi",
     "crates/ferrous-obsimport-ffi",
     "crates/ferrous-preflight-ffi",
+    "crates/ferrous-diagnostics-ffi",
     "crates/ferrous-link",
     "crates/ferrous-matte",
     "crates/ferrous-sysmon",

@@ -1,0 +1,22 @@
+[package]
+name = "ferrous-diagnostics-ffi"
+description = "C ABI for the Help > Save diagnostics support bundle: consent preview and redacted zip"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "ferrous_diagnostics_ffi"
+# cdylib: the Qt shell loads ferrous_diagnostics_ffi.dll. staticlib/rlib keep the crate linkable from
+# Rust tests and from a future fully static shell.
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+# Files and JSON only: no network, engine, GPU or Windows API of its own. Redaction is the config
+# service's (`ferrous_config_ffi::redact`), reused, not copied.
+[dependencies]
+ferrous-config-ffi = { path = "../ferrous-config-ffi" }
+anyhow.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zip = { version = "9", default-features = false, features = ["deflate"] }

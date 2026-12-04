@@ -1882,6 +1882,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrous-diagnostics-ffi"
+version = "1.1.6"
+dependencies = [
+ "anyhow",
+ "ferrous-config-ffi",
+ "log",
+ "serde",
+ "serde_json",
+ "zip",
+]
+
+[[package]]
 name = "ferrous-encode"
 version = "1.1.6"
 dependencies = [
