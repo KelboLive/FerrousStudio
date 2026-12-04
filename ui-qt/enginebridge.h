@@ -801,7 +801,6 @@ private:
         quint64 want = 0;     // serial the UI is waiting for
         bool wantIsClick = false;
         QString wantName;
-        bool pending = false; // another request arrived while one was in flight
         int requests = 0;     // worker requests started
         int clicks = 0;       // clicks sent
         QStringList clickNames;

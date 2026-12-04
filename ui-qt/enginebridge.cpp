@@ -3056,10 +3056,8 @@ void EngineBridge::requestObsProperties(qulonglong id)
     if (request.inFlight != 0) {
         // Supersede: the reply in flight may predate the edit, so it is dropped and one fresh
         // request follows when it lands. Nothing stale ever reaches the form.
-        request.pending = true;
         return;
     }
-    request.pending = false;
     startObsRequest(id, serial, false, QString());
 }
 
@@ -3072,11 +3070,8 @@ void EngineBridge::clickObsProperty(qulonglong id, const QString &name)
     request.want = serial;
     request.wantIsClick = true;
     request.wantName = name;
-    if (request.inFlight != 0) {
-        request.pending = true;
-        return;
-    }
-    request.pending = false;
+    if (request.inFlight != 0)
+        return; // superseded: the reply in flight is dropped when it lands
     startObsRequest(id, serial, true, name);
 }
 
@@ -3226,14 +3221,12 @@ void EngineBridge::onObsReplyArrived(qulonglong id, quint64 serial, const QStrin
     if (serial != request.want) {
         request.inFlight = 0;
         request.superseded += 1;
-        request.pending = false;
         const quint64 want = request.want;
         if (want != 0)
             startObsRequest(id, want, request.wantIsClick, request.wantName);
         return;
     }
     request.inFlight = 0;
-    request.pending = false;
     request.applied += 1;
     request.lastTree = json;
     emit obsPropertiesLoaded(id, json, click);
