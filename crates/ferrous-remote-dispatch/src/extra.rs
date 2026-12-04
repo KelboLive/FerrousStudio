@@ -581,20 +581,41 @@ fn set_filter_settings(d: &Value, host: &dyn Host) -> Reply {
     for (k, v) in patch {
         entry.insert(k.clone(), v.clone());
     }
-    // The merged filter must still be a valid filter of its kind.
+    // The merged filter must still be a valid filter of its kind, and every key must be one that
+    // kind actually has: serde ignores an unknown field, so without this check a misspelled
+    // setting (`similarityy`) would be stored in the collection and silently do nothing.
     let merged = Value::Object(entry.clone());
-    let valid = match f.chain {
-        FilterChain::Video => serde_json::from_value::<Filter<VideoFilter>>(merged).map(|_| ()),
-        FilterChain::Audio => serde_json::from_value::<Filter<AudioFilter>>(merged).map(|_| ()),
-    };
-    valid.map_err(|e| {
+    let known = accepted_keys(f.chain, &merged).map_err(|e| {
         invalid(format!(
             "`filterSettings` isn't valid for a {} filter: {e}",
             f.kind
         ))
     })?;
+    if let Some(unknown) = entry.keys().find(|k| !known.contains(*k)).cloned() {
+        return Err(invalid(format!(
+            "`{unknown}` isn't a field of a {} filter",
+            f.kind
+        )));
+    }
     act(host.set_item_filters(&scene.name, item.id, f.chain, &chain))?;
     Ok(Value::Null)
+}
+
+/// The keys a valid filter of `chain` has (`kind`, `enabled` and the kind's own fields), read back
+/// from serde so a key the kind does not have can be refused rather than stored.
+fn accepted_keys(chain: FilterChain, merged: &Value) -> Result<Vec<String>, String> {
+    let round_trip = match chain {
+        FilterChain::Video => serde_json::from_value::<Filter<VideoFilter>>(merged.clone())
+            .map_err(|e| e.to_string())
+            .and_then(|f| serde_json::to_value(f).map_err(|e| e.to_string())),
+        FilterChain::Audio => serde_json::from_value::<Filter<AudioFilter>>(merged.clone())
+            .map_err(|e| e.to_string())
+            .and_then(|f| serde_json::to_value(f).map_err(|e| e.to_string())),
+    }?;
+    Ok(round_trip
+        .as_object()
+        .map(|o| o.keys().cloned().collect())
+        .unwrap_or_default())
 }
 
 // ---- hotkeys ------------------------------------------------------------------------------------

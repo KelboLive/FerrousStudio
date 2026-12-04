@@ -6,11 +6,10 @@
 
 use serde_json::{json, Value};
 
+use ferrous_core::Transition;
 use ferrous_remote::intent;
 
 use crate::convert::{mul_to_db, sane_mul};
-use ferrous_core::Transition;
-
 use crate::host::{Host, Outputs};
 
 /// An obs-websocket event: the `eventType`, `eventIntent` and `eventData` of an op-5 message.

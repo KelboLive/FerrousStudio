@@ -85,6 +85,9 @@ int32_t ferrous_source_update_json(FerrousEngine*, uint64_t id, const char* item
 int32_t ferrous_source_move(FerrousEngine*, uint64_t id, uint32_t scene, uint32_t index);  int32_t ferrous_source_set_visible(FerrousEngine*, uint64_t id, uint8_t visible);
 int32_t ferrous_source_info(const FerrousEngine*, uint64_t id, uint32_t* w, uint32_t* h, char** out_error);
 int32_t ferrous_source_retry(FerrousEngine*, uint64_t id); /* failed plugin host: retry; OK for any known id (healthy = no-op), FERROUS_E_INVALID if unknown */
+/* transition_json = {"kind":{"kind":"fade"},"duration_ms":300}: replaces SceneCollection::transition
+   (what a program-scene change plays); a duration over 600000 ms is FERROUS_E_INVALID */
+int32_t ferrous_transition_set_json(FerrousEngine*, const char* transition_json);
 /* outputs: start blocks (FFmpeg/GPU encoder), call from a worker; stop returns immediately */
 int32_t ferrous_record_start(FerrousEngine*, char** out_path, FerrousError*);  void ferrous_record_stop(FerrousEngine*);
 /* session_json = {"main":["url","key"]|null,"destinations":{"Name":["url","key"]}} */

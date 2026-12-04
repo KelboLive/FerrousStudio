@@ -378,7 +378,7 @@ SaveReplayBuffer, BroadcastCustomEvent,
 GetSceneItemTransform, SetSceneItemTransform, GetSceneTransitionList, GetCurrentSceneTransition,
 SetCurrentSceneTransition, SetCurrentSceneTransitionDuration, GetInputAudioTracks,
 SetInputAudioTracks, GetSourceFilterList, SetSourceFilterEnabled, SetSourceFilterSettings,
-GetHotkeyList, TriggerHotkeyByName
+TriggerHotkeyByName, GetHotkeyList
 ```
 
 The first 36 are unchanged; the last 13 were added for Stream Deck / Touch Portal (§2.7).

@@ -264,6 +264,45 @@ fn the_new_requests_are_listed_after_the_original_36_and_all_handled() {
     assert_eq!(v["availableRequests"].as_array().unwrap().len(), 49);
 }
 
+/// The list `GetVersion` reports is also written down for clients in `docs/REMOTE-PROTOCOL.md`
+/// §2.5, "exactly this list, in this order". This is the test that fails when the two drift.
+#[test]
+fn the_documented_request_list_is_the_dispatch_table_in_order() {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/REMOTE-PROTOCOL.md");
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+    let section = text
+        .split("### 2.5")
+        .nth(1)
+        .expect("docs/REMOTE-PROTOCOL.md should have a section 2.5");
+    let block = section
+        .split("```")
+        .nth(1)
+        .expect("section 2.5 should hold the list in a fenced block");
+    let documented: Vec<&str> = block
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|name| !name.is_empty())
+        .collect();
+    assert_eq!(documented, REQUESTS, "the doc's list and REQUESTS disagree");
+}
+
+/// The six names `TriggerHotkeyByName` accepts are the *parameterless* `HotkeyAction`s, not a
+/// second hand-written catalogue: if the catalog gains one, this fails until it is either offered
+/// or deliberately excluded here (with a reason).
+#[test]
+fn the_hotkey_list_is_exactly_the_parameterless_catalog_actions() {
+    let mut parameterless = Vec::new();
+    for action in ferrous_core::HotkeyAction::all() {
+        let value = serde_json::to_value(&action).unwrap();
+        let object = value.as_object().unwrap();
+        // A parameterless action serialises as just `{"action": "..."}`.
+        if object.len() == 1 {
+            parameterless.push(object["action"].as_str().unwrap().to_string());
+        }
+    }
+    assert_eq!(parameterless, crate::extra::HOTKEYS);
+}
+
 // ---- transforms ---------------------------------------------------------------------------------
 
 #[test]
@@ -305,6 +344,29 @@ fn a_transform_the_host_does_not_report_is_a_205_not_a_default() {
         json!({"sceneName": "Main", "sceneItemId": 2}),
     );
     assert_eq!(c, status::GENERIC_ERROR);
+}
+
+/// A source that has never produced a picture has no size yet. That is a **0**, not an error and
+/// not a guess: the transform itself is known.
+#[test]
+fn a_transform_of_a_source_that_never_started_is_zero_sized_not_an_error() {
+    let h = Fake::new();
+    h.item_mut(2, |i| i.transform = Some(Transform::default()))
+        .expect("Bare");
+    let t = ok(
+        &h,
+        "GetSceneItemTransform",
+        json!({"sceneName": "Main", "sceneItemId": 2}),
+    );
+    let t = &t["sceneItemTransform"];
+    for key in ["sourceWidth", "sourceHeight"] {
+        assert_eq!(t[key], 0, "{key}");
+    }
+    for key in ["width", "height"] {
+        assert_eq!(t[key].as_f64(), Some(0.0), "{key}");
+    }
+    assert_eq!(t["positionX"], 0.0);
+    assert_eq!(t["scaleX"], 1.0);
 }
 
 #[test]
@@ -506,6 +568,15 @@ fn set_current_transition_keeps_the_duration_and_validates_the_name() {
         json!({"transitionName": "Cut"}),
     );
     assert_eq!(h.log().len(), 1);
+    // Picking a kind gives it the kind's own default parameters and keeps the duration.
+    ok(
+        &h,
+        "SetCurrentSceneTransition",
+        json!({"transitionName": "Swipe"}),
+    );
+    let now = ok(&h, "GetCurrentSceneTransition", json!({}));
+    assert_eq!(now["transitionSettings"], json!({"direction": "Left"}));
+    assert_eq!(now["transitionDuration"], 300, "the duration is kept");
     assert_eq!(
         code(
             &Fake::refusing(),
@@ -902,6 +973,44 @@ fn filter_settings_overlay_onto_the_filter_and_stay_valid() {
     assert_eq!(after.video_filters[0]["kind"], "chroma_key");
 }
 
+/// A setting the filter's kind does not have is a **400**, not a key silently stored in the
+/// collection: serde drops an unknown field, so without the check a typo would "succeed", be
+/// persisted, and never do anything.
+#[test]
+fn a_filter_setting_the_kind_does_not_have_is_refused_not_stored() {
+    let h = Fake::new();
+    let bad = |s: Value| {
+        code(
+            &h,
+            "SetSourceFilterSettings",
+            json!({"sourceName": "Cam", "filterName": "Chroma Key", "filterSettings": s}),
+        )
+    };
+    // `similarityy` is a typo; `db` is a real field of a *Gain*, not of a Chroma Key.
+    assert_eq!(bad(json!({"similarityy": 1})), 400);
+    assert_eq!(bad(json!({"db": 3.0})), 400);
+    assert!(
+        h.log().is_empty(),
+        "a refused setting never reaches the host"
+    );
+    {
+        let scenes = h.scenes.borrow();
+        let after = &scenes[0].items[0].video_filters[0];
+        assert_eq!(after["similarity"], 400, "the stored filter is untouched");
+        assert!(after.get("similarityy").is_none());
+    }
+    // A field the kind does have still works.
+    ok(
+        &h,
+        "SetSourceFilterSettings",
+        json!({"sourceName": "Cam", "filterName": "Chroma Key", "filterSettings": {"smoothness": 5}}),
+    );
+    assert_eq!(
+        h.scenes.borrow()[0].items[0].video_filters[0]["smoothness"],
+        5
+    );
+}
+
 #[test]
 fn filter_settings_that_would_break_the_filter_are_a_400() {
     let h = Fake::new();
@@ -987,15 +1096,18 @@ fn a_hotkey_does_what_the_matching_request_does() {
 #[test]
 fn hotkeys_keep_the_guards_of_their_requests() {
     let h = Fake::new();
-    // Studio mode is off, so the transition hotkey answers what TriggerStudioModeTransition does.
+    // Studio mode is off, so the transition hotkey answers exactly what TriggerStudioModeTransition
+    // does: the documented 506 with the actionable comment, and nothing reaches the host.
     assert_eq!(
-        code(
+        req(
             &h,
             "TriggerHotkeyByName",
             json!({"hotkeyName": "transition"})
-        ),
-        506
+        )
+        .unwrap_err(),
+        (506, crate::dispatch::STUDIO_OFF.to_string())
     );
+    assert!(h.log().is_empty(), "a guarded hotkey is not a silent OK");
     // Nothing is buffering, so saving is a 501, as SaveReplayBuffer's is.
     let mut r = Fake::new();
     r.fail = RefCell::new(Some(HostError::new("not running")));
@@ -1052,6 +1164,92 @@ fn hotkey_errors() {
             json!({"hotkeyName": "stop_all_sounds"})
         ),
         205
+    );
+}
+
+// ---- fields -------------------------------------------------------------------------------------
+
+/// OBS clients send supersets of the fields we document, so an extra key in `requestData` is
+/// ignored (as OBS ignores it), for the original 36 and the new 13 alike. A *required* field is
+/// never defaulted: a misspelling is a 300, so "not sent" and "sent" stay distinguishable. Closed
+/// sets (`filterSettings`, audio tracks, hotkey names, transition names) refuse names they lack.
+#[test]
+fn unknown_fields_are_ignored_but_a_misspelled_required_field_is_a_300() {
+    let h = Fake::new();
+    // Ignored extras: the answer comes from the documented fields only.
+    assert_eq!(
+        ok(
+            &h,
+            "GetInputMute",
+            json!({"inputName": "Cam", "inputMuted": false, "extra": [1, 2]})
+        )["inputMuted"],
+        true
+    );
+    assert_eq!(
+        ok(
+            &h,
+            "GetSceneItemEnabled",
+            json!({"sceneName": "Main", "sceneItemId": 1, "irrelevant": true})
+        )["sceneItemEnabled"],
+        true
+    );
+    // A read-only or newer OBS transform field is ignored, as OBS ignores it.
+    ok(
+        &h,
+        "SetSceneItemTransform",
+        json!({"sceneName": "Main", "sceneItemId": 1,
+               "sceneItemTransform": {"positionX": 4, "cropToBounds": true}}),
+    );
+    // A typo in a required field is missing, never defaulted.
+    assert_eq!(code(&h, "GetInputMute", json!({"inputNames": "Cam"})), 300);
+    assert_eq!(
+        code(
+            &h,
+            "GetSceneItemTransform",
+            json!({"sceneName": "Main", "sceneItemID": 1})
+        ),
+        300
+    );
+    assert_eq!(
+        code(
+            &h,
+            "SetSourceFilterEnabled",
+            json!({"sourceName": "Cam", "filterName": "Gain", "enabled": true})
+        ),
+        300
+    );
+    assert_eq!(
+        code(
+            &h,
+            "SetCurrentSceneTransition",
+            json!({"transition": "Cut"})
+        ),
+        300
+    );
+    assert_eq!(
+        code(
+            &h,
+            "TriggerHotkeyByName",
+            json!({"hotkey": "toggle_recording"})
+        ),
+        300
+    );
+    // Closed sets refuse a name they do not know (OBS's names are not ours).
+    assert_eq!(
+        code(
+            &h,
+            "SetCurrentSceneTransition",
+            json!({"transitionName": "fade"})
+        ),
+        600
+    );
+    assert_eq!(
+        code(
+            &h,
+            "TriggerHotkeyByName",
+            json!({"hotkeyName": "toggle_recording "})
+        ),
+        600
     );
 }
 

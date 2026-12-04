@@ -12,9 +12,6 @@
 //! Per-scene overrides (`Scene::transition`) are not touched. A malformed transition or a duration
 //! over [`MAX_DURATION_MS`] is `FERROUS_E_INVALID` and nothing changes. The new value is published
 //! like every other collection mutation: the render thread picks it up on its next frame.
-//!
-//! **Unverified here:** written without a compiler for this crate (the parser is exercised
-//! separately).
 
 use std::ffi::c_char;
 
@@ -81,7 +78,6 @@ pub unsafe extern "C" fn ferrous_transition_set_json(
 
 #[cfg(test)]
 mod tests {
-    //! Unverified here for this crate; the same tests ran against `ferrous-core` alone.
     use super::*;
     use ferrous_core::TransitionKind;
 
