@@ -38,6 +38,7 @@ on:
       - "THIRD-PARTY-NOTICES.md"
       - "LICENSE"
       - ".github/workflows/qt.yml"
+      - ".github/actions/ffmpeg/**"
       - "vendor/**"
 
 permissions:
@@ -59,6 +60,11 @@ env:
   KDDW_INSTALL: C:\kddw-install
   RUST_VERSION: "1.100.0"
   CARGO_TERM_COLOR: always
+  # The payload ships ffmpeg.exe beside the shell (docs/FFMPEG-STRATEGY.md, option A).
+  # Same pinned build as windows.yml; bump the tag/asset/sha together.
+  FFMPEG_TAG: autobuild-2026-11-29-12-41
+  FFMPEG_ASSET: ffmpeg-N-129398-gbfce5ca571-win64-gpl.zip
+  FFMPEG_SHA256: 4908ee18e6ec01cc995f5aa33d105dc67522905f7a6ddd59ccf53ade35f220d4
 
 jobs:
   qt-package:
@@ -82,6 +88,16 @@ jobs:
           # and the two FFI crate steps below. This fails fast when they drift.
           & pwsh -NoProfile -File tools/check-payload-parity.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # The payload bundles ffmpeg.exe (docs/FFMPEG-STRATEGY.md, option A). The
+      # composite action restores the pinned build, verifies its checksum and
+      # exports FFMPEG_BIN / FFMPEG_LICENSE for package-qt.ps1.
+      - name: Restore pinned FFmpeg
+        uses: ./.github/actions/ffmpeg
+        with:
+          tag: ${{ env.FFMPEG_TAG }}
+          asset: ${{ env.FFMPEG_ASSET }}
+          sha256: ${{ env.FFMPEG_SHA256 }}
 
       - name: Cache Qt
         id: qt-cache

@@ -54,3 +54,18 @@ in `vendor/egui/FERROUS-PATCH.md`; everything else is upstream.
 
 The license texts are at `vendor/egui/LICENSE-MIT` and `vendor/egui/LICENSE-APACHE`. Both MIT and
 Apache-2.0 are compatible with Ferrous Studio's GPL-3.0 distribution.
+
+## FFmpeg
+
+- Project: FFmpeg - <https://ffmpeg.org>
+- Build: BtbN/FFmpeg-Builds `autobuild-2026-11-29-12-41`, `N-129398-gbfce5ca571`, win64-gpl
+- License: GNU General Public License v3
+- Shipped as: the separate executable `ffmpeg.exe` beside the application (and in the installer
+  payload). The application never links against FFmpeg; it starts the process and writes raw frames
+  to its standard input, so FFmpeg remains a separate program.
+- Corresponding source: <https://github.com/FFmpeg/FFmpeg/tree/bfce5ca571> and the build scripts at
+  <https://github.com/BtbN/FFmpeg-Builds/tree/autobuild-2026-11-29-12-41>. The pinned build,
+  checksum and source offer are recorded in `docs/FFMPEG_SOURCE.md`.
+
+The GPL license text ships as `licenses/ffmpeg-LICENSE.txt` when the packaging step can find it
+(`FFMPEG_LICENSE`, or `dist\ffmpeg\LICENSE.txt`); the source offer above is shipped regardless.

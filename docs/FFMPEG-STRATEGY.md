@@ -1,10 +1,12 @@
 # FFmpeg in the Qt payload — a decision for the owner
 
-Status: **proposal; nothing in packaging, the installer or the code changes with this note.** It needs
-one line from the owner (§"Decision" at the end). It closes BETA-RELEASE §8 item 4 and KNOWN-ISSUES
-KI-15. Every number was measured on this machine on 2026-12-04 from the existing
-`target\qt-package` build and `dist\` (tree at `acb5927`, with uncommitted `ui-qt/` edits by another
-task), except where marked **not measured**.
+Status: **decided — option A, bundle `ffmpeg.exe` — accepted by the owner on 2026-12-04.** Packaging
+now stages the binary (`tools/package-qt.ps1` resolves `-FfmpegPath`, `FFMPEG_BIN`, `dist\ffmpeg.exe`
+or PATH, copies it beside the shell, stages the licence, asserts it and runs `ffmpeg.exe -version`
+before the package is built); the installer refuses to compile without it and the parity script
+checks all three lists. **Still open:** the launch-time pre-flight and the Start gate in §6, which
+need `ui-qt`. Every number was measured on this machine on 2026-12-04 (tree at `acb5927`), except
+where marked **not measured**.
 
 ## 1. Why it bites
 
@@ -157,11 +159,11 @@ The upstream FFmpeg zip size; deflate of `ffprobe.exe`; Inno's exact LZMA2 outpu
 (the 45.4 MB figure is 7-Zip `lzma2 -mx=9` on the binary, Inno uses `lzma2/max` with solid
 compression); the egui installer/zip sizes; download time and CDN behaviour for option C.
 
-> `docs/REBUILD-PROGRESS.md:150-153` still quotes the earlier estimate (zip 98.5 → 166 MB, installer
-> 61 → 111 MB). The figures in §3 above are measured and supersede them; that line needs a one-line
-> update when this is decided.
+> `docs/REBUILD-PROGRESS.md` quoted the earlier estimate (zip 98.5 → 166 MB, installer 61 → 111 MB);
+> that row was updated on 2026-12-04 with the measured figures in §3.
 
 ## Decision
 
-Owner, one line — ☐ **A** bundle `ffmpeg.exe` (recommended)  ☐ **B** require an installed FFmpeg
-☐ **C** first-run download   initials/date: ____________
+**Chosen: A — bundle `ffmpeg.exe` only (no `ffprobe`), the same pinned GPL build as egui.**
+Accepted 2026-12-04. Packaging, the installer guard, the licence staging and the parity check are
+implemented; the launch pre-flight and Start gate remain (see the status line above).

@@ -66,7 +66,11 @@ param(
     [switch]$SkipBuild,
     [string]$QtLicenseDir,
     [string]$KddwSourceDir = 'D:\KDDockWidgets',
-    [string]$VcVars
+    [string]$VcVars,
+    # ffmpeg.exe to bundle. Defaults to $env:FFMPEG_BIN (CI's pinned action), then
+    # dist\ffmpeg.exe, then PATH. The Qt payload must ship it: without FFmpeg the
+    # installed shell can record nothing (docs/FFMPEG-STRATEGY.md, option A).
+    [string]$FfmpegPath
 )
 
 $ErrorActionPreference = 'Stop'
@@ -93,6 +97,36 @@ function Write-Step {
     param([string]$Message)
     Write-Host ''
     Write-Host "==> $Message" -ForegroundColor Cyan
+}
+
+# The Qt payload ships ffmpeg.exe beside the shell (docs/FFMPEG-STRATEGY.md, option A).
+# CI restores the pinned build through .github/actions/ffmpeg and exports FFMPEG_BIN;
+# a local run usually has it in dist\. PATH is the last resort and is a warning
+# because a PATH build is not the pinned one.
+function Resolve-Ffmpeg {
+    param([string]$Explicit)
+    if ($Explicit) {
+        $path = Resolve-FullPath $Explicit
+        Assert-PathExists $path 'ffmpeg.exe (-FfmpegPath)'
+        return $path
+    }
+    if ($env:FFMPEG_BIN) {
+        $candidate = Join-Path $env:FFMPEG_BIN 'ffmpeg.exe'
+        if (Test-Path -LiteralPath $candidate) {
+            return [IO.Path]::GetFullPath($candidate)
+        }
+    }
+    $dist = Join-Path $RepoRoot 'dist\ffmpeg.exe'
+    if (Test-Path -LiteralPath $dist) {
+        return [IO.Path]::GetFullPath($dist)
+    }
+    $onPath = Get-Command ffmpeg -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($onPath) {
+        Write-Warning "Bundling FFmpeg from PATH ($($onPath.Source)); the release should use the pinned build (docs/FFMPEG_SOURCE.md)."
+        return $onPath.Source
+    }
+    throw ("ffmpeg.exe was not found. The Qt payload must ship it: pass -FfmpegPath, set FFMPEG_BIN " +
+        "(the pinned CI action), or put it at dist\ffmpeg.exe. See docs/FFMPEG-STRATEGY.md.")
 }
 
 function Assert-PathExists {
@@ -1106,12 +1140,42 @@ New-Item -ItemType Directory -Force -Path $moduleParent | Out-Null
 Copy-Item -LiteralPath $qmlModule -Destination $moduleParent -Recurse -Force
 $stagedModule = Join-Path $moduleParent 'dockwidgets'
 
+# FFmpeg beside the shell: ferrous_encode::ffmpeg::locate searches Settings, then
+# <exe>\ffmpeg.exe, then <exe>\ffmpeg\bin\ffmpeg.exe, then PATH. Shipping it is the
+# only way a clean machine records on first launch (docs/FFMPEG-STRATEGY.md, option A).
+# ffprobe is test-only and is not staged.
+$ffmpegExe = Resolve-Ffmpeg $FfmpegPath
+Copy-Item -LiteralPath $ffmpegExe -Destination (Join-Path $Staging 'ffmpeg.exe') -Force
+$ffmpegLicense = if ($env:FFMPEG_LICENSE -and (Test-Path -LiteralPath $env:FFMPEG_LICENSE)) {
+    $env:FFMPEG_LICENSE
+} else {
+    $local = Join-Path $RepoRoot 'dist\ffmpeg\LICENSE.txt'
+    if (Test-Path -LiteralPath $local) { $local } else { $null }
+}
+if ($ffmpegLicense) {
+    $licenseStage = Join-Path $Staging 'licenses'
+    New-Item -ItemType Directory -Force -Path $licenseStage | Out-Null
+    Copy-Item -LiteralPath $ffmpegLicense -Destination (Join-Path $licenseStage 'ffmpeg-LICENSE.txt') -Force
+} else {
+    Write-Warning ("The FFmpeg licence text was not found (set FFMPEG_LICENSE or put it at " +
+        "dist\ffmpeg\LICENSE.txt). The payload still records, but the GPL text must ship; " +
+        "see docs/FFMPEG_SOURCE.md.")
+}
+
+# A quarantined or truncated binary reads as "not found" at record time, so prove
+# the staged copy runs before the package is built around it.
+$ffmpegCheck = & (Join-Path $Staging 'ffmpeg.exe') -version 2>&1 | Select-Object -First 1
+if ($LASTEXITCODE -ne 0 -or -not $ffmpegCheck) {
+    throw "The staged ffmpeg.exe did not run (exit $LASTEXITCODE): $ffmpegCheck"
+}
+
 # The build tree carries link libraries/exports that must not ship.
 foreach ($pattern in @('*.exp', '*.lib', '*.pdb', '*.ilk')) {
     Remove-Item -Path (Join-Path $stagedModule $pattern) -Force -ErrorAction SilentlyContinue
 }
 
 Assert-StagedFile $Staging 'ferrous_qt.exe' 'ferrous_qt.exe'
+Assert-StagedFile $Staging 'ffmpeg.exe' 'ffmpeg.exe (bundled encoder)'
 Assert-StagedFile $Staging 'ferrous_ffi.dll' 'ferrous_ffi.dll'
 Assert-StagedFile $Staging 'ferrous_tiktok_ffi.dll' 'ferrous_tiktok_ffi.dll'
 Assert-StagedFile $Staging 'ferrous_vst3_ffi.dll' 'ferrous_vst3_ffi.dll'

@@ -44,6 +44,10 @@
 #if !FileExists(PayloadCheckDir + '\ferrous_qt.exe')
   #error Payload is missing ferrous_qt.exe. Run tools/package-qt.ps1 first.
 #endif
+; Bundled so a clean machine can record on first launch (docs/FFMPEG-STRATEGY.md).
+#if !FileExists(PayloadCheckDir + '\ffmpeg.exe')
+  #error Payload is missing ffmpeg.exe. Run tools/package-qt.ps1 with the pinned FFmpeg.
+#endif
 #if !FileExists(PayloadCheckDir + '\ferrous_ffi.dll')
   #error Payload is missing ferrous_ffi.dll. Run tools/package-qt.ps1 first.
 #endif
@@ -198,7 +202,7 @@ Name: "vcredist"; Description: "Install the Microsoft Visual C++ 2015-2022 Redis
 #endif
 
 [Files]
-; Qt, KDDW, the fifteen ferrous_* FFI DLLs and all QML stay app-local under {app}
+; Qt, KDDW, ffmpeg.exe, the fifteen ferrous_* FFI DLLs and all QML stay app-local under {app}
 ; so they remain replaceable (LGPLv3). The redist is staged to {tmp} for the
 ; all-users task and deleted after Setup. In per-user mode a missing runtime
 ; gets a copy in {app}\redist for the operator to run.

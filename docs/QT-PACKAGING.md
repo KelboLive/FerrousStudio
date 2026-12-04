@@ -69,6 +69,9 @@ about:
   `ferrous_hotkeys_ffi.dll`, `ferrous_remote_ffi.dll`,
   `ferrous_remote_dispatch_ffi.dll`) from `target\release`;
 - `WebView2Loader.dll` from the `ui-qt` build directory;
+- `ffmpeg.exe` (the pinned GPL build; `ffprobe` is test-only and is not staged),
+  resolved from `-FfmpegPath`, `FFMPEG_BIN`, `dist\ffmpeg.exe` or `PATH`, and its
+  licence under `licenses/ffmpeg-LICENSE.txt` when available;
 - Qt and KDDW licence texts under `licenses/`;
 - `THIRD-PARTY-NOTICES.md` (and `LICENSE`).
 

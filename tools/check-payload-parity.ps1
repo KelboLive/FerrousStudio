@@ -329,6 +329,48 @@ $byKey = @{}
 foreach ($list in $lists) {
     $byKey[$list.Key] = $list
 }
+
+# ---------------------------------------------------------------------------
+# Bundled non-FFI binaries: the same three files must agree on them too.
+#
+# ffmpeg.exe is not a DLL and has no crate row, but a package missing it
+# installs a shell that records nothing (docs/FFMPEG-STRATEGY.md, option A), so
+# it gets the same drift check as the FFI list.
+# ---------------------------------------------------------------------------
+$bundled = @(
+    @{
+        Name       = 'ffmpeg.exe'
+        Package    = 'Join-Path \$Staging ''ffmpeg\.exe'''
+        Asserted   = "Assert-StagedFile \`$Staging 'ffmpeg\.exe'"
+        Guard      = 'PayloadCheckDir \+ ''\\ffmpeg\.exe'''
+        Files      = @(
+            @{ Path = 'tools/package-qt.ps1'; Pattern = 'Join-Path \$Staging ''ffmpeg\.exe''' },
+            @{ Path = 'tools/package-qt.ps1'; Pattern = "Assert-StagedFile \`$Staging 'ffmpeg\.exe'" },
+            @{ Path = 'installer/FerrousQt.iss'; Pattern = 'PayloadCheckDir \+ ''\\ffmpeg\.exe''' }
+        )
+    }
+)
+$missingBundled = @()
+foreach ($item in $bundled) {
+    foreach ($file in $item.Files) {
+        $full = Join-Path $RepoRoot $file.Path
+        if (-not (Test-Path -LiteralPath $full)) {
+            Write-Host ("Cannot check $($item.Name): $($file.Path) is missing.") -ForegroundColor Red
+            exit 2
+        }
+        if (-not (Select-String -LiteralPath $full -Pattern $file.Pattern)) {
+            $missingBundled += "$($item.Name) in $($file.Path)"
+        }
+    }
+}
+if ($missingBundled.Count -gt 0) {
+    Write-Host 'Bundled payload drift:' -ForegroundColor Red
+    foreach ($entry in $missingBundled) { Write-Host "  missing $entry" -ForegroundColor Yellow }
+    Write-Host 'Fix: stage it in package-qt.ps1, assert it with Assert-StagedFile, and guard it in FerrousQt.iss.'
+    exit 1
+}
+
+Write-Host ("bundled: {0} (staged + asserted + guarded)" -f (($bundled | ForEach-Object { $_.Name }) -join ', '))
 Write-Host ("package-qt: {0} staged, {1} asserted | cmake: {2} | iss: {3} | ci build: {4}, ci test: {5}" -f
     $byKey['pkg-staged'].Entries.Count,
     $byKey['pkg-assert'].Entries.Count,
