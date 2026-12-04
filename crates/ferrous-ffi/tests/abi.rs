@@ -1431,6 +1431,132 @@ fn shared_preview_enable_acquire_release_and_disable() {
     }
 }
 
+#[test]
+fn shared_preview_target_names_are_checked_before_any_work() {
+    let _lock = engine_lock();
+    let handle = EngineHandle::create();
+    let ptr = handle.ptr();
+    assert!(!ptr.is_null(), "engine create returned null");
+
+    // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
+    unsafe {
+        let program = CString::new("program").unwrap();
+        let preview = CString::new("preview").unwrap();
+        let vertical = CString::new("vertical").unwrap();
+        let bogus = CString::new("preview2").unwrap();
+        let config = shared_config(FERROUS_PREVIEW_FORMAT_BGRA8);
+
+        // Nulls are invalid, and a refused call writes nothing.
+        let mut out = empty_shared_preview();
+        assert_eq!(
+            ferrous_preview_shared_enable_target(ptr::null_mut(), program.as_ptr(), &config),
+            FERROUS_E_INVALID
+        );
+        assert_eq!(
+            ferrous_preview_shared_enable_target(ptr, ptr::null(), &config),
+            FERROUS_E_INVALID
+        );
+        assert_eq!(
+            ferrous_preview_shared_enable_target(ptr, program.as_ptr(), ptr::null()),
+            FERROUS_E_INVALID
+        );
+        assert_eq!(
+            ferrous_preview_shared_acquire_target(ptr::null_mut(), program.as_ptr(), &mut out),
+            FERROUS_E_INVALID
+        );
+        assert_eq!(
+            ferrous_preview_shared_acquire_target(ptr, ptr::null(), &mut out),
+            FERROUS_E_INVALID
+        );
+        assert_eq!(
+            ferrous_preview_shared_disable_target(ptr::null_mut(), program.as_ptr()),
+            FERROUS_E_INVALID
+        );
+        assert_eq!(
+            ferrous_preview_shared_disable_target(ptr, ptr::null()),
+            FERROUS_E_INVALID
+        );
+
+        // "vertical" is a real target this build does not implement: unsupported, not "unknown".
+        assert_eq!(
+            ferrous_preview_shared_enable_target(ptr, vertical.as_ptr(), &config),
+            FERROUS_E_UNSUPPORTED
+        );
+        assert!(
+            handle_error(ptr).contains("vertical"),
+            "the unsupported target is named: {}",
+            handle_error(ptr)
+        );
+        // A name that is not a target at all is invalid, and named.
+        assert_eq!(
+            ferrous_preview_shared_enable_target(ptr, bogus.as_ptr(), &config),
+            FERROUS_E_INVALID
+        );
+        let message = handle_error(ptr);
+        assert!(
+            message.contains("preview2"),
+            "an unknown target is named: {message}"
+        );
+        assert!(
+            message.contains("program") && message.contains("preview"),
+            "the message lists the valid names: {message}"
+        );
+
+        // The preview target is the one studio mode holds. On a machine with no compositor both
+        // calls report unsupported; either way the codes are the documented ones.
+        let enabled = ferrous_preview_shared_enable_target(ptr, preview.as_ptr(), &config);
+        assert!(
+            enabled == FERROUS_OK || enabled == FERROUS_E_UNSUPPORTED,
+            "unexpected enable code {enabled}"
+        );
+        if enabled == FERROUS_OK {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut acquired = None;
+            loop {
+                let mut candidate = empty_shared_preview();
+                match ferrous_preview_shared_acquire_target(ptr, preview.as_ptr(), &mut candidate) {
+                    FERROUS_OK => {
+                        acquired = Some(candidate);
+                        break;
+                    }
+                    FERROUS_E_UNSUPPORTED => break,
+                    FERROUS_E_AGAIN | FERROUS_E_BUSY => {}
+                    code => panic!("unexpected acquire_target code {code}"),
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for the preview ring"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if let Some(out) = acquired {
+                assert_eq!(out.format, FERROUS_PREVIEW_FORMAT_BGRA8);
+                assert_eq!(out.ring_size, 3);
+                // The config's `consumers` is carried through: at N = 1 this is the old protocol.
+                assert_eq!(out.consumers, 1);
+                assert_eq!(out.consumer_index, 0);
+                assert_eq!(out.free_value, out.signal_value + 1);
+                assert!(!out.texture_handle.is_null());
+                assert!(!out.fence_handle.is_null());
+                assert_eq!(
+                    ferrous_preview_shared_release(ptr, out.generation),
+                    FERROUS_OK
+                );
+                // The generation is the preview ring's own, so releasing it twice is an error.
+                assert_eq!(
+                    ferrous_preview_shared_release(ptr, out.generation),
+                    FERROUS_E_INVALID
+                );
+            }
+            let disabled = ferrous_preview_shared_disable_target(ptr, preview.as_ptr());
+            assert!(
+                disabled == FERROUS_OK || disabled == FERROUS_E_BUSY,
+                "unexpected disable_target code {disabled}"
+            );
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Outputs (recording / streaming / replay / virtual camera)
 // ---------------------------------------------------------------------------

@@ -94,7 +94,9 @@ pub use outputs::{
 };
 pub use preview::{
     ferrous_preview_copy_rgba, ferrous_preview_set_config, ferrous_preview_shared_acquire,
-    ferrous_preview_shared_disable, ferrous_preview_shared_enable, ferrous_preview_shared_release,
+    ferrous_preview_shared_acquire_target, ferrous_preview_shared_disable,
+    ferrous_preview_shared_disable_target, ferrous_preview_shared_enable,
+    ferrous_preview_shared_enable_target, ferrous_preview_shared_release,
     ferrous_preview_shared_supported, FerrousPreviewConfig, FerrousSharedPreview,
     FerrousSharedPreviewConfig, FERROUS_PREVIEW_FORMAT_BGRA8, FERROUS_PREVIEW_FORMAT_RGBA16F,
 };
