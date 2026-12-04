@@ -537,8 +537,11 @@ below is absent and returns 204 (unless noted), so a client should probe with `G
   synthetic `sceneUuid`.
 - **No studio mode.** `GetStudioModeEnabled` is always `false`; preview-scene and transition
   requests are 506; `SetStudioModeEnabled(true)` is 205. There is no preview scene to show.
-- **No transitions.** Changing the program scene is an immediate cut, even from the shell's own
-  UI. `SetCurrentProgramScene` is the only scene switch.
+- **No transition control, but not a hard cut.** `SetCurrentProgramScene` writes the current scene and
+  the engine plays the collection transition (Fade, 300 ms by default), exactly as the shell's own UI
+  does. A remote client cannot choose or override it, and the Qt picker/per-scene override is missing
+  (`docs/DESIGN-TRANSITIONS.md`). A pixel-level test of the default fade is still outstanding; do not
+  rely on the wording here as a latency estimate.
 - **No scene-item ordering or creation.** The list is read-only except `sceneItemEnabled`.
 - **No filters, transforms, crop, scale, rotation, opacity** in any response.
 - **No media transport.** Showing a media source starts it; there is no play/pause/restart/seek.
