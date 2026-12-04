@@ -1,0 +1,181 @@
+# Device ownership and device-loss recovery (M2)
+
+Status: **design note, stage 0**. Nothing in this file is implemented yet. Facts marked *(verified)*
+were read from the tree at `b7b2f13`; everything under "Design" is a proposal for the stages in
+"Stages and acceptance".
+
+## 1. What the tree does today *(verified)*
+
+1. **`WINDOW_DEVICE` is egui-only.** `ferrous_render::share_window_device` has exactly one caller,
+   `app/src/app.rs::share_window_device`, which lends eframe's wgpu device (adapter, device, queue)
+   to compositors created afterwards, only on DX12 and only with *GPU preview* on. `ferrous-ffi` and
+   `ui-qt` never call it. The brief and `PLUGIN-ISOLATION.md` describe it as shared by the compositor,
+   `ferrous-ffi` and the Qt preview; that is not what the code does.
+2. **In the Qt shell the compositor owns its device.** `GpuCompositor::new` falls through to
+   `new_on(.., DX12)` (its own `wgpu::Instance`/adapter/device, label `ferrous-compositor`). The Qt
+   preview does not share it: it opens the compositor's D3D12 shared-canvas ring by handle after
+   checking the LUID (`ferrous_preview_shared_acquire`).
+3. **There is more than one compositor device.** `render_loop` builds the program `Renderer`
+   (`lib.rs` ~3156) and, when a vertical canvas is configured, a second `Renderer` (~3208). Each
+   `Renderer::new` without a lent window device creates its own wgpu device.
+4. **Other device-bound state outside wgpu:** the capture D3D11 devices (`ferrous-capture/dxgi.rs`,
+   `mfmedia.rs`), the Link decoder device (`ferrous-link/mfdec.rs`), and the NVENC fabric's own D3D11
+   device created *by LUID* (`ferrous-nvenc/fabric.rs::create_device`), which opens the compositor's
+   shared handles. These are separate devices; they are not lost when the compositor's device is, but
+   everything they hold that came from the compositor (shared textures, fences, encoder groups) is.
+5. **A generation counter already exists.** `SHARED_PREVIEW_GENERATION` (`gpu.rs`) is a process-wide
+   monotonic counter; each ring creation takes the next value, `Engine::acquire_shared_preview` /
+   `release_shared_preview` lease a generation, and `RETIRED_SHARED_RINGS` keeps a retired ring alive
+   while a consumer still holds a lease. Consumers already learn of a new generation by acquiring
+   again; what is missing is any *producer* that creates a new one because the device died.
+6. **Detection today is stalls only.** `abandon()` counts a GPU wait that exceeded `GPU_WAIT_LIMIT`
+   (3 s) as a dropped frame (`stalls` in a row, `stalls_total`), emits an `EngineEvent::Error` at 1 and
+   3 in a row, and feeds black frames to the outputs. Nothing calls `set_device_lost_callback`; the only
+   `on_uncaptured_error` is egui's, and it **panics** on any error except the resize race.
+7. **No render-thread respawn exists.** The watchdog table in `PLUGIN-ISOLATION.md` lists it; the engine
+   has only `supervise()` (outputs). A render-thread panic ends rendering for the process.
+8. wgpu is 30.0.2: `Device::set_device_lost_callback(impl FnOnce(DeviceLostReason, String) + Send)`
+   (fires **once** per device, including for `Device::destroy()`), `Device::on_uncaptured_error`
+   (one handler per device; setting replaces the previous one), and `Device::destroy()`.
+
+## 2. Who creates, who may destroy
+
+| Device | Created by | Destroyed/dropped by | Lent to |
+| --- | --- | --- | --- |
+| eframe window device (egui shell) | eframe | eframe, at exit | compositor, via `WINDOW_DEVICE` (clone of the handles) |
+| Program compositor device | `GpuCompositor::new_on`, in `render_loop` | the render thread, when its `Renderer` is dropped | nobody; Qt/NVENC open its *shared resources* by handle + LUID |
+| Vertical compositor device | same, second `Renderer` | the render thread | nobody |
+| NVENC fabric D3D11 device | `ferrous-nvenc` per encoder group | the group, on drop | nobody |
+| Capture / Link-decode D3D11 devices | their threads | their threads | nobody |
+
+Rules:
+
+1. **Only the render thread creates or drops a compositor device.** Detection may run anywhere (wgpu
+   calls the lost-callback from its own thread), but it only *records* the loss; it never tears
+   anything down.
+2. **Nobody but the owner calls `Device::destroy()`.** The one exception is the debug hook in §5.
+3. **A lent window device is never rebuilt by the engine.** If eframe's device is lost, the window itself
+   is broken (egui's surface is on that device) and only the app can recover it. The engine's job is to
+   stop depending on it: on a lost window device the compositor is rebuilt on a **device of its own**
+   and `WINDOW_DEVICE` is cleared (`share_window_device(None)`), so the CPU/own-device preview path
+   takes over. Rebuilding the egui window is out of scope; the egui shell is told and may restart.
+4. **Handles that cross a boundary are leases.** A consumer holds a ring generation only through
+   `acquire`/`release`. Teardown never waits for a lease: it retires the ring into
+   `RETIRED_SHARED_RINGS` (already the mechanism) and the consumer's next `acquire` returns the new
+   generation. That is what keeps the render thread from ever blocking on the UI.
+
+## 3. The epoch
+
+One value says "everything you opened from the device before this is dead".
+
+- **Name and type:** `DeviceEpoch(u64)`, process-wide, starts at 1, never decreases. It is seeded from and
+  numerically equal to the new shared-preview ring generation, so the Qt side needs no second counter:
+  *a new preview generation is the epoch change*. (A rebuild on the CPU compositor bumps the epoch too,
+  with no ring behind it.)
+- **Published by** the render thread only, after a rebuild has finished and the new device is live, with
+  `Release` ordering into `Shared.device_epoch: AtomicU64`, plus a `status.gpu_recovering: bool` that is
+  true from the moment a loss is recorded until the publish.
+- **Recorded (not published) by** detectors into `DeviceHealth { lost: AtomicBool, reason: Mutex<String>,
+  lost_at }`, one per device. The render loop reads `lost` once per frame (one relaxed atomic load; the
+  frame never blocks).
+- **Observed by:**
+  - the engine's outputs, which read the epoch when they attach and restart on a change;
+  - `ferrous_engine_stats_json`, which adds `gpu: { epoch, recovering, resets, last_reset_ms, reason }`;
+  - the event stream: `EngineEvent::GpuReset { epoch_old, reason }` when a loss is confirmed and
+    `EngineEvent::GpuRecovered { epoch, took_ms, cpu_fallback }` after the publish;
+  - the Qt preview, which already polls `acquire`: it re-opens when the generation it holds is not the
+    latest. **FFI addition (additive):** no new codes are needed. `ferrous_preview_shared_acquire` keeps
+    returning its existing not-ready result (`FERROUS_E_AGAIN`/`BUSY`, as before the first frame) while
+    there is no live ring, and stats JSON carries `gpu.recovering`, so the UI can tell "recovering" from
+    "unsupported". Stage 4 confirms the exact code against the header comment before relying on it.
+
+## 4. Detection and the rebuild
+
+**Loss is confirmed when any of:**
+
+1. the wgpu lost-callback fires on a compositor device (reason ≠ `Destroyed` unless the debug hook did it);
+2. an uncaptured error whose text identifies device removal (`DXGI_ERROR_DEVICE_REMOVED/RESET/HUNG`)
+   arrives on a compositor device (the handler sets `lost`, it does not panic; non-loss errors keep their
+   current behaviour per device);
+3. `abandon()` has run N times in a row (proposal: **N = 3**, i.e. nine seconds, on top of the existing
+   1-in-a-row and 3-in-a-row events) *and* `GetDeviceRemovedReason` on the HAL device is not `S_OK`; a pure
+   stall with a healthy device stays a stall;
+4. NVENC reports `NV_ENC_ERR_DEVICE_NOT_EXIST` / `INVALID_DEVICE` / `ENCODER_NOT_INITIALIZED` after a
+   previously good session (recorded as a loss of the *encoder group*, which on its own restarts the
+   outputs, not the compositor, unless 1–3 also hold).
+
+**Rebuild, in the render loop, between two frames:**
+
+1. record `recovering = true`, emit `GpuReset`, keep the last published frame on screen and keep the
+   frame clock running;
+2. retire the shared ring into `RETIRED_SHARED_RINGS` and drop device-bound maps (shared textures,
+   fences, B3/B4 caches, encoder groups, NVENC sessions); this is `drop(old Renderer)` plus clearing the
+   few statics, never a wait;
+3. create the new `Renderer` (same size, same settings), **re-applying every setter the loop calls on the
+   compositor** (`set_nv12`, `set_bgra`, `set_pipelined`, `set_preview_width`, `set_nv12_size/filter`,
+   shared-preview enable, …) from the loop's own state, so there is one rebuild path and not two;
+4. re-run the capability probes done at start (`takes_gpu_frames`, `set_gpu_capture`, `set_gpu_frames`,
+   `ferrous_output::set_gpu_nv12`) because the answers can change with a new adapter;
+5. bump the epoch (the new ring's generation), restart zero-copy outputs with a forced IDR, force Link
+   keyframes, emit `GpuRecovered`.
+
+**If creation fails, or the device is lost again within 30 s more than 3 times:** fall back to the CPU
+compositor (`Renderer::new(.., prefer_gpu = false)`), epoch still bumps, `GpuRecovered { cpu_fallback }`.
+While rebuilding, CPU outputs are fed the **repeat of the last frame** for up to ~5 s, then black as
+today.
+
+**Recording across a rebuild** is M3's open decision (roll a new segment vs wait for the next keyframe).
+This note does not choose; stage 3 implements whichever the owner picks, and until then a lost-device
+rebuild stops zero-copy outputs the way a failure does today.
+
+## 5. Test hook
+
+`FERROUS_FORCE_DEVICE_LOSS=N`, compiled only with `debug_assertions` (or a `device-loss-hook` feature in
+release test builds, never in a shipped build): on render frame N the loop calls `Device::destroy()` on the
+program compositor's device. That exercises the real path, because wgpu then fires the lost-callback with
+reason `Destroyed`, which the hook marks as expected. `FERROUS_FORCE_DEVICE_LOSS=N,M` repeats every M
+frames after N, for the 10-cycle run.
+
+## 6. What the UI does
+
+- **Qt:** on `GpuReset` / `gpu.recovering` show the banner "GPU reset — recovering"; keep drawing the last
+  frame (the old ring stays alive through its lease); on a new generation, `release` the old one, `acquire`
+  the new one, re-open the shared texture, hide the banner. If recovery ended in CPU fallback, show the
+  "using CPU" notice already used for a missing GPU. *(Qt edits wait for the `ui-qt` lock; the Rust side is
+  built so they are the only remaining step.)*
+- **egui:** shows the same banner from the same status field; on a lost *window* device it offers a restart,
+  per §2 rule 3.
+- **Never auto-restart an output from the UI because of a reset.** The engine restarts only what it
+  already owned and was running.
+
+## 7. Stages and acceptance
+
+| Stage | Content | Needs | Acceptance |
+| --- | --- | --- | --- |
+| 0 | this note | — | reviewed |
+| 1 | `DeviceHealth`, lost-callback and uncaptured-error handler on every compositor device, `GetDeviceRemovedReason` probe, `FERROUS_FORCE_DEVICE_LOSS`, status/stats fields, `GpuReset` event; **no rebuild yet** | Rust only | unit tests on the state machine; on the PC, the hook fires the callback on frame N, the event arrives, the loop keeps running on a dead device without panicking or blocking (frame time unchanged within noise) |
+| 2 | rebuild path in the render loop, epoch publish, ring regeneration, device-bound state cleared | Rust only | 10 forced cycles: VRAM (`gpu-probe.ps1`) and handle count (Process Explorer / `Get-Process`.HandleCount) return to the pre-test baseline ±2 %; epoch increments by one per cycle; preview generation increments |
+| 3 | outputs: zero-copy restart with forced IDR, Link keyframes, CPU repeat/fallback; M3 decision applied | owner decision on segments | recording continues or rolls a new, valid segment (`ffprobe`); stream stays up or reconnects within the existing backoff |
+| 4 | FFI: epoch in stats JSON, busy code during recovery; header regenerated | Rust + `check.bat` | `ferrous-ffi` ABI tests; header compiles as C11/C++17 |
+| 5 | Qt: banner and re-open of the new generation | **`ui-qt` lock released** | `--verify` exit 0, zero QML warnings; preview re-opens after each of 10 forced cycles |
+
+Every stage keeps the §7 invariants: the render thread never waits on a lease, a UI call, a lock held by
+another thread across a GPU call, or `sleep`; queues stay bounded; idle stays idle; the encoder remains on
+the compositor's LUID; the CPU compositor remains the fallback.
+
+## 8. Risks and open points
+
+- **Only one lost-callback and one uncaptured-error handler per wgpu device.** On the lent window device
+  the handlers belong to egui_wgpu/eframe; installing ours replaces theirs. Stage 1 chains: our handler
+  stores the loss and then calls the previous behaviour (the existing resize filter + panic policy).
+- **`FnOnce` callback:** it fires once per device, so after a rebuild the new device gets a new callback;
+  stale callbacks from a retired device must be ignored by comparing a per-device id, not by clearing.
+- **D3D12 debug layer:** `DEVICE_CREATION_LOCK` documents that device creation races the debug layer in
+  tests. A rebuild happens on the render thread while capture threads may create D3D11 devices; the
+  debug layer is process-global, so stage 2 must be run in a debug build at least once to catch this.
+- **NVENC cannot survive removal of the device it was fed from** (`PLUGIN-ISOLATION.md`). Sessions are
+  dropped and re-created, so a rebuild costs one forced keyframe and a short encoder gap at best.
+- **No render-thread respawn exists.** A panic during rebuild is not recoverable by this design; the
+  rebuild must be written panic-free (`catch_unwind` around stage 2 → CPU fallback).
+- **Hardware coverage:** a forced `destroy()` is not a TDR. Stage 2 acceptance includes at least one real
+  TDR on the PC (for example a deliberately long-running GPU workload that trips the 2 s Windows timeout) before the hook result is trusted.

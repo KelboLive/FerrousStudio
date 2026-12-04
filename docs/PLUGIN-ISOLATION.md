@@ -76,8 +76,9 @@ change, so the epoch is only checked against hosts that echo it.
   keyframes.
 - Recovery mode: keep the last CPU/window frame on screen, repeat frames to CPU outputs for ~5 s,
   then fall back to the CPU compositor if the GPU never returns; show “GPU reset — recovering”.
-- Blocker: the process-wide `WINDOW_DEVICE` is shared with the Qt/FFI preview; teardown and epoch
-  must cross `ferrous-ffi` and `ui-qt` so the UI re-opens the new generation.
+- Ownership, the epoch and the staged plan are in `docs/DEVICE-OWNERSHIP.md`. Correction to the
+  earlier blocker note: `WINDOW_DEVICE` is lent only by the egui shell; `ferrous-ffi`/Qt never share
+  it, and the Qt preview re-opens the compositor's shared ring by generation.
 - Test hook: debug-only `FERROUS_FORCE_DEVICE_LOSS=N` (destroy/fire the callback on frame N);
   assert generations increment, events fire, outputs continue or roll a new segment, VRAM/handles
   return to baseline over 10 cycles.
@@ -109,7 +110,7 @@ change, so the epoch is only checked against hosts that echo it.
 
 ## Known blockers / decisions
 
-- Cross-crate window-device ownership for M2.
+- Window-device ownership for M2: designed in `docs/DEVICE-OWNERSHIP.md` (stage 0); stages 1-5 open.
 - NVENC sessions cannot survive device removal; recording segments on recovery.
 - OBS host supports 30–32 only; 33+ needs a rebuilt host.
 - One host process per source (correct blast radius; restart reloads plugins in seconds).
