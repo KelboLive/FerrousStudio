@@ -26,6 +26,29 @@ impl Fail {
 }
 
 fn open_regular(path: &Path, what: &str) -> Result<(File, u64), Fail> {
+    // Check the path before opening: Windows refuses to open a directory (access denied) while
+    // Unix opens it and fails on read, and both must report the same "not a regular file" error.
+    match std::fs::metadata(path) {
+        Ok(meta) if !meta.is_file() => {
+            return Err(Fail::new(
+                FERROUS_UPDATE_E_INVALID,
+                format!("{what} is not a regular file: {}", path.display()),
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(Fail::new(
+                FERROUS_UPDATE_E_NOT_FOUND,
+                format!("{what} does not exist: {}", path.display()),
+            ));
+        }
+        Err(e) => {
+            return Err(Fail::new(
+                FERROUS_UPDATE_E_IO,
+                format!("cannot stat {what} {}: {e}", path.display()),
+            ));
+        }
+    }
     let file = File::open(path).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => Fail::new(
             FERROUS_UPDATE_E_NOT_FOUND,
